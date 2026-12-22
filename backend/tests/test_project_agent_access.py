@@ -1037,6 +1037,34 @@ def test_a_confined_agents_past_holds_only_the_files_its_copy_would(client, auth
   assert client.get(f"/api/projects/{pid}/versions/{hidden['server.pem']}", headers=auth, params={"path": "server.pem"}).status_code == 200
 
 
+def test_what_an_edit_replaced_at_a_hidden_name_stays_hidden_once_its_move_is_dropped(client, auth, db, monkeypatch):
+  """The log drops its oldest rows one by one, so an edit that also moved the
+  file can outlive the row of its move."""
+  from app import project_activity
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, ".gitignore", "*.log\n")
+  hidden = _save(client, auth, pid, "run.log", "secret\n")
+  changed = client.post(f"/api/projects/{pid}/changeset", headers=auth, json={"txn_id": "move-and-edit", "changes": [{
+    "path": "run.txt", "from_path": "run.log", "content": "bm93IHB1YmxpYw==", "base_revision": hidden,
+  }]})
+  assert changed.status_code == 200, changed.text
+  monkeypatch.setattr(project_activity, "PROJECT_CHANGE_LIMIT", 2)
+  _save(client, auth, pid, "notes.txt", "for everyone")
+  key, _chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  bearer = {"Authorization": f"Bearer {key}"}
+
+  def past(headers):
+    rows = client.get(f"/api/projects/{pid}/history", headers=headers).json()["changes"]
+    return [(row["kind"], row["path"], row["base_revision"]) for row in rows]
+
+  def read(headers):
+    return client.get(f"/api/projects/{pid}/versions/{hidden}", headers=headers, params={"path": "run.txt"}).status_code
+
+  assert past(auth) == [("file_saved", "notes.txt", None), ("file_saved", "run.txt", hidden)] and read(auth) == 200
+  assert past(bearer) == [("file_saved", "notes.txt", None), ("file_saved", "run.txt", None)] and read(bearer) == 404
+
+
 def test_an_agents_restore_never_replaces_a_file_recreated_since_it_looked(client, auth, db, monkeypatch):
   import asyncio
   from app import agent_workspaces
@@ -1121,10 +1149,62 @@ def test_an_agents_restore_waits_for_its_own_unpublished_change(client, auth, db
   # stands through the agent's next steps.
   asyncio.run(agent_workspaces.step(workspace))
   current = client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": "plan.md"}).json()["current_revision"]
-  assert _put_back(client, bearer, pid, "plan.md", first, current).status_code == 200
-  assert mine.read_text() == "one\n"
-  asyncio.run(agent_workspaces.step(workspace))
+  restored = _put_back(client, bearer, pid, "plan.md", first, current)
+  assert restored.status_code == 200 and restored.json()["copy"] == agent_workspaces.RESTORED
+  for _ in range(2):
+    asyncio.run(agent_workspaces.step(workspace))
+    assert mine.read_text() == "one\n"
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "one\n"
+
+
+@pytest.mark.parametrize("draft, published", [
+  ("one\n\nthree\n\nmore\n", "ONE\n\nthree\n\nmore\n"),  # elsewhere in the file: both stay
+  ("mine\n\nthree\n", "mine\n\nthree\n"),  # the same line: the draft stands, the restored one is kept
+])
+def test_a_draft_written_while_a_restore_lands_is_never_lost(client, auth, db, monkeypatch, draft, published):
+  """A process the agent left running does not wait for the workspace's
+  lock: the copy's file can change while the project's is being written."""
+  import asyncio
+  from app import agent_workspaces
+  from app.routes import projects as projects_routes
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "plan.md", "ONE\n\nthree\n")
+  second = _save(client, auth, pid, "plan.md", "one\n\nthree\n", first)
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  mine, save = workspace.folder / "plan.md", projects_routes._save_project_file
+
+  async def save_while_the_process_writes(*args, **kwargs):
+    saved = await save(*args, **kwargs)
+    mine.write_text(draft)
+    return saved
+
+  monkeypatch.setattr(projects_routes, "_save_project_file", save_while_the_process_writes)
+  restored = _put_back(client, bearer, pid, "plan.md", first, second)
+  monkeypatch.setattr(projects_routes, "_save_project_file", save)
+  assert restored.status_code == 200 and mine.read_text() == draft
+  assert restored.json()["copy"] == agent_workspaces.CHANGED_MEANWHILE
+  asyncio.run(agent_workspaces.step(workspace))
+  assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == published
+  assert mine.read_text() == published
+  past = client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": "plan.md"}).json()["changes"]
+  assert [row["base_revision"] for row in past[:2]] == [first, second]
+
+
+def test_a_file_brought_back_no_longer_counts_as_removed(client, auth, db, monkeypatch):
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "plan.md", "one\n")
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  (workspace.folder / "plan.md").unlink()
+  asyncio.run(agent_workspaces.step(workspace))
+  assert agent_workspaces._removed_before(workspace) == {"plan.md"}
+  assert _put_back(client, bearer, pid, "plan.md", first, None).status_code == 200
+  assert agent_workspaces._removed_before(workspace) == set()
+  asyncio.run(agent_workspaces.step(workspace))
+  assert (workspace.folder / "plan.md").read_text() == "one\n"
 
 
 def test_an_agents_edit_after_its_restore_is_made_on_the_restored_file(client, auth, db, monkeypatch):
@@ -1136,6 +1216,7 @@ def test_an_agents_edit_after_its_restore_is_made_on_the_restored_file(client, a
   assert client.delete(f"/api/projects/{pid}/file?path=docs/plan.md", headers=auth).status_code in (200, 204)
   bearer, workspace = _at_work(db, monkeypatch, pid)
   assert _put_back(client, bearer, pid, "docs/plan.md", first, None).status_code == 200
+  asyncio.run(agent_workspaces.step(workspace))
   mine = workspace.folder / "docs/plan.md"
   mine.write_text(mine.read_text() + "more\n")
   asyncio.run(agent_workspaces.step(workspace))
@@ -1159,7 +1240,7 @@ async def test_a_restore_never_runs_inside_a_step(client, auth, db, monkeypatch)
     return {}
 
   async with workspace.lock:  # a step is under way
-    restoring = asyncio.create_task(agent_workspaces.restore(workspace, "plan.md", b"one\n", write))
+    restoring = asyncio.create_task(agent_workspaces.restore(workspace, "plan.md", write))
     await asyncio.sleep(0.05)
     assert written == []
     (workspace.folder / "plan.md").write_text("draft\n")
@@ -1169,7 +1250,7 @@ async def test_a_restore_never_runs_inside_a_step(client, auth, db, monkeypatch)
   # And never for a run that has ended.
   agent_workspaces._active.pop(chat.id)
   with pytest.raises(agent_workspaces.NotAtWork):
-    await agent_workspaces.restore(workspace, "plan.md", b"one\n", write)
+    await agent_workspaces.restore(workspace, "plan.md", write)
 
 
 def test_a_restore_first_turn_rebuilds_nothing_until_it_settles(client, auth, db, monkeypatch):

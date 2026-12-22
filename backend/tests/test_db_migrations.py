@@ -2007,7 +2007,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0140_bind_agent_relay_grants_to_invites",
     "0139_retire_saved_copy_sessions",
     "0141_credits_stable_installations",
-    "0143_project_change_seen_at",
+    "0143_project_change_evidence",
   ]
   assert second == first
 

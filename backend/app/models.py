@@ -2236,6 +2236,10 @@ class ProjectChange(Base):
   # What the edit was typed on, when the writer took in someone's newer save
   # before saving: the base it was combined from.
   opened_revision = Column(String(64), nullable=True)
+  # Where the replaced version was, when the same write also moved the file:
+  # the move has its own row, which the log can drop before this one. NULL: at
+  # ``path``.
+  base_path = Column(String(2048), nullable=True)
   # The write-path transaction this change was part of (``project_mutations``):
   # every file of one multi-file change shares it.
   txn_id = Column(String(64), nullable=True, index=True)

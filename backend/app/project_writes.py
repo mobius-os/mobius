@@ -340,9 +340,9 @@ def _record(db, write: Write, before: str | None, txn_id: str, seen_at: datetime
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
-      revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
-      actor_key=write.actor_key, display_name=write.display_name, builds=builds,
-      with_member_edits=write.with_member_edits, seen_at=seen_at,
+      revision=new_revision, base_revision=before, base_path=write.moves_from,
+      opened_revision=write.opened_revision, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
+      builds=builds, with_member_edits=write.with_member_edits, seen_at=seen_at,
     )
   clash_id = None
   if write.clash is not None:

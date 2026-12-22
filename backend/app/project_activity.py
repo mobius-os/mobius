@@ -21,6 +21,7 @@ def append_project_change(
   prior_path: str | None = None,
   revision: str | None = None,
   base_revision: str | None = None,
+  base_path: str | None = None,
   opened_revision: str | None = None,
   txn_id: str | None = None,
   actor_key: str,
@@ -36,6 +37,7 @@ def append_project_change(
   once the turn settles (its last publish, ``agent_run_completed``), never on
   a half-done step. ``with_member_edits``: the change also holds a member's
   edits while credited to someone else (``project_mutations.Change``).
+  ``base_path``: where ``base_revision`` was, when not at ``path``.
   ``seen_at``: when a writer of files began looking at the disk, before it
   read any of the versions it names, so whatever the row names was there at
   that time or later. Who may see the change and read those versions is
@@ -48,6 +50,7 @@ def append_project_change(
     prior_path=prior_path,
     revision=revision,
     base_revision=base_revision,
+    base_path=base_path,
     opened_revision=opened_revision,
     txn_id=txn_id,
     actor_key=actor_key,

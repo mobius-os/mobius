@@ -3508,8 +3508,9 @@ async def restore_project_version(
   here rather than by writing it there: its copy takes in others' changes
   between its steps, so a file recreated meanwhile would pass for the one it
   meant to replace. It lands as one of the agent's own steps, and not while
-  the copy holds a change of its own to that file (409 ``unpublished_change``;
-  ``agent_workspaces.restore``)."""
+  the copy holds a change of its own to that file (409 ``unpublished_change``).
+  Its copy gets the file on its next step; ``copy`` in the answer says so
+  (``agent_workspaces.restore``)."""
   project = _project_for(db, project_id, principal, "editor")
   root, target = _resolve_project_path(project, body.path)
   relative = target.relative_to(root).as_posix()
@@ -3528,7 +3529,7 @@ async def restore_project_version(
   try:
     if workspace is None or workspace.project_id != str(project.id):
       raise agent_workspaces.NotAtWork(key.chat)
-    return await agent_workspaces.restore(workspace, relative, content, lambda: _save_project_file(
+    return await agent_workspaces.restore(workspace, relative, lambda: _save_project_file(
       db, project, principal, root, target, content, body.expected_revision, force=False,
       actor=(workspace.actor_key, workspace.agent_name), builds=False,
     ))

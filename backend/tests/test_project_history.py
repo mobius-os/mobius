@@ -385,11 +385,11 @@ def test_the_upgrade_marks_older_changes_as_having_no_time_of_looking(tmp_path):
     with eng.begin() as conn:
       conn.execute(text("CREATE TABLE project_changes (id INTEGER, revision TEXT, created_at TIMESTAMP)"))
       conn.execute(text("INSERT INTO project_changes VALUES (1, 'kept', '2026-01-01 00:00:00')"))
-    schema_migrations._add_project_change_seen_at(eng)
-    schema_migrations._add_project_change_seen_at(eng)
+    schema_migrations._add_project_change_evidence(eng)
+    schema_migrations._add_project_change_evidence(eng)
     with eng.connect() as conn:
-      assert conn.execute(text("SELECT revision, created_at, seen_at FROM project_changes")).one() == (
-        "kept", "2026-01-01 00:00:00", None,
+      assert conn.execute(text("SELECT revision, created_at, seen_at, base_path FROM project_changes")).one() == (
+        "kept", "2026-01-01 00:00:00", None, None,
       )
   finally:
     eng.dispose()

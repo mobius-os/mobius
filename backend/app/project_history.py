@@ -37,7 +37,9 @@ Which files. A confined agent works in a copy holding only the project's own
 files (``project_scan.shared_with_agents``: no credentials, nothing
 ignored). Its past is of those files only: a row naming any other path, on
 either side of a move, is not there for it, and neither is a version such a
-file held.
+file held. A write that moves a file and edits it replaces a version that was
+still at the old name: the edit's own row says so (``base_path``), since the
+log can drop the move's row first.
 """
 
 from __future__ import annotations
@@ -172,12 +174,6 @@ class _Past:
   def __init__(self, db: Session, project_id: str, path: str, reader: Reader):
     rows = _rows(db, project_id)
     self._reader = reader
-    # A changeset can move a file and edit it: what the edit replaced was
-    # still at the old name.
-    self._came_from = {
-      (row.txn_id, row.path): row.prior_path
-      for row in rows if row.kind == "path_moved" and row.txn_id
-    }
     self.trail = _trail(rows, path)
     self.rows = [
       row for row in rows if reader.sees(row) and any(name.names(row) for name in self.trail)
@@ -188,8 +184,7 @@ class _Past:
     disk for this reader, as one of its files (module docstring)."""
     if row.base_revision is None or (self._reader.since is not None and row.txn_id is None):
       return None
-    source = self._came_from.get((row.txn_id, row.path)) if row.txn_id else None
-    return row.base_revision if source is None or self._reader.sees_path(source) else None
+    return row.base_revision if row.base_path is None or self._reader.sees_path(row.base_path) else None
 
 
 def changes(

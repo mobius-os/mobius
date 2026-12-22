@@ -254,7 +254,7 @@ class StepReport:
         f"{_names(self.blocked)}. Others' version stays in the project."
       )
     if self.incoming:
-      parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
+      parts.append(f"Changed in the project, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
     if self.waiting:
       parts.append(f"Changed both by you and by others: {_names(self.waiting)}; they are combined when your changes publish.")
     return " ".join(parts) or None
@@ -1266,8 +1266,8 @@ class UnpublishedChange(Exception):
   """The workspace holds its agent's own change to the file, not published yet."""
 
 
-async def restore(ws: Workspace, path: str, content: bytes, write: Callable[[], Awaitable[dict]]) -> dict:
-  """``write`` puts ``content`` back at ``path`` in the project itself, for
+async def restore(ws: Workspace, path: str, write: Callable[[], Awaitable[dict]]) -> dict:
+  """``write`` puts a kept version back at ``path`` in the project itself, for
   this workspace's agent, as one of its steps: never between a step's reading
   and publishing, and holding the project's builds like any of its edits
   (``step``) until the turn settles.
@@ -1275,8 +1275,12 @@ async def restore(ws: Workspace, path: str, content: bytes, write: Callable[[], 
   A change of the agent's own there, still to publish, would land over the
   restored file on the next step, and both would be the same author's. So it
   is refused with ``UnpublishedChange``, the agent's draft left as it is.
-  Afterwards the copy holds the restored file and both sides agree on it, so
-  what the agent writes next is made on it."""
+
+  The copy is not touched: this runs inside one of the agent's commands, and
+  whatever the command or another process writes there meanwhile would be
+  lost under it. The next step takes the restored file in like anyone's
+  change, and combines it with a change made here by then (``publish``).
+  ``copy`` in the answer tells the agent which to expect."""
   turn = f"agent:{ws.chat_id}"
   async with ws.lock:
     if active(ws.chat_id) is not ws:
@@ -1291,8 +1295,20 @@ async def restore(ws: Workspace, path: str, content: bytes, write: Callable[[], 
       if began_hold:
         project_autobuild.settle(ws.project_id, turn)
       raise
-    await settled.run_settled(_hold_restored, ws, path, content)
-  return saved
+    await settled.run_settled(_no_longer_removed, ws, path)
+    untouched = await asyncio.to_thread(_agrees, ws, path)  # unsettled: read-only (the copy's file against its base)
+  return {**saved, "copy": RESTORED if untouched else CHANGED_MEANWHILE}
+
+
+# What a restore's answer says about the agent's own copy.
+RESTORED = (
+  "The project has the restored file. Your copy gets it once this command ends: read or edit it there only then."
+)
+CHANGED_MEANWHILE = (
+  "The project has the restored file, but the file in your copy was changed while it was being restored. That "
+  "change is kept and publishes next, combined with the restored file; where both changed the same lines, "
+  "yours stand. Read the file after this command. If the change was not meant, restore again from its history."
+)
 
 
 def _agrees(ws: Workspace, path: str) -> bool:
@@ -1312,28 +1328,11 @@ def _agrees(ws: Workspace, path: str) -> bool:
   return agreed == (project_versions.revision_of(content), executable)
 
 
-def _hold_restored(ws: Workspace, path: str, content: bytes) -> None:
-  """Bring the file just restored in the project into the copy. Where that
-  cannot be done here, the next step takes it in like anyone's change."""
-  bases = _read_bases(ws)
-  if len(content) > project_scan.MAX_FILE_BYTES or (path not in bases and _stat_file(ws.folder, path) is not None):
-    return  # a large file, on either side: never replaced in a copy (``_take_in``)
-  try:
-    executable = bool(os.stat(ws.root / path, follow_symlinks=False).st_mode & 0o111)
-    write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
-  except (OSError, AgentChanged):
-    log.warning("could not bring the restored %s into the workspace of chat %s", path, ws.chat_id, exc_info=True)
-    return
-  agreed = _read_executable(ws, bases)
-  _agree(bases, agreed, path, (project_versions.revision_of(content), executable))
-  _write_bases(ws, bases)
-  _write_executable(ws, agreed, bases)
-  taken = _meta_json(ws, "taken.json")
-  if taken.pop(path, None) is not None:
-    _write_meta_json(ws, "taken.json", taken)  # it asked for this version
+def _no_longer_removed(ws: Workspace, path: str) -> None:
+  """A file brought back leaves the count of what this chat removed."""
   before = _removed_before(ws)
   if path in before:
-    _write_meta_json(ws, "removed.json", {"paths": sorted(before - {path})})  # no longer removed
+    _write_meta_json(ws, "removed.json", {"paths": sorted(before - {path})})
 
 
 async def step_note(chat_id: str) -> str | None:
