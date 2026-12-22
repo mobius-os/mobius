@@ -274,10 +274,10 @@
 .projects-collection__copy .projects-collection__live--working { color: var(--text); }
 /* A few pixels of inset so the dot's ring and pulse clear the left edge of the
    overflow-clipped live label. */
-.projects-collection__dot { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
+.projects-collection__dot { width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; flex: 0 0 auto; color: var(--m-dot-warning, var(--warning-fill, var(--warning))); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent); }
 .projects-collection__live--working .projects-collection__dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   animation: projects-live-pulse 1.6s ease-in-out infinite;
 }
 @keyframes projects-live-pulse { 50% { box-shadow: 0 0 0 6px transparent; } }

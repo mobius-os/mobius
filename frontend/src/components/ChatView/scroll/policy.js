@@ -1,6 +1,7 @@
 /** Pure intent transitions and input classification for chat scroll. */
 
 import {
+  _pinnedUserEl,
   _topmostVisibleMsg,
   _scrollTopOf,
   anchorModeDisplaced,
@@ -10,6 +11,7 @@ import {
   isQuestionSubmissionMode,
   physicalBottomAnchorModeFromScroll,
 } from './geometry.js'
+import { PIN_OFFSET } from '../chatContract.js'
 import { dpx, dpxTolerance } from '../../../lib/desktopDensity.js'
 
 const PHYSICAL_BOTTOM_EPSILON_PX = 4
@@ -80,7 +82,7 @@ export function paginationViewportCompensationAllowed({
  *  remains synchronous even while ScrollMode settlement trails by a frame;
  *  ScrollMode alone is a DOM-less fallback only.
  *
- *  Live output is the one exception to reading the raw gap. A reply commits
+ *  Live output can temporarily increase the raw gap. A reply commits
  *  between frames and FOLLOW_BOTTOM reaches the new tail only at the next
  *  layout observation, so for that interval the physical gap includes output
  *  the follower has not been moved past yet (several lines when a backlog is
@@ -94,13 +96,34 @@ export function shouldPinSend({
   mode,
   isFirstUserMsg,
   followTailTop = null,
+  keyboardPinViewport = null,
 }) {
   if (isFirstUserMsg) return true
   if (!scrollEl) return mode?.kind === 'FOLLOW_BOTTOM'
+  // A send from the untouched pin uses its pre-keyboard height: is the tail
+  // within that height? (A pin reserves exactly that much room; a queued
+  // hold only what the keyboard leaves.) Check the actual row too: scroll
+  // events can lag the DOM.
+  const pinCid = pinCidOf(mode)
+  if (pinCid != null && keyboardPinViewport?.element === scrollEl
+      && keyboardPinViewport.width === scrollEl.clientWidth
+      && keyboardPinViewport.pinHeight > scrollEl.clientHeight
+      && scrollEl.scrollHeight - scrollEl.scrollTop - keyboardPinViewport.pinHeight <= 1) {
+    const row = _pinnedUserEl(scrollEl, pinCid)
+    if (row && Math.abs(scrollEl.scrollTop - Math.max(0, row.offsetTop - PIN_OFFSET))
+        <= AUTOSCROLL_POSITION_EPSILON_PX) return true
+  }
   return isNearPhysicalBottom(scrollEl)
     || (mode?.kind === 'FOLLOW_BOTTOM'
       && Number.isFinite(followTailTop)
       && Math.abs(scrollEl.scrollTop - followTailTop) <= AUTOSCROLL_POSITION_EPSILON_PX)
+}
+
+
+/** The prompt this mode rests at the top: a pin's own, or the one a queued
+ *  send froze in place. Null for any other hold. */
+export function pinCidOf(mode) {
+  return (mode?.kind === 'PIN_USER_MSG' ? mode.cid : mode?.queuedOverPinCid) ?? null
 }
 
 
@@ -789,7 +812,9 @@ export function modeAfterQuestionResponseStart({
 
 /** A queued send changes composer/footer layout but does not add a transcript
  * row. Freeze the visible anchor before that reflow; its separately-captured
- * submit intent still decides what happens when the row is later promoted. */
+ * submit intent still decides what happens when the row is later promoted.
+ * A hold taken over a pinned prompt remembers it, so another send before the
+ * reader moves is still a send from that pin (shouldPinSend). */
 export function modeForQueuedSubmission(scrollEl, currentMode) {
   if (!scrollEl) return currentMode
   const visible = _topmostVisibleMsg(scrollEl)
@@ -809,12 +834,14 @@ export function modeForQueuedSubmission(scrollEl, currentMode) {
     if (index > 0) anchor = rows[index - 1]
   }
 
+  const pinCid = pinCidOf(currentMode)
   return anchor?.dataset?.key
     ? {
         kind: 'ANCHOR_AT',
         key: anchor.dataset.key,
         offset: _scrollTopOf(scrollEl, anchor) - scrollEl.scrollTop,
         submissionLayoutHold: true,
+        ...(pinCid == null ? {} : { queuedOverPinCid: pinCid }),
       }
     : currentMode
 }

@@ -39,6 +39,13 @@ const blurBlock = async page => {
   await page.evaluate(() => document.activeElement.blur())
   await page.clock.runFor(1)
 }
+async function assertFoldedHistory(page) {
+  const row = trace(page)
+  assert.equal(await row.locator('button').count(), 1, 'only a disclosure, no request actions')
+  assert.equal(await row.locator('button.chat__tool-header').getAttribute('aria-expanded'), 'false')
+  assert.equal(await row.locator('.owner-requests__trace-list').isVisible(), false)
+}
+
 // The labels on the question trace lines: every trace carries its own
 // "Asked …" header with the question icon, even at a reply whose own ask
 // step line already shows (bare lines read as stray text), and one question leaves one trace, so one label.
@@ -136,7 +143,7 @@ for (const [device, viewport, mobile] of SIZES) {
       await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
       assert.equal(await live(page).count(), 0, 'old actionable panel is hidden while agent works')
       await shot(page, `running-hidden-${device}.png`)
-      assert.equal(await trace(page).locator('button').count(), 0, 'history has no disclosure arrow')
+      await assertFoldedHistory(page)
       assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
       assert.equal(await traceHeaders(page), 1, 'one labelled mark, its own header beside the reply’s ask step line, not two marks')
       await page.evaluate(() => { window.turn.text('The helper checked the links. '); window.turn.end() })
@@ -217,7 +224,7 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.equal(await page.locator('.owner-requests-record').count(), 0, 'unanswered closure has no answer card')
       assert.equal(await trace(page).count(), 1, 'one historical mark remains')
       assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
-      assert.equal(await trace(page).locator('button').count(), 0, 'no disclosure arrow')
+      await assertFoldedHistory(page)
     })
   })
 
