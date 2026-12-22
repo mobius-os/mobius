@@ -49,11 +49,12 @@ function stubServer() {
     server.calls.push({ path, body, signal: init.signal })
     if (path === '/identity/credits') {
       if (server.holdSummary) await server.holdSummary
+      if (server.summaryDown) return json({ detail: 'unavailable' }, 503)
       return json({ mode: 'customer', pairing: server.pairing, balance: { available: '1.00' },
         ...(server.earnings ? { earnings: server.earnings } : {}) })
     }
     if (/^\/identity\/credits\/(v2\/payouts\/convert|payouts\/quote|payouts\/w-1\/(confirm|cancel))$/.test(path)) {
-      return json(server.payout || { status: 'done', amount: '8.00' })
+      return json(server.payout || { status: 'done', amount: '8.00' }, server.payoutStatus || 200)
     }
     if (path.startsWith('/identity/credits/transactions')) return json({ transactions: [] })
     if (path === '/identity/credits/purchase-terms') {
@@ -446,4 +447,77 @@ test('a_fresh_wallet_read_replaces_what_was_said_about_a_pending_withdrawal', as
   await result.current.confirmWithdrawal(terms)
   await tick()
   assert.equal(result.current.earningsNotice, '341.23 BAM is on its way to your bank.')
+})
+
+const withdrawable = { withdrawable_micro: 200_000_000, destination_ref: 'account-a', withdrawal_unresolved: false }
+const quoted = { ...withdrawable, quote: { payout_id: 'w-1', quote_version: 1 } }
+const askQuote = wallet => wallet.quoteWithdrawal({ pairing: 'p-old', amount_minor: 17_000, destination_ref: 'account-a' })
+
+test('a_quote_stays_reachable_when_the_wallet_cannot_be_read_after_it', async () => {
+  for (const answer of [{ payout_id: 'w-1', quote_version: 1 }, null]) {
+    const server = stubServer()
+    server.earnings = withdrawable
+    server.payout = answer || { detail: 'gateway' }
+    server.payoutStatus = answer ? 200 : 502 // Unanswered: it may have been made.
+    const { result } = renderHook(useWallet, { active: true })
+    await tick()
+
+    server.summaryDown = true
+    await askQuote(result.current)
+    await tick()
+    assert.equal(result.current.summary.earnings, undefined)
+    assert.equal(result.current.summary.retryWithdrawal, true)
+
+    // Checking only reads, and finds the quote again.
+    server.summaryDown = false
+    server.earnings = quoted
+    const posts = server.calls.filter(c => c.body).length
+    await result.current.checkWithdrawal()
+    await tick()
+    assert.equal(result.current.summary.earnings.quote.payout_id, 'w-1')
+    assert.equal(result.current.summary.retryWithdrawal, false)
+    assert.equal(server.calls.filter(c => c.body).length, posts)
+  }
+})
+
+test('a_shown_quote_stays_reachable_when_a_later_read_fails_but_not_for_another_wallet', async () => {
+  const server = stubServer()
+  server.earnings = quoted
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, true)
+
+  server.summaryDown = false
+  server.earnings = null
+  server.pairWith('p-new', USD)
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, false)
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, false)
+})
+
+test('a_refused_quote_keeps_the_services_reason_after_the_wallet_is_read_again', async () => {
+  const server = stubServer()
+  server.earnings = withdrawable
+  server.payoutStatus = 503
+  server.payout = { detail: { code: 'withdrawal_refused',
+    message: 'Withdrawals are unavailable right now; your earnings were returned.' } }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  await askQuote(result.current)
+  await tick()
+  assert.match(result.current.earningsRefusal, /your earnings were returned/)
+  assert.equal(result.current.earningsNotice, null)
+
+  // A failure that names nothing stays unknown, and the read replaces it.
+  server.payout = { detail: 'Service unavailable' }
+  await askQuote(result.current)
+  await tick()
+  assert.equal(result.current.earningsRefusal, null)
 })

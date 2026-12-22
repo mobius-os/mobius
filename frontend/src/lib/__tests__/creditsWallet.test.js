@@ -536,7 +536,7 @@ test('a payout request lost on the way is uncertain; a refusal is definite', () 
     assert.equal(payoutErrorUncertain(lost), true, String(lost?.status))
   }
   for (const refused of [error(409, 'pairing_changed'), error(409), error(422), error(400), error(403),
-    error(502, 'payouts_unsupported')]) {
+    error(502, 'payouts_unsupported'), error(503, 'withdrawal_refused')]) {
     assert.equal(payoutErrorUncertain(refused), false, `${refused.status} ${refused.code}`)
   }
 })

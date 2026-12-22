@@ -116,6 +116,17 @@ test('a quote shows the fee and what arrives, with only confirm and cancel', () 
   assert.doesNotMatch(html, />Withdraw<|Keep as credits|quoted first/)
 })
 
+test('a quote without what the bank receives can only be cancelled', () => {
+  for (const receive of [{ amount_minor: null, currency: null }, { amount_minor: 34_123, currency: null }, null, undefined]) {
+    const html = render({ ...READY, withdraw_available: false, quote: { ...QUOTE, receive } })
+    assert.match(html, /Your bank receives<.*?>Unknown</)
+    assert.match(html, /it can’t be confirmed\. Nothing was sent/)
+    assert.match(html, /<button(?![^>]*disabled)[^>]*>Cancel</)
+    // What Stripe sends in the source currency is not what the bank receives.
+    assert.doesNotMatch(html, /\$150|Confirm withdrawal<|Try again/)
+  }
+})
+
 test('a quote whose fee could not be loaded can be tried again or cancelled, never confirmed', () => {
   const html = render({ ...READY, withdraw_available: false, quote: null,
     withdrawals: [{ id: 'w-1', status: 'quoted', amount_minor: 17_000, created_at: '2026-12-20T10:00:00Z' }] })

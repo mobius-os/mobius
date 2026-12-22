@@ -140,6 +140,7 @@ test('a withdrawal retry cannot carry over to another wallet or a later unrelate
   assert.doesNotMatch(render(), /Check again|Bosnia/)
   server.failure = null
   server.unresolved = false
+  server.quoted = false // Nothing of B's is open.
   window.dispatchEvent(new Event('focus'))
   await flush()
   assert.match(render(), /Germany/)

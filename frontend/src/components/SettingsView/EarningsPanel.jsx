@@ -158,6 +158,8 @@ export default function EarningsPanel({
   const withdrawals = earnings.withdrawals || []
   // A quote whose amounts Stripe has not answered yet still reserves earnings.
   const unread = !quote && withdrawals.find(row => row.status === 'quoted')
+  // Without it a quote is incomplete: what Stripe sends, in the currency of the
+  // earnings, is not what the bank gets, so there is nothing to agree to.
   const received = receivedMoney(quote?.receive?.amount_minor, quote?.receive?.currency)
   const checking = Boolean(earnings.withdrawal_unresolved)
   const holdDays = Number(earnings.hold_days) || 0
@@ -261,18 +263,20 @@ export default function EarningsPanel({
           <>
             <QuoteRow title="From your earnings" value={money(quote.send_minor + quote.fee_minor, currency)} />
             <QuoteRow title="Stripe’s fee" value={`−${money(quote.fee_minor, currency)}`} />
-            <QuoteRow title="Your bank receives" value={received || money(quote.send_minor, currency)} />
+            <QuoteRow title="Your bank receives" value={received || 'Unknown'} />
           </>
         )}
         {quote || unread ? (
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm withdrawal">
             <p className="settings-item-panel__text">
-              {quote
+              {quote && !received
+                ? 'This money is set aside, but Stripe hasn’t said what your bank would receive, so it can’t be confirmed. Nothing was sent. Cancel to put it back in your earnings.'
+                : quote
                 ? 'Nothing is sent until you confirm. This money is set aside for 30 minutes, then goes back to your earnings. If the exchange rate changes first, you’ll see the new amounts to check.'
                 : 'This money is set aside, but Stripe’s fee could not be loaded. Nothing was sent. Try again, or cancel to put it back in your earnings.'}
             </p>
             <div className="settings-actions">
-              {quote ? (
+              {quote ? received && (
                 <button type="button" className="settings__btn settings__btn--sm" disabled={!pairing || Boolean(busy)} aria-busy={busy === 'confirm'}
                   onClick={() => onConfirm({ pairing, payout_id: quote.payout_id, quote_version: quote.quote_version })}>
                   {busy === 'confirm' ? 'Sending…' : 'Confirm withdrawal'}

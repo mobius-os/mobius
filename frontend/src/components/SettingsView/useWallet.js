@@ -57,8 +57,8 @@ export function useWallet({ queryClient, active }) {
   const pairing = useRef(null)
   const mounted = useRef(false)
   const checkout = useRef(null)
-  // The pairing of a withdrawal sent from here whose outcome is not yet
-  // confirmed (pending, held, or unknown), until an earnings read states it.
+  // The pairing of a withdrawal step taken here that may have left one open
+  // (quoted, pending, held, or unknown), until an earnings read states it.
   const unsettled = useRef(null)
 
   useEffect(() => {
@@ -93,15 +93,15 @@ export function useWallet({ queryClient, active }) {
     pairing.current = nextPairing
     // Another wallet, or this one's earnings read again, settles what this
     // screen knew about an unconfirmed withdrawal.
-    const sentHere = Boolean(nextPairing) && unsettled.current === nextPairing
-    if (!sentHere || next.earnings) unsettled.current = null
+    const openedHere = Boolean(nextPairing) && unsettled.current === nextPairing
+    if (!openedHere || next.earnings) unsettled.current = null
     setSummary(last => {
       const prior = nextPairing && last?.pairing === nextPairing ? last : null
       // With a balance, an error and no earnings means the payout read failed.
       // During a full outage keep only a check for this same wallet: one it
-      // already offered, or for a withdrawal just sent and not yet confirmed.
-      const hadCheck = sentHere || prior?.retryWithdrawal
-        || prior?.earnings?.withdrawal_unresolved
+      // already offered, or for a withdrawal that is or may still be open.
+      const hadCheck = openedHere || prior?.retryWithdrawal
+        || prior?.earnings?.withdrawal_unresolved || prior?.earnings?.quote
       const failed = !next.earnings && (next.error || next.mode === 'unknown')
       return {
         ...next,
@@ -258,7 +258,7 @@ export function useWallet({ queryClient, active }) {
         : { refusal: error?.message || 'That could not be done just now.' }
     }
     if (!mounted.current || pairing.current !== shownUnder) return
-    if (action === 'confirm' && outcome.provisional) unsettled.current = shownUnder
+    if (action !== 'convert' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.

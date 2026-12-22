@@ -347,14 +347,15 @@ export function payoutUncertain(action) {
 }
 
 /**
- * Whether a failed payout request may still have reached the service: no
- * answer at all, or a server-side failure other than one that says the
- * request was never sent. A 4xx refusal is definite.
+ * Whether a failed payout request may still have moved money: no answer at
+ * all, or a server-side failure other than one that says the request was never
+ * sent (`payouts_unsupported`) or that the service returned the earnings
+ * (`withdrawal_refused`). A 4xx refusal is definite.
  */
 export function payoutErrorUncertain(error) {
   const status = Number(error?.status)
   if (!status) return true
-  return status >= 500 && error?.code !== 'payouts_unsupported'
+  return status >= 500 && !['payouts_unsupported', 'withdrawal_refused'].includes(error?.code)
 }
 
 /** The service's reason a button is off, as a sentence. */
