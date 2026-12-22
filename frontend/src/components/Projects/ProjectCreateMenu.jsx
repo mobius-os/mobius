@@ -8,7 +8,7 @@ import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import User from 'lucide-react/dist/esm/icons/user.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
-import { api, jsonOrThrow } from '../../api/client.js'
+import { api } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -19,6 +19,7 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import { entriesFromFolder, entriesFromZip, prepareImport, takeChosenFiles } from '../../lib/projectImportFiles.js'
 import { inviteHandle } from '../../lib/mobiusAccount.js'
+import { inviteToNewProject } from '../../lib/newProjectInvites.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import Button from '../ui/Button.jsx'
 import '../ui/Switch.css'
@@ -142,25 +143,7 @@ export default function ProjectCreateMenu({
       const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
-      // Send every invitation at once so the wait is one delivery budget, not
-      // one per handle, and keep delivered and unconfirmed apart: a 202 means
-      // the other Möbius never confirmed it received the invitation.
-      const failed = []
-      const settled = await Promise.allSettled(pending.map(async handle => {
-        const result = await jsonOrThrow(await api.projects.sendHandleInvite({ project_id: project.id, handle, role: 'editor' }), 'Invitation failed:')
-        return { handle, delivery: result?.delivery === 'unconfirmed' ? 'unconfirmed' : 'delivered' }
-      }))
-      const invited = []
-      settled.forEach((outcome, index) => {
-        if (outcome.status === 'fulfilled') invited.push(outcome.value)
-        else failed.push({ handle: pending[index], message: outcome.reason?.message || 'Could not send.' })
-      })
-      let link = null
-      if (wantLink) {
-        try {
-          link = (await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null, role: 'editor' }), 'Invitation failed:')).join_url
-        } catch (cause) { failed.push({ handle: null, message: cause?.message || 'Could not create the link.' }) }
-      }
+      const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
       setSummary({ name: project.name, invited, failed, link })
     } catch (cause) {
       setError(cause?.message || 'Could not create that project.')

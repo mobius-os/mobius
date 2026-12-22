@@ -549,8 +549,8 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   })
   park.resolve()
   await expect.poll(() => resolverCount).toBe(1)
-  // Internal shell navigation is workspace-owned, not a URL change.
-  await expect(page.locator('[data-chat-id="resolver-chat"]')).toBeVisible()
+  // The resolver chat opens as Settings' read-only repair preview, not a URL change.
+  await expect(page.getByRole('dialog', { name: 'Update repair', exact: true })).toBeVisible()
   status.resolve()
   expect(state.agentRequests).toEqual([
     { path: '/api/platform/park-for-agent', body: {

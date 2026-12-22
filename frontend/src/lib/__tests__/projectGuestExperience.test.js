@@ -239,9 +239,14 @@ const ended = async () => {
   globalThis.__sharePage.listeners.get('mobius:ephemeral-auth-expired')?.()
   throw new Error('EMBED_AUTH_EXPIRED')
 }
-// Until the page's asynchronous steps (a digest, a request) have settled.
+// An invitation digest runs off the event loop. Hundreds of setImmediate
+// turns can pass before it completes, especially on a busy CI runner.
 async function settle(done) {
-  for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
+  const deadline = performance.now() + 5000
+  while (!done()) {
+    assert.ok(performance.now() < deadline, 'the shared project page did not reach its expected state')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
 }
 
 function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {}, storageFails = false, tab = null } = {}) {
@@ -441,6 +446,17 @@ test('joining keeps the pass for this browser, with only a digest of the spent i
     assert.deepEqual(page.kept(), { token: 'member-pass', invite: await inviteDigest(secret) })
     assert.equal(page.values.get(SESSION_KEY).includes(secret), false)
     assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+  } finally {
+    page.close()
+  }
+})
+
+test('the invitation screen promises no role: every member is a full collaborator', async () => {
+  const page = openSharePage({ path: '/project-invite', hash: '#invitation-secret-0123456789abcdef' })
+  try {
+    await settle(() => page.all().some(element => element.type === 'input'))
+    const intro = page.all().find(element => element.type === 'span' && typeof element.props.children === 'string' && element.props.children.startsWith('Your access'))
+    assert.equal(intro.props.children, 'Your access is limited to the project in this invitation. The owner can remove your access at any time.')
   } finally {
     page.close()
   }
