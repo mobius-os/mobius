@@ -14,7 +14,9 @@ import pytest
 
 from app import platform_auto_runner as runner
 from app import platform_auto_update as record
+from app.broadcast import get_system_broadcast
 from app.platform_auto_schedule import AutoUpdateSchedule
+from app.routes import platform as platform_routes
 
 PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "image_digest": None}
 
@@ -740,3 +742,98 @@ def test_with_the_schedule_off_a_half_done_update_keeps_the_dot(world, half_done
   asyncio.run(runner.tick(_Session))
 
   assert record.view()["needs_owner"] is True
+
+
+def _tick_due(monkeypatch) -> None:
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+
+
+def _failing_check(**_):
+  raise runner.platform_update.PlatformUpdateError("fetch_failed")
+
+
+def test_a_failed_check_is_recorded_without_dismissing_the_owners_step(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(
+    state="conflict", installed_release_sha="1" * 40,
+    unfinished_update={"stage": "resolve", "target_sha": "2" * 40},
+  )
+  _stopped_for_owner("needs_help")
+  check = runner.platform_update.check_for_updates
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["last_run"]["outcome"] == "failed"
+  assert record.view()["needs_owner"] is True
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["last_run"]["outcome"] == "skipped_unfinished"
+  assert record.view()["needs_owner"] is True
+
+
+def test_a_failed_check_keeps_a_postponed_restart_owed(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(needs_restart=True)
+  state["preview"] = _preview(available=False)
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart="2" * 40))
+  check = runner.platform_update.check_for_updates
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  assert record.view()["needs_owner"] is True
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["pending"]["stage"] == "restart"
+
+
+def test_a_step_kept_through_a_failed_check_goes_once_the_release_is_installed(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(installed_release_sha="1" * 40)
+  _stopped_for_owner("needs_review")
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: None)
+  state["status"] = _status()
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is False
+  # The line still tells what the last run did.
+  assert record.read_state()["last_run"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("cancelled,lit", [("2" * 40, False), ("3" * 40, True)])
+def test_cancelling_an_update_drops_only_the_step_for_that_release(world, monkeypatch, cancelled, lit):
+  # The agent's merge ran past its limit, then the owner cancelled it. The
+  # schedule is still on, so nothing else would put the dot out.
+  _stopped_for_owner("needs_help")
+
+  async def released():
+    return None
+
+  monkeypatch.setattr(platform_routes.deployment_control, "release_ended_binding", released)
+  monkeypatch.setattr(
+    platform_routes.platform_update, "cancel_unfinished_update",
+    lambda: {"target_sha": cancelled, "stage": "resolve"},
+  )
+
+  asyncio.run(platform_routes.cancel_unfinished_platform_update(None))
+
+  assert record.view()["needs_owner"] is lit
+
+
+def test_the_shell_hears_every_change_of_the_record_including_silent_ones(world):
+  saved = {"schedule": AutoUpdateSchedule(enabled=False), "pending": record.pending_step("restart", "2" * 40)}
+  record.write_state(saved)
+  events = get_system_broadcast().subscribe()
+  try:
+    asyncio.run(runner.tick(_Session))  # turned_off: no notification
+    assert events.get_nowait() == {"type": "platform_auto_update_changed"}
+    record.update_state(lambda _: None)
+    assert events.empty()
+  finally:
+    get_system_broadcast().unsubscribe(events)

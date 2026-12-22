@@ -25,6 +25,7 @@ import {
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
+import UpdateWaitingDot from './UpdateWaitingDot.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
@@ -1383,6 +1384,7 @@ export default function Drawer({
             <button
               className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
+              aria-describedby={updateNeedsOwner ? 'drawer-update-waiting' : undefined}
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
                 resetAppsSurfaceUi({ restoreFocus: false })
@@ -1406,12 +1408,7 @@ export default function Drawer({
               )}
               {updateNeedsOwner && (
                 <span className="drawer__status-slot">
-                  <span
-                    className="drawer__update-dot"
-                    role="img"
-                    aria-label="An automatic update is waiting for you"
-                    title="An automatic update is waiting for you"
-                  />
+                  <UpdateWaitingDot id="drawer-update-waiting" />
                 </span>
               )}
             </button>

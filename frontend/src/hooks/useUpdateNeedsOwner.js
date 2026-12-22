@@ -9,11 +9,11 @@ export const recheckInterval = view => (view?.needs_owner ? RECHECK_WHILE_LIT_MS
 /**
  * Whether the last automatic update left the owner a step to take (Review
  * update, Finish update, a restart, help). The server decides that; the
- * sidebar only marks its Settings row. Settings shares the same cached read.
+ * shell only marks its Settings controls. Settings shares the same cached read.
  *
- * A run's notification nudges this read (see the shell's event handler), and
- * a returning tab re-checks. It polls only while the dot is lit, so the dot
- * goes out soon after the owner finishes the update somewhere else.
+ * The server's change event nudges this read (see the shell's event handler),
+ * and a stream reconnect or a returning tab re-checks. It also polls, only
+ * while the dot is lit, in case a change event was dropped.
  */
 export default function useUpdateNeedsOwner() {
   const query = platformAutoUpdateQueries.current.useQuery({

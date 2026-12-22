@@ -1,6 +1,6 @@
 /**
  * The sidebar's Settings dot follows the server's `needs_owner`. Its read is
- * nudged by update notifications, so it polls only while the dot is lit: that
+ * nudged by the server's change event, so it polls only while the dot is lit: that
  * is what lets the dot go out after the owner finishes the update elsewhere.
  */
 import test from 'node:test'

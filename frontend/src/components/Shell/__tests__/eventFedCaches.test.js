@@ -10,6 +10,7 @@ for (const queryKey of [
   ['theme'], ['models', 'registry'], KEY, ['settings'], ['app-source', '1'],
   ['chat-app-artifacts', 'chat'], ['chat-activity', 'chat'],
   ['projects', 'files', 'project'], ['projects', 'git', 'project'],
+  ['platform', 'auto-update'],
 ]) {
   test(`reconnect refetches missed updates for ${queryKey.join('/')}`, async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
