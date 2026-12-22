@@ -62,6 +62,11 @@ SECRET_PRESETS = ("owner_credentials",)
 # boot, a sealed consumer). A participant other than the owner may answer a
 # question too; the continuation it starts names who answered.
 OWNER_ANSWER = "owner"
+# A guarded GitHub action's approval settled by citing a message the owner
+# typed in their own session (owner_typed_messages), instead of a tap. The
+# answer keeps the cited message's audit record under "owner_message".
+OWNER_MESSAGE_ANSWER = "owner_message"
+OWNER_APPROVERS = (OWNER_ANSWER, OWNER_MESSAGE_ANSWER)
 
 
 class RequestError(ValueError):
@@ -630,6 +635,33 @@ def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRe
   ))
 
 
+# The visible record of an approval the owner gave in a message they typed.
+OWNER_MESSAGE_APPROVED = "Approved in your message"
+
+
+def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
+  """Show the owner, in their chat, that their message approved this exact action.
+
+  A read-only answered block (the compact record, no Submitted foot): the
+  action's platform-written prompt, "Approved in your message" and the cited
+  words. Never blocking and never a card. Appended in the caller's
+  transaction, as `_stage_unanswered_record` is, so the approval and its
+  record commit or roll back together.
+  """
+  from app import transcript_rows
+
+  chat = db.get(models.Chat, row.chat_id)
+  if chat is None:
+    return
+  transcript_rows.append(db, chat, owner_record(
+    block_site(db, row.chat_id), answers=[{
+      "key": row.key, "kind": APPROVAL, "prompt": (row.spec_json or {}).get("prompt") or "",
+      "selected": [OWNER_MESSAGE_APPROVED], "text": f"\u201c{cited['excerpt']}\u201d",
+    }], cid=f"owner-message-approval:{row.id}", reason="owner_message_approval",
+  ))
+  bump_owner_requests_version(db, row.chat_id)
+
+
 def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
   """Change the barring card and the owner projection in one transaction."""
   if chat.pending_question_id == value:
@@ -1010,8 +1042,11 @@ def _settled_report(row: models.OwnerInputRequest) -> dict[str, Any]:
     # which one means yes: it says whether the owner chose one,
     # and `answer.selected` names which.
     **({"option_chosen": bool(
-      row.status == "answered" and row.answered_by == OWNER_ANSWER and answer.get("selected")
+      row.status == "answered" and row.answered_by in OWNER_APPROVERS and answer.get("selected")
     )} if kind == APPROVAL else {}),
+    **({"owner_message": row.answer_json["owner_message"]}
+       if row.status == "answered" and row.answered_by == OWNER_MESSAGE_ANSWER
+       and isinstance(row.answer_json, dict) and row.answer_json.get("owner_message") else {}),
     **({"reason": reason} if reason else {}),
   }
 
@@ -1812,7 +1847,7 @@ def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> 
 
 def stage_answered(
   db: Session, row: models.OwnerInputRequest, answer: dict[str, Any], *,
-  revision: int | None = None,
+  revision: int | None = None, by: str = OWNER_ANSWER,
 ) -> bool:
   """Close one request with the owner's answer, in the caller's transaction.
 
@@ -1821,7 +1856,9 @@ def stage_answered(
   a reword landing after the caller's read is never answered by the older
   answer. False when the row moved (the caller refuses or skips). ``answer``
   is never a secret value: option ids and typed text, Restart now, a ready
-  boot's outcome, or a sealed consumer's fixed outcome.
+  boot's outcome, or a sealed consumer's fixed outcome. ``by`` is who
+  settled it: the owner's tap, or (only for a guarded GitHub action) the
+  owner's own cited message (OWNER_MESSAGE_ANSWER).
   """
   now = now_naive_utc()
   query = db.query(models.OwnerInputRequest).filter(
@@ -1833,7 +1870,7 @@ def stage_answered(
     models.OwnerInputRequest.status: "answered",
     models.OwnerInputRequest.answer_json: answer,
     models.OwnerInputRequest.answered_revision: models.OwnerInputRequest.revision,
-    models.OwnerInputRequest.answered_by: OWNER_ANSWER,
+    models.OwnerInputRequest.answered_by: by,
     models.OwnerInputRequest.answered_at: now,
     models.OwnerInputRequest.updated_at: now,
   }, synchronize_session=False)

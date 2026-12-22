@@ -99,6 +99,13 @@ test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () =
   assert.doesNotMatch(drawerCss, /date-toggle::after/)
 })
 
+test('a date heading chevron turns with the group it opens and collapses', () => {
+  const jsx = readFileSync(new URL('../../Drawer/Drawer.jsx', import.meta.url), 'utf8')
+  assert.match(jsx, /className="drawer__date-toggle"\s+aria-expanded=\{!item\.collapsed\}/)
+  assert.match(jsx, /className="drawer__date-chevron"/)
+  assert.match(ruleBody(drawerCss, '.drawer__date-toggle[aria-expanded="true"] .drawer__date-chevron'), /transform: rotate\(180deg\);/)
+})
+
 test('Updates small actions are 44px tall on touch and note buttons never touch', () => {
   const css = readFileSync(new URL('../../SettingsView/PlatformUpdates.css', import.meta.url), 'utf8')
   const at = css.indexOf('@media (pointer: coarse)')
