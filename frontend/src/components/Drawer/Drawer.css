@@ -273,7 +273,8 @@
 /* A Recents date heading (Today, Yesterday, ...) is one windowed list entry,
    exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below.
    The whole row is the button that collapses or opens the group; its chevron
-   is the Apps "Show less" one (same size, colour and turn). */
+   points down when collapsed and turns up when open, as in Settings and the
+   Apps strip, and follows aria-expanded so it cannot disagree with it. */
 .drawer__label.drawer__date-label {
   box-sizing: border-box;
   height: 40px;
@@ -304,17 +305,19 @@
   align-items: center;
   gap: 4px;
 }
-.drawer__date-toggle .drawer__apps-card-chevron {
+.drawer__date-chevron {
   flex: none;
   color: var(--muted);
+  transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1);
 }
+.drawer__date-toggle[aria-expanded="true"] .drawer__date-chevron { transform: rotate(180deg); }
 .drawer__date-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 @media (hover: hover) and (pointer: fine) {
   .drawer__date-toggle:hover,
-  .drawer__date-toggle:hover .drawer__apps-card-chevron { color: var(--text); }
+  .drawer__date-toggle:hover .drawer__date-chevron { color: var(--text); }
 }
 
 .drawer__label .drawer__label-count {
@@ -1150,7 +1153,8 @@
   .drawer-overlay { transition: none; }
   .drawer-close-shield { animation: none; }
   .drawer__item-action-menu { animation: none; }
-  .drawer__item { transition: none; }
+  .drawer__item,
+  .drawer__date-chevron { transition: none; }
 }
 
 /* ── Settings warning dot ──────────────────────────── */
