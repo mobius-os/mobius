@@ -1181,6 +1181,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   padding: 0;
 }
 .project-artifacts__list { width: 100%; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.project-artifacts__list--rows { grid-template-columns: minmax(0, 1fr); }
 .project-artifacts__row {
   width: 100%;
   display: grid;
@@ -1301,14 +1302,16 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__card--row .project-artifacts__copy { gap: 3px; }
 .project-artifacts__card--row .project-artifacts__copy strong { font-size: 14px; }
 .project-artifacts__card--row .project-artifacts__copy small { font-size: 12px; }
+.project-artifacts__card--row .project-artifacts__qualifier { white-space: normal; overflow-wrap: anywhere; }
 .project-artifacts__state--error { color: var(--danger-text); }
 .project-artifacts__state--stale { color: var(--warning-text); }
 .project-artifacts__state--ready { color: var(--green-text); }
 .project-artifacts__menu { position: relative; flex: none; }
 .project-artifacts__menu > .project-artifacts__action { width: 44px; }
-.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; }
+.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; overflow-y: auto; }
+.project-artifacts__menu .project-artifacts__menu-list--up { top: auto; bottom: calc(100% + 2px); }
 .project-artifacts__menu .m-menu__row { width: 100%; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
-.project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger); }
+.project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger-text); }
 .project-artifacts__menu .m-menu__row:disabled { opacity: .45; cursor: default; }
 /* ── Status pill ────────────────────────────────────────────────────────────── */
 .artifact-pill {

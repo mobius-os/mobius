@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, EditPencil as Pencil } from '@openai/apps-sdk-ui/components/Icon'
 import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
@@ -12,12 +12,14 @@ import {
   artifactTypeName,
   isBuilding,
   normalizeArtifacts,
+  resultQualifiers,
 } from '../../lib/projectArtifacts.js'
 import { dropBuildLogsOfBuilding, settleBuildLog } from '../../lib/projectArtifactViews.js'
 import AppIcon from '../AppIcon.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'
+import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
@@ -56,6 +58,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
   const [logs, setLogs] = useState({})
   const artifactsQuery = useQuery(projectArtifactsQuery(projectId))
   const artifacts = artifactsQuery.data || []
+  const qualifiers = resultQualifiers(artifacts)
 
   // A build this view watched finish earns "PDF ready · Open" until the result
   // is opened or built again. Builds started by a save or an agent count too.
@@ -113,8 +116,8 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
   }
 
   // Removes the result and its built output; its source files stay.
-  async function remove(artifact, name) {
-    if (busyId || !(await confirmDialog({ title: `Delete the artifact “${name}”?`, message: 'Its built output and anything saved in it are removed. Its source files stay, so you can build it again.', confirmLabel: 'Delete', tone: 'danger' }))) return
+  async function remove(artifact, called) {
+    if (busyId || !(await confirmDialog({ title: `Delete the artifact ${called}?`, message: 'Its built output and anything saved in it are removed. Its source files stay, so you can build it again.', confirmLabel: 'Delete', tone: 'danger' }))) return
     setBusyId(artifact.id); setError('')
     try {
       const response = await api.projects.deleteArtifact(projectId, artifact.id)
@@ -144,35 +147,39 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       ) : artifacts.length === 0 ? (
         !linkedApp && <p className="projects-empty project-artifacts__empty">Build a supported file from its actions, or ask a project chat to create something.</p>
       ) : (
-        <div className="project-artifacts__list">
+        <div className={`project-artifacts__list${compact ? ' project-artifacts__list--rows' : ''}`}>
           {artifacts.map(artifact => {
             const building = isBuilding(artifact) || busyId === artifact.id
             const justBuilt = readyIds.has(artifact.id)
               || (watchingIds.has(artifact.id) && !building && artifact.status === 'ok')
             const pill = artifactStatusPill(artifact, { building, justBuilt })
             const name = artifact.name || artifact.id
+            // Everything that acts on a result says which one, where a name is shared.
+            const qualifier = qualifiers.get(artifact.id)
+            const fullName = qualifier ? `${name} (${qualifier})` : name
             const typeName = artifactTypeName(artifact)
             const detail = [typeName === name ? '' : typeName, artifact.source].filter(Boolean).join(' · ')
             const verb = artifact.has_output ? 'Rebuild' : 'Build'
             const actions = [
-              onEditSource && artifact.source && !artifact.source_missing && { id: 'edit', label: 'Edit source', text: 'Edit', name: `Edit source of ${name}`, Icon: Pencil, onClick: () => onEditSource(artifact.source) },
-              canBuild && { id: 'build', label: building ? 'Building…' : verb, name: `${verb} ${name}`, Icon: RefreshCw, busy: building, disabled: building || artifact.source_missing, onClick: () => void build(artifact) },
-              (artifact.status === 'error' || logs[artifact.id]) && { id: 'log', label: logs[artifact.id] ? 'Hide build log' : 'Build log', Icon: ScrollText, expanded: !!logs[artifact.id], onClick: () => void toggleLog(artifact) },
-              canBuild && { id: 'delete', label: 'Delete', text: '', name: `Delete ${name}`, Icon: Trash2, danger: true, disabled: building, onClick: () => void remove(artifact, name) },
+              onEditSource && artifact.source && !artifact.source_missing && { id: 'edit', label: 'Edit source', text: 'Edit', name: `Edit source of ${fullName}`, Icon: Pencil, onClick: () => onEditSource(artifact.source) },
+              canBuild && { id: 'build', label: building ? 'Building…' : verb, name: `${verb} ${fullName}`, Icon: RefreshCw, busy: building, disabled: building || artifact.source_missing, onClick: () => void build(artifact) },
+              (artifact.status === 'error' || logs[artifact.id]) && { id: 'log', label: logs[artifact.id] ? 'Hide build log' : 'Build log', name: qualifier && `Build log of ${fullName}`, Icon: ScrollText, expanded: !!logs[artifact.id], onClick: () => void toggleLog(artifact) },
+              canBuild && { id: 'delete', label: 'Delete', text: '', name: `Delete ${fullName}`, Icon: Trash2, danger: true, disabled: building, onClick: () => void remove(artifact, `“${name}”${qualifier ? ` (${qualifier})` : ''}`) },
             ].filter(Boolean)
             // A phone reads the list as rows: what it is, its state, and one
             // menu for what can be done with it.
             if (compact) return (
               <div key={artifact.id} className="project-artifacts__card project-artifacts__card--row">
                 <div className="project-artifacts__meta">
-                  <button type="button" className="project-artifacts__main" aria-label={`Open ${name}`} onClick={() => openResult(artifact.id)}>
+                  <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
                     <ArtifactIdentityIcon artifact={artifact} size={40} />
                     <span className="project-artifacts__copy">
                       <strong>{name}</strong>
+                      {qualifier && <small className="project-artifacts__qualifier">{qualifier}</small>}
                       <small>{typeName !== name && pill.variant !== 'ready' && `${typeName} · `}<span className={`project-artifacts__state--${pill.variant}`}>{pill.label}</span></small>
                     </span>
                   </button>
-                  {actions.length > 0 && <ArtifactMenu name={name} actions={actions} />}
+                  {actions.length > 0 && <ArtifactMenu name={fullName} actions={actions} />}
                 </div>
                 {logs[artifact.id] && <BuildLog log={logs[artifact.id]} />}
               </div>
@@ -183,7 +190,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
                   <ResultThumbnail projectId={projectId} artifact={artifact} />
                 </button>
                 <div className="project-artifacts__meta">
-                  <button type="button" className="project-artifacts__main" aria-label={`Open ${name}`} onClick={() => openResult(artifact.id)}>
+                  <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
                     <span className="project-artifacts__copy">
                       <strong>{name}</strong>
                       {detail && <small>{detail}</small>}
@@ -215,17 +222,41 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
   )
 }
 
+// Between a menu and its button, and between it and the edge of the list.
+const MENU_GAP = 6
+
+function scrollArea(node) {
+  for (let area = node.parentElement; area; area = area.parentElement) {
+    if (/auto|scroll/.test(getComputedStyle(area).overflowY)) return area
+  }
+  return document.documentElement
+}
+
 // A phone row's one menu: the same actions a card shows as buttons.
 function ArtifactMenu({ name, actions }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
   const close = useCallback(() => setOpen(false), [])
   usePopoverDismiss(open, rootRef, close)
+  const { menuRef, onKeyDown } = useMenuKeys(open, close)
+  // Below its button, or above it where the list's visible part has more room
+  // there; never taller than that room.
+  useLayoutEffect(() => {
+    if (!open) return
+    const menu = menuRef.current
+    const area = scrollArea(rootRef.current).getBoundingClientRect()
+    const button = rootRef.current.getBoundingClientRect()
+    const below = area.bottom - button.bottom - MENU_GAP
+    const above = button.top - area.top - MENU_GAP
+    const up = menu.offsetHeight > below && above > below
+    menu.classList.toggle('project-artifacts__menu-list--up', up)
+    menu.style.maxHeight = `${up ? above : below}px`
+  }, [open, menuRef])
   return (
     <div className="project-artifacts__menu" ref={rootRef}>
       <button type="button" className="project-artifacts__action" aria-label={`Actions for ${name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Ellipsis size={18} aria-hidden="true" /></button>
       {open && (
-        <div className="m-menu" role="menu" aria-label={`Actions for ${name}`}>
+        <div ref={menuRef} className="m-menu" role="menu" aria-label={`Actions for ${name}`} onKeyDown={onKeyDown}>
           {actions.map(({ id, label, Icon, danger, disabled, onClick }) => (
             <button key={id} type="button" className={`m-menu__row${danger ? ' project-menu__danger' : ''}`} role="menuitem" disabled={disabled} onClick={() => { close(); onClick() }}>
               <Icon width={16} height={16} aria-hidden="true" /> {label}
