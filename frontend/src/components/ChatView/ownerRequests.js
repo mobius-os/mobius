@@ -84,6 +84,24 @@ export function approvingOption(request) {
   return options.length === 2 && yes.length === 1 ? yes[0] : null
 }
 
+/**
+ * A request's prompt with each pull request it names in full (owner/repo#12,
+ * which the platform links) as that link, and the links left to list below it.
+ * A prompt with code or links of its own is left as written.
+ */
+export function linkedPrompt({ prompt = '', links = [] }) {
+  if (/[`[]/.test(prompt)) return { prompt, links }
+  let text = prompt
+  const left = links.filter(({ url }) => {
+    const [, repo, number] = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(url) || []
+    if (!repo) return true
+    const before = text
+    text = text.replace(new RegExp(`(^|[^\\w./-])(${repo.replaceAll('.', '\\.')}#${number})(?!\\d)`, 'i'), (_, lead, name) => `${lead}[${name}](${url})`)
+    return text === before
+  })
+  return { prompt: text, links: left }
+}
+
 /** The entries drawn together as the approvals checklist: every approval a
  * tick can answer, once there are at least two. One alone is an ordinary
  * entry. */

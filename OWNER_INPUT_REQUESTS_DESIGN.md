@@ -316,7 +316,11 @@ nudge counts only requests that are not muted.
   (`owner/repo#number`), then the agent's `links` (https, or a `/shell/`
   page).
   `request_links` derives these when the entry is served, so requests asked
-  before links existed have them too. Records keep them.
+  before links existed have them too. Records keep them. A
+  pull request the prompt names in full is linked in the prompt itself
+  (`linkedPrompt`), so only the other links take a line of their own; in a
+  checklist row the title therefore stands beside its tick, which it names,
+  never inside the control.
 - **Pick or type.** On an approval, a restart and a one-choice question the
   answer is one picked option or the owner's reply (typed text and files),
   never both: typing or attaching clears the pick, and a pick sets a reply

@@ -19,8 +19,8 @@ import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
-  initialOwnerRequestsLocal, isApproved, isEditable, isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart,
-  shownOptionLabel, takesFiles,
+  initialOwnerRequestsLocal, isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsReducer, ownerRequestsView, rescuedDrafts,
+  sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -617,7 +617,7 @@ const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
 
 /**
  * One approval as a checklist row: a tick that chooses its approving option,
- * what it is about, its links, and Details, which opens the rest of the
+ * what it is about, how much it changes, and Details, which opens the rest of the
  * ordinary entry under the row (every option, the owner's own reply) and shows
  * a long context whole where it stands. The row's own top is held through it.
  */
@@ -629,13 +629,15 @@ export function checklistEntry(props) {
   const on = isApproved(entry)
   const option = approvingOption(request)
   const yes = shownOptionLabel(option.label).label
+  const { prompt, links } = linkedPrompt(request)
   const means = [PLAIN_YES.test(yes) ? '' : yes, option.description].filter(Boolean).join('. ')
   return (
     <>
       <div id={textId}>
         {optionRow({
           rowClass: 'owner-requests__opt',
-          label: request.prompt,
+          title: <StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} />,
+          titleId: `${textId}-title`,
           tag: checklistNote(entry),
           description: means && `Approving means: ${means}`,
           descriptionId: `${textId}-means`,
@@ -651,9 +653,9 @@ export function checklistEntry(props) {
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
         {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
-        {requestChanges(request)}
         <div className="owner-requests__check-foot">
-          {requestLinks(request, onInternalNav)}
+          {requestChanges(request)}
+          {requestLinks(links, onInternalNav)}
           <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}
             aria-describedby={textId}
             onClick={event => {
@@ -683,13 +685,13 @@ function requestChanges({ changes }) {
   )
 }
 
-/** The pages a request is about (its pull request first of all), to open
- * before answering. Never part of a choice's control. */
-function requestLinks(request, onInternalNav) {
-  if (!request.links?.length) return null
+/** The pages a request is about that its prompt does not already link
+ * (linkedPrompt), to open before answering. Never part of a choice's control. */
+function requestLinks(links, onInternalNav) {
+  if (!links.length) return null
   return (
     <div className="owner-requests__links">
-      {request.links.map(link => (
+      {links.map(link => (
         <a key={link.url} href={link.url} title={link.url} target="_blank" rel="noopener noreferrer"
           onClick={event => openInternalLink(event, link.url, onInternalNav)}>
           {link.label}<ArrowUpRight width={13} height={13} aria-hidden="true" />
@@ -700,13 +702,13 @@ function requestLinks(request, onInternalNav) {
 }
 
 // `nested`: the open details of a checklist row, which already shows the
-// prompt, the context and the links. The row's prompt is a control's label, so
-// a link written in it is reachable only here.
+// prompt, the context and the links.
 export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
 }) {
   const { request, state, answer, files } = entry
+  const { prompt, links } = linkedPrompt(request)
   const editable = isEditable(state)
   // A draft for an older revision keeps its text; its picks answered other options.
   const picked = state === UPDATED ? [] : (answer?.selected || [])
@@ -727,10 +729,10 @@ export function answerEntry({
   return (
     <>
       {!nested && entryHead(entry)}
-      {(!nested || request.prompt?.includes('://')) && <div className="qcard__text" id={nested ? undefined : textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
+      {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
       {!nested && requestChanges(request)}
-      {!nested && requestLinks(request, onInternalNav)}
+      {!nested && requestLinks(links, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
           and shown in the record too, so the entry keeps its height. The
           checkboxes' own role already tells assistive technology. */}

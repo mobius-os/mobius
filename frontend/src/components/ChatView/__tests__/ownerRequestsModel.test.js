@@ -4,7 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
   closedAwaitingRecord, traceRequests, withoutRecorded,
-  approvalChecklist, approvingOption, canTick, checklistNote,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -436,4 +436,19 @@ test('Select all leaves a decline or a reply alone, and an old tick never covers
   const reordered = { ...one, revision: 2, options: [{ id: '0', label: 'Not now' }, { id: '1', label: 'Merge it' }] }
   assert.equal(canTick(view([reordered, two], local).entries[0]), false, 'a decline of the older wording never turns into a yes')
   assert.equal(canTick(view([one, two], run([])).entries[0]), true)
+})
+
+test('a pull request the prompt names is linked in it, and every other link is left to list', () => {
+  const pull = (repo, number) => ({ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` })
+  const doc = { label: 'The plan', url: 'https://example.com/plan' }
+  assert.deepEqual(linkedPrompt({ prompt: 'Squash and merge acme/notes.app#12', links: [pull('acme/notes.app', 12), doc] }),
+    { prompt: 'Squash and merge [acme/notes.app#12](https://github.com/acme/notes.app/pull/12)', links: [doc] })
+  assert.deepEqual(linkedPrompt({ prompt: 'Close acme/notes#123?', links: [pull('acme/notes', 12)] }).links, [pull('acme/notes', 12)], 'never part of a longer number')
+  assert.deepEqual(linkedPrompt({ prompt: 'Merge Acme/Notes#1 and acme/notes#2', links: [pull('acme/notes', 1), pull('acme/notes', 2)] }).links, [])
+  // A label never decides where a title leads: only the address does.
+  const posing = { label: 'acme/notes#12', url: 'https://example.com/acme/notes/pull/12' }
+  assert.deepEqual(linkedPrompt({ prompt: 'Merge acme/notes#12', links: [posing] }), { prompt: 'Merge acme/notes#12', links: [posing] })
+  const code = { prompt: 'Run `gh pr merge acme/notes#12`?', links: [pull('acme/notes', 12)] }
+  assert.deepEqual(linkedPrompt(code), code)
+  assert.deepEqual(linkedPrompt({}), { prompt: '', links: [] })
 })

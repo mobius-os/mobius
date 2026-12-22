@@ -307,11 +307,28 @@
 .qcard.owner-requests .owner-requests__entry--check + .qcard__q:not(.owner-requests__entry--check) {
   margin-top: 22px;
 }
-/* The tick row alone; the options in its details keep the list's own spacing. */
+/* The tick row alone; the options in its details keep the list's own spacing.
+   The title stands beside its tick, on one line with a note after it. */
 .owner-requests__entry--check > :first-child > .owner-requests__opt {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
   min-height: 0;
   padding: 11px 0 2px;
   overflow-wrap: anywhere;
+}
+.owner-requests__entry--check > :first-child > .owner-requests__opt > .qcard__opt-desc {
+  grid-column: 1 / -1;
+}
+.owner-requests__entry--check > :first-child .qcard__opt-label :is(.md-blocks, .md-paragraph:only-child) {
+  display: inline;
+}
+/* A link in a title is part of the title, told apart by its underline. */
+.qcard.owner-requests:not(.qcard--request-look) :is(.qcard__text, .qcard__opt-label) a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
 }
 .owner-requests__check-body {
   padding: 0 0 4px 32px; /* tick + gap */
@@ -325,10 +342,14 @@
 }
 .owner-requests__check-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 0 12px;
 }
-/* With no link before it, its label starts at the row's text. */
+.qcard.owner-requests .owner-requests__check-foot > .owner-requests__changes {
+  margin: 0;
+}
+/* With nothing before it, its label starts at the row's text. */
 .qcard.owner-requests .owner-requests__check-foot > .owner-requests__check-details:first-child {
   margin-left: -8px;
 }
