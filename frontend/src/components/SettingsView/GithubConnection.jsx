@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
-import GithubStandingGrant from './LazyGithubStandingGrant.jsx'
 import {
   cancelGithubSignIn,
   disconnectGithub,
@@ -207,7 +206,6 @@ export default function GithubConnection({ active = true, focusRef, attention = 
         <div className="settings-actions">
           <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Get sign-in code</button>
         </div>
-        <GithubStandingGrant connected={false} />
         {note}
       </div>
     ) : <p className="settings-item-panel__text">GitHub sign-in is not configured for this Möbius instance.</p>
@@ -242,7 +240,6 @@ export default function GithubConnection({ active = true, focusRef, attention = 
             {button('Cancel', () => setRemovePrivateOpen(false))}
           </div>
         </div> : null}
-        <GithubStandingGrant />
         {note}
       </div>
     )

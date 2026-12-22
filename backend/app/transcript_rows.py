@@ -5,9 +5,10 @@ Each saved transcript item is a ``chat_messages`` row keyed by
 lookup hints, never keys. Every write goes through a ``chat_writer`` domain
 command, which calls the mutation functions below inside its transaction and
 leaves commit/rollback to that command. The one sanctioned direct append is
-``owner_input_requests._stage_unanswered_record``: it runs in the caller's
+``owner_input_requests._stage_unanswered_record`` (and its sibling
+``stage_owner_message_record``): it runs in the caller's
 request-closure/claim-release transaction, so the closed status and its
-unanswered history row commit or roll back together. Sending that append to
+history row commit or roll back together. Sending that append to
 the separate writer actor after commit could leave either half missing.
 A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
 ``updated_at`` in the same transaction.

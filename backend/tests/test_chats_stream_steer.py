@@ -263,6 +263,8 @@ def test_steers_into_live_codex_turn_when_flag_on(
       "ts": _read_messages(chat.id)[-1]["ts"],
       "cid": cid_of(_read_messages(chat.id)[-1]),
       "content": "actually use blue",
+      # The owner typed it: the writer's provenance stamp travels with the row.
+      "_owner_typed": _read_messages(chat.id)[-1]["_owner_typed"],
       "steered": True,
     }
   ]
@@ -1674,6 +1676,8 @@ def test_claude_steer_cut_event_is_published_at_the_seal_not_at_http_arrival(
     "ts": steered_row["ts"],
     "cid": cid_of(steered_row),
     "content": "Q2",
+    # The owner typed it: the writer's provenance stamp travels with the row.
+    "_owner_typed": steered_row["_owner_typed"],
     "steered": True,
   }]
   assert steered_row["steered"] is True
