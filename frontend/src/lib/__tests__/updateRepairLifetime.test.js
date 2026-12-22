@@ -45,7 +45,7 @@ function mountFailedUpdate(t) {
   }
   const view = renderHook(() => PlatformUpdatesView({ update, onOpenChat: id => opened.push(id) }))
   const fail = () => { update.error = 'The update could not be applied.'; view.rerender() }
-  const picker = () => findNode(view.result.current, node => typeof node.props?.onChoice === 'function')
+  const picker = () => findNode(view.result.current, node => typeof node.props?.onChoose === 'function')
   t.after(() => {
     view.unmount()
     for (const [name, descriptor] of previous) {
@@ -61,7 +61,7 @@ const AGENT = { provider: 'claude', model: 'test-model' }
 
 async function askWithHeldCreate({ view, requests, picker }) {
   const asking = click(view, 'Ask Möbius')
-  picker().props.onChoice(AGENT)
+  picker().props.onChoose(AGENT)
   await until(() => requests.length === 1)
   return { asking } // wrapped: returning the bare promise would wait for it
 }
@@ -114,7 +114,7 @@ test('the agent picker closes with the error it was opened for and starts nothin
   const open = picker()
   click(view, 'Restart')
   assert.ok(!picker(), 'no picker stays open for a cleared error')
-  open.props.onChoice(AGENT)
+  open.props.onChoose(AGENT)
   await asking
   await tick()
   assert.equal(requests.length, 0)

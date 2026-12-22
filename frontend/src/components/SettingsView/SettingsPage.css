@@ -369,9 +369,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   justify-items: start;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 40%, var(--border));
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 8%, transparent);
 }
 .settings-github__panel .settings-google__locked { margin-bottom: 12px; }
 .settings-github__panel a.settings__btn { gap: 6px; text-decoration: none; }
@@ -407,9 +407,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   color: var(--green-text, var(--green));
 }
 .settings-badge--warning {
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent);
   color: var(--warning-text, var(--warning));
 }
+/* The dot is a marker, so it takes the fill amber, not the darker label. */
+.settings-badge--warning::before { background: var(--warning-fill, var(--warning)); }
 .settings-badge--danger {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger-text, var(--danger));

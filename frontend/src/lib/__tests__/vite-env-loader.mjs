@@ -32,6 +32,7 @@ const REACT_SHIMMED_MODULES = [
   '/components/SettingsView/GithubConnection.jsx',
   '/components/SettingsView/GithubStandingGrant.jsx',
   '/components/SettingsView/useSettingsFocus.js',
+  '/components/SettingsView/useWallet.js',
   '/components/SettingsView/useUpdateAgentChoice.jsx',
   '/components/Shell/useAppIntentNavigation.js',
   '/components/Shell/useShellUpdateController.js',

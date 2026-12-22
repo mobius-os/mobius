@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
+import { usePaneViewerTurn } from '../ui/PaneHost.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { apiUrl, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
@@ -40,6 +41,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
   // Index into the attached-image gallery currently shown full-screen.
   const [lightboxIndex, setLightboxIndex] = useState(null)
   const historyDismiss = useHistoryDismiss(() => setLightboxIndex(null))
+  const claimViewer = usePaneViewerTurn()
   const hasRestoredImage = files?.some(file => (
     file.mime_type?.startsWith('image/') && !file.objectUrl
   ))
@@ -123,6 +125,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
                 // restores this button/text-entry context when it closes.
                 onPointerDown={(e) => e.preventDefault()}
                 onClick={() => {
+                  claimViewer()
                   historyDismiss.open()
                   setLightboxIndex(galleryIndex)
                 }}
