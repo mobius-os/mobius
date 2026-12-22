@@ -272,7 +272,8 @@ export default function EarningsPanel({
               {quote && !received
                 ? 'This money is set aside, but Stripe hasn’t said what your bank would receive, so it can’t be confirmed. Nothing was sent. Cancel to put it back in your earnings.'
                 : quote
-                ? 'Nothing is sent until you confirm. This money is set aside for 30 minutes, then goes back to your earnings. If the exchange rate changes first, you’ll see the new amounts to check.'
+                ? `Nothing is sent until you confirm. This money is set aside for 30 minutes, then goes back to your earnings. If the exchange rate changes first, you’ll see the new amounts to check.${
+                  quote.fee_minor > 0 ? ` If your bank sends the money back later, Stripe keeps its ${money(quote.fee_minor, currency)} fee and the rest returns to your earnings.` : ''}`
                 : 'This money is set aside, but Stripe’s fee could not be loaded. Nothing was sent. Try again, or cancel to put it back in your earnings.'}
             </p>
             <div className="settings-actions">
@@ -358,7 +359,10 @@ export default function EarningsPanel({
               <span className="settings-item__sub settings-item__sub--wrap">
                 {[new Date(row.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }),
                   ['pending', 'sent'].includes(row.status)
-                    && receivedMoney(row.receive_amount_minor, row.receive_currency)].filter(Boolean).join(' · ')}
+                    && receivedMoney(row.receive_amount_minor, row.receive_currency),
+                  // Stripe keeps its fee of money that left and came back.
+                  row.status === 'returned' && row.fee_minor > 0
+                    && `${money(row.amount_minor - row.fee_minor, currency)} back in your earnings`].filter(Boolean).join(' · ')}
               </span>
             </span>
             <span className="settings-item__value">{money(row.amount_minor, currency)}</span>

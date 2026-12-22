@@ -108,7 +108,8 @@ const QUOTE = { payout_id: 'w-1', send_minor: 15_000, fee_minor: 2_000, quote_ve
 test('a quote shows the fee and what arrives, with only confirm and cancel', () => {
   const html = render({ ...READY, withdraw_available: false, quote: QUOTE,
     withdraw_unavailable_reason: 'confirm or cancel the withdrawal you were quoted first' })
-  for (const words of ['\\$170<', '−\\$20<', '341\\.23 BAM', 'Nothing is sent until you confirm']) {
+  for (const words of ['\\$170<', '−\\$20<', '341\\.23 BAM', 'Nothing is sent until you confirm',
+    'If your bank sends the money back later, Stripe keeps its \\$20 fee']) {
     assert.match(html, new RegExp(words))
   }
   assert.match(html, /<button(?![^>]*disabled)[^>]*>Confirm withdrawal</)
@@ -137,10 +138,12 @@ test('a quote whose fee could not be loaded can be tried again or cancelled, nev
 })
 
 test('recent withdrawals say where each one stands', () => {
-  const row = (status, i) => ({ id: `w-${i}`, status, amount_minor: 17_000, created_at: '2026-12-20T10:00:00Z',
+  const row = (status, i) => ({ id: `w-${i}`, status, amount_minor: 17_000, fee_minor: 2_000, created_at: '2026-12-20T10:00:00Z',
     receive_amount_minor: 34_123, receive_currency: 'bam' })
   const html = render({ ...READY, withdrawals: ['quoted', 'returned', 'needs_review', 'canceled', 'sent'].map(row) })
   assert.match(html, /Withdrawal · Returned by your bank/)
+  // Only a returned one names what came back, without the fee Stripe kept.
+  assert.equal(html.split('$150 back in your earnings').length, 2)
   assert.match(html, /Withdrawal · Being checked by Möbius/)
   // The open quote is asked about above, and only the newest three are listed.
   assert.doesNotMatch(html, /Waiting for you|Withdrawal · Sent/)

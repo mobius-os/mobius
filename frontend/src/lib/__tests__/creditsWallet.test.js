@@ -491,7 +491,7 @@ test('payout outcomes say where the money went or that it is safe', () => {
   assert.deepEqual(payoutOutcome('cancel', { ...answer, status: 'canceled' }, 'gbp'),
     { provisional: false, text: 'Withdrawal cancelled. The money is back in your earnings.' })
   assert.match(payoutOutcome('confirm', { ...answer, status: 'canceled' }, 'gbp').text, /was not sent/)
-  assert.match(payoutOutcome('confirm', { ...answer, status: 'returned' }, 'gbp').text, /bank returned/)
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'returned' }, 'gbp').text, /bank returned.*less Stripe’s fee/)
 })
 
 test('a quote sends nothing: a first one shows itself, and a replacement asks again', () => {

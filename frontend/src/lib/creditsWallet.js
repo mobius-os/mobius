@@ -328,7 +328,7 @@ export function payoutOutcome(action, result, currency) {
         ? 'Withdrawal cancelled. The money is back in your earnings.'
         : 'This withdrawal was not sent. The money is back in your earnings.' }
     case 'returned':
-      return { provisional: false, text: 'Your bank returned this withdrawal. The money is back in your earnings.' }
+      return { provisional: false, text: 'Your bank returned this withdrawal. The money is back in your earnings, less Stripe’s fee.' }
     default:
       return payoutUncertain(action)
   }
