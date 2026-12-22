@@ -37,6 +37,7 @@ from app.community_publish import (
   new_publication_journal,
   public_store_listing,
   store_listing_review,
+  read_accepted_tree,
   read_public_snapshot,
   public_store_asset,
   read_public_store_asset_bytes,
@@ -299,6 +300,37 @@ def _merge_publication_state(
   return container
 
 
+async def _add_accepted_trees(payload: Any, db: Session) -> None:
+  """Say which source tree each live publication's local app holds now.
+
+  The Store compares it with the listed release's tree to tell whether there
+  is anything new to publish. A row without one could not be compared.
+  """
+  items = payload.get("items") if isinstance(payload, dict) else payload
+  rows: dict[int, dict[str, Any]] = {}
+  for item in items if isinstance(items, list) else []:
+    if not isinstance(item, dict) or item.get("status") != "live":
+      continue
+    match = re.match(r"app:(\d{1,15}):", str(item.get("local_app_id") or ""))
+    if match:
+      rows[int(match.group(1))] = item
+  if not rows:
+    return
+  apps = [
+    app for app in db.query(models.App).filter(
+      models.App.id.in_(rows), models.App.deleted_at.is_(None),
+    )
+    if _local_app_id(app) == rows[app.id]["local_app_id"]
+  ]
+  db.close()  # Release the pooled connection before reading repositories.
+  trees = await asyncio.gather(*(
+    asyncio.to_thread(read_accepted_tree, app) for app in apps
+  ))
+  for app, tree in zip(apps, trees):
+    if tree:
+      rows[app.id]["accepted_tree_sha"] = tree
+
+
 def _publication_timestamp(value: Any) -> float | None:
   try:
     parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -516,6 +548,7 @@ async def list_community_apps(
 async def list_community_publications(
   limit: int = Query(default=100, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
+  db: Session = Depends(get_db),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   """Return the current identity's durable publication lifecycle records."""
@@ -546,9 +579,9 @@ async def list_community_publications(
       200,
       exc.headers or {},
     )
-  return _response(
-    _merge_publication_state(payload, local_items), status, headers,
-  )
+  merged = _merge_publication_state(payload, local_items)
+  await _add_accepted_trees(merged, db)
+  return _response(merged, status, headers)
 
 
 @router.get("/editorial/spotlight")

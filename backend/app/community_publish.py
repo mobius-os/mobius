@@ -1352,3 +1352,20 @@ def read_accepted_commit(app: models.App) -> str | None:
     return _accepted_commit(app, repo)
   except CommunityPublicationError:
     return None
+
+
+def read_accepted_tree(app: models.App) -> str | None:
+  """The Git tree of the app's accepted revision, or None when unreadable.
+
+  Publishing sends this whole tree or refuses, so a published release with
+  the same tree already holds exactly this source. Versions cannot say that:
+  source may change without a version bump.
+  """
+  repo = Path(app.source_dir)
+  if not repo.is_dir() or not app_git.is_repo(repo):
+    return None
+  try:
+    commit = _accepted_commit(app, repo)
+    return str(_git(repo, "rev-parse", f"{commit}^{{tree}}"))
+  except (CommunityPublicationError, subprocess.TimeoutExpired):
+    return None
