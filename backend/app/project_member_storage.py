@@ -6,11 +6,14 @@ owner and her agents are held to neither:
 
 - ``MEMBER_DISK_RESERVE_BYTES``: nothing a member adds may leave the data
   volume with less than this free above its critical line, where every new
-  agent turn of the owner's waits (``resource_pressure``; ``reserved``). What a write needs is held
-  from admission until it has landed, together with every other member write
-  still landing, in any project, so concurrent writes cannot each pass on the
-  same free space. A shared project's builds are held to the reserve too
-  (``project_builders``): a member may have written what they build.
+  agent turn of the owner's waits (``resource_pressure``; ``reserved``). A
+  change that only removes files first keeps what it removes, so it may take
+  from the reserve, never past the critical line itself. What a write needs
+  is held from admission until it has landed, together with every other
+  member write still landing, in any project, so concurrent writes cannot
+  each pass on the same free space. A shared project's builds are held to the
+  reserve too (``project_builders``): a member may have written what they
+  build.
 - ``MEMBER_PROJECT_MAX_BYTES``: what members have added to one project.
 - ``MEMBER_VERSIONS_MAX_BYTES``: the versions members' changes have kept
   outside one project while the store may still hold them
@@ -30,13 +33,20 @@ charged before it lands and what it frees is given back once it has. A
 change that fails part way keeps the charge on every file it left changed,
 so no member's bytes go uncounted.
 
-Every version a member's change keeps outside the project
-(``project_versions``: each one it writes, the file it replaces or removes,
-and a version they hand the server to keep) is counted on its own, by when it
-was kept, until the store may sweep it: rewriting one file over and over, or
-writing and removing it, would otherwise fill the disk while the file counts
-stay small. A removal is charged for what it keeps but never refused, so
-members can always make room.
+Everything a member's change leaves in the version store
+(``project_versions``: each version it writes, the file it replaces or
+removes, a large one kept whole even where that is a link that takes no new
+room, and a version they hand the server to keep) is counted on its own, by
+when it was kept, until the store may sweep it: rewriting one file over and
+over, or writing and removing it, would otherwise fill the disk while the
+file counts stay small. What a change is admitted for is its plan; what stays
+counted is what the store then holds of it, after a failure too. A removal is
+charged for what it keeps but never refused for it, so members can always
+make room. One change at a time is admitted, kept and settled per project
+(``_accounting``), so two handing over the same version pay for it once.
+
+The counts are files too: writing them is part of what a change is admitted
+for.
 
 Not counted: build output, which every build replaces and members' results
 bound (``project_builders.MEMBER_RESULTS_MAX``). It is held to the free-space
@@ -96,6 +106,13 @@ def room_above_reserve(*, disk_usage: Callable[[str | Path], Any] = shutil.disk_
   return usage.free - MEMBER_DISK_RESERVE_BYTES - resource_pressure.disk_critical_below_bytes(usage.total)
 
 
+def _has_room_to_remove(needed: int) -> bool:
+  """Whether ``needed`` more bytes still leave the volume above its critical
+  line: all that keeping what a removal takes away is held to."""
+  room = room_above_reserve()
+  return room is None or needed <= room + MEMBER_DISK_RESERVE_BYTES
+
+
 def has_room_for(needed: int, *, disk_usage: Callable[[str | Path], Any] = shutil.disk_usage) -> bool:
   """Whether ``needed`` more bytes still leave the reserve free. A volume
   that cannot be measured counts as room: nothing is refused on a guess, and
@@ -113,21 +130,30 @@ _LOW_ON_SPACE = (
 # server process writes every project).
 _reserved = 0
 _reserving = threading.Lock()
-# One server process counts every project's kept versions.
-_versions_lock = threading.Lock()
+# Held while one member's change to a project is admitted, lands and is
+# counted (one server process counts every project). Taken inside the
+# project's source lock, never the other way round.
+_accounting_locks: dict[str, threading.Lock] = {}
+_accounting_guard = threading.Lock()
+
+
+def _accounting(project_id: str) -> threading.Lock:
+  with _accounting_guard:
+    return _accounting_locks.setdefault(str(project_id), threading.Lock())
 
 
 @contextlib.contextmanager
-def reserved(actor_key: str, needed: int) -> Iterator[None]:
+def reserved(actor_key: str, needed: int, *, removes: bool = False) -> Iterator[None]:
   """Hold ``needed`` bytes of the volume for a member's write while it
   lands. Refused (``StorageRefused``) when they, with every member write
-  still landing, would leave less than the reserve free."""
+  still landing, would leave less than the reserve free, or, for a change
+  that only removes files (``removes``), less than the critical line."""
   global _reserved
   if not actor_key.startswith("member:") or needed <= 0:
     yield
     return
   with _reserving:
-    if not has_room_for(_reserved + needed):
+    if not has_room_for(_reserved + needed) and not (removes and _has_room_to_remove(_reserved + needed)):
       raise StorageRefused("storage_low", _LOW_ON_SPACE)
     _reserved += needed
   try:
@@ -183,10 +209,14 @@ def _recent_versions(project_id: str, now: float) -> list[list[float]]:
   ] if isinstance(value, list) else []
 
 
-def _note_versions(project_id: str, recent: list[list[float]], size: int, at: float) -> None:
-  """Count ``size`` bytes of versions kept at ``at``, beside ``recent``."""
-  counts = [*recent, [at, size]] if size > 0 else recent
-  storage_io.atomic_write(_versions_path(project_id), json.dumps(counts), mode=0o600)
+def _writing(path: Path, content: str) -> int:
+  """At most what charging one of the count files and then settling it puts
+  on the volume: each time the new file whole, before the one it replaces
+  goes, and any folder it needs first."""
+  return (
+    2 * storage_io.on_volume(len(content.encode("utf-8")))
+    + len(storage_io.missing_parent_folders(path)) * storage_io.BLOCK_BYTES
+  )
 
 
 def _amount(limit: int) -> str:
@@ -194,38 +224,52 @@ def _amount(limit: int) -> str:
 
 
 @contextlib.contextmanager
-def _counting_versions(project_id: str, versions: dict[str, int], copies: int, *, refusable: bool) -> Iterator[None]:
-  """Around a member's change keeping ``versions`` (revision -> size) and
-  ``copies`` bytes of large originals: counted before it lands, refused
-  (``StorageRefused``) when ``refusable`` and that would take the versions
-  members kept this week past ``MEMBER_VERSIONS_MAX_BYTES``. Should it fail,
-  only the versions it kept stay counted."""
-  needed = project_versions.keeping_bytes(project_id, versions)
-  if needed + copies <= 0:
-    yield
+def _admitted(
+  project_id: str, actor_key: str, versions: dict[str, int], originals: int, needed: int, *, removes: bool = False,
+) -> Iterator[None]:
+  """Around a member's change that puts ``needed`` bytes on the volume and
+  leaves ``versions`` (revision -> size) and ``originals`` bytes of large
+  files in the version store, under the project's accounting lock. Refused
+  (``StorageRefused``) when that would take what members kept there this week
+  past ``MEMBER_VERSIONS_MAX_BYTES``, unless it only ``removes``, or for want
+  of room (``reserved``). Charged before it lands; what stays charged is what
+  the store holds of it afterwards, however it ended."""
+  to_keep = project_versions.keeping_bytes(project_id, versions)
+  planned = to_keep + originals
+  if planned <= 0:
+    with reserved(actor_key, needed, removes=removes):
+      yield
     return
   now = time.time()
-  with _versions_lock:
-    recent = _recent_versions(project_id, now)
-    if refusable and sum(size for _, size in recent) + needed + copies > MEMBER_VERSIONS_MAX_BYTES:
-      raise StorageRefused(
-        "project_storage_limit",
-        f"Collaborators' saves have kept {_amount(MEMBER_VERSIONS_MAX_BYTES)} of earlier versions "
-        "in this project this week, the most they can. Ask the project owner to make room, or "
-        "try again in a few days.",
-      )
-    _note_versions(project_id, recent, needed + copies, now)
-  try:
-    yield
-  except BaseException:
-    # The large originals a failed change copied are dropped (``project_writes``).
-    kept = needed - project_versions.keeping_bytes(project_id, versions)
-    with _versions_lock:
-      recent = _recent_versions(project_id, time.time())
-      if [now, needed + copies] in recent:
-        recent.remove([now, needed + copies])
-        _note_versions(project_id, recent, kept, now)
-    raise
+  recent = _recent_versions(project_id, now)
+  if not removes and sum(size for _, size in recent) + planned > MEMBER_VERSIONS_MAX_BYTES:
+    raise StorageRefused(
+      "project_storage_limit",
+      f"Collaborators' saves have kept {_amount(MEMBER_VERSIONS_MAX_BYTES)} of earlier versions "
+      "in this project this week, the most they can. Ask the project owner to make room, or "
+      "try again in a few days.",
+    )
+  ledger = _versions_path(project_id)
+  charged = json.dumps([*recent, [now, planned]])
+  # Only a changeset keeps originals, one at a time under the source lock.
+  originals_before = project_versions.originals_held(project_id) if originals else {}
+  with reserved(actor_key, needed + _writing(ledger, charged), removes=removes):
+    storage_io.atomic_write(ledger, charged, mode=0o600)
+    try:
+      yield
+    finally:
+      left = to_keep - project_versions.keeping_bytes(project_id, versions)
+      if originals:
+        left += sum(
+          size for name, size in project_versions.originals_held(project_id).items() if name not in originals_before
+        )
+      if left != planned:
+        try:
+          storage_io.atomic_write(ledger, json.dumps([*recent, *([[now, left]] if left > 0 else [])]), mode=0o600)
+        except OSError:
+          # More stays counted than was kept, until it ages out; the change's
+          # own outcome is what its writer hears.
+          log.warning("could not settle the versions members kept in project %s", project_id)
 
 
 def _give_back(project_id: str, counts: dict[str, int]) -> None:
@@ -311,16 +355,24 @@ class Landed:
 
 @contextlib.contextmanager
 def counted(project_id: str, root: Path, actor_key: str, landing: project_writes.Landing) -> Iterator[Landed]:
+  """``_counted``, a member's one at a time per project (``_accounting``)."""
+  one_at_a_time = _accounting(project_id) if actor_key.startswith("member:") else contextlib.nullcontext()
+  with one_at_a_time, _counted(project_id, root, actor_key, landing) as landed:
+    yield landed
+
+
+@contextlib.contextmanager
+def _counted(project_id: str, root: Path, actor_key: str, landing: project_writes.Landing) -> Iterator[Landed]:
   """Admit and count one planned changeset around its landing, under the
   project's source lock. A member's is refused (``StorageRefused``) when it
   would take what members added to the project past
   ``MEMBER_PROJECT_MAX_BYTES``, or when what its plan puts on the volume
   (``Landing.volume_bytes``, the large originals it copies included), with
-  this count, would leave less than the reserve free (``reserved``), or
-  when the versions it keeps would take those members kept this week past
-  ``MEMBER_VERSIONS_MAX_BYTES`` (``_counting_versions``). A removal always
-  passes both limits, so members can make room, and past the first so does
-  an edit that adds nothing.
+  the counts, would leave less than the reserve free (``reserved``), or
+  when what it leaves in the version store would take what members kept
+  there this week past ``MEMBER_VERSIONS_MAX_BYTES`` (``_admitted``). A
+  removal always passes both limits, so members can make room, and past the
+  first so does an edit that adds nothing.
 
   Both limits apply to the writes the plan makes (``Landing.made``): a
   member's changeset is held to its plan (``project_writes``), so a write
@@ -353,15 +405,14 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
   if by_member:
     needed = landing.volume_bytes()
     if charged != stored:
-      needed += storage_io.on_volume(len(_serialized(charged)))
-  versions = contextlib.nullcontext()
+      needed += _writing(_counts_path(project_id), _serialized(charged))
+  admitted = contextlib.nullcontext()
   if by_member:
-    # A removal always passes, so members can make room.
-    versions = _counting_versions(
-      project_id, landing.kept, sum(landing.copies.values()),
-      refusable=any(not write.deletes for write in landing.made()),
+    admitted = _admitted(
+      project_id, actor_key, landing.kept, sum(landing.originals.values()), needed,
+      removes=all(write.deletes for write in landing.made()),
     )
-  with reserved(actor_key, needed), versions:
+  with admitted:
     sizes_before = {
       path: _size(root, path) for write in writes for path in (write.path, write.moves_from) if path is not None
     }
@@ -384,18 +435,20 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
       _give_back(project_id, after)
 
 
-@contextlib.contextmanager
-def keeping(project_id: str, actor_key: str, versions: dict[str, int]) -> Iterator[None]:
-  """Around a member handing the server ``versions`` (revision -> size) to
-  keep outside the project (``routes.projects.keep_project_version``):
-  counted with the versions members' changes kept, refused past
-  ``MEMBER_VERSIONS_MAX_BYTES``, and held to the reserve while it lands."""
-  counting = (
-    _counting_versions(project_id, versions, 0, refusable=True)
-    if actor_key.startswith("member:") else contextlib.nullcontext()
-  )
-  with reserved(actor_key, project_versions.keeping_bytes(project_id, versions)), counting:
-    yield
+def keep_handed_over(project_id: str, actor_key: str, content: bytes) -> None:
+  """Keep a version someone hands the server
+  (``routes.projects.keep_project_version``). A member's is counted with
+  what their changes kept, refused past ``MEMBER_VERSIONS_MAX_BYTES`` and
+  held to the reserve while it lands; whoever hands over the same one
+  meanwhile waits, then finds it kept. Runs in a worker thread."""
+  if not actor_key.startswith("member:"):
+    project_versions.keep(project_id, content)
+    return
+  versions = {project_versions.revision_of(content): len(content)}
+  with _accounting(project_id), _admitted(
+    project_id, actor_key, versions, 0, project_versions.keeping_bytes(project_id, versions),
+  ):
+    project_versions.keep(project_id, content)
 
 
 @contextlib.contextmanager

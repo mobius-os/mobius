@@ -3401,10 +3401,10 @@ async def keep_project_version(
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
   # Kept outside the folder: a member's is counted with the versions members' saves kept.
-  with _storage_refusals(), project_member_storage.keeping(
-    str(project.id), _change_actor(principal)[0], {revision: len(content)},
-  ):
-    await settled.run_settled(project_versions.keep, str(project.id), content)
+  with _storage_refusals():
+    await settled.run_settled(
+      project_member_storage.keep_handed_over, str(project.id), _change_actor(principal)[0], content,
+    )
   return Response(status_code=204)
 
 

@@ -630,11 +630,35 @@ async def _checkpoint(session: Session) -> None:
     await settled.settle(_write_checkpoint(session), what="Writing a co-edited file")
 
 
-async def _write_checkpoint(session: Session) -> None:
+async def save_held(project_id: str, root: Path, path: str, actor_key: str, display_name: str) -> dict | None:
+  """Write typing a file's session holds as the project owner's own save:
+  she is held to no member's limit, so what people typed together is in the
+  file without waiting for room. Opens the session if it was unloaded.
+  Returns what is still held, or None."""
+  session, listener = await join(project_id, root, path, actor_key, display_name)
+  try:
+    async with session.lock:
+      if session.closed:
+        raise SessionClosed()
+      if session.held is not None:
+        await settled.settle(_write_checkpoint(session, saver=(actor_key, display_name)), what="Saving held typing")
+      return session.held
+  finally:
+    leave(session, listener)
+
+
+async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None = None) -> None:
+  """``saver``: the owner writing typing that was held (``save_held``). It is
+  her save, named with everyone who typed; it still counts as holding
+  members' edits."""
   from app import project_member_storage, project_mutations as pm
   content = to_file(session.text, session.line_break).encode("utf-8")
   actor_key = max(session.authors, key=lambda key: session.authors[key][1])
-  display_name = ", ".join(name for name, _count in session.authors.values())[:256]
+  names = [name for name, _count in session.authors.values()]
+  if saver is not None:
+    actor_key = saver[0]
+    names = [saver[1], *(name for name in names if name != saver[1])]
+  display_name = ", ".join(names)[:256]
   # Typing is admitted per person as it arrives (``routes.project_documents``
   # checks access on every push), so the checkpoint carries only text its
   # authors were allowed to type, whoever of them is its actor. A member's
@@ -689,7 +713,9 @@ def _hold(session: Session, code: str, message: str) -> None:
   joins, is sent ``held``: it stops editing together, leaving the typing the
   session took to these retries, and keeps its own typing unsaved until
   that typing is in the file. ``push`` stores no new typing meanwhile, so
-  the pending history stays bounded."""
+  the pending history stays bounded. The project owner can write it at once
+  (``save_held``)."""
+  message += " The project owner can also open this file, press Edit and save this typing now."
   session.held = {"type": "held", "code": code, "message": message}
   session.dirty_since = time.monotonic()
   _broadcast(session, session.held)

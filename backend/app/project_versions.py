@@ -226,6 +226,16 @@ def _originals(project_id: str) -> Path:
   return _project_dir(project_id) / ORIGINALS_DIRNAME
 
 
+def original_folders_bytes(project_id: str, count: int) -> int:
+  """What the folders of ``count`` large originals put on the volume: each
+  is kept in one of its own (``keep_original``)."""
+  if not count:
+    return 0
+  # An original's folder and any above it that the first one makes.
+  above = storage_io.missing_parent_folders(_originals(project_id) / "original")
+  return (count + len(above)) * storage_io.BLOCK_BYTES
+
+
 def _room_to_copy(size: int) -> bool:
   """Whether copying ``size`` bytes leaves the data volume above the line
   below which it counts as low on space (the line agent copies respect)."""
@@ -332,6 +342,17 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
       raise
     _fsync_dir(originals)
   return Kept(revision, kept / ORIGINAL_NAME)
+
+
+def originals_held(project_id: str) -> dict[str, int]:
+  """Every large original the store holds for a project now, by the name of
+  its folder, with what it takes on the volume (a link too: once the live
+  file is replaced, the store is all that holds those bytes)."""
+  held: dict[str, int] = {}
+  for original in _originals(project_id).glob(f"[!.]*/{ORIGINAL_NAME}"):
+    with contextlib.suppress(OSError):
+      held[original.parent.name] = storage_io.on_volume(original.stat().st_size)
+  return held
 
 
 def original_for(project_id: str, *, txn_id: str | None, path: str | None, revision: str | None) -> Path | None:

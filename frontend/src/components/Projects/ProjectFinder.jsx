@@ -20,7 +20,8 @@ import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } fr
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import {
-  keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
+  keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, saveHeldTyping,
+  writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
@@ -174,6 +175,8 @@ export default function ProjectFinder({
     keepVersion: (revision, text) => keepProjectVersion(projectId, revision, text),
     // Co-editing of a shared project's text files (lib/liveDocument.js).
     documentUrl: projectDocumentUrl(projectId),
+    // Only the owner's own files: collaborators wait for room, or for her.
+    saveHeld: nextPath => saveHeldTyping(projectId, nextPath),
     writeBytes: (nextPath, bytes, expectedRevision) => (
       api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
     ),
@@ -405,6 +408,7 @@ export default function ProjectFinder({
   // until that typing is in the file. Otherwise this editor's save was
   // refused; it stays until a save lands.
   const [notSaved, setNotSaved] = useState(null)
+  const [savingHeld, setSavingHeld] = useState(false)
   useEffect(() => { setNotSaved(null) }, [selected])
 
   // Per file with unsaved typing that replaced someone else's lines when it
@@ -1091,6 +1095,23 @@ export default function ProjectFinder({
   }, [dirty, busy, saving, remoteChange, content, notSaved])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
 
+  // The owner writes what the co-editing session holds, as her own change.
+  // The read after it finds the hold ended and saves her typing on top.
+  async function saveHeld() {
+    const path = selected
+    setSavingHeld(true); setFileError('')
+    try {
+      const { held } = await source.saveHeld(path)
+      if (liveFileRef.current?.selected !== path) return
+      if (held) setFileError(held.message || 'That could not be saved yet. Try again.')
+      else await refreshSelectedFromRemote()
+    } catch (cause) {
+      if (liveFileRef.current?.selected === path) setFileError(cause?.message || 'That could not be saved.')
+    } finally {
+      setSavingHeld(false)
+    }
+  }
+
   async function saveConflictCopy() {
     if (!selected || busy || saving) return
     const slash = selected.lastIndexOf('/')
@@ -1488,7 +1509,17 @@ export default function ProjectFinder({
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
-              {shownNotSaved && (
+              {shownNotSaved?.held && source.saveHeld ? (
+                <div className="project-finder__conflict" role="alert">
+                  <div>
+                    <strong>Typing in this file isn’t saved yet</strong>
+                    <span>There’s no room left for collaborators’ changes, so what was typed here together is kept but not in the file. Saving puts it in the file as your change.</span>
+                  </div>
+                  <div>
+                    <button type="button" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</button>
+                  </div>
+                </div>
+              ) : shownNotSaved && (
                 <p className="projects-error" role="alert">
                   {shownNotSaved.message} {shownNotSaved.held
                     ? 'What was typed here together is kept and saved once it can be. Anything you type now stays here and is saved as your own after that.'

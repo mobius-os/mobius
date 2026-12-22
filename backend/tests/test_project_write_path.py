@@ -1247,13 +1247,14 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
   each pass on the same free space."""
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   block = storage_io.BLOCK_BYTES
-  # Room for one block each of a new file, its kept version, the count and
-  # the store folder that version may need.
-  free_above_reserve = 4 * block
+  # Room for one block each of a new file, its kept version and the store
+  # folder that version may need, and for each count two (as admitted, then
+  # as settled) and the project's state folder.
+  free_above_reserve = 9 * block
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
   assert client.put(
     f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
-    json={"content": "y" * (2 * block + 1), "expected_revision": None},
+    json={"content": "y" * (4 * block + 1), "expected_revision": None},
   ).status_code == 413
   _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
   with project_member_storage.reserved("member:other", 600):
@@ -1307,6 +1308,147 @@ def _added(before: dict[Path, int], after: dict[Path, int]) -> int:
   """What landing added to the volume before freeing anything: every new
   or grown file and folder."""
   return sum(size for path, size in after.items() if size > before.get(path, 0))
+
+
+def _free(monkeypatch, above_critical: int):
+  """The volume has this much free above its critical line."""
+  room = above_critical - project_member_storage.MEMBER_DISK_RESERVE_BYTES
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda **_kwargs: room)
+
+
+def test_a_removal_lands_in_the_reserve_and_stops_at_the_critical_line(client, auth, db, monkeypatch):
+  """Within the reserve nothing can be added, but a removal that first keeps
+  what it removes still lands, down to the critical line and not past it."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  for name in ("a.bin", "b.bin"):
+    (root / name).write_bytes(os.urandom(20_000))  # never kept: a removal keeps it first
+  _free(monkeypatch, 1024 * 1024)
+  added = client.put(f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
+                     json={"content": "new", "expected_revision": None})
+  assert added.status_code == 413 and added.json()["detail"]["code"] == "storage_low"
+  removed = client.delete(f"/api/projects/{project_id}/file?path=a.bin", headers=mo)
+  assert removed.status_code == 200, removed.text
+  assert not (root / "a.bin").exists()
+  _free(monkeypatch, 10_000)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=b.bin", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "b.bin").exists()
+  assert project_member_storage._reserved == 0
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_large_original_a_member_replaces_counts_while_the_store_holds_it(client, auth, db, monkeypatch, copied):
+  """A link takes no new room, yet once the file is replaced the store is
+  all that holds those bytes: it counts like a copy."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  if copied:
+    _on_another_volume(monkeypatch, free_bytes=10**9)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+  _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert (root / "big.bin").read_bytes() == b"small"
+  assert _versions_counted(project_id) - before >= 50_000
+  # Past the limit, replacing another is refused; removing it still lands.
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", _versions_counted(project_id) + 20_000)
+  (root / "next.bin").write_bytes(os.urandom(50_000))
+  base = project_versions.workspace_files.file_revision(root / "next.bin")
+  with pytest.raises(project_member_storage.StorageRefused):
+    _apply(db, project_id, pm.Change(path="next.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "next.bin").read_bytes()) == 50_000
+  assert client.delete(f"/api/projects/{project_id}/file?path=next.bin", headers=mo).status_code == 200
+
+
+def test_what_a_failed_change_leaves_in_the_store_stays_counted(client, auth, db, monkeypatch):
+  """A change whose record fails puts its files back, but the store keeps the
+  large original and the versions it took: they count, and nothing else."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("no record")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "big.bin").read_bytes()) == 50_000
+  held = sum(project_versions.originals_held(project_id).values())
+  versions = project_versions.keeping_bytes("another", {_rev("small"): 5}) - 2 * storage_io.BLOCK_BYTES
+  counted = _versions_counted(project_id) - before
+  assert held <= counted <= held + versions + 3 * storage_io.BLOCK_BYTES
+
+
+def test_two_handing_over_the_same_version_at_once_pay_for_it_once(client, auth, db, monkeypatch):
+  """The second waits for the first and finds the version kept, rather than
+  being refused for room the same bytes would take twice. Other projects are
+  not kept waiting."""
+  import threading
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  content = os.urandom(5000)
+  revision = project_versions.revision_of(content)
+  one = project_versions.keeping_bytes(project_id, {revision: len(content)})
+  before = _versions_counted(project_id)
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", before + one + one // 2)
+  original_keep = project_versions.keep
+  keeping, go = threading.Event(), threading.Event()
+
+  def slow_keep(kept_project, kept):
+    if kept_project == project_id:
+      keeping.set()
+      assert go.wait(10)
+    return original_keep(kept_project, kept)
+
+  monkeypatch.setattr(project_versions, "keep", slow_keep)
+  failures: list[BaseException] = []
+
+  def hand_over():
+    try:
+      project_member_storage.keep_handed_over(project_id, "member:mo", content)
+    except BaseException as exc:  # noqa: BLE001 - reported below
+      failures.append(exc)
+
+  first, second = threading.Thread(target=hand_over), threading.Thread(target=hand_over)
+  first.start()
+  assert keeping.wait(10)
+  second.start()
+  project_member_storage.keep_handed_over("elsewhere", "member:mo", b"other project")
+  second.join(0.2)
+  assert second.is_alive() and not failures
+  go.set()
+  first.join(10)
+  second.join(10)
+  assert failures == []
+  assert _versions_counted(project_id) - before == one
+
+
+def test_the_counts_and_their_new_folder_are_part_of_what_a_change_is_admitted_for(client, auth, db, monkeypatch):
+  """With exactly the room a handed-over version takes, but none for the
+  count of it, it is refused before anything is written."""
+  from app import project_knowledge
+  from app.config import get_settings
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  state = project_knowledge.state_dir(Path(get_settings().data_dir), "fresh")
+  assert not state.exists()
+  content = os.urandom(5000)
+  version = project_versions.keeping_bytes("fresh", {project_versions.revision_of(content): len(content)})
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), needed <= version)[1])
+  with pytest.raises(project_member_storage.StorageRefused):
+    project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert not state.exists()
+  assert asked[-1] >= version + 3 * storage_io.BLOCK_BYTES  # its folder, and the count twice
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= asked[0])
+  project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert project_versions.read("fresh", project_versions.revision_of(content)) == content
 
 
 def test_admission_reserves_what_the_landing_plan_puts_on_the_volume(client, auth, db, monkeypatch):
