@@ -25,10 +25,6 @@ will do what. Avoid paid test calls unless the owner approved them.
   Write a short plain-language phrase in sentence case, at most about 60
   characters and free of jargon, such as "Fixing the tray's closing
   conversation". It is presentation only; `name` stays the helper's identity.
-- The owner can message a helper directly from the helper's own chat. That
-  message reaches the helper as the owner's own input, and the parent's next
-  turn gets a short note about it, so expect a changed result.
-
 - Make `task` self-contained: outcome, relevant file paths, exact work scope,
   any read-only or editing constraints, and what verification means. Helpers do
   not see the parent's conversation. They use one trusted execution mode;
