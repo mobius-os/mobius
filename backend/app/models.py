@@ -1751,6 +1751,11 @@ class AgentRelayGrant(Base):
   id = Column(String(64), primary_key=True)
   host = Column(String(253), nullable=False)
   remote_project_id = Column(String(64), nullable=False)
+  # The accepted invitation (``ReceivedProjectInvite``) whose membership
+  # registered the secret: only it keeps the grant current, and only the
+  # owner's actions under it open runs (``agent_relay``). Migration 0140
+  # binds grants made before it to their project's latest invitation.
+  invite_id = Column(String(64), nullable=True)
   secret_hash = Column(String(64), nullable=False, unique=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
@@ -1774,6 +1779,21 @@ class AgentRelayTicket(Base):
   requests = Column(Integer, nullable=False, default=0, server_default="0")
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
+
+
+class AgentRelayChat(Base):
+  """When this Möbius last passed its owner's own action on to one of their
+  chats in a host's project: the host may start runs in that chat on the
+  owner's subscription only soon after (``agent_relay.create_ticket``)."""
+
+  __tablename__ = "agent_relay_chats"
+
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  chat_id = Column(String(64), primary_key=True)
+  acted_at = Column(DateTime, nullable=False)
 
 
 class ProjectInvite(Base):

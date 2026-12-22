@@ -1931,6 +1931,18 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
 	}
 	return reconcileIdentity(mine, merged, identity);
 }
+function reportDocumentError(onError, error, info) {
+	if (typeof onError !== "function") return;
+	const logObserverFailure = (failure) => {
+		console.error("mobius: useDocument onError callback failed", failure);
+	};
+	try {
+		const result = onError(error, info);
+		if (result && typeof result.then === "function") Promise.resolve(result).catch(logObserverFailure);
+	} catch (failure) {
+		logObserverFailure(failure);
+	}
+}
 function createUseDocument(storage, reactProvider = null) {
 	return function useDocument(path, opts = {}) {
 		const React = reactProvider || (typeof window !== "undefined" ? window.React : null);
@@ -1991,7 +2003,7 @@ function createUseDocument(storage, reactProvider = null) {
 					status: "error",
 					lastError: e
 				} : previous);
-				if (typeof onError === "function") onError(e, {
+				reportDocumentError(onError, e, {
 					path,
 					phase: "refresh"
 				});
@@ -2078,21 +2090,23 @@ function createUseDocument(storage, reactProvider = null) {
 							attempt += 1;
 							continue;
 						}
-						setState((previous) => previous.controller === controller ? {
-							controller,
-							value: controller.value,
-							status: "error",
-							lastError: e
-						} : previous);
-						if (typeof onError === "function") onError(e, {
-							path,
-							phase: "update"
-						});
 						throw e;
 					}
 				}
 			};
-			const next = controller.chain.then(run, run);
+			const next = controller.chain.then(run, run).catch((e) => {
+				setState((previous) => previous.controller === controller ? {
+					controller,
+					value: controller.value,
+					status: "error",
+					lastError: e
+				} : previous);
+				reportDocumentError(onError, e, {
+					path,
+					phase: "update"
+				});
+				throw e;
+			});
 			controller.chain = next.then(() => {}, () => {});
 			return next;
 		}, [
@@ -2137,8 +2151,12 @@ const SIGNAL_EVENT_BYTES_MAX = 4e3;
 function _signalServerBytes(value) {
 	const json = JSON.stringify(value);
 	let bytes = 0;
-	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) <= 127 ? 1 : 6;
+	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) < 127 ? 1 : 6;
 	return bytes;
+}
+function signalText(text, limit) {
+	const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(limit - 1, limit + 1));
+	return text.slice(0, splitsPair ? limit - 1 : limit).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
 }
 function makeSignal(appId, storage, appInstanceId = null) {
 	if (!storage || !appId || typeof storage._queueSignals !== "function") return () => {};
@@ -2158,15 +2176,15 @@ function makeSignal(appId, storage, appInstanceId = null) {
 		const entry = {
 			id: _signalId(),
 			occurred_at: (/* @__PURE__ */ new Date()).toISOString(),
-			name: name.trim().slice(0, SIGNAL_NAME_MAX),
+			name: signalText(name.trim(), SIGNAL_NAME_MAX),
 			payload: {}
 		};
 		if (typeof appInstanceId === "string" && appInstanceId) entry.app_instance_id = appInstanceId.slice(0, 64);
 		if (payload && typeof payload === "object" && !Array.isArray(payload)) for (const [rawKey, rawValue] of Object.entries(payload).slice(0, SIGNAL_PAYLOAD_KEYS_MAX)) {
-			const key = String(rawKey).slice(0, SIGNAL_PAYLOAD_KEY_MAX);
-			if (!key) continue;
+			const key = signalText(rawKey, SIGNAL_PAYLOAD_KEY_MAX);
+			if (!key || Object.prototype.hasOwnProperty.call(entry.payload, key)) continue;
 			let value = rawValue;
-			if (typeof value === "string") value = value.slice(0, SIGNAL_PAYLOAD_STRING_MAX);
+			if (typeof value === "string") value = signalText(value, SIGNAL_PAYLOAD_STRING_MAX);
 			const t = typeof value;
 			if (t === "string" || t === "boolean" || t === "number" && Number.isFinite(value)) {
 				entry.payload[key] = value;

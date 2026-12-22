@@ -27,7 +27,12 @@ grows past the size limit) simply stops being followed, and nothing it does
 is recorded. Only a file the scan observed gone (``Scan.gone``) is recorded
 as deleted: a missing or unreadable folder, or a file the scan could not
 read, is unknown, never deleted. A partial scan (over the tracked-file cap)
-records nothing, and says so once in the log.
+still records edits to the files it sees, and to the files already followed
+that the walk stopped before (``project_scan.observe``), but never a
+removal, and says so once in the log. A file no scan has followed yet is
+recorded as new only when every earlier scan was complete: past the cap it
+may have been there all along, so it is followed from then on without a
+record.
 
 The watch's memory of the files (``known``) moves on only for changes that
 were recorded (or that the log already held), after they are committed, so
@@ -96,6 +101,9 @@ class _Watch:
   # Whether ``known`` holds a usable scan yet. Until then the first usable
   # scan is the starting point: the files already there are nobody's edit.
   baseline: bool = False
+  # Whether ``known`` holds every file there was (no scan since the
+  # baseline was partial), so a file missing from it is new.
+  whole: bool = False
   task: asyncio.Task | None = None
 
 
@@ -118,8 +126,8 @@ class _Observed:
 
 
 def _scan(watch: _Watch) -> _Observed | None:
-  """The project's files now, or None when this scan says nothing about
-  deletions: the folder is missing or unreadable, or the scan is partial."""
+  """The project's files now, or None when this scan says nothing: the
+  folder is missing or unreadable."""
   try:
     rules = project_scan.IgnoreRules.for_root(watch.root)
   except OSError:
@@ -130,13 +138,18 @@ def _scan(watch: _Watch) -> _Observed | None:
   if not result.complete:
     if not watch.partial:
       log.warning(
-        "project %s has over %s files; its direct edits are not recorded until it has fewer",
+        "project %s has over %s files; removals and files past that point are not recorded until it has fewer",
         watch.project_id, project_scan.MAX_TRACKED_FILES,
       )
-    watch.partial = True
-    return None
-  watch.partial = False
-  return _Observed(result.files, result, rules)
+  watch.partial = not result.complete
+  files = result.files
+  if not result.complete:
+    # The walk may stop before folders it reached before (build output can
+    # fill the cap first): the files already followed are still looked at.
+    files = {**project_scan.observe(
+      watch.root, [path for path in watch.known if path not in files], rules, watch.cache,
+    ), **files}
+  return _Observed(files, result, rules)
 
 
 def _ancestry(path: str) -> list[str]:
@@ -315,18 +328,23 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
     if observed is None:
       watch.behind = False
       return 0  # nothing is known, so nothing is recorded (least of all a deletion)
-    files = observed.files
+    files, whole = observed.files, observed.scan.complete
     if not watch.baseline:
-      watch.known, watch.baseline = dict(files), True
+      watch.known, watch.baseline, watch.whole = dict(files), True, whole
       watch.behind = False
       return 0
+    if not watch.whole:
+      # Past the file cap until now: what it hid may have been there all along.
+      for path, revision in files.items():
+        watch.known.setdefault(path, revision)
+      watch.whole = whole
     current: dict[str, str | None] = {
       path: revision for path, revision in files.items() if watch.known.get(path) != revision
     }
     for path in [path for path in watch.known if path not in files]:
       if observed.gone(path):
         current[path] = None
-      elif not observed.scan.unknown(path):
+      elif whole and not observed.scan.unknown(path):
         watch.known.pop(path, None)  # no longer a project file: followed no more
     ready = current if quiet else {
       path: revision for path, revision in current.items() if watch.seen.get(path, "") == revision
@@ -415,7 +433,7 @@ def take_baseline(watch: _Watch) -> None:
   the first usable scan does."""
   observed = _scan(watch)
   if observed is not None:
-    watch.known, watch.baseline = dict(observed.files), True
+    watch.known, watch.baseline, watch.whole = dict(observed.files), True, observed.scan.complete
 
 
 async def watch_project(project_id: str, root: Path) -> _Watch:

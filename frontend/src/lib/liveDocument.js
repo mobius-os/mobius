@@ -183,6 +183,16 @@ export function openLiveDocument({
     onEnd(handoff)
   }
 
+  // The server will not write the session's typing as it stands (`message`
+  // says why). That typing stays with the session, to be written once it
+  // can: it is the base handed back, never this editor's own edit, and the
+  // caller keeps the typing on top unsaved until it is in the file
+  // (heldTyping.js). An editor told before it joined hands back the text it
+  // opened with.
+  const finishHeld = message => {
+    finish('held', { base: mirror ? mirror.toString() : opened, text: currentText(), message })
+  }
+
   const push = () => {
     if (!enabled || !open || inFlight || awaiting !== null) return
     const updates = sendableUpdates(state())
@@ -303,6 +313,11 @@ export function openLiveDocument({
         return
       case 'push-result':
         inFlight = false
+        if (!message.ok && message.refused === 'held') {
+          // The session holds typing it has not written: as `held` below.
+          finishHeld(message.message)
+          return
+        }
         if (!message.ok && message.refused) {
           // Refused for good (too large, or a label someone else uses): the
           // ordinary save takes the typing.
@@ -321,6 +336,9 @@ export function openLiveDocument({
           }
         }
         break
+      case 'held':
+        finishHeld(message.message)
+        return
       case 'unavailable':
         finish('unavailable')
         return

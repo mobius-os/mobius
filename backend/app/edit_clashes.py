@@ -5,7 +5,9 @@ anyone up: the newer edit is already the project's file when its clash is
 recorded (``record_clash``, or ``project_writes`` for a write that lands as
 one). Every version a clash names is kept in the file's versions
 (``project_versions``), so either edit can be brought back; nothing is
-committed for anyone.
+committed for anyone. The one exception is co-edited typing the write path
+refused because the file grew too large to keep a version of
+(``record_unwritten``): the file as it stands is named, not kept.
 
 A clash is ``replaced`` when it is recorded: the newer edit stands and one
 small note goes only to the person whose edit was replaced. "Bring mine
@@ -117,6 +119,41 @@ def record_clash(
     db.commit()
     tell_replaced_person(db, row)
     return row.id
+
+
+def record_unwritten(
+  *, project_id: str, root: Path, path: str, base_revision: str | None, content: bytes,
+  authors: list[tuple[str, str]],
+) -> None:
+  """Record co-edited typing the write path refused (``text_sessions``): the
+  file grew too large to keep a version of since, by a direct write, so a
+  member's typing may not replace it. The file stands as the newer edit, the
+  owner's (only a direct write makes such a file), and is named but not
+  kept. The typing (``content``) is kept, and each person who typed it
+  (``authors``: change-log actor, name) gets the note, from which it can be
+  brought back once the file allows."""
+  project_versions.keep(project_id, content)
+  target = project_file(root, path)
+  kept_revision = workspace_files.file_revision(target) if target is not None else None
+  at = now_naive_utc()
+  txn_id = str(uuid.uuid4())
+  with SessionLocal() as db:
+    newer = Edit("owner", _owner_name(db), at, b"")
+    people: dict[str, str] = {}
+    for key, name in authors:
+      people.setdefault(person_actor(key), name)
+    rows = []
+    for actor, name in people.items():
+      row = clash_row(
+        project_id=project_id, path=path, base_revision=base_revision,
+        older=Edit(actor, name, at, content), newer=newer, txn_id=txn_id,
+      )
+      row.kept_revision = kept_revision
+      db.add(row)
+      rows.append(row)
+    db.commit()
+    for row in rows:
+      tell_replaced_person(db, row)
 
 
 def clash_row(
@@ -317,11 +354,26 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
       spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     else:
       spec = None
-    landed = await settled.run_settled(project_writes.land, project_writes.Write(
+    write = project_writes.Write(
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
-      display_name=by, clash=spec, restores_clash_id=clash_id,
-    ))
+      display_name=by, replaces=_revision(current), clash=spec, restores_clash_id=clash_id,
+    )
+    landed = await settled.run_settled(_land_counted, write)
   return [change_id for change_id in (landed.move_change_id, landed.change_id) if change_id is not None]
+
+
+def _land_counted(write):
+  """Land a brought-back edit. A member's is held to the room members are
+  given, as any of their writes is (``project_member_storage.counted``).
+  Raises ``NoRoomToKeep`` when there is no room to keep the large file it
+  replaces."""
+  from app import project_member_storage, project_versions, project_writes
+  landing = project_writes.plan([write])
+  with project_member_storage.counted(write.project_id, write.root, write.actor_key, landing) as count:
+    [landed] = count.report(project_writes.land_many(landing))
+  if landed is None:
+    raise project_versions.NoRoomToKeep(f"no room to keep {write.path} before it is replaced")
+  return landed
 
 
 def _revision(content: bytes | None) -> str | None:
