@@ -3688,6 +3688,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       void chatQueries.list.invalidate(queryClient)
       void projectQueries.list.invalidate(queryClient)
+    } else if (ev.type === 'project_history_changed') {
+      void queryClient.invalidateQueries({ queryKey: ['projects', 'history', String(ev.projectId)] })
     } else if (ev.type === 'project_touched') {
       // A project's chats, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)

@@ -124,8 +124,9 @@ def _deliver(callback, *args) -> None:
 
 
 def _source_changed(project_id: str) -> None:
-  from app import project_autobuild
+  from app import project_autobuild, project_history
   project_autobuild.source_changed(project_id)
+  project_history.people_changed(project_id)
 
 
 def _on_loop(loop: asyncio.AbstractEventLoop) -> bool:

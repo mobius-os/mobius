@@ -10,12 +10,11 @@ import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
-import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
-import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import DiffLayoutSwitch, { useDiffLayout } from './DiffLayout.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -84,18 +83,6 @@ const AFTER_SAVE_MS = 2_500
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
 const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
-const DIFF_LAYOUT_KEY = 'mobius:project-diff-layout'
-
-function readDiffLayout() {
-  try { return localStorage.getItem(DIFF_LAYOUT_KEY) === 'unified' ? 'unified' : 'split' } catch { return 'split' }
-}
-
-// Saved changes read as chosen here; until then a narrow Finder (a phone),
-// where two columns would cut off the new text, reads them inline, and a
-// wide one as last remembered.
-export function diffLayoutFor({ chosen, remembered, narrow }) {
-  return chosen ?? (narrow ? 'unified' : remembered)
-}
 
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -149,6 +136,10 @@ export default function ProjectFinder({
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
+  // The versions Möbius saves of the project by itself (ProjectHistory), when
+  // it does: they are the Changes level then, and a Git repository the project
+  // has of its own adds only what it has not committed yet.
+  versions = null,
 }) {
   const inProject = !!onOpenFile
   const queryClient = useQueryClient()
@@ -330,13 +321,6 @@ export default function ProjectFinder({
   const [commitMessage, setCommitMessage] = useState('')
   const [discardBusy, setDiscardBusy] = useState(false)
   const [discardError, setDiscardError] = useState('')
-  // Saved changes read side by side or inline; the choice is remembered.
-  const [rememberedDiffLayout] = useState(readDiffLayout)
-  const [chosenDiffLayout, setChosenDiffLayout] = useState(null)
-  const setDiffLayout = layout => {
-    setChosenDiffLayout(layout)
-    try { localStorage.setItem(DIFF_LAYOUT_KEY, layout) } catch { /* the choice lasts this visit */ }
-  }
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionError, setVersionError] = useState('')
   // Type-to-filter narrows the tree to matching files and the folders that
@@ -548,7 +532,7 @@ export default function ProjectFinder({
     observer.observe(node)
     return () => observer.disconnect()
   }, [])
-  const diffLayout = diffLayoutFor({ chosen: chosenDiffLayout, remembered: rememberedDiffLayout, narrow })
+  const [diffLayout, setDiffLayout] = useDiffLayout(narrow)
   useEffect(() => {
     if (!entryFile?.path) return undefined
     const frame = requestAnimationFrame(() => {
@@ -1313,7 +1297,18 @@ export default function ProjectFinder({
   const addMenu = !readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />
 
   const explorer = inProject && explorerView === 'changes' ? (
-    <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
+    <div className="project-finder__explorer-scroll project-finder__changes-view">
+      {versions && gitStatus?.available && gitStatus.repository_scope === 'project' && (
+        <details className="project-finder__changes">
+          <summary>
+            <span><GitBranch size={14} aria-hidden="true" /> Since your last commit</span>
+            <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />
+          </summary>
+          {changesBody}
+        </details>
+      )}
+      {versions || changesBody}
+    </div>
   ) : (
     <div className="project-finder__explorer-scroll">
       {overview}
@@ -1413,7 +1408,7 @@ export default function ProjectFinder({
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
       {inProject && explorerAsideNode && createPortal(explorerView === 'changes'
-        ? gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
+        ? !versions && gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
         : addMenu, explorerAsideNode)}
       <div className="project-finder__body">
         {!inProject && <div className="project-finder__explorer">{explorer}</div>}
@@ -1460,10 +1455,7 @@ export default function ProjectFinder({
                 {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</button>}
                 {gitStatus?.available && <button type="button" aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</button>}
                 {fileView === 'changes' && (
-                  <div className="project-finder__diff-layout" role="group" aria-label="Diff layout">
-                    <button type="button" aria-pressed={diffLayout === 'split'} onClick={() => setDiffLayout('split')}><Columns2 size={13} aria-hidden="true" /> Side by side</button>
-                    <button type="button" aria-pressed={diffLayout === 'unified'} onClick={() => setDiffLayout('unified')}><Rows2 size={13} aria-hidden="true" /> Inline</button>
-                  </div>
+                  <DiffLayoutSwitch layout={diffLayout} onLayout={setDiffLayout} />
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}

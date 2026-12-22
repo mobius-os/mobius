@@ -11,7 +11,7 @@ import { sessionStore } from './workspaceStorage.js'
 const KEY_PREFIX = 'mobius:project-open:'
 // More than anyone keeps open; a damaged value cannot grow the restore.
 const MAX_TABS = 50
-const TAB_ID = /^(results$|chat:.|shared:.|artifact:.|file:.)/
+const TAB_ID = /^(results$|chat:.|shared:.|artifact:.|file:.|version:.)/
 
 export function projectOpenTabsKey(projectId, { member = false } = {}) {
   return `${KEY_PREFIX}${member ? 'member:' : ''}${projectId}`

@@ -34,3 +34,8 @@ def is_credential_file(name: str) -> bool:
   """Whether one path segment is a conventional credential file name."""
   name = name.casefold()
   return name in _NAMES or name.startswith(".env.") or name.endswith(_SUFFIXES)
+
+
+def ignore_patterns() -> list[str]:
+  """The same rule as Git ignore patterns."""
+  return [*sorted(_NAMES), ".env.*", *(f"*{suffix}" for suffix in _SUFFIXES)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import json
@@ -33,7 +34,7 @@ from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
-  project_drawer, project_git, providers, questions, settled, workspace_files,
+  project_drawer, project_git, project_history, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
 from app.recovery_notifications import (
@@ -2942,6 +2943,105 @@ def _project_git(db: Session, project: models.Project):
     raise HTTPException(409, str(exc)) from exc
 
 
+def _history_project(db: Session, project_id: str) -> project_history.Recorded:
+  _live_project(db, project_id)
+  recorded = project_history.recorded_project(project_id)
+  if recorded is None:
+    raise HTTPException(409, "Möbius does not keep this project's history by itself.")
+  return recorded
+
+
+def _version_view(version: project_history.Version) -> dict[str, Any]:
+  shown = version.files[:project_history.FILES_LISTED]
+  return {
+    "id": version.id, "title": version.title, "at": version.at,
+    "actor_key": version.actor.key, "actor_name": version.actor.name, "chat_id": version.actor.chat_id,
+    "first": version.first, "undoes": version.undoes, "undone_by": version.undone_by,
+    "file_count": len(version.files),
+    "files": [dataclasses.asdict(file) for file in shown],
+  }
+
+
+@router.get("/{project_id}/history")
+def get_project_history(
+  project_id: str,
+  before: str | None = Query(default=None, max_length=64),
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """The versions Möbius saved of this project by itself, newest first
+  (``project_history``); ``recorded`` is False for one it does not keep."""
+  _live_project(db, project_id)
+  if project_history.recorded_project(project_id) is None:
+    return {"recorded": False, "versions": [], "more": False}
+  page = 50
+  try:
+    found = project_history.versions(project_id, limit=page + 1, before=before)
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version is not in this project's history.") from None
+  return {"recorded": True, "versions": [_version_view(version) for version in found[:page]], "more": len(found) > page}
+
+
+@router.get("/{project_id}/history/{version_id}")
+def get_project_version(
+  project_id: str,
+  version_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """One version, however old it is (an open tab shows it without the list)."""
+  _history_project(db, project_id)
+  try:
+    return _version_view(project_history.version(project_id, version_id))
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version is not in this project's history.") from None
+
+
+@router.get("/{project_id}/history/{version_id}/diff")
+def get_project_version_diff(
+  project_id: str,
+  version_id: str,
+  path: str = Query(min_length=1, max_length=2048),
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """What one version did to one file."""
+  _history_project(db, project_id)
+  try:
+    return project_history.file_diff(project_id, version_id, path)
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version did not change this file.") from None
+
+
+@router.post(
+  "/{project_id}/history/{version_id}/undo", dependencies=[Depends(reject_cross_site)],
+)
+async def undo_project_version(
+  project_id: str,
+  version_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take one version's changes back, or with an undo's own id put them back.
+  It lands through the project's write path as one changeset."""
+  project = _history_project(db, project_id)
+  try:
+    async with fs_locks.source_dir_lock(str(project.root)):
+      version, outcomes = await settled.run_settled(
+        project_history.undo, project.id, project.root, version_id, project.owner,
+      )
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version cannot be undone.") from None
+  except project_history.ChangedSince as exc:
+    raise HTTPException(409, {
+      "code": "changed_since", "paths": exc.paths, "titles": exc.titles,
+      "message": "Later changes are on the same lines, so nothing was undone.",
+    }) from None
+  _publish_landed(db, project.id, outcomes)
+  project_history.announce(project.id)
+  return {"version": version, "changed": len(outcomes)}
+
+
 @router.get("/{project_id}/git/status")
 def get_project_git_status(
   project_id: str,
@@ -3114,22 +3214,24 @@ def get_project_git_remote(
 @router.post(
   "/{project_id}/git/remote", dependencies=[Depends(reject_cross_site)],
 )
-def connect_project_git_remote(
+async def connect_project_git_remote(
   project_id: str,
   body: ProjectRemoteConnect,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
+  root = _project_root(project)
   with _project_git(db, project):
-    repository = project_git.connect_github_remote(_project_root(project), body.repository)
+    async with fs_locks.source_dir_lock(str(root)):
+      repository = await settled.run_settled(project_git.connect_github_remote, root, body.repository)
   # The owner's choice, kept outside the project's folder: a confined
   # project's fetch and push reach only this repository.
   project.github_repository = repository
   db.commit()
   with _project_git(db, project):
     return {
-      **project_git.project_remote_status(_project_root(project)),
+      **await settled.run_settled(project_git.project_remote_status, root),
       "github_connected": github_auth.get_token() is not None,
     }
 

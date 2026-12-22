@@ -5799,8 +5799,9 @@ async def run_chat(
     # In a shared project the agent works in its own copy and publishes
     # through the project's write path (agent_workspaces). (Imported here:
     # the project modules import this one.)
-    from app import agent_workspaces
-    async with agent_workspaces.session(chat_id):
+    # In a private one its work becomes a version of the project's history.
+    from app import agent_workspaces, project_history
+    async with agent_workspaces.session(chat_id), project_history.turn(chat_id):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,

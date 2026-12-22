@@ -1622,6 +1622,22 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(path)}`,
       { signal },
     ),
+    // The versions Möbius saves of a private project by itself, newest first.
+    history: (projectId, before = null, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history${before ? `?before=${encodeURIComponent(before)}` : ''}`,
+      { signal },
+    ),
+    version: (projectId, versionId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}`,
+      { signal },
+    ),
+    versionDiff: (projectId, versionId, path, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/diff?path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+    undoVersion: (projectId, versionId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/undo`, { method: 'POST' },
+    ),
     initGit: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/init`, { method: 'POST' },
     ),

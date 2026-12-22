@@ -44,7 +44,7 @@ EXCLUDED = frozenset({
   ".ssh", ".aws", ".env", "credentials", "cli-auth", "app-secrets", ".vault",
 })
 # A .pem file can hold a private key.
-_CREDENTIAL_SUFFIXES = (".pem",)
+CREDENTIAL_SUFFIXES = (".pem",)
 
 MAX_FILE_BYTES = workspace_files.WRITE_MAX
 MAX_TRACKED_FILES = 2000
@@ -176,7 +176,7 @@ def eligible(path: str) -> bool:
     return False
   for part in rel.parts:
     lower = part.lower()
-    if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(_CREDENTIAL_SUFFIXES):
+    if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(CREDENTIAL_SUFFIXES):
       return False
   return not is_credential_file(rel.name)
 

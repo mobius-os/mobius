@@ -68,21 +68,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
     } finally { setBusy('') }
   }
 
-  async function initialize() {
-    if (busy) return
-    setBusy('initialize'); setError(''); setNotice('')
-    try {
-      await jsonOrThrow(await api.projects.initGit(project.id), 'Versioning failed:')
-      await Promise.all([
-        statusQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ['projects', 'git', project.id] }),
-      ])
-      setNotice('Local versioning is ready. Commit a snapshot from Files, then connect a repository here.')
-    } catch (cause) {
-      setError(cause?.message || 'Could not start versioning for this project.')
-    } finally { setBusy('') }
-  }
-
   async function run(action) {
     if (busy || !status) return
     setBusy(action); setError(''); setNotice('')
@@ -111,20 +96,20 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
   return (
     <div className="project-git">
         <div className="project-git__body">
-          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading project history…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
+          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading GitHub status…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
             <section className={`project-git__summary is-${summary.tone}`}>
               <span>{summary.tone === 'ready' ? <Check size={16} /> : <GitBranch size={16} />}</span>
               <div><strong>{summary.title}</strong><p>{summary.copy}</p></div>
             </section>
 
-            {!status?.available ? <section className="project-git__guidance"><h3>Start with local versioning</h3><p>Create a private project history first. You can review and commit the current files before anything is connected or published.</p><button type="button" disabled={!!busy} onClick={() => void initialize()}><GitBranch size={14} /> {busy === 'initialize' ? 'Starting…' : 'Start versioning'}</button></section> : !status.connected ? <section>
+            {!status?.connected ? <section>
               <div className="project-git__section-head"><h3>Connect repository</h3><span>Owner only</span></div>
               <form className="project-git__connect" onSubmit={connect}>
                 <label htmlFor="project-git-repository">GitHub repository</label>
                 <div><Github size={16} /><input id="project-git-repository" value={repository} maxLength={200} placeholder="owner/repository" onChange={event => setRepository(event.target.value)} /></div>
                 <button type="submit" disabled={busy === 'connect' || !repository.trim()}>{busy === 'connect' ? 'Connecting…' : 'Connect repository'}</button>
               </form>
-              {!status.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
+              {!status?.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
             </section> : <>
               <section className="project-git__guidance">
                 <h3>Propose changes</h3>

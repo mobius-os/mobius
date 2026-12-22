@@ -150,7 +150,7 @@ export function ProjectSettingsCard({
     knowledge,
     ...(canShare ? [
       { id: 'people', label: 'People', Icon: Users, copy: COLLABORATOR_INTRO },
-      { id: 'version-control', label: 'Version control', Icon: GitBranch, copy: `GitHub for ${project.name}. Nothing is committed or pushed on its own.` },
+      { id: 'version-control', label: 'Version control', Icon: GitBranch, copy: `GitHub for ${project.name}. Nothing is sent to GitHub on its own.` },
     ] : []),
   ]
   const current = sections.find(item => item.id === section) || sections[0]

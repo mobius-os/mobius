@@ -17,8 +17,8 @@ Rules (``split_notes`` is the whole grammar):
   fenced block is ordinary text: a block quoted in a code fence is shown as
   written and never saved.
 - The body between the markers is one JSON object with any of the optional
-  fields ``title``, ``chat_summary`` and ``digest_entry``, all strings, at
-  least one non-empty; nothing else.
+  fields ``title``, ``chat_summary``, ``digest_entry`` and (in a project)
+  ``project_change``, all strings, at least one non-empty; nothing else.
 - Several blocks in one message are each saved, in order. Every block is
   removed from what the owner sees, whether or not it was valid. A marker
   left in the shown text (not alone on its line, or inside a fence or quote)
@@ -44,7 +44,15 @@ from pathlib import Path
 
 START = "[[mobius:chat-note]]"
 END = "[[/mobius:chat-note]]"
-FIELDS = ("title", "chat_summary", "digest_entry")
+FIELDS = ("title", "chat_summary", "digest_entry", "project_change")
+# In a chat whose project Möbius keeps the history of (``project_history``),
+# the block may also name what the turn changed there. Told with the project
+# (``chat_context``), since no other chat has a use for it.
+PROJECT_CHANGE_RULE = (
+  "When you changed the project's files, add \"project_change\" to your chat-note block at the end of the turn: "
+  "one short line in the owner's language naming exactly what changed for the people using it, such as "
+  "\"Added an online order form\". It is the title of this turn's version in the project's history."
+)
 # How to write a save, as every agent that keeps a chat note reads it:
 # skill/core.md carries ``BLOCK_RULE`` verbatim after "Save it by", and the
 # helper prompt and ``turn_context`` carry ``INSTRUCTION``. A turn whose system
