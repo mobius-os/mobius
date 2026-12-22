@@ -95,7 +95,7 @@ import { detailToMessage } from '../../lib/errorDetail.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
 import { formatResetTime } from './resetTime.js'
 import { providerInfoFor } from './providerRegistry.jsx'
-import { providerSetupLink } from './ModelPickerRow.jsx'
+import { providerSetupLink } from './providerSetupLinks.js'
 import './ChatSettingsPanel.css'
 import {
   afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,

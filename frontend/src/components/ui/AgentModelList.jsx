@@ -6,8 +6,8 @@
  *
  * One flat list mixing every provider, most recently used first (catalog order
  * breaks ties), with no repeated provider headings. Each row is the provider's
- * logo tile, the model name over its provider, and a selection dot; the
- * selected row carries the shared EffortStepper beneath it. Hidden models stay
+ * logo tile, the model name over its provider, and a selection dot, with the
+ * effort stepper under the selected one (ModelOption). Hidden models stay
  * hidden unless selected, and a disconnected provider keeps only its active
  * row, shown as Not connected.
  *
@@ -24,8 +24,7 @@ import {
   visibleProviderModels,
 } from '../../lib/providerAvailability.js'
 import { providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
-import ModelPickerRow from '../ChatView/ModelPickerRow.jsx'
-import EffortStepper from './EffortStepper.jsx'
+import ModelOption from './ModelOption.jsx'
 import Spinner from './Spinner.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './AgentModelList.css'
@@ -248,41 +247,34 @@ export default function AgentModelList({
         const footerHere = !!selectedFooter && selection?.provider === pid
           && selectedCatalogModel(registry, pid, selection?.model) === m.id
         return (
-            <div key={`${pid}-${m.id}`}>
-              <ModelPickerRow
-                Logo={info.Logo}
-                modelLabel={m.label}
-                subtitle={!providerConfigured
-                  ? `${info.label} · Not connected`
-                  : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
-                    ? `${info.label} · No credit`
-                    : info.label}
-                setup={providerSetup?.(pid, info.label) || null}
-                selected={selected}
-                disabled={disabled || locked || !providerConfigured}
-                title={title}
-                onSelect={() => {
-                  if (!locked) onPick(m, pid, rowEfforts)
-                }}
-              />
-              {selected && !selectedFooter && (
-                // Indent aligns the stepper under the model title: logo
-                // padding 10 + icon 30 + model button padding 12 = 52.
-                <div className="csp-effort-indent">
-                  <EffortStepper
-                    efforts={rowEfforts}
-                    value={effort}
-                    onChange={onEffortChange}
-                    // Routine picker writes are optimistic and serialized, so
-                    // keep the shared control visually stable and available
-                    // while a save settles. A live provider switch or
-                    // disconnected provider remains genuinely unavailable.
-                    disabled={disabled || !providerConfigured}
-                  />
-                </div>
-              )}
-              {footerHere && selectedFooter}
-            </div>
+          <ModelOption
+            key={`${pid}-${m.id}`}
+            Logo={info.Logo}
+            label={m.label}
+            subtitle={!providerConfigured
+              ? `${info.label} · Not connected`
+              : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
+                ? `${info.label} · No credit`
+                : info.label}
+            setup={providerSetup?.(pid, info.label) || null}
+            selected={selected}
+            disabled={disabled || locked || !providerConfigured}
+            title={title}
+            onSelect={() => {
+              if (!locked) onPick(m, pid, rowEfforts)
+            }}
+            // A footer takes the stepper's place.
+            efforts={selectedFooter ? [] : rowEfforts}
+            effort={effort}
+            onEffortChange={onEffortChange}
+            // Routine picker writes are optimistic and serialized, so keep the
+            // stepper visually stable and available while a save settles. A
+            // live provider switch or disconnected provider remains genuinely
+            // unavailable.
+            effortDisabled={disabled || !providerConfigured}
+          >
+            {footerHere && selectedFooter}
+          </ModelOption>
         )
       })}
     </>

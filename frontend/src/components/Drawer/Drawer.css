@@ -1321,3 +1321,13 @@
   .drawer__row { height: 44px; }
   .drawer__label.drawer__date-label { height: 44px; }
 }
+
+/* Settings → Customization "Compact": Recents rows (headings, chats, pinned)
+   at 34px with a fine pointer. Touch keeps its 44px targets above. The
+   windowing spacers mirror it (drawerRowHeight in drawerRowWindow.js). */
+@media (pointer: fine) {
+  html[data-m-density="compact"] .drawer__item,
+  html[data-m-density="compact"] .drawer__item--new { min-height: 34px; padding-top: 2px; padding-bottom: 2px; }
+  html[data-m-density="compact"] .drawer__row { height: 34px; }
+  html[data-m-density="compact"] .drawer__label.drawer__date-label { height: 34px; }
+}

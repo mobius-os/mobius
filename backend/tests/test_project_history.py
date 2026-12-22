@@ -351,6 +351,20 @@ def test_a_member_sees_folders_deleted_and_moved_since_they_joined(client, auth)
   }
 
 
+def test_a_file_from_a_folder_a_member_deleted_comes_back(client, auth):
+  """Its own row names the version, beside the folder's, which names none."""
+  pid = _project(client, auth)["id"]
+  guest = _join(client, auth, pid)
+  kept = _saved(client, auth, pid, "notes/a.txt", "one\n")
+  _delete(client, guest, pid, "notes")
+  rows = _history(client, guest, pid, "notes")["changes"]
+  assert [(row["kind"], row["path"], row["base_revision"]) for row in rows[:2]] == [
+    ("path_deleted", "notes", None), ("path_deleted", "notes/a.txt", kept),
+  ]
+  assert _restore(client, guest, pid, "notes/a.txt", kept, None).status_code == 200
+  assert client.get(f"/api/projects/{pid}/file?path=notes/a.txt", headers=auth).json()["content"] == "one\n"
+
+
 def test_a_member_demoted_while_their_restore_waits_changes_nothing(client, auth, db, monkeypatch):
   """Their role is read again once the project's files are theirs to write."""
   import contextlib
