@@ -19,6 +19,11 @@ import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
 
+// A version's date and commit, on one line that never breaks between the two.
+function VersionLine({ label, version }) {
+  return <span className="settings-item__sub settings-item__sub--wrap">{label && `${label} `}<span className="platform-updates__version">{version}</span></span>
+}
+
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
@@ -72,6 +77,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const mobiusVersion = platformVersionIdentity(versionPlatform, version)
   const containerVersion = containerVersionIdentity(version)
   const missingVersionLabel = versionPlatform ? 'Unavailable' : 'Checking…'
+  const codeLine = [formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel, mobiusVersion.primarySha].filter(Boolean).join(' · ')
+  const containerLine = [formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel, containerVersion.sha].filter(Boolean).join(' · ')
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
     : !conflict && platformUpdateRepairReason({ platform, rebuild, error: update.error, errorCode: update.errorCode })
@@ -152,12 +159,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     : unfinished
       ? { label: 'Finish update', act: () => openReview('finish') }
     : available
-      ? { label: 'Review update', act: () => openReview() }
+      ? { label: 'Review', name: 'Review update', act: () => openReview() }
       : imageNeeded
         ? { label: 'Finish update', act: () => openReview('finish') }
         : restartNeeded
           ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
-          : { label: phase === 'checking' ? 'Checking…' : 'Check for updates', act: check }
+          : { label: 'Check', name: 'Check for updates', act: check }
   const status = recoveryRequired || activeRebuild ? rebuildStatusLine(rebuild)
     : settling ? 'Confirming the new container…'
     : update.reconnecting ? 'Restarting Möbius…'
@@ -170,13 +177,15 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           <h2 id="platform-updates-title" className="settings-group__title">Updates</h2>
         </div>
       </div>
-      <div className="settings-list platform-updates">
+      <div className="settings-list settings-list--compact platform-updates">
         <div className="settings-item settings-item--icon-row platform-updates__row">
           <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
-            <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
-            <span className="settings-item__sub settings-item__sub--wrap">Container <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span></span>
+            {codeLine === containerLine ? <VersionLine version={codeLine} /> : <>
+              <VersionLine label="Code" version={codeLine} />
+              <VersionLine label="Container" version={containerLine} />
+            </>}
           </span>
           <span className="settings-item__trail platform-updates__actions">
             {repairReason ? (
@@ -184,7 +193,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
                 {repair.repairActive ? 'Opening chat…' : 'Ask Möbius'}
               </button>
             ) : (
-              <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
+              <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} aria-label={busy ? undefined : primary.name} onClick={primary.act}>
                 {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
               </button>
             )}
@@ -271,11 +280,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
           {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
         </div>
-        <div className="settings-item settings-item--icon-row platform-updates__row">
+        <div className="settings-item settings-item--icon-row">
           <span className="settings-item__icon" aria-hidden="true"><Reload width={18} height={18} /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Restart</span>
-            <span className="settings-item__sub settings-item__sub--wrap">Briefly pauses active chats</span>
           </span>
           <span className="settings-item__trail">
             <button className="settings__btn settings__btn--outline settings__btn--sm" disabled={busy} onClick={() => pressRestart('dedicated')}>

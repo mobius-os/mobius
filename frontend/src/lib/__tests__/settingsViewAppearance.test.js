@@ -59,8 +59,7 @@ test('version details distinguish served Möbius from its container identity', (
   assert.match(updates, /platformVersionIdentity\(versionPlatform, version\)/)
   assert.match(updates, /containerVersionIdentity\(version\)/)
   assert.match(updates, /contained_upstream_committed_at/)
-  assert.match(updates, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
-  assert.match(updates, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
+  assert.match(updates, /<VersionLine label="Code" version=\{codeLine\} \/>\s*<VersionLine label="Container" version=\{containerLine\} \/>/)
   assert.match(updates, /mobiusVersion\.primarySha/)
   assert.match(updates, /containerVersion\.sha/)
   assert.doesNotMatch(updates, /Current with upstream|Last checked|upstream_checked_at/)
@@ -300,13 +299,15 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /Confirm restart/)
   assert.match(updates, /className="settings__btn settings__btn--sm settings__btn--outline"/)
   // The same list and row classes as the other Settings sections, two rows.
-  assert.match(updates, /className="settings-list platform-updates"/)
-  assert.equal((updates.match(/className="settings-item settings-item--icon-row platform-updates__row"/g) || []).length, 2)
+  assert.match(updates, /className="settings-list settings-list--compact platform-updates"/)
+  assert.equal((updates.match(/className="settings-item settings-item--icon-row(?: platform-updates__row)?"/g) || []).length, 2)
+  // Only the update row may wrap: "Confirm restart" stays on the Restart line.
+  assert.match(updates, /className="settings-item settings-item--icon-row">\s*<span[^>]*><Reload /)
   // Both versions describe the update, not the Restart action.
-  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
-  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  assert.match(updates, /role="status">\{status\}<\/span>\s*\{codeLine === containerLine \? <VersionLine /)
+  assert.match(updates, /settings-item__title">Restart<\/span>\s*<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
-  // The Version rows and the automatic update rows follow as rows of the same list.
+  // The Version row and the automatic update rows follow as rows of the same list.
   assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
@@ -357,8 +358,8 @@ test('provider actions keep their full labels on one line without a width cap', 
 test('simple Updates keeps versions and dedicated restart visible outside optional details', () => {
   const visible = updates.slice(0, updates.indexOf('{review && ('))
   assert.match(visible, />Updates<\/h2>/)
-  assert.match(visible, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
-  assert.match(visible, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
+  assert.match(visible, /<VersionLine label="Code" version=\{codeLine\} \/>/)
+  assert.match(visible, /<VersionLine label="Container" version=\{containerLine\} \/>/)
   assert.match(visible, /pressRestart\('dedicated'\)/)
 })
 
@@ -387,15 +388,22 @@ test('an outline button keeps its quiet hover instead of the filled one', () => 
   assert.ok(outline.index > filled.index, 'the outline hover comes after the filled hover')
 })
 
-test('a tap outside the Update schedule or Release channel sheet only closes it', () => {
-  // Both are popover="auto" sheets; the browser hands the dismissing tap's
+test('a tap outside the Update schedule sheet only closes it', () => {
+  // It is a popover="auto" sheet; the browser hands the dismissing tap's
   // click to whatever lies under the ::backdrop unless the guard holds it.
-  for (const name of ['AutomaticUpdatesRows.jsx', 'VersionRows.jsx']) {
-    const src = readFileSync(new URL(`../../components/SettingsView/${name}`, import.meta.url), 'utf8')
-    assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/, name)
-    assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/, name)
-    assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/, name)
-  }
+  const src = readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8')
+  assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/)
+  assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/)
+  assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/)
+})
+
+test('Updates keeps its short actions beside their text on a phone', () => {
+  // The phone rule gives every other Settings action its own full-width line.
+  const phone = pageCss.slice(pageCss.indexOf('/* One phone rule for the actions in Settings'))
+  const rules = phone.slice(0, phone.indexOf('.settings-actions >')).match(/^  \.settings-item[^{\n]*/gm)
+  assert.ok(rules.length >= 5)
+  for (const rule of rules) assert.ok(rule.startsWith('  .settings-item:where(:not(.settings-list--compact *))'), rule)
+  assert.match(pageCss, /\.settings-list--compact \.settings-item--icon-row \{ min-height: 54px; padding-block: 10px; \}/)
 })
 
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
@@ -432,7 +440,7 @@ test('the Updates row keeps its status readable on a phone: actions wrap and sta
   assert.match(updateCss, /\.platform-updates__row \{ flex-wrap: wrap;/)
   assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
   assert.match(updateCss, /\.platform-updates \.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
-  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
+  assert.match(updateCss, /@container settings \(max-width: 300px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
 })
 
 test('effort stops on touch: 44 px tall areas that meet halfway and do not grow with the selected dot', () => {

@@ -130,6 +130,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
    turns 71px into the 64px those rows measure there. */
 .settings-item--icon-row { min-height: 66px; }
 @media (min-width: 1024px) { .settings-item--icon-row { min-height: 71px; } }
+/* A compact list (Updates): short actions stay beside their text at every
+   width, so its rows are only as tall as their text and icon need. */
+.settings-list--compact .settings-item--icon-row { min-height: 54px; padding-block: 10px; }
 
 .settings-item__icon {
   box-sizing: border-box;
@@ -652,16 +655,17 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   .settings-item { padding: 12px 14px; }
   .settings-item-panel { padding: 4px 14px 14px; }
   .settings-group { margin-top: 26px; }
-  /* One phone rule for every action in Settings (the Updates card is the
-     model): the text keeps the full width and each button gets its own
-     full-width 44px line. No button sits squeezed beside text. */
-  .settings-item:has(> .settings__btn, > .settings-item__trail > .settings__btn) { flex-wrap: wrap; }
-  .settings-item:has(> .settings__btn, > .settings-item__trail > .settings__btn) > .settings-item__body { flex: 1 1 60%; }
-  .settings-item > .settings-item__trail:has(> .settings__btn) { flex: 1 1 100%; }
-  .settings-item > .settings__btn { flex: 1 1 100%; }
-  .settings-item > .settings-item__trail > .settings__btn { flex: 1 1 auto; }
-  .settings-item > .settings__btn,
-  .settings-item > .settings-item__trail > .settings__btn,
+  /* One phone rule for the actions in Settings: the text keeps the full
+     width and each button gets its own full-width 44px line, so no button
+     sits squeezed beside text. A compact list opts out: its labels are short
+     enough to fit there. */
+  .settings-item:where(:not(.settings-list--compact *)):has(> .settings__btn, > .settings-item__trail > .settings__btn) { flex-wrap: wrap; }
+  .settings-item:where(:not(.settings-list--compact *)):has(> .settings__btn, > .settings-item__trail > .settings__btn) > .settings-item__body { flex: 1 1 60%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail:has(> .settings__btn) { flex: 1 1 100%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings__btn { flex: 1 1 100%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail > .settings__btn { flex: 1 1 auto; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings__btn,
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail > .settings__btn,
   .settings-actions > .settings__btn {
     display: inline-flex;
     align-items: center;

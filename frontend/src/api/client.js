@@ -2102,11 +2102,8 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
-    // The release channel, the running version and its local changes.
+    // The release channel and the running version.
     version: () => apiFetch('/platform/version'),
-    versionDiff: ({ head, comparison, tree }) => apiFetch(
-      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
-    ),
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
