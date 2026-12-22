@@ -27,7 +27,7 @@ function layoutPoint(x, y, space) {
  * Chat-pane image viewer with pointer-centred wheel/pinch zoom, drag pan,
  * double-click/tap zoom, and optional gallery navigation.
  */
-export default function ImageLightbox({
+export default function ImageLightboxViewer({
   src,
   alt,
   items,
