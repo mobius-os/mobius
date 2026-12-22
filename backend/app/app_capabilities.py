@@ -936,6 +936,11 @@ def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
   return _granted_origins(contract, NETWORK_DIRECT_CAPABILITY)
 
 
+def named_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The download sites a contract's asset grant names itself, if any."""
+  return _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
+
+
 def device_asset_origins(contract: dict[str, Any] | None) -> list[str]:
   """The origins the device-asset relay may fetch for this contract's app.
 
@@ -943,10 +948,7 @@ def device_asset_origins(contract: dict[str, Any] | None) -> list[str]:
   sites, read here rather than copied into the contract; with neither,
   nothing is reachable.
   """
-  return (
-    _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
-    or direct_network_origins(contract)
-  )
+  return named_asset_origins(contract) or direct_network_origins(contract)
 
 
 def agent_tools_from_contract(contract: dict[str, Any] | None) -> list[dict[str, Any]]:

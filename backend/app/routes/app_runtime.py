@@ -12,8 +12,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app import activity, app_consent, models, theme
-from app.app_capabilities import device_asset_origins, passive_block_module_digest
+from app import activity, app_consent, app_git, models, theme
+from app.app_capabilities import (
+  device_asset_origins,
+  named_asset_origins,
+  normalize_runtime_capabilities,
+  passive_block_module_digest,
+)
 from app.config import get_settings
 from app.database import get_db
 from app.deps import authorize_app_module_token, get_current_owner
@@ -73,6 +78,29 @@ def _declared_v1(value: object) -> dict | None:
   return value if isinstance(value, dict) and value.get("version") == 1 else None
 
 
+def _app_asset_origins(app: models.App) -> list[str]:
+  """The origins this app's own asset requests may use.
+
+  The stored contract answers, except for a local app whose contract names no
+  download sites: the previous release's metadata save rebuilds that contract
+  without `download_origins`, which would swap the reviewed sites for the
+  `network.direct` ones. The save leaves `source_commit` alone, so the applied
+  `mobius.json` still says whether sites were named. If it cannot be read,
+  nothing is reachable until the source is applied (reviewed) again.
+  """
+  contract = app.capability_contract
+  if app.manifest_url or not app.source_commit or named_asset_origins(contract):
+    return device_asset_origins(contract)
+  raw = app_git.ref_file(app.source_dir, app.source_commit, "mobius.json")
+  if raw is None:
+    return []
+  try:
+    applied = {"runtime": normalize_runtime_capabilities(json.loads(raw))}
+  except ValueError:
+    return []
+  return named_asset_origins(applied) or device_asset_origins(contract)
+
+
 def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
   """The app's reviewed asset declaration, the origins its own asset requests
   may fetch from, and whether it may also download shell-owned speech models."""
@@ -87,7 +115,7 @@ def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
       status_code=403,
       detail="This app has not declared device asset storage or speech-model management.",
     )
-  origins = device_asset_origins(contract) if cache else []
+  origins = _app_asset_origins(app) if cache else []
   return declaration, origins, speech is not None
 
 
@@ -259,7 +287,10 @@ async def relay_device_asset_range(
   before retaining each chunk in browser Cache Storage.
   """
   app = live_app_or_404(db, app_id)
-  declaration, app_origins, speech_models = _device_asset_grant(app)
+  # Off the event loop: the grant may read the app's applied source.
+  declaration, app_origins, speech_models = await asyncio.to_thread(
+    _device_asset_grant, app,
+  )
   limits = declaration.get("limits") or {}
   max_asset_bytes = int(limits.get("max_asset_bytes") or 0)
   max_chunk_bytes = int(limits.get("max_chunk_bytes") or 0)

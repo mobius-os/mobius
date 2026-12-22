@@ -15,7 +15,9 @@ from app.app_capabilities import runtime_declaration_from_contract
 from app.app_capabilities import normalize_runtime_capabilities
 from app.config import get_settings
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
-from test_app_fixtures import accept_app_consent, create_local_app, write_local_source
+from test_app_fixtures import (
+  accept_app_consent, create_local_app, release_before_asset_sites, write_local_source,
+)
 from tests.test_apps_install import (  # noqa: F401
   JSX,
   _bypass_cron_scaffold,
@@ -649,34 +651,6 @@ _DIRECT_BOTH = {
 }
 
 
-def _release_before_asset_sites(monkeypatch):
-  """The previous release's reading of a stored contract: its asset capability
-  takes no `origins`, and a local metadata edit rebuilds the runtime grants
-  from `runtime_declaration_from_contract` as it was then (frozen here)."""
-  from app import app_capabilities
-
-  definitions = {
-    key: dict(value) for key, value in app_capabilities.RUNTIME_CAPABILITY_DEFINITIONS.items()
-  }
-  for key in ("origins", "origins_optional", "origins_key"):
-    definitions["device.asset-cache"].pop(key, None)
-  monkeypatch.setattr(app_capabilities, "RUNTIME_CAPABILITY_DEFINITIONS", definitions)
-
-  def previous_runtime_declaration(contract):
-    declaration = {}
-    for capability_id, value in contract["runtime"].items():
-      declaration[capability_id] = {
-        "version": value.get("version"),
-        "reason": value.get("reason"),
-        "limits": dict(value.get("limits") or {}),
-      }
-      if isinstance(value.get("origins"), list):
-        declaration[capability_id]["origins"] = list(value["origins"])
-    return declaration
-
-  return previous_runtime_declaration
-
-
 @pytest.mark.parametrize("capabilities", [
   {"device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]}},
   {
@@ -695,7 +669,7 @@ def test_a_rolled_back_release_can_still_rebuild_the_contract_and_the_upgrade_ke
   sites = device_asset_origins(stored)
 
   with monkeypatch.context() as older_release:
-    previous_declaration = _release_before_asset_sites(older_release)
+    previous_declaration = release_before_asset_sites(older_release)
     # The older metadata edit re-parses what it stored; this used to raise
     # "Capability `device.asset-cache` does not take origins".
     rebuilt = normalize_runtime_capabilities(

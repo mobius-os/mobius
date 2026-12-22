@@ -1,12 +1,13 @@
 """The device-asset relay is bounded, owner-only, and never retains bytes."""
 
 import re
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 import pytest
-from test_app_fixtures import create_local_app
+from test_app_fixtures import create_local_app, release_before_asset_sites
 
 from app.routes import app_runtime
 from app.routes.app_runtime import _is_https_device_asset_url, _parse_content_range
@@ -583,3 +584,71 @@ def test_reviewed_origin_match_is_exact(url):
 def test_reviewed_origin_match_ignores_host_case_and_the_default_port():
   allowed = ["https://assets.example.com"]
   assert app_runtime._origin_allowed("https://ASSETS.example.com:443/m.bin", allowed) is True
+
+
+_NAMED = "https://models.example.com/model.bin"
+_NETWORK = "https://assets.example.com/model.bin"
+
+
+def _save_with_the_previous_release(client, auth, monkeypatch, app):
+  """Rename the app as a rolled-back release would, and return what it stored."""
+  with monkeypatch.context() as older_release:
+    release_before_asset_sites(older_release)
+    renamed = client.patch(f"/api/apps/{app['id']}", headers=auth, json={"name": "Renamed"})
+  assert renamed.status_code == 200, renamed.text
+  return renamed.json()["capability_contract"]["runtime"]
+
+
+def _relay_statuses(client, auth, app, *urls):
+  async def fake_open(*_args):
+    return _FakeCloser(), _FakeUpstream(b"hello"), 100
+
+  with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
+    return [_relay(client, auth, app, url).status_code for url in urls]
+
+
+@pytest.mark.parametrize("has_network_sites", [True, False])
+def test_named_sites_stay_the_grant_after_the_previous_release_saves_the_app(
+  client, auth, monkeypatch, has_network_sites,
+):
+  capabilities = {
+    "device.asset-cache": {
+      "version": 1, "limits": _LIMITS, "origins": ["https://models.example.com"],
+    },
+  }
+  if has_network_sites:
+    capabilities["network.direct"] = {
+      "version": 1, "origins": ["https://assets.example.com"],
+    }
+  app = create_local_app(client, auth, name="Models", capabilities=capabilities)
+
+  saved = _save_with_the_previous_release(client, auth, monkeypatch, app)
+
+  assert "download_origins" not in saved["device.asset-cache"]
+  assert _relay_statuses(client, auth, app, _NAMED, _NETWORK) == [200, 403]
+
+
+def test_an_app_that_never_named_sites_keeps_its_network_sites_after_that_save(
+  client, auth, monkeypatch,
+):
+  app = _create_reviewed_host_app(client, auth)
+
+  _save_with_the_previous_release(client, auth, monkeypatch, app)
+
+  assert _relay_statuses(client, auth, app, _NETWORK, _NAMED) == [200, 403]
+
+
+def test_nothing_is_downloadable_until_reapply_when_the_applied_source_is_unreadable(
+  client, auth, monkeypatch,
+):
+  app = _create_reviewed_host_app(client, auth, origins=["https://models.example.com"])
+  _save_with_the_previous_release(client, auth, monkeypatch, app)
+  shutil.rmtree(Path(app["source_dir"]) / ".git")
+
+  assert _relay_statuses(client, auth, app, _NAMED, _NETWORK) == [403, 403]
+
+  reapplied = client.post(
+    "/api/apps/apply", headers=auth, json={"source_dir": app["source_dir"]},
+  )
+  assert reapplied.status_code == 200, reapplied.text
+  assert _relay_statuses(client, auth, app, _NAMED, _NETWORK) == [200, 403]

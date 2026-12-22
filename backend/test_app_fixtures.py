@@ -120,6 +120,38 @@ def accept_app_consent(client, headers, app_id):
     assert accepted.status_code == 200, accepted.text
 
 
+def release_before_asset_sites(monkeypatch):
+  """Act as the previous release reading stored contracts: its asset capability
+  takes no `origins`, and a local metadata edit rebuilds the runtime grants
+  with `runtime_declaration_from_contract` as it was then (frozen here)."""
+  from app import app_capabilities
+
+  definitions = {
+    key: dict(value) for key, value in app_capabilities.RUNTIME_CAPABILITY_DEFINITIONS.items()
+  }
+  for key in ("origins", "origins_optional", "origins_key"):
+    definitions["device.asset-cache"].pop(key, None)
+  monkeypatch.setattr(app_capabilities, "RUNTIME_CAPABILITY_DEFINITIONS", definitions)
+
+  def previous_runtime_declaration(contract):
+    runtime = contract.get("runtime", {}) if contract else {}
+    declaration = {}
+    for capability_id, value in runtime.items():
+      declaration[capability_id] = {
+        "version": value.get("version"),
+        "reason": value.get("reason"),
+        "limits": dict(value.get("limits") or {}),
+      }
+      if isinstance(value.get("origins"), list):
+        declaration[capability_id]["origins"] = list(value["origins"])
+    return declaration
+
+  monkeypatch.setattr(
+    app_capabilities, "runtime_declaration_from_contract", previous_runtime_declaration,
+  )
+  return previous_runtime_declaration
+
+
 def create_local_app(
   client,
   headers: dict,
