@@ -358,12 +358,21 @@ def finished_helper_reach(parent_chat_id: str, name: str | None) -> str:
   )
 
 
-def _helper_reach(
-  status: str, parent_chat_id: str | None, delegation: Any | None,
-) -> str | None:
-  if delegation is None or status not in _FINISHED_HELPER_STATUSES:
-    return None
-  return finished_helper_reach(str(parent_chat_id), str(delegation.task_key))
+FINISHED_HELPERS_NOTE = (
+  "A helper whose status is "
+  + ", ".join(sorted(_FINISHED_HELPER_STATUSES - {"cancelled"}))
+  + " or cancelled reads a note only when its parent follows up with "
+  "message_agent; send your note to its parent_chat_id instead."
+)
+
+
+def _finished_helpers_note(peers: list[dict[str, Any]]) -> dict[str, str]:
+  """The one line a listing with finished helpers says about reaching them."""
+  finished = any(
+    peer.get("parent_chat_id") and peer.get("status") in _FINISHED_HELPER_STATUSES
+    for peer in peers
+  )
+  return {"finished_helpers": FINISHED_HELPERS_NOTE} if finished else {}
 
 
 def _delegation_status(
@@ -553,7 +562,6 @@ def scope_participants(
       "provider": provider,
       "parent_chat_id": parent_chat_id,
       "status": status,
-      "reach": _helper_reach(status, parent_chat_id, delegation),
       "online": is_alive(chat_id),
       "is_current": chat_id == current_chat_id,
       "scope_member": True,
@@ -564,7 +572,7 @@ def scope_participants(
     if chat_id in hidden:
       result[-1].update(
         name=f"an agent of {people.get(chat_id, 'the owner')}",
-        title=None, goal=None, reach=None, private=True,
+        title=None, goal=None, private=True,
       )
   return sorted(
     result,
@@ -796,7 +804,6 @@ def _idle_peers(
       ),
       "parent_chat_id": parent_chat_id,
       "status": status,
-      "reach": _helper_reach(status, parent_chat_id, delegation),
       "online": registry.is_alive(chat_id),
       "is_current": chat_id == current_chat_id,
       "scope_member": False,
@@ -1102,7 +1109,7 @@ def serialize_messages(
 
 _MODEL_PEER_KEYS = (
   "id", "name", "title", "person", "role", "provider", "parent_chat_id", "status",
-  "reach", "online", "is_current", "scope_member", "goal", "private",
+  "online", "is_current", "scope_member", "goal", "private",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
@@ -1113,9 +1120,14 @@ _MODEL_MESSAGE_KEYS = (
 def model_peer(
   peer: dict[str, Any], *, include_ended_at: bool = False,
 ) -> dict[str, Any]:
-  """The token-bounded peer shape an agent sees in context and tool results."""
+  """The token-bounded peer shape an agent sees in context and tool results.
+
+  A flag is present only when it is true: most rows are idle chats outside
+  the reader's scope, and spelling out what each is not made a list half again as long.
+  """
   result = {
-    key: peer[key] for key in _MODEL_PEER_KEYS if peer.get(key) is not None
+    key: peer[key] for key in _MODEL_PEER_KEYS
+    if peer.get(key) is not None and peer[key] is not False
   }
   if include_ended_at and peer.get("ended_at") is not None:
     result["ended_at"] = peer["ended_at"]
@@ -1496,6 +1508,7 @@ def agent_context_snapshot(
     "scope": {"kind": scope.kind, "id": scope.id},
     "self_chat_id": chat_id,
     "collaborators": collaborators[:MAX_CONTEXT_PEERS],
+    **_finished_helpers_note(collaborators[:MAX_CONTEXT_PEERS]),
     "messages": messages,
   }
   if delivered_rows:
@@ -1564,11 +1577,10 @@ def agent_network_snapshot(
     "scope": {"kind": scope.kind, "id": scope.id},
     "self_chat_id": chat_id,
     "peers": [model_peer(peer) for peer in page.peers],
-    "scope_peer_ids": page.scope_peer_ids,
+    **_finished_helpers_note(page.peers),
     "peer_total": page.total,
     "online_peer_total": page.online_total,
-    "peers_truncated": page.next_cursor is not None,
-    "next_peer_cursor": page.next_cursor,
+    **({"next_peer_cursor": page.next_cursor} if page.next_cursor else {}),
   }
 
 
