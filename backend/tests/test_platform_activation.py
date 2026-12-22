@@ -268,6 +268,25 @@ def test_linked_helper_needs_an_image_when_agent_root_is_off(
     assert got["level"] == level, path
 
 
+def test_helper_newer_than_the_image_needs_an_image_when_agent_root_is_off(
+  agent_sudo_off, image_scripts, tmp_path, monkeypatch,
+):
+  """Boot links only the image's scripts, so a helper the image does not have
+  yet cannot arrive with a source-only update."""
+  checkout = tmp_path / "checkout"
+  (checkout / "backend" / "scripts").mkdir(parents=True)
+  monkeypatch.setattr(activation, "CHECKOUT_DIR", checkout)
+  _executable(checkout / "backend" / "scripts", "new-helper")
+  _executable(checkout / "backend" / "scripts", "new_module.py", 0o644)
+
+  for path, level in (
+    ("backend/scripts/new-helper", "image_rebuild"),
+    ("backend/scripts/new_module.py", "live"),
+  ):
+    got = activation.classify_activation([path], deployment="self_hosted")
+    assert got["level"] == level, path
+
+
 def test_linked_helper_stays_live_when_agent_root_is_on(image_scripts):
   _executable(image_scripts, "mapi")
 

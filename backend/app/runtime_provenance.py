@@ -10,8 +10,9 @@ deployment cutover checks.
 Only image-owned modules are compared.  A module the frozen launcher starts
 from the served checkout is authoritative there, so its served and image copies
 are allowed to differ; treating that as a mismatch would report a permanent,
-meaningless "stale".  With ``MOBIUS_AGENT_SUDO=0`` the launcher starts the image
-copy instead, so that module is image-owned and compared like the rest.
+meaningless "stale".  That stays true with ``MOBIUS_AGENT_SUDO=0``, where the
+launcher starts the image copy: activation reports a local broker edit as needing
+an image, not as image damage.
 """
 
 from __future__ import annotations

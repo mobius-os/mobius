@@ -141,6 +141,10 @@ _IMAGE_RUN_RUNTIME_MODULE_RULE = _Rule(
 # agent root is disabled (see the helper loop in ``entrypoint.sh``).
 IMAGE_SCRIPTS_DIR = Path("/app/scripts")
 
+# The served platform checkout, where a helper the image does not have yet
+# first appears.
+CHECKOUT_DIR = Path(os.environ.get("MOBIUS_PLATFORM_DIR", "/data/platform"))
+
 _LIVE_MAINTENANCE_RULE = _Rule(
   "live_maintenance_tooling",
   ActivationLevel.LIVE,
@@ -351,15 +355,19 @@ def _is_image_linked_helper(path: str) -> bool:
   """Whether boot links this script from the image when agent root is off.
 
   Mirrors the helper loop in ``entrypoint.sh``: a direct child of the image's
-  scripts directory that is executable, except ``entrypoint.sh`` itself.
+  scripts directory that is executable, except ``entrypoint.sh`` itself. A
+  helper newer than the image has no image copy yet, so the checkout's mode
+  says whether the next image will link it.
   ``pm-commit`` and the bootstrap scripts have their own earlier rules, so
   only a path the live-tooling rule would claim reaches this check.
   """
   directory, _, name = path.rpartition("/")
   if directory != "backend/scripts" or name == "entrypoint.sh":
     return False
-  baked = IMAGE_SCRIPTS_DIR / name
-  return baked.is_file() and os.access(baked, os.X_OK)
+  script = IMAGE_SCRIPTS_DIR / name
+  if not script.exists():
+    script = CHECKOUT_DIR / path
+  return script.is_file() and os.access(script, os.X_OK)
 
 
 def _rule_for_activation(path: str) -> _Rule | None:
