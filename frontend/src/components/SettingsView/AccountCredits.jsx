@@ -43,6 +43,7 @@ export default function AccountCredits({ wallet }) {
             payoutsUrl: summary.payouts_url || '',
             serviceHost: summary.service_host || '',
             onQuote: wallet.quoteWithdrawal,
+            onRetryQuote: wallet.retryQuote,
             onConfirm: wallet.confirmWithdrawal,
             onCancel: wallet.cancelWithdrawal,
             onCheck: wallet.checkWithdrawal,

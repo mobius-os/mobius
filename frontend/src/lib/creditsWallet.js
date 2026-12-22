@@ -287,7 +287,8 @@ export function withdrawalLabel(status) {
  * has not confirmed is provisional: the next wallet read states where it
  * stands instead (useWallet).
  *
- * A quote sends nothing and shows itself, so it has nothing more to say. A
+ * A quote sends nothing and shows itself, so it has nothing more to say. Asked
+ * for again (`requote`), it may have ended elsewhere meanwhile, and says so. A
  * confirmation that answers another quote sent nothing either: the exchange
  * rate ran out, and the owner confirms the new one on its own.
  *
@@ -303,6 +304,9 @@ export function withdrawalLabel(status) {
 export function payoutOutcome(action, result, currency) {
   if (action === 'quote') {
     return result?.payout_id ? { provisional: true, text: null } : payoutUncertain(action)
+  }
+  if (action === 'requote' && (result?.quote || result?.status === 'quoted')) {
+    return result.quote ? { provisional: true, text: null } : payoutUncertain(action)
   }
   if (action === 'convert') {
     if (result?.status !== 'done') return payoutUncertain(action)
@@ -340,6 +344,7 @@ export function payoutUncertain(action) {
     provisional: true,
     text: {
       quote: 'We could not load the fee for this withdrawal. Nothing was sent.',
+      requote: 'We could not load the fee for this withdrawal. Check where it stands below.',
       convert: 'We could not confirm whether these earnings became credits. Your wallet below shows where they stand.',
       cancel: 'We could not confirm whether this withdrawal was cancelled. Your wallet below shows where it stands.',
     }[action] || 'We could not confirm whether this withdrawal was sent. Check it before trying again; checking never starts another.',

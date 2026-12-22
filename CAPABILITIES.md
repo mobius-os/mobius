@@ -279,6 +279,10 @@ and answers the quote, which `earnings.quote` also shows. Show the owner its
 `send_minor`, `fee_minor` and `receive`, then send exactly that quote with
 `POST /payouts/{payout_id}/confirm`, `pairing` and its `quote_version`, or
 return the earnings with `POST /payouts/{payout_id}/cancel` and `pairing`.
+If Stripe couldn't be read, the withdrawal is reserved without a quote (a
+`quoted` entry in `earnings.withdrawals`, `earnings.quote` null): ask again
+with `POST /payouts/{payout_id}/quote` and `pairing`, which answers that
+withdrawal and its `quote` and never reserves another.
 A replaced quote is never sent: confirming it answers a new quote (or 409
 `quote_changed`) for the owner to confirm. A quote lasts 30 minutes
 (`expires_at`); confirming it later answers 409 `quote_expired` with the

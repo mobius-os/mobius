@@ -102,6 +102,8 @@ export function useWallet({ queryClient, active }) {
       // already offered, or for a withdrawal that is or may still be open.
       const hadCheck = openedHere || prior?.retryWithdrawal
         || prior?.earnings?.withdrawal_unresolved || prior?.earnings?.quote
+        // Reserved, though its fee could not be loaded.
+        || prior?.earnings?.withdrawal_status === 'quoted'
       const failed = !next.earnings && (next.error || next.mode === 'unknown')
       return {
         ...next,
@@ -303,6 +305,9 @@ export function useWallet({ queryClient, active }) {
     checkWithdrawal,
     quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (
       movePayout('quote', 'payouts/quote', { pairing: shown, amount_minor, destination_ref })),
+    // Names the withdrawal it asks about, so it can never reserve another.
+    retryQuote: ({ pairing: shown, payout_id }) => (
+      movePayout('requote', `payouts/${payout_id}/quote`, { pairing: shown })),
     confirmWithdrawal: ({ pairing: shown, payout_id, quote_version }) => (
       movePayout('confirm', `payouts/${payout_id}/confirm`, { pairing: shown, quote_version })),
     cancelWithdrawal: ({ pairing: shown, payout_id }) => (

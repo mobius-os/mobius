@@ -700,6 +700,7 @@ def test_history_never_reads_another_pairing_into_the_current_window(client, aut
   ("v2/payouts/convert", CONVERSION, "v2/payouts/convert"),
   ("payouts/quote", WITHDRAWAL, "payouts/quote"),
   (f"payouts/{PAYOUT_ID}/confirm", CONFIRMATION, f"payouts/{PAYOUT_ID}/confirm"),
+  (f"payouts/{PAYOUT_ID}/quote", CANCELLATION, f"payouts/{PAYOUT_ID}/quote"),
   (f"payouts/{PAYOUT_ID}/cancel", CANCELLATION, f"payouts/{PAYOUT_ID}/cancel"),
 ])
 def test_moving_earnings_requires_the_confirmed_pairing_and_exact_terms(
@@ -1157,6 +1158,7 @@ OWNER_CREDIT_ROUTES = [
   ("POST", "/api/identity/credits/v2/payouts/convert", CONVERSION),
   ("POST", "/api/identity/credits/payouts/quote", WITHDRAWAL),
   ("POST", f"/api/identity/credits/payouts/{PAYOUT_ID}/confirm", CONFIRMATION),
+  ("POST", f"/api/identity/credits/payouts/{PAYOUT_ID}/quote", CANCELLATION),
   ("POST", f"/api/identity/credits/payouts/{PAYOUT_ID}/cancel", CANCELLATION),
   ("POST", "/api/identity/credits/pair/account", None),
   ("POST", "/api/identity/credits/unpair", None),

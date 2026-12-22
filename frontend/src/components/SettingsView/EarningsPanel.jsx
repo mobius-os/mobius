@@ -118,7 +118,7 @@ function QuoteRow({ title, value }) {
 export default function EarningsPanel({
   earnings, currency, pairing = null, busy = '',
   payoutsUrl = '', serviceHost = '',
-  onQuote = () => {}, onConfirm = () => {}, onCancel = () => {}, onCheck = () => {}, onKeep = () => {},
+  onQuote = () => {}, onRetryQuote = () => {}, onConfirm = () => {}, onCancel = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
   const [asking, setAsking] = useState(null)
   const [typed, setTyped] = useState('')
@@ -283,9 +283,9 @@ export default function EarningsPanel({
                   {busy === 'confirm' ? 'Sending…' : 'Confirm withdrawal'}
                 </button>
               ) : (
-                <button type="button" className="settings__btn settings__btn--sm" disabled={!pairing || Boolean(busy)} aria-busy={busy === 'quote'}
-                  onClick={() => onQuote({ pairing, amount_minor: unread.amount_minor, destination_ref: earnings.destination_ref })}>
-                  {busy === 'quote' ? 'Loading…' : 'Try again'}
+                <button type="button" className="settings__btn settings__btn--sm" disabled={!pairing || Boolean(busy)} aria-busy={busy === 'requote'}
+                  onClick={() => onRetryQuote({ pairing, payout_id: unread.id })}>
+                  {busy === 'requote' ? 'Loading…' : 'Try again'}
                 </button>
               )}
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={!pairing || Boolean(busy)} aria-busy={busy === 'cancel'}

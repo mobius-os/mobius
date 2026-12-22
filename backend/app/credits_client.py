@@ -1273,6 +1273,11 @@ def quote_withdrawal(pairing: str, amount_minor: int, destination_ref: str) -> d
     "amount_minor": amount_minor, "destination_ref": destination_ref})
 
 
+def finish_quote(pairing: str, payout_id: str) -> dict:
+  """Ask again for the quote of this one withdrawal; never another."""
+  return _payout(pairing, f"payouts/{_path_piece(payout_id, _UUID)}/quote", {})
+
+
 def confirm_withdrawal(pairing: str, payout_id: str, quote_version: int) -> dict:
   return _payout(pairing, f"payouts/{_path_piece(payout_id, _UUID)}/confirm", {
     "quote_version": quote_version})

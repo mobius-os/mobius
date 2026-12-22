@@ -53,7 +53,7 @@ function stubServer() {
       return json({ mode: 'customer', pairing: server.pairing, balance: { available: '1.00' },
         ...(server.earnings ? { earnings: server.earnings } : {}) })
     }
-    if (/^\/identity\/credits\/(v2\/payouts\/convert|payouts\/quote|payouts\/w-1\/(confirm|cancel))$/.test(path)) {
+    if (/^\/identity\/credits\/(v2\/payouts\/convert|payouts\/quote|payouts\/w-1\/(quote|confirm|cancel))$/.test(path)) {
       return json(server.payout || { status: 'done', amount: '8.00' }, server.payoutStatus || 200)
     }
     if (path.startsWith('/identity/credits/transactions')) return json({ transactions: [] })
@@ -500,6 +500,36 @@ test('a_shown_quote_stays_reachable_when_a_later_read_fails_but_not_for_another_
   window.dispatchEvent(new Event('focus'))
   await tick()
   assert.equal(result.current.summary.retryWithdrawal, false)
+})
+
+test('a_reservation_whose_fee_never_loaded_stays_reachable_when_a_later_read_fails', async () => {
+  const server = stubServer()
+  server.earnings = { ...withdrawable, quote: null, withdrawal_status: 'quoted' }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.earnings, undefined)
+  assert.equal(result.current.summary.retryWithdrawal, true)
+})
+
+test('loading_a_fee_again_names_its_withdrawal_and_says_when_it_ended_elsewhere', async () => {
+  const server = stubServer()
+  server.earnings = { ...withdrawable, quote: null, withdrawal_status: 'quoted' }
+  server.payout = { id: 'w-1', status: 'quoted', quote: { payout_id: 'w-1', quote_version: 1 } }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  await result.current.retryQuote({ pairing: 'p-old', payout_id: 'w-1' })
+  await tick()
+  assert.deepEqual(payoutCalls(server).map(({ path, body }) => [path, body]), [
+    ['/identity/credits/payouts/w-1/quote', { pairing: 'p-old' }]])
+  assert.equal(result.current.earningsNotice, null)
+
+  server.payout = { id: 'w-1', status: 'canceled', quote: null }
+  await result.current.retryQuote({ pairing: 'p-old', payout_id: 'w-1' })
+  await tick()
+  assert.equal(result.current.earningsNotice, 'This withdrawal was not sent. The money is back in your earnings.')
 })
 
 test('a_refused_quote_keeps_the_services_reason_after_the_wallet_is_read_again', async () => {

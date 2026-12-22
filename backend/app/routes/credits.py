@@ -85,7 +85,7 @@ class _ConfirmWithdrawalRequest(BaseModel):
   quote_version: int = Field(strict=True, ge=0)
 
 
-class _CancelWithdrawalRequest(BaseModel):
+class _ReservedWithdrawalRequest(BaseModel):
   pairing: str = Field(min_length=1, max_length=64)
 
 
@@ -538,6 +538,17 @@ def quote_credits_withdrawal(
     credits_client.quote_withdrawal, body.pairing, body.amount_minor, body.destination_ref)
 
 
+@router.post("/payouts/{payout_id}/quote")
+def finish_credits_quote(
+  payout_id: str,
+  body: _ReservedWithdrawalRequest,
+  _owner: models.Owner = Depends(get_credits_controller),
+):
+  """Ask again for the fee of a withdrawal already reserved, when it could
+  not be read before. Answers that withdrawal as it is now, never another."""
+  return _credits(credits_client.finish_quote, body.pairing, payout_id)
+
+
 @router.post("/payouts/{payout_id}/confirm")
 def confirm_credits_withdrawal(
   payout_id: str,
@@ -552,7 +563,7 @@ def confirm_credits_withdrawal(
 @router.post("/payouts/{payout_id}/cancel")
 def cancel_credits_withdrawal(
   payout_id: str,
-  body: _CancelWithdrawalRequest,
+  body: _ReservedWithdrawalRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Cancel a quoted withdrawal; its earnings come back."""
