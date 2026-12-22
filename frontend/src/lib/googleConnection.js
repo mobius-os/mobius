@@ -2,7 +2,6 @@
 import { api } from '../api/client.js'
 
 const REQUEST_TIMEOUT_MS = 60_000
-const LEARN_TIMEOUT_MS = 120_000
 
 export const GOOGLE_STATUS_KEY = ['google-connection', 'status']
 // Where the owner reviews or removes Möbius's access on Google's side.
@@ -60,16 +59,21 @@ export async function disconnectGoogle() {
 
 export const GOOGLE_EMAIL_STYLE_KEY = ['google-connection', 'email-style']
 
-/** The generated email-writing-style skill: { status: none | ready | blocked, content?, message?, sample? }. */
+/** The saved email-writing-style skill: { status: none | ready, content? }. */
 export async function fetchEmailStyle() {
   return call(options => api.googleConnection.emailStyle(options), 'Could not check your email writing style.')
 }
 
-// Reading the sample takes a while: up to 200 sent messages, a few at a time.
-export async function learnEmailStyle(sampleSize) {
-  return call(options => api.googleConnection.learnEmailStyle(sampleSize, { ...options, timeoutMs: LEARN_TIMEOUT_MS }),
-    'Could not learn your email writing style.')
-}
+/** The guide as the owner reads it: without the skill's frontmatter, comments or the title Settings already shows. */
+export const emailStyleGuideText = content => String(content || '')
+  .replace(/^---\n[\s\S]*?\n---\n/, '')
+  .replace(/<!--[\s\S]*?-->/g, '')
+  .trim()
+  .replace(/^# .*\n+/, '')
+
+// The editable first messages of the chats that learn and update the guide; the owner sends them.
+export const EMAIL_STYLE_LEARN_REQUEST = 'Learn how I write emails from the last 100 I sent, and save it as a skill named email-writing-style that agents read before writing any email for me. Include my greetings, sign-offs, punctuation and habits, the sentences I really use grouped by situation, and a few of my whole emails as examples. Skip quoted replies, forwards and anything an agent wrote.'
+export const EMAIL_STYLE_UPDATE_REQUEST = 'Update my email-writing-style skill from the last 100 emails I sent. Keep what still fits, add sentences I really use, and show me what changed. Skip quoted replies, forwards and anything an agent wrote.'
 
 export const anyConnected = status => status.services.some(service => service.connected)
 

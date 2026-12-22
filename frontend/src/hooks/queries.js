@@ -984,12 +984,13 @@ export const modelQueries = {
   // settings reload too: they list background rows only for selectable
   // providers, so a stale draft would save a placeholder over the owner's row.
   // A reconnect may select a different account, so that provider's allowance
-  // is cleared rather than shown while the new reading is in flight.
+  // is cleared rather than shown while the new reading is in flight. Without a
+  // provider only an app's model list changed, and every allowance stays.
   providersChanged: (queryClient, provider) => Promise.all([
     invalidateModelRegistry(queryClient),
     authQueries.provider.statuses.invalidate(queryClient),
     queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
-    settingsQueries.providerUsage.reset(queryClient, provider),
+    provider && settingsQueries.providerUsage.reset(queryClient, provider),
   ]),
 }
 

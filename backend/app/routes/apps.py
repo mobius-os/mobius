@@ -3960,6 +3960,9 @@ async def delete_app_data(
     app.updated_at = now_naive_utc()
     db.commit()
 
+  # The owner's chosen models were in the erased storage.
+  if providers.chosen_models_file(app.capability_contract):
+    await providers.refresh_app_model_providers(data_dir, force=True)
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).
   get_system_broadcast().publish(
