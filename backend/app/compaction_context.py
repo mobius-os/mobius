@@ -1,9 +1,11 @@
 """What a turn restores after its provider compacts context mid-turn.
 
 A turn's start message carries the Goal brief and, for a top-level chat, the
-open owner-request list. Provider-native compaction inside a running turn can
-summarize both away, so each provider's post-compaction boundary takes them
-again, read fresh at that moment:
+open owner-request list; the session's first message carried the installed
+skills. Provider-native compaction inside a running turn can summarize them
+all away, so each provider's post-compaction boundary takes them again, read
+fresh at that moment. Skills come back as file names only: providers clip long
+hook context, and `/api/skills` has the descriptions.
 
 - Claude: a ``SessionStart`` callback (source ``compact``) adds them to the
   very request that continues the compacted turn; ``PreCompact`` marks the
@@ -15,13 +17,14 @@ again, read fresh at that moment:
   It is the only in-turn path: a hook Codex did not discover, or whose call
   failed, leaves the restore to the next turn start and ``owner_input`` list.
 
-Delegated helpers get their assignment brief only: the owner's request list
+Delegated helpers get their assignment brief and the skills: the owner's request list
 belongs to the top-level chat, and a helper asks its parent instead.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -72,12 +75,14 @@ class CompactionContextRefresh:
 
 
 def compaction_context(db, chat_id, run_id, *, delegated):
-  """The Goal brief and, for a top-level turn, the open owner requests, now.
+  """The skills, the Goal brief and a top-level turn's open requests, now.
 
   The lead line names where each part is read whole, so a provider that
   clips hook context still points the agent at the full reads.
   """
+  from app.config import get_settings
   from app.goals import turn_goal_brief
+  from app.skills import installed_skill_files
 
   parts, reads = [], []
   brief = turn_goal_brief(db, chat_id, run_id, delegated=delegated)
@@ -96,9 +101,13 @@ def compaction_context(db, chat_id, run_id, *, delegated):
     if requests:
       parts.append(requests)
       reads.append("open owner requests follow (owner_input with op list shows them)")
-  if not parts:
+  skill_files = installed_skill_files(Path(get_settings().data_dir) / "shared" / "skills")
+  if skill_files:
+    reads.append("installed skills, each read in full before its kind of work (GET /api/skills "
+                 f"describes them): {skill_files}")
+  if not reads:
     return ""
-  return f"Context was compacted; {'; '.join(reads)}.\n" + "\n\n".join(parts)
+  return "\n".join((f"Context was compacted; {'; '.join(reads)}.", "\n\n".join(parts))).rstrip()
 
 
 def compaction_context_refresh(chat_id, run_id, *, delegated):

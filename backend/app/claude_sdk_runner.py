@@ -242,18 +242,39 @@ _CLAUDE_NATIVE_OWNER_INPUT_TOOLS = (
   "AskUserQuestion",
   "request_user_input",
 )
-# Möbius-owned surfaces replace these built-ins entirely: Möbius owns
-# scheduling, notifications, and outbound reporting, and zero recorded native
-# uses exist. Disabling them trims the fixed per-turn tool-schema tax.
-_CLAUDE_UNUSED_BUILTINS = (
-  "CronDelete",
-  "CronList",
-  "EnterWorktree",
-  "ExitWorktree",
-  "DesignSync",
-  "ReportFindings",
-  "PushNotification",
+# Every built-in tool Claude Code gives a Möbius agent. It is an allowlist: a
+# CLI update adds tools of its own (teams, plugins, task lists, a second
+# `ListAgents`), and an agent must not gain, or pay for, one nobody chose here.
+# Search is `grep`/`find` in Bash, as on the other providers. Claude Code's
+# `Skill` tool is offered only for skills the owner's folders carry
+# (`native_skill_options`), never for its bundled and claude.ai-synced ones.
+CLAUDE_BUILTIN_TOOLS = (
+  "Bash",
+  "Edit",
+  "NotebookEdit",
+  "Read",
+  "TaskStop",
+  "ToolSearch",
+  "WebFetch",
+  "WebSearch",
+  "Write",
 )
+
+
+def native_skill_options(cwd: str, env: dict[str, str]) -> dict[str, Any]:
+  """The SDK options that offer the `Skill` tool, or nothing.
+
+  Möbius lists its own skills as `<available_skills>` on every provider. This
+  covers only `.claude/skills` in the session's folder (a project's copy can
+  bring them) and the owner's own Claude folder. Naming them keeps every
+  bundled and synced skill out of the list.
+  """
+  roots = [Path(cwd) / ".claude" / "skills"]
+  if env.get("CLAUDE_CONFIG_DIR"):
+    roots.append(Path(env["CLAUDE_CONFIG_DIR"]) / "skills")
+  names = sorted({entry.parent.name for root in roots for entry in root.glob("*/SKILL.md")})
+  return {"skills": names} if names else {}
+
 
 # Helpers are Möbius's: agents delegate with the Möbius `spawn_agent` tool,
 # whose helpers run on any provider, outlive the turn, and share a helper host
@@ -292,20 +313,7 @@ _ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
 # CLI's own safety prompts, which fall back to `can_use_tool`. Anything not
 # named (another MCP server, a tool a later CLI adds) keeps the callback.
 _CLAUDE_AUTO_ALLOWED_TOOLS = (
-  "Bash",
-  "Edit",
-  "Glob",
-  "Grep",
-  "MultiEdit",
-  "NotebookEdit",
-  "Read",
-  "TaskOutput",
-  "TaskStop",
-  "TodoWrite",
-  "ToolSearch",
-  "WebFetch",
-  "WebSearch",
-  "Write",
+  *CLAUDE_BUILTIN_TOOLS,
   f"mcp__{CONTROL_SERVER_NAME}",
 )
 
@@ -1629,12 +1637,10 @@ async def run_claude_sdk_turn(
       Stop or delete during startup supersedes it, and the turn then ends
       before sending its prompt instead of running unseen.
     bc: Chat broadcast object with a publish(event) method.
-    skills_enabled: When True, offer SDK skills to the agent
-      (`setting_sources` including user+project + `skills="all"`). This
-      is behavior-shifting and defaults OFF so the skill-observability
-      path can ship without changing what the agent does — skill loads
-      are still observed (chip + activity log) whenever a skill does
-      load, regardless of this flag.
+    skills_enabled: When True, load the owner's user and project Claude
+      settings (`setting_sources`) and the skills those folders carry
+      (`native_skill_options`). Möbius's skills do not depend on it: every
+      session gets them as `<available_skills>`.
     connector_plan: Detached owner-managed MCP configuration built before the
       request session was released. It is plain data and never queries SQLite.
     app_room: The ``agent_roles.Room`` a confined app agent runs in, or None.
@@ -2135,15 +2141,6 @@ async def run_claude_sdk_turn(
     # assigned — an outer-scope init would be shadowed by that assignment and
     # read unbound on turns with no rate-limit event.
     rate_limit_resets_at = None
-    # Skills are gated behind the per-owner `skills_enabled` flag. OFF
-    # (the default) keeps the historical posture: `setting_sources=None`
-    # means the SDK loads NO user/project settings, so the Skill tool is
-    # never offered and no skill can load. ON enables user+project
-    # setting sources and `skills="all"` so the agent may load any
-    # installed skill — a behavior-shifting change the owner opts into.
-    # Observability (the skill_loaded event + activity log) lives in the
-    # tool-use dispatch and works whenever a skill loads, independent of
-    # this flag.
     # Capture the CLI subprocess's stderr. The SDK transport only pipes
     # stderr when a callback is registered; without one, a CLI that dies
     # before emitting a structured result surfaces the SDK's generic
@@ -2188,6 +2185,9 @@ async def run_claude_sdk_turn(
       callbacks.before_tool_identity = _turn_identity_hook(str(turn_env_file.path))
     sdk_callbacks = claude_warm.HookRouter(callbacks) if warm else callbacks
 
+    native_skills = (
+      native_skill_options(cwd, base_env) if skills_enabled and app_room is None else {}
+    )
     options_kwargs = {
       # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
@@ -2221,12 +2221,18 @@ async def run_claude_sdk_turn(
       # Delegated turns override this with acceptEdits below.
       "permission_mode": "default",
       "can_use_tool": sdk_callbacks.can_use_tool,
+      # Workflows belong to the owner's top effort tier only.
+      "tools": [
+        *CLAUDE_BUILTIN_TOOLS,
+        *(("Workflow",) if _ultracode else ()),
+        *(("Skill",) if native_skills else ()),
+      ],
+      **native_skills,
       "allowed_tools": list(_CLAUDE_AUTO_ALLOWED_TOOLS),
       "disallowed_tools": [
         *_CLAUDE_BUILTIN_HELPER_TOOLS,
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
         *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-        *_CLAUDE_UNUSED_BUILTINS,
       ],
       "cli_path": _claude_cli_path(),
       "stderr": sdk_callbacks.stderr,
@@ -2250,8 +2256,6 @@ async def run_claude_sdk_turn(
       options_kwargs["disallowed_tools"] += [
         "WebFetch", *(() if app_room.web else ("WebSearch",)),
       ]
-    elif skills_enabled:
-      options_kwargs["skills"] = "all"
     if _model:
       options_kwargs["model"] = _model
     thinking_config = _claude_thinking_config(_model)

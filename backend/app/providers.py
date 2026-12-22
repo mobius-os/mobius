@@ -421,19 +421,13 @@ def known_model_ids(
 
 
 def skills_enabled(data_dir: str) -> bool:
-  """Whether SDK skills are offered to the Claude agent (default OFF).
+  """Whether the owner opted in to provider-native skills and settings.
 
-  Reads the `skills_enabled` flag from /data/shared/agent-settings.json.
-  This is the gate for the BEHAVIOR-SHIFTING half of skill
-  observability: when off (the default), `claude_sdk_runner` keeps
-  `setting_sources=None` and passes no `skills=`, so the Skill tool is
-  never offered and nothing loads — deploying skill-observability
-  changes nothing about the agent's behavior. When the owner opts in,
-  the runner enables user+project setting sources and `skills="all"`,
-  at which point the agent can load skills and the observability path
-  (chip + activity log) starts seeing real loads.
-
-  Absent / malformed flag reads as off — opt-in is explicit.
+  Reads the `skills_enabled` flag from /data/shared/agent-settings.json. On
+  Codex it mirrors the shared skills into native discovery (codex_skills); on
+  Claude it loads the owner's user and project settings and the skills those
+  folders carry. Claude's bundled skills are never offered, and Möbius lists
+  its own either way. Absent or malformed reads as off.
   """
   return bool(_load_agent_settings(data_dir).get("skills_enabled") is True)
 

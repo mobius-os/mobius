@@ -87,6 +87,24 @@ def test_a_delegated_helper_never_receives_the_owner_request_list(chat, monkeypa
     assert compaction_context.compaction_context(session, chat.id, "run", delegated=True) == ""
 
 
+def test_the_skill_files_come_back_in_one_line_after_a_compaction(chat, monkeypatch, tmp_path):
+  """The session's first message listed them; a summary can drop that list."""
+  from app import config
+  skills = tmp_path / "shared" / "skills"
+  (skills / "contributing").mkdir(parents=True)
+  (skills / "contributing" / "SKILL.md").write_text("# Contributing\n\nPublish.", encoding="utf-8")
+  for name in ("delegation", "waiting"):
+    (skills / f"{name}.md").write_text(f"# {name}\n\nDo it.", encoding="utf-8")
+  monkeypatch.setattr(config, "get_settings", lambda: SimpleNamespace(data_dir=str(tmp_path)))
+  for delegated in (False, True):
+    with SessionLocal() as session:
+      restored = compaction_context.compaction_context(session, chat.id, "run", delegated=delegated)
+    assert restored == (
+      "Context was compacted; installed skills, each read in full before its kind of work "
+      f"(GET /api/skills describes them): {skills}/{{delegation,waiting}}.md, "
+      f"{skills}/{{contributing}}/SKILL.md.")
+
+
 # Turn wiring ----------------------------------------------------------------
 
 

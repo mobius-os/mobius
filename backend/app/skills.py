@@ -110,6 +110,22 @@ class Skill:
   seed_status: str | None = None
 
 
+def installed_skill_files(skills_dir: Path) -> str:
+  """Every installed skill's file, brace-folded into one short line.
+
+  For a session that has already seen the full list and lost it to a summary.
+  """
+  flat, folders = [], []
+  for skill in enumerate_skills(skills_dir):
+    # Only the names a file on disk gives: metadata is third-party text.
+    (folders if skill.is_dir else flat).append(
+      skill.read_path.parent.name if skill.is_dir else skill.read_path.stem)
+  return ", ".join(
+    f"{skills_dir}/{{{','.join(names)}}}{suffix}"
+    for names, suffix in ((flat, ".md"), (folders, "/SKILL.md")) if names
+  )
+
+
 def _seed_names() -> set[str]:
   """Skill base-names present in the baked seed tree (`<stem>`)."""
   for candidate in _SEED_CANDIDATES:

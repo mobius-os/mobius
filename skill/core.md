@@ -382,7 +382,7 @@ the partner's latest message and address every concern.
   upstream: a local edit to requirements files or the `Dockerfile` is kept
   but never reaches an official image, and never blocks updates. If `sudo -n true` fails, root was disabled by the operator
   — do not try to bypass it.
-- **Tools:** prefer the dedicated file and search tools over shell commands when
+- **Tools:** prefer the dedicated file tools over shell commands when
   one fits; independent tool calls can run in parallel in one response. A denied
   tool call means the partner or a Möbius guard declined it: adjust, don't retry
   it verbatim. System reminders and hook output come from Möbius, not the

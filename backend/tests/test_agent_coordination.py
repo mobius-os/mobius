@@ -207,9 +207,14 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
       "root", "scout", "builder", "nested", "outsider", "outside_helper",
     )
   }
-  assert set(snapshot["scope_peer_ids"]) == {
+  assert {row["id"] for row in snapshot["peers"] if row.get("scope_member")} == {
     chats[key].id for key in ("root", "scout", "builder", "nested")
   }
+  # A flag appears only where it is true, and the finished-helper line only
+  # beside a finished helper.
+  assert "is_current" not in by_id[chats["root"].id]
+  assert "scope_member" not in by_id[chats["outsider"].id]
+  assert "finished_helpers" not in snapshot
   assert by_id[chats["nested"].id]["parent_chat_id"] == chats["scout"].id
   assert by_id[chats["outside_helper"].id]["parent_chat_id"] == (
     chats["outsider"].id
@@ -223,7 +228,7 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
   assert "goal" not in by_id[chats["outsider"].id]
   assert "started_at" not in by_id[chats["scout"].id]
   assert snapshot["peer_total"] == 6
-  assert snapshot["peers_truncated"] is False
+  assert "next_peer_cursor" not in snapshot
   assert "messages" not in snapshot
 
   first_page = client.get(
@@ -232,7 +237,6 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
     params={"peer_limit": 2},
   ).json()
   assert len(first_page["peers"]) == 2
-  assert first_page["peers_truncated"] is True
   assert first_page["next_peer_cursor"] == first_page["peers"][-1]["id"]
   second_page = client.get(
     "/api/agent-coordination/room",
@@ -267,10 +271,10 @@ def test_roster_lists_the_idle_parent_of_a_running_helper(client, auth, db):
   by_id = {row["id"]: row for row in snapshot["peers"]}
 
   outsider = by_id[chats["outsider"].id]
-  assert (outsider["status"], outsider["online"]) == ("idle", False)
+  assert outsider["status"] == "idle" and "online" not in outsider
   assert by_id[chats["outside_helper"].id]["parent_chat_id"] == chats["outsider"].id
   # Running chats still come first.
-  online = [row["online"] for row in snapshot["peers"]]
+  online = [row.get("online", False) for row in snapshot["peers"]]
   assert online == sorted(online, reverse=True)
 
 
@@ -302,6 +306,27 @@ def test_roster_lists_a_finished_helpers_parent_and_a_note_to_it_names_that_pare
   assert reason.startswith("finished helper")
   assert chats["outsider"].id in reason
   assert "message_agent(helper='outside-builder')" in reason
+
+
+def test_roster_says_once_how_to_reach_this_scopes_finished_helpers(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  for key in ("builder", "nested"):
+    runs[key].status = "completed"
+    registry.discard_starting(chats[key].id)
+  db.commit()
+
+  snapshot = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()
+  finished = {row["id"]: row for row in snapshot["peers"] if row["status"] == "completed"}
+
+  assert set(finished) == {chats["builder"].id, chats["nested"].id}
+  assert all(row["parent_chat_id"] and "reach" not in row for row in finished.values())
+  assert "parent_chat_id" in snapshot["finished_helpers"]
+  assert "message_agent" in snapshot["finished_helpers"]
 
 
 def test_roster_omits_idle_chats_that_last_ran_beyond_the_recent_window(
