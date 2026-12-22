@@ -24,7 +24,7 @@ test('PDF controls are opt-in for the built viewer, leaving source previews unch
   const render = props => renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper', ...props }))
   assert.doesNotMatch(render({}), /Fit page|Zoom in|Download/)
   const built = render({ controls: true, defaultFit: 'page', onDownload() {} })
-  assert.match(built, /aria-pressed="true"[^>]*>Fit page/)
+  assert.match(built, /aria-label="Fit page"[^>]*aria-pressed="true"/)
   for (const label of ['Fit width', 'Zoom in', 'Zoom out', 'Download']) assert.ok(built.includes(label))
 })
 
@@ -37,8 +37,8 @@ test('built viewer exposes project navigation and respects read-only rebuild per
   const render = readOnly => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ArtifactWorkspace, { projectId: 'p', artifactId: 'paper', readOnly, onOpenProject() {} })))
   assert.match(render(false), /Back to project/)
-  assert.match(render(false), />Rebuild</)
-  assert.doesNotMatch(render(true), />Rebuild</)
+  assert.match(render(false), /aria-label="Rebuild"/)
+  assert.doesNotMatch(render(true), /Rebuild/)
 })
 
 test('only the owner shell offers a credential-free isolated website result tab', () => {
@@ -53,4 +53,7 @@ test('only the owner shell offers a credential-free isolated website result tab'
   assert.match(owner, /href="\/shell\/\?project=project-7&amp;result=site" target="_blank" rel="noopener noreferrer"/)
   assert.doesNotMatch(owner, /token=|artifacts\/site\/output/)
   assert.doesNotMatch(render(false), /Open in new tab/)
+  // Every control of the result is in one bar.
+  assert.equal(owner.match(/class="project-toolbar"/g).length, 1)
+  for (const label of ['Phone', 'Desktop', 'Reload', 'Rebuild', 'More actions']) assert.ok(owner.includes(label), label)
 })

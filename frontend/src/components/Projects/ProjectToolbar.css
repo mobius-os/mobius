@@ -1,0 +1,95 @@
+/* ProjectToolbar — the one bar over an open file or artifact.
+
+   It sits right under the tab strip, so it is drawn like it: the page's own
+   background, a hairline below, labels the size of a tab's and the tab strip's
+   selected fill. It never wraps: what is left over gives way instead (a long
+   path or co-editors' names first), and on a narrow bar (a phone or a small pane) an
+   artifact's less used actions move into its ••• menu. */
+.project-toolbar {
+  flex: 0 0 auto;
+  container: project-toolbar / inline-size;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg);
+  color: var(--text);
+}
+.project-toolbar__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  min-height: 38px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+.project-toolbar__group { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; min-width: 0; }
+.project-toolbar__end { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; margin-left: auto; }
+
+.project-toolbar__button {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  box-sizing: border-box;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  background: transparent;
+  font: inherit;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+.project-toolbar__button--icon { width: 28px; padding: 0; }
+.project-toolbar__button--action { color: var(--text); }
+.project-toolbar__button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
+.project-toolbar__button:disabled { opacity: .45; cursor: default; }
+.project-toolbar__button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  .project-toolbar__button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--text); background: color-mix(in srgb, var(--surface-2) 50%, transparent); }
+}
+/* A finger gets the whole height of a taller bar without a bigger button. */
+@media (pointer: coarse) {
+  .project-toolbar__row { min-height: 44px; }
+  .project-toolbar__button::after { content: ''; position: absolute; inset: -8px 0; }
+  .project-toolbar__button--icon { width: 36px; }
+}
+
+/* A PDF's own controls, drawn into the bar by the document. */
+.project-toolbar__slot { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.project-pdf__count { padding: 0 4px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* The folder a file is in: two files can share a name. */
+.project-toolbar__path { flex: 0 1000 auto; min-width: 0; padding: 0 6px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+/* The name, where no tab above says it. */
+.project-toolbar__title { flex: 1 1000 96px; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+
+.project-toolbar__menu { position: relative; display: none; }
+.project-toolbar__menu .m-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 190px; padding: 5px; }
+.project-toolbar__menu .m-menu__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.project-toolbar__menu .m-menu__row:disabled { opacity: .45; }
+.project-toolbar__menu .m-menu__row:hover:not(:disabled) { background: var(--surface-2); }
+@container project-toolbar (max-width: 559px) {
+  .project-toolbar__wide { display: none; }
+  .project-toolbar__menu { display: block; }
+}
