@@ -294,9 +294,9 @@ nudge counts only requests that are not muted.
   owner had put away.
 - **Approving several at once.** Two or more open approvals are drawn as one
   checklist where the first was asked (`approvalChecklist`): a square tick per
-  approval, its prompt, two lines of context, its links and Details, which
-  opens the rest of the ordinary entry in place (full context, every option,
-  the reply). "Select all" ticks every approval with no answer yet, never one
+  approval, its prompt, three lines of context, its links and Details, which
+  opens the rest of the ordinary entry under it (every option, the reply) and
+  shows a longer context whole; the row's top never moves. "Select all" ticks every approval with no answer yet, never one
   the owner declined or replied to, and never one that arrives later; Submit
   then reads "Approve 5 of 18". A tick is only a pick of that approval's
   approving option (`approvingOption`), so one press sends separate answers,

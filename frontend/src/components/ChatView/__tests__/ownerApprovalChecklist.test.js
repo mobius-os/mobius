@@ -117,3 +117,29 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
     })
   })
 }
+
+for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]) {
+  test(`opening and closing Details never moves the row (${device})`, { skip }, async () => {
+    await withPage({ viewport, mobile }, async page => {
+      // A short context, a long one, and the last row, which has its own option words.
+      for (const index of [0, 3, 17]) {
+        const row = rows(page).nth(index)
+        await row.evaluate(node => node.scrollIntoView({ block: 'center' }))
+        await settled(page)
+        await row.evaluate(node => {
+          window.tops = []
+          const watch = () => { window.tops.push(Math.round(node.getBoundingClientRect().top)); window.watching = requestAnimationFrame(watch) }
+          watch()
+        })
+        const toggle = row.locator('.owner-requests__check-details')
+        for (const open of ['true', 'false', 'true', 'false']) {
+          await press(mobile, toggle)
+          assert.equal(await toggle.getAttribute('aria-expanded'), open)
+          await settled(page)
+        }
+        const tops = await page.evaluate(() => { cancelAnimationFrame(window.watching); return [...new Set(window.tops)] })
+        assert.equal(tops.length, 1, `row ${index} stayed at one place in every frame: ${tops}`)
+      }
+    })
+  })
+}

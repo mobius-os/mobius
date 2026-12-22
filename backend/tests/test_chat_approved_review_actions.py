@@ -42,7 +42,8 @@ def proposed(setup, monkeypatch):
   snapshot = {"checkout": "/fake/server-repair", "initial_head_sha": SHA, "allowed_files": ["owned.py"]}
   monkeypatch.setattr(repairs, "prepare_checkout", lambda *a: snapshot)
   monkeypatch.setattr(repairs, "validate_repair", lambda *a, **kw: {
-    **snapshot, "head_sha": NEW, "files": ["owned.py"], "diff_sha256": "d" * 64})
+    **snapshot, "head_sha": NEW, "files": ["owned.py"], "diff_sha256": "d" * 64,
+    "diff_stat": "1 file changed, 3 insertions(+)"})
   pushes = []
   monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: pushes.append(1) or DispatchResult.confirmed({}))
   asyncio.run(routes.repair_checkout(1, row.id, checkout_body(), db, principal))
@@ -107,12 +108,13 @@ def amend(db, row, principal, item, app_id=1, **changes):
 
 # -- Repair push --------------------------------------------------------------
 
-def test_repair_push_card_names_the_exact_commit_and_pushes_it_once(proposed):
+def test_repair_push_card_pins_the_exact_commit_and_pushes_it_once(proposed):
   db, row, principal, attempt, pushes = proposed
   intent = push_intent(row, attempt)
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
-  assert NEW[:7] in card["context"] and "owned.py" in card["context"]
+  # The Contribute card's own facts; the commit is pinned, not read out.
+  assert card["context"] == "A change\n+3\u00a0\u22120"
   assert card["github_identity"] == routes.repair_identity(row, attempt)
   assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
   answer(db, approval_id)
@@ -250,7 +252,7 @@ def test_scope_card_records_the_owners_answer(removed):
   intent = scope_intent(row, item)
   approval_id = ask(db, principal, intent)["approval_id"]
   context = db.get(models.OwnerInputRequest, approval_id).spec_json["context"]
-  assert all(name in context for name in EXTRA) and "owned.py" in context
+  assert all(name in context for name in EXTRA) and "exact test changes" in context
   answer(db, approval_id)
   amendment = apply(db, principal, approval_id, intent)["amendment"]
   assert amendment["approval"] == {"source": "chat", "chat_id": row.chat_id, "approval_id": approval_id}

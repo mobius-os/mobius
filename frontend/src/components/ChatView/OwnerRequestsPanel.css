@@ -302,7 +302,8 @@
 .qcard.owner-requests .owner-requests__entry--check + .qcard__q:not(.owner-requests__entry--check) {
   margin-top: 22px;
 }
-.owner-requests__entry--check .owner-requests__opt {
+/* The tick row alone; the options in its details keep the list's own spacing. */
+.owner-requests__entry--check > :first-child > .owner-requests__opt {
   min-height: 0;
   padding: 11px 0 2px;
   overflow-wrap: anywhere;
@@ -315,7 +316,7 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
 }
 .owner-requests__check-foot {
   display: flex;

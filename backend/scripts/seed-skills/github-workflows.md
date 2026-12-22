@@ -426,9 +426,10 @@ Close, return to draft, request review, request re-review, ask for approval,
 open for review and merge can also be requested from an ordinary owner chat,
 even for a PR outside a review run. Say “needs your explicit approval,” not
 “the agent cannot do this.” Do not treat permission to merge one PR as
-permission to close another. Each card shows the owner's own confirm-sheet
-words and the connected GitHub account, and its apply runs the same guarded
-path as the owner's button.
+permission to close another. Each card shows only the pull request's title,
+its lines changed and what the action itself sends (people asked, an exact
+note); it pins the exact version and connected GitHub account, and its apply
+runs the same guarded path as the owner's button.
 
 1. Read the current PR head. POST to `/api/github/pulls/status-approval` with
    `{"action":"close","payload":{"repo":"owner/repo","number":123,"head_sha":"<full SHA>"}}`.

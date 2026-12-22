@@ -618,7 +618,8 @@ const PLAIN_YES = /^(approve|yes)\b/i
 /**
  * One approval as a checklist row: a tick that chooses its approving option,
  * what it is about, its links, and Details, which opens the rest of the
- * ordinary entry (its full context, every option, the owner's own reply).
+ * ordinary entry under the row (every option, the owner's own reply) and shows
+ * a long context whole where it stands. The row's own top is held through it.
  */
 function checklistEntry(props) {
   const { entry, textId, selectionRef, dispatch, details, onInternalNav, locked } = props
@@ -645,17 +646,21 @@ function checklistEntry(props) {
       </div>
       <div className="owner-requests__check-body">
         {!PLAIN_YES.test(yes) && <div className="owner-requests__context">Approving means: {yes}</div>}
-        {request.context && !open && <div className="owner-requests__context owner-requests__check-preview">{request.context}</div>}
+        {request.context && <div className={`owner-requests__context${open ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
         <div className="owner-requests__check-foot">
           {requestLinks(request, onInternalNav)}
           <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}
             aria-describedby={textId}
-            onClick={event => { preserveTogglePosition(event.currentTarget); details.toggle(entry.id) }}>
+            onClick={event => {
+              const row = event.currentTarget.closest('.owner-requests__entry')
+              preserveTogglePosition(row, row.querySelector('.owner-requests__check-more'))
+              details.toggle(entry.id)
+            }}>
             {open ? 'Less' : 'Details'}
             <ChevronDown width={14} height={14} aria-hidden="true" />
           </button>
         </div>
-        <div id={detailsId} hidden={!open}>{open && answerEntry({ ...props, nested: true })}</div>
+        <div id={detailsId} className="owner-requests__check-more" hidden={!open}>{open && answerEntry({ ...props, nested: true })}</div>
       </div>
     </>
   )
@@ -678,7 +683,7 @@ function requestLinks(request, onInternalNav) {
 }
 
 // `nested`: the open details of a checklist row, which already shows the
-// prompt and the links.
+// prompt, the context and the links.
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
@@ -705,7 +710,7 @@ function answerEntry({
     <>
       {!nested && entryHead(entry)}
       {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
-      {request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
       {!nested && requestLinks(request, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
           and shown in the record too, so the entry keeps its height. The

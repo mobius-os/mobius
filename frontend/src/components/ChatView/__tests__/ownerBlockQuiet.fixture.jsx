@@ -71,7 +71,9 @@ const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'sec
 const approvals = Array.from({ length: Number(params.get('approvals') || 0) }, (_, i) => ({
   asking_run_id: 'a-ask', id: `r-pr-${i}`, key: `pr-${i}`, kind: 'approval', revision: 1, action_key: `pr-status:${i}`,
   prompt: `${['Merge', 'Open for review:', 'Push the proposed repair to'][i % 3]} acme/notes#${120 + i}`,
-  context: `Pull request: acme/notes#${120 + i}: Group the changelog by area and link every entry to its guide\nMerges into: main\nVersion: 0e0cc6c\nMethod: Add to the merge queue\nResult: Merges on GitHub with your connected account. This cannot be undone.`,
+  // One with a long context of its own, the rest a title and its size.
+  context: i === 3 ? `Moves the changelog into one file per area.\n${'Each entry keeps its date, its author and its guide. '.repeat(8)}`
+    : `Group the changelog by area and link every entry to its guide\n+${40 + i}\u00a0\u2212${15 + i}`,
   links: [{ label: `acme/notes#${120 + i}`, url: `https://github.com/acme/notes/pull/${120 + i}` }],
   options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }))
 const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'approval', revision: 1, action_key: 'github:acme/notes:pr:99:close',

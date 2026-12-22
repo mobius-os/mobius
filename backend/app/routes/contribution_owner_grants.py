@@ -19,6 +19,7 @@ grant (owner_grants.consume_owner_grant) parse one request the same way.
 
 import asyncio
 import json
+import re
 import shlex
 from dataclasses import dataclass
 from functools import partial
@@ -139,13 +140,33 @@ def _standing(facts: dict) -> dict:
   return _fact("Where it stands", machine.decide(facts)["headline"])
 
 
-def _pin_account(sheet: dict, identity: dict, login) -> dict:
-  """A chat approval card's sheet: it names the connected GitHub account and pins what it identifies."""
+def _chat_card(sheet: dict, identity: dict, title, size: str = "", own: list[dict] = ()) -> dict:
+  """A chat approval's sheet: `context` is what the owner reads there, `identity` what the approval pins.
+
+  The card says what Contribute's own card says, the pull request's title and
+  lines changed, then only what this action itself sends or allows (`own`).
+  The version, branch and account are pinned and checked, not read out.
+  """
   if not identity.get("actor_id"):
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
-  sheet["facts"].append(_fact("GitHub account", login or identity["actor_id"]))
-  sheet["identity"] = identity
-  return sheet
+  lines = [title, size, *(f"{fact['label']}: {fact['value']}" for fact in own)]
+  return {**sheet, "identity": identity, "context": "\n".join(line for line in lines if line)}
+
+
+def _size(added, removed) -> str:
+  return f"+{added}\u00a0\u2212{removed}" if isinstance(added, int) and isinstance(removed, int) else ""
+
+
+def _pull_size(pull: dict) -> str:
+  return _size(pull.get("additions"), pull.get("deletions"))
+
+
+def _stat_size(diff_stat) -> str:
+  """The lines changed in git's own `--shortstat` line, which leaves out a zero side."""
+  if not diff_stat:
+    return ""
+  added, removed = (re.search(rf"(\d+) {side}", diff_stat) for side in ("insertion", "deletion"))
+  return _size(int(added[1]) if added else 0, int(removed[1]) if removed else 0)
 
 
 async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
@@ -159,8 +180,11 @@ async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
     _standing(facts),
   ], verb, "caution")
   if chat_approval:
-    identity, actor = await _read(direct_merge.merge_identity, target, method)
-    _pin_account(sheet, identity, actor.get("login"))
+    identity, _actor = await _read(direct_merge.merge_identity, target, method)
+    # The approval pins the method, so its headline names it.
+    pr = f"{body.repo}#{body.number}"
+    sheet["headline"] = f"{verb} {pr}" if method else f"Add {pr} to the merge queue"
+    return _chat_card(sheet, identity, pull.get("title"), _pull_size(pull))
   return sheet
 
 
@@ -186,7 +210,7 @@ async def _describe_status(ask: Ask, name: str, *, chat_approval=False) -> dict:
                  [*_pull_facts(body, pull), *detail, *_asked_of(body), _standing(facts)], action["title"],
                  "caution" if name in ("close", "ask-approval") else "plain")
   if chat_approval:
-    _pin_account(sheet, pull_status.status_identity(target), target["actor_login"])
+    return _chat_card(sheet, pull_status.status_identity(target), pull.get("title"), _pull_size(pull), _asked_of(body))
   return sheet
 
 
@@ -232,12 +256,11 @@ async def _describe_post_findings(ask: Ask) -> dict:
   ], REVIEW_EVENTS["COMMENT"][0], "caution")
 
 
-async def _run_account(row) -> tuple[dict, str | None]:
-  """The live connected account, which must still be the one the review run was started with."""
+async def _run_account(row) -> None:
+  """Refuses unless the live connected account is still the one the review run was started with."""
   actor = await _read(reviews.read, "user")
   if not isinstance(actor, dict) or str(actor.get("id") or "") != row.github_actor_id:
     raise HTTPException(409, "The connected GitHub account changed since this review started.")
-  return actor, actor.get("login")
 
 
 async def _describe_repair(ask: Ask, *, chat_approval=False) -> dict:
@@ -259,8 +282,8 @@ async def _describe_repair(ask: Ask, *, chat_approval=False) -> dict:
     _fact("Result", "A new commit lands on the pull request's branch on GitHub."),
   ], "Push this fix", "caution")
   if chat_approval:
-    _actor, login = await _run_account(row)
-    _pin_account(sheet, routes.repair_identity(row, attempt), login)
+    await _run_account(row)
+    return _chat_card(sheet, routes.repair_identity(row, attempt), target.get("title"), _stat_size(attempt.get("diff_stat")))
   return sheet
 
 
@@ -273,17 +296,17 @@ async def _describe_repair_scope(ask: Ask, *, chat_approval=False) -> dict:
   routes._repair_allowed(row)
   files = repairs.checked_scope_extension({"repo": body.repo, "scope_extension": body.files})
   target, _item, _prior = routes.scope_amendment_check(row, body, files)
+  added = [_fact("Test files added", ", ".join(files)), _fact("Why", body.reason)]
   sheet = _sheet(f"Let the repair of {pr} also change these test files", [
     _fact("Pull request", pr), _fact("Version", body.head_sha[:7]),
     _fact("Original repair scope", ", ".join(target.get("allowed_files") or []) or "none"),
-    _fact("Test files added", ", ".join(files)),
-    _fact("Why", body.reason),
+    *added,
     _fact("Result", "Only the next repair of this exact version may also change these test files. "
                     "Nothing is pushed: each push still needs your approval."),
   ], "Allow these files", "plain")
   if chat_approval:
-    _actor, login = await _run_account(row)
-    _pin_account(sheet, routes.scope_identity(row), login)
+    await _run_account(row)
+    return _chat_card(sheet, routes.scope_identity(row), target.get("title"), own=added)
   return sheet
 
 
