@@ -802,6 +802,10 @@ export default function QuestionCard({
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
                   number: ownerOnly ? oi + 1 : undefined,
+                  // An owner-only card reads as an owner-requests entry, so its
+                  // choices are that block's rows: in the block's stacked list a
+                  // chip's 220 px flex basis becomes each row's height.
+                  rowClass: ownerOnly ? 'owner-requests__opt' : undefined,
                 })
               })}
             </div>}
