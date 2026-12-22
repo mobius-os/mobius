@@ -695,3 +695,42 @@ def test_source_commits_are_distinct_full_ids_and_bounded():
   shas = [f"{n:040x}" for n in range(100)]
   assert source_status.source_commits(shas + shas[:3]) == tuple(shas[:64])
   assert source_status.source_commits(["abc", "", None]) == ()
+
+
+def test_an_unmoved_repository_is_not_compared_again_but_its_edits_are_read(monkeypatch):
+  repo = _repo()
+  compared = []
+  real = source_status._compare_commits
+  monkeypatch.setattr(
+    source_status, "_compare_commits",
+    lambda target, **kwargs: compared.append(target) or real(target, **kwargs),
+  )
+  assert source_status.build_app_status(_app(repo))["state"] == "aligned"
+  (repo / "index.jsx").write_text("export default 2\n", encoding="utf-8")
+  edited = source_status.build_app_status(_app(repo))
+  assert (edited["state"], edited["working"]["files"]) == ("working", 1)
+  assert len(compared) == 1
+
+
+@pytest.mark.parametrize("move", [
+  lambda repo: _commit(repo, "local work", allow_empty=True),
+  lambda repo: _git(repo, "update-ref", "refs/heads/upstream", _commit(repo, "release", allow_empty=True)),
+  lambda repo: _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD"),
+  lambda repo: _git(repo, "remote", "add", "origin", "https://github.com/example/other.git"),
+  lambda repo: _git(repo, "checkout", "-q", "--detach"),
+], ids=["commit", "update source", "fetched ref", "remote", "detached"])
+def test_a_kept_comparison_equals_a_fresh_one_after_anything_moves(move):
+  repo = _repo()
+  source_status.build_app_status(_app(repo))
+  move(repo)
+  kept = source_status.build_app_status(_app(repo))
+  source_status._kept_comparisons.clear()
+  assert kept == source_status.build_app_status(_app(repo))
+
+
+def test_a_comparison_git_could_not_finish_is_asked_again(monkeypatch):
+  repo = _repo()
+  with monkeypatch.context() as broken:
+    broken.setattr(app_git, "endpoint_diff_paths", lambda *args, **kwargs: None)
+    assert not source_status.build_app_status(_app(repo))["reconciliation"]["available"]
+  assert source_status.build_app_status(_app(repo))["reconciliation"]["available"]
