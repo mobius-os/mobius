@@ -67,7 +67,7 @@ test('co-editors’ names give way in a narrow bar, keeping Done', async () => {
   assert.match(end, /flex: 0 1 auto/)
   assert.match(end, /min-width: 0/)
   const peers = rule(editor, '.project-source-editor__peers')
-  assert.match(peers, /flex: 0 1 auto/)
+  assert.match(peers, /flex: 0 1000 auto/)
   assert.match(peers, /min-width: 0/)
   assert.match(peers, /overflow: hidden/)
 })

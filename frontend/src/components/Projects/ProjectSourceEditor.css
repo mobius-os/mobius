@@ -1,10 +1,10 @@
-.project-source-editor__state { flex: 0 0 auto; color: var(--muted); }
+.project-source-editor__state { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 
 /* Who else has the file open, in the colour of their cursor (white text:
    lib/peerColor.js keeps every colour at AA contrast with it). On a narrow
-   bar the names are what give way, down to nothing; the label still
+   bar the names give way first, down to nothing; the label still
    names everyone. */
-.project-source-editor__peers { flex: 0 1 auto; display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
+.project-source-editor__peers { flex: 0 1000 auto; display: inline-flex; gap: 4px; min-width: 0; overflow: hidden; }
 .project-source-editor__peers > span {
   max-width: 120px;
   overflow: hidden;

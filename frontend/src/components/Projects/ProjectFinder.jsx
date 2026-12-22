@@ -60,8 +60,8 @@ import {
   PROJECT_CHANGES_ACTIVE_MS,
   nextProjectChangesDelay,
 } from '../../lib/projectChangeCadence.js'
-import ProjectPdfPreview from './ProjectPdfPreview.jsx'
-import ProjectToolbar, { ToolbarButton } from './ProjectToolbar.jsx'
+import ProjectPdfPreview, { PdfPages, usePdfView } from './ProjectPdfPreview.jsx'
+import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
@@ -153,7 +153,7 @@ export default function ProjectFinder({
 }) {
   const inProject = !!onOpenFile
   // The bar's place for a PDF's page buttons.
-  const [pdfControls, setPdfControls] = useState(null)
+  const pdfView = usePdfView()
   const queryClient = useQueryClient()
   const source = useMemo(() => fileSource || ({
     id: String(projectId),
@@ -1437,6 +1437,9 @@ export default function ProjectFinder({
     </div>
   )
 
+  const editState = saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })
+  const diffLayouts = [['split', 'Side by side', Columns2], ['unified', 'Inline', Rows2]]
+    .map(([id, label, Icon]) => ({ id, label, Icon, checked: diffLayout === id, onClick: () => setDiffLayout(id) }))
   return (
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
@@ -1461,14 +1464,13 @@ export default function ProjectFinder({
                   {fileKind === 'text' && <ToolbarButton aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</ToolbarButton>}
                   {gitStatus?.available && <ToolbarButton aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</ToolbarButton>}
                 </div>}
-                {fileKind === 'pdf' && <div className="project-toolbar__slot" ref={setPdfControls} />}
+                {fileKind === 'pdf' && <PdfPages view={pdfView} />}
                 {inProject && parentPath(selected) && <span className="project-toolbar__path" title={selected}>{parentPath(selected)}</span>}
                 <div className="project-toolbar__end">
-                  {gitDiff?.available && gitDiff.status !== 'clean' && <ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} />}
+                  {gitDiff?.available && gitDiff.status !== 'clean' && <span className="project-toolbar__wide"><ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} /></span>}
                   {fileView === 'changes' && (
-                    <div className="project-toolbar__group" role="group" aria-label="Diff layout">
-                      <ToolbarButton label="Side by side" Icon={Columns2} aria-pressed={diffLayout === 'split'} onClick={() => setDiffLayout('split')} />
-                      <ToolbarButton label="Inline" Icon={Rows2} aria-pressed={diffLayout === 'unified'} onClick={() => setDiffLayout('unified')} />
+                    <div className="project-toolbar__group project-toolbar__wide" role="group" aria-label="Diff layout">
+                      {diffLayouts.map(({ id, label, Icon, checked, onClick }) => <ToolbarButton key={id} label={label} Icon={Icon} aria-pressed={checked} onClick={onClick} />)}
                     </div>
                   )}
                   {['image', 'pdf', 'binary'].includes(fileKind) && <ToolbarButton label="Download" Icon={Download} action onClick={() => downloadFile()} />}
@@ -1484,10 +1486,11 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })}</span>
+                      <span className="project-source-editor__state" role="status" title={editState}>{editState}</span>
                       <ToolbarButton action disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</ToolbarButton>
                     </>
                   )}
+                  {fileView === 'changes' && <ToolbarActions actions={diffLayouts.map(layout => ({ ...layout, inMenu: true }))} />}
                 </div>
               </ProjectToolbar>
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
@@ -1609,7 +1612,7 @@ export default function ProjectFinder({
                     </button>
                   </div>
                 ) : fileKind === 'pdf' ? (
-                  <ProjectPdfPreview data={pdfData} title={selected} toolbar={pdfControls} />
+                  <ProjectPdfPreview data={pdfData} title={selected} view={pdfView} />
                 ) : fileKind === 'binary' ? (
                   <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><button type="button" onClick={() => downloadFile()}>Download</button></div>
                 ) : fileKind === 'error' ? (

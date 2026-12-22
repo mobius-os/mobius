@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
-const { default: ProjectPdfPreview, projectPdfScale } = await vite.ssrLoadModule('/src/components/Projects/ProjectPdfPreview.jsx')
+const { default: ProjectPdfPreview, PdfZoom, pdfZoomActions, projectPdfScale } = await vite.ssrLoadModule('/src/components/Projects/ProjectPdfPreview.jsx')
 const { default: ArtifactWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ArtifactWorkspace.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 after(() => vite.close())
@@ -20,12 +20,16 @@ test('fit page respects both viewport dimensions; fit width caps upscaling befor
   assert.equal(projectPdfScale(page, 1228, 628, 'page', 2), 1.5)
 })
 
-test('PDF controls are opt-in for the built viewer, leaving source previews unchanged', () => {
-  const render = props => renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper', ...props }))
-  assert.doesNotMatch(render({}), /Fit page|Zoom in|Download/)
-  const built = render({ controls: true, defaultFit: 'page', onDownload() {} })
-  assert.match(built, /aria-label="Fit page"[^>]*aria-pressed="true"/)
-  for (const label of ['Fit width', 'Zoom in', 'Zoom out', 'Download']) assert.ok(built.includes(label))
+test('a built PDF’s zoom and Download are in its bar and in the ••• menu of a narrow one; a page alone has no bar', () => {
+  assert.doesNotMatch(renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper' })), /project-toolbar|button/)
+  const view = { fit: 'page', zoom: 1, setSize() {} }
+  assert.deepEqual(pdfZoomActions(view).map(action => [action.label, action.checked]), [['Zoom in', undefined], ['Zoom out', undefined], ['Fit page', true], ['Fit width', false]])
+  assert.match(renderToStaticMarkup(React.createElement(PdfZoom, { view })), /aria-label="Fit page"[^>]*aria-pressed="true"/)
+  // Zooming keeps its bounds, and choosing a fit resets the zoom.
+  const sizes = []
+  const at = zoom => pdfZoomActions({ fit: 'page', zoom, setSize: next => sizes.push(typeof next === 'function' ? next({ fit: 'page', zoom }) : next) })
+  at(3)[0].onClick(); at(0.5)[1].onClick(); at(2)[3].onClick()
+  assert.deepEqual(sizes, [{ fit: 'page', zoom: 3 }, { fit: 'page', zoom: 0.5 }, { fit: 'width', zoom: 1 }])
 })
 
 test('built viewer exposes project navigation and respects read-only rebuild permission', () => {
