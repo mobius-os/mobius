@@ -1071,3 +1071,100 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
   mine = ["mine"] if step == "slow" else []
   assert outputs[f"call-{len(commands)}"] == ["new", "1", "2", *mine, "the plan"]
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"
+
+
+def _hub(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+  """A bare repository answering for GitHub, and a checkout to push it from."""
+  from app import github_contribution_git as contribution_git
+  hub, elsewhere, real = tmp_path / "hub.git", _repo(tmp_path / "elsewhere"), contribution_git._run_cmd
+  subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(hub)], check=True)
+  subprocess.run(["git", "-C", str(elsewhere), "remote", "add", "origin", str(hub)], check=True)
+
+  def run(argv, **kwargs):
+    if any(arg.startswith("https://github.com/") for arg in argv):
+      argv = [hub.as_uri() if arg.startswith("https://github.com/") else arg for arg in argv]
+      kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+    return real(argv, **kwargs)
+
+  monkeypatch.setattr(contribution_git, "_run_cmd", run)
+  return hub, elsewhere
+
+
+def _push_elsewhere(elsewhere: Path, content: str) -> None:
+  (elsewhere / "a.txt").write_text(content)
+  subprocess.run(["git", "-C", str(elsewhere), "commit", "-qam", content], check=True)
+  subprocess.run(["git", "-C", str(elsewhere), "push", "-q", "origin", "HEAD:main"], check=True)
+
+
+@_needs_rooms
+@pytest.mark.parametrize("clone", [["--depth=1"], []], ids=["shallow import", "full clone"])
+def test_a_shared_project_cloned_from_github_pulls_every_commit_and_pushes(tmp_path, monkeypatch, clone):
+  hub, elsewhere = _hub(tmp_path, monkeypatch)
+  _push_elsewhere(elsewhere, "first")
+  _push_elsewhere(elsewhere, "second")
+  repo = tmp_path / "p"
+  subprocess.run(["git", "clone", "-q", *clone, hub.as_uri(), str(repo)], check=True)
+  subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                  "https://github.com/owner/project.git"], check=True)
+  with project_git.untrusted_settings(True, repository="owner/project"):
+    for content in ("third", "fourth", "fifth"):
+      _push_elsewhere(elsewhere, content)
+      project_git.pull_project(repo)
+      assert (repo / "a.txt").read_text() == content
+    (repo / "a.txt").write_text("from the project")
+    project_git.commit_project(repo, "From the project")
+    status = project_git.project_remote_status(repo)
+    project_git.push_project(repo, status["head"], status["push_branch"], status["repository"])
+  assert _head(repo) == _head(hub)
+
+
+def _join_as(client, auth_headers, project_id, name) -> dict:
+  invite = client.post(f"/api/projects/{project_id}/invites", headers=auth_headers, json={}).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
+  })
+  assert joined.status_code == 200, joined.text
+  return {"Authorization": f"Bearer {joined.json()['access_token']}"}
+
+
+@_needs_rooms
+def test_a_shared_projects_commit_is_the_owners_and_names_the_members_it_carries(
+  client, auth, db, monkeypatch,
+):
+  """A room sees no global settings, so the owner's connected account is passed
+  in; a member is named only when a file they changed is in the commit."""
+  from app import github_auth
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(github_auth, "read_state", lambda: {"login": "octo", "user_id": 7, "token": "t"})
+  project_id = _project(client, auth)["id"]
+  root = _project_root(db.get(models.Project, project_id))
+  sam, mia = (_join_as(client, auth, project_id, name) for name in ("Sam", "Mia"))
+  # Joined before names were cleaned: a line break must not add a trailer.
+  db.query(models.ProjectMember).filter_by(display_name="Sam").one().display_name = "Sam\nReviewed-by: Nobody"
+  db.commit()
+
+  def save(headers, path):
+    saved = client.put(f"/api/projects/{project_id}/file?path={path}", headers=headers,
+                       json={"content": str(uuid.uuid4()), "expected_revision": None})
+    assert saved.status_code == 200, saved.text
+
+  def committed(action, headers, **body):
+    done = client.post(f"/api/projects/{project_id}/git/{action}", headers=headers, json=body)
+    assert done.status_code == 200, done.text
+    return subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"],
+                          capture_output=True, text=True, check=True).stdout.split("\n", 1)
+
+  owner = "octo <7+octo@users.noreply.github.com>"
+  save(mia, "start.txt")
+  people, message = committed("init", auth)
+  assert people == f"{owner}, {owner}" and message.strip() == "Start project\n\nEdited-by: Mia"
+
+  (root / ".gitignore").write_text("*.log\n")
+  save(sam, "a.txt")
+  save(mia, "ignored.log")
+  people, message = committed("commit", mia, message="Add a")
+  assert people == f"{owner}, {owner}"
+  assert message.strip() == "Add a\n\nEdited-by: Sam Reviewed-by: Nobody"
+
+  save(auth, "b.txt")
+  assert committed("commit", auth, message="Add b")[1].strip() == "Add b"

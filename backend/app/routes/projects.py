@@ -3167,6 +3167,18 @@ def get_project_git_status(
   return status
 
 
+def _member_edits(db: Session, project: models.Project) -> list[project_git.MemberEdit]:
+  """What members, and the agents in their own chats, changed (the change log)."""
+  change, member = models.ProjectChange, models.ProjectMember
+  rows = db.query(member.display_name, change.path, change.prior_path, change.created_at).join(
+    change, change.actor_key == "member:" + member.id,
+  ).filter(change.project_id == project.id, member.project_id == project.id)
+  return [
+    project_git.MemberEdit(str(name), tuple(path for path in (path, prior) if path), at)
+    for name, path, prior, at in rows
+  ]
+
+
 @router.post(
   "/{project_id}/git/init", dependencies=[Depends(reject_cross_site)],
 )
@@ -3179,7 +3191,7 @@ async def initialize_project_git(
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
-        project_git.initialize_project, _project_root(project),
+        project_git.initialize_project, _project_root(project), _member_edits(db, project),
       )
 
 
@@ -3197,6 +3209,7 @@ async def commit_project_git(
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
+        _member_edits(db, project),
       )
 
 

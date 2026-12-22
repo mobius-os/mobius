@@ -37,8 +37,12 @@ import selectors
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+
+from app import github_auth
 
 
 _GIT_TIMEOUT_SECONDS = 5
@@ -225,7 +229,44 @@ def _ensure_commit_identity(root: Path) -> None:
       _run_git_write(root, "config", key, fallback)
 
 
-def initialize_project(root: Path) -> dict:
+@dataclass(frozen=True)
+class MemberEdit:
+  """A change to ``paths`` a project member saved at ``at`` (naive UTC)."""
+  name: str
+  paths: tuple[str, ...]
+  at: datetime
+
+
+def _commit_staged(root: Path, message: str, member_edits: Sequence[MemberEdit]) -> None:
+  """Commit what is staged as the owner, naming the members it carries."""
+  who: list[str] = []
+  if _confined() and (account := github_auth.commit_identity()):
+    # A room sees neither the owner's global settings nor a trustworthy
+    # identity in the repository's own.
+    who = ["-c", f"user.name={account[0]}", "-c", f"user.email={account[1]}"]
+  trailers = [f"--trailer=Edited-by: {name}" for name in _staged_editors(root, member_edits)]
+  _run_git_write(root, *who, "commit", "-m", message, *trailers)
+
+
+def _staged_editors(root: Path, member_edits: Sequence[MemberEdit]) -> list[str]:
+  """Who edited a staged file since the last commit."""
+  if not member_edits:
+    return []
+  code, output, _ = _run_git(root, "log", "-1", "--format=%ct", limit=1024)
+  # Commit times are whole seconds; an edit saved within that second counts.
+  since = datetime.fromtimestamp(int(output), UTC).replace(tzinfo=None) if code == 0 else datetime.min
+  code, output, _ = _run_git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
+  if code != 0:
+    raise GitProjectError("Git could not inspect the staged changes.")
+  staged: set[str] = set()
+  for name in output.decode("utf-8", "surrogateescape").split("\0")[:-1]:
+    # A folder's move or removal is one edit, named by the folder.
+    staged.update((name, *(parent.as_posix() for parent in PurePosixPath(name).parents)))
+  return sorted({" ".join(edit.name.split()) for edit in member_edits
+                 if edit.at >= since and staged.intersection(edit.paths)})
+
+
+def initialize_project(root: Path, member_edits: Sequence[MemberEdit] = ()) -> dict:
   """Create a project-owned repository and its first local snapshot."""
   root = root.resolve()
   # Project roots normally sit beneath /data's safety-net repository. A parent
@@ -241,13 +282,15 @@ def initialize_project(root: Path) -> dict:
     stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10,
   )
   if staged.returncode == 1:
-    _run_git_write(root, "commit", "-m", "Start project")
+    _commit_staged(root, "Start project", member_edits)
   elif staged.returncode not in (0, 1):
     raise GitProjectError("Git could not inspect the first snapshot.")
   return project_status(root)
 
 
-def commit_project(root: Path, message: str, expected_head: str | None = None) -> dict:
+def commit_project(
+  root: Path, message: str, expected_head: str | None = None, member_edits: Sequence[MemberEdit] = (),
+) -> dict:
   """Commit the current project tree without ever staging a parent repo."""
   root = root.resolve()
   context = _discover(root)
@@ -270,7 +313,7 @@ def commit_project(root: Path, message: str, expected_head: str | None = None) -
     raise GitProjectError("There are no changes to commit.")
   if staged.returncode != 1:
     raise GitProjectError("Git could not inspect the staged changes.")
-  _run_git_write(root, "commit", "-m", message)
+  _commit_staged(root, message, member_edits)
   return project_status(root)
 
 
@@ -647,7 +690,9 @@ def _fetch_origin(context: "_GitContext") -> None:
     return
   with _github_scratch(context) as (scratch, url, run):
     tracking = "refs/remotes/origin/"
-    before = {ref: sha for ref, sha in _room_refs(context.repo).items() if ref.startswith(tracking)}
+    # A clone's origin/HEAD names another branch. Pruning it would delete that one.
+    before = {ref: sha for ref, sha in _room_refs(context.repo).items()
+              if ref.startswith(tracking) and ref != f"{tracking}HEAD"}
     run(["update-ref", "--stdin"], network=False,
         input_text="".join(f"create {ref} {sha}\n" for ref, sha in before.items()))
     run(["fetch", "--prune", "--no-tags", url, f"+refs/heads/*:{tracking}*"], network=True)
@@ -689,6 +734,17 @@ def _room_refs(repo: Path) -> dict[str, str]:
   return {ref: sha for sha, _, ref in (line.partition(" ") for line in lines if line)}
 
 
+def _shallow_commits(path: Path) -> list[str]:
+  """Where a shallow history starts. A room may have written the file, so it
+  is never followed as a link and only commit ids are taken from it."""
+  try:
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as source:
+      text = source.read(1024 * 1024).decode("ascii", "replace")
+  except OSError:
+    return []
+  return re.findall(r"^[0-9a-f]{40}$", text, re.MULTILINE)
+
+
 @contextlib.contextmanager
 def _github_scratch(context: "_GitContext"):
   """A scratch repository the server creates, reading the project's objects
@@ -711,6 +767,9 @@ def _github_scratch(context: "_GitContext"):
   with _server_scratch() as scratch:
     (scratch / "objects" / "info").mkdir(parents=True, exist_ok=True)
     (scratch / "objects" / "info" / "alternates").write_text(objects + "\n")
+    # Without it Git looks for the parents a shallow import never fetched.
+    if shallow := _shallow_commits(Path(objects).parent / "shallow"):
+      (scratch / "shallow").write_text("".join(f"{sha}\n" for sha in shallow))
 
     def run(args: list[str], *, network: bool, input_text: str | None = None) -> str:
       proc = _run_cmd(
