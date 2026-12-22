@@ -4923,6 +4923,7 @@ def _park_event(
     check_at=parked_until.replace(tzinfo=UTC).isoformat(),
     resets_at=resets_at.replace(tzinfo=UTC).isoformat() if resets_at is not None else None,
     provider=provider_id,
+    parked_at=datetime.now(UTC).isoformat(),
   )
 
 

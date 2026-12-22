@@ -15,8 +15,10 @@ import path from 'node:path'
 // Gzip bytes of JavaScript in the first-paint closure: about 8% above the
 // 536 KiB measured when the budget was introduced (703 KiB before the
 // composer's editor moved behind a dynamic import). Raised by 1 KiB for the
-// pane host every workspace pane provides (components/ui/PaneHost.jsx).
-export const FIRST_PAINT_JS_GZIP_BUDGET = 581 * 1024
+// pane host every workspace pane provides (components/ui/PaneHost.jsx), and
+// by 1 KiB for its one-viewer-per-pane turn and link-label images (about
+// 0.3 KiB measured), which left the shell 45 bytes under the old line.
+export const FIRST_PAINT_JS_GZIP_BUDGET = 582 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel'])
 
