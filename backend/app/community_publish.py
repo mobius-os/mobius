@@ -307,6 +307,30 @@ def delete_publication_journal(local_app_id: str) -> None:
     pass
 
 
+def _sent_path(local_app_id: str) -> Path:
+  return _validated_journal_root() / f"{_journal_id(local_app_id)}.sent"
+
+
+def note_source_sending(local_app_id: str, accepted_commit: str) -> None:
+  """Record, before GitHub is first asked to change, which revision is going.
+
+  The journal is saved only once GitHub has answered. When that answer is
+  lost, this is what still says the revision may be public.
+  """
+  atomic_write(_sent_path(local_app_id), accepted_commit + "\n")
+
+
+def source_may_be_public(local_app_id: str, accepted_commit: str) -> bool:
+  """Whether this exact revision went to GitHub, or may have."""
+  journal = read_publication_journal(local_app_id)
+  if journal is not None and journal.accepted_commit == accepted_commit:
+    return True
+  try:
+    return _sent_path(local_app_id).read_text(encoding="utf-8").strip() == accepted_commit
+  except (OSError, UnicodeDecodeError):
+    return False
+
+
 def _git(repo: Path, *args: str, binary: bool = False) -> bytes | str:
   result = subprocess.run(
     ["git", "-C", str(repo), *args],

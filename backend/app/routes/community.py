@@ -35,6 +35,7 @@ from app.community_publish import (
   list_publication_journals,
   local_app_id as _local_app_id,
   new_publication_journal,
+  note_source_sending,
   public_store_listing,
   store_listing_review,
   takes_payments,
@@ -42,6 +43,7 @@ from app.community_publish import (
   public_store_asset,
   read_public_store_asset_bytes,
   read_publication_journal,
+  source_may_be_public,
   write_publication_journal,
 )
 from app.database import get_db
@@ -390,7 +392,7 @@ async def _payments_refusal(
   if allowed is not False:
     return CommunityPublicationError(
       "Möbius couldn't check whether you can be paid, which an app with payments "
-      "needs, so this version isn't public. Try again in a few minutes.",
+      "needs before it can be published. Try again in a few minutes.",
       "payments_unchecked", 503,
     )
   return CommunityPublicationError(
@@ -796,12 +798,13 @@ async def _publish_local_source(
   hold, and nothing takes the source back once it is public. A revision that is
   already on GitHub is found first and needs no answer.
   """
-  async def require_payable() -> None:
+  async def before_first_write() -> None:
     refusal = await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
         refusal.status_code, {"code": refusal.code, "message": refusal.detail},
       )
+    note_source_sending(local_app_id, accepted_commit)
 
   async with github_app_source.github_api_client(token) as github:
     user, _ = await github_app_source.github_json(github, "GET", "/user")
@@ -819,7 +822,7 @@ async def _publish_local_source(
       local_app_id=local_app_id,
       accepted_commit=accepted_commit,
       files=files,
-      before_first_write=require_payable,
+      before_first_write=before_first_write,
     )
   return pushed.repository, pushed.commit_sha
 
@@ -854,12 +857,13 @@ async def preview_local_app_publication(
       # listing needs; publishing asks again.
       listed = False
     payments_refusal = None
-    if takes_payments(files):
-      # Source that is already public only waits for the Store, which gives
-      # its own answer when the owner retries the listing: nothing to ask.
-      journal = read_publication_journal(_local_app_id(app))
-      if journal is None or journal.accepted_commit != accepted_commit:
-        payments_refusal = await _payments_refusal(files)
+    # A revision that is public, or may be because GitHub's reply was lost, must
+    # stay publishable: that retry finds it and finishes the listing. It is no
+    # way around the payout check, which publishing makes before it writes.
+    if takes_payments(files) and not source_may_be_public(
+      _local_app_id(app), accepted_commit,
+    ):
+      payments_refusal = await _payments_refusal(files)
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(

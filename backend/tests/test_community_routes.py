@@ -682,13 +682,15 @@ class _SourceStarted(Exception):
 
 def _payments_app(
   monkeypatch, answers: list, permissions=None, *, main=None, stop=True, events=None,
+  lose_reply=False,
 ):
   """Publish an app with payments; each payout check takes the next answer.
 
   An answer of None is a check that failed. ``main`` is what GitHub already
   has: None for no repository, "" for one without commits, else the message of
   its latest commit. The first write raises ``_SourceStarted`` unless ``stop``
-  is false. ``events`` collects the payout checks and GitHub calls in order.
+  is false; ``lose_reply`` fails the last one after GitHub has taken it.
+  ``events`` collects the payout checks and GitHub calls in order.
   Returns the Host's admission replies to queue (an exception is raised, else
   returned).
   """
@@ -719,6 +721,8 @@ def _payments_app(
     if method != "GET":
       if stop:
         raise _SourceStarted
+      if lose_reply and method == "PATCH":
+        raise HTTPException(502, "GitHub's reply was lost.")
       return repo if path == "/user/repos" else {
         "sha": "c" * 40, "commit": {"sha": "d" * 40},
       }, 201
@@ -877,6 +881,75 @@ async def test_a_version_github_already_has_is_recovered_without_a_payout_check(
   assert journal.source_commit_sha == "c" * 40
 
 
+def _preview_payments_app(monkeypatch, db, accepted_commit: str = "a" * 40):
+  monkeypatch.setattr(
+    community, "read_public_snapshot",
+    lambda _: (
+      accepted_commit, _ready_listing_files("MIT", permissions={"take_payments": True}), [],
+    ),
+  )
+  monkeypatch.setattr(
+    community.store_listing_source, "note_what_saving_fixes", lambda *_: None,
+  )
+  return community.preview_local_app_publication(42, db, None)
+
+
+@pytest.mark.asyncio
+async def test_a_publish_whose_reply_was_lost_can_be_finished_from_the_reopened_listing(
+  monkeypatch, db,
+):
+  _local_app(db)
+  _payments_app(monkeypatch, [_CAN_BE_PAID], stop=False, lose_reply=True)
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+  assert raised.value.status_code == 502
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+  # Payouts can't be checked now. This revision may be public, so the Store
+  # still offers Publish; any other one waits for the answer.
+  release = github_app_source.release_marker(
+    repository_marker=_MANAGED, accepted_commit="a" * 40,
+  )
+  events: list = []
+  host = _payments_app(
+    monkeypatch, [None], main=f"Publish\n\n{_MANAGED}\n{release}", events=events,
+  )
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
+  assert events == []
+  other = await _preview_payments_app(monkeypatch, db, "b" * 40)
+  assert other["ready"] is False
+  assert other["checklist"][0]["code"] == "payments_unchecked"
+
+  events.clear()
+  host[:] = [SimpleNamespace(status_code=201, headers={})]
+  assert (await _publish_payments_app(db, "0002")).status_code == 201
+  assert set(events) == {"read"}
+
+
+@pytest.mark.asyncio
+async def test_a_send_that_never_reached_github_still_needs_the_payout_answer(
+  monkeypatch, db,
+):
+  _local_app(db)
+  # Refused before the first write: nothing went out, so the listing says why.
+  _payments_app(monkeypatch, [_NO_PAYOUTS, _NO_PAYOUTS])
+  with pytest.raises(HTTPException):
+    await _publish_payments_app(db, "0001")
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is False
+
+  # Allowed, but GitHub never took it: publishing asks again before it writes.
+  events: list = []
+  _payments_app(monkeypatch, [_CAN_BE_PAID])
+  with pytest.raises(_SourceStarted):
+    await _publish_payments_app(db, "0002")
+  _payments_app(monkeypatch, [_NO_PAYOUTS], events=events)
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0003")
+  assert raised.value.detail["code"] == "payouts_required"
+  assert "write" not in events
+
+
 @pytest.mark.asyncio
 async def test_a_payout_check_never_hides_source_that_is_already_public(monkeypatch, db):
   _local_app(db)
@@ -926,15 +999,8 @@ async def test_publication_preview_says_why_an_app_with_payments_cannot_be_liste
       repository_name="pocket-list", repository="octo-owner/pocket-list",
       source_commit_sha="c" * 40,
     ))
-  monkeypatch.setattr(
-    community, "read_public_snapshot",
-    lambda _: ("a" * 40, _ready_listing_files("MIT", permissions={"take_payments": True}), []),
-  )
-  monkeypatch.setattr(
-    community.store_listing_source, "note_what_saving_fixes", lambda *_: None,
-  )
 
-  preview = await community.preview_local_app_publication(42, db, None)
+  preview = await _preview_payments_app(monkeypatch, db)
 
   assert preview["ready"] is (code is None)
   payments = [item for item in preview["checklist"] if item["id"] == "payments"]
