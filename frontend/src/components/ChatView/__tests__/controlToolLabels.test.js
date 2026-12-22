@@ -47,6 +47,32 @@ test('other controls read as their activity, not their identifier', () => {
   }
 })
 
+test('each form of a merged control reads as the tool it replaced, new and historical alike', () => {
+  const cases = [
+    ['list_agents', 'peers=true', 'list_agent_peers', '', 'Checked other chats'],
+    ['declare_wait', JSON.stringify({ decision: { chat_id: 'c', question_id: 'q' } }), 'wait_for_decision', JSON.stringify({ chat_id: 'c', question_id: 'q' }), 'Set a wait on another chat’s decision'],
+    ['declare_wait', 'cancel=wait-1', 'cancel_wait', 'wait_id=wait-1', 'Cancelled a wait'],
+    ['read_more', 'message_id=note-1', 'read_agent_message', 'message_id=note-1', 'Read a peer note in full'],
+    ['read_more', JSON.stringify({ work_key: 'pr:1', field: 'outcome', digest: 'abc' }), 'read_work_claim', 'work_key=pr:1, field=outcome', 'Read a claim in full'],
+  ]
+  for (const [bare, input, retired, retiredInput, label] of cases) {
+    for (const prefix of ['mcp__mobius_control__', 'mobius_control:']) {
+      assert.equal(toolCallLabel(tool(`${prefix}${bare}`, input)), label)
+      assert.equal(toolCallLabel(tool(`${prefix}${retired}`, retiredInput)), label)
+    }
+  }
+  // The plain forms keep their own wording.
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__list_agents', '')), 'Checked helpers')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__list_agents', 'peers=false')), 'Checked helpers')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__declare_wait', 'description=CI passes')), 'Set a wait: CI passes')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__read_more', 'cursor=eyJ0Ijoi')), 'Read the rest of a result')
+  // A helper's Goal edits read as plan work, under either name.
+  for (const bare of ['update_goal', 'update_goal_tasks']) {
+    assert.equal(toolCallLabel(tool(`mcp__mobius_control__${bare}`, "tasks=[{'id': 'a'}]")), 'Updated the plan')
+    assert.equal(toolActivityIcon(effectiveToolName(tool(`mobius_control:${bare}`, ''))), 'plan')
+  }
+})
+
 test('a restart request row still reads as words, not an identifier', () => {
   assert.equal(toolCallLabel(tool('mcp__mobius_control__request_restart', '')), 'Asked to restart Möbius')
 })
@@ -176,4 +202,13 @@ test('a failed connector call says it failed, never the outcome it was after', (
   // Success and a still-running call keep their plain wording.
   assert.equal(toolCallLabel({ ...tool('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello'), output_exit_code: 0 }), 'Sent an email: Hello')
   assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello', 'running')), 'Sending an email: Hello')
+})
+
+test('an app tool reached through app_tool reads as that tool', () => {
+  const args = { fact: 'Prefers short replies' }
+  const direct = tool('mobius_control:memory_remember', JSON.stringify(args))
+  const wrapped = tool('mobius_control:app_tool', JSON.stringify({ tool: 'memory_remember', arguments: args }))
+  assert.equal(toolCallLabel(wrapped), toolCallLabel(direct))
+  assert.equal(effectiveToolName(wrapped), effectiveToolName(direct))
+  assert.equal(effectiveToolName(tool('mobius_control:app_tool', '')), 'AppTool')
 })
