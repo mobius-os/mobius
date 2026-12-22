@@ -9,11 +9,13 @@ import {
 
 // `openedRevision`: the revision the typing started from, before the
 // editor took in anyone else's edits (the server checks the combination).
-export function writeProjectFile(projectId, path, content, expectedRevision, { openedRevision } = {}) {
+// `saveId`: this one save's name, so sending it again never lands it twice.
+export function writeProjectFile(projectId, path, content, expectedRevision, { openedRevision, saveId } = {}) {
   return apiFetch(
     `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
     {
       method: 'PUT',
+      ...(saveId ? { headers: { 'X-Mobius-Transaction': saveId } } : {}),
       body: JSON.stringify({
         content,
         ...(expectedRevision !== undefined

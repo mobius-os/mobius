@@ -18,9 +18,16 @@ function fakeServer(path, text) {
   const versions = new Map([[revisionOf(text), text]])
   const writes = []
   const clashes = []
+  // Each save by its name: one sent again after it landed is answered with
+  // what the file holds now, as the project's save route does.
+  const landed = new Map()
   const source = {
-    async writeFile(target, content, expected, { openedRevision } = {}) {
-      writes.push({ target, content, expected, openedRevision })
+    async writeFile(target, content, expected, { openedRevision, saveId } = {}) {
+      writes.push({ target, content, expected, openedRevision, saveId })
+      if (landed.get(saveId) === `${expected} ${content}` && target in files) {
+        const now = files[target]
+        return json({ ok: true, path: target, revision: revisionOf(now), ...(now === content ? {} : { content: now }) })
+      }
       if (!(target in files)) return json({ detail: { code: 'file_revision_conflict' } }, 409)
       if (revisionOf(files[target]) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
       if (openedRevision && !versions.has(openedRevision)) return json({ detail: { code: 'opened_revision_unavailable' } }, 409)
@@ -29,6 +36,7 @@ function fakeServer(path, text) {
         if (mergeText(versions.get(openedRevision), content, current).clashes.length) clashes.push(target)
       }
       files[target] = content
+      landed.set(saveId, `${expected} ${content}`)
       versions.set(revisionOf(content), content)
       return json({ ok: true, path: target, revision: revisionOf(content) })
     },
@@ -194,12 +202,82 @@ test('an open editor takes in a neighbouring edit without marking a clash', () =
   assert.equal(takeInNewerText({}, { text: 'a\nb\nMine\nd\ne\n', base: FIVE }, 'a\nb\nX\nd\ne\n'), null)
 })
 
-test('a save that never reached Möbius says so in plain words, never "Failed to fetch"', () => {
+test('a save that got no answer says so in plain words, never "Failed to fetch"', () => {
   const offline = saveFailure(new TypeError('Failed to fetch'), false)
   assert.deepEqual(offline, { message: 'You’re offline, so this isn’t saved yet.', offline: true })
   const away = saveFailure(new TypeError('Failed to fetch'), true)
   assert.equal(away.offline, true)
   assert.doesNotMatch(away.message, /fetch/i)
+  // The project's host is away while this Möbius is not: it says which.
+  const host = 'Couldn’t reach @ana’s Möbius. Try again soon.'
+  assert.deepEqual(saveFailure(Object.assign(new Error(host), { status: 502, detail: host }), true), { message: host, offline: true })
+  // A proxy's bare 502 has no words of its own.
+  assert.equal(saveFailure(Object.assign(new Error('File save failed: (502)'), { status: 502 }), true).message, away.message)
   // A refusal from Möbius keeps its own reason and is not retried by itself.
-  assert.deepEqual(saveFailure(new Error('This file is too large.'), true), { message: 'This file is too large.', offline: false })
+  const refused = Object.assign(new Error('This file is too large.'), { status: 413, detail: 'This file is too large.' })
+  assert.deepEqual(saveFailure(refused, true), { message: 'This file is too large.', offline: false })
+  assert.equal(saveFailure(refused, false).offline, false)
+})
+
+// Loses the answer to the next save: it lands, or never arrives.
+function loseNext(server, { lands }) {
+  const { writeFile } = server.source
+  server.source.writeFile = async (...args) => {
+    server.source.writeFile = writeFile
+    if (lands) await writeFile(...args)
+    throw new TypeError('Failed to fetch')
+  }
+}
+const edit = (server, text) => { server.files['a.txt'] = text; server.versions.set(revisionOf(text), text) }
+async function loseSave(server, opened, text, lands) {
+  loseNext(server, { lands })
+  const from = { path: 'a.txt', base: opened, baseRevision: revisionOf(opened), typedFrom: { revision: revisionOf(opened), text: opened } }
+  const cause = await saveTypedText(server.source, { ...from, text }).then(() => null, error => error)
+  assert.ok(cause?.unanswered, 'the save is handed back to settle')
+  return next => saveTypedText(server.source, { ...from, text: next, unanswered: cause.unanswered })
+}
+
+test('a save that landed without an answer never replaces a newer edit of its lines', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const again = await loseSave(server, 'one\n', 'mine\n', true)
+  edit(server, 'theirs\n')
+  assert.deepEqual(await again('mine\n'), { saved: 'theirs\n', revision: revisionOf('theirs\n') })
+  assert.equal(server.files['a.txt'], 'theirs\n')
+  assert.deepEqual(server.clashes, [])
+})
+
+test('typing added since goes on from the newer edit', async () => {
+  const server = fakeServer('a.txt', 'one\ntwo\nthree\n')
+  const again = await loseSave(server, 'one\ntwo\nthree\n', 'mine\ntwo\nthree\n', true)
+  edit(server, 'theirs\ntwo\nthree\n')
+  const result = await again('mine\ntwo\nthree, and more\n')
+  assert.equal(result.saved, 'theirs\ntwo\nthree, and more\n')
+  assert.equal(server.files['a.txt'], result.saved)
+  assert.deepEqual(server.clashes, [])
+})
+
+test('a save that never arrived is an ordinary save the next time', async () => {
+  const server = fakeServer('a.txt', 'one\ntwo\nthree\n')
+  const again = await loseSave(server, 'one\ntwo\nthree\n', 'mine\ntwo\nthree\n', false)
+  edit(server, 'one\ntwo\ntheirs\n')
+  assert.equal((await again('mine\ntwo\nthree\n')).saved, 'mine\ntwo\ntheirs\n')
+  const untouched = fakeServer('a.txt', 'one\n')
+  const retry = await loseSave(untouched, 'one\n', 'mine\n', false)
+  assert.equal((await retry('mine, longer\n')).saved, 'mine, longer\n')
+  assert.equal(untouched.files['a.txt'], 'mine, longer\n')
+})
+
+test('a second lost answer is settled too, and so is one that breaks off', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const again = await loseSave(server, 'one\n', 'mine\n', true)
+  loseNext(server, { lands: true })
+  const cause = await again('mine\n').then(() => null, error => error)
+  assert.equal(cause.unanswered.id, server.writes[0].saveId, 'the same save, not a new one')
+  const cut = fakeServer('a.txt', 'one\n')
+  const { writeFile } = cut.source
+  cut.source.writeFile = async (...args) => { await writeFile(...args); return new Response('{"ok": tr', { status: 200 }) }
+  const broken = await saveTypedText(cut.source, { path: 'a.txt', text: 'mine\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null })
+    .then(() => null, error => error)
+  assert.ok(broken.unanswered)
+  assert.equal(saveFailure(broken, true).offline, true)
 })

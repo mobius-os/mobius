@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
@@ -753,10 +754,18 @@ async def _save_project_file(
 ) -> dict:
   """Save one file through the project's write path (``project_mutations``):
   checked against the revision the editor replaces (unless the owner forces
-  it), the replaced version kept, and the change recorded."""
+  it), the replaced version kept, and the change recorded. A save sent again
+  under its own ``txn_id`` after it landed changes nothing: it is answered
+  with what the file holds now."""
   path = target.relative_to(root).as_posix()
   actor, by = _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
+    if txn_id and not force and target.is_file() and await asyncio.to_thread(  # unsettled: read-only (the change log)
+      project_mutations.already_landed, project_id=str(project.id), path=path, actor_key=actor, txn_id=txn_id,
+      base_revision=expected_revision, revision=project_versions.revision_of(content),
+    ):
+      now = target.read_bytes()
+      return _saved(path, project_versions.revision_of(now), now if now != content else None)
     change = project_mutations.Change(
       path=path, content=content,
       base_revision=workspace_files.file_revision(target) if force else expected_revision,
@@ -796,11 +805,16 @@ async def _save_project_file(
   if outcome.result == project_mutations.NO_ROOM:
     raise _no_room_for_backup(path)
   _publish_landed(db, project.id, [outcome])
-  saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
-  if outcome.content is not None:
-    # The save was combined with edits it had not seen: what the file holds now.
+  return _saved(outcome.path, outcome.revision, outcome.content)
+
+
+def _saved(path: str, revision: str | None, content: bytes | None) -> dict:
+  """A save's answer. ``content``: what the file holds now, when that is not
+  what was sent (combined with edits the save had not seen)."""
+  saved = {"ok": True, "path": path, "revision": revision}
+  if content is not None:
     try:
-      saved["content"] = outcome.content.decode("utf-8")
+      saved["content"] = content.decode("utf-8")
     except UnicodeDecodeError:
       pass
   return saved
@@ -3247,9 +3261,10 @@ async def write_project_file_bytes(
 
 
 def _reported_transaction(request: Request) -> str | None:
-  """``X-Mobius-Transaction``: the transaction a collaborator's own Möbius
-  recorded this edit under, kept on this side's change row so one change can
-  be followed across both servers. Only an identifier; it grants nothing."""
+  """``X-Mobius-Transaction``: the writer's own name for this one save, kept
+  on its change row: a collaborator's Möbius can follow the change across
+  both servers, and an editor that never heard back can send the same save
+  again without landing it twice. Only an identifier; it grants nothing."""
   value = (request.headers.get(TRANSACTION_HEADER) or "").strip()
   return value if re.fullmatch(r"[A-Za-z0-9-]{8,64}", value) else None
 

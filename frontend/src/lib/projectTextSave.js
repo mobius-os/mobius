@@ -6,6 +6,12 @@
 // taken in around the typing (`takeInNewerText`) and saved again. A file
 // renamed meanwhile is reported as `file_moved` (with `movedTo`) so the
 // editor follows it; one removed as `file_removed`.
+//
+// A save whose answer never came may have landed all the same. Each save has
+// a name of its own (`saveId`), so the next one first sends that very save
+// again: the server says it landed, and what the file holds now, or lands
+// it. Only then does later typing go on from there. Comparing texts instead
+// would take a newer edit of the same lines for an older one and replace it.
 
 import { jsonOrThrow } from '../api/client.js'
 import { mergeText } from './textMerge.js'
@@ -51,36 +57,61 @@ function changedElsewhere(latest) {
   return error
 }
 
+/** The server (this Möbius, or a shared project's host behind it) gave no
+ * answer to a request: it may still have done what was asked. */
+function gaveNoAnswer(cause) {
+  return cause instanceof TypeError || [502, 503, 504].includes(cause?.status)
+}
+
+/** Send one save, exactly as it is named. Resolves to { saved, revision }:
+ * the text the file holds now and its revision. */
+async function send(source, path, save) {
+  let response
+  try {
+    response = await source.writeFile(path, save.text, save.expected, { openedRevision: save.opened?.revision, saveId: save.id })
+    const saved = await jsonOrThrow(response, 'File save failed:')
+    // The server combines a save with edits it did not include and
+    // answers with the combined text.
+    return { saved: typeof saved.content === 'string' ? saved.content : save.text, revision: saved.revision || null }
+  } catch (cause) {
+    // An answer that broke off on its way here is no answer either.
+    if (response?.ok || gaveNoAnswer(cause)) cause.unanswered = save
+    throw cause
+  }
+}
+
+const newSaveId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+
 /**
- * `source`: { writeFile(path, text, expectedRevision, { openedRevision }),
+ * `source`: { writeFile(path, text, expectedRevision, { openedRevision, saveId }),
  * readFile(path), keepVersion?(revision, text) }. `typedFrom`: { revision,
- * text } the typing started from, or null for a new file. Resolves to
- * { saved, revision }: the text the file holds now and its revision. Rejects
- * with `file_changed` (and `latest`: { content, revision }) when the typing
- * and a newer edit changed the same lines on a source whose server does not
- * check combined saves.
+ * text } the typing started from, or null for a new file. `unanswered`: this
+ * file's last save when no answer to it came (the rejection's `unanswered`),
+ * settled first. Resolves to { saved, revision }: the text the file holds
+ * now and its revision. Rejects with `file_changed` (and `latest`:
+ * { content, revision }) when the typing and a newer edit changed the same
+ * lines on a source whose server does not check combined saves.
  */
-export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom }) {
+export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, unanswered = null }) {
   let mine = text
   let from = base
   let expected = baseRevision
   let opened = typedFrom
+  let again = unanswered
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+    // `typed`: the editor's text this save stands for; `text`: that text
+    // combined with what the file held at `expected` (`from`).
+    const save = again || { id: newSaveId(), typed: text, text: mine, from, expected, opened }
+    let landed = null
     try {
-      const saved = await jsonOrThrow(
-        await source.writeFile(path, mine, expected, { openedRevision: opened?.revision }),
-        'File save failed:',
-      )
-      // The server combines a save with edits it did not include and
-      // answers with the combined text.
-      return { saved: typeof saved.content === 'string' ? saved.content : mine, revision: saved.revision || null }
+      landed = await send(source, path, save)
     } catch (cause) {
       // The server does not hold what this typing started from: hand it
       // over once, then save the same text again.
-      if (cause?.code === 'opened_revision_unavailable' && !handedOver && opened && source.keepVersion) {
+      if (cause?.code === 'opened_revision_unavailable' && !handedOver && save.opened && source.keepVersion) {
         handedOver = true
-        const kept = await source.keepVersion(opened.revision, opened.text)
+        const kept = await source.keepVersion(save.opened.revision, save.opened.text)
         // Refused for room (413) or by a full disk (507): that is what to say.
         if (kept.status === 413 || kept.status === 507) await jsonOrThrow(kept, 'File save failed:')
         if (!kept.ok) throw cause
@@ -91,8 +122,31 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
         const moved = new Error('This file was renamed.')
         moved.code = 'file_moved'
         moved.movedTo = cause.detail.current_path
+        // Whether it landed is settled at the file's new name.
+        moved.unanswered = again
         throw moved
       }
+      // The unanswered save never landed: go on from where it stood.
+      if (again) {
+        mine = mergeText(save.typed, text, save.text).text;
+        ({ from, expected, opened } = save)
+        again = null
+      }
+    }
+    if (landed) {
+      if (save.typed === text) return landed
+      // Typed on since: that typing goes on from what the file holds now.
+      const combined = takeInNewerText(source, { text, base: save.typed }, landed.saved)
+      if (!combined) throw changedElsewhere({ content: landed.saved, revision: landed.revision })
+      opened = combined.clashed
+        ? { revision: await textRevision(save.text), text: save.text }
+        : { revision: landed.revision, text: landed.saved }
+      mine = combined.text
+      from = landed.saved
+      expected = landed.revision
+      again = null
+      handedOver = false
+      continue
     }
     const latest = await source.readFile(path)
     if (latest.status === 404) {
@@ -116,14 +170,16 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
 }
 
-// Why a save didn't land, in words for the person typing. A save that never
-// reached Möbius (offline, or Möbius briefly away) fails before any answer,
-// as the browser's "Failed to fetch"; that says nothing to them, and the
-// text is safe in the editor and saves by itself once the connection is back.
+// Why a save didn't land, in words for the person typing. One that got no
+// answer (offline, or this Möbius or the project's host briefly away) saves
+// by itself once the connection is back (`offline`): the browser's "Failed
+// to fetch" says nothing to them. A refusal keeps its own reason, and a host
+// that is away is named by this Möbius.
 export function saveFailure(cause, online = typeof navigator === 'undefined' ? true : navigator.onLine) {
+  if (!gaveNoAnswer(cause) && !cause?.unanswered) return { message: cause?.message || 'Could not save that file.', offline: false }
   if (online === false) return { message: 'You’re offline, so this isn’t saved yet.', offline: true }
-  if (cause instanceof TypeError) return { message: 'Couldn’t reach Möbius, so this isn’t saved yet.', offline: true }
-  return { message: cause?.message || 'Could not save that file.', offline: false }
+  if (cause.status && cause.detail) return { message: cause.message, offline: true }
+  return { message: 'Couldn’t reach Möbius, so this isn’t saved yet.', offline: true }
 }
 
 /**

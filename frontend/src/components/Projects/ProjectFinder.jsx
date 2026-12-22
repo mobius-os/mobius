@@ -261,6 +261,8 @@ export default function ProjectFinder({
         : {}),
     }))
     heldRef.current.moved(from, to)
+    unansweredRef.current = Object.fromEntries(Object.entries(unansweredRef.current)
+      .map(([path, save]) => [movedPath(path, from, to), save]))
     if (inProject) onFilesMoved?.(from, to)
     else setOwnSelected(current => (current ? movedPath(current, from, to) : current))
   }, [inProject, onFilesMoved, setDrafts])
@@ -408,7 +410,18 @@ export default function ProjectFinder({
   // until that typing is in the file. Otherwise this editor's save was
   // refused; it stays until a save lands.
   const [notSaved, setNotSaved] = useState(null)
-  useEffect(() => { setNotSaved(null) }, [selected])
+  useEffect(() => { setNotSaved(null); failedTextRef.current = null }, [selected])
+  // Per file: the last save, when no answer to it came. It may have landed,
+  // so the next save settles it before anything newer is merged with this
+  // typing (lib/projectTextSave.js).
+  const unansweredRef = useRef({})
+  // Only a choice can go on: the file was removed, or changed on the same
+  // lines. Nothing saves by itself until it is made.
+  const askChoice = useCallback((path, card) => {
+    delete unansweredRef.current[path]
+    setNotSaved(current => (current?.held ? current : null))
+    setRemoteChange(card)
+  }, [])
 
   // Per file with unsaved typing that replaced someone else's lines when it
   // took their edit in: the revision (and text) that typing started from.
@@ -426,9 +439,16 @@ export default function ProjectFinder({
   const persistText = useCallback(async (path, text, base, baseRevision) => {
     heldRef.current.check(path)
     const typedFrom = typedFromRef.current[path] || (baseRevision ? { revision: baseRevision, text: base } : null)
-    const result = await saveTypedText(source, { path, text, base, baseRevision, typedFrom })
-    if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
-    return result
+    try {
+      const result = await saveTypedText(source, { path, text, base, baseRevision, typedFrom, unanswered: unansweredRef.current[path] })
+      if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
+      delete unansweredRef.current[path]
+      return result
+    } catch (cause) {
+      if (cause?.unanswered) unansweredRef.current[path] = cause.unanswered
+      else delete unansweredRef.current[path]
+      throw cause
+    }
   }, [source])
 
   // A file left with typing not yet saved keeps it as a draft (shown again on
@@ -496,6 +516,7 @@ export default function ProjectFinder({
         onUp: text => {
           liveUpRef.current = selected
           heldRef.current.release(selected)
+          delete unansweredRef.current[selected]
           if (liveFileRef.current?.selected !== selected) return
           setContent(text); setBaseline(text); setRemoteChange(null); setNotSaved(null)
         },
@@ -660,6 +681,8 @@ export default function ProjectFinder({
       pendingEditRef.current = null
       return undefined
     }
+    // Opened as the file is now: nothing typed here is waiting to be saved.
+    delete unansweredRef.current[selected]
     const controller = new AbortController()
     let active = true
     loadedFileRef.current = null
@@ -737,7 +760,7 @@ export default function ProjectFinder({
         followMoveRef.current(selectedAtStart, movedTo)
         return
       }
-      setRemoteChange({ deleted: true })
+      askChoice(selectedAtStart, { deleted: true })
       return
     }
     const type = res.headers.get('content-type') || ''
@@ -762,6 +785,12 @@ export default function ProjectFinder({
       if (nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
       if (!force && savingRef.current) return
+      // What this read found may be this editor's own save, with or without
+      // someone's edit on top: settle that save before merging anything.
+      if (!force && unansweredRef.current[selectedAtStart]) {
+        void saveFileRef.current?.()
+        return
+      }
       const live = liveFileRef.current
       if (!force && live?.dirty) {
         // Someone else's edit arrives while this editor has typing not saved
@@ -769,7 +798,7 @@ export default function ProjectFinder({
         // Where only a choice can keep both, the changed-elsewhere card asks.
         const combined = takeInNewerText(source, { text: live.content, base: live.baseline }, data.content)
         if (!combined) {
-          setRemoteChange({ content: data.content, revision: nextRevision })
+          askChoice(selectedAtStart, { content: data.content, revision: nextRevision })
           return
         }
         if (combined.clashed) noteTypedFrom(selectedAtStart, live.revision, live.baseline)
@@ -780,6 +809,7 @@ export default function ProjectFinder({
         return
       }
       delete typedFromRef.current[selectedAtStart]
+      delete unansweredRef.current[selectedAtStart]
       setContent(data.content)
       setBaseline(data.content)
       setFileKind('text')
@@ -813,7 +843,7 @@ export default function ProjectFinder({
     setBaseline('')
     setRevision(nextRevision)
     setRemoteChange(null)
-  }, [noteTypedFrom, replaceObjectUrl, source])
+  }, [askChoice, noteTypedFrom, replaceObjectUrl, source])
 
   // The durable cursor repairs missed owner events and gives invited editors
   // the same near-live file refresh without granting them the shell event
@@ -1045,8 +1075,13 @@ export default function ProjectFinder({
   // saved, and edits that arrived from others, are folded together.
   async function saveFile({ finish = false } = {}) {
     if (fileKind !== 'text' || savingRef.current) return
-    if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
+    // Text put back as it was still has an unanswered save to settle.
+    if (!dirty && !unansweredRef.current[path]) {
+      setNotSaved(current => (current?.held ? current : null))
+      if (finish) setEditing(false)
+      return
+    }
     const text = content
     savingRef.current = true
     failedTextRef.current = null
@@ -1071,8 +1106,8 @@ export default function ProjectFinder({
       }, AFTER_SAVE_MS)
     } catch (cause) {
       if (cause?.code === 'file_moved') followMove(path, cause.movedTo)
-      else if (cause?.code === 'file_removed') setRemoteChange({ deleted: true })
-      else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
+      else if (cause?.code === 'file_removed') askChoice(path, { deleted: true })
+      else if (cause?.code === 'file_changed') askChoice(path, cause.latest)
       else {
         failedTextRef.current = text
         setNotSaved({ path, ...saveFailure(cause), held: cause?.code === 'held' })
@@ -1098,13 +1133,13 @@ export default function ProjectFinder({
   // doesn't flicker; a save that lands clears it.
   saveFileRef.current = saveFile
   useEffect(() => {
-    if (!notSaved?.offline) return undefined
-    const retry = () => { if (!savingRef.current) void saveFileRef.current?.() }
+    if (!notSaved?.offline || busy || saving || remoteChange) return undefined
+    const retry = () => { void saveFileRef.current?.() }
     window.addEventListener('online', retry)
     // Möbius itself may have been the one away: try again every little while.
     const timer = window.setInterval(() => { if (navigator.onLine !== false) retry() }, OFFLINE_RETRY_MS)
     return () => { window.removeEventListener('online', retry); window.clearInterval(timer) }
-  }, [notSaved])
+  }, [notSaved, busy, saving, remoteChange])
 
   async function saveConflictCopy() {
     if (!selected || busy || saving) return
