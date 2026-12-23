@@ -358,10 +358,24 @@ def _attempt_artifacts_exist(app_id: int, record_id: str) -> bool:
 
 def confirmed_publication_records(
   record_ids: list[str], confirmed: list[object] | None,
-) -> dict[str, dict] | None:
-  """Index one confirmation's frozen records by exactly the requested ids."""
+) -> dict[str, dict]:
+  """Index one confirmation's frozen records by exactly the requested ids.
+
+  Every publication route binds its write to the frozen records the owner
+  confirmed, so a caller that sends none is refused rather than published
+  unbound.
+  """
   if confirmed is None:
-    return None
+    raise HTTPException(
+      status_code=400,
+      detail={
+        "code": "confirmation_required",
+        "message": (
+          "This send did not include the version you confirmed, so nothing "
+          "was sent. Update Contribute, then confirm and send again."
+        ),
+      },
+    )
   indexed: dict[str, dict] = {}
   for record in confirmed:
     record_id = str(record.get("id") or "") if isinstance(record, dict) else ""
@@ -384,20 +398,19 @@ def _assert_publication_approval(
   *,
   app_id: int,
   records: list[dict],
-  expected: dict[str, dict] | None,
+  expected: dict[str, dict],
   stack: bool,
   phase_actions: frozenset[str],
   submitter: str,
 ) -> None:
   """Refuse publication when any confirmed record differs from the ledger.
 
-  ``expected`` maps record id to the frozen record the owner confirmed. It is
-  None only for legacy callers. ``phase_actions`` and ``submitter`` name the
-  write phase the calling operation claims. This check reads only; callers run
-  it before any receipt cleanup, resume, claim, ledger or public write.
+  ``expected`` maps record id to the frozen record the owner confirmed
+  (``confirmed_publication_records``). ``phase_actions`` and ``submitter``
+  name the write phase the calling operation claims. This check reads only;
+  callers run it before any receipt cleanup, resume, claim, ledger or public
+  write.
   """
-  if expected is None:
-    return
   changed = [
     str(record.get("id") or "")
     for record in records
@@ -1551,7 +1564,7 @@ def _claim_record(
   expected_action: str = "pr",
   allow_personal_resume: bool = False,
   before_claim_write: Callable[[dict, Path, bool, dict], None] | None = None,
-  confirmed: dict[str, dict] | None = None,
+  confirmed: dict[str, dict],
 ) -> tuple[dict, Path, Path]:
   record_path, diff_path = _record_paths(app_id, record_id)
   _recheck_submit_app(db, app_id, expected_nonce)
@@ -1769,7 +1782,7 @@ def _claim_stack_records(
   submitter: str = "contribute-stack-button",
   already_detail: str = "Every PR in this stack has already been submitted.",
   before_claim_write: Callable[[dict, Path, bool, dict], None] | None = None,
-  confirmed: dict[str, dict] | None = None,
+  confirmed: dict[str, dict],
 ) -> list[dict]:
   """Claim only the current public phase of one complete reviewed stack.
 
