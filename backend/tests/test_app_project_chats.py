@@ -253,3 +253,31 @@ def test_an_app_a_builder_names_as_its_source_files_its_chats_under_that_project
   app_id = _apply(client, auth, source, "publisher", "one")
   assert _project_of(db, "publisher") == project["id"]
   app = db.get(models.App, app_id)
+
+
+def test_a_chat_filed_under_a_saved_copy_awaiting_review_does_not_resume_its_history(
+  client, auth, db,
+):
+  """A saved copy's instructions are withheld until the owner reviews them,
+  and a chat's provider history may hold them from before the hold, so a
+  chat its app update files under such a copy starts fresh from its transcript."""
+  from app.session_links import record_session_link, resume_retired
+
+  project = client.post("/api/projects", headers=auth, json={"name": "Saved", "template_id": "blank"}).json()
+  row = db.get(models.Project, project["id"])
+  row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {"name": "Saved"}}
+  db.commit()
+  source = _source("from-a-saved-copy")
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["source_project"] = project["id"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  _chat(db, "earlier-copy-chat")
+  chat = db.get(models.Chat, "earlier-copy-chat")
+  chat.provider, chat.session_id = "claude", "earlier-copy-session"
+  db.commit()
+  record_session_link(db, "claude", "earlier-copy-session", "earlier-copy-chat")
+
+  _apply(client, auth, source, "earlier-copy-chat", "one")
+
+  assert _project_of(db, "earlier-copy-chat") == project["id"]
+  assert resume_retired(db, "earlier-copy-session")

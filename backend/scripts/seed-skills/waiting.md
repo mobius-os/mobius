@@ -7,8 +7,8 @@ is the mechanics for the observable/timed owner — `declare_wait`, which runs a
 read-only check on an interval and resumes this exact Goal, when one owns it,
 or otherwise this chat when the condition is met,
 surviving server restarts. Owner actions belong to owner requests
-(`owner_input`), and `wait_for_decision` follows an existing card in another
-chat; recurring work is a cron app.
+(`owner_input`), and `declare_wait`'s `decision` form follows an existing card
+in another chat; recurring work is a cron app.
 
 ## When to declare a wait
 
@@ -29,7 +29,7 @@ When NOT to use it:
   deadline. Do not poll the peer chat, add a timer, or ask for an interrupt.
 - **Something finishing within the current turn** — poll it inline.
 - **Polling the partner** — never monitor whether the owner has acted. If the
-  decision already has a card elsewhere, use `wait_for_decision` below.
+  decision already has a card elsewhere, follow it with `decision` below.
   Otherwise record an owner request with `owner_input`: it is durable, shown
   when your turn ends, and its answer starts the next turn, so it needs no Wait.
   For an outside-chat action, use concrete choices such as **Done**, **Need
@@ -42,8 +42,8 @@ When NOT to use it:
 ## Another chat owns the next step
 
 Do independent work first. If your remaining next step is another chat's
-saved Q&A or approval, call `wait_for_decision(chat_id: "SOURCE_CHAT",
-question_id: "EXACT_ID")`. The id is the open request's `id` from that chat's
+saved Q&A or approval, call `declare_wait(decision: {chat_id: "SOURCE_CHAT",
+question_id: "EXACT_ID"})`, passing nothing else. The id is the open request's `id` from that chat's
 `owner_requests` (a question or approval the owner has been shown), or its
 `pending_question_id` for a barring card an older chat still shows
 (`mapi "/api/chats/SOURCE_CHAT?limit=1"`); a peer may also name it. A request
@@ -80,10 +80,10 @@ tokens until met, failed, or expired. Repeated timer wakes reload agent context
 just to discover that nothing changed. Use a timer when elapsed time is the
 condition or no safe read-only check is available.
 
-Use the first-class `declare_wait` tool from Möbius control (and `cancel_wait`
-to disarm). The command-line form below is resilience, not an equivalent
-convenience path: use it only when the tool is absent or an attempted tool call
-returns a failure. Both arm the same wait.
+Use the first-class `declare_wait` tool from Möbius control (and
+`declare_wait(cancel: "<wait_id>")` to disarm). The command-line form below is
+resilience, not an equivalent convenience path: use it only when the tool is
+absent or an attempted tool call returns a failure. Both arm the same wait.
 
 ```json
 {
@@ -176,7 +176,7 @@ python3 /data/platform/backend/scripts/mobius_control_mcp.py call declare_wait -
 JSON
 ```
 
-`call cancel_wait --args-json '{"wait_id":"..."}'` withdraws an armed monitor or
+`call declare_wait --args-json '{"cancel":"<wait_id>"}'` withdraws an armed monitor or
 its fired-but-undelivered follow-up. Inspect the returned `disposition`:
 `withdrawn` (before an attempt), `withdrawn_after_attempt` (future delivery only),
 `already_delivered`, or `not_withdrawable`. A live or unresolved admitting turn

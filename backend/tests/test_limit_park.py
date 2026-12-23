@@ -323,6 +323,16 @@ def test_check_only_park_does_not_invent_a_provider_reset(reason):
   assert "resets_at" not in pause
 
 
+def test_park_note_records_when_the_wait_began():
+  # The card's retry bar starts at the park, not at the reply's admission:
+  # a long reply followed by a short wait must not open the bar nearly full.
+  before = datetime.now(UTC)
+  pause = chat_mod._park_event("waiting", NOW, "usage_limit")["pause"]
+  parked_at = datetime.fromisoformat(pause["parked_at"])
+  assert parked_at.tzinfo is not None
+  assert before <= parked_at <= datetime.now(UTC)
+
+
 def test_unknown_limit_reset_stays_unknown_with_fallback_retry():
   sink = _Sink()
   kwargs = chat_mod._park_exit(sink, {"api_error_status": 429}, None)
@@ -828,6 +838,9 @@ def test_owner_message_queues_behind_future_limit_park(
   pending = _chat_row(cid)["pending"]
   accepted_at = pending[0].pop("_owner_input_at")
   assert datetime.fromisoformat(accepted_at).tzinfo == UTC
+  from app import owner_typed_messages
+  assert owner_typed_messages.stamped_by(cid, pending[0]) is not None  # the owner typed it
+  pending[0].pop(owner_typed_messages.STAMP)
   assert pending == [{
     "role": "user",
     "content": "also check the weekly limit",

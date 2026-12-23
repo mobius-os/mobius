@@ -244,8 +244,8 @@ function TreeRow({ entry, depth, open, tree }) {
       )}
       {menu && createPortal(
         <div ref={menuRef} className="project-tree__menu" role="menu" style={menu}>
-          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={14} /> Rename</button>}
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={14} /> Move…</button>}
+          {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={14} /> Rename</button>}
           {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={14} /> Download</button>}
           {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={14} /> Build as {artifactType.name}</button>}
           {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={14} /> Delete</button>}

@@ -278,13 +278,17 @@
   background: none;
   box-shadow: none;
 }
-/* Typing keeps a visible focus line under the reply. */
-.qcard.owner-requests .qcard__composer:focus-within {
+/* A line under the reply marks it: while typing, while it holds text, and in
+   the record once sent, so submitting does not take it away. */
+.qcard.owner-requests .qcard__composer:focus-within,
+.qcard.owner-requests .qcard__composer.qcard__composer--active {
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 .qcard.owner-requests .qcard__input {
+  --qcard-input-edge: 11px;
   min-height: 46px;
-  padding: 11px 0;
+  max-height: calc(var(--qcard-input-edge) * 2 + 1.6em * 7);
+  padding: 0;
   border-radius: 0;
   font-size: 15px;
   line-height: 1.6;
@@ -648,7 +652,7 @@
   margin-top: 14px;
 }
 
-/* A durable, non-interactive trace: each prompt is one short line. */
+/* A durable, collapsible, read-only trace: each prompt is one short line. */
 /* Its header reads like the reply's own "Asked …" activity line: the calm UI
    font, never the tool row's monospace (which narrow screens otherwise keep). */
 .owner-requests-row--aside .chat__tool-name { font-family: var(--font); }

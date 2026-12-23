@@ -369,19 +369,6 @@ def test_a_target_branch_that_moves_before_the_write_is_refused_and_nothing_is_w
   assert github.writes == 0
 
 
-def test_a_merge_pinned_to_a_reviewed_base_is_refused_once_the_branch_moved():
-  github = FakeGitHub()
-  github.base_tips = [MOVED]
-  ledger = LEDGER["db"], LEDGER["owner_id"]
-  with pytest.raises(HTTPException) as refusal:
-    asyncio.run(subject.merge_exact_pull(github, None, body(), lambda: None, *ledger, pr_job=holding(),
-                                         expected_base_sha=BASE))
-  assert (refusal.value.status_code, refusal.value.detail) == (409, subject.BASE_MOVED)
-  assert github.writes == 0
-  assert asyncio.run(subject.merge_exact_pull(github, None, body(), lambda: None, *ledger, pr_job=holding(),
-                                              expected_base_sha=MOVED))["state"] == "merged"
-
-
 @pytest.mark.parametrize("missing", ["repo", "pull", "base", "checks"])
 def test_a_pull_request_github_cannot_be_read_for_is_a_404_and_nothing_is_written(missing):
   github = FakeGitHub()

@@ -46,7 +46,7 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
-import { providerSetupHandlers } from './ModelPickerRow.jsx'
+import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,

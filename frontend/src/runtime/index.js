@@ -27,6 +27,7 @@
 //   window.mobius.storage.getBlob(path)           -> Blob | null        (offline, cache-first)
 //   window.mobius.fileExport.save(path, name?)    -> Promise<boolean> (shell-confirmed own-file download)
 //   window.mobius.ownerGrant.request(action, scope?, body?) -> Promise<boolean> (shell-confirmed; false = cancelled)
+//   window.mobius.keys.showRequestIn(element, key) -> unmark fn; Möbius draws its own card for the app's request for `key` there instead of in a dialog (keySpots.js)
 //   window.mobius.storage.setBlob(path, blob, opts?)-> {synced} | {queued}  opts.contentType; <=25 MiB
 //   window.mobius.storage.remove(path)            -> {synced} | {queued}
 //   window.mobius.storage.list(prefix, opts?)     -> entries[]  (best-known compatibility view)
@@ -117,6 +118,7 @@ import { makeImmersive } from './immersive.js'
 import { makeClipboard } from './clipboard.js'
 import { makeFileExport } from './fileExport.js'
 import { makeOwnerGrant } from './ownerGrant.js'
+import { makeKeys } from './keySpots.js'
 import { makeProjects } from './projects.js'
 import { makeVisibility } from './visibility.js'
 import { liveTokenMatchesRuntime, makeLive } from './live.js'
@@ -245,6 +247,7 @@ export function init({
     _runtimeContext.chat?._destroy?.()
     _runtimeContext.fileExport?._destroy?.()
     _runtimeContext.ownerGrant?._destroy?.()
+    _runtimeContext.keys?._destroy?.()
     _runtimeContext.live?._destroy?.()
   }
 
@@ -276,6 +279,7 @@ export function init({
   const chat = makeChat({ appId, getToken: scopedToken, storage })
   const fileExport = makeFileExport()
   const ownerGrant = makeOwnerGrant()
+  const keys = makeKeys()
   const api = {
     appId,
     // Returns the probed reachability verdict (not raw navigator.onLine).
@@ -319,11 +323,12 @@ export function init({
     clipboard: makeClipboard(),
     fileExport,
     ownerGrant,
+    keys,
     projects,
     live,
   }
   window.mobius = api
-  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, live, api }
+  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, keys, live, api }
   storage._drain()    // flush anything left from a previous offline session
   storage._drainSignals() // independently flush retained telemetry
   // Ask for durable storage so the offline mirror + queued blob writes survive

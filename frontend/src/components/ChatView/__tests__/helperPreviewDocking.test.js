@@ -85,6 +85,12 @@ function mountPane(width, { transcript = [], foot = [], subagent = null, panel =
   return { view, pane, resize, composer: pane.querySelector('textarea') }
 }
 
+function footRow(pane, name) {
+  const fold = pane.querySelector('.chat__handoff-summary').querySelector('button')
+  if (fold.getAttribute('aria-expanded') === 'false') click(fold)
+  return rowNamed(pane, name)
+}
+
 for (const [kind, row] of [['a recorded conversation', helper], ['its own chat', chatHelper]]) {
 test(`opening another helper in the same pane replaces its preview, whichever row opens it (${kind})`, async () => {
   const { pane } = mountPane(1200, {
@@ -102,7 +108,7 @@ test(`opening another helper in the same pane replaces its preview, whichever ro
   assert.equal(dialogs().length, 1, 'a second transcript row replaces the preview instead of stacking another')
   assert.match(dialogs()[0].textContent, /Draft/)
 
-  click(rowNamed(pane, 'Check'))
+  click(footRow(pane, 'Check'))
   await flush()
   assert.equal(dialogs().length, 1, 'the in-progress row takes the same single preview')
   assert.match(dialogs()[0].textContent, /Check/)
@@ -133,7 +139,7 @@ test(`closing a preview that replaced another returns focus to the row that open
 
 test(`closing a preview whose row has left returns focus to the composer (${kind})`, async () => {
   const { view, pane, composer } = mountPane(1200, { foot: [row('one', 'Check', 'running')] })
-  const check = rowNamed(pane, 'Check')
+  const check = footRow(pane, 'Check')
   check.focus()
   click(check)
   await flush()
@@ -160,11 +166,7 @@ function readsByHelper(failing) {
 for (const [caller, options, rowFor] of [
   // Two working helpers fold into the summary line; the reader unfolds it.
   ['the in-progress list', { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] },
-    (pane, name) => {
-      const fold = pane.querySelector('.chat__handoff-summary')?.querySelector('button')
-      if (fold?.getAttribute('aria-expanded') === 'false') click(fold)
-      return rowNamed(pane, name)
-    }],
+    footRow],
   ['a background-helper list', { subagent: {
     one: { description: 'Survey', status: 'done', summary: 'done' },
     two: { description: 'Draft', status: 'done', summary: 'done' },

@@ -207,7 +207,7 @@ function InviteLink({ project, collaboration }) {
       <span className="share-way__icon"><Link2 size={17} aria-hidden="true" /></span>
       <span className="share-way__copy">
         <strong>{busy ? 'Creating link…' : live ? 'Create another invite link' : 'Create an invite link'}</strong>
-        <small>For someone without Möbius. Works once and expires in 7 days.</small>
+        <small>For someone without Möbius. Works once and expires in 7 days. Their chats here use your AI subscription.</small>
       </span>
     </button>
     {live && <div className="share-way__body share-link-box">

@@ -418,8 +418,10 @@ def _composed_states():
   # The provider sign-in action is the shell's one Button, filled.
   pa_btn = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   amount_on = _rule("components/SettingsView/WalletSection.css", ".settings__btn.credits__amount-choice--on")
-  sheet_selected = _rule("components/ui/ModelSheet.css", ".model-sheet__row--sel,\n.model-sheet__row--sel:hover:not(:disabled)")
-  sheet_row = _rule("components/ui/ModelSheet.css", ".model-sheet__row")
+  # A model picker's row (chat and Settings' sheets): ui/ModelOption.css.
+  model_row = _rule("components/ui/ModelOption.css", ".model-option")
+  model_selected = _rule("components/ui/ModelOption.css", ".model-option--selected")
+  model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
   queued_row = _rule(chat, ".queued__row--in-composer")
   queued_label = _rule(chat, ".queued__in-composer")
   nudge = _rule("components/ChatView/ChatView.css", ".chat__question-nudge,\n.chat__resume-nudge")
@@ -479,7 +481,8 @@ def _composed_states():
     ("provider sign-in primary hover", _prop(pa_btn, "color"),
      _prop(settings_hover, "background"),
      "var(--bg)"),
-    ("selected model-sheet row", _prop(sheet_row, "color"), _prop(sheet_selected, "background"), "var(--surface)"),
+    ("selected model row", _prop(model_row, "color"), _prop(model_selected, "background"), "var(--surface)"),
+    ("selected model row hover", _prop(model_row, "color"), _prop(model_selected_hover, "background"), "var(--surface)"),
     ("queued message open in the composer", _prop(queued_label, "color"), _prop(queued_row, "background"), "var(--surface)"),
     ("question submit", _prop(submit, "color"), _prop(submit, "background"), "var(--surface)"),
     ("question submit hover", _prop(submit, "color"),

@@ -8,8 +8,10 @@ network in CI.
 """
 
 import asyncio
+import contextlib
 import mimetypes
 import os
+import time
 import unicodedata
 from pathlib import Path
 
@@ -366,6 +368,64 @@ def test_build_missing_source_records_error_not_500(client, auth, db):
   assert art["source_missing"] is True
 
 
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "log_error"])
+def test_a_stopped_builder_does_not_wait_for_output_it_no_longer_owns(
+  tmp_path, monkeypatch, ending,
+):
+  """Stopping a build kills its group and reaps it even when a process
+  outside the group still holds the output pipe and the pipe is full."""
+  import signal
+
+  pid_file = tmp_path / "helper.pid"
+  script = (
+    f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' & "
+    f"while [ ! -s {pid_file} ]; do sleep 0.01; done; "
+    "head -c 1000000 /dev/zero; sleep 60"
+  )
+
+  async def helper_started():
+    while not pid_file.exists() or not pid_file.read_text().strip():
+      await asyncio.sleep(0.01)
+
+  async def failing_log(stream, log_file):
+    await helper_started()
+    raise OSError("log full")
+
+  if ending == "log_error":
+    monkeypatch.setattr(project_builders, "_drain_to_log", failing_log)
+  if ending == "timeout":
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 1)
+  else:
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 120)
+
+  async def scenario():
+    build = asyncio.ensure_future(project_builders._run_confined(
+      ["bash", "-c", script], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log",
+    ))
+    if ending == "cancel":
+      await helper_started()
+      build.cancel()
+    # Before the fix this waited for the helper's 60 seconds to end.
+    done, _pending = await asyncio.wait({build}, timeout=10)
+    assert done, "stopping the build waited on a pipe writer outside its group"
+    return build
+
+  try:
+    build = asyncio.run(scenario())
+    expected = {
+      "timeout": (RuntimeError, "timed out"),
+      "cancel": (asyncio.CancelledError, None),
+      "log_error": (OSError, "log full"),
+    }[ending]
+    with pytest.raises(expected[0], match=expected[1]):
+      build.result()
+  finally:
+    if pid_file.exists() and pid_file.read_text().strip():
+      with contextlib.suppress(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
 def test_stale_building_reads_error_and_allows_rebuild(
   client, auth, db, monkeypatch,
 ):
@@ -413,6 +473,34 @@ def test_build_and_delete_conflict_with_a_live_task(client, auth):
   assert client.delete(
     f"/api/projects/{project['id']}/artifacts/website", headers=auth,
   ).status_code == 409
+
+
+def test_a_member_cannot_add_results_past_the_limit_but_the_owner_can(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  member = _guest_headers(client, auth, project["id"], "editor")
+  monkeypatch.setattr(project_builders, "MEMBER_RESULTS_MAX", 1)
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "One", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  refused = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "Two", "builder": "website", "source": "index.html"},
+  )
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "results_limit"
+  # Reusing the result already there is not a new one.
+  reused = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "One", "builder": "website", "source": "index.html", "reuse_source": True},
+  )
+  assert reused.status_code == 200, reused.text
+  assert client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Two", "builder": "website", "source": "index.html"},
+  ).status_code == 201
 
 
 def test_template_previews_auto_register_as_artifacts(client, auth, db):
@@ -1399,3 +1487,95 @@ def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db)
   assert (out / ".gitignore").is_file()
   assert not (out / "hidden").exists()
   assert not (out / "keys.secret").exists()
+
+
+def _website_build(client, auth, project, monkeypatch, room):
+  """Register and run an in-process ``website`` build, ``room`` answering
+  whether the data volume has room each time it is asked."""
+  ran = []
+
+  async def builder(*, root, source, output_dir, log_path, room=None):
+    ran.append(source)
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", builder)
+  monkeypatch.setattr(project_builders, "_disk_has_room", room)
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Website", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  asyncio.run(project_builders.run_build(project["id"], "website"))
+  return ran
+
+
+def test_a_shared_projects_build_does_not_start_without_room(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: False)
+
+  assert ran == []
+  assert _artifact(client, auth, project["id"], "website")["status"] == "error"
+  log = client.get(f"/api/projects/{project['id']}/artifacts/website/log", headers=auth).json()["log"]
+  assert project_builders.LOW_DISK_BUILD in log
+
+
+def test_a_shared_projects_build_output_is_not_kept_once_the_disk_runs_low(
+  client, auth, monkeypatch,
+):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+  answers = iter([True, False])
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: next(answers))
+
+  assert ran == ["index.html"]
+  assert _artifact(client, auth, project["id"], "website")["status"] == "error"
+  assert client.get(
+    f"/api/projects/{project['id']}/artifacts/website/output/index.html", headers=auth,
+  ).status_code == 404
+  staging = Path(os.environ["DATA_DIR"]) / "run" / "project-builds"
+  assert not any(staging.iterdir())
+
+
+def test_the_owners_own_projects_build_is_not_held_to_the_disk_line(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: False)
+
+  assert ran == ["index.html"]
+  assert _artifact(client, auth, project["id"], "website")["status"] == "ok"
+
+
+def test_a_shared_build_is_stopped_when_the_disk_runs_low(monkeypatch, tmp_path):
+  """A build writing without end is stopped once the volume falls below its
+  line, not left to fill it until its timeout."""
+  monkeypatch.setattr(project_builders, "_ROOM_CHECK_SECS", 0.05)
+  monkeypatch.setattr(project_builders, "_disk_has_room", lambda: False)
+  begun = time.monotonic()
+
+  with pytest.raises(RuntimeError, match="low on disk space"):
+    asyncio.run(project_builders._run_confined(
+      ["bash", "-c", "sleep 30"], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log", watch_disk=True,
+    ))
+
+  assert time.monotonic() - begun < 10
+
+
+def test_a_shared_app_builds_copy_of_the_project_stops_at_the_room_it_has(tmp_path):
+  """The in-process builder's copy is bounded before it writes, not only
+  checked after: a file that would take it past the room above the reserve
+  is never copied."""
+  root, out = tmp_path / "project", tmp_path / "out"
+  (root / "src").mkdir(parents=True)
+  (root / "a.txt").write_bytes(b"a" * 100)
+  (root / "src" / "big.bin").write_bytes(b"b" * 1000)
+  with pytest.raises(RuntimeError, match="low on disk space"):
+    project_builders._copy_project_sources(root, out, room=500)
+  assert not (out / "src" / "big.bin").exists()
+  assert project_builders._copy_project_sources(root, tmp_path / "all", room=2000) == 2
