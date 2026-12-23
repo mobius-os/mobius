@@ -709,11 +709,11 @@ OWNER_MESSAGE_APPROVED = "Approved in your message"
 def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
   """Show the owner, in their chat, that their message approved this exact action.
 
-  A read-only answered block (the compact record, no Submitted foot): the
-  action's platform-written prompt, "Approved in your message" and the cited
-  words. Never blocking and never a card. Appended in the caller's
-  transaction, as `_stage_unanswered_record` is, so the approval and its
-  record commit or roll back together.
+  One read-only line just above the reply that used it: the action's
+  platform-written prompt, with the cited words on request. Never blocking
+  and never a card. Appended in the caller's transaction, as
+  `_stage_unanswered_record` is, so the approval and its record commit or
+  roll back together.
   """
   from app import transcript_rows
 

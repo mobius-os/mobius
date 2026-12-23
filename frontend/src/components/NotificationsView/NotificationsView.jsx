@@ -195,7 +195,7 @@ export default function NotificationsView({
           )}
         </span>
       </div>
-      <div className="notifications__content" ref={contentRef}>
+      <div className="notifications__content" ref={contentRef} aria-busy={isLoading || undefined}>
         <ApprovalsLine focusLine={approvals?.byKey} onOpen={event => setApprovals({ open: true, byKey: event.detail === 0 })} />
         {confirmClear && (
           <div className="notifications__clear-confirm" role="group" aria-label="Confirm clear notifications">
@@ -212,9 +212,6 @@ export default function NotificationsView({
               </button>
             </div>
           </div>
-        )}
-        {isLoading && (
-          <p className="notifications__hint" role="status">Loading…</p>
         )}
         {isError && !historyRows.length && (
           <p className="notifications__hint" role="alert">
@@ -407,10 +404,7 @@ export default function NotificationsView({
           })}
         </ul>
         {hasNextPage && (
-          <div className="notifications__pagination" ref={paginationRef}>
-            {isFetchingNextPage && (
-              <p className="notifications__hint" role="status">Loading older notifications…</p>
-            )}
+          <div className="notifications__pagination" ref={paginationRef} aria-busy={isFetchingNextPage || undefined}>
             {isFetchNextPageError && (
               <div className="notifications__pagination-error" role="alert">
                 <span>Couldn’t load older notifications.</span>

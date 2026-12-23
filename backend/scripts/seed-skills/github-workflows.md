@@ -363,8 +363,8 @@ step 1. Read this chat (`GET /api/chats/<id>`: its messages carry their
 
 It then saves the approval already answered by that message (`state:
 "approved_by_owner_message"`, with the cited message's excerpt) and shows
-the owner a read-only record in this chat ("Approved in your message" with
-their words) instead of a card; continue at step 3 at once. Each action
+the owner a read-only line in this chat ("You approved: …", their words
+under it) instead of a card; continue at step 3 at once. Each action
 still needs its own approval, spent once. Older notes that recorded a
 standing approval in a file (such as `/data/shared/standing-approvals.md`)
 are reminders only: cite the owner's message in this chat.

@@ -510,6 +510,10 @@ export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
 
+/** Whether a record is an approval the owner gave in a message they typed,
+ * spent by a reply while it worked (`stage_owner_message_record`). */
+export const isMessageApproval = msg => isAnswerRecord(msg) && msg.continuation_reason === 'owner_message_approval'
+
 /** The ids the records in `messages` name: with `closures`, every request
  * they settle or close (an answer of any kind, an unanswered closure);
  * otherwise only those settled in a way the block no longer draws (an
@@ -766,6 +770,9 @@ export function askedItem(request) {
  * Where each answer record is drawn (index of the row it follows). A record
  * carries the reply site where the block was answered. Its saved position
  * is the fallback for older records or when that reply is outside this page.
+ * An approval given in a message answered no block: it stays where it was
+ * saved, just above the reply that used it. The site it was saved with is the
+ * last finished reply, which is above the message that approved it.
  */
 export function recordPlaces(messages, { rootOf }) {
   const places = new Map()
@@ -778,7 +785,7 @@ export function recordPlaces(messages, { rootOf }) {
     lastByRoot.set(root, i)
   })
   messages.forEach((msg, i) => {
-    if (!isAnswerRecord(msg)) return
+    if (!isAnswerRecord(msg) || isMessageApproval(msg)) return
     const askedRun = typeof msg.owner_block_run_id === 'string' ? msg.owner_block_run_id : null
     if (askedRun) {
       const target = lastByRoot.get(askedRun) ?? -1
