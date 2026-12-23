@@ -30,7 +30,6 @@ const REACT_SHIMMED_MODULES = [
   '/components/AppIcon.jsx',
   '/components/Drawer/recentsByDate.js',
   '/components/SettingsView/GithubConnection.jsx',
-  '/components/SettingsView/GithubStandingGrant.jsx',
   '/components/SettingsView/useSettingsFocus.js',
   '/components/SettingsView/useWallet.js',
   '/components/SettingsView/useUpdateAgentChoice.jsx',

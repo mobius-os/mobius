@@ -1985,3 +1985,39 @@ def test_local_apply_refuses_the_protected_broker_model_transport(
   assert refused.status_code == 422, refused.text
   assert refused.json()["detail"]["code"] == "local_model_broker"
   assert db.query(models.App).count() == 0
+
+
+def test_apply_records_and_reports_a_changed_agent_tool_surface_without_holding_it(client, auth, db):
+  """App tools get Möbius's version check: a changed surface is recorded as
+  the app's next tool revision and named in the apply result, never refused."""
+  from app import app_tool_revisions
+
+  source = _source()
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  app_id = created.json()["app"]["id"]
+  assert app_tool_revisions.latest_revision(db, app_id) is None  # never offered a tool
+
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["service"] = {"entry": "service.py"}
+  manifest["source_files"] = ["service.py"]
+  manifest["tools"] = [{
+    "name": "search", "description": "Search things.",
+    "input_schema": {"type": "object", "properties": {}},
+  }]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  (source / "service.py").write_text("# local service\n")
+  updated = _apply(client, auth, source)
+  assert updated.status_code == 200, updated.text
+  assert updated.json()["mode"] == "updated"
+  assert any("agent tools are now tool revision 1" in warning and "added demo_search" in warning
+             for warning in updated.json()["warnings"]), updated.json()["warnings"]
+  db.expire_all()
+  row = app_tool_revisions.latest_revision(db, app_id)
+  assert row.revision == 1 and [tool["name"] for tool in row.tools] == ["demo_search"]
+
+  # The same surface applied again records and reports nothing.
+  (source / "index.jsx").write_text("export default function App() { return <div>again</div> }\n")
+  repeated = _apply(client, auth, source)
+  assert not any("tool revision" in warning for warning in repeated.json()["warnings"])
+  assert app_tool_revisions.latest_revision(db, app_id).revision == 1
