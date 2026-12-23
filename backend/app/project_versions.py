@@ -186,18 +186,16 @@ def keeps_file_of(size: int) -> bool:
   return size <= MAX_VERSION_BYTES
 
 
-def keep_file(project_id: str, target: Path) -> str | None:
-  """Keep the file's current content and return its revision; None when
-  there is no regular file there. A file larger than any project version is
-  not kept here (``keeps_file_of``; a write that replaces it keeps it whole
-  first: ``keep_original``), but its revision is still returned so callers
-  record the truth."""
+def _read_version(target: Path) -> tuple[str, bytes | None] | None:
+  """The file's revision and content now (None for the content of one larger
+  than any project version); None when there is no regular file there."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
     size = target.stat().st_size
     if not keeps_file_of(size):
-      return workspace_files.file_revision(target)
+      revision = workspace_files.file_revision(target)
+      return (revision, None) if revision is not None else None
     with target.open("rb") as source:
       # A direct writer can grow the file after the size check. Hash
       # the rest on the same handle without buffering the whole file.
@@ -209,11 +207,24 @@ def keep_file(project_id: str, target: Path) -> str | None:
           digest.update(extra)
           for chunk in iter(lambda: source.read(128 * 1024), b""):
             digest.update(chunk)
-          return digest.hexdigest()
+          return digest.hexdigest(), None
         content += extra
   except OSError:
     return None
-  return keep(project_id, content)
+  return revision_of(content), content
+
+
+def keep_file(project_id: str, target: Path) -> str | None:
+  """Keep the file's current content and return its revision; None when
+  there is no regular file there. A file larger than any project version is
+  not kept here (``keeps_file_of``; a write that replaces it keeps it whole
+  first: ``keep_original``), but its revision is still returned so callers
+  record the truth."""
+  found = _read_version(target)
+  if found is None:
+    return None
+  revision, content = found
+  return revision if content is None else keep(project_id, content)
 
 
 def _stored_size_limit(size: int) -> int:
@@ -303,10 +314,15 @@ def _change_key(txn_id: str, path: str) -> str:
   return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
 
 
-def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_copy: bool = True) -> Kept | None:
+def keep_original(
+  project_id: str, target: Path, *, planned: str | None, txn_id: str, path: str, may_copy: bool = True,
+) -> Kept | None:
   """Keep the file a write is about to replace or remove, whatever its
   size; None when there is no regular file there. ``txn_id`` and ``path``
-  are what the write's change row records.
+  are what the write's change row records. ``planned`` is the revision the
+  write was planned on: a file that holds another one now is not kept, and
+  its revision says so (the write is not made, and room was set aside only
+  for the planned one).
 
   A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
   A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
@@ -321,8 +337,13 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
   except OSError:
     return None
   if size <= MAX_VERSION_BYTES:
-    revision = keep_file(project_id, target)
-    return Kept(revision) if revision is not None else None
+    found = _read_version(target)
+    if found is None:
+      return None
+    revision, content = found
+    if revision == planned and content is not None:
+      keep(project_id, content)
+    return Kept(revision)
   originals = _originals(project_id)
   with _project_lock(project_id, exclusive=False):
     originals.mkdir(exist_ok=True)
@@ -335,6 +356,9 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
       if revision is None:  # something other than a file was swapped in
         shutil.rmtree(staging)
         return None
+      if revision != planned:
+        shutil.rmtree(staging)
+        return Kept(revision)
       kept = originals / f"{revision}.{_change_key(txn_id, path)}.{os.urandom(8).hex()}"
       os.rename(staging, kept)
     except BaseException:

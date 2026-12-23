@@ -46,7 +46,7 @@ make room. One change at a time is admitted, kept and settled per project
 (``_accounting``), so two handing over the same version pay for it once.
 
 The counts are files too: writing them is part of what a change is admitted
-for.
+for, a removal that only gives room back included.
 
 Not counted: build output, which every build replaces and members' results
 bound (``project_builders.MEMBER_RESULTS_MAX``). It is held to the free-space
@@ -209,12 +209,13 @@ def _recent_versions(project_id: str, now: float) -> list[list[float]]:
   ] if isinstance(value, list) else []
 
 
-def _writing(path: Path, content: str) -> int:
-  """At most what charging one of the count files and then settling it puts
-  on the volume: each time the new file whole, before the one it replaces
-  goes, and any folder it needs first."""
+def _writing(path: Path, content: str, *, times: int = 2) -> int:
+  """At most what writing one of the count files puts on the volume when it
+  is charged and then settled (or, ``times=1``, only settled): each time the
+  new file whole, before the one it replaces goes, and any folder it needs
+  first."""
   return (
-    2 * storage_io.on_volume(len(content.encode("utf-8")))
+    times * storage_io.on_volume(len(content.encode("utf-8")))
     + len(storage_io.missing_parent_folders(path)) * storage_io.BLOCK_BYTES
   )
 
@@ -406,6 +407,8 @@ def _counted(project_id: str, root: Path, actor_key: str, landing: project_write
     needed = landing.volume_bytes()
     if charged != stored:
       needed += _writing(_counts_path(project_id), _serialized(charged))
+    elif after != charged:  # only room given back
+      needed += _writing(_counts_path(project_id), _serialized(charged), times=1)
   admitted = contextlib.nullcontext()
   if by_member:
     admitted = _admitted(

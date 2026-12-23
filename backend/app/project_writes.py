@@ -239,7 +239,7 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
       may_copy = not landing.held_to_plan or index in landing.copies
       try:
         held = project_versions.keep_original(
-          write.project_id, source, txn_id=txn_id, path=write.path, may_copy=may_copy,
+          write.project_id, source, planned=before, txn_id=txn_id, path=write.path, may_copy=may_copy,
         )
       except project_versions.NoRoomToKeep:
         if landing.held_to_plan:

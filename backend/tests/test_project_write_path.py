@@ -1271,8 +1271,8 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
 def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db, monkeypatch):
   """What a member's write is admitted for covers the file, its version
   compressed (which can be larger than the file), the version it replaces
-  unless already kept, and the count itself. A removal of a kept file needs
-  no room, so members can still make some on a full disk."""
+  unless already kept, and the count itself. A removal of a kept file
+  needs room for the count alone, written once."""
   import zlib
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   asked: list[int] = []
@@ -1288,10 +1288,10 @@ def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db,
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=direct.txt", headers=mo).status_code == 200
   assert asked and asked[-1] >= 30_000
-  # A file saved through the write path is kept already: its removal asks for nothing.
+  # A file saved through the write path is kept already: its removal only gives its count back.
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
-  assert asked == []
+  assert asked == [storage_io.on_volume(counts)]
 
 
 def _on_volume(project_id: str, root: Path) -> dict[Path, int]:
@@ -1334,6 +1334,66 @@ def test_a_removal_lands_in_the_reserve_and_stops_at_the_critical_line(client, a
   assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
   assert (root / "b.bin").exists()
   assert project_member_storage._reserved == 0
+
+
+def test_giving_a_count_back_is_held_to_the_critical_line_too(client, auth, db, monkeypatch):
+  """Removing a kept file frees its blocks, but first the count file is
+  written anew beside the old one: a long one takes several blocks."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _free(monkeypatch, 10**12)
+  _save(client, mo, project_id, "small.txt", "tiny", None)
+  counts = _counted(project_id)
+  for n in range(600):
+    name = f"{n:03}-{'x' * 40}.txt"
+    (root / name).write_text("1")
+    counts[name] = 1
+  project_member_storage._store(project_id, counts)
+  # The new file, whole, before the old one goes.
+  taken = storage_io.on_volume(len(json.dumps(counts, sort_keys=True)))
+  assert taken > 4 * storage_io.BLOCK_BYTES
+  _free(monkeypatch, taken - 1)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "small.txt").exists() and _counted(project_id) == counts
+  _free(monkeypatch, taken)
+  held: list[int] = []
+  give_back = project_member_storage._give_back
+  monkeypatch.setattr(project_member_storage, "_give_back",
+                      lambda *args: (held.append(project_member_storage._reserved), give_back(*args)))
+  assert client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo).status_code == 200
+  assert held == [taken]
+  assert "small.txt" not in _counted(project_id)
+  assert project_member_storage._reserved == 0
+
+
+@pytest.mark.parametrize("planned, found", [
+  pytest.param(b"one\n", b"edited directly", id="small"), pytest.param(b"one\n", b"L" * 5000, id="small-to-large"),
+  pytest.param(b"L" * 6000, b"edited directly", id="large-to-small"), pytest.param(b"L" * 6000, b"M" * 5000, id="large"),
+  pytest.param(None, b"new here", id="none"),
+])
+def test_an_edit_made_between_plan_and_backup_leaves_nothing_uncounted(client, auth, db, monkeypatch, planned, found):
+  """A direct editor changes the file after a member's save was planned: the
+  save is not made, the edit stays, and the store took nothing of it."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 2000)
+  target = root / "file.bin"
+  if planned is not None:
+    target.write_bytes(planned)
+  write = project_writes.Write(
+    project_id=project_id, root=root, path="file.bin", content=b"theirs",
+    actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
+  )
+  before = _versions_counted(project_id)
+  landing = project_writes.plan([write])
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    with project_member_storage.counted(project_id, root, write.actor_key, landing) as count:
+      target.write_bytes(found)
+      count.report(project_writes.land_many(landing))
+  assert target.read_bytes() == found
+  assert project_versions.read(project_id, project_versions.revision_of(found)) is None
+  assert project_versions.originals_held(project_id) == {}
+  assert _versions_counted(project_id) == before
 
 
 @pytest.mark.parametrize("copied", [False, True])
