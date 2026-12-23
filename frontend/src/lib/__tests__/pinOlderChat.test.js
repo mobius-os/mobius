@@ -49,3 +49,74 @@ test('a chat older than the loaded list, pinned from its project, shows as pinne
   await settle()
   assert.deepEqual(requests, ['PATCH /chats/new'])
 })
+
+// Every pin is saved on the server at once; list reads wait until answered.
+function pinsWithHeldReads(loaded) {
+  const saved = new Map()
+  const reads = []
+  const rows = () => ['old', ...loaded].filter(id => id !== 'old' || saved.has('old'))
+    .map(id => row(id, { pinned_at: saved.get(id) ?? null }))
+  globalThis.fetch = (url, { method = 'GET', signal } = {}) => {
+    const id = String(url).split('/').at(-1)
+    if (method === 'PATCH') {
+      saved.set(id, `2026-07-25T10:00:0${saved.size}`)
+      return Promise.resolve(Response.json(row(id, { pinned_at: saved.get(id) })))
+    }
+    return new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason))
+      reads.push({ signal, answer: () => resolve(Response.json(rows())) })
+    })
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  client.setQueryData(chatQueries.keys.all, loaded.map(id => row(id)))
+  const surface = { client, reads }
+  function Probe() {
+    const { data: chats } = chatQueries.list.useQuery()
+    surface.pins = usePinnedItemMutations({ chats, apps: [], projects: [] })
+    return null
+  }
+  mount(h(Probe), { wrap: node => h(QueryClientProvider, { client }, node) })
+  surface.finishReads = async () => {
+    for (const read of reads) if (!read.signal?.aborted) read.answer()
+    await settle(); await settle()
+  }
+  surface.pinnedIds = () => surface.pins.projectedItems.chats
+    .filter(chat => chat.pinned_at).map(chat => chat.id).sort()
+  return surface
+}
+
+test('a second pin keeps an older chat whose list read it interrupts', async () => {
+  const surface = pinsWithHeldReads(['new'])
+  await act(() => surface.pins.pin('chat', 'old', true))
+  await settle()
+  assert.equal(surface.reads.length, 1, 'the older chat is being read')
+  await act(() => surface.pins.pin('chat', 'new', true))
+  await settle()
+  await surface.finishReads()
+  assert.deepEqual(surface.pinnedIds(), ['new', 'old'])
+})
+
+test('two pins made together both show', async () => {
+  const surface = pinsWithHeldReads(['new'])
+  await act(() => Promise.all([
+    surface.pins.pin('chat', 'old', true),
+    surface.pins.pin('chat', 'new', true),
+  ]))
+  await settle()
+  await surface.finishReads()
+  assert.deepEqual(surface.pinnedIds(), ['new', 'old'])
+})
+
+test('a reorder starts an interrupted list read over, and starts none otherwise', async () => {
+  const surface = pinsWithHeldReads(['new'])
+  await act(async () => (await surface.pins.stopListReads(['chat', 'app', 'project']))())
+  await settle()
+  assert.equal(surface.reads.length, 0, 'nothing was being read')
+  await act(() => surface.pins.pin('chat', 'old', true))
+  await settle()
+  await act(async () => (await surface.pins.stopListReads(['chat', 'app', 'project']))())
+  await settle()
+  assert.equal(surface.reads.length, 2)
+  await surface.finishReads()
+  assert.deepEqual(surface.pinnedIds(), ['old'])
+})

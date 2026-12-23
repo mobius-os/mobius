@@ -745,12 +745,11 @@ export default function Drawer({
         if (generation !== pinnedReorderGenerationRef.current) return false
         // Cancel reads started before the transaction committed; a stale response
         // must not overwrite the coherent ranks below.
-        await Promise.all([
-          queryClient.cancelQueries({ queryKey: chatKey }),
-          queryClient.cancelQueries({ queryKey: appKey }),
-          queryClient.cancelQueries({ queryKey: projectKey }),
-        ])
-        if (generation !== pinnedReorderGenerationRef.current) return false
+        const restartListReads = await pins.stopListReads(['chat', 'app', 'project'])
+        if (generation !== pinnedReorderGenerationRef.current) {
+          restartListReads()
+          return false
+        }
         const applyRank = kind => list => (list || []).map(item => {
           const pinnedAt = rank.get(`${kind}:${item.id}`)
           return pinnedAt ? { ...item, pinned_at: pinnedAt } : item
@@ -758,6 +757,7 @@ export default function Drawer({
         queryClient.setQueryData(chatKey, applyRank('chat'))
         queryClient.setQueryData(appKey, applyRank('app'))
         queryClient.setQueryData(projectKey, applyRank('project'))
+        restartListReads()
         setPinnedOrderHandoff(current => (
           current?.generation === generation
             ? {
