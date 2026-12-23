@@ -58,6 +58,8 @@ test('a row that moves only after its menu closed takes focus along, unless focu
 
   const second = await open({ late: 1 })
   await second.choose('Outline', 'Pin')
+  // The closing menu hands focus back a frame later; only then does it leave.
+  assert.deepEqual(await second.focused(), ['Chats', 'Outline'])
   await second.row('Sources').focus()
   await second.page.evaluate(() => window.arrive())
   assert.deepEqual(await second.focused(), ['Chats', 'Sources'])
