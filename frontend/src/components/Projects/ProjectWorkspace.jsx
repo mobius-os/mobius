@@ -33,11 +33,15 @@ import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
+import { knowledgeQuery } from './ProjectInstructions.jsx'
+import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+
+// For the shell, once a project is gone (closeRemovedProject).
+export { forgetDrafts } from '../../lib/projectDraftStore.js'
 
 // Below this width the project's sidebar becomes a screen of its own, one step
 // back from what is open.
@@ -46,14 +50,14 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, then its chats;
-// Settings, with Share and Activity, sits beside its name), beside its own
-// strip of tabs. Its chats, its results, its files and the Results page all
-// open as those tabs, so the project covers the Möbius tab strips while it is
+// sidebar (New chat, Files, its results, its starter prompts, then its chats,
+// with Settings as the bottom row), beside its own strip of tabs. Its chats,
+// its results, its files, the Results page and its Settings all open as those
+// tabs, so the project covers the Möbius tab strips while it is
 // in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
+// Tab ids: 'results', 'settings', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerName,
@@ -111,9 +115,9 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  // The settings window's open section (general, people, version-control,
-  // activity), or null.
-  const [settingsSection, setSettingsSection] = useState(null)
+  // The page Settings shows ('' is its list), kept while its tab is open.
+  const [settingsSection, setSettingsSection] = useState('')
+  const openSettings = (section = '') => { setSettingsSection(section); showTab('settings') }
   // The project finder (Ctrl+P): file names and text inside files. Back
   // closes it.
   const [quickOpen, setQuickOpen] = useState(false)
@@ -123,15 +127,6 @@ export default function ProjectWorkspace({
   const [linkingChat, setLinkingChat] = useState(false)
   const { open: openChatLinkerHistory, close: closeChatLinker } = useHistoryDismiss(() => setLinkingChat(false))
   const openChatLinker = () => { openChatLinkerHistory(); setLinkingChat(true) }
-  // Back closes the settings window, but never past unsaved Knowledge text:
-  // the window puts its history entry back and asks first (settingsLeaveRef).
-  const settingsLeaveRef = useRef(null)
-  const settingsHistory = useHistoryDismiss(() => void dismissSettingsFromHistory(settingsLeaveRef.current, {
-    closeNow: () => setSettingsSection(null),
-    keepOpen: () => settingsHistory.open(),
-    closeAfterDiscard: () => settingsHistory.close(),
-  }))
-  const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front. A reload
   // brings back what was open (projectOpenTabs); a project the shell opens
@@ -174,13 +169,15 @@ export default function ProjectWorkspace({
   const stepBack = useProjectBackSteps({
     phone: compact,
     inFront,
-    overlayOpen: quickOpen || linkingChat || !!settingsSection,
+    overlayOpen: quickOpen || linkingChat,
     drawerOpen,
     setDrawerOpen,
     filesIn,
     setFilesIn,
     filesView,
     setFilesView,
+    settingsIn: activeTab === 'settings' && settingsSection !== '',
+    leaveSettingsPage: () => setSettingsSection(''),
   })
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
@@ -352,7 +349,9 @@ export default function ProjectWorkspace({
   }
   // Typing saves itself a moment after each pause, so a file closed mid-edit
   // waits briefly for that save; only one that still can't save asks.
+  // Settings asks the same about text not saved yet.
   async function closeTab(id) {
+    if (id === 'settings' && !(await settingsMayClose(project.id, queryClient.getQueryData(knowledgeQuery(project.id).queryKey)))) return
     const path = id.startsWith('file:') ? id.slice(5) : null
     if (path && unsavedRef.current.has(path)) {
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
@@ -505,6 +504,7 @@ export default function ProjectWorkspace({
 
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
+    if (id === 'settings') return 'Settings'
     if (id.startsWith('file:')) {
       // Two open files with one name read with their folder.
       const path = id.slice(5)
@@ -632,7 +632,10 @@ export default function ProjectWorkspace({
   // own list, then out of the project.
   const named = ['chat:', 'shared:', 'artifact:', 'file:'].some(kind => activeTab.startsWith(kind))
   const goBack = stepBack || onBack
-  const goBackLabel = !stepBack ? backLabel : drawerOpen && filesView === 'changes' ? 'Back to Files' : `Back to ${project.name}`
+  const goBackLabel = !stepBack ? backLabel
+    : drawerOpen && filesView === 'changes' ? 'Back to Files'
+      : !drawerOpen && activeTab === 'settings' && settingsSection ? 'Back to Settings'
+        : `Back to ${project.name}`
   const header = (
     <>
       {goBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={goBackLabel} title={goBackLabel} onClick={goBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
@@ -650,10 +653,9 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       header={compact ? null : header}
-      // Settings sits where the Möbius sidebar keeps it: the bottom row. It
-      // opens over a phone's drawer, so closing it returns there.
+      // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
-        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog" onClick={() => openSettings(member ? 'knowledge' : 'general')}>
+        <button type="button" className={`drawer__item drawer__item--settings project-nav__settings${activeTab === 'settings' ? ' drawer__item--active' : ''}`} aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
           <span className="drawer__item-icon" aria-hidden="true"><SettingsNavIcon /></span>
           <span className="drawer__item-text">Settings</span>
         </button>
@@ -751,6 +753,22 @@ export default function ProjectWorkspace({
                 />
               </div>
             )}
+            {/* Settings keeps the page and the text in it across tab switches. */}
+            {tabs.includes('settings') && wasShown('settings') && (
+              <div className="project-tabs__panel" hidden={activeTab !== 'settings'}>
+                <ProjectSettings
+                  project={project}
+                  section={settingsSection}
+                  onSection={setSettingsSection}
+                  canShare={!member}
+                  membership={membership}
+                  onRename={onRename}
+                  onDelete={onDelete}
+                  onLeave={onLeave}
+                  onOpenChat={onOpenChat}
+                />
+              </div>
+            )}
             {/* The open file tabs share one Finder; its tree is in the
                 sidebar while Files is stepped in. */}
             {(filesIn || activeFile || filePaths.length > 0) && (
@@ -823,19 +841,6 @@ export default function ProjectWorkspace({
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
       {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
-      {settingsSection && <ProjectSettings
-        project={project}
-        section={settingsSection}
-        onSection={setSettingsSection}
-        onClose={settingsHistory.close}
-        leaveRef={settingsLeaveRef}
-        canShare={!member}
-        membership={membership}
-        onRename={onRename}
-        onDelete={onDelete}
-        onLeave={onLeave}
-        onOpenChat={onOpenChat}
-      />}
     </section>
   )
 }

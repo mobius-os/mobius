@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ChevronLeft, ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -33,6 +33,7 @@ import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import SidebarSettings from './SidebarSettings.jsx'
+import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -282,27 +283,6 @@ export function ProviderRowsSkeleton({ providers, connected = null }) {
           </div>
         ))}
       </div>
-    </>
-  )
-}
-
-/** A sub-page's top: a link back, named after the page it opens, then this
- *  page's own title, a provider's logo and a status line. */
-function SettingsSubhead({ title, logo, status, onBack, parent = 'Settings' }) {
-  return (
-    <>
-      <div className="settings-back">
-        <button type="button" className="settings-back__link" aria-label={`Back to ${parent}`} onClick={onBack}>
-          <ChevronLeft width={20} height={20} aria-hidden="true" />{parent}
-        </button>
-      </div>
-      <header className="settings-subhead">
-        <h1 className="settings-subhead__title">
-          {logo && <span className="settings-subhead__logo" aria-hidden="true">{logo}</span>}
-          {title}
-        </h1>
-        {status && <div className="settings-subhead__status">{status}</div>}
-      </header>
     </>
   )
 }
