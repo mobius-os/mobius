@@ -14,6 +14,13 @@ const INLINE_IMAGE_TYPES = new Set([
 ])
 const MAX_INLINE_RESULT_CHARS = 32 * 1024 * 1024
 
+/** The path comes from a tool call and becomes part of a request address, where
+ * the browser resolves `.` and `..` even when they are encoded separately. Only
+ * a path that names a file below its folder may become one. */
+function staysInFolder(path) {
+  return path.split('/').every(segment => segment && segment !== '.' && segment !== '..')
+}
+
 /** Claude's Read activity carries a bare path; Codex dynamic tools carry their
  * arguments as a JSON string. Collapse both into the same path contract. */
 export function imagePathFromInput(input) {
@@ -35,7 +42,7 @@ export function imagePathFromInput(input) {
  * and keeps the browser URL behind the existing short-lived media token. */
 export function chatImageReference(input) {
   const match = imagePathFromInput(input).match(CHAT_IMAGE_PATH)
-  if (!match) return null
+  if (!match || !staysInFolder(match[3])) return null
   return {
     kind: 'chat',
     chatId: match[1],
@@ -84,7 +91,7 @@ export function generatedImageReference(input, chatId, {
 export function scratchImageReference(input, chatId) {
   if (!chatId) return null
   const match = imagePathFromInput(input).match(SCRATCH_IMAGE_PATH)
-  if (!match || match[1] !== chatId) return null
+  if (!match || match[1] !== chatId || !staysInFolder(match[2])) return null
   return { kind: 'scratch', chatId, filename: match[2] }
 }
 

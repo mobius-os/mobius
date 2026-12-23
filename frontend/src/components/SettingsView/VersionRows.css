@@ -1,87 +1,37 @@
-/* The Version row is an icon row of the Updates list (PlatformUpdates.css).
-   The Change sheet is the Update schedule sheet (AutomaticUpdates.css); only
-   the channel choices are drawn here. */
-.platform-updates .release-channel__open[aria-expanded="true"] { background: var(--sel-fill, var(--surface-2)); }
-
-/* View changes reads as text while the row has room. On a narrow Settings
-   only its code icon shows, a square beside Change; the label stays its
-   accessible name. The extra .version-row wins over the Updates list's
-   130px button width and the phone rule's full-width buttons. */
-.version-row__view-icon { display: none; flex-shrink: 0; }
-@container settings (max-width: 520px) {
-  .platform-updates .version-row .settings-item__trail > .version-row__view {
-    flex: 0 0 auto; min-width: var(--m-control-h, 44px); padding-inline: 0; justify-content: center;
-  }
-  .version-row__view-icon { display: block; }
-  .version-row__view-label {
-    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
-    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
-  }
+/* Latest or Stable: the kit's segmented track (--m-seg-* tokens), at the height
+   of the small buttons beside it so the row stays one line tall. */
+.release-channel {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--m-seg-line, var(--border));
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
 }
-
-/* A failed read in the changes view: its sentence, then a way to read again. */
-.release-channel__retry { display: grid; gap: var(--m-space-2, 8px); justify-items: start; }
-.release-channel__retry p { margin: 0; }
-
-.release-channel__form { display: grid; gap: var(--m-space-4, 16px); min-width: 0; }
 .release-channel__option {
   position: relative;
-  display: flex;
-  align-items: center;
-  gap: var(--m-space-3, 12px);
-  min-height: var(--auto-update-control);
-  padding: var(--m-space-2, 8px) var(--m-space-3, 12px);
-  border: 1px solid var(--border);
-  border-radius: var(--m-radius-control, 8px);
+  min-height: 28px;
+  padding: 3px 11px;
+  border: 0;
+  border-radius: var(--m-radius-seg-thumb, 5px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: var(--m-weight-medium, 500);
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
-/* As in the schedule's choices, the native radio covers the whole choice
-   unseen (the shared input reset draws no radio); fill and edge show it. */
-.release-channel__option input[type="radio"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; border: 0; background: none; opacity: 0; cursor: inherit; }
-.release-channel__option span { display: grid; gap: 2px; min-width: 0; }
-.release-channel__option b { font-weight: var(--m-weight-medium, 500); }
-.release-channel__option small { color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); }
-/* The chosen channel takes the accent tint of the chosen schedule day. */
-.release-channel__option:has(input:checked) { border-color: var(--accent); background: var(--m-info-subtle, color-mix(in srgb, var(--accent) 14%, transparent)); }
-.release-channel__option:has(input:disabled) { cursor: not-allowed; opacity: var(--m-disabled-opacity, 0.6); }
-.release-channel__option:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.release-channel__option[aria-pressed="true"] { background: var(--m-seg-thumb, var(--surface-2)); color: var(--text); }
+.release-channel__option:disabled,
+.release-channel__option[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); }
+.release-channel__option:disabled { cursor: default; }
+.release-channel__option:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .release-channel__option:hover:not(:has(input:checked, input:disabled)) { background: var(--surface-2); }
+  .release-channel__option:hover:not(:disabled, [aria-disabled="true"]) { color: var(--text); }
 }
-
-/* The changes view needs room for the diff. */
-.urm.release-channel__changes { width: min(760px, 100%); }
-
-/* Inside the changes sheet: the Return card, the saved sets, what a restore
-   does with each change, and the answers to a change, on the 8px grid. */
-.local-changes { display: grid; gap: var(--m-gap, 8px); align-content: start; }
-.local-changes > p { margin: 0; }
-.local-changes .local-changes__heading { margin: 16px 0 0; }
-.local-changes__list, .local-changes__units { display: grid; gap: var(--m-gap, 8px); margin: 0; padding: 0; list-style: none; }
-.local-changes__card {
-  display: grid; gap: var(--m-gap, 8px); padding: 12px 14px;
-  border: 1px solid var(--border); border-radius: var(--m-radius-card, 12px);
+/* Touch: a 44px tall target around the 28px choice. */
+@media (pointer: coarse) {
+  .release-channel__option::after { position: absolute; inset: -8px 0; content: ""; }
 }
-.local-changes__card-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-gap, 8px); }
-.local-changes .local-changes__card-title { margin: 0; font-size: 14px; font-weight: 600; }
-.local-changes .local-changes__meta { margin: 0; color: var(--muted); font-size: 13px; }
-.local-changes__actions { display: flex; flex-wrap: wrap; gap: var(--m-gap, 8px); }
-.local-changes__units li {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--m-gap, 8px);
-  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--m-radius-control, 8px);
-}
-.local-changes__pill {
-  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
-  font-size: 12px; line-height: 16px; color: var(--muted); background: var(--surface-2);
-  white-space: nowrap;
-}
-.local-changes__pill[data-tone="ok"] { color: var(--green-text, var(--green)); }
-.local-changes__pill[data-tone="warn"] { color: var(--warning-text, var(--warning)); }
-.local-changes__pill[data-tone="bad"] { color: var(--danger-text, var(--danger)); }
-.local-changes .local-changes__refusal, .local-changes .local-changes__done {
-  display: grid; gap: var(--m-gap, 8px); margin: 0; padding: 10px 12px;
-  border-radius: var(--m-radius-control, 8px); border: 1px solid;
-}
-.local-changes__refusal { border-color: var(--danger); color: var(--danger-text, var(--text)); }
-.local-changes .local-changes__refusal p { margin: 0; }
-.local-changes__done { border-color: var(--green); color: var(--green-text, var(--text)); }
+.release-channel__error { color: var(--danger-text, var(--danger)); }

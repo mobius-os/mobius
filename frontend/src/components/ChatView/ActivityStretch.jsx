@@ -11,7 +11,8 @@ import {
   activitySummaryTools,
   thoughtDurationLabel,
 } from './groupBlocks.js'
-import { toolActivityIcon, effectiveToolName } from './toolActivityLabel.js'
+import { toolActivityIcon, effectiveToolName, isViewedImageTool } from './toolActivityLabel.js'
+import ViewedImages from './ViewedImages.jsx'
 import { thinkingContentForDisplay } from './streamReducers.js'
 import { assistantBlockKey } from './streamPromotion.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
@@ -494,6 +495,19 @@ export default function ActivityStretch({
   suppressLatestRestart = false,
   onInternalNav,
 }) {
+  if (entries.length && !detailRef && !detailSegments && entries.every(entry => isViewedImageTool(entry?.item))) {
+    return (
+      <ViewedImages
+        entries={entries}
+        chatId={chatId}
+        generatedFiles={generatedFiles}
+        generatedCapturePending={generatedCapturePending}
+        live={live}
+        surfaceKey={surfaceKey}
+        onInternalNav={onInternalNav}
+      />
+    )
+  }
   const loneItem = entries[0]?.item
   const loneHasHelpers = loneItem?.type === 'tool' && agentHelperEntries(loneItem).length > 0
   // A lone ordinary activity needs no redundant parent. A lone delegation does:

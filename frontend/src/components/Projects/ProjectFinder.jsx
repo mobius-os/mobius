@@ -8,7 +8,7 @@ import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import GitCommitHorizontal from 'lucide-react/dist/esm/icons/git-commit-horizontal.mjs'
+import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
@@ -16,7 +16,7 @@ import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
-import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -137,7 +137,8 @@ export default function ProjectFinder({
   // Inside a project (ProjectWorkspace) the open file is the project's tab in
   // front: `file` is its path (null while another tab is in front),
   // `onOpenFile(path)` opens or shows a file's tab, `openFiles` lists the file
-  // tabs, and the explorer draws into the project's sidebar (`explorerNode`).
+  // tabs, and the explorer draws into the project's sidebar (`explorerNode`,
+  // with Add, or the totals of Changes, in its title row: `explorerAsideNode`).
   // Moves, deletes and unsaved edits are reported so the tabs follow them.
   // Without `onOpenFile` the Finder is a page of its own: the tree beside the
   // one file it shows (a shared project, an app's source).
@@ -145,6 +146,7 @@ export default function ProjectFinder({
   onOpenFile = null,
   openFiles = null,
   explorerNode = null,
+  explorerAsideNode = null,
   onFilesMoved,
   onFilesRemoved,
   onUnsavedChange,
@@ -154,8 +156,6 @@ export default function ProjectFinder({
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
-  // Opens the project's finder (file names and text inside files).
-  onSearch = null,
 }) {
   const inProject = !!onOpenFile
   // The bar's place for a PDF's page buttons.
@@ -1468,57 +1468,43 @@ export default function ProjectFinder({
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
       {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
-      <div className="project-finder__git-controls">
-        {gitStatus?.available && !canInitializeProjectGit(gitStatus) && (
-          <div
-            className="project-finder__git-summary"
-            title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
-            aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}, ${gitTotal ? `${gitTotal} changed ${gitTotal === 1 ? 'file' : 'files'}` : 'clean'}`}
-          >
-            <GitBranch size={13} aria-hidden="true" />
-            <span>{gitIdentityLabel(gitStatus)}</span>
-          </div>
-        )}
-        {inProject && gitStatus?.available && !onlyNewSharedFiles && <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
-        {!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus) && source.initGit && (
-          <button
-            type="button"
-            className="project-finder__version-action"
-            disabled={versionBusy}
-            title={gitStatus?.repository_scope === 'shared' ? 'Create an independent repository for this project' : undefined}
-            onClick={initializeVersioning}
-          >
-            <GitBranch size={13} aria-hidden="true" /> {versionBusy ? 'Starting…' : 'Start versioning'}
-          </button>
-        )}
-        {onOpenGit && <button type="button" className="project-finder__version-action" onClick={onOpenGit}>GitHub</button>}
-      </div>
+      {/* One quiet line: whether the project keeps a history, and which one. */}
+      {gitQuery.isSuccess && canInitializeProjectGit(gitStatus) ? (
+        <div className="project-finder__history">
+          <History size={16} aria-hidden="true" />
+          <span>History is off</span>
+          {!readOnly && source.initGit && <button type="button" disabled={versionBusy} onClick={initializeVersioning}>{versionBusy ? 'Turning on…' : 'Turn on'}</button>}
+        </div>
+      ) : gitStatus?.available && (
+        <div
+          className="project-finder__history"
+          title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+        >
+          <GitBranch size={16} aria-hidden="true" />
+          <span aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}`}>{gitIdentityLabel(gitStatus)}</span>
+          {onOpenGit && <button type="button" onClick={onOpenGit}>GitHub</button>}
+        </div>
+      )}
       {canCommit && (
         <form className="project-finder__commit" onSubmit={commitChanges}>
-          <label htmlFor={`project-commit-${source.id}`}><GitCommitHorizontal size={13} aria-hidden="true" /> Commit changes</label>
-          <div><input id={`project-commit-${source.id}`} value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
+          <div><input aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</button></div>
           {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
       {versionError && <p className="projects-error" role="alert">{versionError}</p>}
-      {onlyNewSharedFiles && <ChangeLineCounts {...gitStatus.line_stats} />}
       {gitStatus?.available && (
-        <>
-          <div className="project-finder__section-label">Changed files <span>{gitTotal}</span></div>
           <div className="project-finder__change-list">
             {gitChanges.length === 0
               ? <p className="project-finder__hint">No changes since the last commit.</p>
-              : gitChanges.map(change => (
-                <ProjectChangeDiff key={change.path} change={change} active={selected === change.path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />
-              ))}
+              : <ProjectChangeTree changes={gitChanges} isActive={path => selected === path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />}
             {gitStatus.truncated && <small>Showing a partial change list.</small>}
             {discardChanges && gitChanges.length > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(gitChanges.map(change => change.path))}>Discard all changes</button>}
             {discardError && <p className="projects-error" role="alert">{discardError}</p>}
           </div>
-        </>
       )}
     </>
   )
+  const addMenu = !readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />
 
   const explorer = inProject && explorerView === 'changes' ? (
     <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
@@ -1547,7 +1533,7 @@ export default function ProjectFinder({
       )}
       {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
 
-      <div className="project-finder__bar">
+      {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">
           <Search size={15} aria-hidden="true" />
           <input
@@ -1569,11 +1555,9 @@ export default function ProjectFinder({
             }}
           />
         </label>
-        {onSearch && <button type="button" className="project-finder__tool" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={onSearch}><Search size={15} aria-hidden="true" /></button>}
-
-        {!readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />}
-        <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
-      </div>
+        {addMenu}
+      </div>}
+      <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
 
       {!readOnly && creation && (
         <ProjectNameRow
@@ -1626,6 +1610,9 @@ export default function ProjectFinder({
   return (
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
+      {inProject && explorerAsideNode && createPortal(explorerView === 'changes'
+        ? gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
+        : addMenu, explorerAsideNode)}
       <div className="project-finder__body">
         {!inProject && <div className="project-finder__explorer">{explorer}</div>}
 

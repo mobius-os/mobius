@@ -140,9 +140,9 @@ test('the view switch shows only with something to switch to', () => {
 test('a member committing is told the owner publishes; the owner is not told about her own publishing', () => {
   const status = changed([{ path: 'readme.md', status: 'modified' }])
   const member = renderFinder({ sourceId: 'member:7', status })
-  assert.match(member, /Commit locally/)
+  assert.match(member, />Commit</)
   assert.match(member, /<small>The owner controls publishing separately\.<\/small>/)
   const owner = renderFinder({ sourceId: 'project-1', status })
-  assert.match(owner, /Commit locally/)
+  assert.match(owner, />Commit</)
   assert.doesNotMatch(owner, /The owner controls publishing separately/)
 })

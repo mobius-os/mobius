@@ -39,7 +39,7 @@ for (const state of ['finish', 'settling', 'conflict', 'restart']) {
     assert.match(html, /<button[^>]*>Ask Möbius<\/button>/)
     assert.match(html, /<button[^>]*>Check recovery status<\/button>/)
     assert.match(html, /<button class="settings__btn settings__btn--outline settings__btn--sm">Restart<\/button>/)
-    assert.doesNotMatch(html, />(?:Finish update|Finish in chat|Review update|Cancel update|Keep this version|Withdraw request|Updating…|Checking…)</)
+    assert.doesNotMatch(html, />(?:Finish update|Finish in chat|Review|Cancel update|Keep this version|Withdraw request|Updating…|Checking…)</)
     assert.doesNotMatch(html, /The update is still running|Confirming the new container/)
     assert.doesNotMatch(html, /Your changes are ready|Restart to finish/)
   })
@@ -54,7 +54,7 @@ test('the recovery status control is disabled while checking', () => {
     },
   }))
   assert.match(html, /<button[^>]*disabled=""[^>]*>Checking recovery status…<\/button>/)
-  assert.doesNotMatch(html, />(?:Review update|Cancel update|Keep this version|Withdraw request|Updating…)</)
+  assert.doesNotMatch(html, />(?:Review|Cancel update|Keep this version|Withdraw request|Updating…)</)
 })
 
 test('a stalled update offers Resume and Retry beside Cancel', () => {
@@ -173,4 +173,22 @@ test('a restart refused for a work branch shows the refusal beside Ask Möbius',
   assert.match(actions, />Ask Möbius<\/button>/)
   assert.match(notes, /switch it back to main \(your work on that branch is kept\), then restart again\./)
   assert.doesNotMatch(html, /The update needs attention before you try again/)
+})
+
+test('the update row always names the code and container versions, matching or not', () => {
+  const view = version => renderToStaticMarkup(createElement(PlatformUpdatesView, {
+    update: {
+      platform: { state: 'available', available: true, contained_upstream_sha: target,
+        contained_upstream_committed_at: '2026-12-22T10:00:00Z', current_build_committed_at: '2026-12-22T10:00:00Z' },
+      cachedPlatform: null, rebuild: null, version, phase: 'idle', busy: false, reconnecting: false,
+      error: '', errorCode: '', checkResult: '',
+    },
+  }))
+  const same = view({ sha: target })
+  assert.match(same, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(same, /Container <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(same, /<button[^>]*aria-label="Review update"[^>]*>Review<\/button>/)
+  const differ = view({ sha: 'd'.repeat(40) })
+  assert.match(differ, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(differ, /Container <span class="platform-updates__version">[^<]* · ddddddd<\/span>/)
 })

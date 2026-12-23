@@ -315,7 +315,7 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   )
   assert.match(queuedMessages, /<DoubleChevronRight width=\{16\} height=\{16\}/)
   assert.match(queuedMessages, /<Pencil width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /<X width=\{16\} height=\{16\}/)
+  assert.match(queuedMessages, /iconSize=\{16\}/)
 })
 
 // Splits CSS into the text inside `@media (hover: hover) and (pointer: fine)`

@@ -104,8 +104,8 @@ def _grant(db, app_id, record, push_mode=None, record_id="rec1"):
                                **publication._autopilot_grant_fields(record))
 
 
-def _claim(db, app_id, record_id="rec1"):
-  return autopilot.claim_for_round(db, app_id, record_id, attention_key="k1",
+def _claim(db, app_id, record_id="rec1", attention_key="k1"):
+  return autopilot.claim_for_round(db, app_id, record_id, attention_key=attention_key,
                                    event_at="2026-07-01T00:00:00Z")["run_id"]
 
 

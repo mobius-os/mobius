@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, ColorTheme, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ChevronLeft, ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -286,18 +286,24 @@ export function ProviderRowsSkeleton({ providers, connected = null }) {
   )
 }
 
-function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLabel = 'Back to Settings' }) {
+/** A sub-page's top: a link back, named after the page it opens, then this
+ *  page's own title, a provider's logo and a status line. */
+function SettingsSubhead({ title, logo, status, onBack, parent = 'Settings' }) {
   return (
-    <header className="settings-subhead">
-      <button type="button" className="settings-subhead__back" aria-label={backLabel} onClick={onBack}>
-        <ArrowLeft width={18} height={18} aria-hidden="true" />
-      </button>
-      {mark && <span className={`settings-subhead__mark${round ? ' settings-subhead__mark--round' : ''}`} aria-hidden="true">{mark}</span>}
-      <div className="settings-subhead__copy">
-        <h1 className="settings-subhead__title">{title}</h1>
-        {subtitle && <div className="settings-subhead__sub">{subtitle}</div>}
+    <>
+      <div className="settings-back">
+        <button type="button" className="settings-back__link" aria-label={`Back to ${parent}`} onClick={onBack}>
+          <ChevronLeft width={20} height={20} aria-hidden="true" />{parent}
+        </button>
       </div>
-    </header>
+      <header className="settings-subhead">
+        <h1 className="settings-subhead__title">
+          {logo && <span className="settings-subhead__logo" aria-hidden="true">{logo}</span>}
+          {title}
+        </h1>
+        {status && <div className="settings-subhead__status">{status}</div>}
+      </header>
+    </>
   )
 }
 
@@ -1053,8 +1059,6 @@ export default function SettingsView({
   let subhead = null
   let detailBody = null
   if (mobiusAccountOpen) {
-    // The page's own Photo row shows the avatar, so the header carries the
-    // Möbius mark and the account's state rather than a second copy of it.
     const accountState = mobiusAccount.status === 'linked'
       ? 'Linked to mobius.you'
       : mobiusAccount.status === 'managed'
@@ -1065,8 +1069,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Möbius"
-        mark={MobiusLogo && <MobiusLogo />}
-        subtitle={<span>{accountState}</span>}
+        logo={MobiusLogo && <MobiusLogo />}
+        status={<span>{accountState}</span>}
         onBack={closeDetailPage}
       />
     )
@@ -1083,15 +1087,13 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Credits"
-        mark={<Credits width={20} height={20} />}
-        subtitle={<span>Balance and activity</span>}
-        backLabel="Back to Möbius"
+        parent="Möbius"
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
     detailBody = <AccountCredits wallet={wallet} />
   } else if (keysOpen) {
-    subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (
       <KeysGate>
         <KeysPage
@@ -1102,7 +1104,7 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (keyPage !== null) {
-    subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    subhead = <SettingsSubhead title={keyPage || 'New key'} status={<KeyPageSubtitle name={keyPage} />} parent="Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
     detailBody = (
       <KeysGate>
         <KeyPage
@@ -1113,10 +1115,10 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (customizationOpen) {
-    subhead = <SettingsSubhead title="Customization" mark={<ColorTheme width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Customization" onBack={closeDetailPage} />
     detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
-    subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
   } else if (selectedProvider) {
     const row = effectiveBackgroundDraft.find(candidate => candidate.provider === selectedProvider)
@@ -1127,8 +1129,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title={info?.label || selectedProvider}
-        mark={Logo ? <Logo /> : (selectedProvider[0] || '?').toUpperCase()}
-        subtitle={configured
+        logo={Logo && <Logo />}
+        status={configured
           ? (planName ? <span>{planName}</span> : null)
           : <span className="settings-badge">{providerOffLabel(selectedProvider, providerStatusQuery.data?.[selectedProvider])}</span>}
         onBack={closeDetailPage}
