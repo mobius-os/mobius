@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { platformUpdateRepairReason, platformUpdateRepairEvidence, platformUpdateRepairFingerprint, buildPlatformUpdateRepairPrompt, updateCanBeReviewedAgain } from '../platformUpdateRepair.js'
+import { platformUpdateRepairReason, platformUpdateRepairEvidence, platformUpdateRepairFingerprint, buildPlatformUpdateRepairPrompt } from '../platformUpdateRepair.js'
 import { readErrorRecoveryAttempt, runAgentRepair } from '../errorRecovery.js'
 
 for (const deployment of ['railway', 'self_hosted']) {
@@ -335,12 +335,4 @@ test('a restart refused for a work branch shows its own fix; other refusals stay
     platformUpdateRepairReason({ error: 'Restart stopped: Details: Traceback …', errorCode: 'platform_source_invalid' }),
     'The update needs attention before you try again.',
   )
-})
-
-test('a Git lock is retried by the owner, not handed to an agent, and only while it is what refused', () => {
-  const locked = { platform: servingA, error: 'Git has Möbius\'s own source locked.', errorCode: 'platform_source_locked' }
-  assert.equal(platformUpdateRepairReason(locked), null)
-  assert.equal(updateCanBeReviewedAgain('platform_source_locked'), true)
-  assert.equal(updateCanBeReviewedAgain('platform_source_off_main'), false)
-  assert.equal(updateCanBeReviewedAgain(''), false)
 })

@@ -9,18 +9,13 @@ const REVIEW_AGAIN = new Set([
   'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'platform_source_locked',
 ])
 
-/** Whether a refused update needs a fresh review, not an agent. */
-export function updateCanBeReviewedAgain(errorCode) {
-  return REVIEW_AGAIN.has(errorCode)
-}
-
 function repairTarget({ preview, platform }) {
   return preview?.target_sha || platform?.unfinished_update?.target_sha
     || platform?.contained_upstream_sha || null
 }
 
 export function platformUpdateRepairReason({ preview, platform, rebuild, error = '', errorCode = '' } = {}) {
-  if (updateCanBeReviewedAgain(errorCode)) return null
+  if (REVIEW_AGAIN.has(errorCode)) return null
   if (rebuild?.state === 'needs_recovery') {
     return 'The previous replacement still needs recovery before another update can start.'
   }
