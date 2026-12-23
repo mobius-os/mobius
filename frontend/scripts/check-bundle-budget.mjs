@@ -23,7 +23,10 @@ import path from 'node:path'
 // about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all).
 export const FIRST_PAINT_JS_GZIP_BUDGET = 583 * 1024
 // Chunks that must never be part of that closure.
-export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel'])
+export const DEFERRED_CHUNK_NAMES = Object.freeze([
+  'codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
+  'hostRuntime', 'ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet',
+])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g
 

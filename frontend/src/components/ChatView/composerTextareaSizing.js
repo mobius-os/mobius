@@ -140,6 +140,37 @@ export function autoGrowTextarea(textarea, getStyle = globalThis.getComputedStyl
   textarea.style.overflowY = overflows ? 'auto' : 'hidden'
 }
 
+/**
+ * Keep a content-sized textarea from collapsing while an IME composition is
+ * open; it may still grow.
+ *
+ * Chromium applies each composition update by removing the whole composing
+ * text and inserting its replacement, with a layout in between. Voice typing
+ * (Android Gboard) rewrites the entire phrase on every interim result, so the
+ * field drops to its pre-composition height for that layout. A chat scroller
+ * resting at its bottom then clamps scrollTop down, and the chat's repair
+ * restores it a frame or two later: the transcript bounces on every update
+ * until the field reaches its cap. Raising the field's floor to its current
+ * height before each update keeps every layout the browser makes no shorter
+ * than the last. Call on compositionstart/compositionupdate (both precede the
+ * DOM change) and release on compositionend and blur, which size the field to
+ * its final text once.
+ */
+export function holdTextareaHeightForComposition(textarea) {
+  if (!textarea?.style) return
+  const height = Number(textarea.offsetHeight) || 0
+  // A display:none pane reports 0: nothing to hold.
+  if (height <= 0) return
+  if (height > (Number.parseFloat(textarea.style.minHeight) || 0)) {
+    textarea.style.minHeight = `${height}px`
+  }
+}
+
+/** End a composition's height hold; the stylesheet's floor applies again. */
+export function releaseTextareaCompositionHold(textarea) {
+  if (textarea?.style?.minHeight) textarea.style.minHeight = ''
+}
+
 /** Collapse immediately while React is still committing an empty value. */
 export function resetComposerTextarea(textarea) {
   if (markdownEditorView(textarea)) return

@@ -350,7 +350,7 @@ def merging(proposed, monkeypatch):
   monkeypatch.setattr(routes, "_read_cited_facts", lambda *a: dict(facts))
 
   async def sheet(_db, _principal, action, body):
-    return {"headline": f"{action} {body.repo}#{body.number}", "facts": [],
+    return {"headline": f"{action} {body.repo}#{body.number}", "context": "", "changes": None,
             "identity": {"repo": body.repo, "actor_id": 42}}
   monkeypatch.setattr(routes, "_chat_action_sheet", sheet)
   return db, row, principal, facts

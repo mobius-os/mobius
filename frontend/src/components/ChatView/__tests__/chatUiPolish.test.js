@@ -102,7 +102,7 @@ test('primary actions reuse one mounted glyph stack', () => {
   }
   assert.match(
     chatInputBar,
-    /<ArrowUp className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
+    /<ArrowRight className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
     'Send keeps its established 24px SDK glyph scale',
   )
   assert.match(
@@ -282,6 +282,10 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(actionRule, /width:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /height:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /border:\s*0/)
+  // With only a mouse the row is slimmer, and the message's own padding must
+  // not hold it at the taller height. Touch keeps 32px.
+  assert.match(trayRule, /--foot-row-control:\s*32px/)
+  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;[^}]*\}\s*\.queued__toggle \{ padding-block: 4px; \}/)
   assert.doesNotMatch(css, /\.queued__action \+ \.queued__action/,
     'the shared hit area is the only spacing between actions')
 

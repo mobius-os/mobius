@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import { FileDocument } from '@openai/apps-sdk-ui/components/Icon'
 import { apiUrl, chatPath } from '../../api/client.js'
 import { followFreshMediaLink, mediaTokenParam } from '../../api/mediaToken.js'
@@ -7,6 +7,9 @@ import DocumentAttachment from './DocumentAttachment.jsx'
 import { markAttachmentThumbFit } from './attachmentThumbFit.js'
 import { ExpandableImage } from './markdown/InlineContent.jsx'
 import { isPlainLeftClick } from './internalLink.js'
+import { SentAttachmentPreviews } from './sentAttachmentPreviews.js'
+
+const noPreviewSubscription = () => () => {}
 
 export function generatedFileCanPreview(file) {
   return file?.kind === 'generated'
@@ -42,7 +45,13 @@ export function documentAttachmentIdentity(file, chatId) {
   return `${chatId}:${file.name}:${file.sha256 || ''}`
 }
 
-export default function Attachments({ attachments, chatId, mediaDimensions }) {
+export default function Attachments({ attachments, chatId, messageCid, mediaDimensions }) {
+  // The composer's previews of the images this message sent (ChatView.jsx).
+  const previews = useContext(SentAttachmentPreviews)
+  const readPreviews = useCallback(() => previews?.get(messageCid), [previews, messageCid])
+  const localFiles = useSyncExternalStore(
+    messageCid && previews ? previews.subscribe : noPreviewSubscription, readPreviews, readPreviews,
+  )
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0
 
   // Fetch a short-lived media token for this chat. Owner JWTs must not appear
@@ -94,6 +103,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
                   img.kind === 'generated' ? '&preview=true' : ''
                 }`
                 : ''}
+              localSrc={localFiles?.find(file => file.name === img.name && file.size === img.size)?.objectUrl}
               alt={img.name}
               onError={refreshTokenParam}
             />
@@ -190,20 +200,25 @@ function FileLink({ chatId, hrefFor, tokenParam, download, children }) {
   )
 }
 
-function AttachImage({ src, alt, onError }) {
+function AttachImage({ src, localSrc, alt, onError }) {
+  // A local preview that fails to draw falls back to the uploaded file.
+  const [failedLocalSrc, setFailedLocalSrc] = useState(null)
+  const showLocal = localSrc && localSrc !== failedLocalSrc
+  const previewSrc = showLocal ? localSrc : src
   return (
     // Authorization controls when the image bytes can render, not when the
     // message gets its layout. Keeping this frame mounted transfers the fixed
     // attachment-card geometry from composer to transcript in one send paint.
-    <span className="chat__attach-thumb-frame" aria-hidden={!src || undefined}>
-      {src && (
+    <span className="chat__attach-thumb-frame" aria-hidden={!previewSrc || undefined}>
+      {previewSrc && (
         <ImagePreviewButton
-          src={src}
+          src={previewSrc}
           alt={alt || 'attached image'}
           buttonClassName="chat__attach-thumb-button"
           imageClassName="chat__attach-thumb"
+          imageLoading={showLocal ? 'eager' : 'lazy'}
           onLoad={markAttachmentThumbFit}
-          onError={onError}
+          onError={showLocal ? () => setFailedLocalSrc(localSrc) : onError}
         />
       )}
     </span>

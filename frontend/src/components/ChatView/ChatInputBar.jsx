@@ -45,7 +45,7 @@
  * ║      Without it, tapping × steals focus → iOS collapses kb.      ║
  * ║                                                                  ║
  * ║   4. ICONS COME FROM THE APPS-SDK-UI PACKAGE                     ║
- * ║      Primary action: `ArrowUp` (24) for send, filtered SDK       ║
+ * ║      Primary action: `ArrowRight` (24) for send, filtered SDK    ║
  * ║      `Mic` (22) for idle, and `Stop` (28) while streaming.       ║
  * ║      The package ships these — don't substitute hand-rolled      ║
  * ║      paths.                                                       ║
@@ -88,7 +88,7 @@ import { useCallback, useRef, useState, useEffect, useLayoutEffect } from 'react
 import ComposerEditor from './ComposerEditor.jsx'
 import { editorText, editorSelection, selectEditorRange, markdownEditorView } from './textEditor.js'
 import FileChips from './FileChips.jsx'
-import { ArrowUp, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowRight, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
 import {
   composerHistoryDirection,
 } from './composerHistory.js'
@@ -171,7 +171,7 @@ function draftLeadsWithCommand(text) {
 export function PrimaryActionGlyphs({ action }) {
   return (
     <span className={`chat__action-glyphs chat__action-glyphs--${action}`} aria-hidden="true">
-      <ArrowUp className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
+      <ArrowRight className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
       <DoubleChevronRight className="chat__action-glyph chat__action-glyph--steer" width={20} height={20} />
       <Stop className="chat__action-glyph chat__action-glyph--stop" width={28} height={28} />
     </span>
