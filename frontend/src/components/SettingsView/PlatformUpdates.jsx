@@ -32,8 +32,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
   const { platform } = update
   const versionKey = platform && [platform.checked_target_sha, platform.contained_upstream_sha,
     platform.release_channel?.channel, platform.release_channel?.version].join(':')
-  // The rows get the resolver's actions for a parked restore of saved changes.
-  const versionRows = actions => <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} {...actions} />
+  const versionRows = <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
     inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic} />{agentPicker}</>
 }
@@ -43,7 +42,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // The update's repair chat previews in the pane Settings renders in
 // (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
 // it navigates to the chat instead.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows: versionRowsFor = null, automatic = null }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null }) {
   const paneHostRef = usePaneHost()
   const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
@@ -152,10 +151,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
 
   // A parked restore of saved changes waits in the same resolver flow.
-  const restoring = conflict ? platform?.restoring || null : null
-  const versionRows = typeof versionRowsFor === 'function'
-    ? versionRowsFor({ restoring, onResolve: () => resolveInPreview(), onCancel: update.cancel })
-    : versionRowsFor
+  const restoring = conflict && !!platform?.restoring
   const primary = conflict
     ? { label: platform?.conflict_chat_id ? 'Finish in chat' : restoring ? 'Finish restore' : 'Finish update', act: resolveInPreview }
     : settling
