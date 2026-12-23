@@ -2556,7 +2556,12 @@
   padding: var(--activity-row-gap, 4px) 0;
 }
 
+/* The width from a quiet notice's edge to its text, so a resumed, summarized
+   or finished-wait line starts its text where the activity rows here do. */
+.chat { --notice-lane: 26px; }
+
 @media (min-width: 1024px) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) { --notice-lane: 30px; }
   /* The prose gutter, not a wider transcript, sets command-row alignment. */
   .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__tools { padding-left: 8px; }
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
@@ -2618,7 +2623,6 @@
   display: flex;
   /* The icon keeps the first line when a long line wraps. */
   align-items: flex-start;
-  gap: 1px;
   width: 100%;
   padding: 2px 0;
   background: none;
@@ -2634,6 +2638,11 @@
 /* The static (non-collapsible) header is a plain div, not a button — it has no
    toggle, so it should not read as interactive. */
 .chat__marker-header--static { cursor: default; }
+
+.chat__marker-header:focus-visible {
+  outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
+  outline-offset: 0;
+}
 
 /* A press with the mouse (data-pointer, set by MarkerCard) keeps the keyboard
    ring off until Tab. !important and the doubled class: the theme draws one
@@ -2693,7 +2702,7 @@
 /* The body opens under the text, not the icon, behind one hairline. */
 .chat__marker-body {
   margin: 4px 0 6px 13px;
-  padding: 2px 0 2px 15px;
+  padding: 2px 0 2px calc(var(--notice-lane) - 14px);
   border-left: 1px solid var(--border-light);
   font-size: 13px;
   color: var(--text);
@@ -5972,20 +5981,16 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
    paints card surfaces still leaves this line quiet. */
 :root .chat__wait-history:has(> .chat__goal-history-copy) {
   align-items: start;
-  /* With the 28px icon slot this starts the text where activity rows do. */
-  gap: 1px;
+  grid-template-columns: var(--notice-lane) minmax(0, 1fr);
+  gap: 0;
   padding: 2px 0;
+  border-width: 0;
   border-color: transparent;
   background-color: transparent;
 }
 
-/* Without desktop density the activity rows' text lane starts 4px sooner. */
-@media (max-width: 1023px) {
-  :root .chat__wait-history:has(> .chat__goal-history-copy) { grid-template-columns: 25px minmax(0, 1fr); gap: 0; }
-  .chat__marker-header { gap: 0; }
-  .chat__marker-header > .chat__lifecycle-icon,
-  .chat__wait-history > .chat__lifecycle-icon { flex-basis: 25px; width: 25px; }
-}
+.chat__marker-header > .chat__lifecycle-icon,
+.chat__wait-history > .chat__lifecycle-icon { flex-basis: var(--notice-lane); width: var(--notice-lane); }
 .chat__wait-history > .chat__goal-history-copy {
   flex-direction: row;
   flex-wrap: wrap;
