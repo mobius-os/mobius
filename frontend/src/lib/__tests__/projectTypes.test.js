@@ -33,7 +33,8 @@ test('existing projects retain their type identity and owner color', () => {
   assert.equal(projectTypeKind('blank'), 'blank')
   assert.equal(normalizeProjectColor('#3B82F6'), '#3b82f6')
   assert.equal(normalizeProjectColor('blue'), null)
-  assert.deepEqual(projectIdentityTone({template:{kind:'latex'},color:'#E11D48'}), {kind:'latex',accent:'#e11d48'})
+  assert.deepEqual(projectIdentityTone({template:{kind:'latex'},color:'#E11D48'}), {kind:'latex',accent:'#e11d48',tinted:true})
+  assert.equal(projectIdentityTone({template:{kind:'latex'}}).tinted, false)
   assert.equal(defaultProjectName(core[0]), 'Untitled project')
 })
 
