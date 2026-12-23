@@ -118,6 +118,8 @@ export default function ProjectWorkspace({
   const openQuickOpen = useCallback(() => { openQuickOpenHistory(); setQuickOpen(true) }, [openQuickOpenHistory])
   // Filing one of the owner's existing chats under this project.
   const [linkingChat, setLinkingChat] = useState(false)
+  const { open: openChatLinkerHistory, close: closeChatLinker } = useHistoryDismiss(() => setLinkingChat(false))
+  const openChatLinker = () => { openChatLinkerHistory(); setLinkingChat(true) }
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front. A reload
   // brings back what was open (projectOpenTabs); a project the shell opens
@@ -153,7 +155,7 @@ export default function ProjectWorkspace({
   useProjectBackSteps({
     phone: compact,
     inFront,
-    overlayOpen: quickOpen,
+    overlayOpen: quickOpen || linkingChat,
     drawerOpen,
     setDrawerOpen,
     filesIn,
@@ -564,12 +566,11 @@ export default function ProjectWorkspace({
         id={`project-chats-${project.id}`}
         tab={chatsTab}
         onTab={setChatsTab}
-        extra={!member && chatsTab === 'mine' && !linkingChat && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={() => setLinkingChat(true)}><Plus size={14} aria-hidden="true" /></button>}
+        extra={!member && chatsTab === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
       />
       <div id={`project-chats-${project.id}-panel`} role="tabpanel" aria-labelledby={`project-chats-${project.id}-tab-${chatsTab}`}>
         {chatsTab === 'mine' ? (
           <>
-            {!member && linkingChat && <ProjectChatLinker projectId={project.id} onClose={() => setLinkingChat(false)} />}
             {listState(chatsQuery) || (member ? (
               // A member's chats live on the owner's Möbius and open in their own tab.
               <GuestChatList
@@ -806,6 +807,7 @@ export default function ProjectWorkspace({
       {compact && projectNav}
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
+      {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
       {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
     </section>
   )

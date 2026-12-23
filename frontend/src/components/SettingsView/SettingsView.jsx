@@ -188,7 +188,8 @@ function BackgroundProviderRow({
     <div
       ref={rowRef}
       className={
-        'settings-bg-row settings-bg-row--reordering'
+        'settings-bg-row'
+        + (configured ? ' settings-bg-row--reordering' : '')
         + (enabled ? '' : ' settings-bg-row--off')
         + (configured ? '' : ' settings-bg-row--disconnected')
         + (dragging ? ' settings-bg-row--dragging' : '')
@@ -197,7 +198,7 @@ function BackgroundProviderRow({
       style={dragStyle}
       aria-label={configured ? `${label} background priority ${index + 1}` : `${label}, ${offLabel.toLowerCase()}`}
     >
-      {configured ? (
+      {configured && (
         <button
           type="button"
           className="settings-bg-row__drag-handle"
@@ -226,7 +227,7 @@ function BackgroundProviderRow({
           {/* The SDK has no drag/reorder glyph; DotsVertical is a menu action. */}
           <GripVertical size={18} strokeWidth={2} aria-hidden="true" />
         </button>
-      ) : <span className="settings-bg-row__drag-spacer" aria-hidden="true" />}
+      )}
       <div className="settings-bg-row__body">
         {/* The row opens the provider's own page, so it carries no arrow:
             arrows in Settings mean "expands here". */}

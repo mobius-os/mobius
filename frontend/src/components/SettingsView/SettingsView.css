@@ -155,7 +155,9 @@
 .settings-bg-row:last-child { border-bottom-left-radius: 11px; border-bottom-right-radius: 11px; }
 
 /* The drag handle sits on the right, so the provider icon starts where the
-   Accounts and Keys icons do; the body and the handle share one grid row. */
+   Accounts and Keys icons do; the body and the handle share one grid row. A
+   disconnected provider has no handle, so its row keeps the single column and
+   its call to action ends where the other rows' do. */
 .settings-bg-row--reordering {
   grid-template-columns: minmax(0, 1fr) 40px;
   will-change: transform;
@@ -279,8 +281,10 @@
 }
 .settings-provider-summary__copy > span { grid-column: 2 / 4; grid-row: 1; min-width: 0; align-self: end; }
 .settings-provider-summary__copy > small { grid-column: 2; grid-row: 2; min-width: 0; align-self: baseline; }
-/* The connect prompt of a provider that is not signed in. */
-.settings-provider-summary > .settings-badge { grid-column: 3; grid-row: 1 / span 2; }
+/* The call to action of a provider that is not signed in: centred beside both
+   text lines, which stay in their own column so a long name never runs under it. */
+.settings-provider-summary > .settings-item__cta { grid-column: 3; grid-row: 1 / span 2; }
+.settings-bg-row--disconnected .settings-provider-summary__copy > span { grid-column: 2; }
 
 .settings-provider-summary__copy small {
   display: block;
