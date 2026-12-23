@@ -75,6 +75,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
@@ -574,6 +575,41 @@ def ref_root_files(source_dir: str | Path, ref: str) -> set[str]:
   return names
 
 
+_failed_commands: ContextVar[list[str] | None] = ContextVar("failed_commands", default=None)
+
+
+@contextmanager
+def collect_failed_commands() -> Iterator[list[str]]:
+  """List the Git commands that break off while this is open.
+
+  Many readers turn a failed command into an empty or negative answer, which is
+  fine to show once. A caller that keeps an answer asks here whether any step of
+  it failed. Exit 1 and 2 are Git's ordinary "no", so they are not listed."""
+  failed: list[str] = []
+  token = _failed_commands.set(failed)
+  try:
+    yield failed
+  finally:
+    _failed_commands.reset(token)
+
+
+def reports_failure(run):
+  """Tell an open ``collect_failed_commands`` about a command that broke off."""
+  @wraps(run)
+  def reporting(repo, *args, **kwargs):
+    broke = True
+    try:
+      proc = run(repo, *args, **kwargs)
+      broke = proc.returncode not in (0, 1, 2)
+      return proc
+    finally:
+      failed = _failed_commands.get()
+      if broke and failed is not None:
+        failed.append(str(args[0]) if args else "git")
+  return reporting
+
+
+@reports_failure
 def _run(
   repo: Path,
   *args: str,
@@ -2602,7 +2638,12 @@ def merge_with_equivalent_changes(
 
   pending = [
     change for change in _landed_equivalent_changes(repo)
-    if ref_is_ancestor(repo, change.source_sha, local) is True
+    # A witness this repository never fetched is an ordinary "not applicable".
+    if all(
+      _resolve_commit(repo, sha)
+      for sha in (change.source_sha, change.upstream_sha) if sha
+    )
+    and ref_is_ancestor(repo, change.source_sha, local) is True
     and _change_landed_in_target(repo, change, upstream)
   ]
   if not pending:
@@ -2666,7 +2707,8 @@ def preview_reconciliation(
   This is the read-only inventory seam for both platform and app source maps.
   It never fetches, moves a ref, or touches the worktree. Proven contribution
   anchors replace Git's historical base when available; otherwise the ordinary
-  merge base and conflict verdict remain authoritative.
+  merge base and conflict verdict remain authoritative. Raises when Git could not
+  run that merge, rather than reporting no conflicts.
   """
   repo = Path(source_dir)
   equivalent = merge_with_equivalent_changes(repo, local, upstream)
@@ -2674,26 +2716,16 @@ def preview_reconciliation(
     return equivalent.reconciliation
   base = _run(repo, "merge-base", local, upstream, check=False).stdout.strip()
   if not base:
-    try:
-      unrelated = merge_refs(
-        repo, local, upstream, allow_unrelated_histories=True,
-      )
-    except (OSError, subprocess.SubprocessError, RuntimeError):
-      return ReconciliationReceipt()
+    unrelated = merge_refs(repo, local, upstream, allow_unrelated_histories=True)
     return ReconciliationReceipt(
       unresolved_conflict_paths=tuple(sorted(unrelated.conflict_paths)),
     )
-  try:
-    ordinary = merge_refs(repo, local, upstream)
-    conflicts = ordinary.conflict_paths
-  except (OSError, subprocess.SubprocessError, RuntimeError):
-    conflicts = ()
   return describe_reconciliation(
     repo,
     base,
     upstream,
     local=local,
-    conflict_paths=conflicts,
+    conflict_paths=merge_refs(repo, local, upstream).conflict_paths,
   )
 
 

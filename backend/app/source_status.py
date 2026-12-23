@@ -75,6 +75,7 @@ def _git_env(repo: Path, overlay: Mapping[str, str] | None = None) -> dict[str, 
   return env
 
 
+@app_git.reports_failure
 def _git(
   repo: Path, *args: str, stdin: str | None = None,
   env: Mapping[str, str] | None = None,
@@ -87,12 +88,12 @@ def _git(
     )
   except (OSError, subprocess.TimeoutExpired) as exc:
     return subprocess.CompletedProcess(
-      ["git", "-C", str(repo), *args], 1, "", str(exc),
+      ["git", "-C", str(repo), *args], -1, "", str(exc),
     )
 
 
 def _rev(repo: Path, ref: str) -> str | None:
-  proc = _git(repo, "rev-parse", "--verify", ref)
+  proc = _git(repo, "rev-parse", "--verify", "--quiet", ref)
   value = proc.stdout.strip()
   return value if proc.returncode == 0 and value else None
 
@@ -808,14 +809,14 @@ def _committed_status(
     and time.monotonic() - kept.kept_at < _KEEP_SECONDS
   ):
     return kept.facts
-  started = time.monotonic()
-  facts = _compare_commits(
-    repo, kind=kind, manifest_url=manifest_url, known=known,
-  )
-  # An answer Git could not complete is not kept: the next read asks again. One
-  # that took as long as a single command may take could hide one Git gave up on.
+  with app_git.collect_failed_commands() as failed:
+    facts = _compare_commits(
+      repo, kind=kind, manifest_url=manifest_url, known=known,
+    )
+  # An answer with a step Git could not complete is not kept: the next read asks
+  # again.
   whole = (
-    time.monotonic() - started < _GIT_TIMEOUT
+    not failed
     and (facts.get("tree") or {}).get("available")
     and (facts.get("reconciliation") or {}).get("available")
   )

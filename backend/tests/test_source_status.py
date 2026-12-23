@@ -557,8 +557,9 @@ def test_reconciliation_degrades_only_for_expected_runtime_failures(
     source_status._reconciliation_summary(repo, "main", "upstream")
 
 
-def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
-  repo = _repo("semantic-source-map")
+def _repo_with_landed_change(name: str = "semantic-source-map") -> Path:
+  """Local follow-up work over a reviewed change that a release also carries."""
+  repo = _repo(name)
   base = _git(repo, "rev-parse", "upstream")
 
   (repo / "index.jsx").write_text("export default 'shared'\n", encoding="utf-8")
@@ -594,8 +595,11 @@ def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
     repo, digest, upstream_sha=upstream,
   )
   assert landed
+  return repo
 
-  result = source_status.build_app_status(_app(repo))
+
+def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
+  result = source_status.build_app_status(_app(_repo_with_landed_change()))
 
   assert result is not None
   receipt = result["reconciliation"]
@@ -714,22 +718,6 @@ def test_an_unmoved_repository_is_not_compared_again_but_its_edits_are_read(monk
   assert len(compared) == 1
 
 
-def _untimed_git(repo, *args, stdin=None, env=None):
-  return subprocess.run(
-    ["git", "-C", str(repo), *args], input=stdin, capture_output=True, text=True,
-    env=source_status._git_env(repo, env),
-  )
-
-
-def test_a_comparison_slow_enough_to_hide_a_git_timeout_is_not_kept(monkeypatch):
-  repo = _repo()
-  source_status._kept_comparisons.clear()
-  monkeypatch.setattr(source_status, "_GIT_TIMEOUT", 0)
-  monkeypatch.setattr(source_status, "_git", _untimed_git)
-  source_status.build_app_status(_app(repo))
-  assert repo not in source_status._kept_comparisons
-
-
 @pytest.mark.parametrize("move", [
   lambda repo: _commit(repo, "local work", allow_empty=True),
   lambda repo: _git(repo, "update-ref", "refs/heads/upstream", _commit(repo, "release", allow_empty=True)),
@@ -775,3 +763,71 @@ def test_deepening_a_shallow_clone_is_compared_again_although_no_ref_moved(tmp_p
   source_status._kept_comparisons.clear()
   assert deepened == source_status.build_app_status(app)
   assert (shallow["state"], deepened["state"]) == ("conflict", "incoming")
+
+
+def _conflicting_repo() -> Path:
+  repo = _repo()
+  (repo / "index.jsx").write_text("export default 'mine'\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "local")
+  _git(repo, "checkout", "-q", "upstream")
+  (repo / "index.jsx").write_text("export default 'theirs'\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "release")
+  _git(repo, "checkout", "-q", "main")
+  _git(repo, "remote", "add", "origin", "https://github.com/example/app.git")
+  _git(repo, "update-ref", "refs/remotes/origin/main", "upstream")
+  _git(repo, "remote", "add", "fork", "https://github.com/someone/app.git")
+  _git(repo, "update-ref", "refs/remotes/fork/main", "main")
+  return repo
+
+
+@pytest.mark.parametrize("build, breaks", [
+  (_conflicting_repo, "cannot start"), (_repo_with_landed_change, "exits early"),
+])
+def test_no_answer_with_a_broken_git_step_outlives_one_read(monkeypatch, build, breaks):
+  app = _app(build())
+  source = (_git(Path(app["source_dir"]), "rev-parse", "HEAD~1"),)
+  read = lambda: source_status.build_app_status(app, since=source)
+  source_status._kept_comparisons.clear()
+  healthy = read()
+  assert source_status._kept_comparisons, "a healthy comparison is kept"
+
+  popen, started, broken = subprocess.Popen, [], None
+
+  def start(command, *args, **kwargs):
+    started.append(command)
+    if len(started) - 1 != broken:
+      return popen(command, *args, **kwargs)
+    if breaks == "cannot start":
+      raise OSError("no process available")
+    return popen(["sh", "-c", "exit 128"], *args, **kwargs)
+
+  monkeypatch.setattr(subprocess, "Popen", start)
+  source_status._kept_comparisons.clear()
+  read()
+  steps = len(started)
+  assert steps > 20
+  for broken in range(steps):
+    source_status._kept_comparisons.clear()
+    started.clear()
+    try:
+      read()
+    except (OSError, subprocess.SubprocessError):
+      pass
+    step = started[broken]
+    broken_step, broken = broken, None
+    assert read() == healthy, f"step {broken_step} stuck: {step}"
+
+
+def test_a_merged_change_that_is_not_fetched_yet_does_not_stop_reuse():
+  repo = _repo_with_landed_change()
+  head = _git(repo, "rev-parse", "HEAD")
+  app_git._write_equivalence_anchor(
+    repo, prefix=app_git._EQUIVALENCE_LANDED_PREFIX, base_sha=f"{head}~1",
+    head_sha=head, source_sha=head, diff_sha256="a" * 64,
+    contribution_id="not-fetched", upstream_sha="f" * 40, proof_mode="exact_tree",
+  )
+  source_status._kept_comparisons.clear()
+  source_status.build_app_status(_app(repo))
+  assert repo in source_status._kept_comparisons
