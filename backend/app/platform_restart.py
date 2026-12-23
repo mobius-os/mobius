@@ -426,7 +426,7 @@ def refused_restart_output(refusal: RestartSourceInvalid) -> str:
 def restart_refusal(row: models.ChatWait) -> dict | None:
   """Why the restart this wait was approved for never started: its fixed
   ``reason`` code, when the refusal has one, and the refusal's ``message``."""
-  output = row.last_output or ""
+  output = getattr(row, "last_output", None) or ""
   if not output.startswith("{"):
     return None
   try:
