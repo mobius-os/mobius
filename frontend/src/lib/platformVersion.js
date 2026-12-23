@@ -1,7 +1,7 @@
 /** Owner wording for Settings' Version row (GET /api/platform/version). */
 
 export const RELEASE_CHANNELS = [
-  { id: 'main', name: 'Main', detail: 'Every change as soon as it lands. Newest, less tested.' },
+  { id: 'main', name: 'Latest', detail: 'Every change as soon as it lands. Newest, less tested.' },
   { id: 'stable', name: 'Stable', detail: 'Tested releases. Updates arrive when a release is finished.' },
 ]
 
@@ -43,7 +43,7 @@ export function channelWaitNote(view) {
     case 'release_image_unknown':
       return 'The latest Stable release could not be verified, so Möbius stays as it is.'
     case 'channel_record_unreadable':
-      return 'The saved channel could not be read, so no update is offered. Choose Main or Stable again.'
+      return 'The saved channel could not be read, so no update is offered. Choose Latest or Stable again.'
     default:
       return ''
   }

@@ -175,7 +175,7 @@ test('a restart refused for a work branch shows the refusal beside Ask Möbius',
   assert.doesNotMatch(html, /The update needs attention before you try again/)
 })
 
-test('matching code and container versions share one line; different ones are both named', () => {
+test('the update row always names the code and container versions, matching or not', () => {
   const view = version => renderToStaticMarkup(createElement(PlatformUpdatesView, {
     update: {
       platform: { state: 'available', available: true, contained_upstream_sha: target,
@@ -185,8 +185,8 @@ test('matching code and container versions share one line; different ones are bo
     },
   }))
   const same = view({ sha: target })
-  assert.equal((same.match(/platform-updates__version/g) || []).length, 1)
-  assert.doesNotMatch(same, /Code |Container /)
+  assert.match(same, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(same, /Container <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
   assert.match(same, /<button[^>]*aria-label="Review update"[^>]*>Review<\/button>/)
   const differ = view({ sha: 'd'.repeat(40) })
   assert.match(differ, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)

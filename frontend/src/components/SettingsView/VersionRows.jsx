@@ -1,4 +1,4 @@
-/** The Version row in the Updates list: Main or Stable as one two-way switch that saves on a press. */
+/** The Version row in the Updates list: Latest or Stable as one two-way switch that saves on a press. */
 import { useId, useState } from 'react'
 import { Branch } from '@openai/apps-sdk-ui/components/Icon'
 import {

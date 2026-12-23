@@ -21,7 +21,7 @@ const RESTART_CONFIRM_MIN_MS = 500
 
 // A version's date and commit, on one line that never breaks between the two.
 function VersionLine({ label, version }) {
-  return <span className="settings-item__sub settings-item__sub--wrap">{label && `${label} `}<span className="platform-updates__version">{version}</span></span>
+  return <span className="settings-item__sub settings-item__sub--wrap">{label} <span className="platform-updates__version">{version}</span></span>
 }
 
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
@@ -182,10 +182,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
-            {codeLine === containerLine ? <VersionLine version={codeLine} /> : <>
-              <VersionLine label="Code" version={codeLine} />
-              <VersionLine label="Container" version={containerLine} />
-            </>}
+            <VersionLine label="Code" version={codeLine} />
+            <VersionLine label="Container" version={containerLine} />
           </span>
           <span className="settings-item__trail platform-updates__actions">
             {repairReason ? (

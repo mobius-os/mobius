@@ -304,7 +304,7 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   // Only the update row may wrap: "Confirm restart" stays on the Restart line.
   assert.match(updates, /className="settings-item settings-item--icon-row">\s*<span[^>]*><Reload /)
   // Both versions describe the update, not the Restart action.
-  assert.match(updates, /role="status">\{status\}<\/span>\s*\{codeLine === containerLine \? <VersionLine /)
+  assert.match(updates, /role="status">\{status\}<\/span>\s*<VersionLine label="Code" /)
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
   // The Version row and the automatic update rows follow as rows of the same list.

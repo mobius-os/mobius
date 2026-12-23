@@ -33,12 +33,12 @@ function pressable(view, answer = async () => true) {
     press: name => act(async () => { click(option(name)) }) }
 }
 
-test('Version is one row: a labelled Main and Stable switch with the saved channel pressed', () => {
+test('Version is one row: a labelled Latest and Stable switch with the saved channel pressed', () => {
   const html = row({ view: main })
   assert.equal((html.match(/settings-item--icon-row/g) || []).length, 1)
   const titleId = html.match(/<span id="([^"]+)" class="settings-item__title">Version<\/span>/)[1]
   assert.ok(html.includes(`role="group" aria-labelledby="${titleId}"`))
-  assert.match(html, /aria-pressed="true"[^>]*>Main<\/button><button[^>]*aria-pressed="false"[^>]*>Stable<\/button>/)
+  assert.match(html, /aria-pressed="true"[^>]*>Latest<\/button><button[^>]*aria-pressed="false"[^>]*>Stable<\/button>/)
   // Nothing to note: the row's notes panel stays empty and collapses.
   assert.match(html, /platform-updates__notes"><\/div>/)
   // Neither a sheet to choose in nor the local changes.
@@ -54,7 +54,7 @@ test('while the version loads, or Settings is in the background, nothing can be 
 })
 
 test('a release is named under Version', () => {
-  assert.match(text(row({ view: stable })), /Version v0\.0\.2 Main Stable/)
+  assert.match(text(row({ view: stable })), /Version v0\.0\.2 Latest Stable/)
   assert.match(row({ view: stable }), /aria-pressed="true"[^>]*>Stable</)
 })
 
@@ -65,7 +65,7 @@ test('Stable that is newer than its release explains that it waits', () => {
 
 test('a press saves the other channel and says when it takes effect; the saved one saves nothing', async () => {
   const { chosen, press, mounted } = pressable(main)
-  await press('Main')
+  await press('Latest')
   assert.deepEqual(chosen, [])
   await press('Stable')
   assert.deepEqual(chosen, ['stable'])
@@ -78,11 +78,11 @@ test('the pressed channel shows while it saves, and a refusal returns to the sav
   await press('Stable')
   mounted.rerender(element({ saving: true }))
   assert.equal(option('Stable').getAttribute('aria-pressed'), 'true')
-  await press('Main')
+  await press('Latest')
   assert.deepEqual(chosen, ['stable'], 'a second press waits for the save')
   await act(async () => { settle(false) })
   mounted.rerender(element({ error: 'An update is in progress. Finish or cancel it before changing the release channel.' }))
-  assert.equal(option('Main').getAttribute('aria-pressed'), 'true')
+  assert.equal(option('Latest').getAttribute('aria-pressed'), 'true')
   assert.match(mounted.container.querySelector('[role="alert"]').textContent, /An update is in progress/)
   assert.doesNotMatch(mounted.container.textContent, /Saved\./)
 })
@@ -90,7 +90,7 @@ test('the pressed channel shows while it saves, and a refusal returns to the sav
 test('a hosted instance cannot choose Stable, and a press says why', async () => {
   const { chosen, option, press, mounted } = pressable(hosted)
   assert.equal(option('Stable').getAttribute('aria-disabled'), 'true')
-  assert.equal(option('Main').getAttribute('aria-disabled'), null)
+  assert.equal(option('Latest').getAttribute('aria-disabled'), null)
   await press('Stable')
   assert.deepEqual(chosen, [])
   assert.match(mounted.container.textContent, /Stable releases are not available on hosted Möbius yet\./)

@@ -1,4 +1,4 @@
-/* Main or Stable: the kit's segmented track (--m-seg-* tokens), at the height
+/* Latest or Stable: the kit's segmented track (--m-seg-* tokens), at the height
    of the small buttons beside it so the row stays one line tall. */
 .release-channel {
   display: inline-flex;
