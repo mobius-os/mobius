@@ -188,6 +188,15 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 [aria-expanded="true"] > .settings-item__chevron,
 [aria-expanded="true"] .settings-item__chevron { transform: rotate(180deg); }
 
+/* A fold row ("Show 6 older models") is quieter than the rows it hides; the
+   rows it reveals open under it and keep the list's dividers. */
+.settings-item--fold { min-height: 48px; }
+.settings-item--fold .settings-item__title { color: var(--muted); font-weight: 400; }
+@media (hover: hover) and (pointer: fine) {
+  .settings-item--fold:hover .settings-item__title { color: var(--text); }
+}
+.settings-fold-panel > :not(:first-child) { border-top: 1px solid var(--border); }
+
 /* A panel attached under its row (GitHub's disclosure, confirmations). */
 .settings-item-panel {
   padding: 4px 16px 16px;

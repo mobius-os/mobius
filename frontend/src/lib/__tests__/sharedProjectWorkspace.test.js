@@ -13,7 +13,11 @@ const memberProjectStub = {
     if (!id.endsWith('/components/Projects/MemberProject.jsx')) return null
     return `import React from 'react'
       export default function MemberProject(props) {
-        return React.createElement('i', { 'data-open-in-new-tab': String(props.allowOpenInNewTab) })
+        return React.createElement('i', {
+          'data-open-in-new-tab': String(props.allowOpenInNewTab),
+          'data-back': String(typeof props.onBack),
+          'data-leave': String(typeof props.onLeave),
+        })
       }`
   },
 }
@@ -27,4 +31,12 @@ test('a link member\'s Result offers no Open in new tab into the owner\'s shell'
     projectId: 'project-7', projectSeed: { name: 'Garden' },
   }))
   assert.match(markup, /data-open-in-new-tab="false"/)
+})
+
+test('a link member\'s project has no Back that ends their access: leaving is offered by name instead', () => {
+  const markup = renderToStaticMarkup(React.createElement(SharedProjectWorkspace, {
+    projectId: 'project-7', projectSeed: { name: 'Garden' }, exit: { label: 'Leave', onClick: () => {} },
+  }))
+  assert.match(markup, /data-back="undefined"/)
+  assert.match(markup, /data-leave="function"/)
 })

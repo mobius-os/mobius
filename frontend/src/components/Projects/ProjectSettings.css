@@ -39,3 +39,7 @@
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
   }
 }
+
+/* On a phone the project's bar above holds the one way back. */
+.project-workspace--compact .settings-subhead__back { display: none; }
+.project-settings > .settings:focus { outline: none; }

@@ -140,6 +140,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   resumedNewChatPresentation,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
@@ -3243,6 +3244,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }, 1500)
     return () => clearTimeout(timer)
   }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -4548,7 +4552,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
-    const openIntent = newChatIntentRef.current
+    const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
+      recoveredChatIds: recoveredChatIdsRef.current,
+      streamingChatIds: streamingChatIdsRef.current,
+    })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
     // Refocus it instead of manufacturing a second empty chat, unless an
@@ -5744,6 +5751,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}

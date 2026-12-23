@@ -256,7 +256,7 @@ test('credits open as their own page from a row between Profile and Möbius mode
 test('provider-dependent model controls stay unavailable until connected', () => {
   // An unconnected provider page is only its Connection section.
   assert.match(providerPage, /if \(!configured\) return <>\{connectionSection\}\{access\}<\/>/)
-  assert.match(providerPage, /<ChatModelsList provider=\{provider\} \/>/)
+  assert.match(providerPage, /<ChatModelsList provider=\{provider\} backgroundModel=\{enabled \? model : ''\} \/>/)
   assert.doesNotMatch(providerPage, /ratesUrl|See current rates|Token rates are a reference/)
   assert.match(view, /configuredProviders=\{configuredProviders\}/)
 })

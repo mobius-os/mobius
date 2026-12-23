@@ -10,6 +10,7 @@ import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
+import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Sparkles from 'lucide-react/dist/esm/icons/sparkles.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
@@ -177,11 +178,11 @@ function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
 
 function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 
-// A member's read-only view of who is in the project.
-function MemberPeople({ people }) {
-  if (people.length === 0) return <p className="settings-message">Only you so far.</p>
-  return (
-    <div className="settings-list">
+// A member's read-only view of who is in the project, and (for a link
+// member) the way to leave it, which asks first.
+function MemberPeople({ people, onLeave = null }) {
+  return <>
+    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
       {people.map(person => (
         <div key={person.id} className="settings-item settings-item--icon-row">
           <span className="settings-item__icon settings-item__icon--round" aria-hidden="true">{initials(person.display_name)}</span>
@@ -191,8 +192,13 @@ function MemberPeople({ people }) {
           </span>
         </div>
       ))}
-    </div>
-  )
+    </div>}
+    {onLeave && <Group title="Leave">
+      <Row Icon={LogOut} title="Leave project" sub="You’ll need a new invitation to come back.">
+        <Button variant="outline" color="danger" size="sm" className="settings__btn settings__btn--sm" onClick={onLeave}>Leave</Button>
+      </Row>
+    </Group>}
+  </>
 }
 
 // 'deploy, review' or, past what a row can show, a count.
@@ -209,6 +215,8 @@ export default function ProjectSettings({
   onSection,
   onRename = null,
   onDelete = null,
+  // A link member leaving the project (it asks first): People offers it.
+  onLeave = null,
   // People and GitHub belong to the project's own owner, not a live copy.
   canShare = true,
   // GitHub: a contribution chat opens beside Settings.
@@ -249,6 +257,8 @@ export default function ProjectSettings({
     if (!root) return
     root.scrollTop = page ? 0 : listTopRef.current
     root.querySelector(page ? '.settings-subhead__back' : `[data-page="${before}"]`)?.focus({ preventScroll: true })
+    // On a phone the project's bar holds Back, so the page itself takes focus.
+    if (!root.contains(document.activeElement)) root.focus({ preventScroll: true })
   }, [page])
   const openPage = id => { listTopRef.current = scrollRef.current?.scrollTop || 0; onSection(id) }
   const [actionsNode, setActionsNode] = useState(null)
@@ -256,7 +266,7 @@ export default function ProjectSettings({
 
   return (
     <div className="project-settings">
-      <div ref={scrollRef} className="settings">
+      <div ref={scrollRef} className="settings" tabIndex={-1}>
         <div className="settings__content">
           {page ? (
             <SettingsSubhead
@@ -295,7 +305,7 @@ export default function ProjectSettings({
             />
           </div>
           {page === 'people' && (member
-            ? <MemberPeople people={membership.members || []} />
+            ? <MemberPeople people={membership.members || []} onLeave={onLeave} />
             : <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />)}
           {page === 'version-control' && <ProjectGitPanel key={project.id} project={project} onOpenChat={onOpenChat} />}
         </div>

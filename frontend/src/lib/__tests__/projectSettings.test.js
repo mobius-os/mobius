@@ -119,6 +119,17 @@ test('a member gets Settings too, with what agents know and a read-only People p
   assert.match(render(page({ project: remote, membership, section: 'people' })), /Ana · You/)
 })
 
+test('People offers a link member Leave, by name, and no one else', () => {
+  const remote = { ...PROJECT, id: 'remote-project-1' }
+  const membership = { role: 'editor', members: [{ id: 'm1', display_name: 'Ana', role: 'editor', online: true, you: true }] }
+  const guest = render(page({ project: remote, membership, section: 'people', onLeave() {} }))
+  assert.match(guest, /Leave project/)
+  assert.match(guest, /You’ll need a new invitation to come back/)
+  assert.match(render(page({ project: remote, membership: { role: 'editor', members: [] }, section: 'people', onLeave() {} })), /Only you so far\.[\s\S]*Leave project/)
+  assert.doesNotMatch(render(page({ project: remote, membership, section: 'people' })), /Leave project/)
+  assert.doesNotMatch(render(page({ section: 'people' })), /Leave project/)
+})
+
 test('the instructions are edited like any other file: no lock', () => {
   const markup = render(page({ section: 'instructions' }), FILES)
   assert.match(markup, /settings-subhead__title">Instructions</)

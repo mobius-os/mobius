@@ -31,7 +31,6 @@ function keyOnWindow(event) {
 
 const vite = await createSsrRenderServer()
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
-const { default: ProjectNav } = await vite.ssrLoadModule('/src/components/Projects/ProjectNav.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { HistoryDismissProvider } = await vite.ssrLoadModule('/src/hooks/useHistoryDismiss.jsx')
 const { settleTabRequest } = await vite.ssrLoadModule('/src/lib/projectOpenTabs.js')
@@ -55,25 +54,65 @@ function openOnPhone(requestedTab) {
   }), { wrap: node => h(QueryClientProvider, { client }, node) })
 }
 
-function openGroup(container) {
-  return container.querySelectorAll('section').find(section => section.getAttribute('aria-label') === 'Open') || null
-}
+// An artifact's icon in the sidebar.
+const artifactTile = (container, name) => container.querySelectorAll('.icon-strip__tile').find(tile => tile.getAttribute('aria-label').startsWith(name)) || null
+// The line under the project's name in the phone's bar: what is in front.
+const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__in-front')?.textContent || ''
 
 function button(container, label) {
   return container.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label) || null
 }
 
-test('a phone’s drawer lists the open items, and Close on a result unmounts it', () => {
-  const view = openOnPhone({ tab: 'artifact:site', key: 1 })
-  const { container } = view
-  assert.equal(container.querySelector('.project-tabs__strip'), null, 'a phone has no tab strip')
+// The bar's one button on the left: Back, one step at a time.
+const barBack = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__home')
+
+test('a phone’s bar has one button on its left, which steps back from what is open to the project’s list, then out', () => {
+  let left = 0
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [{ id: 'site', name: 'Site', builder: 'website', status: 'built' }])
+  const { container } = mount(h(ProjectWorkspace, {
+    project: PROJECT, inFront: true, requestedTab: { tab: 'artifact:site', key: 1 }, renderChat: () => null, onBack: () => { left += 1 },
+  }), { wrap: node => h(QueryClientProvider, { client }, node) })
+  const bar = container.querySelector('.project-workspace__bar')
+  const label = () => barBack(container).getAttribute('aria-label')
+  assert.equal(bar.querySelectorAll('button').length, 2, 'Back and search, no menu beside them')
+  assert.equal(bar.querySelector('.project-nav__title').textContent, PROJECT.name)
+  assert.equal(inFrontTitle(container), 'Site')
+  assert.equal(label(), `Back to ${PROJECT.name}`)
+  click(barBack(container))
+  assert.ok(drawerShown(container), 'the project’s own list')
+  assert.equal(inFrontTitle(container), '', 'which nothing is in front of')
+  click(container.querySelectorAll('.project-nav__row').find(row => row.textContent === 'Files'))
+  assert.match(container.querySelector('.project-nav').className, /is-in/)
+  assert.ok(!container.querySelector('.project-nav__back'), 'Files has no second way back')
+  assert.equal(label(), `Back to ${PROJECT.name}`)
+  click(barBack(container))
+  assert.doesNotMatch(container.querySelector('.project-nav').className, /is-in/)
+  assert.equal(left, 0)
+  assert.equal(label(), 'All projects')
+  click(barBack(container))
+  assert.equal(left, 1)
+})
+
+test('a phone shows one item at a time, with no tabs and no list of open ones', () => {
+  const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })
+  assert.equal(container.querySelector('.project-tabs__strip'), null)
   assert.equal(container.querySelectorAll('.project-tabs__panel').length, 1, 'the result is open')
-  const rows = openGroup(container)
-  assert.ok(rows, 'the drawer has an Open list')
-  assert.match(rows.textContent, /Site/)
-  click(button(container, 'Close Site'))
-  assert.equal(openGroup(container), null, 'nothing is left open')
-  assert.equal(container.querySelectorAll('.project-tabs__panel').length, 0, 'the closed result is no longer mounted')
+  assert.equal(inFrontTitle(container), 'Site')
+  assert.ok(!button(container, 'Close Site'))
+})
+
+test('a phone’s list stops the artifact it opens over, which is back in front when chosen again', () => {
+  const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })
+  const running = () => container.querySelectorAll('.artifact-workspace').length
+  assert.equal(running(), 1)
+  click(barBack(container))
+  assert.ok(drawerShown(container))
+  assert.equal(running(), 0)
+  click(artifactTile(container, 'Site'))
+  assert.equal(running(), 1)
+  assert.equal(inFrontTitle(container), 'Site')
 })
 
 test('a reload reopens what the project had open instead of starting a new chat', () => {
@@ -95,16 +134,30 @@ test('a reload reopens what the project had open instead of starting a new chat'
       chatActions: {},
       renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
     }), { wrap: node => h(QueryClientProvider, { client }, node) })
-    assert.match(openGroup(container).textContent, /Artifacts.*Site.*Notes.*Plan the launch/)
+    assert.equal(inFrontTitle(container), 'Plan the launch')
     assert.deepEqual(container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'], 'only the chat in front loads')
     assert.equal(started, 0)
     const panels = () => container.querySelectorAll('.project-tabs__panel').length
     assert.equal(panels(), 1, 'a restored result behind the chat does not start running')
-    click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
+    click(artifactTile(container, 'Site'))
     assert.equal(panels(), 2, 'it starts when shown')
   } finally {
     delete globalThis.sessionStorage
   }
+})
+
+test('a phone keeps one artifact running, not every one that was opened', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), ['Site', 'Paper'].map(name => ({ id: name.toLowerCase(), name, builder: 'website', status: 'built' })))
+  const { container } = mount(h(ProjectWorkspace, {
+    project: PROJECT, inFront: true, visible: true, requestedTab: { tab: 'artifact:site', key: 1 }, renderChat: () => null,
+  }), { wrap: node => h(QueryClientProvider, { client }, node) })
+  const panels = () => container.querySelectorAll('.project-tabs__panel').length
+  assert.equal(panels(), 1)
+  click(artifactTile(container, 'Paper'))
+  assert.equal(inFrontTitle(container), 'Paper')
+  assert.equal(panels(), 1, 'the one before it stopped')
 })
 
 test('a reload brings the sidebar back at Changes', () => {
@@ -142,7 +195,7 @@ test('Settings opens as a page in front of a phone’s drawer; Back leaves its p
   })
   const drawer = () => /is-open/.test(container.querySelector('.project-nav-overlay').className)
   const title = () => container.querySelector('h1')?.textContent
-  click(button(container, 'Project menu'))
+  click(barBack(container))
   click(button(container, 'Project settings'))
   assert.equal(drawer(), false)
   assert.equal(title(), 'Settings')
@@ -155,22 +208,6 @@ test('Settings opens as a page in front of a phone’s drawer; Back leaves its p
   assert.equal(drawer(), true)
   assert.equal(history.deadBacks, 0)
 })
-
-test('Escape that something in front of the drawer already used leaves the drawer open', () => {
-  let closed = 0
-  const nav = open => h(ProjectNav, {
-    project: PROJECT,
-    title: PROJECT.name,
-    items: [],
-    overlay: { open, onClose: () => { closed += 1 } },
-  })
-  mount(nav(true))
-  keyOnWindow({ key: 'Escape', defaultPrevented: true })
-  assert.equal(closed, 0, 'the finder’s own Escape closes only the finder')
-  keyOnWindow({ key: 'Escape', defaultPrevented: false })
-  assert.equal(closed, 1)
-})
-
 
 // A reload's saved place for PROJECT, for the length of `run`.
 async function withSaved(value, run) {
@@ -196,23 +233,30 @@ function openRestored({ history = shellHistory(), onStartChat } = {}) {
   client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
   client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
   const wrap = historyWrap(history)
-  return mount(h(ProjectWorkspace, {
+  const mounted = mount(h(ProjectWorkspace, {
     project: PROJECT,
     inFront: true,
     onStartChat,
     chatActions: {},
     renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
   }), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
+  // The restored chat is deleted elsewhere, which closes the last item. The
+  // cache tells its readers a tick later.
+  const deleteChat = () => act(async () => {
+    client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  return { ...mounted, deleteChat }
 }
 
 const drawerShown = container => /is-open/.test(container.querySelector('.project-nav-overlay').className)
 
-test('closing the last item a reload restored does not start a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, () => {
+test('losing the last item a reload restored does not start a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, async () => {
   let started = 0
-  const { container } = openRestored({ onStartChat: () => { started += 1 } })
-  click(button(container, 'Close Plan the launch'))
-  assert.equal(openGroup(container), null, 'nothing is left open')
-  assert.equal(started, 0, 'the project was already opened; closing its last item starts nothing')
+  const { container, deleteChat } = openRestored({ onStartChat: () => { started += 1 } })
+  await deleteChat()
+  assert.equal(container.querySelectorAll('.test-chat').length, 0, 'nothing is left open')
+  assert.equal(started, 0, 'the project was already opened; losing its last item starts nothing')
 }))
 
 test('a reload with the Files drawer in front comes back on the drawer, and Back steps out of Files', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: 'files', drawer: true }, saved => {
@@ -258,18 +302,18 @@ test('with two projects side by side, Ctrl+P opens only the focused one’s find
   assert.equal(finders(), 0, 'one Back returns to the workspace')
 })
 
-test('a reload after closing the last item from the drawer comes back on the empty drawer, without starting a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, saved => {
+test('a reload after the last item went from under the drawer comes back on the empty drawer, without starting a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, async saved => {
   let started = 0
   const onStartChat = () => { started += 1 }
-  const { container } = openRestored({ onStartChat })
-  click(button(container, 'Project menu'))
-  click(button(container, 'Close Plan the launch'))
-  assert.ok(drawerShown(container), 'closing from the drawer leaves the drawer open')
+  const { container, deleteChat } = openRestored({ onStartChat })
+  click(barBack(container))
+  await deleteChat()
+  assert.ok(drawerShown(container), 'the drawer stays open')
   assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true })
   unmountAll()
   const reloaded = openRestored({ onStartChat })
   assert.ok(drawerShown(reloaded.container), 'the reload shows the drawer again')
-  assert.equal(openGroup(reloaded.container), null, 'with nothing open')
+  assert.equal(reloaded.container.querySelectorAll('.test-chat').length, 0, 'with nothing open')
   assert.equal(started, 0, 'and starts no chat')
 }))
 
@@ -306,37 +350,29 @@ test('a focused project with nothing open starts one chat and shows it as its ow
   await act(async () => {})
   assert.equal(started, 1)
   assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['9'], 'the chat is the project’s item in front')
-  click(button(view.container, 'Project menu'))
-  click(button(view.container, 'Close New chat'))
-  await act(async () => {})
-  assert.equal(started, 1, 'closing it starts no other')
 })
 
-// Building the Open list reads every open file's title, drawer closed or not.
-test('a phone opened on a file shows it, and its drawer lists it under Open', () => {
+test('a phone opened on a file shows it, named in the bar', () => {
   const { container } = openOnPhone({ tab: 'file:notes/plan.md', key: 1 })
   assert.equal(drawerShown(container), false, 'the file is in front, the drawer closed')
-  click(button(container, 'Project menu'))
-  assert.match(openGroup(container).textContent, /plan\.md/)
-  assert.ok(button(container, 'Close plan.md'))
+  assert.equal(inFrontTitle(container), 'plan.md')
 })
 
 test('a reload with two same-named files restores them, each read with its folder', () => withSaved({ tabs: ['file:notes/plan.md', 'file:drafts/plan.md'], activeTab: 'file:drafts/plan.md', files: null, drawer: false }, () => {
   const { container } = openRestored()
   assert.equal(drawerShown(container), false, 'the file in front is shown, the drawer closed')
-  click(button(container, 'Project menu'))
-  assert.match(openGroup(container).textContent, /plan\.md · notes.*plan\.md · drafts/)
+  assert.equal(inFrontTitle(container), 'plan.md · drafts')
 }))
 
 // A link guest's own tab (SharedProjectWorkspace) has no shell around it and
 // so no history owner: the browser's Back there leaves the page, as before,
 // and the project's own buttons still step through it.
-test('without the shell’s history, a phone project still steps with its own buttons', () => {
+test('without the shell’s history, a phone project still steps with its own button', () => {
   const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })
-  click(button(container, 'Project menu'))
+  click(barBack(container))
   assert.ok(drawerShown(container))
-  click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
-  assert.equal(drawerShown(container), false, 'an Open row returns to the item')
+  click(artifactTile(container, 'Site'))
+  assert.equal(drawerShown(container), false, 'its icon returns to the item')
 })
 
 // The shell's side of a tab request (Shell.jsx): it holds the request until
@@ -366,19 +402,18 @@ function openInShell() {
   return { ...mounted, shell }
 }
 
-test('a chat the shell asked for and then closed stays closed when the project is reopened', () => withSaved({ tabs: ['file:notes.md'], activeTab: 'file:notes.md', files: null, drawer: false }, () => {
+test('a chat the shell asked for and then left stays behind when the project is reopened', () => withSaved({ tabs: ['file:notes.md'], activeTab: 'file:notes.md', files: null, drawer: false }, () => {
   const view = openInShell()
   act(() => view.shell.ask('chat:7'))
   assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'], 'the chat asked for is in front')
   assert.equal(view.shell.request, null, 'and the request is met')
-  click(button(view.container, 'Project menu'))
-  click(button(view.container, 'Close Plan the launch'))
+  click(barBack(view.container))
+  click(view.container.querySelector('.drawer__apps-card-open'))
   // The project's tab closes and opens again from All projects.
   act(() => view.shell.open(false))
   act(() => view.shell.open(true))
-  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), [], 'the closed chat does not come back')
-  click(button(view.container, 'Project menu'))
-  assert.ok(button(view.container, 'Close notes.md'), 'the saved file is still open')
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), [], 'the chat does not come back in front')
+  assert.equal(view.container.querySelectorAll('.project-artifacts').length, 1, 'the page it was left on does')
   // A new request is honored.
   act(() => view.shell.ask('chat:7'))
   assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'])
