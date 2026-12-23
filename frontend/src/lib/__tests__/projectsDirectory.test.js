@@ -23,14 +23,16 @@ function render(props = {}) {
     React.createElement(ProjectsDirectory, { projects: PROJECTS, templates: [], status: 'ready', ...props })))
 }
 
+// Each row's line, as text: a phone hides its type and "edited" by style alone.
+const summaries = markup => [...markup.matchAll(/<small>(.*?)<\/small>/g)].map(match => match[1].replace(/<[^>]+>/g, '')).join('\n')
 const names = markup => [...markup.matchAll(/projects-collection__title"><strong>([^<]+)</g)].map(match => match[1])
 
 test('pinned projects lead under Pinned and the rest follow by recent activity under Recent', () => {
   const markup = render()
   assert.deepEqual(names(markup), ['Charlie', 'alpha', 'Bravo'])
   assert.match(markup, /projects-directory__label">Pinned<[^]*Charlie[^]*projects-directory__label">Recent<[^]*alpha/)
-  assert.match(markup, />Website · 1 chat · edited [^<]+</)
-  assert.match(markup, />LaTeX document · 2 chats · edited [^<]+</)
+  assert.match(summaries(markup), /^Website · 1 chat · edited .+$/m)
+  assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
 })
 
 test('a saved Name sort orders the unpinned projects alphabetically under Other projects', () => {
@@ -40,7 +42,7 @@ test('a saved Name sort orders the unpinned projects alphabetically under Other 
   assert.match(markup, /projects-directory__label">Other projects</)
   globalThis.localStorage = { getItem: () => 'created', setItem() {} }
   assert.deepEqual(names(render()), ['Charlie', 'Bravo', 'alpha'])
-  assert.match(render(), />LaTeX document · 2 chats · created [^<]+</)
+  assert.match(summaries(render()), /^LaTeX document · 2 chats · created .+$/m)
 })
 
 test('a project shows Needs you when one of its chats waits for the owner, else Working while one runs', () => {

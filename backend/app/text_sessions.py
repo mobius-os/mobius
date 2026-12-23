@@ -33,8 +33,16 @@ Line breaks: editors hold lines joined by "\\n". A file using one other style
 ("\\r\\n" or "\\r") is held that way and written back in its own style; a file
 mixing styles is held exactly as it is (``to_session``).
 
-A checkpoint the write path refuses (a member's typing it will not take
-as it stands; its routes say why) leaves the session held (``_hold``): the
+A checkpoint too large for the write path (the typing, combined with what
+was added to the file directly since, would be larger than any version) leaves
+the file as it stands: the typing is kept as an edit that file replaced, and each person
+who typed it gets the usual note, from which it can be brought back
+(``edit_clashes.record_unwritten``). The session then ends, since the file is
+no longer one to edit together.
+
+A checkpoint the room members are given refuses
+(``project_member_storage``: a member's typing it will not take as it
+stands; its routes say why) leaves the session held (``_hold``): the
 typing stays stored and pending, never marked as written, and is tried again
 every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
 editing together; each keeps its own typing on top as an unsaved draft
@@ -66,7 +74,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app import line_merge, models, project_feed, project_versions, settled, workspace_files
+from app import line_merge, models, project_feed, project_versions, project_writes, settled, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
@@ -306,18 +314,21 @@ def _latest_change_id(project_id: str) -> int:
 
 def _load(project_id: str, root: Path, path: str) -> Session:
   """Build a session from the file, its last checkpoint and the changes
-  stored after it (what a restart left)."""
+  stored after it (what a restart left). Accepted typing not yet written
+  is rebuilt from its checkpoint even when the file has grown too large to
+  edit together since: its checkpoint then decides, so the typing always
+  reaches the write path (or the note of a refused checkpoint)."""
   # The change-log cursor comes before the read: a save landing after it is
   # then either already in the text read (its revision is the one loaded,
   # so _outside_changes skips it) or still ahead of the cursor for _tend.
   feed_cursor = _latest_change_id(project_id)
   target = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-  if not target.is_file() or target.stat().st_size > MAX_SESSION_BYTES:
+  if not target.is_file():
     raise SessionUnavailable("This file cannot be edited together.")
-  raw = target.read_bytes()
-  if not line_merge.is_text(raw):
+  raw = target.read_bytes() if target.stat().st_size <= MAX_SESSION_BYTES else None
+  if raw is not None and not line_merge.is_text(raw):
     raise SessionUnavailable("Only text files are edited together.")
-  disk_revision = project_versions.keep(project_id, raw)
+  disk_revision = project_versions.keep(project_id, raw) if raw is not None else None
   with SessionLocal() as db:
     checkpoint = db.get(models.TextSessionCheckpoint, (project_id, path))
     after = checkpoint.version if checkpoint is not None else 0
@@ -331,14 +342,22 @@ def _load(project_id: str, root: Path, path: str) -> Session:
     oldest = db.query(models.TextSessionUpdate.version).filter(
       models.TextSessionUpdate.project_id == project_id, models.TextSessionUpdate.path == path,
     ).order_by(models.TextSessionUpdate.version).limit(1).scalar()
-  if checkpoint is None:
-    (text, style), version, checkpoint_revision = to_session(raw.decode("utf-8")), 0, disk_revision
-  else:
-    base = project_versions.read(project_id, checkpoint.revision)
-    if base is not None and not line_merge.is_text(base):
-      raise SessionUnavailable("Only text files are edited together.")
-    text, style = to_session((base if base is not None else raw).decode("utf-8"))
-    version, checkpoint_revision = checkpoint.version, checkpoint.revision
+  base = project_versions.read(project_id, checkpoint.revision) if checkpoint is not None else None
+  if base is not None and not line_merge.is_text(base):
+    raise SessionUnavailable("Only text files are edited together.")
+  start = base if base is not None else raw
+  if start is None or (raw is None and not pending):
+    raise SessionUnavailable("This file cannot be edited together.")
+  text, style = to_session(start.decode("utf-8"))
+  version, checkpoint_revision = (checkpoint.version, checkpoint.revision) if checkpoint is not None else (0, disk_revision)
+  # A checkpoint whose text is not kept (a refused one names the file it
+  # left standing, too large to keep then) no longer says which text its
+  # version stands for. The session starts one version past it, with
+  # nothing to catch up from, so every editor gets the whole text again
+  # (``pull``'s reset) and none applies typing at a stale position.
+  forget_versions = checkpoint is not None and base is None and not pending
+  if forget_versions:
+    version += 1
   authors: dict = {}
   for row_version, changes, actor_key, display_name in pending:
     text = apply_changes(text, changes)
@@ -348,7 +367,7 @@ def _load(project_id: str, root: Path, path: str) -> Session:
   session = Session(
     project_id, root, path, text, version, checkpoint_revision,
     checkpoint.version if checkpoint is not None else 0,
-    log_from=(oldest - 1) if oldest is not None else version, line_break=style,
+    log_from=version if forget_versions or oldest is None else oldest - 1, line_break=style,
   )
   session.feed_cursor = feed_cursor
   if pending:
@@ -358,7 +377,7 @@ def _load(project_id: str, root: Path, path: str) -> Session:
     # Where this session starts, noted before any typing is stored, so a
     # restart always replays from a known text.
     _save_checkpoint(session)
-  elif checkpoint.revision != disk_revision:
+  elif raw is not None and checkpoint.revision != disk_revision:
     # Changed on disk while nobody had it open: a change like any other, so
     # an editor catching up from an older version is not misled.
     session.checkpoint_revision = disk_revision
@@ -539,6 +558,8 @@ async def push(session: Session, version: int, updates: list, actor_key: str, di
     if session.authors and actor_key not in session.authors \
         and time.monotonic() - session.last_change >= TURN_GAP_S:
       await _checkpoint(session)  # a new turn: the last one is credited to its typist
+      if session.closed:  # its checkpoint was too large: the session ended
+        raise SessionClosed()
       if session.held is not None:  # refused: nothing more is stored until it lands
         return PushResult(False, session.version, refused="held")
       if version != session.version:  # it took an outside change in
@@ -677,7 +698,11 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
     # checkpoint once there is room.
     _hold(session, exc.code, exc.message)
     return
-  if outcome.result in (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM):
+  if outcome.result == pm.REFUSED:
+    await asyncio.to_thread(_keep_refused, session, content)
+    _fail(session)
+    return
+  if outcome.result in (pm.BLOCKED, pm.NO_ROOM):
     return
   # Landed: released before anyone hears of the write, so an editor that
   # reads the file on hearing of it is told nothing is held any more.
@@ -703,6 +728,23 @@ async def _write_checkpoint(session: Session, *, saver: tuple[str, str] | None =
   if landed != session.text:
     await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
+
+
+def _keep_refused(session: Session, content: bytes) -> None:
+  """A refused checkpoint (see the module docstring): the file stands, the
+  typing is kept and its typists get the note, and only then is the typing
+  marked as written, so a crash in between notes it again rather than
+  losing it."""
+  from app import edit_clashes
+  edit_clashes.record_unwritten(
+    project_id=session.project_id, root=session.root, path=session.path,
+    base_revision=session.checkpoint_revision, content=content,
+    authors=[(key, name) for key, (name, _count) in session.authors.items()],
+  )
+  target = workspace_files.resolve_path(session.root, session.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+  session.checkpoint_revision = workspace_files.file_revision(target)
+  session.authors, session.dirty_since = {}, None
+  _save_checkpoint(session)
 
 
 def _hold(session: Session, code: str, message: str) -> None:

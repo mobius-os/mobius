@@ -195,7 +195,7 @@
 .chat__list {
   list-style: none;
   width: 100%;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Bottom padding clears the absolutely-positioned `.chat__foot`.
      Tracks the foot's measured height via the `--composer-h` CSS
@@ -242,7 +242,7 @@
   text-align: center;
   padding: 72px 24px 24px;
   gap: 12px;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Lift the empty-state cluster (logo + title + sub) ~5% above
      the visual centerline so it doesn't feel buried by the
@@ -723,7 +723,8 @@
 /* ── Bubble content ────────────────────────────────── */
 
 .chat__text {
-  font-size: 15px;
+  /* Settings → Customization "Large text" sets the scale (theme_custom.py). */
+  font-size: calc(15px * var(--m-chat-text-scale, 1));
   line-height: 1.7;
   word-break: break-word;
 }
@@ -735,7 +736,7 @@
 @media (min-width: 1024px) {
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
     --reading-leading: 1.625;
-    font-size: 16px;
+    font-size: calc(16px * var(--m-chat-text-scale, 1));
     line-height: var(--reading-leading);
     font-weight: 400;
   }
@@ -1105,7 +1106,7 @@
   gap: 8px;
   box-sizing: border-box;
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto 6px;
   padding: 4px 10px;
   font-size: 12px;
@@ -1153,8 +1154,8 @@
    assistant's output instead of shrinking to a narrow secondary column. */
 @media (min-width: 720px) {
   .chat__tools {
-    width: min(100%, 720px);
-    max-width: min(100%, 720px);
+    width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
+    max-width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   }
 }
 
@@ -1574,6 +1575,33 @@
   width: 14px;
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
+}
+
+/* Activity lines (Thinking, commands, Memory and the other work rows) are
+   secondary to the reply, so their labels sit a step below it. The 14px icon
+   column and the row's hit area stay put; the glyph is centred in that
+   column by the row, not by an offset. Reply text keeps its own size. */
+:is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+  --activity-glyph-size: 12px;
+  width: var(--activity-glyph-size);
+  height: var(--activity-glyph-size);
+  flex: none;
+}
+
+@media (min-width: 1024px) {
+  /* Give fine icon details another pixel on either side of the 12px lane.
+     The even glyph stays centred without shifting the labels. */
+  :where(html.mobius-desktop-density) .chat:is(:not(.chat-embed *), .chat-embed--project *)
+    :is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+    --activity-glyph-size: calc(100% + 2px);
+  }
+}
+
+.chat__tool-name,
+.chat__activity-label,
+.chat__activity-think-label {
+  font-size: 12px;
+  line-height: 1.5;
 }
 /* A running step keeps the muted glyph (no colour accent) and breathes, so
    live work is visible without a purple mark in the transcript. */
@@ -2218,7 +2246,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted); /* CONTRACT: calm prose voice — regular UI font, NOT --mono; identifiers live in the expanded ToolBlock */
-  font-size: 13px;
 }
 
 /* Liveness IS the label — a masked solid-text sweep (the sibling's chat-
@@ -2449,12 +2476,10 @@
     min-height: 36px;
     gap: 8px;
   }
-  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
-    position: relative;
-    top: 1px;
-  }
+  /* Activity labels sit one step below the 16px reply text, and their icons
+     are centred by the row (no nudge). */
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
-    font: 400 16px/1.5 var(--font);
+    font: 400 14px/1.5 var(--font);
   }
 }
 
@@ -2752,7 +2777,7 @@
 /* The form is a transparent shell. File chips render above the
    input row when present; the `+` button and pill share the row. */
 .chat__form {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -3015,7 +3040,7 @@
   background: none;
   border: none;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
-  font-size: 16px;    /* iOS Safari no-zoom threshold — keep at 16px */
+  font-size: calc(16px * var(--m-chat-text-scale, 1));    /* iOS Safari no-zoom threshold — never below 16px */
   font-weight: 400;
   line-height: 1.45;
   resize: none;
@@ -3133,7 +3158,7 @@
   opacity: 0;
 }
 
-/* ArrowUp keeps its established 24px SDK box, but its long straight edges read
+/* ArrowRight keeps its established 24px SDK box, but its long straight edges read
    optically light. Add a hairline around the existing path rather than
    enlarging the glyph. The idle microphone owns its lighter 22px treatment in
    ComposerMicIcon. */
@@ -3168,17 +3193,28 @@
 }
 
 .chat__send {
-  background: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  /* A compact 30px violet disc inside the unchanged 40px touch target: the
+     transparent border takes the difference and the fill stops at it. */
+  border-width: 5px;
+  padding: 0;
+  background-clip: padding-box;
+  background-color: var(--accent); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
-  background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
+  background-color: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
-  background: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
+  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
   cursor: not-allowed;
+}
+
+/* Forced colours draw a transparent border as a system-colour ring; keep it
+   the original hairline rather than a 5px band. */
+@media (forced-colors: active) {
+  .chat__send { border-width: 1px; }
 }
 
 /* Stop button — keep the 40px touch target, but remove the visible circular
@@ -3234,7 +3270,7 @@
    the whole conversation rather than the queued tray. Its parent stack owns
    the absolute position; this lane only orders nearby floating controls. */
 .chat__offscreen-nudges {
-  width: min(100%, 720px);
+  width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   margin: 0 auto;
   pointer-events: none;
 }
@@ -3406,8 +3442,11 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 90%, transparent);
+  /* The marker role (index.css): 3:1 against its ring on a light page too. */
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The status-dot ring, mixed into the surface: it sits over the + glyph. */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface));
   pointer-events: none;
 }
 
@@ -3528,7 +3567,7 @@
 }
 
 /* Generic popover row — used by the Files or photos entry. Same
-   geometry as `.csp-row` in ui/AgentModelList.css so the two sections
+   geometry as the model rows (ui/ModelOption.css) so the two sections
    align visually. */
 .composer-popover__row {
   display: flex;
@@ -4319,7 +4358,7 @@
    transform/opacity ONLY — the foot's ResizeObserver publishes --composer-h off
    its height, so a height animation would fight the composer clearance. */
 .chat__progress-rail {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-wrap: wrap;
@@ -4548,7 +4587,7 @@
 /* Composer draft echo of the goal visual — same frosted card as the rail, shown
    while a `/goal ` draft is still being typed so the goal stays visible. */
 .chat__goal-draft {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   align-items: center;
@@ -4591,7 +4630,7 @@
 
 /* Waiting uses the same bordered surface as the Goal panel. */
 .chat__waits {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-direction: column;
@@ -5258,7 +5297,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   /* Same column as the composer/rail/CTA (720px) — the tray previously sat
      48px wider than the pill it feeds (owner catch, 2026-07-17). */
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
@@ -5748,7 +5787,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   flex-direction: column;
   gap: var(--chat-foot-card-gap);
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   transform: translateY(var(--foot-hide));
 }

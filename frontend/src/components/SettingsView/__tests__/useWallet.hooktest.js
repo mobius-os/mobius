@@ -49,11 +49,12 @@ function stubServer() {
     server.calls.push({ path, body, signal: init.signal })
     if (path === '/identity/credits') {
       if (server.holdSummary) await server.holdSummary
+      if (server.summaryDown) return json({ detail: 'unavailable' }, 503)
       return json({ mode: 'customer', pairing: server.pairing, balance: { available: '1.00' },
         ...(server.earnings ? { earnings: server.earnings } : {}) })
     }
-    if (path === '/identity/credits/v2/payouts/withdraw' || path === '/identity/credits/v2/payouts/convert') {
-      return json(server.payout || { status: 'done', amount: '8.00' })
+    if (/^\/identity\/credits\/(v2\/payouts\/convert|payouts\/quote|payouts\/w-1\/(quote|confirm|cancel))$/.test(path)) {
+      return json(server.payout || { status: 'done', amount: '8.00' }, server.payoutStatus || 200)
     }
     if (path.startsWith('/identity/credits/transactions')) return json({ transactions: [] })
     if (path === '/identity/credits/purchase-terms') {
@@ -381,14 +382,14 @@ test('reconnecting_a_refused_key_shows_the_wallet_again', async () => {
 
 // Earnings: withdrawing, checking a withdrawal, and the history around them.
 const PENDING = {
-  withdrawable_micro: 0, destination: '…ab12', withdraw_available: true,
+  withdrawable_micro: 0, destination: '…ab12', withdraw_available: false,
   withdrawal_unresolved: true, withdrawal_status: 'pending',
 }
 const READY = {
   withdrawable_micro: 5_000_000, destination: '…ab12', destination_ref: 'account-a', withdraw_available: true,
   withdrawal_unresolved: false, withdrawal_status: null,
 }
-const payoutCalls = server => server.calls.filter(c => /\/(withdraw|convert)$/.test(c.path))
+const payoutCalls = server => server.calls.filter(c => /\/(quote|confirm|cancel|convert)$/.test(c.path))
 
 test('checking_a_withdrawal_that_settled_meanwhile_only_reads_and_never_withdraws_again', async () => {
   const server = stubServer()
@@ -406,30 +407,35 @@ test('checking_a_withdrawal_that_settled_meanwhile_only_reads_and_never_withdraw
   assert.equal(result.current.earningsBusy, '')
 })
 
-test('a_withdrawal_sends_the_pairing_amount_and_account_the_owner_confirmed', async () => {
+test('each_step_sends_only_the_terms_the_owner_was_shown', async () => {
   const server = stubServer()
   server.earnings = READY
   const { result } = renderHook(useWallet, { active: true })
   await tick()
-  await result.current.withdraw({ action: 'withdraw', pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
+  const shown = { action: 'withdraw', pairing: 'p-old', extra: true }
+  await result.current.quoteWithdrawal({ ...shown, amount_minor: 500, destination_ref: 'account-a' })
+  await result.current.confirmWithdrawal({ ...shown, payout_id: 'w-1', quote_version: 3 })
+  await result.current.cancelWithdrawal({ ...shown, payout_id: 'w-1' })
   await result.current.keepAsCredits({ action: 'convert', pairing: 'p-old', amount_micro: 5_004_000 })
-  const [withdraw, convert] = payoutCalls(server)
-  assert.equal(withdraw.path, '/identity/credits/v2/payouts/withdraw')
-  assert.equal(convert.path, '/identity/credits/v2/payouts/convert')
-  assert.deepEqual(withdraw.body, { pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
-  assert.deepEqual(convert.body, { pairing: 'p-old', amount_micro: 5_004_000 })
+  assert.deepEqual(payoutCalls(server).map(({ path, body }) => [path, body]), [
+    ['/identity/credits/payouts/quote', { pairing: 'p-old', amount_minor: 500, destination_ref: 'account-a' }],
+    ['/identity/credits/payouts/w-1/confirm', { pairing: 'p-old', quote_version: 3 }],
+    ['/identity/credits/payouts/w-1/cancel', { pairing: 'p-old' }],
+    ['/identity/credits/v2/payouts/convert', { pairing: 'p-old', amount_micro: 5_004_000 }],
+  ])
 })
 
 test('a_fresh_wallet_read_replaces_what_was_said_about_a_pending_withdrawal', async () => {
   const server = stubServer()
   server.earnings = READY
-  server.payout = { status: 'pending', amount: '5.00' }
+  server.payout = { status: 'pending', quote: null }
   const { result } = renderHook(useWallet, { active: true })
   await tick()
   // The read right after the withdrawal finds it already settled.
   let release
   server.holdSummary = new Promise(resolve => { release = resolve })
-  const withdrawal = result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
+  const terms = { pairing: 'p-old', payout_id: 'w-1', quote_version: 1 }
+  const withdrawal = result.current.confirmWithdrawal(terms)
   await tick()
   assert.match(result.current.earningsNotice, /check again/)
   release()
@@ -437,8 +443,111 @@ test('a_fresh_wallet_read_replaces_what_was_said_about_a_pending_withdrawal', as
   assert.equal(result.current.earningsNotice, null)
 
   // A settled outcome is not provisional and stays.
-  server.payout = { status: 'done', amount: '5.00' }
-  await result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
+  server.payout = { status: 'sent', receive_amount_minor: 34_123, receive_currency: 'bam', quote: null }
+  await result.current.confirmWithdrawal(terms)
   await tick()
-  assert.match(result.current.earningsNotice, /5 is on its way to your Stripe account\./)
+  assert.equal(result.current.earningsNotice, '341.23 BAM is on its way to your bank.')
+})
+
+const withdrawable = { withdrawable_micro: 200_000_000, destination_ref: 'account-a', withdrawal_unresolved: false }
+const quoted = { ...withdrawable, quote: { payout_id: 'w-1', quote_version: 1 } }
+const askQuote = wallet => wallet.quoteWithdrawal({ pairing: 'p-old', amount_minor: 17_000, destination_ref: 'account-a' })
+
+test('a_quote_stays_reachable_when_the_wallet_cannot_be_read_after_it', async () => {
+  for (const answer of [{ payout_id: 'w-1', quote_version: 1 }, null]) {
+    const server = stubServer()
+    server.earnings = withdrawable
+    server.payout = answer || { detail: 'gateway' }
+    server.payoutStatus = answer ? 200 : 502 // Unanswered: it may have been made.
+    const { result } = renderHook(useWallet, { active: true })
+    await tick()
+
+    server.summaryDown = true
+    await askQuote(result.current)
+    await tick()
+    assert.equal(result.current.summary.earnings, undefined)
+    assert.equal(result.current.summary.retryWithdrawal, true)
+
+    // Checking only reads, and finds the quote again.
+    server.summaryDown = false
+    server.earnings = quoted
+    const posts = server.calls.filter(c => c.body).length
+    await result.current.checkWithdrawal()
+    await tick()
+    assert.equal(result.current.summary.earnings.quote.payout_id, 'w-1')
+    assert.equal(result.current.summary.retryWithdrawal, false)
+    assert.equal(server.calls.filter(c => c.body).length, posts)
+  }
+})
+
+test('a_shown_quote_stays_reachable_when_a_later_read_fails_but_not_for_another_wallet', async () => {
+  const server = stubServer()
+  server.earnings = quoted
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, true)
+
+  server.summaryDown = false
+  server.earnings = null
+  server.pairWith('p-new', USD)
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, false)
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.retryWithdrawal, false)
+})
+
+test('a_reservation_whose_fee_never_loaded_stays_reachable_when_a_later_read_fails', async () => {
+  const server = stubServer()
+  server.earnings = { ...withdrawable, quote: null, withdrawal_status: 'quoted' }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  server.summaryDown = true
+  window.dispatchEvent(new Event('focus'))
+  await tick()
+  assert.equal(result.current.summary.earnings, undefined)
+  assert.equal(result.current.summary.retryWithdrawal, true)
+})
+
+test('loading_a_fee_again_names_its_withdrawal_and_says_when_it_ended_elsewhere', async () => {
+  const server = stubServer()
+  server.earnings = { ...withdrawable, quote: null, withdrawal_status: 'quoted' }
+  server.payout = { id: 'w-1', status: 'quoted', quote: { payout_id: 'w-1', quote_version: 1 } }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  await result.current.retryQuote({ pairing: 'p-old', payout_id: 'w-1' })
+  await tick()
+  assert.deepEqual(payoutCalls(server).map(({ path, body }) => [path, body]), [
+    ['/identity/credits/payouts/w-1/quote', { pairing: 'p-old' }]])
+  assert.equal(result.current.earningsNotice, null)
+
+  server.payout = { id: 'w-1', status: 'canceled', quote: null }
+  await result.current.retryQuote({ pairing: 'p-old', payout_id: 'w-1' })
+  await tick()
+  assert.equal(result.current.earningsNotice, 'This withdrawal was not sent. The money is back in your earnings.')
+})
+
+test('a_refused_quote_keeps_the_services_reason_after_the_wallet_is_read_again', async () => {
+  const server = stubServer()
+  server.earnings = withdrawable
+  server.payoutStatus = 503
+  server.payout = { detail: { code: 'withdrawal_refused',
+    message: 'Withdrawals are unavailable right now; your earnings were returned.' } }
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  await askQuote(result.current)
+  await tick()
+  assert.match(result.current.earningsRefusal, /your earnings were returned/)
+  assert.equal(result.current.earningsNotice, null)
+
+  // A failure that names nothing stays unknown, and the read replaces it.
+  server.payout = { detail: 'Service unavailable' }
+  await askQuote(result.current)
+  await tick()
+  assert.equal(result.current.earningsRefusal, null)
 })

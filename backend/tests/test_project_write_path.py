@@ -15,6 +15,8 @@ import errno
 import hashlib
 import json
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +28,10 @@ from app import models, project_member_storage, project_mutations as pm, project
 
 def _rev(text: str) -> str:
   return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _rev_bytes(content: bytes) -> str:
+  return hashlib.sha256(content).hexdigest()
 
 
 def _project(client, auth, name="Shared"):
@@ -235,20 +241,785 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
   assert project_versions.read(project_id, _rev("doomed\n")) == b"doomed\n"
 
 
-def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
-  """A folder delete keeps nothing: kept versions serve combining and
-  rollback of files that still exist, and copying a dependency tree would hold
-  the project's lock and spend disk on a delete."""
+def test_deleting_a_folder_keeps_every_file_in_it_and_records_each_removal(client, auth, db):
+  """A folder delete is a changeset of file deletes: each file (including
+  ones written directly, never through a route) is kept and named by its
+  ``path_deleted`` row, so the version store holds it like a single delete.
+  Only a reinstalled dependency tree is removed without keeping a copy."""
   project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "pages").mkdir(parents=True)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
   (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "pages" / "about.md").write_text("written directly\n")
   (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 200, response.text
   assert not (root / "web").exists()
-  [*_, last] = _rows(db, project_id)
-  assert (last.kind, last.path) == ("path_deleted", "web")
+  rows = _rows(db, project_id)
+  deleted = {row.path: row.base_revision for row in rows if row.kind == "path_deleted"}
+  assert deleted["web/index.html"] == _rev("<p>hi</p>\n")
+  assert deleted["web/pages/about.md"] == _rev("written directly\n")
+  assert "web" in deleted and (rows[-1].kind, rows[-1].path) == ("path_deleted", "web")
+  assert project_versions.read(project_id, _rev("<p>hi</p>\n")) == b"<p>hi</p>\n"
+  assert project_versions.read(project_id, _rev("written directly\n")) == b"written directly\n"
   assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
+
+
+def test_a_folder_delete_runs_off_the_event_loop(client, auth, db, monkeypatch):
+  import asyncio
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  on_loop = []
+  real = pm.remove_folder
+
+  def spy(**kwargs):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "remove_folder", spy)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 200, response.text
+  assert on_loop == [False]
+
+
+def test_a_member_folder_delete_keeps_a_file_too_large_for_a_version_whole(client, auth, db, monkeypatch):
+  """A file too large for a version goes with its folder, kept whole as a
+  backup its change row names, so nothing a member deletes is lost."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+  assert _original(db, project_id, "media/clip.bin").read_bytes() == b"x" * 64
+
+
+def test_a_member_folder_delete_leaves_a_file_there_is_no_room_to_keep_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["media/clip.bin"], 1)
+  assert not (root / "media" / "notes.md").exists()
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert _originals_kept(project_id) == []
+
+
+def test_the_owner_may_delete_a_folder_holding_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+
+
+def test_a_save_that_would_combine_into_more_than_a_version_is_refused_and_changes_nothing(
+  client, auth, db, monkeypatch,
+):
+  """Combined with what was added to the file since, a save larger than any
+  version is refused, as content that large alone is, rather than failing
+  to keep what it would write."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\ntwo\n")
+  grown = b"one\ntwo\n" + b"x" * 64 + b"\n"
+  (root / "notes.txt").write_bytes(grown)  # added to directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"one\nTWO\n", base_revision=_rev("one\ntwo\n"),
+  ))
+  assert outcome.result == pm.REFUSED
+  assert (root / "notes.txt").read_bytes() == grown
+
+
+def test_a_member_may_delete_or_replace_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "clip.bin").write_bytes(b"x" * 64)
+  (root / "other.bin").write_bytes(b"z" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  replaced = client.put(
+    f"/api/projects/{project_id}/file?path=clip.bin", headers=mo,
+    json={"content": "y", "expected_revision": hashlib.sha256(b"x" * 64).hexdigest()},
+  )
+  assert replaced.status_code == 200, replaced.text
+  deleted = client.delete(f"/api/projects/{project_id}/file?path=other.bin", headers=mo)
+  assert deleted.status_code == 200, deleted.text
+  assert (root / "clip.bin").read_bytes() == b"y" and not (root / "other.bin").exists()
+  assert _original(db, project_id, "clip.bin").read_bytes() == b"x" * 64
+  assert _original(db, project_id, "other.bin").read_bytes() == b"z" * 64
+
+
+def test_a_member_brings_back_an_edit_over_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
+  from app import edit_clashes
+  project_id, mo, root = _shared_file(client, auth, db, "colour = red\n")
+  _save(client, mo, project_id, "notes.txt", "colour = green\n", _rev("colour = red\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"colour = blue\n", base_revision=_rev("colour = red\n"),
+  ))
+  assert outcome.result == pm.CLASH
+  clash = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  clash.state = edit_clashes.REPLACED
+  db.commit()
+  (root / "notes.txt").write_bytes(b"x" * 64)  # since grown past a version, directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert response.status_code == 200, response.text
+  assert (root / "notes.txt").read_bytes() == b"colour = green\n"
+  assert _original(db, project_id, "notes.txt").read_bytes() == b"x" * 64
+
+
+def test_a_write_whose_file_grew_past_a_version_after_the_decision_changes_nothing_and_keeps_no_backup(
+  client, auth, db, monkeypatch,
+):
+  """A write lands only over the version its decision saw: a file grown
+  past what a version holds in between (only a direct write can) stops it
+  before anything changes, and the whole copy kept of it is dropped."""
+  project_id, mo, root = _shared_file(client, auth, db, "small\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = project_writes.land_many
+
+  def grow_then_land(writes, *args, **kwargs):
+    (root / "notes.txt").write_bytes(b"x" * 64)
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", grow_then_land)
+  requests = (
+    lambda: client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo),
+    lambda: client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+                       json={"content": "mine\n", "expected_revision": _rev("small\n")}),
+  )
+  for send in requests:
+    (root / "notes.txt").write_text("small\n")
+    response = send()
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "changed_meanwhile"
+    assert (root / "notes.txt").read_bytes() == b"x" * 64
+    assert _originals_kept(project_id) == []
+
+
+def test_a_failed_owner_delete_puts_back_a_file_too_large_to_keep_with_its_mode(client, auth, db, monkeypatch):
+  """A file too large to keep has no version to put back from, so it is set
+  aside until the changeset settles; every file put back keeps its mode."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  (root / "media" / "run.sh").write_text("echo hi\n")
+  (root / "media" / "run.sh").chmod(0o755)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert (root / "media" / "run.sh").read_text() == "echo hi\n"
+  assert (root / "media" / "run.sh").stat().st_mode & 0o777 == 0o755
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
+def _replace_directly(path: Path, content: bytes, mode: int = 0o644) -> None:
+  """A direct write (an editor or a terminal): a new file renamed into place."""
+  temp = path.with_name(f".{path.name}.direct")
+  temp.write_bytes(content)
+  temp.chmod(mode)
+  os.replace(temp, path)
+
+
+def _edit_in_place(path: Path, content: bytes) -> None:
+  """A direct write into the file itself: the same file (device and inode),
+  new bytes."""
+  with open(path, "r+b") as handle:
+    handle.truncate(0)
+    handle.write(content)
+
+
+@pytest.mark.parametrize("edit", ["replaced", "in_place"])
+@pytest.mark.parametrize("oversized", [True, False])
+def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_keeps_it(
+  client, auth, db, monkeypatch, oversized, edit,
+):
+  """Undo puts back the original only where the file it wrote still
+  stands, unchanged: the same file with the bytes it wrote. A later direct
+  edit there, a new file renamed into place or the same file written in
+  place, stays, and then the original cannot go back: the changeset fails as
+  ``RollbackIncomplete`` and the original is kept (a file too large for a
+  version, among the large originals; else in the store), never
+  discarded."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  original = b"x" * 64 if oversized else b"the original\n"
+  (root / "clip.bin").write_bytes(original)
+  if oversized:
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def edit_directly_and_fail(*_args, **_kwargs):
+    if edit == "replaced":
+      _replace_directly(root / "clip.bin", b"a later edit\n")
+    else:
+      _edit_in_place(root / "clip.bin", b"a later edit\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", edit_directly_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
+    _apply(db, project_id, pm.Change(path="clip.bin", content=b"the save\n", base_revision=_rev_bytes(original)))
+  assert failed.value.paths == ["clip.bin"]
+  assert (root / "clip.bin").read_bytes() == b"a later edit\n"
+  if oversized:
+    kept = [folder / project_versions.ORIGINAL_NAME for folder in _originals_kept(project_id)]
+    assert [path.read_bytes() for path in kept] == [original]
+  else:
+    assert project_versions.read(project_id, _rev_bytes(original)) == original
+
+
+def test_a_failed_move_leaves_a_distinct_file_with_the_same_bytes_at_its_destination(client, auth, db, monkeypatch):
+  """What undo takes back is the very file the attempt wrote, not any file
+  with the same bytes: another one put at the destination since, here with
+  other permissions, stays."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "a.md").write_text("same\n")
+
+  def copy_directly_and_fail(*_args, **_kwargs):
+    _replace_directly(root / "b.md", b"same\n", mode=0o755)
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", copy_directly_and_fail)
+  with pytest.raises(RuntimeError, match="recording failed"):
+    _apply(db, project_id, pm.Change(path="b.md", content=b"same\n", base_revision=_rev("same\n"), from_path="a.md"))
+  assert (root / "a.md").read_text() == "same\n"
+  assert (root / "b.md").read_text() == "same\n"
+  assert (root / "b.md").stat().st_mode & 0o777 == 0o755
+
+
+def test_a_member_may_not_delete_a_folder_of_more_files_than_the_log_can_name(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db)
+  for name in ("a.md", "b.md", "c.md"):
+    (root / "notes" / name).parent.mkdir(exist_ok=True)
+    (root / "notes" / name).write_text(f"{name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "too_many_to_keep"
+  assert sorted(p.name for p in (root / "notes").iterdir()) == ["a.md", "b.md", "c.md"]
+  assert len(_rows(db, project_id)) == before
+  # The owner's delete of the same folder keeps a copy of each.
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes", headers=auth).status_code == 200
+  assert not (root / "notes").exists()
+  assert project_versions.read(project_id, _rev("c.md\n")) == b"c.md\n"
+
+
+def test_a_folder_delete_keeps_a_file_named_like_a_dependency_folder(client, auth, db):
+  """The dependency exception is for folders: a regular file called
+  ``node_modules`` or ``venv`` is kept and recorded like any other."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "docs").mkdir()
+  (root / "docs" / "venv").write_text("how to set up a venv\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=docs", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "docs").exists()
+  deleted = {row.path: row.base_revision for row in _rows(db, project_id) if row.kind == "path_deleted"}
+  assert deleted["docs/venv"] == _rev("how to set up a venv\n")
+  assert project_versions.read(project_id, _rev("how to set up a venv\n")) == b"how to set up a venv\n"
+
+
+def test_a_file_added_while_a_folder_is_deleted_stays_and_the_answer_says_so(client, auth, db, monkeypatch):
+  """Only what the scan sorted is removed: a file that appears after it
+  (only a direct write can) stays with its folder, and the answer names it
+  instead of reporting the folder deleted."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm.apply_changes
+
+  def apply_then_add(**kwargs):
+    landed = real(**kwargs)
+    (root / "web" / "new.md").write_text("written meanwhile\n")
+    return landed
+
+  monkeypatch.setattr(pm, "apply_changes", apply_then_add)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/new.md"], 1)
+  assert "web/new.md" in detail["message"]
+  assert (root / "web" / "new.md").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
+  """A direct write to ``target`` right after the write path kept its copy
+  (and before it removes it): what an agent or the terminal can do, since
+  neither takes the project's locks."""
+  real = project_versions.keep_file
+  done = []
+
+  def keep_then_edit(project_id, path):
+    kept = real(project_id, path)
+    if path == target and not done:
+      done.append(True)
+      target.write_text(text)
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_edit)
+
+
+def test_a_folder_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  """What a delete removes is the version it kept: an edit landing in
+  between stays, untouched, with its folder, and the answer says so."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "notes.md").write_text("first\n")
+  _edit_once_after_keeping(monkeypatch, root / "web" / "notes.md", "edited meanwhile\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/notes.md"], 1)
+  assert (root / "web" / "notes.md").read_text() == "edited meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  assert [row.path for row in _rows(db, project_id) if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+def test_a_file_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  _edit_once_after_keeping(monkeypatch, root / "notes.txt", "edited meanwhile\n")
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_scan_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  """A file changed after the scan, here grown past a version, is left out
+  and stays; the other files and the dependency folders go."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "clip.txt").write_text("small\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = pm.apply_changes
+
+  def grow_then_apply(**kwargs):
+    (root / "web" / "clip.txt").write_bytes(b"x" * 64)  # after the scan, before the decision
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "apply_changes", grow_then_apply)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
+
+
+def _attempt_files(project_id) -> list[Path]:
+  """What write attempts left in their folders beside the store."""
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  return [path for path in aside.rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("newcomer", ["folder", "file"])
+def test_a_failed_delete_never_puts_an_original_back_over_what_took_its_place(
+  client, auth, db, monkeypatch, caplog, newcomer,
+):
+  """When a changeset fails and something took a removed file's place
+  meanwhile (a folder, or a file written directly), rollback leaves that
+  newcomer as it is. The original is not thrown away either: it stays in
+  the attempt's folder, named in the log, until the store's sweep removes
+  it after the grace, and the failure says the rollback was incomplete."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    if newcomer == "folder":
+      (root / "media" / "clip.bin").mkdir()
+    else:
+      (root / "media" / "clip.bin").write_text("written meanwhile\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  assert failed.value.paths == ["media/clip.bin"]
+  if newcomer == "file":
+    assert (root / "media" / "clip.bin").read_text() == "written meanwhile\n"
+  else:
+    assert (root / "media" / "clip.bin").is_dir()
+  [kept] = _attempt_files(project_id)
+  assert kept.read_bytes() == b"x" * 64
+  assert str(kept.parent) in caplog.text
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64
+  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
+  assert not kept.exists()
+
+
+def test_a_folder_delete_whose_rollback_is_incomplete_is_not_started_again(client, auth, db, monkeypatch):
+  """A changeset that met an edit while landing is normally started again;
+  one that could not be wholly put back is reported as it is instead, with
+  what took the original's place left standing."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "a.md").write_text("a\n")
+  (root / "web" / "b.md").write_text("b\n")
+  real_take = project_versions.Attempt.take
+  taken = []
+
+  # Whichever file the scan found first: the folder's order is the file
+  # system's.
+  def take_then_interfere(self, path):
+    slot = real_take(self, path)
+    taken.append(path.name)
+    if len(taken) == 1:
+      path.write_text(f"{path.stem} written meanwhile\n")  # takes the removed file's name
+      other = root / "web" / ({"a.md", "b.md"} - {path.name}).pop()
+      other.write_text(f"{other.stem} edited meanwhile\n")  # and the next removal is stale
+    return slot
+
+  monkeypatch.setattr(project_versions.Attempt, "take", take_then_interfere)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  first, second = taken[0].removesuffix(".md"), taken[1].removesuffix(".md")
+  assert (response.json()["detail"]["code"], response.json()["detail"]["paths"]) == ("rollback_incomplete", [f"web/{first}.md"])
+  assert sorted(taken) == ["a.md", "b.md"]  # one attempt only
+  assert (root / "web" / f"{first}.md").read_text() == f"{first} written meanwhile\n"
+  assert (root / "web" / f"{second}.md").read_text() == f"{second} edited meanwhile\n"
+  assert [path.read_text() for path in _attempt_files(project_id)] == [f"{first}\n"]
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_folder_delete_whose_put_back_fails_reports_the_file_and_is_not_started_again(
+  client, auth, db, monkeypatch,
+):
+  """A file edited after its folder delete kept it, then taken: the changeset
+  stops as changed meanwhile. When that newer file cannot go back (an I/O
+  error), the delete is not started again over the missing file: it answers
+  as incomplete, names the file, removes nothing else, and the newer bytes
+  stay kept."""
+  import errno
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "only.md").write_text("first\n")
+  real_take = project_versions.Attempt.take
+  taken = []
+
+  def edit_then_take(self, path):
+    path.write_text("newer\n")  # edited after it was kept, before it is taken
+    taken.append(path.name)
+    return real_take(self, path)
+
+  def put_back_fails(self, slot, path):
+    raise OSError(errno.EIO, "Input/output error")
+
+  monkeypatch.setattr(project_versions.Attempt, "take", edit_then_take)
+  monkeypatch.setattr(project_versions.Attempt, "put_back", put_back_fails)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["paths"]) == ("rollback_incomplete", ["web/only.md"])
+  assert "could not be put back" in detail["message"]
+  assert taken == ["only.md"]  # one attempt only
+  assert (root / "web").is_dir()  # the folder was not removed after it
+  assert len(_rows(db, project_id)) == before
+  assert [path.read_text() for path in _attempt_files(project_id)] == ["newer\n"]
+
+
+def test_a_later_attempt_never_discards_what_an_earlier_one_could_not_put_back(client, auth, db, monkeypatch):
+  """Each attempt has its own folder, even when a request is retried with
+  the same changeset id: a later attempt that succeeds cleans up only what
+  it took, never the original an earlier attempt still holds."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "old.md").write_text("only copy\n")
+  (root / "other.md").write_text("other\n")
+  real_record = project_writes._record
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "old.md").mkdir()
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key="owner", display_name="Owner", txn_id="one-request",
+      changes=[pm.Change(path="old.md", content=None, base_revision=_rev("only copy\n"))],
+    )
+  monkeypatch.setattr(project_writes, "_record", real_record)
+  pm.apply_changes(
+    project_id=project_id, root=root, actor_key="owner", display_name="Owner", txn_id="one-request",
+    changes=[pm.Change(path="other.md", content=None, base_revision=_rev("other\n"))],
+  )
+  assert not (root / "other.md").exists()
+  assert [path.read_text() for path in _attempt_files(project_id)] == ["only copy\n"]
+
+
+def test_a_delete_never_removes_a_newer_file_than_the_one_it_decided_on(client, auth, db, monkeypatch):
+  """The version a removal was decided on travels to the write: a file
+  edited between the decision and the write (only a direct write can) is
+  neither kept-and-removed nor recorded; it stays as it is."""
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_writes.land_many
+
+  def edit_then_land(writes, *args, **kwargs):
+    (root / "notes.txt").write_text("edited meanwhile\n")
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", edit_then_land)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_delete_never_removes_a_folder_put_in_place_of_the_file_it_decided_on(client, auth, db, monkeypatch):
+  """A removal acts only on the regular file it was decided on: a folder
+  put at that path after its copy was kept goes back untouched, with
+  everything in it, and nothing is recorded."""
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_versions.keep_file
+
+  def keep_then_swap(project, path):
+    kept = real(project, path)
+    if path == root / "notes.txt" and path.is_file():
+      path.unlink()
+      path.mkdir()
+      (path / "inside.md").write_text("not a copy anywhere\n")
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_swap)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt" / "inside.md").read_text() == "not a copy anywhere\n"
+  assert len(_rows(db, project_id)) == before
+  assert _attempt_files(project_id) == []
+
+
+def test_a_failed_move_never_removes_a_file_it_did_not_write_at_its_new_name(client, auth, db, monkeypatch):
+  """Rollback undoes only what landed: a move stopped at its old path
+  (edited meanwhile) never wrote its new name, so a file written there
+  directly in between stays."""
+  project_id, _mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_versions.keep_file
+
+  def keep_then_interfere(project, path):
+    kept = real(project, path)
+    if path == root / "notes.txt" and not (root / "renamed.txt").exists():
+      (root / "renamed.txt").write_text("written directly\n")
+      path.write_text("edited meanwhile\n")
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_interfere)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key="owner", display_name="Owner",
+      changes=[pm.Change(path="renamed.txt", content=b"first\n", base_revision=_rev("first\n"),
+                         from_path="notes.txt")],
+    )
+  assert (root / "renamed.txt").read_text() == "written directly\n"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+
+
+def test_a_folder_delete_never_removes_a_file_put_in_place_of_a_dependency_folder(client, auth, db, monkeypatch):
+  """A dependency folder is removed without copies only while it is the
+  folder the scan found: a file put at its path since stays, and the
+  answer says the folder was only partly deleted."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm._remove_files
+
+  def remove_then_swap(*args, **kwargs):
+    removed = real(*args, **kwargs)
+    shutil.rmtree(root / "web" / "node_modules")
+    (root / "web" / "node_modules").write_text("written meanwhile\n")
+    return removed
+
+  monkeypatch.setattr(pm, "_remove_files", remove_then_swap)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])
+  assert (root / "web" / "node_modules").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_selected_dependency_folder_a_file_took_the_place_of_before_the_scan_stays(
+  client, auth, db, monkeypatch, selected,
+):
+  """Between the route's check that the path is a folder and the scan, a
+  file takes the selected dependency folder's place: the scan sees a file,
+  not the folder approved for removal, and leaves it, reporting it."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  real = pm._scan_folder
+
+  def swap_then_scan(scan_root, folder):
+    shutil.rmtree(folder)
+    folder.write_text("written meanwhile\n")
+    return real(scan_root, folder)
+
+  monkeypatch.setattr(pm, "_scan_folder", swap_then_scan)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=auth)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", [selected])
+  assert (root / selected).read_text() == "written meanwhile\n"
+
+
+def test_a_listed_dependency_folder_a_file_took_the_place_of_before_its_look_stays(client, auth, db, monkeypatch):
+  """A dependency folder inside the deleted folder, listed as a folder, is a
+  file by the time the scan looks at it: it stays, untouched and reported,
+  while the rest of the folder goes."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real_walk = os.walk
+  swapped = []
+
+  def walk_then_swap(top, *args, **kwargs):
+    for at, dirs, files in real_walk(top, *args, **kwargs):
+      if Path(at) == root / "web" and "node_modules" in dirs and not swapped:
+        shutil.rmtree(root / "web" / "node_modules")
+        (root / "web" / "node_modules").write_text("written meanwhile\n")
+        swapped.append(True)
+      yield at, dirs, files
+
+  monkeypatch.setattr(pm.os, "walk", walk_then_swap)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert swapped
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])
+  assert (root / "web" / "node_modules").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+
+
+@pytest.mark.parametrize("failure", ["raises", "path_taken"])
+def test_a_file_put_in_place_of_a_dependency_folder_that_cannot_go_back_is_kept_and_named(
+  client, auth, db, monkeypatch, failure,
+):
+  """A file put at a dependency folder's path after the scan is taken by the
+  delete, and must go back. When it cannot (the move fails, or something
+  took the path again), it is never discarded with the dependency folders
+  the delete was approved to remove: it stays on the server, the answer
+  names it, and the removals that landed are still reported."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / ".venv").mkdir(parents=True)
+  (root / "web" / ".venv" / "lib.py").write_text("x = 1\n")
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm._remove_files
+
+  def remove_then_swap(*args, **kwargs):
+    removed = real(*args, **kwargs)
+    shutil.rmtree(root / "web" / "node_modules")
+    (root / "web" / "node_modules").write_text("written meanwhile\n")
+    return removed
+
+  def put_back_fails(self, slot, path):
+    if failure == "raises":
+      raise OSError(5, "Input/output error")
+    return False
+
+  monkeypatch.setattr(pm, "_remove_files", remove_then_swap)
+  monkeypatch.setattr(project_versions.Attempt, "put_back", put_back_fails)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "folder_partly_deleted"
+  assert detail["stranded"] == ["web/node_modules"]
+  assert "web/node_modules" in detail["message"] and "kept on the server" in detail["message"]
+  assert detail["removed"] == 1
+  assert not (root / "web" / "index.html").exists()
+  # The approved dependency folder is gone; the only copy of the newcomer is kept.
+  assert not (root / "web" / ".venv").exists()
+  kept = [path for path in (project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).rglob("*")
+          if path.is_file() and path.read_text() == "written meanwhile\n"]
+  assert len(kept) == 1
+  assert not any(path.name == "lib.py" for path in kept[0].parent.rglob("*"))
+
+
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_decision_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  """A file that grows past a version after the removals were decided,
+  before the write, stops that attempt with nothing changed; the next one
+  leaves it out, and the rest goes. No whole copy of it is left behind."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "clip.txt").write_text("small\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = project_writes.land_many
+
+  def grow_then_land(writes, *args, **kwargs):
+    (root / "web" / "clip.txt").write_bytes(b"x" * 64)
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", grow_then_land)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
+  assert _originals_kept(project_id) == []
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_dependency_folder_selected_itself_is_removed_without_copies_or_a_count(
+  client, auth, db, monkeypatch, selected,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  dep = root / "web" / "node_modules" / "dep"
+  dep.mkdir(parents=True)
+  for name in ("a.js", "b.js", "c.js"):
+    (dep / name).write_text(f"// {name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / selected).exists()
+  assert project_versions.read(project_id, _rev("// a.js\n")) is None
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == [selected]
 
 
 # -- the gate's rule for edits made from an older version ----------------------------
@@ -450,6 +1221,347 @@ def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth
     _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
   assert target.read_bytes() == big and target.stat().st_ino == inode
   assert target.stat().st_nlink == 1 and _originals_kept(project_id) == []
+
+
+@pytest.fixture
+def other_filesystem(tmp_path):
+  """A folder on another filesystem than the projects (a real one: renames
+  between them fail with ``EXDEV``), for the version store."""
+  for base in (Path("/dev/shm"), Path(tempfile.gettempdir()), Path("/tmp")):
+    try:
+      if base.is_dir() and os.access(base, os.W_OK) and base.stat().st_dev != tmp_path.stat().st_dev:
+        folder = Path(tempfile.mkdtemp(dir=base, prefix="store-"))
+        break
+    except OSError:
+      continue
+  else:
+    pytest.skip("no second filesystem to keep the store on")
+  yield folder
+  shutil.rmtree(folder, ignore_errors=True)
+
+
+def _store_on(monkeypatch, folder: Path, root: Path) -> None:
+  from app import resource_pressure
+  if folder.stat().st_dev == root.stat().st_dev:
+    pytest.skip("the projects are on the store's other filesystem")
+  monkeypatch.setattr(project_versions, "_store_root", lambda: folder)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": 10**9}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def _fail_recording(monkeypatch):
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_a_failed_overwrite_puts_the_original_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, large):
+  # Both ways across: the file the attempt published is taken back on the
+  # project's filesystem, and the original (a large one copied into the
+  # store, or a small one's kept version) comes back from the store's.
+  project_id = _project(client, auth)
+  if large:
+    target, original, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  else:
+    target = _root(db, project_id) / "data" / "run.sh"
+    target.parent.mkdir(exist_ok=True)
+    original = b"echo hi\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    revision = _rev_bytes(original)
+  _store_on(monkeypatch, other_filesystem, target)
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path=f"data/{target.name}", content=b"small\n", base_revision=revision))
+  assert target.read_bytes() == original and target.stat().st_mode & 0o777 == 0o755
+  assert sorted(os.listdir(target.parent)) == [target.name]  # nothing left beside it
+  assert _originals_kept(project_id) == []
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_failed_delete_or_move_puts_the_file_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  source.chmod(0o755)
+  text = source.read_bytes()
+  _store_on(monkeypatch, other_filesystem, root)
+  _fail_recording(monkeypatch)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and source.stat().st_mode & 0o777 == 0o755
+  assert not (root / "moved.txt").exists()
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def _names_taken_beside(monkeypatch, target: Path) -> Path:
+  """Someone else's file holds the first temp name a copy beside ``target``
+  would use: the next random name ``tempfile`` offers there."""
+  import tempfile as tempfile_module
+  theirs = target.with_name(f".{target.name}.aaaaaaaa.tmp")
+  theirs.write_bytes(b"someone else's\n")
+  random_names = tempfile_module._get_candidate_names()
+
+  def names():
+    # The temp file tries the taken name first; the rest are random, as usual.
+    yield "aaaaaaaa"
+    yield from random_names
+
+  monkeypatch.setattr(tempfile_module, "_get_candidate_names", names)
+  return theirs
+
+
+def _held(project_id) -> list[Path]:
+  """What write attempts hold on the projects' volume when the store is on
+  another one: in the hidden folder at the top of the data folder."""
+  from app.config import get_settings
+  holding = Path(get_settings().data_dir).resolve() / project_versions.HOLDING_DIRNAME / project_id
+  return [path for path in holding.rglob("*") if path.is_file()]
+
+
+def test_a_copy_put_back_across_filesystems_is_made_in_the_attempts_own_folder(
+    client, auth, db, monkeypatch, other_filesystem):
+  # The rollback's copy of the original (from the store's filesystem) is
+  # made in the attempt's own folder on the project's filesystem, never
+  # beside the file, and moves in from there.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  target = root / "data" / "run.sh"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(b"echo hi\n")
+  _store_on(monkeypatch, other_filesystem, target)
+  moved_in, real = [], project_versions._rename_without_replacing
+
+  def watch(source, dest):
+    moved_in.append(Path(source))
+    return real(source, dest)
+
+  monkeypatch.setattr(project_versions, "_rename_without_replacing", watch)
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path="data/run.sh", content=b"small\n", base_revision=_rev_bytes(b"echo hi\n")))
+  assert target.read_bytes() == b"echo hi\n"
+  assert sorted(os.listdir(target.parent)) == [target.name]
+  assert moved_in and all(root not in source.parents for source in moved_in)
+  assert _held(project_id) == []
+
+
+def test_a_large_original_restored_across_filesystems_never_writes_into_a_file_it_did_not_create(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id = _project(client, auth)
+  target, big, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  _store_on(monkeypatch, other_filesystem, target)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=revision))
+  original = _original(db, project_id, "data/big.csv")
+  theirs = _names_taken_beside(monkeypatch, target)
+  project_versions.restore_original(project_id, original, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert theirs.read_bytes() == b"someone else's\n"
+  assert original.read_bytes() == big  # on another volume, the backup stays
+
+
+def test_an_original_that_cannot_go_back_is_held_outside_the_project_through_renames_until_swept(
+    client, auth, db, monkeypatch, other_filesystem):
+  # A delete whose file could not go back (something took its name) holds
+  # the original in its own folder on the project's filesystem, outside the
+  # project: renaming the folder it came from changes nothing. The sweep
+  # removes it after the grace, and when that removal fails, the next
+  # sweep tries again.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  _store_on(monkeypatch, other_filesystem, root)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "media" / "clip.bin").write_text("written meanwhile\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete):
+    _apply(db, project_id, pm.Change(path="media/clip.bin", content=None, base_revision=_rev_bytes(b"x" * 64)))
+  [kept] = _held(project_id)
+  assert kept.read_bytes() == b"x" * 64
+  assert sorted(path.name for path in (root / "media").iterdir()) == ["clip.bin"]
+  (root / "media").rename(root / "assets")
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64  # within the grace
+  later = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  real, failures = shutil.rmtree, []
+
+  def fail_once(path, *args, **kwargs):
+    if not failures and Path(path).parent.name == project_id:
+      failures.append(path)
+      raise PermissionError("busy")
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", fail_once)
+  project_versions.sweep(now=later)
+  assert failures and kept.read_bytes() == b"x" * 64  # not removed: tried again next time
+  project_versions.sweep(now=later)
+  assert not kept.exists() and _held(project_id) == []
+  assert (root / "assets" / "clip.bin").read_text() == "written meanwhile\n"
+
+
+@pytest.mark.parametrize("store", ["same filesystem", "another filesystem"])
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_check_that_fails_after_a_file_was_taken_puts_it_back(
+    client, auth, db, monkeypatch, request, store, change):
+  # Once a delete or move has taken a file, everything after it (here: the
+  # check of what was taken) failing puts the file back where it was.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  text = source.read_bytes()
+  if store == "another filesystem":
+    _store_on(monkeypatch, request.getfixturevalue("other_filesystem"), root)
+  real = project_writes.workspace_files.file_revision
+
+  def unreadable_when_taken(path, *args, **kwargs):
+    if root not in Path(path).parents:
+      raise OSError(5, "Input/output error", str(path))
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes.workspace_files, "file_revision", unreadable_when_taken)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(OSError, match="Input/output error"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and not (root / "moved.txt").exists()
+  assert _held(project_id) == []
+  assert not list((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).rglob("*.txt"))
+
+
+def test_a_file_on_a_volume_with_no_room_outside_the_project_is_never_moved(client, auth, db, monkeypatch):
+  # The project's folder is a volume of its own: the only place on it is
+  # inside the project, so nothing there is moved for a delete (it fails,
+  # and changes nothing) or a folder delete (what it would take stays).
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "link").symlink_to("../notes.txt")
+  real = project_versions._device
+
+  def own_volume(path):
+    found = Path(os.path.realpath(path))
+    return -1 if found == root or root in found.parents else real(path)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  text = (root / "notes.txt").read_bytes()
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text)))
+  assert (root / "notes.txt").read_bytes() == text
+  removal = pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert removal.remaining == ["web/link"] and removal.stranded == []
+  assert os.readlink(root / "web" / "link") == "../notes.txt"
+  assert not [name for name in os.listdir(root) if name.startswith(".project")]
+
+
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_volume_with_no_room_outside_the_project_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  # The project's folder is a volume of its own and the store is on another:
+  # nothing the attempt published there could be taken back, so a save, a
+  # new file or a move is refused before anything is written, and so never
+  # left in place by a failed record.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  _store_on(monkeypatch, other_filesystem, root)
+  real = project_versions._device
+
+  def own_volume(folder):
+    found = Path(os.path.realpath(folder))
+    return -1 if found == root or root in found.parents else real(folder)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_mount_a_rename_cannot_leave_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, change):
+  # The project's folder is a separate mount of the store's filesystem (a
+  # bind mount): the same device, yet no rename crosses it. Only a real
+  # rename shows that, so the attempt makes one before anything changes,
+  # and the change is refused with nothing written.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  real = os.rename
+
+  def inside(name):
+    found = Path(os.path.realpath(name))
+    return found == root or root in found.parents
+
+  def across_the_mount(source, dest, *args, **kwargs):
+    if inside(source) != inside(Path(dest).parent):
+      raise OSError(18, "Invalid cross-device link", str(dest))
+    return real(source, dest, *args, **kwargs)
+
+  monkeypatch.setattr(os, "rename", across_the_mount)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "old.md").write_text("old\n")
+  (root / "web").mkdir()
+  (root / "web" / "a.md").write_text("a\n")
+  (root / "web" / "link").symlink_to("a.md")
+  _store_on(monkeypatch, other_filesystem, root)
+  _apply(db, project_id,
+         pm.Change(path="notes.txt", content=None, base_revision=_rev("line 1\nline 2\nline 3\n")),
+         pm.Change(path="new.md", content=b"old\n", base_revision=_rev("old\n"), from_path="old.md"))
+  pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert not (root / "notes.txt").exists() and not (root / "old.md").exists()
+  assert (root / "new.md").read_text() == "old\n"
+  assert not os.path.lexists(root / "web")
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
 
 
 def test_two_large_files_with_the_same_bytes_are_each_put_back_as_they_were(client, auth, db, monkeypatch):
@@ -738,6 +1850,31 @@ def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, a
   assert not temp.exists()
   assert project_versions.read(project_id, orphan_new) == b"orphan new\n"
   assert project_versions.read(project_id, named) == b"named\n"
+
+
+def test_a_sweep_goes_on_when_a_set_aside_folder_disappears_while_it_runs(client, auth, db, monkeypatch):
+  """A changeset that settles removes its set-aside folder without the
+  store's lock: a sweep that listed it carries on with the rest."""
+  import shutil
+  project_id = _project(client, auth)
+  orphan = project_versions.keep(project_id, b"orphan\n")
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions._blob_path(project_id, orphan), (long_ago, long_ago))
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  for txn in ("old-a", "old-b"):
+    (aside / txn).mkdir(parents=True)
+    os.utime(aside / txn, (long_ago, long_ago))
+  real = shutil.rmtree
+
+  def settle_everything_else_too(path, *args, **kwargs):
+    if Path(path).parent == aside:
+      real(aside, ignore_errors=True)  # the other changeset settled meanwhile
+      return None
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", settle_everything_else_too)
+  assert project_versions.sweep().removed == 1
+  assert project_versions.read(project_id, orphan) is None
 
 
 @pytest.mark.parametrize("grown", [b"old plus", b"old and still growing"])
@@ -1147,15 +2284,17 @@ def test_a_full_database_answers_as_a_full_disk_and_promises_nothing_it_cannot_c
   assert refused.json()["detail"]["code"] == "disk_full"
   assert "nothing was saved" not in refused.json()["detail"]["message"]
   assert (root / "notes.txt").read_text() == "one\n"
-  # Put back cannot allocate either: still the same honest answer, not a 500.
-  monkeypatch.setattr(project_writes.storage_io, "atomic_write", no_room_to_put_back)
-  monkeypatch.setattr(project_writes, "_expose", lambda write, target, source: target.write_bytes(write.content))
+  # Put back cannot allocate either (the original is written out again
+  # before it goes back): still the same honest answer, not a 500, and the
+  # file keeps what was written rather than being left empty.
+  monkeypatch.setattr(project_writes.project_versions.Attempt, "write", no_room_to_put_back)
   refused = client.put(
     f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
     json={"content": "two\n", "expected_revision": _rev("one\n")},
   )
   assert refused.status_code == 507, refused.text
   assert "could not be saved" in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "two\n"
 
 
 def test_a_changeset_cannot_wipe_what_members_added_by_rewriting_a_file_within_it(client, auth, db, monkeypatch):
@@ -1553,9 +2692,10 @@ def test_a_change_whose_put_back_fails_keeps_the_charge_for_what_the_file_holds(
   monkeypatch.setattr(project_writes, "_record", fail)
   monkeypatch.setattr(project_writes.project_versions, "read", lambda *_args: None)  # nothing to put back
   member = f"member:{_member_id(db, project_id)}"
-  with pytest.raises(OSError):
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
     _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
            pm.Change(path="new.txt", content=b"n" * 50, base_revision=None), actor=member, name="Mo")
+  assert failed.value.paths == ["a.txt"] and isinstance(failed.value.cause, OSError)
   assert (root / "a.txt").stat().st_size == 300
   # The new file was removed again: only the file left changed keeps its charge.
   assert not (root / "new.txt").exists()
