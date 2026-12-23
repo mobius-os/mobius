@@ -10,7 +10,7 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
-import { waitForChatShell } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -700,6 +700,9 @@ test('held chat cover suppresses stale floating actions while the destination se
 
   const painted = page.locator('[data-chat-surface="painted"]')
   const jump = painted.locator('.chat__jump-latest')
+  // Activation settles by placing the reader again, so a scroll made before
+  // then is replaced. Leave the tail only once the chat accepts a send.
+  await waitForComposerSendable(painted)
   await painted.locator('.chat__scroll').evaluate(scroll => {
     scroll.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
     scroll.scrollTop = 0
