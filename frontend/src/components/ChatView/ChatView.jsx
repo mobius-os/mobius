@@ -116,11 +116,11 @@ import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
 import useCompactCommands from './hooks/useCompactCommands.js'
 import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
-import { chatCommandRejection, mobiusChatCommand } from './slashCommands.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
+import useChatCommands from './hooks/useChatCommands.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import BrainUsageButton from './BrainUsageButton.jsx'
@@ -163,7 +163,6 @@ import {
   questionAnswerHandoffReady,
   questionAnswerHandoffReducer,
 } from './questionAnswerHandoff.js'
-import { clearChatQuestionDrafts } from './questionDraft.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import {
@@ -282,13 +281,10 @@ import {
   sendDraftIdentity,
 } from './sendAttemptIdentity.js'
 import {
-  clearFailedSendAttempt,
   coordinateFailedSendRecovery,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {
-  clearComposerDraft,
-  composerDraftRevision,
   consumeComposerHandoff,
 } from './composerDraft.js'
 import {
@@ -298,7 +294,6 @@ import {
 } from './composerTextareaSizing.js'
 import {
   needsModelSelection,
-  resolvedChatSettings,
   selectedChatModel,
 } from './modelSelectionPolicy.js'
 import { collectChatDiffs } from './chatDiffs.js'
@@ -417,18 +412,6 @@ function findUserIndexByCid(messages, cid) {
     if (msg?.role === 'user' && cidOf(msg) === cid) return i
   }
   return -1
-}
-
-// Exported for sibling components (Shell, etc.) to clean up drafts when a
-// chat is deleted. Shell's actual deletion flow currently only calls
-// `clearComposerDraft` directly (Shell.jsx) rather than this helper, so the
-// failed-send-attempt and question-draft keys it also clears are not wired
-// into deletion today — call this instead of the narrower clear if that gap
-// is closed.
-export function deleteChatDraft(chatId) {
-  clearComposerDraft(chatId)
-  clearFailedSendAttempt(chatId)
-  clearChatQuestionDrafts(chatId)
 }
 
 function tailResumableBlock(messages) {
@@ -5108,97 +5091,16 @@ export default function ChatView({
     onAdded: () => fetchMessages({ force: true }),
   })
 
-  // Chat commands (slashCommands.mobiusChatCommand) run here and are never
-  // sent. Nothing typed is lost to a failure: /compact leaves the chat box once
-  // the server starts compacting and /new once the new chat exists, and /btw
-  // moves its question into the side-question card, which offers Try again.
-  function dispatchMobiusChatCommand(composed) {
-    const command = mobiusChatCommand(composed)
-    if (!command) return false
-    const rejection = chatCommandRejection(command, chatInfo?.provider)
-    if (rejection) {
-      // The command is consumed but nothing runs; the typed text stays.
-      setSendFailure(rejection)
-    } else if (command.action === 'compact') {
-      void runCompactCommand(command.argument, composed)
-    } else if (command.action === 'new') {
-      void startNewChatFromCommand(command.argument, composed)
-    } else if (command.action === 'context') {
-      setComposerInput('')
-      setShowContextPanel(true)
-    } else if (command.action === 'btw') {
-      askSideQuestionFromCommand(command.argument)
-    }
-    return true
-  }
-
-  // `/new` keeps this chat untouched: Shell opens a new one in its project,
-  // on its provider and model, and sends any text after the command there.
-  // The command stays in the box until the chat exists, so a second Enter
-  // meanwhile must not start a second chat.
-  const newChatCommandInFlightRef = useRef(false)
-  async function startNewChatFromCommand(firstMessage, submittedInput) {
-    if (!onNewChatCommand) {
-      setSendFailure('Open this chat in Möbius to start a new chat from it.')
-      return
-    }
-    if (newChatCommandInFlightRef.current) return
-    newChatCommandInFlightRef.current = true
-    setSendFailure(null)
-    const sourceChatId = chatId
-    const revision = composerDraftRevision(sourceChatId)
-    const settings = resolvedChatSettings(chatInfo)
-    const started = await onNewChatCommand({
-      projectId: chatInfo?.project?.id ?? null,
-      settings: chatInfo?.provider && settings.model
-        ? {
-          provider: chatInfo.provider,
-          installation: settings.model_installation,
-          agentSettings: {
-            model: settings.model,
-            ...(settings.effort ? { effort: settings.effort } : {}),
-            ...(settings.effort_by_provider
-              ? { effort_by_provider: settings.effort_by_provider }
-              : {}),
-          },
-        }
-        : null,
-      firstMessage,
-    }).finally(() => { newChatCommandInFlightRef.current = false })
-    // Typing since the submit is newer than the command and stays.
-    if (started && composerDraftRevision(sourceChatId) === revision
-        && inputValueRef.current.trim() === submittedInput) {
-      setComposerInput('')
-    }
-  }
+  const { dispatchMobiusChatCommand } = useChatCommands({
+    chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
+    setSendFailure, setComposerInput, inputValueRef,
+    openContextPanel: () => setShowContextPanel(true),
+  })
 
   const branchFromReply = useCallback(
     throughId => onBranchChat(chatId, throughId),
     [onBranchChat, chatId],
   )
-
-  function askSideQuestionFromCommand(question) {
-    if (!question) {
-      setSendFailure('Type a question after /btw.')
-      return
-    }
-    if (provisionalNewChat) {
-      setSendFailure('This chat has nothing to answer from yet. Ask again after its first reply.')
-      return
-    }
-    if (sideQuestions.sideQuestion?.status === 'asking') {
-      setSendFailure('A side question is already being answered. Close it to ask another.')
-      return
-    }
-    // Replacing the card mid-add would race the committed row's confirmation.
-    if (sideQuestions.sideQuestion?.status === 'adding') {
-      setSendFailure('The previous answer is still being added to the chat. One moment.')
-      return
-    }
-    setSendFailure(null)
-    setComposerInput('')
-    void sideQuestions.ask(question)
-  }
 
   // An earlier message sent again from history (`fromHistory`, ChatInputBar
   // contract 8) goes without the composer's attached files: they belong to the
