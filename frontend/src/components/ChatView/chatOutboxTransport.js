@@ -2,10 +2,17 @@ import { apiFetch, chatPath, getToken } from '../../api/client.js'
 import { outboxPrincipalKey, outboxRequestPath, resolveOutboxFiles, REPLAY_TIMEOUT_MS } from './chatOutbox.js'
 import { attachmentMetadata } from './chatAttachmentPayload.js'
 import { requireDeliveryReady } from '../../lib/connectivityStore.js'
+import { inMemoryCopy } from '../../lib/uploadFile.js'
 
 export async function uploadStagedFiles(chatId, files, { signal } = {}) {
   const form = new FormData()
-  for (const file of files) form.append('files', file.blob, file.name)
+  try {
+    for (const file of files) form.append('files', await inMemoryCopy(file.blob), file.name)
+  } catch {
+    // A file this device can no longer read is a refusal, not lost transport:
+    // retrying it would hold back every later queued message.
+    return { response: new Response(null, { status: 422 }) }
+  }
   const response = await apiFetch(`${chatPath(chatId)}/uploads`, {
     method: 'POST', body: form, signal, timeoutMs: 120_000,
   })
