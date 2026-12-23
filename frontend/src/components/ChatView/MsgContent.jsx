@@ -19,7 +19,7 @@ import {
 } from './groupBlocks.js'
 import { foldAppActivityOperations, joinRoutineToActivity } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
-import KeyQuestionCard from './KeyQuestionCard.jsx'
+import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
 import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
@@ -592,7 +592,7 @@ function MsgContentInner({
             </div>
           )
         }
-        const Card = block.key_request ? KeyQuestionCard : QuestionCard
+        const Card = block.key_request ? LazyKeyQuestionCard : QuestionCard
         const signInId = permissionSignIn(block.questions)
         const answerHandler = answerable && signInId
           ? withPermissionSignIn(onQuestionAnswer, signInId, block.questions)

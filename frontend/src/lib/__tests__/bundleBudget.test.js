@@ -33,3 +33,9 @@ test('optional shell dialogs stay out of the first paint', () => {
     assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
   }
 })
+
+test('the key request card and the edit diff viewer stay out of the first paint', () => {
+  for (const name of ['KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})
