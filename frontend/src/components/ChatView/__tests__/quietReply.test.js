@@ -353,7 +353,7 @@ test('a resumed run gets its own line after its continuation card, counting only
   const messages = [
     { role: 'assistant', id: 'run', ts: 1000, blocks: [tool('t1', 'Read', 'src/a.jsx'), text('Paused here for the update.')] },
     { role: 'assistant', id: 'run:resume', ts: 61000, continuation_reason: 'restart', blocks: [
-      tool('t2', 'Edit', 'src/a.jsx'), tool('t3', 'Bash', 'npm run build', { status: 'running' }),
+      text('Picking the switch back up.'), tool('t2', 'Edit', 'src/a.jsx'), tool('t3', 'Bash', 'npm run build', { status: 'running' }),
     ] },
   ]
   assert.equal(assistantReplyGroups(messages).size, 2, 'the continuation starts its own reply')

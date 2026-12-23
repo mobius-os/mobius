@@ -431,10 +431,9 @@ test('live tools joined into an earlier row stay inside the marked current respo
   const earlierRow = html.indexOf('data-key="rt-join:assistant:1"')
   assert.ok(reply >= 0 && reply < earlierRow, 'the active reply as a whole is the current response')
   assert.doesNotMatch(html.slice(earlierRow, html.indexOf('>', earlierRow)), /data-active-assistant/)
-  // The finished step there is in the reply's line; the running one shows.
-  const live = html.indexOf('echo continue')
+  const live = html.indexOf('in progress"')
   assert.ok(live > earlierRow && live < html.indexOf('data-active-assistant="true"'),
-    'the live step is presented in the earlier, unmarked row')
+    'the live activity header is presented in the earlier, unmarked row')
   const settled = render(Active, { ...props, activeRowIndex: -1, useDbActivePayload: true, hasLivePayload: false, isStreaming: false },
     { tools: new Map(), positions: new Map() })
   assert.doesNotMatch(settled, /data-current-response/)

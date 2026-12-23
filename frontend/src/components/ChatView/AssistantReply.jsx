@@ -88,8 +88,13 @@ function AssistantReply({
   // While history loads mid-run nothing marks the current step yet, so the
   // last one is held out of the line rather than folding and coming back.
   const holdTail = isStreaming && isLastMsg && liveActivityIndex < 0
-  const plan = useMemo(() => foldFinishedReply(activity.rows, { live: isStreaming, holdTail }),
-    [activity.rows, isStreaming, holdTail])
+  // Until its first text a working reply's rows are already one line
+  // (replyOpening), so nothing folds: a second line there would push the
+  // message or answer card above it.
+  const openingRows = useMemo(() => replyOpening(activity.rows.map(row => row.message)), [activity.rows])
+  const plan = useMemo(() => (isStreaming && openingRows ? null
+    : foldFinishedReply(activity.rows, { live: isStreaming, holdTail })),
+  [activity.rows, isStreaming, openingRows, holdTail])
   const rows = plan ? plan.rows : activity.rows
   // Copy names this answer to ChatView's one handler, which builds the text
   // only when pressed.
@@ -126,10 +131,10 @@ function AssistantReply({
   if (!msg) return null
 
   const lastVisibleRow = rows.findLastIndex(row => !row.message.hidden)
-  // A working answer that has shown only its opening rows (replyOpening):
-  // below the block it takes the slot its footer held, its own footer line
-  // folded until its first text.
-  const opening = footer === 'working' && replyOpening(rows.map(row => row.message))
+  // A working answer that has shown only its opening rows: below the block it
+  // takes the slot its footer held, its own footer line folded until its
+  // first text.
+  const opening = footer === 'working' && openingRows
   const branchThroughId = rows[rows.length - 1].message.id
   const settled = footer === 'settled' && !isStreaming
   const endedAt = presentationRows.at(-1).message.run_ended_ts

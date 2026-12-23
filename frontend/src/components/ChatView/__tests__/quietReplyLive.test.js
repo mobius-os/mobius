@@ -5,6 +5,8 @@
 // - a step moves into the line only once the next step or text has started,
 //   in place, so nothing the reader sees moves (following the tail, following
 //   a reply taller than the screen, or scrolled up);
+// - until the reply's first text its steps share the one row they already
+//   have, and the line takes that row's place when the text arrives;
 // - the line is the same element live and finished, so an opened line stays
 //   open when the run ends, and after a reload mid-run;
 // - only its label ticks, and not while the tab is hidden;
@@ -67,7 +69,7 @@ const near = (a, b) => Math.abs(a - b) <= 1
 
 for (const viewport of SIZES) {
   test(`each finished step moves into the line in place; the running step stays below it (${viewport.width}px)`, { skip }, async () => {
-    const { page, errors } = await open(viewport, 'upto=1')
+    const { page, errors } = await open(viewport, 'lead=1&upto=2')
     try {
       await wheel(page, 4000)
       let before = await snapshot(page)
@@ -229,8 +231,42 @@ test('a dropped stream replays the run: the open line keeps its place and count;
   }
 })
 
+for (const viewport of SIZES) {
+  test(`before its first text a reply stays one row per stretch; the line then takes the first one's place (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await open(viewport, 'upto=1')
+    try {
+      await wheel(page, 4000)
+      const first = await snapshot(page)
+      assert.equal(first.blocks.length, 1, 'the first step has one row')
+      // The three reads: no row is added and none moves.
+      for (let step = 1; step <= 3; step += 1) {
+        for (const half of [true, false]) {
+          await next(page, half)
+          const now = await snapshot(page)
+          assert.equal(now.label, null, 'no line yet')
+          assert.equal(now.blocks.length, 1, `still one row: ${JSON.stringify(now.blocks)}`)
+          assert.ok(near(now.blocks[0].top, first.blocks[0].top) && near(now.owner, first.owner), 'nothing moves')
+        }
+      }
+      await next(page) // the Memory lookup, which always has its own row
+      const before = await snapshot(page)
+      assert.equal(before.label, null)
+      await next(page) // the first text
+      const after = await snapshot(page)
+      assert.match(after.label, /^Working for .* · 4 steps$/)
+      assert.ok(near(after.blocks[0].top, before.blocks[0].top) && after.blocks[0].line, 'the line takes the first row’s place')
+      const memory = shot => shot.blocks.find(block => block.text.startsWith('Searched Memory'))
+      assert.ok(near(memory(after).top, memory(before).top), 'the Memory lookup holds')
+      assert.ok(near(after.owner, before.owner), 'so does the owner’s message')
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}
+
 test('only the label ticks, each second at first, and not while the tab is hidden', { skip }, async () => {
-  const { page, errors } = await open({ width: 1280, height: 900 }, 'upto=3&started=4000')
+  const { page, errors } = await open({ width: 1280, height: 900 }, 'lead=1&upto=4&started=4000')
   try {
     const label = () => page.locator(`${LINE} .chat__activity-label-text`).first().textContent()
     const first = await label()
