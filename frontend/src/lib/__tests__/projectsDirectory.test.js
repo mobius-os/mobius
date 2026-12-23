@@ -41,8 +41,8 @@ test("a project's untouched blank chat is not counted as one of its chats", () =
     { ...PROJECTS[1], chats: [blank] },
     { ...PROJECTS[0], chats: [blank, ...PROJECTS[0].chats] },
   ] })
-  assert.match(markup, />Website · edited [^<]+</)
-  assert.match(markup, />LaTeX document · 2 chats · edited [^<]+</)
+  assert.match(summaries(markup), /^Website · edited .+$/m)
+  assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
 })
 
 test("a project's chat count follows the sidebar's live rows and pins, not the projects list's stale rows", () => {
@@ -58,8 +58,8 @@ test("a project's chat count follows the sidebar's live rows and pins, not the p
     liveChatById: live,
     pinnedChatIds: new Set(['p1']),
   })
-  assert.match(markup, />Website · 1 chat · edited [^<]+</)
-  assert.match(markup, />LaTeX document · 2 chats · edited [^<]+</)
+  assert.match(summaries(markup), /^Website · 1 chat · edited .+$/m)
+  assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
 })
 
 test('a saved Name sort orders the unpinned projects alphabetically under Other projects', () => {
