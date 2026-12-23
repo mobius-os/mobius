@@ -414,6 +414,7 @@ LISTING_ITEMS = (
   ("icon", "App icon"),
   ("tagline", "Tagline"),
   ("description", "Description"),
+  ("category", "Category"),
   ("screenshots", "Screenshots"),
   ("license", "License"),
   ("hero", "Banner image"),
@@ -742,6 +743,13 @@ def _listing_text(store: dict, field: str, label: str, maximum: int) -> str:
   return value
 
 
+def _listing_category(store: dict) -> str:
+  value = store.get("category")
+  if not isinstance(value, str) or not STORE_CATEGORY.fullmatch(value):
+    raise _incomplete("Choose a category so people can find your app.")
+  return value
+
+
 # Art the editor writes is named by its content; only those files are the
 # listing's own. Other static/store/ files may also be app media.
 EDITOR_ART = re.compile(r"static/store/[0-9a-f]{16}\.(?:png|jpg|webp)")
@@ -996,6 +1004,7 @@ def store_listing_review(
   check("description", lambda: _listing_text(
     store, "description", "a description", DESCRIPTION_MAX_BYTES,
   ))
+  check("category", lambda: _listing_category(store))
   check("screenshots", lambda: _listing_screenshots(store, by_path))
   check("license", lambda: _listing_license(manifest, by_path, listed))
   check("hero", lambda: (

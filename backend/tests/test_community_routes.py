@@ -275,13 +275,17 @@ def test_app_listing_forwards_only_known_registry_rankings(monkeypatch):
   assert client.get("/api/community/apps").status_code == 200
   assert client.get("/api/community/apps?sort=updated").status_code == 200
   assert client.get("/api/community/apps?sort=rating").status_code == 422
+  assert client.get("/api/community/apps?category=productivity").status_code == 200
+  assert client.get("/api/community/apps?category=Not%20A%20Slug").status_code == 422
   assert forwarded == [
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 12, "offset": 0, "sort": "trending"}),
+     {"q": "", "limit": 12, "offset": 0, "sort": "trending", "category": None}),
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 50, "offset": 0, "sort": None}),
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": None}),
     ("GET", "/v1/community/apps",
-     {"q": "", "limit": 50, "offset": 0, "sort": None}),
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": None}),
+    ("GET", "/v1/community/apps",
+     {"q": "", "limit": 50, "offset": 0, "sort": None, "category": "productivity"}),
   ]
 
 
@@ -584,6 +588,7 @@ def _ready_listing_files(license: str, **fields) -> list[dict[str, str]]:
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{"src": "static/store/screen.png", "alt": "Three items."}],
     },
     **fields,

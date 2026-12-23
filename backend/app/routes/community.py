@@ -53,6 +53,7 @@ from app.deps import (
   get_owner_or_app_with_manage_apps,
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
+from app.manifest_contract import STORE_CATEGORY
 
 
 router = APIRouter(prefix="/api/community", tags=["community"])
@@ -532,6 +533,7 @@ async def list_community_apps(
   limit: int = Query(default=50, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
   sort: Literal["updated", "trending", "installs"] = "updated",
+  category: str = Query(default="", pattern=rf"^(?:{STORE_CATEGORY.pattern})?$"),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   """List community apps, newest update first or as a registry ranking.
@@ -539,11 +541,12 @@ async def list_community_apps(
   Install counts stay in the registry; a ranking returns only the order of
   apps that clear its public minimum. The registry echoes `sort`, so a client
   can tell a ranking from an older registry that ignored the parameter; the
-  identity broker must also allow it (broker route epoch 10).
+  identity broker must also allow it (broker route epoch 10). `category` keeps
+  one Store category and is echoed the same way (broker route epoch 15).
   """
   # `sort` mirrors the registry's LISTING_SORTS (mobius.you
   # services/mobius_launch/community_registry.py) and the identity broker's
-  # COMMUNITY_LISTING_SORTS; extend all three together. The default is left
+  # COMMUNITY_LISTING_SORTS; extend all three together. Defaults are left
   # off the wire so the newest-first listing stays the request every broker
   # and registry version already accepts.
   return await _request(
@@ -551,6 +554,7 @@ async def list_community_apps(
     params={
       "q": q, "limit": limit, "offset": offset,
       "sort": None if sort == "updated" else sort,
+      "category": category or None,
     },
   )
 

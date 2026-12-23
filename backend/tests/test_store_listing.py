@@ -103,10 +103,18 @@ def _complete_listing(**overrides) -> dict:
   return {
     "tagline": "Small and exact.",
     "description": "A calm demo for the things that matter.",
+    "category": "productivity",
     "screenshots": [{"data_base64": _b64(_png()), "alt": "The demo's main screen."}],
     "license": "MIT",
     **overrides,
   }
+
+
+def _older_listing() -> dict:
+  """What a Store from before the category picker sends."""
+  listing = _complete_listing()
+  del listing["category"]
+  return listing
 
 
 def test_review_reports_every_missing_listing_item_at_once():
@@ -115,7 +123,9 @@ def test_review_reports_every_missing_listing_item_at_once():
   review = store_listing_review([_file("mobius.json", json.dumps(manifest).encode())])
 
   missing = {item["id"] for item in review["checklist"] if not item["done"]}
-  assert missing == {"icon", "tagline", "description", "screenshots", "license"}
+  assert missing == {
+    "icon", "tagline", "description", "category", "screenshots", "license",
+  }
   assert review["ready"] is False and review["listing"] is None
   hero = next(item for item in review["checklist"] if item["id"] == "hero")
   assert hero["optional"] is True and hero["done"] is True
@@ -177,7 +187,7 @@ def test_saving_a_listing_makes_the_app_publish_ready(client, auth, db):
   before = _preview(client, auth, app_id)
   assert before["ready"] is False
   assert {i["id"] for i in before["checklist"] if not i["done"]} == {
-    "tagline", "description", "screenshots", "license",
+    "tagline", "description", "category", "screenshots", "license",
   }
 
   saved = _save(client, auth, app_id, **_complete_listing())
@@ -227,7 +237,7 @@ def test_the_store_category_is_set_kept_by_older_clients_and_removable(client, a
   assert category() == "action"
   assert _preview(client, auth, app_id)["draft"]["category"] == "action"
   # A client that does not know the field leaves the creator's choice alone.
-  assert _save(client, auth, app_id, **_complete_listing()).status_code == 200
+  assert _save(client, auth, app_id, **_older_listing()).status_code == 200
   assert category() == "action"
   assert _save(client, auth, app_id, **_complete_listing(category="")).status_code == 200
   assert category() is None
@@ -264,7 +274,7 @@ def test_an_unapplied_category_edit_counts_as_a_listing_change(client, auth):
 
   assert store_listing_source.changes_beyond_listing(source, accepted) is False
   # A client that does not send a category keeps the one already written.
-  assert _save(client, auth, app_id, **_complete_listing()).status_code == 200
+  assert _save(client, auth, app_id, **_older_listing()).status_code == 200
   assert json.loads((source / "mobius.json").read_text(encoding="utf-8"))["store"]["category"] == "puzzle"
 
 
@@ -1690,7 +1700,7 @@ def test_a_declared_icon_rides_along_only_as_a_clean_image(tmp_path):
 def _ready_files(**manifest_fields) -> list[dict]:
   manifest = json.loads(_MANIFEST)
   manifest["store"] = {
-    "tagline": "t", "description": "d",
+    "tagline": "t", "description": "d", "category": "productivity",
     "screenshots": [{"src": "static/store/a.png", "alt": "A"}],
   }
   manifest.update(manifest_fields)
@@ -1715,6 +1725,29 @@ def test_publishing_requires_an_offered_license(declared, listed):
     "Choose a free license so people know how they may use and share your app."
   )
   assert review["ready"] is False and review["draft"]["license"] == ""
+  with pytest.raises(CommunityPublicationError) as refused:
+    public_store_listing(files, listed=listed)
+  assert refused.value.code == "listing_incomplete"
+
+
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("written", [None, "", "Games", 7])
+def test_publishing_requires_a_store_category(written, listed):
+  store = {
+    "tagline": "t", "description": "d",
+    "screenshots": [{"src": "static/store/a.png", "alt": "A"}],
+  }
+  if written is not None:
+    store["category"] = written
+  files = _ready_files(license="MIT", store=store) + [_file("LICENSE", b"MIT text")]
+
+  review = store_listing_review(files, listed=listed)
+
+  assert [item["id"] for item in review["checklist"] if not item["done"]] == ["category"]
+  assert _item(review, "category")["message"] == (
+    "Choose a category so people can find your app."
+  )
+  assert review["ready"] is False
   with pytest.raises(CommunityPublicationError) as refused:
     public_store_listing(files, listed=listed)
   assert refused.value.code == "listing_incomplete"
