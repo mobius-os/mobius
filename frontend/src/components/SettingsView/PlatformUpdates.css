@@ -27,12 +27,17 @@
 /* Touch: the small actions are 44px tall (the look is unchanged with a mouse). */
 @media (pointer: coarse) {
   .platform-updates .settings__btn--sm { min-height: 44px; }
+  .platform-updates__failure summary { min-height: 44px; align-content: center; }
   .platform-updates .platform-updates__actions { row-gap: 8px; }
 }
 .platform-updates__notes { display: grid; gap: 8px; }
 .platform-updates__notes:empty { display: none; }
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
+/* What the attempt reported, folded under the plain repair reason. */
+.platform-updates__failure summary { color: var(--text); cursor: pointer; }
+.platform-updates__failure[open] summary { margin-bottom: 8px; }
+.platform-updates__failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 /* A status dot on an icon tile: accent for a waiting update, green when
    automatic updates are on, red when they are off. */
