@@ -166,22 +166,19 @@ test('offline queue + read-your-writes + drain on recovery (always-enqueue)', as
   await expect.poll(() => page.evaluate(() => window.mobius.storage.pendingCount()), { timeout: 8000 }).toBe(0)
 })
 
-test('FATAL write resolves (no deadlock) + leaves the path lock acquirable', async ({ page }) => {
+test('a refused write rejects (no deadlock) + leaves the path lock acquirable', async ({ page }) => {
   const store = await installStore(page)
   await initRuntime(page, 9107)
   store.mode = 'fatal'   // server 422 on every write → fatal dead-letter path
   const result = await page.evaluate(async () => {
     const s = window.mobius.storage
-    // This must RESOLVE, not hang (the deadlock regression).
-    const a = await Promise.race([
-      s.set('bad.json', { x: 1 }).then(() => 'resolved'),
+    // This must SETTLE, not hang (the deadlock regression), and say it failed.
+    return Promise.race([
+      s.set('bad.json', { x: 1 }).then(() => 'resolved', e => ({ code: e.code, status: e.status })),
       new Promise((r) => setTimeout(() => r('HANG'), 6000)),
     ])
-    // The outbox lock + path lock must be free for a subsequent write.
-    store_mode_up_marker: void 0
-    return { a }
   })
-  expect(result.a).toBe('resolved')
+  expect(result).toEqual({ code: 'dead_letter', status: 422 })
   // A subsequent write to the SAME path must also complete (lock not stuck).
   store.mode = 'up'
   const after = await page.evaluate(async () => {

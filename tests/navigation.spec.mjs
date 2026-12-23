@@ -1692,6 +1692,7 @@ test.describe('Touch navigation', () => {
     await setup(page)
     let createCount = 0
     let requestedId = null
+    let created = false
     let releaseRetry
     const retryGate = new Promise(resolve => { releaseRetry = resolve })
     await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
@@ -1708,11 +1709,21 @@ test.describe('Touch navigation', () => {
         })
       }
       await retryGate
+      created = true
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(createdChat(requestedId)),
       })
+    })
+    // Like the server: the id does not exist until its create commits, and
+    // then holds no messages. A chat that holds some is never resumed.
+    await page.route(/\/api\/chats\/([0-9a-f-]+)(?:\?.*)?$/, route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()
+      if (route.request().method() !== 'GET' || id !== requestedId) return route.fallback()
+      return created
+        ? route.fulfill({ status: 200, json: emptyChatDetail() })
+        : route.fulfill({ status: 404, json: { detail: 'Chat not found' } })
     })
 
     await openDrawer(page)
