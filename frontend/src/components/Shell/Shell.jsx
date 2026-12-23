@@ -227,6 +227,7 @@ import {
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
 import useProjectTarget from './useProjectTarget.js'
+import useRecencyMarks from './useRecencyMarks.js'
 import { watchSidebarPeek } from './sidebarPeek.js'
 import { useCustomizationPref } from '../../lib/customizationPrefs.js'
 import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
@@ -754,115 +755,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Before the list queries below mount: the system stream's open barrier is
   // their live read (see reconcileSystemStateOnOpen).
   useState(() => letSystemStreamOwnListRefresh(queryClient, [appQueries, chatQueries]))
-  const recencyMarkedAppRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'canvas' || activeAppId == null) {
-      recencyMarkedAppRef.current = null
-      return
-    }
-    const appId = Number(activeAppId)
-    if (!Number.isSafeInteger(appId) || appId <= 0) return
-    const key = String(appId)
-    if (recencyMarkedAppRef.current === key) return
-    recencyMarkedAppRef.current = key
-
-    // The navigation is already authoritative locally, so move the app in
-    // Recents immediately while the durable cross-session marker catches up.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedApp = () => {
-      queryClient.setQueryData(appQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(app => (
-            Number(app.id) === appId
-              ? { ...app, last_opened_at: lastOpenedAt }
-              : app
-          ))
-          : rows
-      ))
-    }
-    promoteCachedApp()
-    void api.apps.markOpened(appId)
-      .then(response => {
-        if (response.ok) {
-          promoteCachedApp()
-          void chatAppArtifactQueries.invalidateAll(queryClient)
-        } else {
-          appQueries.list.invalidate(queryClient)
-        }
-      })
-      // Offline navigation remains useful and keeps the optimistic order for
-      // this session; the next live list fetch restores server truth.
-      .catch(() => {})
-  }, [activeAppId, activeView, queryClient])
-  const recencyMarkedProjectRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'project' || activeProjectId == null) {
-      recencyMarkedProjectRef.current = null
-      return
-    }
-    const projectId = String(activeProjectId)
-    if (!projectId || recencyMarkedProjectRef.current === projectId) return
-    recencyMarkedProjectRef.current = projectId
-    // Recents are this Möbius's own projects: a remote project's opening is
-    // not recorded on its owner's Möbius.
-    if (parseAppSourceProjectId(projectId) || remoteProjectInvite(projectId)) return
-
-    // Projects join the exact same Recents contract as apps: focused opening
-    // promotes locally first, then a tiny navigation-state write makes it
-    // durable without changing the project's content updated_at timestamp.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedProject = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(project => (
-            String(project.id) === projectId
-              ? { ...project, last_opened_at: lastOpenedAt }
-              : project
-          ))
-          : rows
-      ))
-    }
-    promoteCachedProject()
-    void api.projects.markOpened(projectId)
-      .then(response => {
-        if (response.ok) promoteCachedProject()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeProjectId, activeView, queryClient])
-  const recencyMarkedArtifactRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'artifact' || !activeArtifactRef) {
-      recencyMarkedArtifactRef.current = null
-      return
-    }
-    const parsed = tabModel.parseArtifactTabId(activeArtifactRef)
-    if (!parsed || recencyMarkedArtifactRef.current === activeArtifactRef) return
-    recencyMarkedArtifactRef.current = activeArtifactRef
-    if (remoteProjectInvite(parsed.projectId)) return
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedArtifact = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows) ? rows.map(project => (
-          String(project.id) !== parsed.projectId ? project : {
-            ...project,
-            artifacts: (project.artifacts || []).map(artifact => (
-              String(artifact.id) === parsed.artifactId
-                ? { ...artifact, last_opened_at: lastOpenedAt }
-                : artifact
-            )),
-          }
-        )) : rows
-      ))
-    }
-    promoteCachedArtifact()
-    void api.projects.markArtifactOpened(parsed.projectId, parsed.artifactId)
-      .then(response => {
-        if (response.ok) promoteCachedArtifact()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeArtifactRef, activeView, queryClient])
+  useRecencyMarks({ activeView, activeAppId, activeProjectId, activeArtifactRef, queryClient })
   const notificationCenterActionsRef = useRef(null)
   const reconcileNotifications = useCallback(() => {
     notificationCenterActionsRef.current?.reconcile()
