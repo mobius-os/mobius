@@ -44,7 +44,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import build_confinement, project_git, project_member_storage, workspace_files
+from app import build_confinement, project_git, project_member_storage, settled, workspace_files
 from app.agent_roles import FENCE_SCRIPT
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
@@ -880,7 +880,10 @@ async def build_app(
   project's build, held to the free-space reserve)."""
   from app.compiler import CompileError, compile_jsx
 
-  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}), room=room)
+  copied = await settled.run_settled(
+    _copy_project_sources, root, output_dir,
+    excluded_dirs=frozenset({"node_modules"}), room=room,
+  )
   _write_log(log_path, f"Building App: copied {copied} source entries for preview.\n")
   # Compile from the confined copy, never from a symlink back into owner data.
   fd, entry_name = tempfile.mkstemp(prefix="mobius-preview-", suffix=".jsx", dir=output_dir)

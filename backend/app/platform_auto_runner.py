@@ -317,7 +317,7 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
     return await _await_quiet(session_factory, state["schedule"], pending, status)
   if stage == "agent":
     return await _await_agent(session_factory, state["schedule"], pending, status)
-  return _await_boot(pending, status)
+  return await asyncio.to_thread(_await_boot, pending, status)
 
 
 def _installed(status: dict, target: str | None) -> bool:
@@ -348,7 +348,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
         or unfinished["target_sha"] != target):
       return RunResult("needs_help", target, chat_id)
   elif not status["needs_restart"] or status["installed_release_sha"] != target:
-    return _ended(pending, status)
+    return await asyncio.to_thread(_ended, pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
   if busy:
@@ -378,7 +378,7 @@ async def _await_agent(session_factory, schedule, pending: PendingStep, status: 
   if status["state"] == "available":
     # Cancelled from Settings: the update is offered again.
     return RunResult("stopped_overlap", target, chat_id)
-  return _ended(pending, status)
+  return await asyncio.to_thread(_ended, pending, status)
 
 
 def _await_boot(pending: PendingStep, status: dict) -> RunResult:

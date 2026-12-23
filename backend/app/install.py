@@ -5021,8 +5021,8 @@ async def _install_candidate(
             # writer reconciles the worktree to. A clean verdict that yields
             # no entry (e.g. an unreadable tree) is treated as a conflict
             # rather than half-applying a merge we can't materialise.
-            merged_tree = app_git.read_merged_tree(
-              git_source_dir, merge.merged_tree_oid,
+            merged_tree = await asyncio.to_thread(
+              app_git.read_merged_tree, git_source_dir, merge.merged_tree_oid,
             )
             merged_source = {
               rel: data for rel, data in merged_tree.items()

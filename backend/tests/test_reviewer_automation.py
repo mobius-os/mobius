@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -258,12 +259,15 @@ def test_guarded_comment_route_posts_comment_only_once(
     lambda repo, number, head, base: live_checks.append((repo, number, head, base)) or {},
   )
   calls = []
-  monkeypatch.setattr(
-    "app.routes.reviewer._gh",
-    lambda *args: calls.append(args) or SimpleNamespace(
-      stdout='{"html_url":"https://github.test/review/1"}',
-    ),
-  )
+
+  def gh(*args):
+    # GitHub may take many seconds; the event loop must not wait for it.
+    with pytest.raises(RuntimeError):
+      asyncio.get_running_loop()
+    calls.append(args)
+    return SimpleNamespace(stdout='{"html_url":"https://github.test/review/1"}')
+
+  monkeypatch.setattr("app.routes.reviewer._gh", gh)
   payload = {
     "identity": "9" * 64, "repository": "mobius-os/mobius",
     "pr_number": 77, "head_sha": "a" * 40, "base_sha": "b" * 40,

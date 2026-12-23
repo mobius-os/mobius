@@ -414,7 +414,7 @@ async def restart_this_worker(
   # action; repeating it here closes the short source-change window without
   # draining or interrupting work when the source is invalid.
   try:
-    validate_restart_source()
+    await asyncio.to_thread(validate_restart_source)
   except RestartSourceInvalid:
     log.error("planned restart rejected by startup preflight", exc_info=True)
     return
