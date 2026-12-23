@@ -18,7 +18,7 @@ export const EDIT_MODE_CONFIRM = Object.freeze({
 
 /** The row's one-line state. */
 export function editModeLine(allowed, { loadError = false } = {}) {
-  if (allowed === true) return 'On. The agent may change Möbius’s own code. Changes show in Updates › Version.'
+  if (allowed === true) return 'Changes show in Updates › Version.'
   if (allowed === false) return 'Off. The agent asks you first when a task needs it.'
   return loadError ? 'Unavailable' : 'Checking…'
 }

@@ -8,7 +8,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { chooseEditMode, EDIT_MODE_CONFIRM, EDIT_MODE_TITLE, editModeLine } from '../agentEditMode.js'
 
 test('the row says whether the agent may change Möbius, and asks first while off', () => {
-  assert.equal(editModeLine(true), 'On. The agent may change Möbius’s own code. Changes show in Updates › Version.')
+  assert.equal(editModeLine(true), 'Changes show in Updates › Version.')
   assert.equal(editModeLine(false), 'Off. The agent asks you first when a task needs it.')
   assert.equal(editModeLine(undefined), 'Checking…')
   assert.equal(editModeLine(undefined, { loadError: true }), 'Unavailable')
@@ -73,7 +73,7 @@ test('the row is the Settings switch pattern: one labelled switch, its title and
   assert.match(off, />Off\. The agent asks you first when a task needs it\.</)
   const on = rowWith({ allowed: true })
   assert.match(on, /aria-checked="true"/)
-  assert.match(on, />On\. The agent may change Möbius’s own code\. Changes show in Updates › Version\.</)
+  assert.match(on, />Changes show in Updates › Version\.</)
 })
 
 test('the switch waits for the saved state and for a save in flight, and a failed save says so', () => {
