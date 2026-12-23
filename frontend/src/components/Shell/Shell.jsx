@@ -4914,8 +4914,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,

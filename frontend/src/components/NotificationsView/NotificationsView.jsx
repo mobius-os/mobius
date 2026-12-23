@@ -112,6 +112,11 @@ export default function NotificationsView({
     setRecoveryState(current => ({ ...current, [notification.id]: 'working' }))
     try {
       const completed = await onRecoveryAction(notification.id, action)
+      if (completed?.cancelled) {
+        // The owner backed out of a question recovering asked: offer it again.
+        setRecoveryState(({ [notification.id]: _working, ...rest }) => rest)
+        return
+      }
       queryClient.setQueryData(notificationQueries.list.key, current => (
         completeNotificationRecovery(current, notification.id, completed.completedAt)
       ))
@@ -313,7 +318,11 @@ export default function NotificationsView({
                         <button
                           type="button"
                           className="notifications__recovery-action"
-                          disabled={!onRecoveryAction || recoveryStatus === 'working'}
+                          disabled={!onRecoveryAction}
+                          // Not `disabled`: that drops the focus a question
+                          // recovering asks returns here (handleRecovery
+                          // ignores further presses).
+                          aria-disabled={recoveryStatus === 'working' || undefined}
                           onClick={() => handleRecovery(n, recovery)}
                         >
                           {recoveryStatus === 'working' ? 'Restoring…' : recovery.title}
