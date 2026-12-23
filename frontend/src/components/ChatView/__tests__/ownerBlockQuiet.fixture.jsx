@@ -86,7 +86,9 @@ const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'appr
   prompt: 'Close the duplicate pull request?', links: [{ label: 'acme/notes#99', url: 'https://github.com/acme/notes/pull/99' }],
   options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
 // `?elsewhere=1`: approvals open in three chats, as the Notifications panel
-// lists them. `window.refuse` names a chat whose next answers are refused.
+// lists them: the one waiting longest first, `asked` telling which that is.
+// `window.refuse` names a chat whose next answers are refused.
+const asked = ['r-e1', 'r-e3', 'r-e2', 'r-close']
 const pull = (id, repo, number, prompt, about, changes) => ({ asking_run_id: `run-${id}`, id, key: id, kind: 'approval', revision: 1, action_key: `pr-status:${id}`,
   prompt: `${prompt} ${repo}#${number}`, context: about, changes, links: [{ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` }],
   options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] })
@@ -318,7 +320,12 @@ window.fetch = async (input, options = {}) => {
 }
 
 async function serve(path, options) {
-  if (path === '/api/chats/input-requests/approvals') return json(elsewhere)
+  if (path === '/api/chats/input-requests/approvals') {
+    // Slower than the panel opens, unless it was read before.
+    if (elsewhere.length) await new Promise(resolve => setTimeout(resolve, 400))
+    window.approvalsRead = true
+    return json(elsewhere)
+  }
   const answered = elsewhere.find(chat => path === `/api/chats/${chat.chat_id}/input-requests/answers`)
   if (answered) {
     const body = JSON.parse(options.body)
@@ -330,6 +337,7 @@ async function serve(path, options) {
     }
     const requests = answered.requests.filter(request => !ids.includes(request.id))
     elsewhere = elsewhere.map(chat => (chat === answered ? { ...chat, requests } : chat)).filter(chat => chat.requests.length)
+      .sort((a, b) => asked.indexOf(a.requests[0].id) - asked.indexOf(b.requests[0].id))
     return json({ status: 'started', requests, requests_version: 2 }, 202)
   }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {

@@ -344,13 +344,13 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0 12px;
+  gap: 0 20px;
 }
 .qcard.owner-requests .owner-requests__check-foot > .owner-requests__changes {
   margin: 0;
 }
-/* With nothing before it, its label starts at the row's text. */
-.qcard.owner-requests .owner-requests__check-foot > .owner-requests__check-details:first-child {
+/* Its label starts at the row's text wherever it begins a line. */
+.qcard.owner-requests .owner-requests__check-foot > .owner-requests__check-details {
   margin-left: -8px;
 }
 @media (any-pointer: coarse) {

@@ -1,8 +1,8 @@
 """The owner's one list of the approvals open in every chat.
 
 It offers what each chat itself shows and nothing it hides: only approvals,
-only once shown, never one set aside, in a deleted chat or behind a barring
-card, and only to the owner.
+only once shown, never one set aside, in a deleted chat, behind a barring card
+or in a project member's own chat, and only to the owner.
 """
 from datetime import datetime
 
@@ -33,6 +33,16 @@ def _chat(db, chat_id, **fields):
   return chat
 
 
+def _member_chat(db):
+  project = models.Project(id="shared", name="Shared", root_path="/tmp/mobius-tests/shared")
+  member = models.ProjectMember(id="member", project_id=project.id, display_name="Sam", role="editor")
+  db.add_all([project, member])
+  db.flush()
+  chat = _chat(db, "member-chat", project_id=project.id)
+  db.add(models.ProjectGuestChat(chat_id=chat.id, member_id=member.id))
+  return chat.id
+
+
 def _listed(client, auth):
   response = client.get(PATH, headers=auth)
   assert response.status_code == 200, response.text
@@ -48,7 +58,7 @@ def test_the_list_holds_every_chat_s_shown_approvals_and_nothing_else(client, au
   aside.muted_revision = aside.revision
   _ask(db, _chat(db, "gone", deleted_at=datetime(2026, 1, 1)).id, "deleted")
   _ask(db, _chat(db, "barred", pending_question_id="card").id, "hidden")
-  db.commit()
+  _ask(db, _member_chat(db), "private")
 
   assert _listed(client, auth) == {chat.id: ["first"], "other": ["second"]}
   entry = client.get(PATH, headers=auth).json()[1]

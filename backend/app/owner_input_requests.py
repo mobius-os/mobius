@@ -1622,13 +1622,16 @@ def open_approvals(db: Session) -> list[dict[str, Any]]:
 
   Entries are the ones the chat itself shows, so they are answered through
   that chat at the revision given here. A chat whose barring card hides its
-  requests offers none, and an approval set aside (`is_muted`) stays in its
-  chat alone.
+  requests offers none, an approval set aside (`is_muted`) stays in its chat
+  alone, and a project member's chat is that member's, never the owner's.
   """
   rows = (
     _shown_open(db).add_columns(models.Chat.title)
     .join(models.Chat, models.Chat.id == models.OwnerInputRequest.chat_id)
-    .filter(_not_muted(), models.Chat.deleted_at.is_(None), models.Chat.pending_question_id.is_(None))
+    .filter(
+      _not_muted(), models.Chat.deleted_at.is_(None), models.Chat.pending_question_id.is_(None),
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
+    )
     .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
     .all()
   )

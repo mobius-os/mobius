@@ -27,6 +27,16 @@ async function withLine({ viewport, mobile }, run) {
     await page.addStyleTag({ url: '/vendor/fonts/mobius-fonts.css' })
     await page.addStyleTag({ content: DARK })
     await page.evaluate(() => document.fonts?.ready)
+    await page.waitForFunction(() => window.approvalsRead)
+    // Whether the approvals line is above the notifications, in every frame from the panel's opening.
+    await page.evaluate(() => {
+      window.lineSeen = new Set()
+      const watch = () => {
+        if (document.querySelector('.notifications__list')) window.lineSeen.add(!!document.querySelector('.approvals-line'))
+        requestAnimationFrame(watch)
+      }
+      watch()
+    })
     await press(mobile, page.getByRole('button', { name: /notifications/i }).first())
     const line = page.locator('.approvals-line')
     await line.waitFor({ timeout: 20000 })
@@ -39,6 +49,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 426, height: 860 },
     await withLine({ viewport, mobile }, async (page, line) => {
       assert.match(await line.innerText(), /4 approvals waiting\s+In 3 chats/)
       await settled(page)
+      assert.deepEqual(await page.evaluate(() => [...window.lineSeen]), [true], 'the line never comes late and pushes the notifications down')
       await shot(page, `approvals-line-${device}.png`)
       await press(mobile, line)
 
