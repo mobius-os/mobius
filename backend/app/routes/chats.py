@@ -132,6 +132,7 @@ from app.tool_output_storage import (
 )
 from app.usage_metrics import (
   CHAT_TOKEN_FIELDS,
+  cost_is_estimate,
   run_usage_quality,
   summarize_chat_run_tokens,
 )
@@ -3048,13 +3049,15 @@ def get_chat_usage(
     .all()
   )
   token_summary = summarize_chat_run_tokens(runs)
-  costs = [float(run.cost_usd) for run in runs if run.cost_usd is not None]
+  priced = [run for run in runs if run.cost_usd is not None]
+  costs = [float(run.cost_usd) for run in priced]
 
   return {
     "chat_id": chat_id,
     "coverage": {
       **token_summary["coverage"],
       "runs_with_cost": len(costs),
+      "runs_with_estimated_cost": sum(cost_is_estimate(run.usage_json) for run in priced),
     },
     "totals": {
       **token_summary["totals"],
@@ -3069,6 +3072,7 @@ def get_chat_usage(
         "started_at": run.started_at,
         "ended_at": run.ended_at,
         "cost_usd": run.cost_usd,
+        "cost_estimated": run.cost_usd is not None and cost_is_estimate(run.usage_json),
         **{field: getattr(run, field) for field in CHAT_TOKEN_FIELDS},
         "model_context_window": run.model_context_window,
         "usage": run.usage_json,
