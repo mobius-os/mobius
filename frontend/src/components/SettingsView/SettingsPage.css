@@ -580,8 +580,8 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   overflow-wrap: anywhere;
 }
 .settings-subhead__logo { display: grid; flex: none; }
-/* Each logo carries its own size from where it is drawn small. */
-.settings-subhead__logo > * { display: block; width: 28px; height: 28px; }
+/* Logos are sized for small rows; draw them at title size here. */
+.settings-subhead .settings-subhead__logo > * { width: 28px; height: 28px; }
 .settings-subhead__status { margin-top: 6px; color: var(--muted); font-size: 14px; line-height: 1.4; }
 
 /* ── Buttons that only Settings sub-pages need ────────────────────────── */

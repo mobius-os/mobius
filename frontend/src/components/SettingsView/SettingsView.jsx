@@ -287,7 +287,7 @@ export function ProviderRowsSkeleton({ providers, connected = null }) {
 }
 
 /** A sub-page's top: a link back, named after the page it opens, then this
- *  page's own title, a provider's logo and its plan or state. */
+ *  page's own title, a provider's logo and a status line. */
 function SettingsSubhead({ title, logo, status, onBack, parent = 'Settings' }) {
   return (
     <>
