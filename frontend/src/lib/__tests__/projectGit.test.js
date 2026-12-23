@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   canInitializeProjectGit,
+  changeTree,
   gitAnnotationForEntry,
   gitChangeCount,
   gitIdentityLabel,
@@ -16,6 +17,14 @@ const changes = [
   { path: 'src/app.js', status: 'added', staged: true },
   { path: 'src/lib/new.js', status: 'untracked', staged: false },
 ]
+
+test('changed files are listed in their folders, and a chain of single folders is one row', () => {
+  const { folders, files } = changeTree(['z.md', 'b/one/two/x.md', 'a/2.md', 'a/1.md', 'a/deep/3.md'].map(path => ({ path })))
+  assert.deepEqual(files.map(file => file.path), ['z.md'])
+  assert.deepEqual(folders.map(folder => [folder.name, folder.path]), [['a', 'a'], ['b/one/two', 'b/one/two']])
+  assert.deepEqual(folders[0].files.map(file => file.path), ['a/1.md', 'a/2.md'])
+  assert.deepEqual(folders[0].folders.map(folder => folder.path), ['a/deep'])
+})
 
 test('file annotations preserve concise Git status and readable meaning', () => {
   assert.deepEqual(

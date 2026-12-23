@@ -328,6 +328,21 @@ function useAppWaitingPaymentsQuery(appId, { enabled = true, visible = true } = 
   })
 }
 
+// What the owner can spend, shown beside a price while its Pay sheet is up.
+// Read afresh each time the sheet appears and on a return to the tab, where
+// the owner may have just bought credits. Unreadable, the sheet asks without it.
+function useCreditsBalanceQuery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: ['credits-balance'],
+    enabled,
+    queryFn: async () => jsonOrThrow(await api.apps.creditsBalance(), 'credits balance fetch failed:'),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: true,
+  })
+}
+
 function useAppTokenQuery(appId, { enabled = true } = {}) {
   return useQuery({
     queryKey: ['app-token', appId],
@@ -820,6 +835,7 @@ export const appQueries = {
       queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
     ]),
   },
+  creditsBalance: { useQuery: useCreditsBalanceQuery },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({

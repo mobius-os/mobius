@@ -5,7 +5,9 @@
   /* The shell draws edge-to-edge, so the last rows must scroll clear of the
      device's navigation bar / home indicator. --shell-bottom-inset is 0 while
      the shell is fitted above a keyboard, which already covers the bar. */
-  padding: 28px 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
+  /* Named because a sub-page's sticky bar cancels it (SettingsPage.css). */
+  --settings-top: 28px;
+  padding: var(--settings-top) 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   scrollbar-gutter: stable;
 }
 
@@ -31,9 +33,10 @@
   margin: 0;
 }
 .settings__title {
-  font-size: 24px;
+  font-size: 28px;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
   margin-bottom: 18px;
 }
 
@@ -380,7 +383,8 @@
    overflow. Tested against the 280px pane floor. */
 @container settings (max-width: 400px) {
   .settings {
-    padding: 18px 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
+    --settings-top: 18px;
+    padding: var(--settings-top) 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   }
 
   .settings__title {

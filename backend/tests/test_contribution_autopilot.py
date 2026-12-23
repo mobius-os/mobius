@@ -172,7 +172,7 @@ def test_completion_cannot_claim_unrecorded_public_work(db):
     head_sha="f" * 40,
   )
   assert result == {
-    "status": "ok", "escalate": False, "productive": False,
+    "status": "ok", "escalate": False, "productive": False, "attention_key": "k",
   }
   row = autopilot.get_row(db, 1, "rec")
   assert row.rounds_used == 0
@@ -195,6 +195,7 @@ def test_no_change_round_can_settle_exact_attention_without_public_noise(db):
 
   assert result == {
     "status": "ok", "escalate": False, "productive": True,
+    "attention_key": "review:all-clear",
   }
   row = autopilot.get_row(db, 1, "rec")
   assert row.rounds_used == 1

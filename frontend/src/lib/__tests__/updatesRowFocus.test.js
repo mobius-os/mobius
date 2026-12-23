@@ -44,7 +44,7 @@ const row = update => h(PlatformUpdatesView, { update, onOpenChat: () => {} })
 // The real hook marks the run busy in the same press that closes the review;
 // the stubbed update is made busy just before the press to match.
 function applyFromReview(view) {
-  click(view.container.querySelectorAll('button').find(button => button.textContent === 'Review update'))
+  click(view.container.querySelectorAll('button').find(button => button.getAttribute('aria-label') === 'Review update'))
   view.rerender(row(applying))
   const apply = view.container.querySelector('.stub-apply')
   apply.focus()

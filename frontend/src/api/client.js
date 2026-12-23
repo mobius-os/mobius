@@ -1380,6 +1380,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {
@@ -2100,11 +2101,8 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
-    // The release channel, the running version and its local changes.
+    // The release channel and the running version.
     version: () => apiFetch('/platform/version'),
-    versionDiff: ({ head, comparison, tree }) => apiFetch(
-      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
-    ),
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
@@ -2115,16 +2113,6 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ agent_may_change_mobius: allowed }),
     }),
-    // Save the local changes summarised as head/comparison/tree, then run the
-    // official version they were made on; and the saved sets that keeps.
-    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
-      method: 'POST',
-      body: JSON.stringify({ head, comparison, tree }),
-    }),
-    savedChanges: () => apiFetch('/platform/version/saved'),
-    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
-    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
-    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

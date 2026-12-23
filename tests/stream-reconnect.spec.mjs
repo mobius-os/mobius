@@ -990,7 +990,8 @@ test.describe('Stream reconnection', () => {
     // Wait for it to land as a server-confirmed queued row, then cancel it.
     await expect(page.getByRole('button', { name: 'Send queued message now' }))
       .toBeVisible()
-    await page.locator('[data-chat-surface="painted"] .queued__cancel').first().click()
+    await page.locator('[data-chat-surface="painted"]').getByRole('button', { name: 'Cancel queued message' }).click()
+    await page.locator('[data-chat-surface="painted"]').getByRole('button', { name: 'Confirm cancel queued message' }).click()
     await expect(page.locator('[data-chat-surface="painted"] .queued__row')).toHaveCount(0)
 
     // Stop: with the queue cleared the primary action is Stop again. Stop
