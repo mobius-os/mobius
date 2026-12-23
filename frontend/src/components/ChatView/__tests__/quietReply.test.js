@@ -105,6 +105,7 @@ test('the owner-facing moments stay out of the line; ordinary work and harmless 
     tool('p1', 'PeerMessage', '', { peer_message: { direction: 'send', status: 'sent', peers: ['Reviewer'], count: 1, kind: 'note', body: 'hi' } }),
     tool('n1', 'mcp__mobius_control__notify_owner', 'Build finished'),
     tool('s1', 'mcp__mobius_control__send_agent_message', 'note'),
+    tool('s2', 'mcp__mobius_control__message_agent', 'follow-up'),
     { type: 'helper_result', id: 'h1', status: 'completed' },
     ...FAILED_SERVICE_CALLS,
   ]) {
@@ -137,6 +138,7 @@ test('prose stays when it is the answer, leads into a card, shows a picture, or 
   assert.deepEqual(marked([text('Which colour should it use?'), { type: 'question', question_id: 'q', questions: [] }, work, text(FINAL)]), [],
     'prose leading into a question card stays with it')
   assert.deepEqual(marked([text('Here it is: ![header](/x.png)'), work, text(FINAL)]), [], 'prose showing a picture stays')
+  assert.deepEqual(marked([text('See the page:\n\n[Open "Plan" →](/shell/?app=pages&intent=artifact:plan)'), work, text(FINAL)]), [], 'a link card stays')
   assert.deepEqual(marked([text('Looking.'), memory, work, text(FINAL)]), ['Looking.'])
   const resumed = foldFinishedReply([
     { key: 'a', message: { role: 'assistant', blocks: [work, text('Paused here.')] } },
@@ -144,6 +146,23 @@ test('prose stays when it is the answer, leads into a card, shows a picture, or 
   ])
   assert.deepEqual(resumed.rows.flatMap(row => row.message.blocks.filter(block => block.reply_folded)), [],
     'prose before a continuation card stays')
+})
+
+test('an answer never folds behind the closing up or the sign-off that follows it', () => {
+  const marked = blocks => foldFinishedReply([{ key: 'k', message: { role: 'assistant', blocks } }])
+    .rows[0].message.blocks.filter(block => block.reply_folded).map(block => block.content)
+  const work = tool('w', 'Bash', 'ls')
+  const report = 'The switch is in.\n\nIt follows your theme until you flip it, and it remembers your choice.'
+  const goal = tool('g', 'mcp__mobius_control__update_goal', '{"complete":true}')
+  const save = tool('m', 'mcp__mobius_control__memory_remember', 'x', { routine: true })
+  for (const closing of [[goal], [save], [thinking('wrap up', 5), goal],
+    [{ type: 'activity', tool_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: save }] }]]) {
+    assert.deepEqual(marked([work, text('It works.'), ...closing, text('All saved.')]), [], 'bookkeeping is not work')
+  }
+  assert.deepEqual(marked([text(PROGRESS_1), work, text(report), work, text('Done.')]), [PROGRESS_1],
+    'a full report stays above a short sign-off, notes still fold')
+  assert.deepEqual(marked([text(report), work, text(`${report}\n\nI also checked both themes on a phone-width screen.`)]), [report],
+    'an earlier message folds once a fuller answer replaces it')
 })
 
 test('the line says how long the work took and how many steps', () => {

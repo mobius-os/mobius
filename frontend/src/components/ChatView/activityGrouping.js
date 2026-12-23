@@ -125,7 +125,7 @@ export function foldAppActivityOperations(entries) {
 // agents, notifications, helper results and a failed call to a connected
 // service or app, plus every card, error and file (those are never agent
 // work). Live work is never folded.
-const MESSAGE_CONTROLS = new Set(['send_agent_message', 'read_agent_message', 'memory_search', 'memory_read'])
+const MESSAGE_CONTROLS = new Set(['send_agent_message', 'message_agent', 'read_agent_message', 'memory_search', 'memory_read'])
 
 export function staysOutsideReplyFold(item) {
   if (item?.type === 'helper_result') return true
@@ -143,8 +143,26 @@ export function foldsIntoReplyLine(item) {
 }
 
 const hasText = block => block?.type === 'text' && typeof block.content === 'string' && !!block.content.trim()
-// Prose that shows a picture or an app keeps its place.
-const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-app/
+// Prose that shows a picture, an app, a 3D scene or a link on its own line
+// (which can draw a card) keeps its place.
+const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|3d)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
+
+// Closing up after an answer: thinking, saves, and Goal, Wait, request and claim
+// calls. None of it makes the prose before it a progress note.
+const BOOKKEEPING = new Set(['GoalControl', 'WaitControl', 'AskControl', 'WorkClaim'])
+
+function isBookkeeping(item) {
+  if (item.type === 'activity') {
+    return !item.positioned_entries?.length && !!item.entries?.length
+      && (!Number.isInteger(item.tool_count) || item.tool_count === item.entries.length)
+      && item.entries.every(entry => isBookkeeping(entry?.item || {}))
+  }
+  return item.type === 'thinking' || isRoutineTool(item) || BOOKKEEPING.has(effectiveToolName(item))
+}
+
+// An answer of several paragraphs is not a progress note because a shorter
+// sign-off ("Done.") came after it.
+const isFuller = (text, last) => text.trim().length > last.trim().length && /\S\s*\n\s*\n\s*\S/.test(text)
 
 function foldSteps(item) {
   if (item.type !== 'activity') return 1
@@ -158,9 +176,9 @@ const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.len
   : message.content ? [{ type: 'text', content: message.content, markdown_range: message.markdown_range }] : []
 
 /** The one line a finished reply's rows fold into, or null when nothing
- *  folds. Prose folds only when folded work and then more prose follow it:
- *  the last prose (the answer) and prose leading into a card, an error or a
- *  Goal/Wait/continuation card stay. Folded prose is marked `reply_folded`;
+ *  folds. Prose folds only when real work and then more prose follow it: the
+ *  last prose (the answer), a fuller answer before a short sign-off, and prose
+ *  leading into a card, an error or a Goal/Wait/continuation card stay. Folded prose is marked `reply_folded`;
  *  work is classified where it is drawn (foldsIntoReplyLine). `headKey` is
  *  the row that draws the line, at its first folded block. Pure. */
 export function foldFinishedReply(rows) {
@@ -172,6 +190,7 @@ export function foldFinishedReply(rows) {
     rowBlocks(message).forEach((block, index) => seq.push({ at, index, block }))
     if (message.goal_summaries?.length || message.wait_summaries?.length) seq.push({ boundary: true })
   })
+  const last = seq.findLast(({ block }) => hasText(block))?.block.content || ''
   const folded = new Set()
   let steps = 0
   let head = -1
@@ -182,11 +201,11 @@ export function foldFinishedReply(rows) {
       if (head < 0) head = i
       return
     }
-    if (!hasText(block) || SHOWS_SOMETHING.test(block.content)) return
+    if (!hasText(block) || SHOWS_SOMETHING.test(block.content) || isFuller(block.content, last)) return
     let work = false
     for (let j = i + 1; j < seq.length && !seq[j].boundary; j += 1) {
       const next = seq[j].block
-      if (foldsIntoReplyLine(next)) work = true
+      if (foldsIntoReplyLine(next)) work ||= !isBookkeeping(next)
       else if (hasText(next)) {
         if (work) folded.add(i)
         break
