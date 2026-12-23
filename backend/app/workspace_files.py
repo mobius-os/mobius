@@ -123,11 +123,14 @@ def list_entries(
   hidden_dirs: frozenset[str] = frozenset(),
   hidden_root_dirs: frozenset[str] = frozenset(),
   left_out: list[str] | None = None,
+  looked_in: list[str] | None = None,
 ) -> dict:
   """List a directory in stable folder-first order with a shared hard cap.
   ``left_out``, when given, collects what the listing passed over without
   looking inside: each link, and each hidden name (a folder's with a
-  trailing slash). It is as complete as the listing: whole unless truncated."""
+  trailing slash). ``looked_in`` collects the folders below ``directory`` it
+  did look inside, whatever they hold. Both are as complete as the listing:
+  whole unless truncated."""
   root = root.resolve()
   if not directory.exists():
     return {"path": path, "entries": [], "truncated": False}
@@ -185,6 +188,8 @@ def list_entries(
           continue
         if child.is_dir():
           queue.append(child)
+          if looked_in is not None:
+            looked_in.append(child.relative_to(root).as_posix() + "/")
           continue
         if len(entries) >= LIST_LIMIT:
           truncated = True

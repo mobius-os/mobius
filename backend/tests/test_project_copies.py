@@ -75,6 +75,38 @@ def test_a_left_out_name_that_is_not_utf8_is_shown_escaped(client, auth):
   assert review.json()['left_out'] == ['caf\\xe9.sqlite']
 
 
+def test_names_that_look_alike_once_escaped_are_both_shown(client, auth):
+  import os
+  project, root = fixture_project(client, auth)
+  for name in (b'caf\xe9.sqlite', b'caf\\xe9.sqlite', b'a\n.db', b'a\\x0a.db'):
+    with open(os.path.join(os.fsencode(root), name), 'wb'):
+      pass
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  assert sorted(review['left_out']) == sorted(['caf\\xe9.sqlite', 'caf\\\\xe9.sqlite', 'a\\x0a.db', 'a\\\\x0a.db'])
+
+
+@pytest.mark.parametrize('holding', ['nothing', 'only skipped folders', 'many links', 'files'])
+def test_a_left_out_folder_is_named_once_whatever_it_holds(client, auth, holding):
+  project, root = fixture_project(client, auth)
+  look = lambda: client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  before = look()
+  folder = root / 'app' / 'Data'
+  folder.mkdir(parents=True)
+  if holding == 'only skipped folders':
+    (folder / 'node_modules' / 'pkg').mkdir(parents=True)
+    (folder / 'inner' / 'data').mkdir(parents=True)
+  elif holding == 'many links':
+    for n in range(24):
+      (folder / f'link{n}').symlink_to(root)
+  elif holding == 'files':
+    (folder / 'inner').mkdir()
+    (folder / 'inner' / 'users.json').write_text('{}')
+  (root / 'empty').mkdir()  # a folder that keeps nothing out is not named
+  review = look()
+  assert (review['left_out'], review['left_out_more']) == (['app/Data/'], False)
+  assert review['digest'] == before['digest'], 'what is shared is the same'
+
+
 def test_a_project_too_large_to_look_through_is_refused_without_a_partial_list(client, auth, monkeypatch):
   import os
   from app import workspace_files
