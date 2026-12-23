@@ -239,7 +239,7 @@ test('credits open as their own page from a row between Profile and Möbius mode
   // The Settings overview no longer carries the wallet itself.
   assert.doesNotMatch(view, /<WalletSection|<WalletConnect/)
   assert.match(accountPage, /\{editable && <ProfileSection identity=\{identity\} \/>\}\s*<CreditsLink summary=\{creditsSummary\} onOpen=\{onOpenCredits\} \/>\s*<ModelsLink/)
-  assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?backLabel="Back to Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
+  assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?parent="Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
   // Settings owns the one wallet both pages share, read only while one is
   // open; the Credits page does not, so stepping back mid-checkout keeps it.
   assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
@@ -257,14 +257,12 @@ test('provider-dependent model controls stay unavailable until connected', () =>
   assert.match(view, /configuredProviders=\{configuredProviders\}/)
 })
 
-test('Settings sub-page back button has a 44px touch target and keeps the shared 18px icon', () => {
-  assert.match(view, /className="settings-subhead__back"[\s\S]*<ArrowLeft width=\{18\} height=\{18\}/)
-  const backStyle = pageCss.match(/\.settings-subhead__back\s*\{([^}]+)\}/s)[1]
-  assert.match(backStyle, /display:\s*grid;/)
-  assert.match(backStyle, /width:\s*36px;/)
-  assert.match(backStyle, /height:\s*36px;/)
-  // 36px button + 4px on every side = a 44px touch target.
-  assert.match(pageCss, /\.settings-subhead__back::before\s*\{[^}]*inset:\s*-4px;/s)
+test('Settings sub-pages open with a link back to the page they came from, 44px tall', () => {
+  assert.match(view, /className="settings-back__link" aria-label=\{`Back to \$\{parent\}`\} onClick=\{onBack\}>\s*<ChevronLeft[^>]*\/>\{parent\}/)
+  assert.match(pageCss, /\.settings-back__link\s*\{[^}]*min-height:\s*44px;/s)
+  // One level down from Settings, the link names that page instead.
+  assert.match(view, /title="Credits"\s*parent="Möbius"/)
+  assert.match(view, /parent="Keys"/)
   assert.doesNotMatch(view, />←<\/button>/)
 })
 
@@ -298,7 +296,7 @@ test('appearance indicator waits for the same seeded theme repaint as the palett
 
 
 test('Settings keeps spacious grouped lists and full model summaries', () => {
-  assert.match(css, /\.settings\s*\{[^}]*padding:\s*28px 22px calc\(20px \+ /s)
+  assert.match(css, /\.settings\s*\{[^}]*--settings-top:\s*28px;\s*padding:\s*var\(--settings-top\) 22px calc\(20px \+ /s)
   assert.match(pageCss, /\.settings-list\s*\{[^}]*border-radius:\s*12px;/s)
   assert.match(pageCss, /\.settings-item\s*\{[^}]*min-height:\s*56px;/s)
   assert.match(css, /\.settings-bg-row\s*\{[^}]*min-height:\s*64px;/s)
