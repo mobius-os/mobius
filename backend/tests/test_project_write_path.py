@@ -578,8 +578,8 @@ def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
   real = project_versions.keep_file
   done = []
 
-  def keep_then_edit(project_id, path):
-    kept = real(project_id, path)
+  def keep_then_edit(project_id, path, **planned):
+    kept = real(project_id, path, **planned)
     if path == target and not done:
       done.append(True)
       target.write_text(text)
@@ -812,8 +812,8 @@ def test_a_delete_never_removes_a_folder_put_in_place_of_the_file_it_decided_on(
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_swap(project, path):
-    kept = real(project, path)
+  def keep_then_swap(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and path.is_file():
       path.unlink()
       path.mkdir()
@@ -837,8 +837,8 @@ def test_a_failed_move_never_removes_a_file_it_did_not_write_at_its_new_name(cli
   project_id, _mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_interfere(project, path):
-    kept = real(project, path)
+  def keep_then_interfere(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and not (root / "renamed.txt").exists():
       (root / "renamed.txt").write_text("written directly\n")
       path.write_text("edited meanwhile\n")
@@ -2089,24 +2089,118 @@ def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, 
   assert not (root / "b.txt").exists()
 
 
-def test_members_keep_a_fixed_reserve_free_not_the_volumes_constrained_line(monkeypatch):
+def test_members_keep_a_fixed_reserve_free_above_the_volumes_critical_line(monkeypatch):
   from types import SimpleNamespace
 
-  def disk(free):
-    return lambda _path: SimpleNamespace(free=free)
+  from app import resource_pressure
 
   mib = 1024 * 1024
+  total = 8800 * mib
+
+  def disk(free):
+    return lambda _path: SimpleNamespace(free=free, total=total)
+
+  critical = resource_pressure.disk_critical_below_bytes(total)
+  # A twentieth of the volume, the line below which every new agent turn of
+  # the owner's waits.
+  assert critical == total // 20
   assert project_member_storage.MEMBER_DISK_RESERVE_BYTES == 256 * mib
-  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(266 * mib))
-  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(266 * mib))
-  # An 8.8 GB volume with 600 MB free is below its constrained line (a tenth),
-  # yet members may still add to it.
-  assert project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+  line = critical + 256 * mib
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(line + 10 * mib))
+  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(line + 10 * mib))
+  # 600 MB free is above the critical line yet within the reserve over it:
+  # members filling it would stop her agents.
+  assert not project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+  # 800 MB free is below the constrained line (a tenth), yet members may
+  # still add to it.
+  assert project_member_storage.has_room_for(50 * mib, disk_usage=disk(800 * mib))
 
   def unreadable(_path):
     raise OSError("statvfs failed")
 
   assert project_member_storage.has_room_for(10 * mib, disk_usage=unreadable)
+
+
+def _versions_counted(project_id) -> int:
+  from app.config import get_settings
+  path = Path(get_settings().data_dir) / "project-knowledge" / project_id / "member-versions.json"
+  return sum(size for _at, size in json.loads(path.read_text())) if path.exists() else 0
+
+
+def test_the_versions_a_members_saves_keep_are_counted_and_refused_past_their_limit(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  # Rewriting one file never adds to what members hold, but every save keeps
+  # the version it writes.
+  revision = None
+  for letter in "abc":
+    _save(client, mo, project_id, "a.txt", letter * 400, revision)
+    revision = _rev(letter * 400)
+  assert sum(_counted(project_id).values()) == 400
+  three = _versions_counted(project_id)
+  assert three >= 3 * 400
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", three + three // 2)
+  for letter in "defghijk":
+    response = client.put(
+      f"/api/projects/{project_id}/file?path=a.txt", headers=mo,
+      json={"content": letter * 400, "expected_revision": revision},
+    )
+    if response.status_code != 200:
+      break
+    revision = _rev(letter * 400)
+  assert response.status_code == 413
+  assert response.json()["detail"]["code"] == "project_storage_limit"
+  assert "earlier versions" in response.json()["detail"]["message"]
+  assert (root / "a.txt").read_text() != letter * 400
+  counted = _versions_counted(project_id)
+  assert counted <= three + three // 2
+  # A removal still lands, so members can always make room.
+  removed = client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo)
+  assert removed.status_code == 200, removed.text
+  # The owner is held to neither limit, and her saves are not counted.
+  _save(client, auth, project_id, "a.txt", "o" * 2000, None)
+  _save(client, auth, project_id, "a.txt", "p" * 2000, _rev("o" * 2000))
+  assert _versions_counted(project_id) == counted
+
+
+def test_versions_a_member_hands_over_are_counted_and_refused_past_their_limit(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  first = client.put(f"/api/projects/{project_id}/versions/{_rev('v' * 1000)}", headers=mo, content=b"v" * 1000)
+  assert first.status_code == 204, first.text
+  one = _versions_counted(project_id)
+  assert one >= 1000
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", one * 2 + one // 2)
+  # Handing over one kept already keeps nothing more.
+  again = client.put(f"/api/projects/{project_id}/versions/{_rev('v' * 1000)}", headers=mo, content=b"v" * 1000)
+  assert again.status_code == 204, again.text
+  assert _versions_counted(project_id) == one
+  for letter in "wxyz":
+    response = client.put(
+      f"/api/projects/{project_id}/versions/{_rev(letter * 1000)}", headers=mo, content=letter.encode() * 1000,
+    )
+    if response.status_code != 204:
+      break
+  assert response.status_code == 413
+  assert response.json()["detail"]["code"] == "project_storage_limit"
+  assert project_versions.read(project_id, _rev(letter * 1000)) is None
+  # Hers are never counted.
+  owner = client.put(f"/api/projects/{project_id}/versions/{_rev('o' * 5000)}", headers=auth, content=b"o" * 5000)
+  assert owner.status_code == 204, owner.text
+
+
+def test_versions_kept_longer_ago_than_the_store_holds_them_no_longer_count(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "a" * 600, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", _versions_counted(project_id) + 100)
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=b.txt", headers=mo,
+    json={"content": "b" * 1000, "expected_revision": None},
+  ).status_code == 413
+  later = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  monkeypatch.setattr(project_member_storage.time, "time", lambda: later)
+  _save(client, mo, project_id, "b.txt", "b" * 1000, None)
 
 
 def test_while_the_disk_is_low_a_member_write_is_refused_and_the_owners_lands(client, auth, db, monkeypatch):
@@ -2292,13 +2386,14 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
   each pass on the same free space."""
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   block = storage_io.BLOCK_BYTES
-  # Room for one block each of a new file, its kept version, the count and
-  # the store folder that version may need.
-  free_above_reserve = 4 * block
+  # Room for one block each of a new file, its kept version and the store
+  # folder that version may need, and for each count two (as admitted, then
+  # as settled) and the project's state folder.
+  free_above_reserve = 9 * block
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
   assert client.put(
     f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
-    json={"content": "y" * (2 * block + 1), "expected_revision": None},
+    json={"content": "y" * (4 * block + 1), "expected_revision": None},
   ).status_code == 413
   _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
   with project_member_storage.reserved("member:other", 600):
@@ -2315,8 +2410,8 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
 def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db, monkeypatch):
   """What a member's write is admitted for covers the file, its version
   compressed (which can be larger than the file), the version it replaces
-  unless already kept, and the count itself. A removal of a kept file needs
-  no room, so members can still make some on a full disk."""
+  unless already kept, and the count itself. A removal of a kept file
+  needs room for the count alone, written once."""
   import zlib
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   asked: list[int] = []
@@ -2332,10 +2427,10 @@ def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db,
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=direct.txt", headers=mo).status_code == 200
   assert asked and asked[-1] >= 30_000
-  # A file saved through the write path is kept already: its removal asks for nothing.
+  # A file saved through the write path is kept already: its removal only gives its count back.
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
-  assert asked == []
+  assert asked == [storage_io.on_volume(counts)]
 
 
 def _on_volume(project_id: str, root: Path) -> dict[Path, int]:
@@ -2352,6 +2447,208 @@ def _added(before: dict[Path, int], after: dict[Path, int]) -> int:
   """What landing added to the volume before freeing anything: every new
   or grown file and folder."""
   return sum(size for path, size in after.items() if size > before.get(path, 0))
+
+
+def _free(monkeypatch, above_critical: int):
+  """The volume has this much free above its critical line."""
+  room = above_critical - project_member_storage.MEMBER_DISK_RESERVE_BYTES
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda **_kwargs: room)
+
+
+def test_a_removal_lands_in_the_reserve_and_stops_at_the_critical_line(client, auth, db, monkeypatch):
+  """Within the reserve nothing can be added, but a removal that first keeps
+  what it removes still lands, down to the critical line and not past it."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  for name in ("a.bin", "b.bin"):
+    (root / name).write_bytes(os.urandom(20_000))  # never kept: a removal keeps it first
+  _free(monkeypatch, 1024 * 1024)
+  added = client.put(f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
+                     json={"content": "new", "expected_revision": None})
+  assert added.status_code == 413 and added.json()["detail"]["code"] == "storage_low"
+  removed = client.delete(f"/api/projects/{project_id}/file?path=a.bin", headers=mo)
+  assert removed.status_code == 200, removed.text
+  assert not (root / "a.bin").exists()
+  _free(monkeypatch, 10_000)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=b.bin", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "b.bin").exists()
+  assert project_member_storage._reserved == 0
+
+
+def test_giving_a_count_back_is_held_to_the_critical_line_too(client, auth, db, monkeypatch):
+  """Removing a kept file frees its blocks, but first the count file is
+  written anew beside the old one: a long one takes several blocks."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _free(monkeypatch, 10**12)
+  _save(client, mo, project_id, "small.txt", "tiny", None)
+  counts = _counted(project_id)
+  for n in range(600):
+    name = f"{n:03}-{'x' * 40}.txt"
+    (root / name).write_text("1")
+    counts[name] = 1
+  project_member_storage._store(project_id, counts)
+  # The new file, whole, before the old one goes.
+  taken = storage_io.on_volume(len(json.dumps(counts, sort_keys=True)))
+  assert taken > 4 * storage_io.BLOCK_BYTES
+  _free(monkeypatch, taken - 1)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "small.txt").exists() and _counted(project_id) == counts
+  _free(monkeypatch, taken)
+  held: list[int] = []
+  give_back = project_member_storage._give_back
+  monkeypatch.setattr(project_member_storage, "_give_back",
+                      lambda *args: (held.append(project_member_storage._reserved), give_back(*args)))
+  assert client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo).status_code == 200
+  assert held == [taken]
+  assert "small.txt" not in _counted(project_id)
+  assert project_member_storage._reserved == 0
+
+
+@pytest.mark.parametrize("planned, found", [
+  pytest.param(b"one\n", b"edited directly", id="small"), pytest.param(b"one\n", b"L" * 5000, id="small-to-large"),
+  pytest.param(b"L" * 6000, b"edited directly", id="large-to-small"), pytest.param(b"L" * 6000, b"M" * 5000, id="large"),
+  pytest.param(None, b"new here", id="none"),
+])
+def test_an_edit_made_between_plan_and_backup_leaves_nothing_uncounted(client, auth, db, monkeypatch, planned, found):
+  """A direct editor changes the file after a member's save was planned: the
+  save is not made, the edit stays, and the store took nothing of it."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 2000)
+  target = root / "file.bin"
+  if planned is not None:
+    target.write_bytes(planned)
+  write = project_writes.Write(
+    project_id=project_id, root=root, path="file.bin", content=b"theirs",
+    replaces=project_versions.revision_of(planned) if planned is not None else None,
+    actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
+  )
+  before = _versions_counted(project_id)
+  landing = project_writes.plan([write])
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    with project_member_storage.counted(project_id, root, write.actor_key, landing) as count:
+      target.write_bytes(found)
+      count.report(project_writes.land_many(landing))
+  assert target.read_bytes() == found
+  assert project_versions.read(project_id, project_versions.revision_of(found)) is None
+  assert project_versions.originals_held(project_id) == {}
+  assert _versions_counted(project_id) == before
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_large_original_a_member_replaces_counts_while_the_store_holds_it(client, auth, db, monkeypatch, copied):
+  """A link takes no new room, yet once the file is replaced the store is
+  all that holds those bytes: it counts like a copy."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  if copied:
+    _on_another_volume(monkeypatch, free_bytes=10**9)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+  _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert (root / "big.bin").read_bytes() == b"small"
+  assert _versions_counted(project_id) - before >= 50_000
+  # Past the limit, replacing another is refused; removing it still lands.
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", _versions_counted(project_id) + 20_000)
+  (root / "next.bin").write_bytes(os.urandom(50_000))
+  base = project_versions.workspace_files.file_revision(root / "next.bin")
+  with pytest.raises(project_member_storage.StorageRefused):
+    _apply(db, project_id, pm.Change(path="next.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "next.bin").read_bytes()) == 50_000
+  assert client.delete(f"/api/projects/{project_id}/file?path=next.bin", headers=mo).status_code == 200
+
+
+def test_what_a_failed_change_leaves_in_the_store_stays_counted(client, auth, db, monkeypatch):
+  """A change whose record fails puts its files back, but the store keeps the
+  large original and the versions it took: they count, and nothing else."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("no record")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "big.bin").read_bytes()) == 50_000
+  held = sum(project_versions.originals_held(project_id).values())
+  versions = project_versions.keeping_bytes("another", {_rev("small"): 5}) - 2 * storage_io.BLOCK_BYTES
+  counted = _versions_counted(project_id) - before
+  assert held <= counted <= held + versions + 3 * storage_io.BLOCK_BYTES
+
+
+def test_two_handing_over_the_same_version_at_once_pay_for_it_once(client, auth, db, monkeypatch):
+  """The second waits for the first and finds the version kept, rather than
+  being refused for room the same bytes would take twice. Other projects are
+  not kept waiting."""
+  import threading
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  content = os.urandom(5000)
+  revision = project_versions.revision_of(content)
+  one = project_versions.keeping_bytes(project_id, {revision: len(content)})
+  before = _versions_counted(project_id)
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", before + one + one // 2)
+  original_keep = project_versions.keep
+  keeping, go = threading.Event(), threading.Event()
+
+  def slow_keep(kept_project, kept):
+    if kept_project == project_id:
+      keeping.set()
+      assert go.wait(10)
+    return original_keep(kept_project, kept)
+
+  monkeypatch.setattr(project_versions, "keep", slow_keep)
+  failures: list[BaseException] = []
+
+  def hand_over():
+    try:
+      project_member_storage.keep_handed_over(project_id, "member:mo", content)
+    except BaseException as exc:  # noqa: BLE001 - reported below
+      failures.append(exc)
+
+  first, second = threading.Thread(target=hand_over), threading.Thread(target=hand_over)
+  first.start()
+  assert keeping.wait(10)
+  second.start()
+  project_member_storage.keep_handed_over("elsewhere", "member:mo", b"other project")
+  second.join(0.2)
+  assert second.is_alive() and not failures
+  go.set()
+  first.join(10)
+  second.join(10)
+  assert failures == []
+  assert _versions_counted(project_id) - before == one
+
+
+def test_the_counts_and_their_new_folder_are_part_of_what_a_change_is_admitted_for(client, auth, db, monkeypatch):
+  """With exactly the room a handed-over version takes, but none for the
+  count of it, it is refused before anything is written."""
+  from app import project_knowledge
+  from app.config import get_settings
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  state = project_knowledge.state_dir(Path(get_settings().data_dir), "fresh")
+  assert not state.exists()
+  content = os.urandom(5000)
+  version = project_versions.keeping_bytes("fresh", {project_versions.revision_of(content): len(content)})
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), needed <= version)[1])
+  with pytest.raises(project_member_storage.StorageRefused):
+    project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert not state.exists()
+  assert asked[-1] >= version + 3 * storage_io.BLOCK_BYTES  # its folder, and the count twice
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= asked[0])
+  project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert project_versions.read("fresh", project_versions.revision_of(content)) == content
 
 
 def test_admission_reserves_what_the_landing_plan_puts_on_the_volume(client, auth, db, monkeypatch):
@@ -2457,3 +2754,31 @@ def test_removing_a_folder_gives_back_what_members_added_in_it(client, auth, db,
   (root / "d").mkdir()
   (root / "d" / "x.txt").write_text("the owner's own file\n")
   assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"keep.txt": 10}
+
+
+def test_a_member_save_refused_for_room_counts_no_versions(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, False)
+  for _ in range(3):
+    refused = client.put(
+      f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+      json={"content": "two\n", "expected_revision": _rev("one\n")},
+    )
+    assert refused.json()["detail"]["code"] == "storage_low"
+  assert _versions_counted(project_id) == 0
+
+
+def test_a_member_change_that_fails_counts_only_the_versions_it_kept(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def fails(*_args, **_kwargs):
+    raise OSError(errno.EIO, "disk failed")
+
+  monkeypatch.setattr(project_writes, "land_many", fails)
+  with pytest.raises(OSError):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
+      changes=[pm.Change(path="notes.txt", content=b"two\n", base_revision=_rev("one\n"))],
+    )
+  assert _versions_counted(project_id) == 0

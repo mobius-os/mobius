@@ -461,6 +461,48 @@ def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_r
   assert _file(client, auth, project) == "one\nTWO\n"
 
 
+@pytest.mark.parametrize("session_open", [True, False])
+def test_the_owner_saves_typing_held_for_want_of_members_room(live, auth, db, monkeypatch, session_open):
+  """Typing held for room waits for the project owner no longer than she
+  wants: she writes it as her own save, whether its session is still open or
+  was unloaded. A member cannot, and gets no way around the limit."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  mo_headers = {"Authorization": f"Bearer {mo_token}"}
+  save = f"/api/projects/{project}/document/save?path=n.txt"
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert "press Edit" in _until(mo, "held")["message"]
+  if not session_open:
+    async def _crash():
+      for open_session in list(text_sessions._sessions.values()):
+        open_session.task.cancel()
+      text_sessions._sessions.clear()
+
+    client.portal.call(_crash)
+  assert client.post(save, headers=mo_headers).status_code == 403
+  assert _file(client, auth, project) == "one\ntwo\n"
+  saved = client.post(save, headers=auth)
+  assert saved.status_code == 200, saved.text
+  assert saved.json() == {"held": None}
+  assert _file(client, auth, project) == "one\nTWO\n"
+  assert client.get(f"/api/projects/{project}/file?path=n.txt", headers=mo_headers).json()["held"] is None
+  # Her save, naming who typed it; a member's limits are not charged for it.
+  change = _file_changes(client, auth, project)[-1]
+  assert "Mo" in change["display_name"]
+  # Nothing held: nothing more is written.
+  assert client.post(save, headers=auth).json() == {"held": None}
+  assert _file_changes(client, auth, project)[-1]["id"] == change["id"]
+
+
 def test_a_file_read_says_whether_shared_typing_is_held_until_it_lands(live, auth, db, monkeypatch):
   """Each read of the file says whether typing people shared on it is held,
   not yet written: while the session holds it, while it is stored with no
