@@ -25,7 +25,7 @@ test('an unexpected Apply result keeps its message under the row repair action',
   assert.match(html, /<p>The update needs attention before you try again\.<\/p>/)
   assert.match(html, /<button[^>]*>Ask Möbius<\/button>/)
   assert.match(html, /<details class="platform-updates__failure"><summary>Failure details<\/summary><p>The update returned an unexpected result\. Check its status before trying again\.<\/p><\/details>/)
-  assert.doesNotMatch(html, />Review update</, 'an unconfirmed Apply is not offered again')
+  assert.doesNotMatch(html, /Review update/, 'an unconfirmed Apply is not offered again')
 })
 
 test('a rollback that reported why keeps that reason beside the repair action', () => {
