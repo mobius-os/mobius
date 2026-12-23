@@ -8,7 +8,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { chooseEditMode, EDIT_MODE_CONFIRM, EDIT_MODE_TITLE, editModeLine } from '../agentEditMode.js'
 
 test('the row says whether the agent may change Möbius, and asks first while off', () => {
-  assert.equal(editModeLine(true), 'Changes show in Updates › Version.')
+  assert.equal(editModeLine(true), 'On.')
   assert.equal(editModeLine(false), 'Off. The agent asks you first when a task needs it.')
   assert.equal(editModeLine(undefined), 'Checking…')
   assert.equal(editModeLine(undefined, { loadError: true }), 'Unavailable')
@@ -37,12 +37,12 @@ test('turning it off needs no confirmation', async () => {
   assert.deepEqual(saved, [false])
 })
 
-test('the confirmation lists in plain words what turning it on allows, and how to go back', () => {
+test('the confirmation lists in plain words what turning it on allows, and that a mistake can be undone', () => {
   assert.equal(EDIT_MODE_CONFIRM.title, 'Let the agent change Möbius itself?')
   assert.equal(EDIT_MODE_CONFIRM.confirmLabel, 'Turn on')
   assert.equal(EDIT_MODE_CONFIRM.points.length, 4)
   assert.match(EDIT_MODE_CONFIRM.points[0], /Möbius’s own code: the chat screen, the server, and the instructions and skills/)
-  assert.match(EDIT_MODE_CONFIRM.points.join(' '), /Updates › Version › View changes/)
+  assert.equal(EDIT_MODE_CONFIRM.points[2], 'A mistake can break parts of Möbius. The agent can undo its changes.')
   assert.match(EDIT_MODE_CONFIRM.points[3], /apps, files and settings don’t depend on this switch/)
 })
 
@@ -73,7 +73,7 @@ test('the row is the Settings switch pattern: one labelled switch, its title and
   assert.match(off, />Off\. The agent asks you first when a task needs it\.</)
   const on = rowWith({ allowed: true })
   assert.match(on, /aria-checked="true"/)
-  assert.match(on, />Changes show in Updates › Version\.</)
+  assert.match(on, />On\.</)
 })
 
 test('the switch waits for the saved state and for a save in flight, and a failed save says so', () => {

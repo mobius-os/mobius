@@ -10,7 +10,7 @@ export const EDIT_MODE_CONFIRM = Object.freeze({
   points: Object.freeze([
     'The agent may edit Möbius’s own code: the chat screen, the server, and the instructions and skills Möbius ships with.',
     'Some changes apply at once, others after a restart.',
-    'A mistake can break parts of Möbius. You can always go back in Updates › Version › View changes.',
+    'A mistake can break parts of Möbius. The agent can undo its changes.',
     'Your apps, files and settings don’t depend on this switch.',
   ]),
   confirmLabel: 'Turn on',
@@ -18,7 +18,7 @@ export const EDIT_MODE_CONFIRM = Object.freeze({
 
 /** The row's one-line state. */
 export function editModeLine(allowed, { loadError = false } = {}) {
-  if (allowed === true) return 'Changes show in Updates › Version.'
+  if (allowed === true) return 'On.'
   if (allowed === false) return 'Off. The agent asks you first when a task needs it.'
   return loadError ? 'Unavailable' : 'Checking…'
 }
