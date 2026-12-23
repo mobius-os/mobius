@@ -262,8 +262,9 @@ MANAGED_UPSTREAM_TIMEOUT = 30.0
 # 8 = native push relay routes; 9 = Railway inventory read options;
 # 10 = community listing sort; 11 = Railway display-only cost read option;
 # 12 = managed credits key for one-tap credits pairing;
-# 13 = vault email reset share upload and removal.
-BROKER_ROUTE_EPOCH = 13
+# 13 = vault email reset share upload and removal;
+# 14 = whether the owner's apps may take payments.
+BROKER_ROUTE_EPOCH = 14
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are
@@ -303,6 +304,7 @@ PUSH_ROUTES = {
 _COMMUNITY_ROUTES = (
   ("GET", re.compile(r"/v1/community/apps"), "community:read"),
   ("GET", re.compile(r"/v1/community/publications"), "community:read"),
+  ("GET", re.compile(r"/v1/community/payments"), "community:read"),
   (
     "GET",
     re.compile(r"/v1/community/editorial/spotlight"),

@@ -40,6 +40,9 @@ os.environ["MOBIUS_TEST_DATABASE_ISOLATED"] = "1"
 os.environ["MOBIUS_APP_BASE"] = f"{_tmp}/apps"
 os.environ["API_BASE_URL"] = "http://127.0.0.1:9"
 os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
+# Every Claude turn starts and closes its own process unless a test opts in to
+# keeping it for the chat's next turn (test_claude_warm_processes.py).
+os.environ["MOBIUS_CLAUDE_WARM_PROCESSES"] = "0"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""
@@ -145,6 +148,14 @@ _platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
 from app import platform_channel as _platform_channel
 
 _platform_channel.STATE_PATH = Path(_tmp) / ".platform-channel.json"
+
+# The owner_token fixture provisions a password-holding owner for about a third
+# of the suite, and each production-cost hash takes ~0.2 s of CPU. Tests check
+# hash format and verification, not the work factor, so use bcrypt's minimum.
+# test_password_hashing.py proves the shipped cost in a fresh interpreter.
+from app import auth as _password_auth
+
+_password_auth.BCRYPT_ROUNDS = 4
 
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False

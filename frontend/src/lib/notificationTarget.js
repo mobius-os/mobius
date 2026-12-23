@@ -18,6 +18,7 @@
 //   /shell/?app=<id-or-slug>[&intent=...]  → { view: 'canvas', app, intent }
 //   /shell/?chat=<id>[&focus=question]      → { view: 'chat', chatId, focusQuestion }
 //   /shell/?settings[=<section>]            → { view: 'settings', section }
+//   /shell/?project=<id>                    → { view: 'project', projectId }
 //   /shell/?projects=1                      → { view: 'projects' }
 //
 // A settings target only navigates. Its section is narrowed to the known ids
@@ -87,6 +88,9 @@ export function parseNotificationTarget(target) {
     if (!app && !chat && params.has('settings')) {
       return { view: 'settings', section: settingsSectionOrNull(params.get('settings')) }
     }
+    // One the shell doesn't list opens the Projects list instead.
+    const project = params.get('project')
+    if (project && ID_RE.test(project)) return { view: 'project', projectId: project }
     if (params.get('projects') === '1') return { view: 'projects' }
     return null
   }

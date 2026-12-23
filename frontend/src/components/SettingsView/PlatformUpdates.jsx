@@ -15,9 +15,26 @@ import VersionRows from './VersionRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import { usePaneHost } from '../ui/PaneHost.jsx'
+import useElapsedWhile from '../../hooks/useElapsedWhile.js'
+import { elapsedLabel } from '../ChatView/toolTasks.js'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
+
+// What a running Apply is doing, shown in the Updates row while the rest of
+// Settings stays usable.
+const UPDATE_PHASE_LABELS = {
+  preparing: 'Preparing the update…', fetching: 'Getting the reviewed version…',
+  reconciling: 'Combining the update with your local changes…',
+  testing: 'Checking that your local changes still work on this version. This can take several minutes…',
+  validating: 'Checking the update…', building: 'Getting everything ready…',
+  finalizing: 'Finishing the update…',
+}
+
+function ApplyProgressLabel({ phase }) {
+  const elapsed = useElapsedWhile(true)
+  return <>{UPDATE_PHASE_LABELS[phase] || 'Preparing the update…'} {elapsedLabel(elapsed)}</>
+}
 
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
@@ -27,7 +44,8 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
   const { platform } = update
   const versionKey = platform && [platform.checked_target_sha, platform.contained_upstream_sha,
     platform.release_channel?.channel, platform.release_channel?.version].join(':')
-  const versionRows = <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} />
+  // The rows get the resolver's actions for a parked restore of saved changes.
+  const versionRows = actions => <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} {...actions} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
     inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic} />{agentPicker}</>
 }
@@ -37,7 +55,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // The update's repair chat previews in the pane Settings renders in
 // (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
 // it navigates to the chat instead.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows: versionRowsFor = null, automatic = null }) {
   const paneHostRef = usePaneHost()
   const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
@@ -45,6 +63,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const [previewChatId, setPreviewChatId] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
   const actionRef = useRef(null)
+  const statusRef = useRef(null)
+  // Apply closes the review while the row's action is disabled for the run,
+  // so focus goes to the row's status line instead of falling to the page.
+  const focusStatusOnClose = useRef(false)
   const activeRef = useRef(active)
   activeRef.current = active
   const restoreFocus = useRef(false)
@@ -91,21 +113,38 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }, [active, closePreview])
 
   useEffect(() => {
+    if (review || !focusStatusOnClose.current) return
+    focusStatusOnClose.current = false
+    statusRef.current?.focus({ preventScroll: true })
+  }, [review])
+
+  useEffect(() => {
     if (review || busy || !restoreFocus.current) return
     const frame = requestAnimationFrame(() => {
       if (!actionRef.current || actionRef.current.disabled) return
       restoreFocus.current = false
+      // Only reclaim focus that was lost (it fell to the page); never take it
+      // from wherever the owner has since moved it, the status line included.
+      const current = document.activeElement
+      if (current && current !== document.body && current.isConnected) return
       actionRef.current.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(frame)
   }, [review, busy, platform, confirmRestart])
 
+  // The review covers the whole pane, the docked repair preview included, so
+  // that preview closes rather than staying reachable by keyboard beneath it.
   function openReview(intent = 'update') {
     update.clearError()
     setConfirmRestart(null)
+    setPreviewChatId(null)
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
+  function startReviewed(plan, kind) {
+    focusStatusOnClose.current = true
+    return update.execute(plan, kind)
+  }
   function showRepairChat(chatId) {
     if (!chatId || !activeRef.current) return
     if (!previewHostRef?.current) {
@@ -140,8 +179,13 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     update.restart()
   }
 
+  // A parked restore of saved changes waits in the same resolver flow.
+  const restoring = conflict ? platform?.restoring || null : null
+  const versionRows = typeof versionRowsFor === 'function'
+    ? versionRowsFor({ restoring, onResolve: () => resolveInPreview(), onCancel: update.cancel })
+    : versionRowsFor
   const primary = conflict
-    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
+    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : restoring ? 'Finish restore' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
     : unfinished?.action === 'restart'
@@ -156,6 +200,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
           : { label: phase === 'checking' ? 'Checking…' : 'Check for updates', act: check }
   const status = recoveryRequired || activeRebuild ? rebuildStatusLine(rebuild)
+    : phase === 'applying' ? <ApplyProgressLabel phase={update.progress?.phase} />
+    : phase === 'rebuilding' ? 'Starting the reviewed system update…'
     : settling ? 'Confirming the new container…'
     : update.reconnecting ? 'Restarting Möbius…'
       : !platform ? 'Checking update status…' : platformUpdateStatusLabel(platform)
@@ -171,7 +217,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         <div className="settings-item settings-item--icon-row platform-updates__row">
           <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
-            <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
+            <span ref={statusRef} tabIndex={-1} className="settings-item__title settings-item__title--wrap platform-updates__status" role="status">{status}</span>
             <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
             <span className="settings-item__sub settings-item__sub--wrap">Container <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span></span>
           </span>
@@ -192,7 +238,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
               </button>
             )}
             {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
-              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
+              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>{restoring ? 'Cancel restore' : 'Cancel update'}</button>
             )}
           </span>
         </div>
@@ -289,11 +335,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
-          onApply={plan => update.execute(plan, 'apply')}
-          onRebuild={plan => update.execute(plan, 'rebuild')}
+          onApply={plan => startReviewed(plan, 'apply')}
+          onRebuild={plan => startReviewed(plan, 'rebuild')}
           onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
-          onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
-          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
+          onChooseAgent={update.chooseAgent} resolving={phase === 'resolving'}
+          applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} />
       )}
       {active && previewChatId && <ChatPreviewSurface key={previewChatId} label="update-repair-preview"
         chatId={previewChatId} hostRef={previewHostRef} opener={actionRef} fallbackTitle="Finishing the update"

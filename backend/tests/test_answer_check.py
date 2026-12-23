@@ -30,7 +30,7 @@ _ANSWER_ONLY_IN_THINKING = [
   {"type": "tool", "tool": "Bash", "status": "done"},
   {"type": "thinking", "content": "Confirmed: the deploy failed because the "
    "build ran out of memory while bundling the frontend. " * 10},
-  {"type": "tool", "tool": "mcp__mobius_control__update_goal_tasks", "status": "done"},
+  {"type": "tool", "tool": "mcp__mobius_control__update_goal", "status": "done"},
   {"type": "text", "content": "Nothing has been changed."},
 ]
 
@@ -178,7 +178,7 @@ def test_answer_check_reads_only_the_reasoning_nearest_the_hand_back():
   blocks = [first, step, planning, {"type": "tool", "tool": "Bash", "status": "done"}, later]
   assert _reason(blocks) is None
   # A draft followed only by a progress note still closes the reply.
-  note = {"type": "tool", "tool": "mcp__mobius_control__update_goal_tasks", "status": "done"}
+  note = {"type": "tool", "tool": "mcp__mobius_control__update_goal", "status": "done"}
   assert _asks_for_the_answer(_reason([first, step, planning, note]))
 
 

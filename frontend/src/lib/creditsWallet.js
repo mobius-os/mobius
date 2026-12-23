@@ -7,6 +7,7 @@
  */
 
 import { openerThemeToken } from '../utils/authWindow.js'
+import { creditsMoney, currencySymbol, money } from './creditsMoney.js'
 
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
@@ -211,24 +212,138 @@ export function activityLabel(entry) {
   return description || 'Credits moved'
 }
 
-/** Minor units in the currency the service sells in, e.g. 500 usd -> "$5". */
-export function money(minorUnits, currency) {
-  const symbol = currencySymbol(currency)
-  const amount = (Number(minorUnits) / 100).toFixed(2).replace(/\.00$/, '')
-  return symbol ? `${symbol}${amount}` : `${amount} ${currency || ''}`.trim()
+/**
+ * An earnings or payout amount the service gives as decimal credits ("8.004"),
+ * rounded half up to the cent in its currency, whole amounts without ".00"
+ * ("$8"). One credit is one unit of that currency. Rounding reads the decimal
+ * digits themselves, so "1.005" is $1.01 rather than a binary float's $1.
+ */
+export function earningsMoney(credits, currency) {
+  return money(centsOf(credits), currency)
 }
 
-/** A service-formatted credits figure in the balance's currency. */
-export function creditsMoney(value, currency) {
-  const raw = String(value ?? '').trim()
-  if (!raw) return ''
-  const negative = raw.startsWith('-')
-  const amount = negative ? raw.slice(1) : raw
-  const symbol = currencySymbol(currency)
-  const shown = symbol ? `${symbol}${amount}` : `${amount} ${currency || ''}`.trim()
-  return negative ? `-${shown}` : shown
+function centsOf(credits) {
+  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(String(credits ?? '').trim())
+  if (!match) return Math.round(Number(credits) * 100)
+  const [, sign, whole, fraction = ''] = match
+  const digits = fraction.padEnd(3, '0')
+  const cents = Number(whole) * 100 + Number(digits.slice(0, 2)) + (Number(digits[2]) >= 5 ? 1 : 0)
+  return sign ? -cents : cents
 }
 
-function currencySymbol(currency) {
-  return { GBP: '£', USD: '$', EUR: '€' }[String(currency || '').toUpperCase()] || ''
+// Stripe's own minor units: https://docs.stripe.com/currencies#zero-decimal
+const ZERO_DECIMAL = new Set(['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'])
+const THREE_DECIMAL = new Set(['BHD', 'JOD', 'KWD', 'OMR', 'TND'])
+
+/** An amount in the bank account's own currency, e.g. "341.23 BAM", or ''. */
+export function receivedMoney(minorUnits, currency) {
+  if (!Number.isSafeInteger(minorUnits) || typeof currency !== 'string' || !currency) return ''
+  const code = currency.toUpperCase()
+  const decimals = ZERO_DECIMAL.has(code) ? 0 : THREE_DECIMAL.has(code) ? 3 : 2
+  const amount = (minorUnits / 10 ** decimals).toFixed(decimals)
+  const symbol = currencySymbol(code)
+  return symbol ? `${symbol}${amount}` : `${amount} ${code}`
+}
+
+/** An amount typed by the owner ("150", "150.5", "150,50") in minor units, or null. */
+export function typedMinor(text) {
+  const match = /^(\d{1,7})(?:[.,](\d{1,2}))?$/.exec(String(text ?? '').trim())
+  return match ? Number(match[1]) * 100 + Number((match[2] || '').padEnd(2, '0')) : null
+}
+
+/** What each withdrawal in the wallet's list is called. */
+export function withdrawalLabel(status) {
+  return {
+    quoted: 'Waiting for you to confirm', pending: 'Being sent', sent: 'Sent',
+    returned: 'Returned by your bank', canceled: 'Cancelled', needs_review: 'Being checked by Möbius',
+  }[status] || 'Withdrawal'
+}
+
+/**
+ * What to tell the owner after a step of a withdrawal or keeping earnings as
+ * credits, as `{ text, provisional }`. What is said about a withdrawal Stripe
+ * has not confirmed is provisional: the next wallet read states where it
+ * stands instead (useWallet).
+ *
+ * A quote sends nothing and shows itself, so it has nothing more to say. Asked
+ * for again (`requote`), it may have ended elsewhere meanwhile, and says so. A
+ * confirmation that answers another quote sent nothing either: the exchange
+ * rate ran out, and the owner confirms the new one on its own.
+ *
+ * Only an answer that says so means a withdrawal was sent, cancelled or
+ * returned. Any other (a missing or unrecognised status, an unreadable reply,
+ * a lost connection: `payoutUncertain`) may still have moved money, so it is
+ * told as unknown and provisional until the wallet is read again.
+ *
+ * The service pays any credits owed out of a conversion before the rest
+ * becomes spendable, and its receipt names the whole amount converted, so
+ * that amount is never promised as spendable.
+ */
+export function payoutOutcome(action, result, currency) {
+  if (action === 'quote') {
+    return result?.payout_id ? { provisional: true, text: null } : payoutUncertain(action)
+  }
+  if (action === 'requote' && (result?.quote || result?.status === 'quoted')) {
+    return result.quote ? { provisional: true, text: null } : payoutUncertain(action)
+  }
+  if (action === 'convert') {
+    if (result?.status !== 'done') return payoutUncertain(action)
+    const stated = /^\d+(?:\.\d+)?$/.test(String(result.amount ?? '').trim())
+    return { provisional: false,
+      text: `${stated ? `${earningsMoney(result.amount, currency)} of earnings` : 'Your earnings'} became credits, after paying off any credits you owed.` }
+  }
+  if (result?.quote) {
+    return { provisional: false, text: 'The exchange rate ran out, so nothing was sent. Check the new amounts, then confirm again.' }
+  }
+  switch (result?.status) {
+    case 'sent': {
+      const received = receivedMoney(result.receive_amount_minor, result.receive_currency)
+      return { provisional: false, text: `${received || 'Your withdrawal'} is on its way to your bank.` }
+    }
+    case 'pending':
+      return { provisional: true, text: 'Your withdrawal is being sent. Your money is safe; check again in a moment.' }
+    case 'needs_review':
+      return { provisional: true, text: 'This withdrawal is being checked with Stripe by a person at Möbius. '
+        + 'It is usually settled within two working days.' }
+    case 'canceled':
+      return { provisional: false, text: action === 'cancel'
+        ? 'Withdrawal cancelled. The money is back in your earnings.'
+        : 'This withdrawal was not sent. The money is back in your earnings.' }
+    case 'returned':
+      return { provisional: false, text: 'Your bank returned this withdrawal. The money is back in your earnings, less Stripe’s fee.' }
+    default:
+      return payoutUncertain(action)
+  }
+}
+
+/** An outcome nobody confirmed either way: never a failure, never a send again. */
+export function payoutUncertain(action) {
+  return {
+    provisional: true,
+    text: {
+      quote: 'We could not load the fee for this withdrawal. Nothing was sent.',
+      requote: 'We could not load the fee for this withdrawal. Check where it stands below.',
+      convert: 'We could not confirm whether these earnings became credits. Your wallet below shows where they stand.',
+      cancel: 'We could not confirm whether this withdrawal was cancelled. Your wallet below shows where it stands.',
+    }[action] || 'We could not confirm whether this withdrawal was sent. Check it before trying again; checking never starts another.',
+  }
+}
+
+/**
+ * Whether a failed payout request may still have moved money: no answer at
+ * all, or a server-side failure other than one that says the request was never
+ * sent (`payouts_unsupported`) or that the service returned the earnings
+ * (`withdrawal_refused`). A 4xx refusal is definite.
+ */
+export function payoutErrorUncertain(error) {
+  const status = Number(error?.status)
+  if (!status) return true
+  return status >= 500 && !['payouts_unsupported', 'withdrawal_refused'].includes(error?.code)
+}
+
+/** The service's reason a button is off, as a sentence. */
+export function sentence(reason) {
+  const text = String(reason || '').trim()
+  if (!text) return ''
+  return `${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? '' : '.'}`
 }

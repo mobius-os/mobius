@@ -149,7 +149,11 @@ sent (Allow sets it; a key already in use keeps its own). The default is
 
 In `parts`, `secret` defaults to true; mark an id, username or region
 `secret: false` so it is shown and not redacted. At least one part is secret,
-and `inject` sends only listed parts.
+and `inject` sends only listed parts. Each part has a `name` (lowercase letters,
+digits and `_`, e.g. `account_sid`), an optional `label` the owner sees, and
+`multiline: true` for a key file. A shape missing a field its type needs, or
+carrying one it does not take, is refused with exactly what is missing or not
+accepted, and nothing is asked; the vault then checks the values themselves.
 
 Use the key by borrowing it, not reading it: send the request through
 `mapi /api/keys/use/NAME/api.example.com/v1/...` with any method, headers and

@@ -38,7 +38,6 @@ def test_available_skills_lists_flat_and_directory_skills(tmp_path):
     {
       "description": "Create and edit artifacts.",
       "name": "artifacts",
-      "path": str(skills_dir / "artifacts.md"),
     },
     {
       "description": "Fill and inspect PDF files.",
@@ -47,6 +46,8 @@ def test_available_skills_lists_flat_and_directory_skills(tmp_path):
     },
   ]
   assert "skills-index.md" not in block
+  # A path is given only where the shared pattern does not already name it.
+  assert f"{skills_dir}/<name>.md, or `path` when given" in block
 
 
 def test_available_skills_missing_directory_is_silent(tmp_path):
@@ -62,9 +63,9 @@ def test_complete_codex_native_discovery_replaces_duplicate_startup_inventory(
     "# Alpha\n\nComplete alpha instructions.", encoding="utf-8",
   )
   assert _build_provider_skills_block(
-    tmp_path, "Codex", codex_native_ready=True,
+    tmp_path, codex_native_ready=True,
   ) == ""
-  assert "alpha" in _build_provider_skills_block(tmp_path, "Claude Code")
+  assert "alpha" in _build_provider_skills_block(tmp_path)
 
 
 def test_incomplete_codex_native_discovery_keeps_mobius_inventory(tmp_path):
@@ -73,7 +74,7 @@ def test_incomplete_codex_native_discovery_keeps_mobius_inventory(tmp_path):
   (skills_dir / "alpha.md").write_text(
     "# Alpha\n\nComplete alpha instructions.", encoding="utf-8",
   )
-  assert "alpha" in _build_provider_skills_block(tmp_path, "Codex")
+  assert "alpha" in _build_provider_skills_block(tmp_path)
 
 
 def test_available_skills_discovery_failure_never_blocks_chat(
@@ -102,7 +103,7 @@ def test_available_skills_bounds_large_inventories(tmp_path):
     if line.startswith("{")
   ]
 
-  assert len([record for record in records if "path" in record]) == (
+  assert len([record for record in records if "name" in record]) == (
     AVAILABLE_SKILLS_CONTEXT_LIMIT
   )
   assert records[-1]["omitted"] == 3
@@ -218,6 +219,19 @@ def test_next_step_choices_are_material_bounded_and_can_end_plainly():
   assert "no meaningful decision remains, finish declaratively" in core
 
 
+def owner_input_tool_description():
+  contract = Path(__file__).resolve().parents[1] / "app" / "tool_contract.json"
+  def find(node):
+    if isinstance(node, dict):
+      if node.get("name") == "owner_input" and "description" in node:
+        return node["description"]
+      node = list(node.values())
+    if isinstance(node, list):
+      return next((hit for hit in map(find, node) if hit), None)
+    return None
+  return find(json.loads(contract.read_text(encoding="utf-8")))
+
+
 def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
   """Asking is recorded on a durable list and never stops the agent's work;
   the list, not memory, says what is open, and nothing on it is consent."""
@@ -227,13 +241,15 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
 
   assert "**Asking never stops your work.**" in asking
   assert "Record each missing decision as an owner request with `owner_input` the moment you know it" in asking
-  assert "in `blocks` the Goal tasks or work that wait on it" in asking
+  assert "naming in `blocks` the Goal tasks or work that wait on it" in asking
   assert "keep doing every piece of work that does not depend on the answer" in asking
-  assert "When your turn ends by itself, whatever is still open is shown as its last item" in asking
-  # Every kind is an entry of one card that never holds the chat.
-  assert ("one card, whose entries the partner settles each on its own, that never "
-          "holds the chat") in asking
-  assert "alone on its own card" not in asking
+  assert ("Whatever is still open when your turn ends is shown after your reply and never "
+          "holds the chat. Keep a Goal open while it waits.") in asking
+  # How requests are shown and settled is stated once, by the tool that records them.
+  tool = owner_input_tool_description()
+  assert "who answers each request on its own, and never holds the chat" in tool
+  assert "card" not in asking.split("**A request is never an answer", 1)[0]
+
   assert "**A request is never an answer, consent, or approval.** Do not act on what it blocks" in asking
   assert "An unanswered, preselected, or revised request grants nothing" in asking
   assert "never ask again what is already open" in asking
@@ -249,9 +265,11 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
   assert ("Say what a request decides once, when you record or change it; at later turn "
           "ends, say nothing about requests that did not change") in asking
   assert "Prefer few requests: merge related decisions into one request with options" in asking
-  # Only a request fencing this Goal's tasks holds its completion.
-  assert ("Only this Goal's requests that name its tasks in `blocks.tasks` keep it from "
-          "completing; an offer made at a handoff does not") in asking
+  # Which requests hold a Goal's completion is Goal procedure, kept in its skill.
+  planning = " ".join((repo / "backend/scripts/seed-skills/goal-planning.md").read_text(
+    encoding="utf-8").split())
+  assert ("a request that names no task of this Goal (an offer at a handoff, or only "
+          "`blocks.work`) does not hold completion") in planning
   # The removed card tools and their turn-ending mechanics stay gone.
   for retired in ("request_question", "request_approval", "request_restart",
                   "request_secret", "last action of the turn", "card's `message`",
@@ -370,7 +388,7 @@ def test_goal_outcome_survives_milestones():
 
   assert "answered request, contribution or restart is not completion" in core
   assert "keep milestones as tasks in the same open Goal" in core
-  assert "Record each blocking question with `owner_input`, naming its task in `blocks`" in core
+  assert "naming in `blocks` the Goal tasks or work that wait on it" in core
   assert "reconcile the owner's original request against the checklist" in planning
   assert "low disk can sweep idle scratch sooner" in core
   assert "still there after the answer" not in core
@@ -529,7 +547,7 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
   assert "exact non-destructive action counts as approval" in normalized_core
   assert "obtain one exact saved approval" in normalized_core
   assert "unless the same exact action is already approved" in normalized_core
-  assert "never ask twice" in normalized_core
+  assert "never ask twice for the same exact action" in normalized_core
   assert "least-exposing method" in normalized_core
   assert "do not reveal secret bytes incidentally" in normalized_core
   assert "do not expand an external provider's or host's capabilities" in (
@@ -538,9 +556,8 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
   development = " ".join((
     repo / "backend" / "scripts" / "seed-skills" / "mobius-development.md"
   ).read_text(encoding="utf-8").split())
-  assert "any authenticated participant that can read" in normalized_core
-  # A secret entry has its own submit endpoint, not the card's.
-  assert "may answer a question, or submit a secret's sealed values, through its own endpoint" in normalized_core
+  assert ("Any authenticated participant that can read the chat may answer a question or "
+          "submit a secret's sealed values; only the owner decides an approval") in normalized_core
   assert "through that card's endpoint" not in normalized_core
   assert "are the authority boundary" in development
   assert "Do not add a second answer role or token hierarchy" in development
@@ -670,7 +687,7 @@ def test_owned_app_skill_summaries_expose_complete_initial_read_sets():
 def test_visual_testing_explains_full_chrome_is_unavailable_on_small_servers():
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   assert "**headless shell**" in visual
@@ -687,7 +704,7 @@ def test_full_chrome_recipe_gives_each_session_its_own_profile_and_removes_it():
   # session's reset end another session's browser.
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   # Missing values stop the command instead of collapsing every caller onto
@@ -729,7 +746,7 @@ def test_visual_testing_names_the_working_app_frame_pointer_path():
   """
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   assert "`eval` always runs in the shell document" in visual
@@ -920,7 +937,8 @@ def test_core_prompt_states_the_runtime_facts_a_replaced_provider_prompt_gave():
     "**Your reply text is the conversation.**",
     "Thinking is folded away and is not a reply",
     "**End every turn with a closing message:**",
-    "Open requests are shown to the owner after it, so it also says what each one decides",
+    "Whatever is still open when your turn ends is shown after your reply",
+    "Say what a request decides once, when you record or change it",
     "A denied tool call means the partner or a Möbius guard declined it",
     "System reminders and hook output come from Möbius",
     "**Report outcomes faithfully.**",
@@ -936,8 +954,9 @@ def test_core_guidance_names_the_current_goal_completion_syntax():
   planning = " ".join(
     (repo / "backend/scripts/seed-skills/goal-planning.md").read_text().split()
   )
+  assert 'update_goal(complete: true, finished_claims: ["WORK_KEY"])' in planning
+  assert "`finish_agent_work` and `update_goal` describe how" in core
   for text in (core, planning):
-    assert 'update_goal(complete: true, finished_claims: ["WORK_KEY"])' in text
     assert "A refusal is an answer; do not retry it through the script" in text
     assert "complete --finished" not in text
 

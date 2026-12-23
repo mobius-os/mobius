@@ -1070,6 +1070,10 @@ def test_every_hosted_helper_gets_the_claude_register_and_text_stream(tmp_path, 
     assert options.permission_mode == "default"
     assert "replay-user-messages" in options.extra_args
     assert "PostToolUseFailure" in options.hooks
+    # The dispatcher starts and answers helpers with these two; no helper has them.
+    assert {"Agent", "SendMessage"} <= set(options.tools)
+    assert all({"Agent", "SendMessage"} <= set(a.disallowedTools) for a in options.agents.values())
+    assert options.setting_sources == ["user"] and "Skill" not in options.tools
     assert all("SubagentHandback" in agent.disallowedTools for agent in options.agents.values())
     assert set(options.agents) == {
       "mobius-helper", *(claude_host.agent_type_for(e) for e in claude_host.EFFORTS),
