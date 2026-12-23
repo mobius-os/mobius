@@ -3,13 +3,14 @@
    the same one (Drawer.css .drawer__date-label). */
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 
-export default function RecentsDateHeading({ label, collapsed, onToggle }) {
+export default function RecentsDateHeading({ group, label, collapsed, onToggle }) {
   return (
     <h3 className="drawer__label drawer__label--section drawer__date-label">
       <button
         type="button"
         className="drawer__date-toggle"
         aria-expanded={!collapsed}
+        data-group={group}
         onClick={onToggle}
       >
         <span className="drawer__date-toggle-text">

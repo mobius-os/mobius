@@ -6,7 +6,6 @@ import {
   chatListKey,
   chatListReads,
   fetchChatList,
-  fillAbsentChatRows,
   loadMoreChatList,
   useChatListPaging,
   useChatListQuery,
@@ -919,7 +918,6 @@ export const chatQueries = {
     usePaging: useChatListPaging,
     useRowsPresent: useChatRowsPresent,
     loadMore: loadMoreChatList,
-    fillAbsentRows: fillAbsentChatRows,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: chatsKey }),
   },
   messages: {

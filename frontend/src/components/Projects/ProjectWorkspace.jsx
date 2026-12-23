@@ -580,8 +580,10 @@ export default function ProjectWorkspace({
       onError={setError}
     />
   )
-  const pinnedSection = !member && pinnedChats.length > 0 && (
-    <section className="project-nav__chats" aria-labelledby={`project-pinned-${project.id}`}>
+  // Kept while empty: unpinning the last chat happens in this list's own menu,
+  // which then hands focus to the chat's row below.
+  const pinnedSection = !member && pinnedChatIds && (
+    <section className="project-nav__chats" aria-labelledby={`project-pinned-${project.id}`} hidden={pinnedChats.length === 0}>
       <h2 id={`project-pinned-${project.id}`} className="drawer__label drawer__label--section">
         <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
         <span>Pinned</span>

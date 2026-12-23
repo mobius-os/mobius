@@ -175,8 +175,8 @@ export function withRecentsDateHeadings(entries, stampOf, now = Date.now(), coll
  * at midnight even when no row changes.
  *
  * Arriving at a chat opens its group if that group was collapsed, so the active
- * row is never hidden. It runs once per chat and group: collapsing the group
- * again afterwards is the owner's choice and is kept. */
+ * row is never hidden. It runs once per arrival: collapsing the group again
+ * while the chat stays open is the owner's choice and is kept. */
 export function useRecentsByDate(entries, activeChatId, key = COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) {
   const grouped = useGroupRecentsByDate()
   const collapsed = useCollapsedRecentsGroups(key)
@@ -188,12 +188,16 @@ export function useRecentsByDate(entries, activeChatId, key = COLLAPSED_RECENTS_
 
   const openedActiveGroupRef = useRef(null)
   useEffect(() => {
-    if (!grouped || activeChatId == null) return
-    const chatId = String(activeChatId)
-    const group = recentsDateGroupContaining(entries, recentAt, ({ kind, item }) => (
+    if (!grouped) return
+    const chatId = activeChatId == null ? null : String(activeChatId)
+    const group = chatId && recentsDateGroupContaining(entries, recentAt, ({ kind, item }) => (
       kind === 'chat' && String(item.id) === chatId
     ), localDay)
-    if (!group) return
+    if (!group) {
+      // No chat of this list is open, so opening one is a new arrival.
+      openedActiveGroupRef.current = null
+      return
+    }
     const arrival = `${chatId}:${group}`
     if (openedActiveGroupRef.current === arrival) return
     openedActiveGroupRef.current = arrival

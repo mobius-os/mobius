@@ -172,7 +172,7 @@ test('pinned chats have their own section under Artifacts, in pin order, and lea
   assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
   assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
   assert.deepEqual(titles(sidebar.slice(end)), ['plain', 'filed'])
-  assert.doesNotMatch(render([]), />Pinned</)
+  assert.match(render([]), /<section class="project-nav__chats" aria-labelledby="project-pinned-project-pins" hidden="">/)
 })
 
 test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest first', () => {

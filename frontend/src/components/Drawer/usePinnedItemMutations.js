@@ -16,9 +16,6 @@ import {
 const PIN_TARGETS = {
   chat: {
     queryKey: chatQueries.keys.all,
-    // A project lists chats older than the shell's loaded pages, and a pin only
-    // shows on a loaded row.
-    prepare: (queryClient, id) => chatQueries.list.fillAbsentRows(queryClient, [id]),
     request: (id, pinned, witness) => api.chats.setPinned(id, pinned, { intentWitness: witness }),
     recover: queryClient => chatQueries.list.invalidate(queryClient),
   },
@@ -55,7 +52,7 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
   ), [chats, apps, projects, pendingPins])
 
   function pin(kind, id, pinned) {
-    const { queryKey, prepare, request, recover } = PIN_TARGETS[kind]
+    const { queryKey, request, recover } = PIN_TARGETS[kind]
     const generation = ++generationRef.current
     const intentWitness = reservePinnedIntent()
     const itemKey = `${kind}:${id}`
@@ -77,7 +74,6 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
 
     return queueRef.current.enqueue(async () => {
       try {
-        await prepare?.(queryClient, id)
         const updated = await request(id, pinned, await intentWitness)
         const persistedPinnedAt = updated?.pinned_at ?? null
         if (pinned && !persistedPinnedAt) {
@@ -97,6 +93,13 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
             : item
         ))
         queryClient.setQueryData(queryKey, applyPersistedPin)
+        // A project also lists chats older than the shell's loaded rows. The
+        // list's own read returns every pin; like recovery, it stays outside
+        // the queue.
+        const loaded = queryClient.getQueryData(queryKey)
+        if (pinned && !loaded?.some(item => String(item.id) === String(id))) {
+          void Promise.resolve().then(() => recover(queryClient)).catch(() => {})
+        }
       } catch {
         onNotice?.(`Couldn’t ${pinned ? 'pin' : 'unpin'} that item.`, { variant: 'error' })
         // A timeout can race a successful server commit. Recovery is outside

@@ -4,15 +4,15 @@
    gestures. A member's lists (GuestChats.jsx) draw through the same rows, menu
    state and rename field exported here. */
 
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
 import DrawerStatusMarker from '../Drawer/DrawerStatusMarker.jsx'
 import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
 import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
 import RecentsDateHeading from '../Drawer/RecentsDateHeading.jsx'
-import { newestRecentFirst } from '../Drawer/drawerInformationArchitecture.js'
-import { useRecentsByDate } from '../Drawer/recentsByDate.js'
+import { newestRecentFirst, recentAt } from '../Drawer/drawerInformationArchitecture.js'
+import { recentsDateGroup, useRecentsByDate } from '../Drawer/recentsByDate.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectChatStatus } from '../../lib/projectChats.js'
 import { writeClipboardText } from '../../runtime/clipboard.js'
@@ -41,6 +41,15 @@ export function copyChatName(label, onError) {
   })
 }
 
+/* Puts focus on a chat's row wherever the sidebar now draws it: a pin moves the
+   row between Pinned and the list below, as a new element. When its date group
+   is collapsed there, that group's heading takes it. */
+function focusChatRow(nav, chat, options) {
+  const row = nav?.querySelector(`[data-chat-id="${CSS.escape(String(chat.id))}"]`)
+    || nav?.querySelector(`.drawer__date-toggle[aria-expanded="false"][data-group="${recentsDateGroup(recentAt({ kind: 'chat', item: chat }))}"]`)
+  row?.focus(options)
+}
+
 /* Which row's actions menu is open, where it sits and where focus returns
    when it closes. Back closes it like any sheet, and a row that leaves the
    list (deleted, or filtered away) takes its menu with it. `menuProps`
@@ -59,7 +68,11 @@ export function useChatRowMenu(chats) {
 
   function openMenu(chat, point, trigger, { focusFirstAction = false } = {}) {
     openMenuHistory()
-    restoreFocusRef.current = trigger
+    const nav = trigger?.closest?.('.project-nav')
+    restoreFocusRef.current = {
+      // A pointer's own pin never scrolls the sidebar to where the row went.
+      focus: () => (trigger?.isConnected ? trigger.focus() : focusChatRow(nav, chat, { preventScroll: !focusFirstAction })),
+    }
     setMenu({
       chatId: String(chat.id),
       placement: itemMenuPlacement(point, trigger),
@@ -84,8 +97,25 @@ function ChatRow({ chat, active, status, marker, onOpen, onOpenMenu }) {
   const { triggerProps, consumeHeldClick } = useItemMenuGestures(
     (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
   )
+  const rowRef = useRef(null)
+  const chatRef = useRef(chat)
+  chatRef.current = chat
+  // A pin can also move the row once its menu is closed and focus is back on it.
+  useLayoutEffect(() => {
+    const row = rowRef.current
+    const nav = row?.closest?.('.project-nav')
+    return () => {
+      if (!nav || document.activeElement !== row) return
+      const preventScroll = !row.matches(':focus-visible')
+      queueMicrotask(() => {
+        if (document.activeElement === document.body) focusChatRow(nav, chatRef.current, { preventScroll })
+      })
+    }
+  }, [])
   return (
     <ListRow
+      ref={rowRef}
+      data-chat-id={chat.id}
       className="project-chat-row"
       active={active}
       label={chatLabel(chat)}
@@ -169,7 +199,7 @@ function DatedChatRows({ chats, ...rows }) {
   }
   return groups.map(({ heading, chats: listed }) => (heading || listed.length > 0) && (
     <Fragment key={heading?.id || 'all'}>
-      {heading && <RecentsDateHeading label={heading.label} collapsed={heading.collapsed} onToggle={() => toggle(heading)} />}
+      {heading && <RecentsDateHeading group={heading.id} label={heading.label} collapsed={heading.collapsed} onToggle={() => toggle(heading)} />}
       {listed.length > 0 && <ChatRows {...rows} chats={listed} />}
     </Fragment>
   ))
