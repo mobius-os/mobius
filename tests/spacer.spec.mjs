@@ -678,12 +678,18 @@ test.describe('SSE streaming (real React path)', () => {
     expect(m.msgCount).toBeGreaterThanOrEqual(2)
     assertSpacerReasonable(m)
 
-    // A lone operation is its own collapsed disclosure: no redundant activity
-    // summary wrapping one identical child row. It keeps the concrete
-    // past-tense label and file glyph.
-    const tools = page.locator('[data-chat-surface="painted"] .chat__tools').first()
-    await expect(tools.locator('.chat__activity')).toHaveCount(0)
-    const tool = tools.locator(':scope > .chat__tool')
+    // The finished reply's work folds into one closed line (#2829). Opened,
+    // the lone operation is its own collapsed disclosure on the line's rail:
+    // no redundant activity summary wraps it. It keeps the concrete past-tense
+    // label and file glyph.
+    const line = page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
+    await expect(line).toHaveAttribute('aria-expanded', 'false')
+    await line.click()
+    await expect(line).toHaveAttribute('aria-expanded', 'true')
+    const tools = page.locator('[data-chat-surface="painted"] .chat__reply-fold-body')
+    await expect(tools.locator('.chat__activity-header')).toHaveCount(0)
+    const tool = tools.locator('.chat__tool')
+    await expect(tool).toHaveCount(1)
     await expect(tool.locator('.chat__tool-header')).toHaveAttribute('aria-expanded', 'false')
     await expect(tool.locator('.chat__tool-name')).toHaveText(
       'Read /data/apps/test/index.jsx',

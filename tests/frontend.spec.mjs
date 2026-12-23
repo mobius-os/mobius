@@ -668,10 +668,9 @@ test.describe('Scroll position', () => {
     const initialTop = await page.evaluate(
       () => document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0,
     )
-    await page.getByRole('button', {
-      name: 'Ran verify keyboard scrolling',
-      exact: true,
-    }).focus()
+    // The finished reply's trailing command sits behind its one line (#2829);
+    // that line is the focusable control at the transcript's tail.
+    await page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header').focus()
     await page.keyboard.press('PageUp')
     await expect.poll(
       () => page.evaluate(() => (
