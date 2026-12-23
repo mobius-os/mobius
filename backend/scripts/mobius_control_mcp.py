@@ -909,7 +909,8 @@ def _receipt(payload: Any, arguments: dict[str, Any]) -> Any:
   own = payload.get("owner_chat_id") == (_run_environ().get("CHAT_ID") or "")
   return {
     key: value for key, value in payload.items()
-    if value not in (None, False, "", [], {}) and key not in _RECEIPT_INTERNALS
+    if value is not False and value not in (None, "", [], {})
+    and key not in _RECEIPT_INTERNALS
     and not (own and key in ("owner_chat_id", "owner_name"))
     and not (key in arguments and value == arguments[key])
   }

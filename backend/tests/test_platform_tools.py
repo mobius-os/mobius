@@ -2242,17 +2242,25 @@ def test_a_write_answers_only_what_its_call_did_not_say(monkeypatch):
   assert control._call_claim_agent_work(claim) == {"id": "claim-1", "state": "claimed"}
   # Another chat's claim still says whose it is and what to do.
   answers = {"state": "held_by_peer", "owner_chat_id": "peer", "owner_name": "Peer",
-             "summary": "Merge that", "next_action": "Do not duplicate it."}
+             "summary": "Merge that", "next_action": "Do not duplicate it.",
+             "follow_status": "followed"}
   assert control._call_claim_agent_work(claim) == {
     "id": "claim-1", "state": "held_by_peer", "owner_chat_id": "peer", "owner_name": "Peer",
-    "summary": "Merge that", "next_action": "Do not duplicate it."}
+    "summary": "Merge that", "next_action": "Do not duplicate it.",
+    "follow_status": "followed"}
+  answers = {"state": "released", "completed_at": "2026-12-23T00:00:00", "outcome": "Not needed"}
+  assert control._call_finish_agent_work(
+    {"work_key": "pr:1", "outcome": "Not needed", "release": True}
+  ) == {"id": "claim-1", "summary": "Merge it", "state": "released",
+        "completed_at": "2026-12-23T00:00:00"}
 
   wait = {"id": "wait-1", "chat_id": "me", "description": "Checks finish", "command": "exit 0",
           "condition_owner": "CI", "kind": "command", "status": "armed", "can_withdraw": True,
-          "checks_count": 0, "deadline_at": "2026-12-23T00:00:00", "met_at": None}
+          "checks_count": 0, "last_exit_code": 0, "deadline_at": "2026-12-23T00:00:00",
+          "met_at": None}
   monkeypatch.setattr(control, "_declare_wait", lambda *_a, **_k: dict(wait))
   assert control._call_declare_wait({
     "description": "Checks finish", "command": "exit 0", "condition_owner": "CI",
     "deadline_secs": 60,
-  }) == {"id": "wait-1", "kind": "command", "status": "armed",
+  }) == {"id": "wait-1", "kind": "command", "status": "armed", "last_exit_code": 0,
          "deadline_at": "2026-12-23T00:00:00"}

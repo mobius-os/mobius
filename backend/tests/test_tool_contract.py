@@ -55,6 +55,18 @@ def test_retired_tool_names_are_never_offered_and_point_at_live_replacements():
     assert retired["replaced_by"] is None or retired["replaced_by"] in tool_contract.TOOL_DEFINITIONS
 
 
+def test_rules_only_a_tool_description_states_stay_in_it():
+  """core.md leaves these to the description, so no other text says them."""
+  for name, rule in {
+    "request_key": "ends this turn",
+    "request_deletion_confirmation": "ends the turn",
+    "screenshot": "embed line into your reply before describing",
+    "send_agent_message": "logs by absolute path",
+    "finish_agent_work": "finished_claims completes",
+  }.items():
+    assert rule in tool_contract.TOOL_DEFINITIONS[name]["description"], name
+
+
 # --- The error contract: every failure is {"error": {"code", "message", ...}} ---
 
 def _error(result):
