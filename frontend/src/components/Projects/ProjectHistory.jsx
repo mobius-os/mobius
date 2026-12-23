@@ -180,7 +180,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
   )
   return (
     <section ref={setNode} className={`project-version${undone ? ' project-version--undone' : ''}`} aria-label={version.title}>
-      <header className="project-finder__pane-head">
+      <header className="project-version__head">
         <div className="project-version__title">
           <strong>{version.title}</strong>
           <span>{undone ? 'Undone' : version.first ? '' : `${versionAuthor(version)} · `}{undone ? ' · ' : ''}{fileCountLabel(version.file_count)} · {formatRelativeTime(savedAt(version))}</span>
@@ -189,7 +189,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
         {rows.length > 1 && <button type="button" className="project-version__expand" onClick={() => setExpansion({ expanded: !expanded })}>{expanded ? 'Collapse all' : 'Expand all'}</button>}
         <DiffLayoutSwitch layout={layout} onLayout={setLayout} iconOnly />
         {canUndo && !version.first && (
-          <div className="project-finder__pane-actions">
+          <div className="project-version__actions">
             <button type="button" disabled={!!undo.busy} onClick={() => void undo.toggle(version)}>
               {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />} {label}
             </button>
