@@ -410,6 +410,20 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
+/* "Sending…" under a steered message. It takes no room, so the row keeps its
+   height when the agent takes the message. */
+.chat__steer-status {
+  align-self: stretch;
+  height: 20px;
+  margin-bottom: -20px;
+  padding-top: 4px;
+  box-sizing: border-box;
+  text-align: end;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 16px;
+}
+.chat__steer-status--concealed { visibility: hidden; }
 .chat__msg--marker { align-items: stretch; }
 .chat__msg--assistant {
   --activity-block-gap: 8px;
@@ -5510,6 +5524,18 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   box-shadow: 0 0 0 2px var(--accent); /* CONTRACT: focus ring on the visible well */
 }
 
+/* A steered message whose place in the transcript is out of view: its row stays
+   above the chat box, without actions, until the agent has it. */
+.queued--sending .queued__toggle { align-items: center; margin-right: 0; }
+.queued--sending .queued__toggle svg { flex-shrink: 0; }
+.queued__sending {
+  flex-shrink: 0;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: var(--chat-status-font-size);
+}
+/* It takes the place of a row already there, so it does not rise again. */
+.queued--in-place { animation: none; }
+
 /* Compact, evenly spaced send / edit / cancel wells. The button IS the visible
    well now (no oversized transparent target or per-button nudges), so the row
    of actions takes less of the queued message's width and spaces uniformly. */
@@ -5591,6 +5617,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
     background: color-mix(in srgb, var(--danger) 9%, var(--surface));
     border-color: color-mix(in srgb, var(--danger) 32%, var(--border-light));
   }
+}
+
+/* The first tap turned × into ✓: the well stands out until the second,
+   under a pointer too. */
+.queued__cancel[data-armed]:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 14%, var(--surface-2)); /* CONTRACT: neutral raised fill on opaque surface */
+  border-color: color-mix(in srgb, var(--text) 22%, var(--border-light));
 }
 
 .queued__action:not(:disabled):active {

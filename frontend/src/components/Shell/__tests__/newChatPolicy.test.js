@@ -20,6 +20,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
   reusableProjectEmptyChat,
@@ -83,6 +84,19 @@ test('resolveNewChatIntentId resumes every open intent, else mints fresh', () =>
   )
   // No pending intent -> fresh id.
   assert.equal(resolveNewChatIntentId(null, { randomUUID: mint }), mint())
+})
+
+test('New chat resumes its open intent until the list shows that chat in use', () => {
+  const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const intent = { chatId, status: 'materialized' }
+  const blank = { id: chatId, title: 'New chat', has_messages: false, running: false }
+  assert.equal(resumableNewChatIntent(null, []), null)
+  assert.equal(resumableNewChatIntent(intent, []), intent, 'a chat not listed may not exist yet')
+  assert.equal(resumableNewChatIntent(intent, [blank]), intent)
+  assert.equal(resumableNewChatIntent(intent, [{ ...blank, has_messages: true }]), null)
+  assert.equal(resumableNewChatIntent(intent, [{ ...blank, running: true }]), null)
+  assert.equal(resumableNewChatIntent(intent, [blank], { streamingChatIds: new Set([chatId]) }), null)
+  assert.equal(resumableNewChatIntent(intent, [blank], { recoveredChatIds: new Set([chatId]) }), null)
 })
 
 test('reconcileNewChatIntentCreate rotates only on authoritative conflicts', () => {
