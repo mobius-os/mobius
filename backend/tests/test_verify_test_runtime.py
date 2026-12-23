@@ -1023,6 +1023,7 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   ("merge_group", "success", "success", ["success"] * 3, True),
   # GitHub can call the matrix a success when a shard never got a runner.
   ("merge_group", "success", "success", ["success", "cancelled", "success"], False),
+  ("merge_group", "success", "success", ["success"] * 2, False),
   ("merge_group", "success", "success", [], False),
   ("merge_group", "success", "failure", ["success", "failure", "success"], False),
   ("merge_group", "failure", "success", ["success"] * 3, False),
@@ -1034,18 +1035,21 @@ def test_the_required_browser_check_passes_only_when_every_browser_job_did(
   tmp_path, event, boot, tests, shards, passes,
 ):
   # Pull requests skip the browser jobs; nowhere else may a skip pass.
-  job = yaml.safe_load(
+  jobs = yaml.safe_load(
     (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
-  )["jobs"]["e2e"]
+  )["jobs"]
+  job, step = jobs["e2e"], jobs["e2e"]["steps"][0]
   assert job["if"] == "always()" and set(job["needs"]) == {"e2e-boot", "e2e-tests"}
+  assert int(step["env"]["SHARDS"]) == len(jobs["e2e-tests"]["strategy"]["matrix"]["shard"])
   gh = tmp_path / "gh"
   gh.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(shards) + "\n" if shards else "#!/bin/sh\n")
   gh.chmod(0o755)
   result = subprocess.run(
-    ["bash", "-e", "-c", job["steps"][0]["run"]], capture_output=True,
+    ["bash", "-e", "-c", step["run"]], capture_output=True,
     env={
       "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
       "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "BOOT": boot, "TESTS": tests,
+      "SHARDS": step["env"]["SHARDS"],
     },
   )
   assert (result.returncode == 0) is passes
