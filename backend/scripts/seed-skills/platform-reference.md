@@ -62,32 +62,51 @@ every new turn; use **Continue anyway** on a chat paused for storage to let
 its agent run and free the space.
 
 If Möbius still will not start, or no agent can run, free more from the shell.
-See what is large:
+Take these steps in order and stop as soon as Möbius starts and a chat can run
+a turn: the agent can then find what else can go.
 
-```bash
-du -xh --max-depth=2 /data | sort -h | tail -20
-```
+1. **Project build downloads.** Skip this while a project is building. The next
+   build fetches them again.
 
-Then delete from these three folders, one at a time and in this order, until
-Möbius starts. Do it while no chat or project build is running:
+   ```bash
+   find /data/run/project-build-cache -mindepth 1 -delete
+   ```
 
-```bash
-# Project build downloads. The next build fetches them again.
-find /data/run/project-build-cache -mindepth 1 -delete
-# Chats' browser data, including website sign-ins made there.
-rm -rf /data/agent-browser-profiles/chat-*
-# Chats' working files. Look first: see below.
-find /data/agent-scratch -mindepth 1 -delete
-```
+2. **One chat's browser data.** It includes website sign-ins made in that
+   chat's browser. List the profiles and the browsers now running:
 
-Möbius recreates the folders, not what was in them. Unfinished chats, including
-ones waiting for the owner's answer, lose their working files, and those can
-include code changes saved nowhere else. Look through `/data/agent-scratch`
-first and copy anything still needed off the server.
+   ```bash
+   du -h --max-depth=1 /data/agent-browser-profiles | sort -h
+   pgrep -af agent-browser-profiles
+   ```
+
+   Delete only a `chat-` folder followed by a full chat id, for a chat that is
+   not running and whose folder is in no line of the second list. Any other
+   name, `chat-qa` for example, is a named session: keep it. If you cannot tell,
+   skip this step.
+
+   ```bash
+   rm -rf /data/agent-browser-profiles/chat-<chat-id>
+   ```
+
+3. **One chat's working files.** These can include code changes saved nowhere
+   else, also in a chat that waits for the owner's answer. Look inside first and
+   copy anything still needed off the server.
+
+   ```bash
+   du -h --max-depth=1 /data/agent-scratch | sort -h
+   ls -lA /data/agent-scratch/<chat-id>
+   ```
+
+   Then, for a chat that is not running:
+
+   ```bash
+   rm -rf /data/agent-scratch/<chat-id>
+   ```
 
 Delete nothing else by hand. Everything else under `/data` can be the only copy
 of something: chats, apps, sign-ins, keys, published sites, backups or
-unpublished work. Once an agent can run again, let it find what else can go.
+unpublished work.
 
 ## Host-owned container replacement
 
