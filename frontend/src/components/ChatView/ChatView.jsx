@@ -141,6 +141,7 @@ import MessageMetaRow from './MessageMetaRow.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { messageCopyText } from './messageCopy.js'
+import { RevealInChatContext } from './revealInChat.js'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import { isResourcePause, resourcePausePresentation } from './waitingPresentation.js'
 import { limitRecoveryCredit } from './limitRecoveryCredit.js'
@@ -7503,6 +7504,7 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
+        <RevealInChatContext.Provider value={revealPendingQuestion}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
@@ -7653,6 +7655,7 @@ export default function ChatView({
           ownerBlockAt == null && ownerBlock,
           ]}
         </ul>
+        </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
         </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>

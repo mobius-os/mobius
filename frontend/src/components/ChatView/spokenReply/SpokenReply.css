@@ -1,0 +1,52 @@
+/* The Listen control under a spoken reply, and its voice setup. */
+/* In line with the prose, which insets itself 8px. */
+.spoken-reply { margin:2px 0 4px 8px; }
+.spoken-reply__row { display:inline-flex; align-items:center; max-width:100%; min-height:44px; box-sizing:border-box; border-radius:22px;
+  background:var(--btn-fill, var(--surface-2)); box-shadow:inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); }
+.spoken-reply__main { display:inline-flex; align-items:center; gap:8px; min-width:0; min-height:44px; padding:0 16px 0 6px; border:0; border-radius:22px;
+  background:transparent; color:var(--text); font:inherit; font-size:14px; line-height:20px; text-align:left; cursor:pointer; }
+.spoken-reply__icon { display:grid; place-items:center; flex:0 0 32px; height:32px; border-radius:50%;
+  background:color-mix(in srgb, var(--text) 10%, transparent); }
+.spoken-reply__label { font-weight:600; }
+.spoken-reply__detail { min-width:0; overflow:hidden; color:var(--muted); font-size:13px; text-overflow:ellipsis; white-space:nowrap; }
+.spoken-reply__stop { display:grid; place-items:center; flex:0 0 44px; height:44px; margin-left:-8px; padding:0; border:0; border-radius:50%;
+  background:transparent; color:var(--muted); cursor:pointer; }
+.spoken-reply__main:focus-visible, .spoken-reply__stop:focus-visible, .spoken-voice__sample:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+@media (hover:hover) {
+  .spoken-reply__main:hover, .spoken-voice__sample:hover { background:color-mix(in srgb, var(--text) 6%, transparent); }
+  .spoken-reply__stop:hover { color:var(--text); }
+}
+.spoken-reply__error, .spoken-setup__error { margin:6px 0 0; color:var(--text); font-size:13px; line-height:18px; }
+
+.spoken-reply__bars { display:inline-flex; align-items:center; gap:2px; height:14px; }
+.spoken-reply__bars i { width:2px; height:100%; border-radius:1px; background:currentColor; transform:scaleY(.35); animation:spoken-reply-bar .9s ease-in-out infinite alternate; }
+.spoken-reply__bars i:nth-child(2) { animation-delay:-.35s; }
+.spoken-reply__bars i:nth-child(3) { animation-delay:-.6s; }
+@keyframes spoken-reply-bar { to { transform:scaleY(1); } }
+@media (prefers-reduced-motion:reduce) { .spoken-reply__bars i { animation:none; transform:scaleY(.7); } }
+
+/* A reply shrinks to its prose; setup needs the column's width on a phone. */
+.chat__text--assistant:has(.spoken-setup) { align-self:stretch; width:100%; }
+.spoken-setup { box-sizing:border-box; width:100%; max-width:440px; margin:4px 0 8px; padding:14px 16px; border:1px solid var(--border-light, var(--border)); border-radius:14px;
+  background:var(--surface, var(--bg)); font-size:14px; line-height:20px; }
+.spoken-setup p { margin:0; }
+.spoken-setup .spoken-setup__title { display:flex; justify-content:space-between; gap:12px; font-size:15px; font-weight:600; }
+.spoken-setup__percent { color:var(--muted); font-weight:400; font-variant-numeric:tabular-nums; }
+.spoken-setup .spoken-setup__note { margin-top:2px; color:var(--muted); font-size:13px; line-height:18px; }
+.spoken-setup__voices { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:6px; margin-top:12px; }
+.spoken-voice { display:flex; min-width:0; border-radius:10px; box-shadow:inset 0 0 0 1px var(--border); }
+.spoken-voice:has(input:checked) { background:var(--sel-fill, var(--surface-2)); box-shadow:inset 0 0 0 1.5px var(--text); }
+.spoken-voice:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+.spoken-voice__choice { display:flex; flex:1; align-items:center; min-width:0; min-height:44px; padding-left:14px; font-weight:500; cursor:pointer; }
+.spoken-voice__choice input { position:absolute; width:1px; height:1px; margin:0; opacity:0; }
+.spoken-voice__choice span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.spoken-voice__sample { display:grid; place-items:center; flex:0 0 44px; height:44px; padding:0; border:0; border-radius:10px; background:transparent; color:var(--text); cursor:pointer; }
+.spoken-setup .spoken-setup__error { margin-top:12px; }
+.spoken-setup__actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; margin-top:14px; }
+.spoken-setup__actions > .spoken-setup__note { flex:1 1 10rem; }
+.md-blocks .spoken-setup a.spoken-setup__more { display:inline-flex; align-items:center; min-height:44px; margin:-4px auto -4px 0; color:var(--muted); font-size:13px; text-decoration:underline; text-underline-offset:2px; }
+.md-blocks .spoken-setup a.m-btn { color:var(--text); text-decoration:none; }
+.spoken-setup__progress { display:block; width:100%; height:6px; margin-top:12px; border:0; border-radius:3px; overflow:hidden; appearance:none; background:color-mix(in srgb, var(--text) 12%, transparent); }
+.spoken-setup__progress::-webkit-progress-bar { background:transparent; }
+.spoken-setup__progress::-webkit-progress-value { border-radius:3px; background:var(--accent); transition:width .3s ease; }
+.spoken-setup__progress::-moz-progress-bar { border-radius:3px; background:var(--accent); }

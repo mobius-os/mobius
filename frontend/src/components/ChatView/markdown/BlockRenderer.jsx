@@ -9,6 +9,7 @@ import { appLinkCardFromParagraph } from './appLinkCard.js'
 import { markdownRangeTokens } from './steerMarkdownRange.js'
 import { terrainFromToken } from './terrainBlock.js'
 import { nativeSceneFromToken } from './nativeScene.js'
+import { speechFromToken } from './speechCarrier.js'
 import '../markdown.css'
 
 // A scene whose code cannot download (offline, or a deploy replaced this
@@ -31,6 +32,12 @@ const scenes = {
   'christmas-tree': nativeScene(() => import('./ChristmasTreeBlock.jsx'), 'Christmas tree', 'md-orbit--tree'),
   ball: nativeScene(() => import('./BallBlock.jsx'), 'ball', 'md-orbit--ball'),
 }
+
+// Most replies have nothing to read aloud, so the control loads with the first
+// one that does. It keeps its height meanwhile.
+const SpokenReply = lazy(() => import('../spokenReply/SpokenReply.jsx').catch(() => ({
+  default: () => <p className="md-orbit__notice" role="status">Couldn’t load Listen. Reload the page to try again.</p>,
+})))
 
 /**
  * InlineMarkdown — one-line agent text such as a choice label: emphasis, code
@@ -106,6 +113,14 @@ export function StandardMarkdown({
           return (
             <Suspense key={i} fallback={<div className={`md-orbit ${className} md-orbit--loading`} role="status" aria-label={`Drawing ${name}`} />}>
               <Block {...terrain} />
+            </Suspense>
+          )
+        }
+        const speech = nativeScenes ? speechFromToken(token) : null
+        if (speech) {
+          return (
+            <Suspense key={i} fallback={<div style={{ height: 56 }} />}>
+              <SpokenReply document={speech} onInternalNav={onInternalNav} />
             </Suspense>
           )
         }
