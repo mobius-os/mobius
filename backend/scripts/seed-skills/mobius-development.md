@@ -86,8 +86,8 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   allows it in that chat and its helpers only. While it is off, each turn
   says so and Claude's file tools refuse to write the tree; Bash and Codex
   get the turn's words only. Platform-owned writers stay outside it: the
-  updater, Return and Restore run as server code, and the chat an update or
-  restore binds to merge its changes is allowed.
+  updater runs as server code, and the chat an update binds to merge its
+  changes is allowed.
 - **Schema migrations.** SQLAlchemy `create_all` creates missing tables but never
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
