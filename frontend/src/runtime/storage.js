@@ -601,6 +601,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           const queued = {
             ...op,
             ...(combined == null ? {} : { conflictContext: combined }),
+            ...(existing.some((prior) => prior.method === 'DELETE' || prior.replacesDelete)
+              ? { replacesDelete: true } : {}),
             appId, appInstanceId, ts: Date.now(),
           }
           const r = store.add(queued)
@@ -820,8 +822,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     })
   }
 
+  // `null` records that the server no longer holds the file; undefined means
+  // the response named no version, which leaves the known one in place.
   function cacheConfirmVersion(path, expectedVer, serverVersion) {
-    if (!serverVersion || expectedVer == null) return Promise.resolve(false)
+    if (serverVersion === undefined || expectedVer == null) return Promise.resolve(false)
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const get = store.get(cacheKey(path))
@@ -836,10 +840,12 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   // Tombstone the deletion (present:false, key kept) so an offline read after an
   // offline delete returns null. Preserve `kind` (so a fatal-DELETE reconcile /
-  // re-delete re-reads with the right type) + stamp a `ver` for the CAS.
-  function cacheDelete(path, kind = null, ver = nextVer()) {
+  // re-delete re-reads with the right type) + stamp a `ver` for the CAS. Until
+  // the delete reaches the server the file is still there at `serverVersion`, so
+  // an offline re-create has to replace that version rather than create anew.
+  function cacheDelete(path, kind, ver, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store) => {
-      store.put({ key: cacheKey(path), path, appId, appInstanceId, data: null, kind, contentType: null, present: false, ver, ts: Date.now() })
+      store.put({ key: cacheKey(path), path, appId, appInstanceId, data: null, kind, contentType: null, present: false, ver, serverVersion: serverVersion || null, ts: Date.now() })
     })
   }
 
@@ -858,14 +864,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // transaction. Lets the poison reconcile re-sync the mirror without clobbering
   // any write that landed since — ver-based, so no ABA gap and no Blob/null
   // value comparison. Returns true iff it wrote.
-  function cacheCompareSet(path, expectedVer, fresh, kind, contentType) {
+  function cacheCompareSet(path, expectedVer, fresh, kind, contentType, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const g = store.get(cacheKey(path))
       g.onsuccess = () => {
         const cur = g.result
         if (cur && expectedVer != null && cur.ver === expectedVer) {
-          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), ts: Date.now() })
+          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), serverVersion: serverVersion || null, ts: Date.now() })
           box.value = true
         }
       }
@@ -875,14 +881,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // Atomic repair for a LEGACY (pre-ver) rejected op: overwrite ONLY if the
   // mirror is absent or STILL ver-less — so a newer VERSIONED write that landed
   // during the reconcile fetch is never clobbered. One transaction (no TOCTOU).
-  function cacheRepairLegacy(path, fresh, kind, contentType) {
+  function cacheRepairLegacy(path, fresh, kind, contentType, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const g = store.get(cacheKey(path))
       g.onsuccess = () => {
         const cur = g.result
         if (!cur || cur.ver == null) {
-          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), ts: Date.now() })
+          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), serverVersion: serverVersion || null, ts: Date.now() })
           box.value = true
         }
       }
@@ -1061,14 +1067,26 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     throw err
   }
 
+  // A queued delete may have reached the server although its reply was lost. A
+  // write that replaced it in the queue then names a version that is gone, so
+  // try it as a create: that succeeds only if the file is still absent.
+  async function sendQueued(op) {
+    try {
+      return await send(op)
+    } catch (e) {
+      if (!e.conflict || !op.replacesDelete || !op.ifMatch) throw e
+      return send({ ...op, ifMatch: null, ifNoneMatch: true })
+    }
+  }
+
   async function drainInner() {
     if (!onlineNow()) return
     const ops = await listOps()           // FIFO by seq
     for (const op of ops) {
       try {
-        const sent = await send(op)
+        const sent = await sendQueued(op)
         await recordWriteOutcome(outcomeFromOp(op, 'confirmed', { version: sent && sent.version }))
-        await cacheConfirmVersion(op.path, op.ver, sent && sent.version)
+        await cacheConfirmVersion(op.path, op.ver, op.method === 'DELETE' ? null : sent.version)
         await deleteOp(op.seq)
       } catch (e) {
         if (e && e.conflict) {
@@ -1082,11 +1100,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           // value remains in the durable outcome for app-owned recovery.
           if (onlineNow()) {
             try {
-              const fresh = await fetchValue(op.path, op.kind || 'json')
+              const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || 'json', true)
               const ct = fresh instanceof Blob ? fresh.type : null
               const wrote = op.ver != null
-                ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct)
-                : await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct)
+                ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct, version)
+                : await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct, version)
               if (wrote) {
                 await listingPatchAncestors(
                   op.path, fresh !== null, op.kind || 'json', ct,
@@ -1107,7 +1125,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           await deleteOp(op.seq)
           dispatchDeadLetter(rejected)
           // The optimistic mirror still holds the value the server REFUSED.
-          // Re-sync it to the authoritative value — KIND-AWARE (fetchValue with
+          // Re-sync it to the authoritative value — KIND-AWARE (fetched with
           // op.kind so a rejected blob/text path is re-read correctly, not via
           // JSON get() which would throw assertReadKind on the mirror), and
           // LOCK-FREE (a path-locked get() here would re-enter the lock a writer
@@ -1115,7 +1133,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           // avoids). Best-effort; offline → skip, the next online read re-syncs.
           if (onlineNow()) {
             try {
-              const fresh = await fetchValue(op.path, op.kind || 'json')
+              const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || 'json', true)
               const ct = fresh instanceof Blob ? fresh.type : null
               if (op.ver != null) {
                 // ATOMIC compare-and-set on the write-nonce: re-sync the mirror to
@@ -1124,7 +1142,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
                 // enqueue and OUTSIDE the path lock, so a non-atomic check could
                 // clobber it; the one-tx ver-CAS can't (its own send later just
                 // deletes its op — never re-cachePuts — so clobbering loses it).
-                const wrote = await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct)
+                const wrote = await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct, version)
                 if (wrote) {
                   await listingPatchAncestors(
                     op.path, fresh !== null, op.kind || 'json', ct,
@@ -1136,7 +1154,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
                 // upgrade) — no nonce to CAS on. Repair atomically ONLY if the
                 // mirror is absent or still ver-less, so a newer VERSIONED write
                 // that landed during the fetch isn't clobbered.
-                const wrote = await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct)
+                const wrote = await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct, version)
                 if (wrote) {
                   await listingPatchAncestors(
                     op.path, fresh !== null, op.kind || 'json', ct,
@@ -1742,7 +1760,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         ? (res.headers.get('ETag') || res.headers.get('etag') || undefined)
         : undefined,
     )
-    if (res.status === 404) return { value: null, version: undefined }
+    if (res.status === 404) return { value: null, version: null }
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     let value
     if (kind === 'blob') value = await res.blob()
@@ -1820,11 +1838,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }
     if (onlineNow()) {
       try {
-        const data = await fetchValue(path, kind)
+        const { value: data, version } = await fetchValueWithVersion(path, kind, true)
         const ct = kind === 'blob'
           ? (data instanceof Blob ? data.type : null)
           : (kind === 'text' ? 'text/plain;charset=utf-8' : null)
-        await cachePut(path, data, kind, ct)
+        await cachePut(path, data, kind, ct, nextVer(), version)
         return finalizeRead(await effectiveValue(path, data), kind, ct, path)
       } catch (e) {
         // Network blip with nothing cached — fall through to the empty mirror.
@@ -1968,7 +1986,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     const prev = await cacheGet(path)
     const kind = prev ? prev.kind : null
     const ver = nextVer()
-    await cacheDelete(path, kind, ver)
+    await cacheDelete(path, kind, ver, prev?.serverVersion)
     let queued
     try {
       queued = await enqueue({ method: 'DELETE', path, kind: kind || 'json', ver })
