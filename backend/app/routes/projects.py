@@ -3264,18 +3264,18 @@ async def connect_project_git_remote(
 ):
   project = _live_project(db, project_id)
   root = _project_root(project)
+
+  def connect() -> dict:
+    # The owner's choice, kept outside the project's folder: a confined
+    # project's fetch and push reach only this repository.
+    project.github_repository = project_git.connect_github_remote(root, body.repository)
+    db.commit()
+    return project_git.project_remote_status(root)
+
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(root)):
-      repository = await settled.run_settled(project_git.connect_github_remote, root, body.repository)
-  # The owner's choice, kept outside the project's folder: a confined
-  # project's fetch and push reach only this repository.
-  project.github_repository = repository
-  db.commit()
-  with _project_git(db, project):
-    return {
-      **await settled.run_settled(project_git.project_remote_status, root),
-      "github_connected": github_auth.get_token() is not None,
-    }
+      status = await settled.run_settled(connect)
+  return {**status, "github_connected": github_auth.get_token() is not None}
 
 
 def _require_project_github_connection() -> None:

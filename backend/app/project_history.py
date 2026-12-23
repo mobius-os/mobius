@@ -707,15 +707,20 @@ class Recorded:
   members: tuple[str, ...] = ()  # the people in it now, besides the owner
 
 
+def keeps(project) -> bool:
+  """Whether Möbius keeps this project's history (see the module docstring)."""
+  from app.project_templates import linked_app_id
+  return project.deleted_at is None and linked_app_id(project.template_snapshot_json) is None
+
+
 def recorded_project(project_id: str) -> Recorded | None:
-  """The project when Möbius keeps its history (see the module docstring)."""
+  """The project when Möbius keeps its history (``keeps``)."""
   from app import models, project_agent_access
   from app.database import SessionLocal
-  from app.project_templates import linked_app_id
   from app.routes.projects import _project_root
   with SessionLocal() as db:
     project = db.get(models.Project, project_id)
-    if project is None or project.deleted_at is not None or linked_app_id(project.template_snapshot_json) is not None:
+    if project is None or not keeps(project):
       return None
     owner = db.query(models.Owner).first()
     return Recorded(
