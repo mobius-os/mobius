@@ -1,4 +1,5 @@
 """Which required suites a pull request runs (scripts/ci-test-scope.sh)."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -40,9 +41,15 @@ def test_a_suite_is_left_out_only_when_every_file_belongs_to_the_other_side(path
   assert _scope(*paths) == suites
 
 
-def test_no_changed_paths_decides_nothing_so_every_suite_runs():
+@pytest.mark.parametrize("grep_status, paths", [(None, "\n"), (2, "backend/app/theme.py\n")])
+def test_an_undecided_scope_reports_failure_and_no_answers(tmp_path, grep_status, paths):
+  if grep_status is not None:
+    grep = tmp_path / "grep"
+    grep.write_text(f"#!/bin/sh\nexit {grep_status}\n")
+    grep.chmod(0o755)
   result = subprocess.run(
-    [str(ROOT / "scripts" / "ci-test-scope.sh")], input="", capture_output=True, text=True,
+    [str(ROOT / "scripts" / "ci-test-scope.sh")], input=paths, capture_output=True, text=True,
+    env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
   )
   assert result.returncode != 0 and result.stdout == ""
 

@@ -228,9 +228,12 @@ jobs:
           fetch-depth: 2
       - id: scope
         # HEAD is GitHub's merge of the pull request, so its first parent is
-        # the base and the difference is exactly the pull request.
+        # the base and the difference is exactly the pull request. Outputs are
+        # written only once every answer is known.
         run: |
-          git diff --no-renames --name-only HEAD^1 HEAD | scripts/ci-test-scope.sh | tee -a "$GITHUB_OUTPUT"
+          paths=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          scope=$(scripts/ci-test-scope.sh <<<"$paths")
+          echo "$scope" | tee -a "$GITHUB_OUTPUT"
 
   backend-checks:
     needs: scope
