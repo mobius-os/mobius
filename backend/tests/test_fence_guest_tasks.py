@@ -69,9 +69,11 @@ if options.get("unkillable"):
   fence.os.kill = lambda *_: None
 fence.GUEST_END_SECONDS = options.get("end_seconds", fence.GUEST_END_SECONDS)
 code = fence.run_in_room(
-  command, home=home, guest_limits=True, doors={tuple(d) for d in options.get("doors", [])},
+  command, home=home, guest_limits=options.get("guest", True),
+  doors={tuple(d) for d in options.get("doors", [])},
 )
-open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
+if made:
+  open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
 sys.exit(code)
 """
 
@@ -334,6 +336,132 @@ def test_the_room_sets_its_own_limits_but_not_another_processs(start_room):
   _, room = start_room(_LIMITS, budget=16)
   out, err = room.communicate(timeout=60)
   assert (room.returncode, out.strip()) == (0, "refused"), err
+
+
+# Each call names its target by id. Outside the room there is only a sleeping
+# process this test started (in its own group), the supervisor and the room's
+# own group, which holds it, and a user id with no processes, so a refusal that
+# went missing there would answer ESRCH rather than change anything.
+_SCHEDULING = """
+import ctypes, errno, json, os, platform, sys, threading
+home = sys.argv[1]
+outside = int(open(home + "/outside").read())
+setpriority, ioprio_set, sched_setattr = {
+  "x86_64": (141, 251, 314), "aarch64": (140, 30, 274)}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+cpus = os.sched_getaffinity(0)
+UNUSED_USER, IDLE_IO = 4000000, 3 << 13
+
+def raw(number, *args):
+  if libc.syscall(number, *args) < 0:
+    raise OSError(ctypes.get_errno(), "")
+
+class Attr(ctypes.Structure):
+  _fields_ = [("size", ctypes.c_uint32), ("policy", ctypes.c_uint32),
+              ("flags", ctypes.c_uint64), ("nice", ctypes.c_int32),
+              ("priority", ctypes.c_uint32), ("rest", ctypes.c_uint64 * 3)]
+
+def calls(target):
+  return {
+    "setpriority": lambda: os.setpriority(os.PRIO_PROCESS, target, 19),
+    "ioprio_set": lambda: raw(ioprio_set, 1, target, IDLE_IO),
+    "sched_setaffinity": lambda: os.sched_setaffinity(target, cpus),
+    "sched_setscheduler": lambda: os.sched_setscheduler(target, os.SCHED_IDLE, os.sched_param(0)),
+    "sched_setparam": lambda: os.sched_setparam(target, os.sched_param(0)),
+    "sched_setattr": lambda: raw(sched_setattr, target, ctypes.byref(Attr(48, os.SCHED_IDLE, 0, 19)), 0),
+  }
+
+def groups(group):
+  return {
+    "setpriority group": lambda: os.setpriority(os.PRIO_PGRP, group, 19),
+    "ioprio_set group": lambda: raw(ioprio_set, 2, group, IDLE_IO),
+  }
+
+def each(table):
+  result = {}
+  for name, fn in table.items():
+    try:
+      fn()
+      result[name] = "ok"
+    except OSError as exc:
+      result[name] = errno.errorcode[exc.errno]
+  return result
+
+# A second thread tries the calls on itself by id while the first waits.
+held, own = threading.Event(), {}
+def second():
+  own.update(each(calls(threading.get_native_id())))
+  held.wait()
+worker = threading.Thread(target=second)
+worker.start()
+while not own:
+  pass
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+  os.close(w)
+  os.read(r, 1)
+  os._exit(0)
+os.close(r)
+os.setpgid(child, child)
+result = {
+  "outside": each({**calls(outside), **groups(outside)}),
+  "its parent": each(calls(os.getppid())),
+  "own group": each(groups(0)),
+  "every process of a user": each({
+    "setpriority user": lambda: os.setpriority(os.PRIO_USER, UNUSED_USER, 19),
+    "ioprio_set user": lambda: raw(ioprio_set, 3, UNUSED_USER, IDLE_IO),
+  }),
+  "another of its threads": each(calls(worker.native_id)),
+  "its child": each({**calls(child), **groups(child)}),
+  "a thread naming itself": own,
+  "itself": each(calls(threading.get_native_id())),
+  "itself as 0": each(calls(0)),
+  # The kernel reads these ids as 32-bit ints, so high bits change nothing.
+  "high bits": each({
+    "outside": lambda: raw(setpriority, ctypes.c_long(0), ctypes.c_long(1 << 32 | outside), 19),
+    "itself": lambda: raw(setpriority, ctypes.c_long(0), ctypes.c_long(1 << 32), 19),
+  }),
+}
+held.set()
+os.close(w)
+os.waitpid(child, 0)
+print(json.dumps(result))
+"""
+
+_SINGLES = ["setpriority", "ioprio_set", "sched_setaffinity", "sched_setscheduler",
+            "sched_setparam", "sched_setattr"]
+_GROUPS = ["setpriority group", "ioprio_set group"]
+
+
+@pytest.mark.parametrize("guest", [True, False])
+def test_a_room_reschedules_only_the_calling_thread(tmp_path, start_room, guest):
+  # Any other id, even the room's own child or thread, could pass to another
+  # process between the check and the call; the caller, blocked in it, cannot.
+  outside = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+  try:
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "outside").write_text(str(outside.pid))
+    _, room = start_room(_SCHEDULING, budget=16, guest=guest)
+    out, err = room.communicate(timeout=60)
+    assert room.returncode == 0, err
+    result = json.loads(out)
+    refused = dict.fromkeys(_SINGLES, "EPERM")
+    assert result["outside"] == result["its child"] == {
+      **refused, **dict.fromkeys(_GROUPS, "EPERM")}
+    assert result["its parent"] == result["another of its threads"] == refused
+    assert result["own group"] == dict.fromkeys(_GROUPS, "EPERM")
+    assert result["every process of a user"] == {
+      "setpriority user": "EPERM", "ioprio_set user": "EPERM"}
+    allowed = dict.fromkeys(_SINGLES, "ok")
+    assert result["itself"] == result["itself as 0"] == result["a thread naming itself"] == allowed
+    assert result["high bits"] == {"outside": "EPERM", "itself": "ok"}
+    # The outside process kept its priority and scheduling.
+    assert os.getpriority(os.PRIO_PROCESS, outside.pid) == os.getpriority(os.PRIO_PROCESS, 0)
+    assert os.sched_getscheduler(outside.pid) == os.SCHED_OTHER
+  finally:
+    outside.kill()
+    outside.wait()
 
 
 @pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
