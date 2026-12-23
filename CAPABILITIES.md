@@ -624,6 +624,8 @@ Scripts ship through `source_files`, need a shebang, and support `check` (exit
 0 ready, 1 needs apply, 2 conflict) and idempotent `apply`. The background
 runner uses accepted source as cwd, runs as `mobius` after readiness/update
 settlement, and combines all APT requirements. It does not gate app launches.
+A Store app's scripts and packages are named on its access request, and a pass
+skips the app until the owner accepts it.
 Instance declarations use `/data/customizations/mobius.json`. Owner-authenticated
 `GET /api/setup` shows status/running steps; `POST /api/setup/rerun` cancels
 the running step and starts a fresh pass. Instance scripts need no `source_files`. See the
@@ -908,6 +910,8 @@ stages the app. Source: `backend/app/app_consent.py`.
   nonce, storage generation, publications). The first acceptance starts the
   `initialize_on_install` run that install could not; that job should be
   idempotent, because a revoke followed by a new acceptance starts it again.
+  Setup passes skip a dormant app too, so its scripts, system packages and
+  Python environment are restored by the pass that every acceptance queues.
   Install stages the rest the same way: a dormant app's shared skills are set
   aside (inside `_sync_app_skills` and `restore_app_skills`, so install, update, apply and
   recover all follow it; the tombstone is the one uninstall uses) and come
@@ -924,10 +928,10 @@ stages the app. Source: `backend/app/app_consent.py`.
   the install dialog and the first-open request never keep separate wording.
   `HANDLED_DATA_KEYS` plus a test fail the build when a new contract permission
   has no row.
-- **Not yet covered** (next steps): install-time effects (setup, schedules,
-  skills, the first-run job) still start at install; a Store update's new
-  grants still apply before the owner answers; local and agent-built apps are
-  not gated; there is no Settings screen for revoking.
+- **Not yet covered** (next steps): install-time effects (schedules, skills,
+  the first-run job) still start at install; a Store update's new grants still
+  apply before the owner answers; local and agent-built apps are not gated;
+  there is no Settings screen for revoking.
 
 ## App agent access
 

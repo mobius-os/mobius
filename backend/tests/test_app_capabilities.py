@@ -482,6 +482,20 @@ def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins
     normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
 
 
+def test_new_setup_needs_review_and_other_apps_keep_their_digest():
+  def contract(**setup):
+    return contract_and_digest(_manifest(**({"setup": setup} if setup else {})))
+  plain, plain_digest = contract()
+  scripted, _digest = contract(steps=["restore.sh"])
+  both, _digest = contract(steps=["restore.sh"], apt=["ffmpeg"])
+  assert "setup" not in plain
+  assert contract(steps=[], apt=[]) == (plain, plain_digest)
+  assert diff_contracts(plain, scripted)["widens"] is True
+  assert diff_contracts(scripted, both)["widens"] is True
+  assert diff_contracts(both, scripted)["widens"] is False
+  assert diff_contracts(scripted, plain)["widens"] is False
+
+
 def test_a_new_call_server_asks_again_and_dropping_one_does_not():
   def contract(*origins):
     return contract_and_digest(_manifest(capabilities=_media_call(origins=list(origins))))

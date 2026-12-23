@@ -8,8 +8,8 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import (
-  activity, app_connections, app_consent, credits_client, credits_confirmations, models,
-  owner_grants, settled,
+  activity, app_connections, app_consent, app_setup, credits_client, credits_confirmations,
+  models, owner_grants, settled,
 )
 from app.app_skills import deactivate_app_skills, restore_app_skills
 from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
@@ -128,6 +128,7 @@ async def accept_consent(
     "app_consent", app_id=app.id, slug=app.slug, action="accepted",
     rows=[r["id"] for r in app.accepted_consent["rows"]],
   )
+  app_setup.request_run()  # Setup passes skip an app until its request is accepted.
   if first_time:
     _start_first_run(app)
   get_system_broadcast().publish({"type": "app_updated", "appId": str(app.id)})

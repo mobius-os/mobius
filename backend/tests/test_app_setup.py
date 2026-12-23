@@ -153,6 +153,44 @@ async def test_reconcile_accepted_and_instance_steps_sequentially(setup, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_a_store_apps_setup_waits_for_the_owners_answer(setup, monkeypatch, tmp_path, db):
+  """Installing only stages an app: its scripts, packages and Python packages
+  are restored by the first pass after the owner allowed them."""
+  from app import app_consent, models
+  from app.app_capabilities import contract_from_manifest
+  manifest = {
+    "setup": {"steps": ["restore.sh"], "apt": ["foo (>= 2)"]},
+    "source_files": ["restore.sh"], "python": {"lock": "python.lock"},
+  }
+  (tmp_path / "mobius.json").write_text(json.dumps(manifest))
+  (tmp_path / "restore.sh").write_text("#!/bin/sh\nexit 0\n")
+  row = models.App(
+    name="Waiting", slug="setup-waiting", source_dir="/never-read-dirty",
+    runtime_revision="a" * 64, manifest_url="https://example.test/setup-waiting/mobius.json",
+    capability_contract=contract_from_manifest(manifest),
+  )
+  db.add(row)
+  db.commit()
+  monkeypatch.setattr(app_setup.applied_app_runtime, "runtime_root", lambda app: tmp_path)
+  events = []
+  async def apt(requirements, action):
+    events.append(("apt", *requirements))
+    return 0, ""
+  async def command(argv, cwd=None):
+    events.append(("python",) if "app.app_python_env" in argv else ("script", argv[-1]))
+    return 0, ""
+  monkeypatch.setattr(app_setup, "apt", apt)
+  monkeypatch.setattr(app_setup, "command", command)
+  await setup.reconcile()
+  assert events == [] and app_setup.status() == {}
+
+  assert app_consent.accept(row, app_consent.request_digest(app_consent.current_rows(row)))
+  db.commit()
+  await setup.reconcile()
+  assert events == [("apt", "foo (>= 2)"), ("script", "check"), ("python",)]
+
+
+@pytest.mark.asyncio
 async def test_new_update_binding_prevents_apply(setup, monkeypatch):
   bound = None
   checked = asyncio.Event()

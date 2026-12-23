@@ -813,6 +813,12 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     # Freeze the reviewed declaration; editable source is never consulted by
     # the model picker or a running agent.
     contract["model_provider"] = deepcopy(manifest["model_provider"])
+  setup = {
+    key: list(items) for key, items in (manifest.get("setup") or {}).items() if items
+  }
+  if setup:
+    # Present only when declared, so other apps keep their review digest.
+    contract["setup"] = setup
   if isinstance(service, dict):
     accepted_service = {
       "id": service.get("id", manifest.get("id")),
@@ -1289,7 +1295,7 @@ _BOOLEAN_GRANTS = {
 
 _LIST_GRANTS = {
   "agent.skills", "agent.tools", "data.spend_credits",
-  "data.check_credits_charges", "public.network",
+  "data.check_credits_charges", "public.network", "setup.steps", "setup.apt",
 }
 
 

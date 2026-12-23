@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-from app import app_python_env, applied_app_runtime, models, platform_update, fs_locks, settled
+from app import app_consent, app_python_env, applied_app_runtime, models, platform_update, fs_locks, settled
 from app.config import get_settings
 from app.database import SessionLocal
 from app.manifest_contract import job_interpreter, validate_setup
@@ -145,6 +145,8 @@ class Runner:
               app = db.get(models.App, app_id)
               if app is None or app.deleted_at or not app.runtime_revision:
                 continue
+              if app_consent.dormant(app):
+                continue  # Accepting the app's request queues another pass.
               root = await settled.run_settled(applied_app_runtime.runtime_root, app)
             path = root / "mobius.json"
             manifest = json.loads(path.read_text()) if path.exists() else {}

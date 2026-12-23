@@ -36,7 +36,7 @@ CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
   "channels_manage", "spend_credits",
-  "agent_start", "project_builders", "workspace.screen-control",
+  "agent_start", "project_builders", "setup", "workspace.screen-control",
 })
 
 _CHAT_TEXT = {
@@ -202,6 +202,29 @@ def _agent_tool(name: str, private_data: bool) -> dict[str, Any]:
           "warning": tool.sends_out if tool.sends_out and private_data else None}
 
 
+def _setup_row(setup: dict[str, Any]) -> dict[str, Any] | None:
+  """The scripts and system packages an app restores after every start.
+
+  ``scope`` keeps each one exactly as declared, so a new script, a new package
+  or another version requirement asks again and a dropped one asks nothing.
+  """
+  steps, packages = setup.get("steps") or [], setup.get("apt") or []
+  text = []
+  if steps:
+    text.append(
+      f"Runs {', '.join(steps)} as soon as you allow it and each time Möbius "
+      "starts, with the same access as Möbius itself."
+    )
+  if packages:
+    text.append(f"Installs system packages: {', '.join(packages)}.")
+  if not text:
+    return None
+  return _row(
+    "setup", "Run setup scripts" if steps else "Install system packages", " ".join(text),
+    scope=[*(f"step:{path}" for path in steps), *(f"apt:{package}" for package in packages)],
+  )
+
+
 def rows_from_contract(
   contract: dict[str, Any] | None,
   *,
@@ -266,6 +289,9 @@ def rows_from_contract(
       rank=2 if scheduled else 1,
       scope=["initialize_on_install"] if initialize else None,
     ))
+  setup_row = _setup_row(contract.get("setup") or {})
+  if setup_row is not None:
+    rows.append(setup_row)
   agent_row = _agent_row(agent)
   if agent_row is not None:
     rows.append(agent_row)

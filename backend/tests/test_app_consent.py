@@ -481,6 +481,43 @@ def test_first_acceptance_starts_the_install_time_run(client, owner_token, db, m
   assert len(launched) == 2  # revoke returns it to never-accepted, so it is a first acceptance again
 
 
+def test_setup_is_a_critical_row_naming_every_script_and_package(db):
+  def contract(**setup):
+    return {**_contract(), "setup": setup}
+  (row,) = app_consent.rows_from_contract(
+    contract(steps=["restore.sh"], apt=["poppler-utils (>= 25)"]))
+  assert row["critical"] and row["title"] == "Run setup scripts"
+  assert "restore.sh" in row["text"] and "poppler-utils (>= 25)" in row["text"]
+  (row,) = app_consent.rows_from_contract(contract(apt=["ffmpeg"]))
+  assert row["title"] == "Install system packages" and "scripts" not in row["text"]
+  assert app_consent.rows_from_contract(contract()) == []
+
+  app = _app(db, "setupapp", contract=contract(steps=["restore.sh"], apt=["ffmpeg"]))
+  app.accepted_consent = app_consent._record(app_consent.current_rows(app), "owner")
+  for wider in ({"steps": ["restore.sh", "more.sh"], "apt": ["ffmpeg"]},
+                {"steps": ["restore.sh"], "apt": ["ffmpeg", "nmap"]}):
+    app.capability_contract = contract(**wider)
+    assert app_consent.dormant(app)
+  app.capability_contract = contract(steps=["restore.sh"])
+  assert not app_consent.dormant(app)
+
+
+def test_accepting_an_app_starts_its_waiting_setup(client, owner_token, db, monkeypatch):
+  from app.routes import app_consent as route
+
+  passes = []
+  monkeypatch.setattr(route.app_setup, "request_run", lambda: passes.append(True))
+  headers = _owner_headers(client, owner_token)
+  app = _app(db, "setuprun", contract={**_contract(), "setup": {"steps": ["restore.sh"]}})
+  view = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()
+  assert view["status"] == "required" and [r["id"] for r in view["rows"]] == ["setup"]
+  client.post(f"/api/apps/{app.id}/consent", json={"digest": "nope"}, headers=headers)
+  assert passes == []
+  accepted = client.post(
+    f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=headers)
+  assert accepted.status_code == 200 and passes == [True]
+
+
 def test_an_update_that_widens_exposure_blocks_service_calls_until_accepted(db):
   from fastapi import HTTPException
   from app import app_services
