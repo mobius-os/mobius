@@ -750,13 +750,13 @@ export default function ProjectWorkspace({
                     onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={member ? undefined : () => openSettings('version-control')}
                     file={activeFile}
+                    discardTypingRef={discardTypingRef}
                     openFiles={filePaths}
                     onOpenFile={path => { setDrawerOpen(false); openTab(`file:${path}`) }}
                     explorerNode={filesNode}
                     onFilesMoved={moveFileTabs}
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
-                    discardTypingRef={discardTypingRef}
                     onSearch={openQuickOpen}
                     explorerView={filesView}
                   />
