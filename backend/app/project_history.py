@@ -533,12 +533,13 @@ def file_diff(project_id: str, version: str, path: str, *, since: str | None = N
   diffs (``project_git.project_file_diff``). ``whole`` says the patch holds
   every line of the file, not only those near a change."""
   repo = repository(project_id)
-  entry, = [_parse(part) for part in _git(
+  # Of a file this version did not change, the newest older version that did.
+  entries = [_parse(part) for part in _git(
     repo, "log", "-z", "-n1", f"--format={_FORMAT}", "--raw", "--numstat", "--no-renames", "--root", "--no-abbrev",
     _Sight(repo, since).known(version), "--", path, read_only=True,
   ).split("\x01")[1:]]
-  change = next((file for file in entry.files if file.path == path), None)
-  if entry.id != version or change is None:
+  change = next((file for entry in entries if entry.id == version for file in entry.files if file.path == path), None)
+  if change is None:
     raise NoSuchVersion(path)
   def patch_with(context: int) -> bytes:
     return app_git._run(
@@ -589,12 +590,13 @@ def undo(project: "Recorded", version_id: str, actor: Actor, *, since: str | Non
   version = _version(repo, sight.known(version_id))
   if version.first:
     raise NoSuchVersion(version_id)
-  # What is not kept yet stays its own version.
+  # What is not kept yet stays its own version: of the agent at work, if one is.
   paths = {file.path for file in version.files}
   if project.shared:
     record_shared(project, only=paths)
   else:
-    record(project_id, root, actor)
+    working = next(iter(_working.get(project_id, {}).values()), None)
+    record(project_id, root, working.actor if working else actor)
   changes, clashes = [], []
   for file in version.files:
     before, after = _held(repo, f"{version.id}^", file.path), _held(repo, version.id, file.path)

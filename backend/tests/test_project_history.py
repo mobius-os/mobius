@@ -72,6 +72,9 @@ def test_a_version_names_what_changed_and_an_unchanged_project_gets_none(client,
   assert [version["title"] for version in older["versions"]] == ["The project so far"]
   diff = client.get(f"/api/projects/{pid}/history/{listed[2]['id']}/diff?path=index.html", headers=auth).json()
   assert "-one" in diff["patch"] and "+three" in diff["patch"] and diff["status"] == "modified"
+  for unchanged in ("a", "never.txt"):
+    missing = client.get(f"/api/projects/{pid}/history/{listed[2]['id']}/diff?path={unchanged}", headers=auth)
+    assert missing.status_code == 404
 
 
 def test_a_versions_diff_holds_the_whole_file_unless_it_is_large(client, auth, project, monkeypatch):
@@ -154,6 +157,26 @@ def test_undo_changes_nothing_when_later_work_is_on_the_same_lines(client, auth,
   assert refused.json()["detail"]["paths"] == ["b.txt"]
   assert refused.json()["detail"]["titles"] == ["Changed b again"]
   assert (root / "a.txt").read_text() == "a2\n" and (root / "b.txt").read_text() == "b3\n-\n-\nend\n"
+
+
+def test_undoing_during_an_agents_turn_leaves_its_unfinished_work_credited_to_it(client, auth, db, project):
+  pid, root = project
+  (root / "a.txt").write_text("one\n")
+  project_history.record(pid, root, YOU)
+  (root / "a.txt").write_text("two\n")
+  second = project_history.record(pid, root, YOU)
+  chat = _chat(db, pid)
+
+  async def run():
+    async with project_history.turn(chat):
+      (root / "b.txt").write_text("half\n")
+      undone = await asyncio.to_thread(_undo, client, auth, pid, second)
+      assert undone.status_code == 200, undone.text
+  asyncio.run(run())
+  listed = _listed(client, auth, pid)
+  assert [(version["title"], version["authors"][0]["agent"]) for version in listed[:2]] == [
+    ("Undid: Edited a.txt", False), ("Added b.txt", True),
+  ]
 
 
 def test_undo_refuses_the_first_version_and_ids_that_are_not_versions(client, auth, project):

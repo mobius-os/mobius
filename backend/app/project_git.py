@@ -375,7 +375,7 @@ def _owned_context(root: Path) -> _GitContext:
     raise GitProjectError("Connect a GitHub repository first.")
   if context.repo != root:
     raise GitProjectError(
-      "Start project versioning before connecting or publishing this workspace."
+      "This project has no Git repository of its own. Connect a GitHub repository first."
     )
   return context
 
