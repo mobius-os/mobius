@@ -528,6 +528,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `AssistantReply.jsx` | Owns one logical reply across hidden committed steers: selects live/saved source rows, retains their keyed anchors and activity, renders their blocks through `MsgContent.jsx`, and places one lazy References disclosure after the reply |
 | `QuestionCard.jsx` | AskUserQuestion UI (gates the turn) |
 | `QueuedMessages.jsx` | Tray of messages queued while a turn streams |
+| `SteerSending.jsx` | "Sending…" for a steered message until the agent's cut: a line under its transcript row, or a foot row while that line is out of view |
 | `CompactionCard.jsx` | Compaction summary affordance |
 | `Attachments.jsx` | File/image attachment previews |
 | `ConnectionStatus.jsx` | SSE reconnection indicator |

@@ -10,6 +10,7 @@ const vite = await createSsrRenderServer()
 const { default: ProjectArtifacts } = await vite.ssrLoadModule('/src/components/Projects/ProjectArtifacts.jsx')
 const { default: ArtifactWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ArtifactWorkspace.jsx')
 const { default: ProjectPreviewFrame } = await vite.ssrLoadModule('/src/components/Projects/ProjectPreviewFrame.jsx')
+const { resultQualifiers } = await vite.ssrLoadModule('/src/lib/projectArtifacts.js')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 after(() => vite.close())
 
@@ -45,6 +46,28 @@ test('each result is a card led by its thumbnail, with build log only after a fa
   assert.match(site, /aria-label="Edit source of Site"/)
 })
 
+test('a phone lists results as rows: icon, name and state, with the actions in one menu', () => {
+  const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', onEditSource() {}, compact: true }), 'p', RESULTS)
+  assert.doesNotMatch(markup, /project-artifacts__thumb|project-artifacts__tools|artifact-pill/)
+  assert.match(markup, /aria-label="Open Site"[^]*?artifact-identity-icon[^]*?<strong>Site<\/strong><small>[^<]* · <span class="project-artifacts__state--ok">Built<\/span>/)
+  assert.match(markup, /project-artifacts__state--error">Build failed</)
+  assert.match(markup, /aria-label="Actions for Site" aria-haspopup="menu" aria-expanded="false"/)
+  const reader = render(React.createElement(ProjectArtifacts, { projectId: 'p', canBuild: false, compact: true }), 'p', RESULTS)
+  assert.doesNotMatch(reader, /Actions for Site/, 'no menu without an action in it')
+  assert.match(reader, /Actions for Paper/, 'its build log is still there to read')
+})
+
+test('results that share a name are told apart by source, else by type', () => {
+  const row = (id, name, source, type_name) => ({ id, name, source, type_name })
+  assert.deepEqual([...resultQualifiers([
+    row('a', 'main', 'draft/main.tex', 'PDF'), row('b', 'main', 'final/main.tex', 'PDF'),
+    row('c', 'Talk', 'talk.md', 'Slides'), row('d', 'Talk', 'talk.md', 'PDF'),
+    row('e', 'Site', 'index.html', 'Website'),
+  ])], [['a', 'draft/main.tex'], ['b', 'final/main.tex'], ['c', 'Slides'], ['d', 'PDF']])
+  const twins = [RESULTS[0], { ...RESULTS[0], id: 'old', source: 'old/index.html' }]
+  assert.match(render(React.createElement(ProjectArtifacts, { projectId: 'p' }), 'p', twins), /aria-label="Delete Site \(old\/index\.html\)"/, 'on a computer too')
+})
+
 test('those who cannot build see no build or delete action', () => {
   const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', canBuild: false }), 'p', RESULTS)
   assert.doesNotMatch(markup, /aria-label="(Delete|Rebuild|Build) /)
@@ -53,10 +76,10 @@ test('those who cannot build see no build or delete action', () => {
 
 test('the viewer offers full screen only where the browser supports it', () => {
   const view = () => render(React.createElement(ArtifactWorkspace, { projectId: 'p', artifactId: 'site', readOnly: true }), 'p', RESULTS)
-  assert.doesNotMatch(view(), />Full screen</)
+  assert.doesNotMatch(view(), /Full screen/)
   globalThis.document = { fullscreenEnabled: true }
   try {
-    assert.match(view(), /role="toolbar" aria-label="Artifact actions"><button type="button">Full screen</)
+    assert.match(view(), /role="toolbar" aria-label="Artifact actions">.*aria-label="Full screen"/)
   } finally {
     delete globalThis.document
   }
