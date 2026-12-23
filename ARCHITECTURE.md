@@ -780,7 +780,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   anchor deficit through viewport changes until visible response activity or
   newer reader intent releases it (R6). A queued send may retain the minimum
   active-viewport deficit needed to keep the reading position when its composer
-  clears. That deficit and the latest-user deficit combine by maximum, never
+  clears; a manual Resume pressed from a reader hold takes the same hold, so the
+  shorter notice that replaces its recovery card cannot clamp the text. That deficit and the latest-user deficit combine by maximum, never
   addition; queued submission inherits neither question follow intent nor the
   keyboard ceiling. Content growth consumes the room and newer reader intent
   replaces the hold. Neither submission's temporary authority survives restore.
