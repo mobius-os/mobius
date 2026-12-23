@@ -521,75 +521,68 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   }
 }
 
-/* ── Sub-page header ──────────────────────────────────────────────────── */
-.settings-subhead {
+/* ── Sub-page header ────────────────────────────────────────────────────
+   Every sub-page opens with a link back, named after the page it returns to,
+   above its own large title. The link stays put while the page scrolls. */
+.settings-back {
+  position: sticky;
+  /* A sticky box stops inside the scroller's padding, so cancel that padding. */
+  top: calc(-1 * var(--settings-top));
+  z-index: 5;
   display: flex;
-  align-items: center;
-  gap: 14px;
-  padding-bottom: 16px;
-  margin-bottom: 24px;
-  border-bottom: 1px solid var(--border);
+  margin-top: -14px;
+  border-bottom: 1px solid transparent;
+  background: var(--bg);
 }
-.settings-subhead__back {
-  position: relative;
-  box-sizing: border-box;
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border: 1px solid var(--border-light, var(--border));
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--text);
+/* The line under the link appears only once content is passing beneath it. */
+@supports (animation-timeline: scroll()) {
+  .settings-back {
+    animation: settings-back-line linear both;
+    animation-timeline: scroll();
+    animation-range: calc(var(--settings-top) - 14px) calc(var(--settings-top) + 2px);
+  }
+}
+@keyframes settings-back-line { to { border-bottom-color: var(--border); } }
+/* Focus and deep links stop below the link instead of under it. */
+.settings:has(.settings-back) { scroll-padding-top: 56px; }
+.settings-back__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 44px;
+  /* The chevron itself, not its box, lines up with the content's edge. */
+  margin-left: -6px;
+  padding: 0 10px 0 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 15px;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-/* 44px touch target around the 36px visual button. */
-.settings-subhead__back::before {
-  content: '';
-  position: absolute;
-  inset: -4px;
-}
+.settings-back__link:active { color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
-  .settings-subhead__back:hover { background: var(--surface-2); }
+  .settings-back__link:hover { color: var(--text); }
 }
-.settings-subhead__back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.settings-subhead__mark {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 40px;
-  height: 40px;
-  overflow: hidden;
-  border-radius: 11px;
-  background: var(--surface-2);
-  color: var(--text);
-}
-.settings-subhead__mark--round { border-radius: 50%; }
-.settings-subhead__mark img { width: 100%; height: 100%; object-fit: cover; }
-.settings-subhead__mark svg { width: 22px; height: 22px; }
-.settings-subhead__copy { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.settings-back__link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-subhead { margin: 2px 0 24px; }
 .settings-subhead__title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   margin: 0;
-  overflow: hidden;
-  font-size: 22px;
+  font-size: 28px;
   font-weight: 600;
   line-height: 1.2;
-  letter-spacing: -0.015em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
 }
-.settings-subhead__sub {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin: 0;
-  color: var(--muted);
-  font-size: 13px;
-}
+.settings-subhead__logo { display: grid; flex: none; }
+/* Each logo carries its own size from where it is drawn small. */
+.settings-subhead__logo > * { display: block; width: 28px; height: 28px; }
+.settings-subhead__status { margin-top: 6px; color: var(--muted); font-size: 14px; line-height: 1.4; }
 
 /* ── Buttons that only Settings sub-pages need ────────────────────────── */
 /* Doubled class: this sheet can load before SettingsView.css, whose
@@ -683,9 +676,6 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   }
   .settings-actions { flex-direction: column; align-items: stretch; }
   .settings-actions.settings-actions > .settings__btn { flex: none; width: 100%; }
-  .settings-subhead { gap: 12px; margin-bottom: 22px; }
-  .settings-subhead__mark { width: 36px; height: 36px; }
-  .settings-subhead__title { font-size: 20px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
