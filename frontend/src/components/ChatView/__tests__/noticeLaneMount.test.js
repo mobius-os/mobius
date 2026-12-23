@@ -26,7 +26,7 @@ for (const width of [390, 1280]) {
           notices: left('.chat__marker-title, .chat__wait-history .chat__goal-history-kicker, .chat__recovery-events li span, .chat__marker-body .md-paragraph'),
         }
       }))
-      assert.deepEqual(places.map(place => place.place), ['chat', 'embed', 'project'])
+      assert.deepEqual(places.map(place => place.place), ['chat', 'embed', 'project', 'preview'])
       for (const { place, activity, notices } of places) {
         assert.equal(notices.length, 6, place)
         for (const left of notices) assert.ok(Math.abs(left - activity) <= 1, `${place}: ${left} beside ${activity}`)

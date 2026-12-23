@@ -2557,8 +2557,10 @@
 }
 
 /* The width from a quiet notice's edge to its text, so a resumed, summarized
-   or finished-wait line starts its text where the activity rows here do. */
-.chat { --notice-lane: 26px; }
+   or finished-wait line starts its text where the activity rows here do. Read-only
+   previews draw the same rows without a .chat around them, so the default sits
+   on :root. */
+:root { --notice-lane: 26px; }
 
 @media (min-width: 1024px) {
   .chat:is(:not(.chat-embed *), .chat-embed--project *) { --notice-lane: 30px; }
@@ -2714,6 +2716,7 @@
 
 /* The line and its body own their insets: the activity column's indent and
    the reply's prose gutters would move a summary off the other notices. */
+.chat__tools:has(> .chat__marker),
 .chat .chat__tools:has(> .chat__marker) { padding-left: 0; }
 .chat__marker-body :is(.md-paragraph, .md-heading) { padding-inline: 0; }
 
