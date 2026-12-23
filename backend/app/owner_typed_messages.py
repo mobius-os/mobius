@@ -31,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import models
+from app.chat_message_content import strip_upload_augmentation
 from app.timeutil import now_naive_utc
 
 STAMP = "_owner_typed"
@@ -178,4 +179,5 @@ def verify(db: Session, principal, citation: OwnerMessageCitation) -> dict:
     raise HTTPException(403, NOT_OWNER_TYPED)
   content = _plain_owner_text(body)
   return {"chat_id": citation.chat_id, "cid": body["cid"], "index": index, "typed_at": mark["at"],
-          "content_sha256": content_sha256(content), "excerpt": content[:EXCERPT_CHARS]}
+          "content_sha256": content_sha256(content),
+          "excerpt": strip_upload_augmentation(content)[:EXCERPT_CHARS]}

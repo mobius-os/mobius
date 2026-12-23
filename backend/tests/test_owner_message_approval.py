@@ -210,6 +210,20 @@ def records(db, chat_id):
           if isinstance(m, dict) and m.get("continuation_reason") == "owner_message_approval"]
 
 
+def test_the_quoted_approval_leaves_out_the_file_list_the_send_path_adds(proposed):
+  db, row, principal, attempt, _pushes = proposed
+  content = (f"{YES}\n\n[Files in this session:\n"
+             "- shot [1].png \u2192 /data/chats/c/uploads/shot [1].png (image/png, 19 KB)"
+             " \u2014 attached to this message]")
+  say(db, row.chat_id, principal.owner.id, content)
+  asked = ask(db, principal, with_citation(push_intent(row, attempt)))
+  assert asked["owner_message"]["excerpt"] == YES
+  # The audit hash still covers the stored message, file list included.
+  assert asked["owner_message"]["content_sha256"] == owner_typed_messages.content_sha256(content)
+  [record] = records(db, row.chat_id)
+  assert record["owner_answers"][0]["text"] == f"\u201c{YES}\u201d"
+
+
 def test_an_owner_typed_message_approves_the_exact_push_once_and_shows_it(proposed):
   db, row, principal, attempt, pushes = proposed
   say(db, row.chat_id, principal.owner.id)
