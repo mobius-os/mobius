@@ -107,6 +107,10 @@ async function verifyColdImageLayout(page, viewport) {
   })
   await imageRequested
   await expect(strip.getByRole('img', { name: 'cold.png, loading' })).toBeVisible()
+  // One sample while the picture is still held back, so the check below spans
+  // its arrival.
+  await expect.poll(() => page.evaluate(() => window.__stripHeights.length)).toBeGreaterThan(0)
+  const stripBefore = await strip.boundingBox()
 
   await line.click()
   const toggle = painted.getByRole('button', { name: /Viewed .*cold\.png/ })
@@ -152,7 +156,8 @@ async function verifyColdImageLayout(page, viewport) {
   })
   // The strip holds its height from first paint, so the arriving picture
   // moves nothing.
-  expect(stripHeights[0]).toBeGreaterThan(0)
+  expect(stripBefore.height).toBeGreaterThan(0)
+  expect((await strip.boundingBox()).height).toBe(stripBefore.height)
   expect(new Set(stripHeights).size).toBe(1)
   const firstExpanded = heights.findIndex(height => height > 0)
   expect(firstExpanded).toBeGreaterThanOrEqual(0)
