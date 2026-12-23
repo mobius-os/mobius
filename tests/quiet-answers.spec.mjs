@@ -189,11 +189,12 @@ for (const restartVersion of [1, 2]) {
     }
     await expect(f.card.getByRole('textbox')).toHaveCount(0)
     await expect(f.card.getByRole('button', { name: /^(Submit|Continue)$/ })).toHaveCount(0)
-    // Deliver a click straight to the option, past Playwright's actionability
-    // checks: the card itself must refuse it.
+    // Deliver the click and keys straight to the option, past Playwright's
+    // actionability checks: the card itself must refuse them. The option takes
+    // no focus, so locator.press() would type into the composer instead.
     await restartNow.dispatchEvent('click')
-    await restartNow.press('Enter')
-    await restartNow.press('Space')
+    await restartNow.dispatchEvent('keydown', { key: 'Enter' })
+    await restartNow.dispatchEvent('keydown', { key: ' ' })
     await expect(restartNow).toHaveAttribute('aria-checked', 'false')
     await expect(f.card.getByRole('button', { name: /^(Submit|Continue)$/ })).toHaveCount(0)
     await expect(f.card.getByText('Restart requested')).toHaveCount(0)
@@ -205,9 +206,11 @@ for (const restartVersion of [1, 2]) {
 }
 
 test('writing Restart now does not grant option authority', async ({ page }) => {
-  const f = await mount(page, { restart: {} })
-  // The card has nowhere to write an answer; the only place to type is the
-  // composer, whose words are an ordinary message, never the card's choice.
+  // As migration 0134 leaves such a card: expired, and no longer the chat's
+  // pending question, so the composer offers Send. The card has nowhere to
+  // write an answer; words typed in the composer are an ordinary message.
+  const f = await mount(page, { restart: { status: 'expired' } })
+  await expect(f.card.getByRole('radio')).toHaveCount(0)
   await expect(f.card.getByRole('textbox')).toHaveCount(0)
   // Remove the draft attachment so the send is the typed words alone.
   await f.attachment.click()
@@ -217,8 +220,7 @@ test('writing Restart now does not grant option authority', async ({ page }) => 
   expect(f.attempts[0].content).toBe('Restart now')
   expect(f.attempts[0].answers).toBeUndefined()
   expect(f.attempts[0].selected_options).toBeUndefined()
-  await expect(f.card.getByRole('radio', { name: /Restart now/ })).toHaveAttribute('aria-checked', 'false')
-  await expect(f.card.getByText('Restart requested')).toHaveCount(0)
+  await expect(f.card.getByRole('status')).toContainText('Restart request closed')
 })
 
 test('a legacy deferred Restart receipt remains settled without reviving its removed option', async ({ page }) => {
