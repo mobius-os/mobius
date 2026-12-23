@@ -93,8 +93,24 @@ async function verifyColdImageLayout(page, viewport) {
     waitUntil: 'domcontentloaded',
   })
   const painted = page.locator('[data-chat-surface="painted"]')
+  // The picture sits in a strip under its activity line and loads without a
+  // tap (#2569); the exact step is one level down, behind the line.
+  const line = painted.getByRole('button', { name: 'Viewed an image', exact: true })
+  await expect(line).toBeVisible({ timeout: 10_000 })
+  const strip = painted.locator('.chat__viewed-strip')
+  await strip.evaluate(element => {
+    window.__stripHeights = []
+    window.__stripObserver = new ResizeObserver(entries => {
+      window.__stripHeights.push(Math.round(entries[0].contentRect.height))
+    })
+    window.__stripObserver.observe(element)
+  })
+  await imageRequested
+  await expect(strip.getByRole('img', { name: 'cold.png, loading' })).toBeVisible()
+
+  await line.click()
   const toggle = painted.getByRole('button', { name: /Viewed .*cold\.png/ })
-  await expect(toggle).toBeVisible({ timeout: 10_000 })
+  await expect(toggle).toBeVisible()
   const detail = painted.locator('.chat__tool--image .chat__tool-detail')
   await detail.evaluate(element => {
     window.__viewedImageHeights = []
@@ -107,7 +123,6 @@ async function verifyColdImageLayout(page, viewport) {
   const before = await toggle.boundingBox()
   expect(before).not.toBeNull()
   await toggle.click()
-  await imageRequested
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
   await expect(toggle).toHaveAttribute('aria-busy', 'true')
@@ -117,7 +132,8 @@ async function verifyColdImageLayout(page, viewport) {
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(toggle).not.toHaveAttribute('aria-busy', /.+/)
-  const preview = painted.getByRole('button', { name: 'Open cold.png preview' })
+  await expect(strip.getByRole('button', { name: 'Open cold.png preview' })).toBeVisible()
+  const preview = detail.getByRole('button', { name: 'Open cold.png preview' })
   await expect(preview).toBeVisible()
   await expect(preview).toBeEnabled()
   await expect(preview.locator('img')).toHaveAttribute('width', '800')
@@ -129,10 +145,15 @@ async function verifyColdImageLayout(page, viewport) {
   expect(after).not.toBeNull()
   expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(0.5)
 
-  const heights = await page.evaluate(() => {
+  const { heights, stripHeights } = await page.evaluate(() => {
     window.__viewedImageObserver.disconnect()
-    return window.__viewedImageHeights
+    window.__stripObserver.disconnect()
+    return { heights: window.__viewedImageHeights, stripHeights: window.__stripHeights }
   })
+  // The strip holds its height from first paint, so the arriving picture
+  // moves nothing.
+  expect(stripHeights[0]).toBeGreaterThan(0)
+  expect(new Set(stripHeights).size).toBe(1)
   const firstExpanded = heights.findIndex(height => height > 0)
   expect(firstExpanded).toBeGreaterThanOrEqual(0)
   const expansion = heights.slice(firstExpanded)
