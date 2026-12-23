@@ -1623,7 +1623,7 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(path)}`,
       { signal },
     ),
-    // The versions Möbius saves of a private project by itself, newest first.
+    // The versions Möbius saves of a project by itself, newest first.
     history: (projectId, before = null, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/history${before ? `?before=${encodeURIComponent(before)}` : ''}`,
       { signal },
