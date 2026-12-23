@@ -158,6 +158,25 @@ function reusableBlankRule({ recoveredChatIds, streamingChatIds }) {
 }
 
 /**
+ * The open New Chat intent, unless the drawer list shows its chat in use. The
+ * first message normally retires the intent, but one sent just before the page
+ * reloaded, or from another window, leaves it behind; resuming it would show
+ * that conversation until the server's create verdict rotated the id. A chat
+ * the list does not hold may simply not exist yet, so it stays resumable.
+ */
+export function resumableNewChatIntent(intent, chats, {
+  recoveredChatIds = new Set(),
+  streamingChatIds = new Set(),
+} = {}) {
+  if (!intent) return null
+  const id = normalizedId(intent.chatId)
+  const chat = (chats || []).find(row => normalizedId(row?.id) === id)
+  return !chat || reusableBlankRule({ recoveredChatIds, streamingChatIds })(chat)
+    ? intent
+    : null
+}
+
+/**
  * Return the untouched chat a project's New chat may reopen instead of adding
  * another blank to that project.
  *

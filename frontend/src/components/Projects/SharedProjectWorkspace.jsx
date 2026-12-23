@@ -16,6 +16,9 @@ import './ProjectShare.css'
 // link): the same project screen the owner and @handle members use
 // (MemberProject), filling the tab. `projectSeed` is the project as joining
 // returned it; `exit` ({ label, onClick }) leaves the project.
+// The tab is all a link member has, so nothing in it is a Back: leaving is
+// offered by name, in the project's Settings › People (and on the screen a
+// project that can't open shows), never as the sidebar's back chevron.
 // No shell owns this tab's history (HistoryDismissProvider), so the browser's
 // Back leaves the page rather than stepping back inside the project
 // (useProjectBackSteps) or closing its finder; the project's own buttons do.
@@ -42,8 +45,7 @@ export default function SharedProjectWorkspace({ projectId, projectSeed, exit })
       <MemberProject
         projectId={projectId}
         projectName={projectSeed?.name}
-        onBack={exit?.onClick}
-        backLabel={exit?.label}
+        onLeave={exit?.onClick}
         // Opening a Result in a new tab goes to the owner's /shell/, which
         // this tab's project-only access cannot use.
         allowOpenInNewTab={false}

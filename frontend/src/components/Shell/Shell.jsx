@@ -140,6 +140,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   resumedNewChatPresentation,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
@@ -243,10 +244,8 @@ import {
   SHARED_FOLDER_ACTIVITY_EVENT,
   SHARED_FOLDER_COMMAND_EVENT,
   SHARED_FOLDER_PAUSE_EVENT,
-  handleSharedFolderCommand,
-  showSharedFolderActivity,
-} from '../../lib/sharedFolders/folderHost.js'
-import { applyRemotePause } from '../../lib/sharedFolders/folderActions.js'
+  withSharedFolderHost,
+} from '../../lib/sharedFolders/deferredHost.js'
 import useAppFrameCache from './useAppFrameCache.js'
 import useShellVisualViewport from './useShellVisualViewport.js'
 import useShellShortcuts from '../../hooks/useShellShortcuts.js'
@@ -3244,6 +3243,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }, 1500)
     return () => clearTimeout(timer)
   }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -3604,11 +3606,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     observeManagedAppEvent(ev)
     if (ev.type === SHARED_FOLDER_COMMAND_EVENT) {
       // Addressed to this tab's stream only: the folder lives in this browser.
-      void handleSharedFolderCommand(ev)
+      void withSharedFolderHost(host => host.handleSharedFolderCommand(ev))
     } else if (ev.type === SHARED_FOLDER_ACTIVITY_EVENT) {
-      showSharedFolderActivity(ev)
+      void withSharedFolderHost(host => host.showSharedFolderActivity(ev))
     } else if (ev.type === SHARED_FOLDER_PAUSE_EVENT) {
-      void applyRemotePause(ev)
+      void withSharedFolderHost(host => host.applyRemotePause(ev))
     } else if (ev.type === 'agent_coordination_message') {
       // Mailbox hints refresh owner views without polling a model inbox.
       const affected = new Set([ev.senderChatId, ...(ev.recipientChatIds || [])])
@@ -4564,7 +4566,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
-    const openIntent = newChatIntentRef.current
+    const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
+      recoveredChatIds: recoveredChatIdsRef.current,
+      streamingChatIds: streamingChatIdsRef.current,
+    })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
     // Refocus it instead of manufacturing a second empty chat, unless an
@@ -4909,8 +4914,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,
@@ -5758,6 +5766,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}
