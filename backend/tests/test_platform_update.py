@@ -12188,6 +12188,22 @@ def test_a_branch_switched_while_waiting_for_git_refuses_the_dispatch(
   assert pu.read_prepared_update() == record
 
 
+@pytest.mark.parametrize("head", [None, "damaged\n"])
+def test_a_checkout_git_cannot_read_is_refused_by_the_check_not_the_wait(
+  clone_env, head,
+):
+  """The wait decides nothing, so it must not fail before the check that says
+  what to do."""
+  _origin, platform = clone_env
+  path = platform / ".git" / "HEAD"
+  path.unlink()
+  if head is not None:
+    path.write_text(head)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.wait_for_swappable_source(platform)
+
+
 def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):
   """The chat writer runs it, and every other chat's save waits behind it."""
   _origin, platform = clone_env

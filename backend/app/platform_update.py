@@ -1048,7 +1048,10 @@ def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
   the index just before it moves HEAD, so the lock has to be gone on two
   looks, one poll apart, before the branch can be trusted.
   """
-  lock = _index_files(repo)[1]
+  try:
+    lock = _index_files(repo)[1]
+  except subprocess.CalledProcessError:
+    return  # Git can't read this checkout; the caller's check refuses it.
   if not lock.exists():
     return
   deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
