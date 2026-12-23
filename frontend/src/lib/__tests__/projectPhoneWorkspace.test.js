@@ -103,6 +103,18 @@ test('a phone shows one item at a time, with no tabs and no list of open ones', 
   assert.ok(!button(container, 'Close Site'))
 })
 
+test('a phone’s list stops the artifact it opens over, which is back in front when chosen again', () => {
+  const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })
+  const running = () => container.querySelectorAll('.artifact-workspace').length
+  assert.equal(running(), 1)
+  click(barBack(container))
+  assert.ok(drawerShown(container))
+  assert.equal(running(), 0)
+  click(artifactTile(container, 'Site'))
+  assert.equal(running(), 1)
+  assert.equal(inFrontTitle(container), 'Site')
+})
+
 test('a reload reopens what the project had open instead of starting a new chat', () => {
   const saved = new Map([['mobius:project-open:project-1', JSON.stringify({ tabs: ['results', 'artifact:site', 'chat:8', 'chat:7'], activeTab: 'chat:7', files: null })]])
   globalThis.sessionStorage = {

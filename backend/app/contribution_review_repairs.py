@@ -421,18 +421,58 @@ def _assert_git_metadata(path: Path) -> None:
     _fail("The dedicated checkout contains a submodule; repairs cannot include one.")
 
 
+def target_contains(gh, cwd: Path, repo: str, ancestor: str, tip: str) -> bool:
+  """Whether GitHub proves ``ancestor`` is ``tip`` or one of its ancestors.
+
+  ``tip`` is a target-branch tip the caller read from GitHub, so a commit it
+  contains is already public on the target branch. A failed or ambiguous
+  read proves nothing.
+  """
+  if _sha(ancestor) == _sha(tip):
+    return True
+  try:
+    compare = _read(gh, cwd, f"repos/{_validate_repo_slug(repo)}/compare/{ancestor}...{tip}")
+  except (HTTPException, ContributionSubmitError, OSError, ValueError, subprocess.SubprocessError):
+    return False
+  return (isinstance(compare, dict) and compare.get("status") == "ahead"
+          and compare.get("behind_by") == 0
+          and (compare.get("merge_base_commit") or {}).get("sha") == ancestor)
+
+
+def _proof_base(gh, cwd: Path, path: Path, target: dict, base_sha: str | None) -> str | None:
+  """A local commit proved to be on the target branch, for checking merges.
+
+  The verified tip itself when the checkout holds it. Otherwise the tip
+  fetched into ``refs/mobius/target-base`` earlier, once GitHub proves it is
+  still contained in the verified tip: the target branch advancing after
+  that fetch never stales an update the agent merged. The ref is
+  agent-writable, so only GitHub's ancestry answer makes it evidence.
+  """
+  if base_sha is None:
+    return None
+  present = _present_commit(path, base_sha)
+  if present is not None:
+    return present
+  fetched = _git(path, "rev-parse", "--verify", "--quiet", f"{TARGET_BASE_REF}^{{commit}}", check=False)
+  candidate = fetched.stdout.strip() if fetched.returncode == 0 else ""
+  if not _OID.fullmatch(candidate) or _present_commit(path, candidate) is None:
+    return None
+  return candidate if target_contains(gh, cwd, target["repo"], candidate, base_sha) else None
+
+
 def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
                     allowed_files: list[str] | None = None, *,
                     base_sha: str | None = None) -> dict:
   """Derive the proposed successor from Git, not from agent-supplied metadata.
 
-  ``base_sha`` is the live target-branch tip the caller just read from GitHub.
-  With it, the repair may contain ONE merge commit whose second parent is
-  exactly that tip: the only way scoped takeover brings a PR up to date
-  without rewriting published history. Commits reachable from that tip are
-  already public on the target, so only commits this repair authored are
-  scope-checked; the merge itself is checked against the base it imports, so
-  everything outside the frozen file scope must equal the public base.
+  ``base_sha`` is a target-branch tip the caller read from GitHub. With it,
+  the repair may contain ONE merge commit whose second parent is a commit
+  already on the target branch (that tip or an ancestor of it): the only way
+  scoped takeover brings a PR up to date without rewriting published
+  history. Commits reachable from the target are already public, so only
+  commits this repair authored are scope-checked; the merge itself is checked
+  against the commit it imports, so everything outside the frozen file scope
+  must equal that public commit.
   """
   base_repo, pull = _live_head(gh, cwd, target)
   slug, repo_id, branch = _head_destination(gh, cwd, pull, base_repo)
@@ -472,8 +512,8 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
     diff = app_git._canonical_diff(path, initial, head, read_only=True, env=env)
   if paths is None or diff is None or not diff:
     _fail("Git could not derive a nonempty repair diff.")
-  base = _present_commit(path, base_sha) if base_sha is not None else None
-  # Commits this repair introduced. Ancestors of the verified live base are
+  base = _proof_base(gh, cwd, path, target, base_sha)
+  # Commits this repair introduced. Ancestors of the verified base are
   # already public on the target branch, so importing them discloses nothing.
   authored = _git(path, "rev-list", "--reverse", f"{initial}..{head}",
                   *(("--not", base) if base else ())).stdout.splitlines()
@@ -489,25 +529,27 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
   merges = []
   for commit in authored:
     parents = _git(path, "show", "-s", "--format=%P", commit).stdout.split()
-    if len(parents) == 2 and base and parents[1] == base and (
-        parents[0] == initial or parents[0] in authored):
-      merges.append(commit)
-      compared = base
+    if len(parents) == 2 and base and (parents[0] == initial or parents[0] in authored) and (
+        parents[1] == base or _git(path, "merge-base", "--is-ancestor", parents[1], base,
+                                   check=False).returncode == 0):
+      merges.append((commit, parents[1]))
+      compared = parents[1]
     elif len(parents) == 1:
       compared = parents[0]
     else:
-      _fail("A repair may merge only the exact current target branch tip, as the "
+      _fail("A repair may merge only a commit already on the target branch, as the "
             "second parent of one merge commit; other merges are not accepted.")
     if (coauthor_trailer_required({"plan": target})
         and COAUTHOR_TRAILER not in _git(path, "show", "-s", "--format=%B", commit).stdout):
       _fail("The repair commit is missing the agent co-author trailer.")
     historical_paths.update(_tree_changes(path, compared, commit))
   if len(merges) > 1:
-    _fail("A repair may merge the current target branch tip only once.")
+    _fail("A repair may merge the target branch only once.")
+  merged = merges[0][1] if merges else None
   if merges:
-    # The net result against the imported base must stay inside the frozen
+    # The net result against the imported commit must stay inside the frozen
     # PR scope: everything else equals already-public target content.
-    net = _tree_changes(path, base, head)
+    net = _tree_changes(path, merged, head)
     _assert_path_scope(net, allowed, target_repo=target["repo"])
     historical_paths.update(net)
   else:
@@ -519,7 +561,7 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
           "head_sha": head, "head_repo": slug, "head_repo_id": repo_id,
           "head_ref": branch, "files": sorted(historical_paths if merges else paths),
           "allowed_files": sorted(allowed), "scope_extension": extension,
-          **({"merged_base_sha": base} if merges else {}),
+          **({"merged_base_sha": merged} if merges else {}),
           "diff_sha256": hashlib.sha256(diff).hexdigest(),
           "diff_stat": stat.stdout.strip() if stat.returncode == 0 else ""}
 
@@ -549,6 +591,10 @@ def push_repair(gh, cwd: Path, row, target: dict, validation: dict, *, before_pu
 
   A local/preflight refusal is not dispatched. Once Git push starts, even a
   failed process is unknown until the exact branch ref confirms the successor.
+  The repair is re-proved against the base it was validated on; a target
+  branch that only advanced since (still containing that base) does not
+  refuse it, while a rewritten one does. The merge gate later reviews and
+  checks the exact pushed head on the live base.
   This is a cooperative-agent guard, not a hostile-agent filesystem sandbox.
   """
   snapshot = {k: validation[k] for k in
@@ -564,8 +610,8 @@ def push_repair(gh, cwd: Path, row, target: dict, validation: dict, *, before_pu
     slug, branch = fresh["head_repo"], fresh["head_ref"]
     if _branch_head(gh, cwd, slug, branch) != target["head_sha"]:
       _fail("The remote PR head moved before the repair push.")
-    if _target_base_head(gh, cwd, target) != base_sha:
-      _fail("The target base moved before repair dispatch. Test the new combined result first.")
+    if not target_contains(gh, cwd, target["repo"], base_sha, _target_base_head(gh, cwd, target)):
+      _fail("The target branch no longer contains the base this repair was validated on.")
     if before_push is not None:
       before_push()
     # Repeat the complete checkout proof after the callback and immediately
@@ -579,8 +625,8 @@ def push_repair(gh, cwd: Path, row, target: dict, validation: dict, *, before_pu
     # nor its earlier Stop check is a final dispatch guard.
     if _branch_head(gh, cwd, slug, branch) != target["head_sha"]:
       _fail("The remote PR head moved before the repair push.")
-    if _target_base_head(gh, cwd, target) != base_sha:
-      _fail("The target base moved before repair dispatch. Test the new combined result first.")
+    if not target_contains(gh, cwd, target["repo"], base_sha, _target_base_head(gh, cwd, target)):
+      _fail("The target branch no longer contains the base this repair was validated on.")
     if before_push is not None:
       # This also re-proves queue-removal authority in newer callers. Remote
       # state cannot be sampled atomically with a push, but Stop observed

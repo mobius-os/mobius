@@ -1,8 +1,8 @@
 /* The project's finder (Ctrl+P): file names first, then lines of text inside
    files, from one recursive file index. */
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { notifyManager, useQuery, useQueryClient } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { entryIcon, extensionOf } from './ProjectFileTree.jsx'
@@ -31,20 +31,27 @@ export function useProjectFileIndex(source, enabled) {
 
 // Where the whole-project listing failed or was cut short: the files in the
 // folders already opened in this browser tab, and the top level, so a file the
-// tree can show is still found by name.
+// tree can show is still found by name. A folder that finishes loading while
+// the finder is open joins them.
 function useOpenedFolderFiles(source, enabled) {
   const queryClient = useQueryClient()
-  const top = useQuery({
+  useQuery({
     queryKey: source.filesKey(''),
     queryFn: async ({ signal }) => jsonOrThrow(await source.files('', { signal }), 'Files failed:'),
     enabled,
   })
-  return useMemo(() => {
-    if (!enabled) return []
-    const listings = queryClient.getQueriesData({ queryKey: source.filesKey('').slice(0, -1) })
-    return listings.flatMap(([, data]) => data?.entries || []).filter(entry => entry.type !== 'directory')
-    // `top` arriving is when there is more to read.
-  }, [enabled, queryClient, source, top.data]) // eslint-disable-line react-hooks/exhaustive-deps
+  const lastRef = useRef([])
+  const listings = useSyncExternalStore(
+    useCallback(onChange => queryClient.getQueryCache().subscribe(notifyManager.batchCalls(onChange)), [queryClient]),
+    () => {
+      const next = queryClient.getQueriesData({ queryKey: source.filesKey('').slice(0, -1) })
+        .flatMap(([, data]) => (data?.entries ? [data.entries] : []))
+      // The same listings must read as the same value, or React renders forever.
+      if (next.length !== lastRef.current.length || next.some((entries, at) => entries !== lastRef.current[at])) lastRef.current = next
+      return lastRef.current
+    },
+  )
+  return useMemo(() => (enabled ? listings.flat().filter(entry => entry.type !== 'directory') : []), [enabled, listings])
 }
 
 // The folder a file is in ('' at the top level), so hits in files of the same
@@ -203,13 +210,15 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
             </Fragment>
           ))}
           {searchingText && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
-          {index.isError && !index.data && (
+          {index.isError && (
             <div className="project-quick-open__hint" role="alert">
-              Couldn’t search the whole project. Only file names in the folders you have opened are searched.{' '}
+              {index.data
+                ? `${matches.length === 0 && !searchingText ? 'No matches so far. ' : ''}Couldn’t update the list of files, so newer ones may be missing here.`
+                : 'Couldn’t search the whole project. Only file names in the folders you have opened are searched.'}{' '}
               <button type="button" disabled={index.isFetching} onClick={() => void index.refetch()}>{index.isFetching ? 'Trying…' : 'Try again'}</button>
             </div>
           )}
-          {index.data?.truncated && !searchingText && (
+          {index.data?.truncated && !index.isError && !searchingText && (
             <p className="project-quick-open__hint" role="status">
               {matches.length === 0 && 'No matches so far. '}This project has more files than one search covers. Open the file’s folder in Files, then search again.
             </p>

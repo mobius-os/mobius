@@ -801,7 +801,8 @@ export default function ProjectWorkspace({
               </div>
             )}
             {/* Chats and results keep their state across tab switches; an
-                off-screen project releases a running result. */}
+                off-screen project releases a running result, and so does a
+                phone's list, which is in front of it. */}
             {/* A chat a member shared: the owner reads it, never writes in it. */}
             {tabs.filter(id => id.startsWith('shared:') && wasShown(id)).map(id => {
               const chat = memberShared.find(row => String(row.id) === id.slice(7))
@@ -818,7 +819,7 @@ export default function ProjectWorkspace({
             ))}
             {tabs.filter(id => id.startsWith('artifact:') && wasShown(id)).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
-                {visible && (
+                {visible && !(compact && drawerOpen) && (
                   <ArtifactWorkspace
                     projectId={project.id}
                     project={project}
