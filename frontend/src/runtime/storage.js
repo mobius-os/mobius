@@ -22,6 +22,8 @@ const LIST_CACHE_WRITE_CONCURRENCY = 8
 const MAX_WRITE_OUTCOMES = 200
 // Going over the limit cuts back to this many, so the receipts are read once per hundred saves and not at every one.
 const KEPT_WRITE_OUTCOMES = 100
+// Receipts a write in this frame is still waiting to read. Cutting back never drops one.
+const awaitedOutcomes = new Set()
 const MAX_CONFLICT_CONTEXT_BYTES = 64 * 1024
 const CONFLICT_CONTEXT_BATCH_KIND = 'mobius-conflict-context-batch'
 const MAX_PENDING_SIGNALS = 500
@@ -411,8 +413,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // outcomes and explicitly consumed failures are only bookkeeping; an
       // unconsumed conflict or rejection still owns the refused value and
       // opaque recovery intent needed after a frame remount.
-      const disposable = seen.filter(({ state, consumed }) => (
-        consumed === true || state === 'confirmed' || state === 'superseded'
+      const disposable = seen.filter(({ key, state, consumed }) => (
+        !awaitedOutcomes.has(key)
+        && (consumed === true || state === 'confirmed' || state === 'superseded')
       ))
       for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) {
         store.delete(old.key)
@@ -1975,9 +1978,21 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // removed), so it reports {synced} though the server refused it — no consumer
   // reads this flag, and the dead-letter reconcile re-syncs the mirror.
   async function settle(path, writeId, legacyShape = false) {
+    const awaited = writeId && outcomeKey(writeId)
+    if (awaited) awaitedOutcomes.add(awaited)
+    try {
+      return await settledResult(path, writeId, legacyShape)
+    } finally {
+      awaitedOutcomes.delete(awaited)
+    }
+  }
+
+  async function settledResult(path, writeId, legacyShape) {
     await drainNow()
-    const outcome = writeId ? await getWriteOutcome(writeId) : null
+    // The queue first: an op leaves it only after its receipt is written, so an
+    // op that is gone and has no receipt lost it, and cannot be called synced.
     const ops = await listOps()
+    const outcome = writeId ? await getWriteOutcome(writeId) : null
     const stillQueued = writeId
       ? ops.some((op) => op.ver === writeId || op.seq === writeId)
       : ops.some((op) => op.path === path)
@@ -1994,8 +2009,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     if (outcome && outcome.state === 'superseded') {
       return { superseded: true, path: outcome.path, writeId: outcome.writeId }
     }
-    if (stillQueued) return { queued: true, path, writeId }
-    return { synced: true, path, writeId, version: outcome && outcome.version }
+    if (outcome) return { synced: true, path, writeId, version: outcome.version }
+    return stillQueued ? { queued: true, path, writeId } : { unconfirmed: true, path, writeId }
   }
 
   function throwIfAborted(signal) {
@@ -2068,6 +2083,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         path,
         writeId: op.writeId,
         retryable: false,
+      })
+    }
+    if (result.unconfirmed) {
+      throw new DurableWriteError(`mobius.storage.durableWrite: the result for ${path} is no longer known; read it before saving again`, {
+        code: 'unconfirmed',
+        path,
+        writeId: op.writeId,
+        retryable: true,
       })
     }
     return {

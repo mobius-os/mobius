@@ -2256,3 +2256,60 @@ test('a folder listing reads the saved copies of that folder only, and none when
   assert.deepEqual(offline.map((entry) => [entry.name, entry.content.path]), [['a.json', 'notes/a.json'], ['b.json', 'notes/b.json']])
   assert.equal(server.serverHas('big.json'), true)
 })
+
+// A drain that is held for as long as the caller likes, so writes queue behind it.
+function holdRequests() {
+  const real = globalThis.fetch
+  let release
+  let held = 0
+  const open = new Promise((resolve) => { release = resolve })
+  globalThis.fetch = async (...args) => { held += 1; await open; return real(...args) }
+  return { held: () => held, release: () => { globalThis.fetch = real; release() } }
+}
+
+function putOutcomes(records) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mobius-outbox')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const tx = open.result.transaction('write_outcomes', 'readwrite')
+      for (const record of records) tx.objectStore('write_outcomes').put(record)
+      tx.oncomplete = () => { open.result.close(); resolve() }
+    }
+  })
+}
+
+test('cutting back the receipts keeps the one a write is still waiting for', async () => {
+  freshEnv()
+  const s = await newStorage()
+  await s.set('seed.json', 0)
+  const [seed] = await storedOutcomes()
+  // Unhandled refusals are never dropped, so the cut reaches the newest disposable receipts.
+  await putOutcomes(Array.from({ length: 199 }, (_, n) => ({
+    ...seed, key: `${seed.key}-refused-${n}`, writeId: `refused-${n}`, path: `r${n}.json`, state: 'rejected',
+  })))
+  const requests = holdRequests()
+  const draining = s.set('other.json', 1)
+  await waitFor(() => requests.held() === 1)
+  const first = s.durableWrite('note.json', 'first')
+  const refused = assert.rejects(first, (err) => err.code === 'superseded')
+  await waitFor(async () => (await s.pendingCount()) === 2)
+  const second = s.durableWrite('note.json', 'second')
+  await waitFor(async () => (await storedOutcomes()).some((rec) => rec.path === 'note.json'))
+  requests.release()
+  await refused
+  assert.equal((await second).durability, 'synced')
+  await draining
+})
+
+test('a write whose receipt is gone is reported as unconfirmed, never as synced', async () => {
+  freshEnv()
+  const s = await newStorage()
+  const real = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function get(key) {
+    return real.call(this, this.name === 'write_outcomes' ? 'dropped by another tab' : key)
+  }
+  try {
+    await assert.rejects(s.durableWrite('note.json', 'mine'), (err) => err.code === 'unconfirmed' && err.retryable === true)
+  } finally { IDBObjectStore.prototype.get = real }
+})

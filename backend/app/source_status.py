@@ -776,12 +776,23 @@ def _position(repo: Path) -> tuple[str, ...] | None:
       repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
       *_COMPARED_REFS,
     ),
-    _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"),
+    _git(
+      repo, "rev-parse", "--git-path", "shallow",
+      "HEAD", "--symbolic-full-name", "HEAD",
+    ),
     _git(repo, "config", "--local", "--list"),
   ]
   if any(answer.returncode != 0 for answer in answers):
     return None
-  return tuple(answer.stdout for answer in answers)
+  # Deepening a shallow clone adds history without moving a ref.
+  shallow = repo / answers[1].stdout.splitlines()[0]
+  try:
+    boundary = shallow.read_text(encoding="utf-8")
+  except FileNotFoundError:
+    boundary = ""
+  except OSError:
+    return None
+  return (*(answer.stdout for answer in answers), boundary)
 
 
 def _committed_status(

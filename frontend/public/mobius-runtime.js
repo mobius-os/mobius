@@ -90,6 +90,7 @@ const LIST_DB_VERSION = 1;
 const LIST_CACHE_WRITE_CONCURRENCY = 8;
 const MAX_WRITE_OUTCOMES = 200;
 const KEPT_WRITE_OUTCOMES = 100;
+const awaitedOutcomes = /* @__PURE__ */ new Set();
 const MAX_CONFLICT_CONTEXT_BYTES = 65536;
 const CONFLICT_CONTEXT_BATCH_KIND = "mobius-conflict-context-batch";
 const MAX_PENDING_SIGNALS = 500;
@@ -454,7 +455,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			seen.sort((a, b) => a.ts - b.ts);
-			const disposable = seen.filter(({ state, consumed }) => consumed === true || state === "confirmed" || state === "superseded");
+			const disposable = seen.filter(({ key, state, consumed }) => !awaitedOutcomes.has(key) && (consumed === true || state === "confirmed" || state === "superseded"));
 			for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) store.delete(old.key);
 		};
 	}
@@ -1603,9 +1604,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function settle(path, writeId, legacyShape = false) {
+		const awaited = writeId && outcomeKey(writeId);
+		if (awaited) awaitedOutcomes.add(awaited);
+		try {
+			return await settledResult(path, writeId, legacyShape);
+		} finally {
+			awaitedOutcomes.delete(awaited);
+		}
+	}
+	async function settledResult(path, writeId, legacyShape) {
 		await drainNow();
-		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const ops = await listOps();
+		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const stillQueued = writeId ? ops.some((op) => op.ver === writeId || op.seq === writeId) : ops.some((op) => op.path === path);
 		if (legacyShape) return stillQueued ? { queued: true } : { synced: true };
 		if (outcome && (outcome.state === "rejected" || outcome.state === "conflict")) return {
@@ -1620,16 +1630,20 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			path: outcome.path,
 			writeId: outcome.writeId
 		};
-		if (stillQueued) return {
-			queued: true,
-			path,
-			writeId
-		};
-		return {
+		if (outcome) return {
 			synced: true,
 			path,
 			writeId,
-			version: outcome && outcome.version
+			version: outcome.version
+		};
+		return stillQueued ? {
+			queued: true,
+			path,
+			writeId
+		} : {
+			unconfirmed: true,
+			path,
+			writeId
 		};
 	}
 	function throwIfAborted(signal) {
@@ -1700,6 +1714,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			path,
 			writeId: op.writeId,
 			retryable: false
+		});
+		if (result.unconfirmed) throw new DurableWriteError(`mobius.storage.durableWrite: the result for ${path} is no longer known; read it before saving again`, {
+			code: "unconfirmed",
+			path,
+			writeId: op.writeId,
+			retryable: true
 		});
 		return {
 			durability: result.queued ? "queued" : "synced",

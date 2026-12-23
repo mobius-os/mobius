@@ -752,3 +752,26 @@ def test_a_comparison_git_could_not_finish_is_asked_again(monkeypatch):
     broken.setattr(app_git, "endpoint_diff_paths", lambda *args, **kwargs: None)
     assert not source_status.build_app_status(_app(repo))["reconciliation"]["available"]
   assert source_status.build_app_status(_app(repo))["reconciliation"]["available"]
+
+
+def test_deepening_a_shallow_clone_is_compared_again_although_no_ref_moved(tmp_path):
+  repo = _repo()
+  _git(repo, "checkout", "-q", "upstream")
+  (repo / "index.jsx").write_text("export default 2\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "release")
+  _git(repo, "checkout", "-q", "main")
+  clone = Path(get_settings().data_dir) / "apps" / "shallow"
+  _git(tmp_path, "clone", "-q", "--depth=1", "--no-single-branch", f"file://{repo}", str(clone))
+  _git(clone, "branch", "upstream", "origin/upstream")
+  # Compare with the update source, not with an origin that has the same files.
+  _git(clone, "remote", "rename", "origin", "source")
+  app = _app(clone)
+  shallow = source_status.build_app_status(app)
+  refs = _git(clone, "for-each-ref")
+  _git(clone, "fetch", "-q", "--unshallow")
+  assert _git(clone, "for-each-ref") == refs
+  deepened = source_status.build_app_status(app)
+  source_status._kept_comparisons.clear()
+  assert deepened == source_status.build_app_status(app)
+  assert (shallow["state"], deepened["state"]) == ("conflict", "incoming")

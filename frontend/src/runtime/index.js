@@ -49,6 +49,7 @@
 //     opts.ifMatch=version makes it a CONDITIONAL write; a 412 rejects with DurableWriteError{code:'conflict', retryable:true}.
 //     CAS a file with several writers (agent + cron + UI): getWithVersion -> merge -> durableWrite({ifMatch:version}); on a
 //     'conflict' error re-read + retry (the app owns its merge; the runtime does NOT retry for you). See building-apps.md.
+//     A write that left the queue but whose result was lost rejects with code:'unconfirmed': re-read before saving again.
 //   window.mobius.chat({mount, chatId?, picker?, ...}) -> Promise<handle>
 //     Embeds the real agent chat (ChatView) in a nested iframe inside
 //     `mount`. handle.on('ready'|'message-sent'|'turn-done'|'error', cb),
