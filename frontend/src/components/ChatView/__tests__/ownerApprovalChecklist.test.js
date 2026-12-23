@@ -39,7 +39,7 @@ async function withPage({ viewport, mobile, query = '' }, run) {
   } finally { await context.close() }
 }
 
-const press = (mobile, target) => (mobile ? target.tap() : target.click())
+const press = (mobile, target, at) => (mobile ? target.tap(at) : target.click(at))
 const rows = page => page.locator('.owner-requests__entry--check:visible')
 const ticked = page => rows(page).evaluateAll(list => list.filter(row => row.querySelector(':scope [role="checkbox"][aria-checked="true"]')).map(row => row.dataset.requestId))
 const submitLabel = page => page.locator('.owner-requests:visible .qcard__submit').innerText()
@@ -64,9 +64,12 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       const tint = await size.evaluate(node => [...node.children].map(part => getComputedStyle(part).color.match(/[\d.]+/g).map(Number)))
       assert.ok(tint[1][1] > tint[1][0] && tint[2][0] > tint[2][1], `green, then red: ${JSON.stringify(tint)}`)
 
-      // A link opens its page and never ticks the row; Details opens in place.
+      // The title's own link opens its page and never ticks the row; the title names the tick.
       const first = rows(page).first()
-      const link = first.locator('a')
+      const link = first.locator('.qcard__opt-label a')
+      assert.equal(await first.locator('a').count(), 1, 'the pull request is linked once')
+      assert.equal(await first.getByRole('checkbox', { name: 'Squash and merge acme/notes#120' }).count(), 1)
+      assert.equal(await rows(page).last().locator('.owner-requests__links a').innerText(), 'acme/notes#99', 'one its title does not name keeps its own line')
       assert.equal(await link.getAttribute('href'), 'https://github.com/acme/notes/pull/120')
       await link.evaluate(node => node.addEventListener('click', event => event.preventDefault()))
       await press(mobile, link)
@@ -80,7 +83,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       assert.equal((await ticked(page)).length, 18)
       assert.equal(await submitLabel(page), 'Approve all 18')
       // Leave two out: one unticked, one declined in its details.
-      await press(mobile, rows(page).nth(1).locator('.qcard__opt-label').first())
+      await press(mobile, rows(page).nth(1).locator('.qcard__opt-label').first(), { position: { x: 20, y: 10 } })
       const third = rows(page).nth(2)
       await press(mobile, third.getByRole('button', { name: 'Details' }))
       await press(mobile, third.getByRole('radio', { name: 'Not now' }))
@@ -199,7 +202,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       await press(mobile, rows(page).nth(17).locator('.owner-requests__check-details'))
       await settled(page)
       assert.equal(await mode(), 'ANCHOR_AT')
-      await press(mobile, rows(page).nth(17).locator('.qcard__opt-label').first())
+      await press(mobile, rows(page).nth(17).locator('.qcard__opt-label').first(), { position: { x: 20, y: 10 } })
       await press(mobile, page.locator('.owner-requests:visible .qcard__submit'))
       await page.waitForSelector('.owner-requests--record', { timeout: 10000 })
       await settled(page)
