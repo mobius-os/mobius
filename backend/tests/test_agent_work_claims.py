@@ -1878,7 +1878,7 @@ def test_claim_texts_stored_beyond_the_input_caps_read_as_bounded_excerpts(db):
   assert held["state"] == "held_by_peer"
   assert len(held["summary"]) <= CLAIM_SUMMARY_CHARS
   assert held["summary"].endswith(
-    f"of 20000 characters; read_work_claim(work_key={key}, field=summary, "
+    f"of 20000 characters; read_more(work_key={key}, field=summary, "
     f"digest={claim_text_digest('S' * 20_000)}) pages the full text]")
   assert len(held["takeover_reason"]) <= CLAIM_TEXT_CHARS
 
@@ -1964,7 +1964,7 @@ def test_long_claim_texts_are_accepted_and_read_whole_where_excerpted(db):
   assert len(moved["takeover_reason"]) <= CLAIM_TEXT_CHARS
   notice = db.query(models.AgentWorkClaimRevocation).one()
   assert reason not in notice.body
-  assert (f"read_work_claim(work_key={key}, field=takeover_reason, "
+  assert (f"read_more(work_key={key}, field=takeover_reason, "
           f"digest={claim_text_digest(reason)}) pages the full text") in notice.body
   assert read_claim_text(db, owner_id=owner.id, chat_id=first.id, work_key=key, field="takeover_reason") == reason
 
@@ -1985,7 +1985,7 @@ def test_long_claim_texts_are_accepted_and_read_whole_where_excerpted(db):
   assert dependency.outcome_json["outcome"] == outcome
   text = dependency_notice(dependency)
   assert outcome not in text
-  assert (f"read_work_claim(work_key={key}, field=outcome, "
+  assert (f"read_more(work_key={key}, field=outcome, "
           f"digest={claim_text_digest(outcome)}) pages the full text") in text
   with pytest.raises(ValueError, match="field must be one of"):
     read_claim_text(db, owner_id=owner.id, chat_id=first.id, work_key=key, field="owner_chat_id")

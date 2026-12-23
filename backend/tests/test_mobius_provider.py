@@ -140,6 +140,26 @@ def test_subscription_search_uses_codex_native_provider_endpoint():
   assert 'web_search="disabled"' not in overrides
 
 
+def test_non_openai_models_skip_the_text_codex_writes_for_its_own_models():
+  """These runs have full access and none of Codex's own bundled tools."""
+  overrides = providers.MobiusProvider().codex_config_overrides()
+  assert "include_permissions_instructions=false" in overrides
+  assert "skills.bundled.enabled=false" in overrides
+
+
+def test_tool_search_follows_the_selected_models_catalogue_row():
+  provider = _provider()
+  first = provider.declaration["models"][0]
+  first["supports_search_tool"] = False
+  provider.declaration["default_model"] = first["id"]
+  assert provider.searches_tools(first["id"]) is False
+  first["supports_search_tool"] = True
+  assert provider.searches_tools(first["id"]) is True
+  assert provider.searches_tools(None) is True
+  assert provider.searches_tools("unknown") is False
+  assert providers.PROVIDERS["codex"].searches_tools("any") is True
+
+
 def test_subscription_catalog_comes_from_discovered_snapshot(tmp_path, monkeypatch):
   provider = _provider()
   monkeypatch.setitem(providers.PROVIDERS, "mobius", provider)

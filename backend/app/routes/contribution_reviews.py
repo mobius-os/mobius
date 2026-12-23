@@ -1788,11 +1788,11 @@ class ChatRepairScope(RepairScopeAmendment):
 
 
 # The actions an owner may approve on a platform-written card in a live,
-# top-level owner conversation. Each card shows the owner's own confirm-sheet
-# words, pins the exact request and the connected GitHub account, and is spent
-# once through the same guarded path as the owner's button. The two run actions
-# also need the conversation to own the review run. Verdicts, repair discards
-# and review starts deliberately have no entry here.
+# top-level owner conversation. Each card is written by the platform, pins the
+# exact request and the connected GitHub account, and is spent once through the
+# same guarded path as the owner's button. The two run actions also need the
+# conversation to own the review run. Verdicts, repair discards and review
+# starts deliberately have no entry here.
 CHAT_STATUS_MODELS = {
   "close": PullStatusChange,
   "draft": PullStatusChange,
@@ -1859,7 +1859,7 @@ def _scope_request(body: ChatRepairScope) -> RepairScopeAmendment:
 
 
 async def _chat_action_sheet(db, principal, action, body) -> dict:
-  """The owner's confirm-sheet words for this exact request, with the identity the card pins."""
+  """What the card says for this exact request, with the identity it pins."""
   from app.routes import contribution_owner_grants as sheets
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -2049,7 +2049,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # This is deliberately not the agent-editable approval path. The note and
   # every recipient appear in full, exactly as they will be sent.
   spec = {"kind": "approval", "prompt": sheet["headline"],
-          "context": "\n".join(f"{fact['label']}: {fact['value']}" for fact in sheet["facts"]),
+          "context": sheet["context"],
           "options": [{"label": "Approve this exact action"}, {"label": "Not now"}],
           "work_key": f"pr-status:{binding}"}
   # normalize_spec's ordinary context cap is for agent prose. The server
@@ -2078,6 +2078,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
+      if sheet["changes"]:
+        normalized["changes"] = sheet["changes"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)

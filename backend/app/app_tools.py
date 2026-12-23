@@ -3,7 +3,8 @@
 An app declares tools in its manifest (`tools`: name, description,
 input_schema). Install review freezes them in the accepted capability contract
 (`agent.tools`), and that contract, never editable source, is what agent runs
-see. The Möbius control server lists those tools beside its own (a shared
+see. Each change to what agents see of them is recorded as the app's next
+tool revision (app_tool_revisions.py). The Möbius control server lists those tools beside its own (a shared
 Claude host discovers a metadata-only snapshot taken at host startup, before
 any child identity is available). Every call checks the live catalogue with
 its exact run identity and is forwarded here; the platform then calls the
@@ -29,6 +30,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app import app_consent, app_services, models, provider_availability
+# Importing it registers the record of every change to an app's tool surface.
+from app import app_tool_revisions  # noqa: F401
 from app.app_capabilities import agent_tools_from_contract
 
 

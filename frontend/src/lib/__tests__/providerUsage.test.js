@@ -231,7 +231,7 @@ test('a provider page shows its own usage section', () => {
 test('usage windows are labelled progress bars on the shared Settings meter', () => {
   assert.match(usageView, /className="settings-meter__track"\s*role="progressbar"/)
   assert.match(usageView, /className="settings-meter__fill"/)
-  assert.match(pageCss, /\.provider-usage__window \.settings-meter__track\s*\{\s*height:\s*8px;/)
+  assert.match(pageCss, /\.provider-usage__window \.settings-meter__track\s*\{\s*height:\s*6px;/)
   // The figure shares the Background line, right-aligned to the bar's end; the bar sits under the text.
   assert.match(pageCss, /\.settings-meter--compact\s*\{\s*display:\s*contents;/)
   assert.match(pageCss, /\.settings-meter--compact \.settings-meter__label\s*\{[^}]*grid-column:\s*3;[^}]*grid-row:\s*2;[^}]*justify-self:\s*end;/)

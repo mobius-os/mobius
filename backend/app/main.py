@@ -260,6 +260,19 @@ def _install_pm_commit_launcher(source: Path, target: Path) -> bool:
   return True
 
 
+def _record_app_tool_surfaces() -> None:
+  """Record app tool surfaces written outside the ORM or before the check
+  existed (app_tool_revisions.py). Never blocks boot."""
+  from app.app_tool_revisions import reconcile_all
+  from app.database import SessionLocal
+
+  try:
+    with SessionLocal() as db:
+      reconcile_all(db)
+  except Exception as exc:  # noqa: BLE001 - a record is never a boot dependency
+    print(f"WARNING: could not record app tool surfaces: {exc}")
+
+
 def _init_db():
   """Create missing tables, then migrate existing ones, with retries.
 
@@ -276,6 +289,7 @@ def _init_db():
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
+      _record_app_tool_surfaces()
       gaps = mapped_schema_gaps(engine)
       if gaps:
         # A mapped column with no migration fails at first query, not at
