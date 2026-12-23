@@ -16,6 +16,7 @@ const hooks = shimHooksFor({
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/KeptTyping.jsx?hooks': {},
+  '/components/Projects/ProjectPdfPreview.jsx': {},
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx?hooks')
@@ -103,7 +104,7 @@ function openFinder({ source, file = 'notes.txt', ...extra } = {}) {
     cell: label => all().find(element => element.type === 'input' && element.props['aria-label'] === label),
     kept: () => all().find(element => 'onKeep' in element.props),
     text: () => all().flatMap(element => [element.props.children].flat()).filter(child => typeof child === 'string').join('\n'),
-    button: label => all().find(element => element.type === 'button' && [element.props.children].flat().some(child => child === label || child?.trim?.() === label)),
+    button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && [element.props.children].flat().some(child => child === label || child?.trim?.() === label)),
   }
 }
 const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await flush() }

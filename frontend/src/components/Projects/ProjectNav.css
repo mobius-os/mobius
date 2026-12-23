@@ -251,10 +251,6 @@
 .project-nav__chats-head .drawer__tabs { display: flex; align-items: center; padding: 0 6px 0 2px; }
 .project-nav__chats-add { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
 .project-nav__chats-add:hover, .project-nav__chats-add:focus-visible { color: var(--text); background: var(--surface-2); }
-.project-chat-linker { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 8px; }
-.project-chat-linker__bar { display: flex; align-items: center; gap: 6px; padding: 0 6px 6px 8px; }
-.project-chat-linker__bar input { flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface); font: inherit; font-size: 13px; }
-.project-chat-linker__bar button { flex: 0 0 auto; height: 30px; padding: 0 10px; border: 0; border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-size: 13px; cursor: pointer; }
 
 /* The edge grip and the bottom Settings row are the Möbius sidebar's own
    (Drawer.css); the grip needs room outside the clipped nav. */

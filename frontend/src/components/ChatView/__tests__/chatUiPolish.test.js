@@ -104,7 +104,7 @@ test('primary actions reuse one mounted glyph stack', () => {
   }
   assert.match(
     chatInputBar,
-    /<ArrowUp className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
+    /<ArrowRight className="chat__action-glyph chat__action-glyph--send" width=\{24\} height=\{24\} \/>/,
     'Send keeps its established 24px SDK glyph scale',
   )
   assert.match(

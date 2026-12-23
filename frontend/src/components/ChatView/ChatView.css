@@ -1619,6 +1619,33 @@
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
+
+/* Activity lines (Thinking, commands, Memory and the other work rows) are
+   secondary to the reply, so their labels sit a step below it. The 14px icon
+   column and the row's hit area stay put; the glyph is centred in that
+   column by the row, not by an offset. Reply text keeps its own size. */
+:is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+  --activity-glyph-size: 12px;
+  width: var(--activity-glyph-size);
+  height: var(--activity-glyph-size);
+  flex: none;
+}
+
+@media (min-width: 1024px) {
+  /* Give fine icon details another pixel on either side of the 12px lane.
+     The even glyph stays centred without shifting the labels. */
+  :where(html.mobius-desktop-density) .chat:is(:not(.chat-embed *), .chat-embed--project *)
+    :is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+    --activity-glyph-size: calc(100% + 2px);
+  }
+}
+
+.chat__tool-name,
+.chat__activity-label,
+.chat__activity-think-label {
+  font-size: 12px;
+  line-height: 1.5;
+}
 /* A running step keeps the muted glyph (no colour accent) and breathes, so
    live work is visible without a purple mark in the transcript. */
 .chat__tool-icon--running { animation: chat-tool-running 1.6s ease-in-out infinite; }
@@ -2262,7 +2289,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted); /* CONTRACT: calm prose voice — regular UI font, NOT --mono; identifiers live in the expanded ToolBlock */
-  font-size: 13px;
 }
 
 /* Liveness IS the label — a masked solid-text sweep (the sibling's chat-
@@ -2493,12 +2519,10 @@
     min-height: 36px;
     gap: 8px;
   }
-  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
-    position: relative;
-    top: 1px;
-  }
+  /* Activity labels sit one step below the 16px reply text, and their icons
+     are centred by the row (no nudge). */
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
-    font: 400 16px/1.5 var(--font);
+    font: 400 14px/1.5 var(--font);
   }
 }
 
@@ -3177,7 +3201,7 @@
   opacity: 0;
 }
 
-/* ArrowUp keeps its established 24px SDK box, but its long straight edges read
+/* ArrowRight keeps its established 24px SDK box, but its long straight edges read
    optically light. Add a hairline around the existing path rather than
    enlarging the glyph. The idle microphone owns its lighter 22px treatment in
    ComposerMicIcon. */
@@ -3212,17 +3236,28 @@
 }
 
 .chat__send {
-  background: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  /* A compact 30px violet disc inside the unchanged 40px touch target: the
+     transparent border takes the difference and the fill stops at it. */
+  border-width: 5px;
+  padding: 0;
+  background-clip: padding-box;
+  background-color: var(--accent); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
-  background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
+  background-color: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
-  background: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
+  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
   cursor: not-allowed;
+}
+
+/* Forced colours draw a transparent border as a system-colour ring; keep it
+   the original hairline rather than a 5px band. */
+@media (forced-colors: active) {
+  .chat__send { border-width: 1px; }
 }
 
 /* Stop button — keep the 40px touch target, but remove the visible circular

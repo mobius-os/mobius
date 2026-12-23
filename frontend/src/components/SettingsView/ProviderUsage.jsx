@@ -18,8 +18,18 @@ import {
   visibleUsageWindows,
 } from './providerUsage.js'
 
-/** The one usage figure a provider row shows at the top level of Settings. */
-export function UsageMeter({ usage }) {
+/** The one usage figure a provider row shows at the top level of Settings.
+ * While its reading is still loading (`pending`) the meter keeps its place
+ * with an empty bar, so the row does not grow when the figure arrives. */
+export function UsageMeter({ usage, pending = false }) {
+  if (!usage && pending) {
+    return (
+      <span className="settings-meter settings-meter--compact settings-meter--pending" aria-hidden="true">
+        <span className="settings-meter__track" />
+        <span className="settings-meter__label"><span>&nbsp;</span></span>
+      </span>
+    )
+  }
   if (!usage) return null
   const percent = clampUsagePercent(usage.percent)
   const tone = usageTone(percent)
