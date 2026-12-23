@@ -809,14 +809,14 @@ def _committed_status(
     and time.monotonic() - kept.kept_at < _KEEP_SECONDS
   ):
     return kept.facts
-  with app_git.collect_failed_commands() as failed:
+  with app_git.collect_failures() as failures:
     facts = _compare_commits(
       repo, kind=kind, manifest_url=manifest_url, known=known,
     )
-  # An answer with a step Git could not complete is not kept: the next read asks
+  # An answer with a step that could not finish is not kept: the next read asks
   # again.
   whole = (
-    not failed
+    not failures
     and (facts.get("tree") or {}).get("available")
     and (facts.get("reconciliation") or {}).get("available")
   )

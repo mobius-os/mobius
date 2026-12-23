@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -782,8 +783,42 @@ def _conflicting_repo() -> Path:
   return repo
 
 
+def _repo_with_resolved_change() -> Path:
+  """The owner resolved a reviewed change by hand; a release carries the original."""
+  repo = _repo("resolved-by-hand")
+  base = _git(repo, "rev-parse", "upstream")
+
+  def write(branch: str, form: str, **extra: str) -> str:
+    _git(repo, "checkout", "-q", branch)
+    (repo / "index.jsx").write_text(f"export default '{form}'\n", encoding="utf-8")
+    for name, text in extra.items():
+      (repo / f"{name}.js").write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    return _commit(repo, form)
+
+  _git(repo, "branch", "review")
+  reviewed = write("review", "published", shared="reviewed\n")
+  source = write("main", "adapted", shared="reviewed\n")
+  upstream = write("upstream", "published", shared="reviewed\n", incoming="new\n")
+  _git(repo, "checkout", "-q", "main")
+  digest = hashlib.sha256(app_git._canonical_diff(repo, base, reviewed)).hexdigest()
+  resolution = app_git.preview_source_resolution(
+    repo, base_sha=base, head_sha=reviewed, source_sha=source, diff_sha256=digest,
+  )
+  app_git._write_equivalence_anchor(
+    repo, prefix=app_git._EQUIVALENCE_LANDED_PREFIX, base_sha=base,
+    head_sha=reviewed, source_sha=source, diff_sha256=digest,
+    contribution_id="resolved", upstream_sha=upstream,
+    proof_mode="reviewed_source_resolution",
+    source_resolution_sha256=resolution.diff_sha256,
+    source_resolution_captured_sha=source,
+  )
+  return repo
+
+
 @pytest.mark.parametrize("build, breaks", [
   (_conflicting_repo, "cannot start"), (_repo_with_landed_change, "exits early"),
+  (_repo_with_resolved_change, "cannot start"),
 ])
 def test_no_answer_with_a_broken_git_step_outlives_one_read(monkeypatch, build, breaks):
   app = _app(build())
@@ -818,6 +853,22 @@ def test_no_answer_with_a_broken_git_step_outlives_one_read(monkeypatch, build, 
     step = started[broken]
     broken_step, broken = broken, None
     assert read() == healthy, f"step {broken_step} stuck: {step}"
+
+
+@pytest.mark.parametrize("owner, name", [
+  (tempfile, "mkdtemp"), (Path, "write_text"),
+], ids=["temporary folder", "object list"])
+def test_a_proof_that_had_no_room_to_run_is_asked_again(monkeypatch, owner, name):
+  app = _app(_repo_with_resolved_change())
+  source_status._kept_comparisons.clear()
+  with monkeypatch.context() as full_disk:
+    def no_space(*_args, **_kwargs):
+      raise OSError("No space left on device")
+    full_disk.setattr(owner, name, no_space)
+    assert source_status.build_app_status(app)["state"] == "conflict"
+  healthy = source_status.build_app_status(app)
+  assert healthy["state"] == "diverged"
+  assert healthy["reconciliation"]["proven_present"] == ["resolved"]
 
 
 def test_a_merged_change_that_is_not_fetched_yet_does_not_stop_reuse():

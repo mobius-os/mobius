@@ -575,26 +575,34 @@ def ref_root_files(source_dir: str | Path, ref: str) -> set[str]:
   return names
 
 
-_failed_commands: ContextVar[list[str] | None] = ContextVar("failed_commands", default=None)
+_failures: ContextVar[list[str] | None] = ContextVar("git_failures", default=None)
 
 
 @contextmanager
-def collect_failed_commands() -> Iterator[list[str]]:
-  """List the Git commands that break off while this is open.
+def collect_failures() -> Iterator[list[str]]:
+  """List the steps that could not finish while this is open.
 
-  Many readers turn a failed command into an empty or negative answer, which is
-  fine to show once. A caller that keeps an answer asks here whether any step of
-  it failed. Exit 1 and 2 are Git's ordinary "no", so they are not listed."""
-  failed: list[str] = []
-  token = _failed_commands.set(failed)
+  Many readers turn a failure into an empty or negative answer, which is fine to
+  show once. A caller that keeps an answer asks here whether any step of it
+  failed. The Git runners report their own commands; code that swallows any other
+  error of a proof reports it with ``note_failure``."""
+  failures: list[str] = []
+  token = _failures.set(failures)
   try:
-    yield failed
+    yield failures
   finally:
-    _failed_commands.reset(token)
+    _failures.reset(token)
+
+
+def note_failure(step: str) -> None:
+  """Report a step that could not finish to an open ``collect_failures``."""
+  failures = _failures.get()
+  if failures is not None:
+    failures.append(step)
 
 
 def reports_failure(run):
-  """Tell an open ``collect_failed_commands`` about a command that broke off."""
+  """Report a Git command that broke off. Exit 1 and 2 are its ordinary "no"."""
   @wraps(run)
   def reporting(repo, *args, **kwargs):
     broke = True
@@ -603,9 +611,8 @@ def reports_failure(run):
       broke = proc.returncode not in (0, 1, 2)
       return proc
     finally:
-      failed = _failed_commands.get()
-      if broke and failed is not None:
-        failed.append(str(args[0]) if args else "git")
+      if broke:
+        note_failure(f"git {args[0]}" if args else "git")
   return reporting
 
 
@@ -1119,6 +1126,23 @@ def _tree_oid(
   return oid if proc.returncode == 0 and _HEX_OID.fullmatch(oid) else None
 
 
+@reports_failure
+def _run_canonical_diff(
+  repo: Path, base_sha: str, head_sha: str, env: dict[str, str],
+) -> subprocess.CompletedProcess[bytes]:
+  # Not ``_run``: a caller's ``env`` replaces the environment, never adds to it.
+  return subprocess.run(
+    [
+      "git", "-c", "core.quotePath=false", "-C", str(repo),
+      "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index",
+      # A flag outranks checkout config such as diff.ignoreSubmodules,
+      # which would otherwise hide a gitlink that the push still carries.
+      "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
+    ],
+    capture_output=True, timeout=_GIT_TIMEOUT, check=False, env=env,
+  )
+
+
 def _canonical_diff(
   repo: Path,
   base_sha: str,
@@ -1129,16 +1153,9 @@ def _canonical_diff(
 ) -> bytes | None:
   """The byte-exact diff shape Contribute hashes before a PR can be sent."""
   try:
-    proc = subprocess.run(
-      [
-        "git", "-c", "core.quotePath=false", "-C", str(repo),
-        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index",
-        # A flag outranks checkout config such as diff.ignoreSubmodules,
-        # which would otherwise hide a gitlink that the push still carries.
-        "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
-      ],
-      capture_output=True, timeout=_GIT_TIMEOUT, check=False,
-      env=env if env is not None else _git_env(repo, read_only=read_only),
+    proc = _run_canonical_diff(
+      repo, base_sha, head_sha,
+      env if env is not None else _git_env(repo, read_only=read_only),
     )
   except (OSError, subprocess.SubprocessError):
     return None
@@ -1226,6 +1243,7 @@ def _change_is_subsumed(
       read_only=read_only,
     )
   except (OSError, subprocess.SubprocessError, RuntimeError):
+    note_failure("merge")
     return False
   descendant_tree = _tree_oid(
     repo, descendant, read_only=read_only,
@@ -1334,6 +1352,7 @@ def ref_trees_equal(
     left_tree = _tree_oid(repo, left)
     right_tree = _tree_oid(repo, right)
   except (OSError, subprocess.SubprocessError):
+    note_failure("tree lookup")
     return False
   return bool(left_tree and left_tree == right_tree)
 
@@ -1807,6 +1826,7 @@ def preview_source_resolution(
         diff_sha256=hashlib.sha256(resolution_diff).hexdigest(),
       )
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+    note_failure("source resolution proof")
     return None
 
 
@@ -2662,6 +2682,7 @@ def merge_with_equivalent_changes(
           merge_base=change.base_sha,
         )
       except (OSError, subprocess.SubprocessError, RuntimeError):
+        note_failure("merge")
         deferred.append(change)
         continue
       if combined.status != "clean" or not combined.merged_tree_oid:
@@ -2679,6 +2700,7 @@ def merge_with_equivalent_changes(
   try:
     merged = merge_refs(repo, local, upstream, merge_base=shared_tree)
   except (OSError, subprocess.SubprocessError, RuntimeError):
+    note_failure("merge")
     return None
   if merged.status not in {"clean", "conflict"}:
     return None
