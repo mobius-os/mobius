@@ -30,7 +30,7 @@ export const isEditable = state => ANSWERABLE.has(state)
 const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_REQUESTED, SECRET_DONE])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
-  return { drafts, files, held: {}, changed: {}, notes: {}, unsent: {}, submitting: false, error: '', cid: null }
+  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -67,6 +67,51 @@ export function shownOptionLabel(label) {
   const text = typeof label === 'string' ? label : ''
   const bare = text.replace(/\s*\(\s*recommended\s*\)\s*$/i, '')
   return bare && bare !== text ? { label: bare, recommended: true } : { label: text, recommended: false }
+}
+
+// How an approval's options say no, as every agent is told to offer it.
+const DECLINES = /^not now\b/i
+
+/**
+ * The option a tick on the approvals checklist chooses: the other of exactly
+ * two options, one of which is "Not now". The platform cannot otherwise tell
+ * which of an agent's options means yes, so any other shape (three choices, a
+ * decline in other words) is null and keeps its own full entry.
+ */
+export function approvingOption(request) {
+  const options = request?.kind === 'approval' ? request.options || [] : []
+  const yes = options.filter(option => !DECLINES.test(String(option.label || '').trim()))
+  return options.length === 2 && yes.length === 1 ? yes[0] : null
+}
+
+/** The entries drawn together as the approvals checklist: every approval a
+ * tick can answer, once there are at least two. One alone is an ordinary
+ * entry. */
+export function approvalChecklist(entries) {
+  const list = entries.filter(entry => approvingOption(entry.request))
+  return list.length > 1 ? list : []
+}
+
+/** What the entry's picks stand for now: none that were made for an older
+ * wording or that the server refused. */
+const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANGED ? [] : entry.answer?.selected || [])
+
+/** Whether the entry's answer, as it would be sent now, is its approval. */
+export const isApproved = entry => standingPicks(entry).includes(approvingOption(entry.request)?.id)
+
+/** Whether Select all ticks the entry: open and not answered yet. A pick (one
+ * made for an older wording too, which may have meant no) or a reply the owner
+ * already gave is theirs to change. */
+export const canTick = entry => isEditable(entry.state) && !entry.answer?.selected?.length && !hasReply(entry)
+
+const hasReply = entry => Boolean(String(entry.answer?.text || '').trim()) || Boolean(entry.files?.length)
+
+/** What a checklist row says beside its prompt when it is not simply ticked
+ * or not: reworded since the owner answered, declined, or replied to. */
+export function checklistNote(entry) {
+  if (entry.state === UPDATED || entry.state === CHANGED) return 'Updated'
+  if (standingPicks(entry).length) return isApproved(entry) ? '' : 'Not now'
+  return hasReply(entry) ? 'Replied' : ''
 }
 
 const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
@@ -138,6 +183,13 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, sending = E
       id: held.request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus,
     })
   }
+  // The checklist's approvals stand together, where the first of them was asked.
+  const checklist = approvalChecklist(entries)
+  if (checklist.length) {
+    const at = entries.indexOf(checklist[0])
+    const rest = entries.filter(entry => !checklist.includes(entry))
+    entries.splice(0, entries.length, ...rest.slice(0, at), ...checklist, ...rest.slice(at))
+  }
   entries.forEach((entry, index) => { entry.index = index })
   const answerable = entries.filter(entry => entry.request.kind !== 'secret' && ANSWERABLE.has(entry.state))
   const drafted = answerable.filter(entry => entry.state === DRAFTED)
@@ -149,6 +201,11 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, sending = E
   // As in the composer, a file still uploading holds Submit until it lands.
   const uploading = drafted.some(entry => entry.files.some(file => file.status === 'uploading'))
   let label = count > 0 && count < total ? `Submit ${count} of ${total} answers` : 'Submit'
+  // Only approvals ticked: the button says what it grants.
+  const tickable = checklist.filter(entry => isEditable(entry.state))
+  if (count > 0 && tickable.length > 1 && drafted.every(isApproved)) {
+    label = count === tickable.length ? `Approve all ${count}` : `Approve ${count} of ${tickable.length}`
+  }
   if (count === 0 && updated > 0) label = updated === 1 ? 'Edit the updated answer to send it' : 'Edit the updated answers to send them'
   if (local.submitting) label = 'Submitting…'
   else if (total === 0) label = 'Submitted'
@@ -208,8 +265,9 @@ export function answerAttachments(entries) {
 
 function edited(state, request, change) {
   const prior = state.drafts[request.id]
-  const base = prior?.revision === request.revision ? prior : { selected: [], text: prior?.text || '' }
-  const draft = { ...base, ...change(base), revision: request.revision }
+  const { sent: _sent, ...kept } = prior?.revision === request.revision ? prior : { selected: [], text: prior?.text || '' }
+  // An edit is a new answer: what was sent before no longer stands for it.
+  const draft = { ...kept, ...change(kept), revision: request.revision }
   const { [request.id]: _refused, ...changed } = state.changed
   return { ...state, drafts: { ...state.drafts, [request.id]: draft }, changed, error: '', cid: null }
 }
@@ -244,6 +302,10 @@ export function ownerRequestsReducer(state, action) {
         return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
       })
     }
+    case 'tick':
+      // The checklist: each request's approving option, picked or cleared.
+      return action.requests.reduce((next, request) => edited(next, request, () => (
+        { selected: action.on ? [approvingOption(request).id] : [] })), state)
     case 'type':
       // Typing a reply makes it the answer: it clears an excluding pick.
       return edited(state, action.request, () => ({
@@ -263,7 +325,14 @@ export function ownerRequestsReducer(state, action) {
       return { ...state, files: action.files, error: '', cid: state.submitting ? state.cid : null }
     case 'submit': {
       const held = { ...state.held }
+      const drafts = { ...state.drafts }
       for (const entry of action.entries) {
+        // The saved draft says it went out (`sent`), so a panel that starts
+        // from saved drafts alone (the chat opened again or reloaded before
+        // the response, or the chat's copy in another workspace world) never
+        // takes it for typing left behind when its request closes. A reply
+        // set aside was not sent and stays rescuable.
+        if (drafts[entry.id] && !entry.replyAside) drafts[entry.id] = { ...drafts[entry.id], sent: true }
         // Shown as sent: what was sent, never a reply set aside.
         const sent = sentPart(entry)
         held[entry.id] = {
@@ -271,7 +340,7 @@ export function ownerRequestsReducer(state, action) {
           files: sent.files.filter(file => file.status === 'done'),
         }
       }
-      return { ...state, held, submitting: true, error: '', cid: action.cid }
+      return { ...state, held, drafts, submitting: true, error: '', cid: action.cid }
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
@@ -294,12 +363,17 @@ export function ownerRequestsReducer(state, action) {
       // A refusal is final for these answers; a lost response may be retried
       // with the same cid, which the server answers without a second write.
       // Unless the read after it found them not saved (`notRecorded`), such
-      // answers most likely landed: while their drafts are unchanged, their
-      // requests closing is no reason to move them to the message box.
+      // answers most likely landed: their drafts keep `sent`, so while they
+      // are unchanged their requests closing is no reason to move them to
+      // the message box. Otherwise they were not saved, and are drafts again.
       const lost = action.code === 'failed' || action.code === 'offline'
-      const unsent = lost && !action.notRecorded
-        ? Object.fromEntries(ids.map(id => [id, state.drafts[id]]).filter(([, draft]) => draft)) : {}
-      return { ...state, held: withoutHeld(state, ids), changed, unsent, submitting: false, error: action.code, cid: lost ? state.cid : null }
+      const drafts = { ...state.drafts }
+      if (!lost || action.notRecorded) {
+        for (const id of ids) {
+          if (drafts[id]?.sent) { const { sent: _sent, ...draft } = drafts[id]; drafts[id] = draft }
+        }
+      }
+      return { ...state, held: withoutHeld(state, ids), changed, drafts, submitting: false, error: action.code, cid: lost ? state.cid : null }
     }
     case 'press': {
       const { [action.entry.id]: _note, ...notes } = state.notes
@@ -332,7 +406,8 @@ export function ownerRequestsReducer(state, action) {
  * What the owner typed or attached for requests that closed without their
  * submit here (`ids`): the typed text, oldest entry first, and the uploaded
  * files, to move into the chat's message box. Only entries with something
- * typed or attached are named in `ids` of the result.
+ * typed or attached are named in `ids` of the result. A draft marked `sent`
+ * went out with a Submit, so it and its files are not rescued.
  */
 export function rescuedDrafts(ids, drafts, files) {
   const rescued = []
@@ -340,6 +415,7 @@ export function rescuedDrafts(ids, drafts, files) {
   const moved = []
   const waiting = []
   for (const id of ids) {
+    if (drafts[id]?.sent) continue
     const text = String(drafts[id]?.text || '').trim()
     const own = (files || []).filter(file => file.group === id && (file.status === 'done' || file.status === 'uploading'))
     if (!text && !own.length) continue
@@ -383,6 +459,9 @@ export function answeredBlockView(answers, attachments = []) {
       kind,
       prompt: String(asked?.prompt || item.prompt || ''),
       ...(asked?.context ? { context: String(asked.context) } : {}),
+      ...(asked?.changes ? { changes: asked.changes } : {}),
+      ...(asked?.whole ? { whole: true } : {}),
+      ...(Array.isArray(asked?.links) ? { links: asked.links } : {}),
       options,
       ...(asked?.multiple ? { multiple: true } : {}),
     }

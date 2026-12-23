@@ -2,13 +2,9 @@
 import { helperPresentation } from './workingHelper.js'
 import { restartOnlyOffered } from './waitingPresentation.js'
 
-// Up to this many rows (helpers plus waits) show as themselves. On a 426px
-// phone that is about 125px above the composer, under 15% of the screen; one
-// more row already reads as a list, so past it the foot shows one summary line.
+// Every helper opens through the list. A few standalone waits keep their
+// direct controls instead of requiring a second tap.
 export const HANDOFF_ROW_LIMIT = 3
-// A second helper alone already reads as a crowd, so two or more helpers fold
-// into the summary at once, whatever the waits.
-export const HELPER_ROW_LIMIT = 1
 
 const OWNER_RESUME_BLOCKERS = new Set(['manual_resume', 'resume_failed', 'owner_input', 'restart'])
 
@@ -24,9 +20,7 @@ export function helperState(helper) {
 }
 
 export function shouldSummarizeHandoffs({ helpers = [], waits = [], unlistedHelpers = 0 }) {
-  return unlistedHelpers > 0
-    || helpers.length > HELPER_ROW_LIMIT
-    || helpers.length + waits.length > HANDOFF_ROW_LIMIT
+  return helpers.length > 0 || unlistedHelpers > 0 || waits.length > HANDOFF_ROW_LIMIT
 }
 
 const GROUPS = [

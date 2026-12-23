@@ -1,19 +1,19 @@
 /** Automatic scheduling is one coherent subgroup of the existing Updates list. */
 import { useEffect, useId, useRef, useState } from 'react'
 import { Calendar, X } from '@openai/apps-sdk-ui/components/Icon'
-import { lastRunSummary, runDateLabel, runOutcomeBrief, scheduleRule } from '../../lib/platformAutoUpdate.js'
+import { lastRunSummary, runDateLabel, runOutcomeBrief, scheduleBrief } from '../../lib/platformAutoUpdate.js'
 import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import useAutomaticUpdates from './useAutomaticUpdates.js'
 import { isEditingField, sheetKeyboardInset } from './sheetKeyboardInset.js'
 import AutomaticUpdatesForm from './AutomaticUpdatesForm.jsx'
 import './AutomaticUpdates.css'
 
-/** The second row line: a status dot, then the last run in one short sentence. */
+/** The last run: its time, then its outcome unless it simply updated. */
 function lastRunLine(view, loadError) {
   if (!view) return loadError ? 'Last run unavailable' : 'Checking…'
   const last = lastRunSummary(view)
   if (!last) return 'Last run: none yet'
-  const brief = runOutcomeBrief(last.text)
+  const brief = last.tone === 'ok' ? '' : runOutcomeBrief(last.text)
   return `Last run ${last.when}${brief ? ` · ${brief}` : ''}`
 }
 
@@ -23,11 +23,11 @@ function dotTone(view) {
   return view.schedule.enabled ? 'on' : 'off'
 }
 
-/** "Every day at 03:00 · next Tue 15 Dec", or Off, or the loading state. */
+/** "Daily at 03:00 · next 15 Dec", or Off, or the loading state. */
 function scheduleLine(view, loadError) {
   if (!view) return loadError ? 'Unavailable' : 'Checking…'
   if (!view.schedule.enabled) return 'Off · updates only when you review them'
-  const rule = scheduleRule(view.schedule)
+  const rule = scheduleBrief(view.schedule)
   const next = view.schedule.enabled && view.next_run ? runDateLabel(view.next_run, view.schedule.timezone) : ''
   return next ? `${rule} · next ${next}` : rule
 }
@@ -92,8 +92,8 @@ export default function AutomaticUpdatesRows({ active }) {
         <span className={`settings-item__sub settings-item__sub--wrap auto-update__last${view && lastRunSummary(view)?.tone ? ` auto-update__last--${lastRunSummary(view).tone}` : ''}`}>{lastRunLine(view, loadError)}</span>
       </span>
       <span className="settings-item__trail">
-        <button type="button" popoverTarget={panelId} disabled={!active || !view || saving} aria-expanded={open}
-          className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Edit schedule</button>
+        <button type="button" popoverTarget={panelId} disabled={!active || !view || saving} aria-expanded={open} aria-label="Edit schedule"
+          className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Edit</button>
       </span>
     </div>
     {loadError && <div className="auto-update__load-error settings-item-panel">
