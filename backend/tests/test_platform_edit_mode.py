@@ -256,6 +256,97 @@ def test_a_participant_other_than_the_owner_cannot_turn_it_on(chat, db, run_auth
   assert platform_edit_mode.agent_may_change_mobius() is False
 
 
+@pytest.fixture
+def https(client, monkeypatch):
+  from app.routes.browser_access import _limiter
+  _limiter.reset()
+  monkeypatch.setattr(get_settings(), "frontend_origin", "https://shared.example")
+  client.base_url = "https://shared.example"
+  client.headers["Origin"] = "https://shared.example"
+  return client
+
+
+@pytest.mark.usefixtures("no_wake")
+def test_a_shared_browser_guest_cannot_answer_the_card_through_the_route(https, chat, db, run_auth):
+  from tests.test_browser_access_routes import invite
+
+  _off()
+  _ask(https, chat, run_auth)
+  inputs.publish_now(_sink(chat))
+  _grant, token, _secret = invite(https)
+  guest = {"Authorization": "Bearer " + token}
+
+  turn_on = inputs.answer(https, guest, chat.id, inputs.item("edit-mode", selected=[requests.EDIT_MODE_TURN_ON]))
+  not_now = inputs.answer(https, guest, chat.id, inputs.item("edit-mode", selected=[requests.EDIT_MODE_NOT_NOW]))
+
+  for response in (turn_on, not_now):
+    assert response.status_code == 409, response.text
+    assert "only the installation owner" in response.text
+  assert platform_edit_mode.agent_may_change_mobius() is False
+  assert inputs.request_row("edit-mode").status == "open"
+
+
+def _fail_the_answer_commit(monkeypatch):
+  """The answer's commit is dropped (a SQLite lock): the writer rolls back."""
+  import sys
+  from app import chat_writer
+
+  real = chat_writer._commit_or_rollback
+
+  def commit(db, *args, **kwargs):
+    if sys._getframe(1).f_code.co_name == "_append_pending":
+      db.rollback()
+      return False
+    return real(db, *args, **kwargs)
+
+  monkeypatch.setattr(chat_writer, "_commit_or_rollback", commit)
+
+
+@pytest.mark.usefixtures("no_wake")
+def test_turn_on_whose_answer_fails_to_save_leaves_the_switch_off(client, auth, chat, run_auth, monkeypatch):
+  _off()
+  _ask(client, chat, run_auth)
+  inputs.publish_now(_sink(chat))
+  _fail_the_answer_commit(monkeypatch)
+
+  response = inputs.answer(client, auth, chat.id, inputs.item("edit-mode", selected=[requests.EDIT_MODE_TURN_ON]))
+
+  assert response.status_code >= 500, response.text
+  assert platform_edit_mode.agent_may_change_mobius() is False
+  assert inputs.request_row("edit-mode").status == "open"
+
+
+@pytest.mark.usefixtures("no_wake")
+def test_a_saved_turn_on_whose_switch_write_fails_leaves_the_switch_off(client, auth, chat, run_auth, monkeypatch):
+  _off()
+  _ask(client, chat, run_auth)
+  inputs.publish_now(_sink(chat))
+
+  def unwritable(allowed):
+    raise OSError("read-only volume")
+
+  monkeypatch.setattr(platform_edit_mode, "set_agent_may_change_mobius", unwritable)
+  response = inputs.answer(client, auth, chat.id, inputs.item("edit-mode", selected=[requests.EDIT_MODE_TURN_ON]))
+
+  assert response.status_code in (200, 202), response.text
+  assert platform_edit_mode.agent_may_change_mobius() is False
+  assert inputs.request_row("edit-mode").status == "answered"
+
+
+def test_the_agent_revises_its_edit_mode_reason_with_update(client, chat, run_auth):
+  _off()
+  _ask(client, chat, run_auth)
+
+  response = inputs.edit(client, chat.id, run_auth, op="update", key="edit-mode",
+                         reason="keep collapsed folders after a reload")
+
+  assert response.status_code == 200, response.text
+  assert response.json()["result"] == "revised"
+  row = inputs.request_row("edit-mode")
+  assert row.spec_json["reason"] == "keep collapsed folders after a reload"
+  assert row.spec_json["context"].startswith("Needed to: keep collapsed folders after a reload\n")
+
+
 def test_a_turned_on_switch_withdraws_an_open_edit_mode_request_at_the_turn_end(client, chat, run_auth):
   _off()
   _ask(client, chat, run_auth)
@@ -359,6 +450,68 @@ def test_a_message_the_owner_did_not_type_allows_nothing(client, chat, db, run_a
   assert not platform_edit_mode.chat_may_change_mobius(db, chat.id)
 
 
+def _declined(db, chat_id: str, key: str = "declined") -> None:
+  """The owner picked Not now on an edit_mode card in this chat."""
+  requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None, key=key,
+                          spec={"kind": "edit_mode", "reason": REASON})
+  row = db.query(models.OwnerInputRequest).filter_by(chat_id=chat_id, key=key).one()
+  row.shown_revision = row.revision
+  db.commit()
+  requests.stage_owner_answers(db, db.get(models.Chat, chat_id), [
+    {"request_id": row.id, "revision": row.revision, "selected": [requests.EDIT_MODE_NOT_NOW]},
+  ], owner=True)
+  db.commit()
+
+
+def test_a_message_typed_before_the_owners_not_now_allows_nothing(client, auth, db):
+  _off()
+  chat_id = _new_chat(client, auth, "Sidebar")
+  agent = _typed_chat(db, chat_id, "typed-run")
+  _declined(db, chat_id)
+
+  response = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                         reason=REASON, owner_message={"chat_id": chat_id, "cid": "asked"})
+
+  assert response.status_code == 422, response.text
+  assert "Not now" in response.text
+  db.expire_all()
+  assert not platform_edit_mode.chat_may_change_mobius(db, chat_id)
+  assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat_id, key="owner-asked").count() == 0
+
+
+def test_a_message_typed_after_the_owners_not_now_still_allows_the_chat(client, auth, db):
+  _off()
+  chat_id = _new_chat(client, auth, "Sidebar")
+  _declined(db, chat_id)
+  agent = _typed_chat(db, chat_id, "typed-run")
+
+  response = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                         reason=REASON, owner_message={"chat_id": chat_id, "cid": "asked"})
+
+  assert response.status_code == 200, response.text
+  db.expire_all()
+  assert platform_edit_mode.chat_may_change_mobius(db, chat_id)
+
+
+def test_a_retried_owner_message_call_returns_the_record_it_made(client, auth, db):
+  _off()
+  chat_id = _new_chat(client, auth, "Sidebar")
+  agent = _typed_chat(db, chat_id, "typed-run")
+  cite = {"chat_id": chat_id, "cid": "asked"}
+
+  first = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                      reason=REASON, owner_message=cite)
+  again = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                      reason=REASON, owner_message=cite)
+
+  assert first.status_code == 200 and again.status_code == 200, again.text
+  assert again.json()["result"] == "allowed_by_owner_message"
+  with SessionLocal() as session:
+    assert session.query(models.OwnerInputRequest).filter_by(chat_id=chat_id).count() == 1
+  _cards, history = inputs.transcript(chat_id)
+  assert len([m for m in history if str(m.get("cid", "")).startswith("owner-message-approval:")]) == 1
+
+
 def test_an_answered_card_tap_never_grants_a_chat_after_the_switch_is_off_again(client, auth, chat, db, run_auth, no_wake):
   _off()
   _ask(client, chat, run_auth)
@@ -380,6 +533,21 @@ def test_each_turn_says_it_is_off_and_nothing_while_it_is_on(chat):
   context = platform_edit_mode.turn_context(chat.id)
   assert context.startswith("Changing Möbius itself is off on this Möbius")
   assert "owner_input kind edit_mode" in context and "owner_message" in context
+
+
+def test_a_helper_is_told_to_ask_its_parent_not_the_owner(client, auth, db):
+  _off()
+  parent = _new_chat(client, auth, "Parent")
+  helper = _new_chat(client, auth, "Helper")
+  _helper_of(db, parent, helper)
+  target = _platform("frontend", "src", "Sidebar.jsx")
+
+  assert platform_edit_mode.turn_context(helper) == platform_edit_mode.HELPER_TURN_CONTEXT
+  assert platform_edit_mode.platform_write_refusal(helper, target) == platform_edit_mode.HELPER_WRITE_REFUSAL
+  for said in (platform_edit_mode.HELPER_TURN_CONTEXT, platform_edit_mode.HELPER_WRITE_REFUSAL):
+    assert "ask_parent" in said and "owner_input" not in said
+  assert platform_edit_mode.turn_context(parent) == platform_edit_mode.TURN_CONTEXT
+  assert platform_edit_mode.platform_write_refusal(parent, target) == platform_edit_mode.WRITE_REFUSAL
 
 
 def test_the_guard_refuses_platform_writes_while_off_and_allows_them_while_on(chat):

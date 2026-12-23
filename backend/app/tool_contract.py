@@ -351,9 +351,9 @@ TOOL_DEFINITIONS = {
             "owner_credentials; values go only to that consumer, never to you "
             "(read secure-input). edit_mode: only a one-line reason, while a "
             "turn says changing Möbius itself is off; the platform asks Turn "
-            "on / Not now and Turn on saves the switch. With owner_message "
-            "instead, the owner's own typed message in this chat asked for "
-            "the change: it allows it in this chat only, with no card."
+            "on / Not now and Turn on saves the switch. When the owner's own "
+            "typed message in this chat asked for the change, add "
+            "owner_message too: it allows it in this chat only, with no card."
           ),
         },
         "key": {
@@ -481,15 +481,17 @@ TOOL_DEFINITIONS = {
         "reason": {
           "type": "string", "maxLength": 500,
           "description": (
-            "withdraw and resolve: why; for resolve, the evidence. edit_mode: "
-            "what the Möbius change is for, one line (at most 200 characters)."
+            "withdraw and resolve: why; for resolve, the evidence. edit_mode "
+            "add or update: what the Möbius change is for, one line (at most "
+            "200 characters)."
           ),
         },
         "owner_message": {
           "type": "object",
           "description": (
-            "edit_mode add only: the owner's own message in this chat that "
-            "asked for the Möbius change, by its chat_id and cid (or index)."
+            "edit_mode add only, with its reason: the owner's own message in "
+            "this chat that asked for the Möbius change, by its chat_id and "
+            "cid (or index). Citing the same message again returns its record."
           ),
           "properties": {
             "chat_id": {"type": "string"},
@@ -1147,5 +1149,5 @@ REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
   3: "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
-  4: "f0cdd161737faba799d2f27588a949921379e6616470ca1cd0384128a109ae4d",
+  4: "2c27f142a53a90ccc70b9e751c3c9cbd47d5e6c8d7ccb433d3b68d0e2f4f6af8",
 }

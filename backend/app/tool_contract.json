@@ -1,6 +1,6 @@
 {
  "revision": 4,
- "digest": "f0cdd161737faba799d2f27588a949921379e6616470ca1cd0384128a109ae4d",
+ "digest": "2c27f142a53a90ccc70b9e751c3c9cbd47d5e6c8d7ccb433d3b68d0e2f4f6af8",
  "tools": [
   {
    "name": "spawn_agent",
@@ -171,7 +171,7 @@
        "secret",
        "edit_mode"
       ],
-      "description": "add only; default question. approval: prompt, 2-3 options including a decline or defer choice, and work_key. restart: no other fields; the platform derives the exact restart when it is shown and runs it only when the owner presses Restart now, so never restart yourself (read platform-maintenance). secret: title, fields and a prepared consumer command and cwd, or preset owner_credentials; values go only to that consumer, never to you (read secure-input). edit_mode: only a one-line reason, while a turn says changing Möbius itself is off; the platform asks Turn on / Not now and Turn on saves the switch. With owner_message instead, the owner's own typed message in this chat asked for the change: it allows it in this chat only, with no card."
+      "description": "add only; default question. approval: prompt, 2-3 options including a decline or defer choice, and work_key. restart: no other fields; the platform derives the exact restart when it is shown and runs it only when the owner presses Restart now, so never restart yourself (read platform-maintenance). secret: title, fields and a prepared consumer command and cwd, or preset owner_credentials; values go only to that consumer, never to you (read secure-input). edit_mode: only a one-line reason, while a turn says changing Möbius itself is off; the platform asks Turn on / Not now and Turn on saves the switch. When the owner's own typed message in this chat asked for the change, add owner_message too: it allows it in this chat only, with no card."
      },
      "key": {
       "type": "string",
@@ -331,11 +331,11 @@
      "reason": {
       "type": "string",
       "maxLength": 500,
-      "description": "withdraw and resolve: why; for resolve, the evidence. edit_mode: what the Möbius change is for, one line (at most 200 characters)."
+      "description": "withdraw and resolve: why; for resolve, the evidence. edit_mode add or update: what the Möbius change is for, one line (at most 200 characters)."
      },
      "owner_message": {
       "type": "object",
-      "description": "edit_mode add only: the owner's own message in this chat that asked for the Möbius change, by its chat_id and cid (or index).",
+      "description": "edit_mode add only, with its reason: the owner's own message in this chat that asked for the Möbius change, by its chat_id and cid (or index). Citing the same message again returns its record.",
       "properties": {
        "chat_id": {
         "type": "string"

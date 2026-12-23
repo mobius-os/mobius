@@ -39,21 +39,31 @@ _KEY = "agent_may_change_mobius"
 _MAX_LINEAGE = 16
 
 # One wording for the turn context and the tool refusal, so the agent learns
-# the same way to ask from either.
+# the same way to ask from either. A helper has no owner_input: it asks the
+# chat that started it, whose permission it then follows.
 HOW_TO_ASK = (
   "If the task needs it, ask with owner_input kind edit_mode and a one-line "
   "reason; if the owner's own message in this chat asked for this change, "
-  "record edit_mode citing that message (owner_message) instead. Otherwise do "
-  "the task without changing Möbius."
+  "add owner_message citing it to that call, which records it without asking. "
+  "Otherwise do the task without changing Möbius."
 )
-TURN_CONTEXT = (
+HOW_TO_ASK_PARENT = (
+  "If the task needs it, ask your parent with ask_parent; only the owner can "
+  "allow it, through the chat that started you. Otherwise do the task without "
+  "changing Möbius."
+)
+_OFF = (
   "Changing Möbius itself is off on this Möbius: do not edit /data/platform "
-  f"(its code, constitution and shipped skills). {HOW_TO_ASK}"
+  "(its code, constitution and shipped skills)."
 )
-WRITE_REFUSAL = (
+_NOT_WRITTEN = (
   "Changing Möbius itself is off on this Möbius, so files under "
-  f"/data/platform are not written here. {HOW_TO_ASK}"
+  "/data/platform are not written here."
 )
+TURN_CONTEXT = f"{_OFF} {HOW_TO_ASK}"
+WRITE_REFUSAL = f"{_NOT_WRITTEN} {HOW_TO_ASK}"
+HELPER_TURN_CONTEXT = f"{_OFF} {HOW_TO_ASK_PARENT}"
+HELPER_WRITE_REFUSAL = f"{_NOT_WRITTEN} {HOW_TO_ASK_PARENT}"
 
 
 def state_path() -> Path:
@@ -86,6 +96,16 @@ def set_agent_may_change_mobius(allowed: bool) -> None:
   atomic_write(state_path(), json.dumps({_KEY: allowed}, indent=2), mode=0o600)
 
 
+def turn_on_by_owner_answer() -> None:
+  """The owner's Turn on on an edit mode card, saved after its answer has
+  committed, so an answer that fails to save turns nothing on. A failed
+  write leaves the switch off: the agent is told so and asks again."""
+  try:
+    set_agent_may_change_mobius(True)
+  except OSError as exc:
+    log.warning("Could not save the owner's Turn on: %s", exc)
+
+
 def mark_new_install() -> None:
   """A new install starts with the switch off. Called once the first owner
   exists; a failed write leaves the switch on (as for an existing instance)
@@ -115,8 +135,8 @@ def _chat_lineage(db: Session, chat_id: str) -> list[str]:
 
 
 def _is_update_resolver(lineage: list[str]) -> bool:
-  """Whether the chat merging an update or a restore (bound by the updater's
-  conflict record) is in this lineage."""
+  """Whether the chat merging an update (bound by the updater's conflict
+  record) is in this lineage."""
   from app.platform_update import _read_conflict_flag
 
   try:
@@ -129,14 +149,17 @@ def _is_update_resolver(lineage: list[str]) -> bool:
 def chat_may_change_mobius(db: Session, chat_id: str) -> bool:
   """Whether this chat may change Möbius while the switch is off.
 
-  Yes for the chat an update or restore bound to merge its changes, and for
-  a chat whose owner asked for a Möbius change in their own message there
-  (an ``edit_mode`` request settled by that message). A helper follows the
-  chat that started it.
+  Yes for the chat an update bound to merge its changes, and for a chat
+  whose owner asked for a Möbius change in their own message there (an
+  ``edit_mode`` request settled by that message). A helper follows the chat
+  that started it.
   """
+  return _lineage_may_change(db, _chat_lineage(db, chat_id))
+
+
+def _lineage_may_change(db: Session, lineage: list[str]) -> bool:
   from app import models, owner_input_requests as requests
 
-  lineage = _chat_lineage(db, chat_id)
   if _is_update_resolver(lineage):
     return True
   rows = db.query(models.OwnerInputRequest).filter(
@@ -147,20 +170,26 @@ def chat_may_change_mobius(db: Session, chat_id: str) -> bool:
   return any(requests.request_kind(row) == requests.EDIT_MODE for row in rows)
 
 
-def _chat_allowed(chat_id: str) -> bool:
+def _how_chat_asks(chat_id: str) -> str | None:
+  """None when this chat may change Möbius while the switch is off, else how
+  it asks: a top-level chat asks the owner, a helper its parent."""
   from app.database import SessionLocal
 
   with SessionLocal() as db:
-    return chat_may_change_mobius(db, chat_id)
+    lineage = _chat_lineage(db, chat_id)
+    if _lineage_may_change(db, lineage):
+      return None
+  return HOW_TO_ASK_PARENT if len(lineage) > 1 else HOW_TO_ASK
 
 
 def turn_context(chat_id: str) -> str:
   """The line each turn starts with while the switch is off for this chat,
   else "". Read per turn, never put in the chat's frozen prompt, so a flip
   applies from the next turn."""
-  if not chat_id or agent_may_change_mobius() or _chat_allowed(chat_id):
+  if not chat_id or agent_may_change_mobius():
     return ""
-  return TURN_CONTEXT
+  how = _how_chat_asks(chat_id)
+  return "" if how is None else f"{_OFF} {how}"
 
 
 def _in_platform_tree(file_path: str, cwd: str | None) -> bool:
@@ -179,6 +208,5 @@ def platform_write_refusal(chat_id: str, file_path: object, cwd: str | None = No
     return None
   if not _in_platform_tree(file_path, cwd) or agent_may_change_mobius():
     return None
-  if chat_id and _chat_allowed(chat_id):
-    return None
-  return WRITE_REFUSAL
+  how = _how_chat_asks(chat_id) if chat_id else HOW_TO_ASK
+  return None if how is None else f"{_NOT_WRITTEN} {how}"

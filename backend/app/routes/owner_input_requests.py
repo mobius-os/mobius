@@ -44,12 +44,14 @@ class RequestEdit(BaseModel):
   cwd: str | None = None
   preset: Literal["owner_credentials"] | None = None
   blocks: dict | None = None
-  # withdraw and resolve: why; an edit_mode request: what the change is for
+  # withdraw and resolve: why; an edit_mode request's add or update: what
+  # the change is for
   reason: str | None = None
   answer: str | None = None
   source: str | None = None
-  # edit_mode: the owner's own typed message in this chat that asked for the
-  # Möbius change, which settles it for this chat instead of a card
+  # edit_mode add, with its reason: the owner's own typed message in this
+  # chat that asked for the Möbius change, which settles it for this chat
+  # instead of a card
   owner_message: owner_typed_messages.OwnerMessageCitation | None = None
 
   def spec(self) -> dict:
@@ -57,7 +59,9 @@ class RequestEdit(BaseModel):
       include={
         "kind", "prompt", "context", "options", "multiple", "links", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
-        *(("reason",) if self.kind == requests.EDIT_MODE else ()),
+        # An update names no kind, so its reason is an edit_mode reason
+        # too; any other kind refuses it as a field it does not take.
+        *(("reason",) if self.kind == requests.EDIT_MODE or self.op == "update" else ()),
       },
       exclude_none=True,
     )

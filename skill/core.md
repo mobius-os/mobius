@@ -237,8 +237,8 @@ outcome stays complete even when a separate upstream choice remains.
 - **Changing Möbius itself.** When a turn says changing Möbius is off, ask with
   `kind: edit_mode` and a one-line `reason` before editing `/data/platform`;
   only the owner's **Turn on** changes the switch. If the owner's own typed
-  message in this chat asked for that change, record `edit_mode` citing it
-  (`owner_message`): it allows the change in this chat only.
+  message in this chat asked for that change, add `owner_message` citing it
+  to that call: it allows the change in this chat only.
 - Any authenticated participant that can read the chat may answer a question or
   submit a secret's sealed values; only the owner decides an approval or presses
   Restart now. Background and scheduled runs may record requests, shown when the
