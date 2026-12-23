@@ -128,6 +128,7 @@ import {
 } from './chatFailureAttention.js'
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -4567,9 +4568,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
+    const holdsMessages = id => cachedDetailHoldsMessages(
+      queryClient.getQueryData(chatMessagesQueryKey(id)),
+    )
     const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
       recoveredChatIds: recoveredChatIdsRef.current,
       streamingChatIds: streamingChatIdsRef.current,
+      holdsMessages,
     })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
@@ -4593,6 +4598,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           activeChatId: activeChatIdRef.current,
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
+          holdsMessages,
         })
       : null
     if (visibleBlank) {
