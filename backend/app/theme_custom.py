@@ -15,7 +15,8 @@ from pathlib import Path
 
 from app.storage_io import atomic_write
 
-# Accents offered in Settings: each is the accent of a theme Möbius already has.
+# Accents offered in Settings: the accents of themes Möbius already has, and a
+# neutral gray for an interface without colour.
 ACCENTS = {
   "#8b6cf7": "Möbius",
   "#0091ff": "Blue",
@@ -23,6 +24,7 @@ ACCENTS = {
   "#46a758": "Green",
   "#cba6f7": "Lavender",
   "#ebbcba": "Rose",
+  "#8e8e93": "Gray",
 }
 
 # Corner steps for the token surfaces (menus, dialogs, phone sheets, tracks).
@@ -177,6 +179,19 @@ def _root_values(owner_css: str, mode: str) -> tuple[dict[str, str], set[str]]:
         if name not in ranked or key > ranked[name][0]:
           ranked[name] = (key, theme._IMPORTANT_RE.sub("", value).strip(theme._CSS_WS))
   return {name: value for name, (_key, value) in ranked.items()}, theme._custom_names(nodes)
+
+
+def theme_accent(owner_css: str, mode: str) -> str | None:
+  """The accent the theme shows when no accent is chosen, as hex, or None when
+  the theme writes it in a form or place this cannot read."""
+  from app import theme
+
+  own = _root_values(owner_css, mode)[0].get("--accent")
+  if own is None:
+    written = theme._GENERATED_BLOCK_RE.sub(" ", owner_css)
+    return None if re.search(r"--accent\s*:", written) else next(iter(ACCENTS))
+  rgb = theme._parse_css_rgb(own)
+  return theme._to_hex(rgb) if rgb else None
 
 
 def css_for(values: dict, owner_css: str, mode: str) -> str:

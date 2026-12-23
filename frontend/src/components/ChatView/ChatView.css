@@ -3285,12 +3285,14 @@
   border-width: 5px;
   padding: 0;
   background-clip: padding-box;
-  background-color: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  /* The accent's fill role, as the notification count uses: a touch deeper than
+     the accent, so the glyph stays readable on every accent colour. */
+  background-color: var(--accent-fill, var(--accent)); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
-  background-color: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
+  background-color: var(--accent-fill-hover, var(--accent-hover)); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
@@ -3343,10 +3345,10 @@
    advances the queue into the turn rather than interrupting it. Same 40×40
    pill geometry as Send/Stop so the slot doesn't reflow on swap. */
 .chat__steer {
-  background: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  background: var(--accent-fill, var(--accent)); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
-.chat__steer:hover { background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */ }
+.chat__steer:hover { background: var(--accent-fill-hover, var(--accent-hover)); /* CONTRACT: vivid opaque accent on hover */ }
 
 /* Pending-question nudge — shown in the floating stack when an unanswered
    AskUserQuestion card sits outside the viewport, so the frozen turn
