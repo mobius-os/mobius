@@ -1039,6 +1039,7 @@ def store_listing_review(
     listing = {
       "tagline": results["tagline"],
       "description": results["description"],
+      "category": results["category"],
       "icon": results["icon"],
       "hero": {"path": hero} if hero else None,
       "screenshots": results["screenshots"],

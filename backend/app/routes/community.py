@@ -407,6 +407,29 @@ async def _payments_refusal(
   )
 
 
+async def _category_refusal(category: str) -> CommunityPublicationError | None:
+  """Why the Store will not take this category, or None.
+
+  Asked before the source goes to GitHub for the same reason as payments. The
+  Store sends its categories with every list of apps; without them the Host
+  still decides.
+  """
+  try:
+    answer, _, _ = await community_broker.request(
+      "GET", f"{COMMUNITY_PREFIX}/apps", params={"limit": 1},
+    )
+  except CommunityBrokerError:
+    return None
+  rows = answer.get("categories") if isinstance(answer, dict) else None
+  known = [row["id"] for row in rows or []]
+  if not known or category in known:
+    return None
+  return CommunityPublicationError(
+    f"The Store has no category “{category}”. Choose one of: {', '.join(known)}.",
+    "listing_incomplete",
+  )
+
+
 def _publication_journal(
   *,
   local_app_id: str,
@@ -660,16 +683,16 @@ async def publish_local_app_to_github(
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
     listed = await _listed_in_store(app, files)
-    await asyncio.to_thread(public_store_listing, files, listed=listed)
+    listing = await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
 
-  async def require_payments_allowed() -> None:
+  async def require_store_accepts() -> None:
     # Asked right before the first GitHub write: an earlier answer may no longer
     # hold, and nothing takes the source back once it is public.
-    refusal = await _payments_refusal(files)
+    refusal = await _category_refusal(listing["category"]) or await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
         refusal.status_code, {"code": refusal.code, "message": refusal.detail},
@@ -721,7 +744,7 @@ async def publish_local_app_to_github(
         repository_name=body.repository_name,
         accepted_commit=accepted_commit,
         files=files,
-        before_first_write=require_payments_allowed,
+        before_first_write=require_store_accepts,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,
