@@ -246,117 +246,129 @@ function withRecoveryEvents(row, events) {
   return combined
 }
 
-/** Combine recovery on the positioned timeline before ordinary activity folds
- * into tool stretches. Only a helper already running at the park and ended by
- * a restart before the chat resumed belongs to that episode. Real intervening
- * activity stays a boundary; neither stored rows nor activity are rewritten. */
-export function combineRecoveryHistory(timeline) {
+// Each settled pause row and the visible row that resumed it.
+function eachRecoveryPair(messages, visit) {
+  let previousIndex = -1
+  for (let index = 0; index < messages.length; index += 1) {
+    const row = messages[index]
+    if (row?.hidden) continue
+    const pause = messages[previousIndex]?.blocks?.at(-1)
+    if (resumesPreviousRow(row) && pause?.type === PAUSE_RECORD_BLOCK) visit(previousIndex, index, pause)
+    previousIndex = index
+  }
+}
+
+// Helpers a restart interrupted, keyed by the resumed row whose card they
+// join: running at the park, ended by that restart before the chat resumed,
+// and drawn between the pause and the resume. A drain parks every live run at
+// once, so a helper may end a moment before its parent's recorded park.
+function restartHelpers({ messages, slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE }) {
+  const found = new Map()
+  eachRecoveryPair(messages, (previousIndex, index, pause) => {
+    const previous = messages[previousIndex]
+    const row = messages[index]
+    if (pause.source?.pause?.kind !== 'restart' || row.continuation_reason !== 'restart') return
+    const pauseIndex = pause.raw_index ?? previous.blocks.length - 1
+    const eligible = (note, onPause) => note.type === 'helper_result' && note.status === 'interrupted'
+      && parseApiTimestamp(note.started_at) <= previous.restart_paused_ts
+      && parseApiTimestamp(note.restart_interrupted_at) <= row.ts
+      && (!onPause || note.display_position?.block_index >= pauseIndex)
+    const notes = new Set()
+    for (let boundary = previousIndex; boundary <= index; boundary += 1) {
+      const id = messages[boundary]?.id
+      if (boundary < index && id != null) {
+        for (const note of positions.get(id) || []) if (eligible(note, boundary === previousIndex)) notes.add(note)
+      }
+      if (boundary > previousIndex) {
+        for (const note of slots.get(boundary) || []) if (eligible(note, false)) notes.add(note)
+      }
+    }
+    if (notes.size) found.set(index, notes)
+  })
+  return found
+}
+
+function withoutNotes(timeline, drop) {
+  if (!drop.size) return timeline
+  const strip = (map = EMPTY_TIMELINE) => {
+    let result = map
+    for (const [key, notes] of map) {
+      const kept = notes.filter(note => !drop.has(note))
+      if (kept.length === notes.length) continue
+      if (result === map) result = new Map(map)
+      if (kept.length) result.set(key, kept)
+      else result.delete(key)
+    }
+    return result
+  }
+  return { ...timeline, slots: strip(timeline.slots), positions: strip(timeline.positions) }
+}
+
+// Fold each settled pause into the notice of the row that resumed it, on the
+// timeline after ordinary folding. A peer note or helper result still drawn
+// between them (in a slot, after the pause on its row, or on a hidden carrier)
+// is a boundary like prose, questions and Goal/Wait outcomes. `helpers` were
+// lifted out beforehand and join the card; `joined` reports whose did.
+function combineFolded(timeline, helpers, joined) {
   const { messages, slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE } = timeline
   let result = messages
-  let remainingSlots = slots
-  let remainingPositions = positions
-  let previousIndex = -1
   const write = (index, row) => {
     if (result === messages) result = [...messages]
     result[index] = row
   }
-  for (let index = 0; index < messages.length; index += 1) {
-    const row = messages[index]
-    if (row?.hidden) continue
+  eachRecoveryPair(messages, (previousIndex, index, pause) => {
     const previous = result[previousIndex]
-    const pause = previous?.blocks?.at(-1)
-    if (resumesPreviousRow(row) && pause?.type === PAUSE_RECORD_BLOCK) {
-      const remaining = previous.blocks.slice(0, -1)
-      const restart = pause.source?.pause?.kind === 'restart'
-      // A restart park keeps its own time: the resumed run moves run_ended_ts.
-      const restartPausedAt = restart ? previous.restart_paused_ts : undefined
-      const pausedAt = restartPausedAt ?? previous.run_ended_ts
-      const pauseIndex = pause.raw_index ?? remaining.length
-      const interruptions = []
-      const slotKeys = []
-      const positionKeys = []
-      // Only a helper running at the park and ended by that restart before
-      // the resume folds; anything else drawn in between is a boundary. A
-      // drain parks every live run at once, so a helper may end a moment
-      // before its parent's recorded park.
-      const foldable = (note, positionedOnPause) => {
-        const ts = parseApiTimestamp(note.restart_interrupted_at)
-        const startedAt = parseApiTimestamp(note.started_at)
-        return restart && row.continuation_reason === 'restart'
-          && note.type === 'helper_result' && note.status === 'interrupted'
-          && startedAt <= restartPausedAt && ts <= row.ts
-          && (!positionedOnPause || note.display_position?.block_index >= pauseIndex)
-      }
-      const canFold = (notes, positionedOnPause) => {
-        if (!notes.every(note => foldable(note, positionedOnPause))) return false
-        for (const note of notes) {
-          interruptions.push({ type: 'helper', source: note, ts: parseApiTimestamp(note.restart_interrupted_at) })
-        }
-        return true
-      }
-      // A resumed row that paused again folds only when its own resume is
-      // already recorded; otherwise its notice would disappear.
-      const folds = onlyLifecycle(previous, remaining)
-        && (!previous.continuation_reason || !!previous.recovery_events)
-      let blocked = false
-      for (let boundary = previousIndex; boundary <= index; boundary += 1) {
-        const id = messages[boundary]?.id
-        let notes = boundary < index && id != null ? positions.get(id) : null
-        const slot = boundary > previousIndex ? slots.get(boundary) : null
-        if (notes?.length) {
-          let kept = []
-          // Activity drawn before the pause on a row that stays visible keeps
-          // its place there; only what follows the pause is between it and
-          // the resume. A hidden row keeps nothing, so all of it must fold.
-          if (boundary === previousIndex && !folds) {
-            kept = notes.filter(note => note.display_position?.block_index < pauseIndex)
-            notes = notes.filter(note => !(note.display_position?.block_index < pauseIndex))
-          }
-          if (notes.length) {
-            if (!canFold(notes, boundary === previousIndex)) { blocked = true; break }
-            positionKeys.push([id, kept])
-          }
-        }
-        if (slot?.length) {
-          if (!canFold(slot, false)) { blocked = true; break }
-          slotKeys.push(boundary)
-        }
-      }
-      if (!blocked && (folds || remaining.length)) {
-        if (slotKeys.length && remainingSlots === slots) remainingSlots = new Map(slots)
-        if (positionKeys.length && remainingPositions === positions) remainingPositions = new Map(positions)
-        for (const key of slotKeys) remainingSlots.delete(key)
-        for (const [key, kept] of positionKeys) {
-          if (kept.length) remainingPositions.set(key, kept)
-          else remainingPositions.delete(key)
-        }
-        write(previousIndex, folds
-          ? { ...previous, blocks: [], hidden: true, recovery_folded: true }
-          : { ...previous, blocks: remaining })
-        write(index, withRecoveryEvents(row, [
-          ...(folds ? previous.recovery_events || [] : []),
-          { type: 'pause', source: pause.source, ts: pausedAt },
-          ...interruptions.sort((a, b) => a.ts - b.ts),
-          { type: 'resume', reason: row.continuation_reason, ts: row.ts },
-        ]))
-      }
+    const row = messages[index]
+    const remaining = previous.blocks.slice(0, -1)
+    // A restart park keeps its own time: the resumed run moves run_ended_ts.
+    const pausedAt = (pause.source?.pause?.kind === 'restart' ? previous.restart_paused_ts : undefined)
+      ?? previous.run_ended_ts
+    // A resumed row that paused again folds only when its own resume is
+    // already recorded; otherwise its notice would disappear.
+    const folds = onlyLifecycle(previous, remaining)
+      && (!previous.continuation_reason || !!previous.recovery_events)
+    if (!folds && !remaining.length) return
+    // Activity drawn before the pause on a row that stays visible keeps its
+    // place there; a hidden row keeps nothing, so any of it is a boundary.
+    const pauseIndex = pause.raw_index ?? remaining.length
+    const onPause = previous.id != null ? positions.get(previous.id) || [] : []
+    if (onPause.some(note => folds || !(note.display_position?.block_index < pauseIndex))) return
+    for (let boundary = previousIndex + 1; boundary <= index; boundary += 1) {
+      if (slots.get(boundary)?.length) return
+      const id = messages[boundary]?.id
+      if (boundary < index && id != null && positions.get(id)?.length) return
     }
-    previousIndex = index
-  }
-  return result === messages ? timeline
-    : { ...timeline, messages: result, slots: remainingSlots, positions: remainingPositions }
+    const interruptions = [...(helpers.get(index) || [])]
+      .map(note => ({ type: 'helper', source: note, ts: parseApiTimestamp(note.restart_interrupted_at) }))
+      .sort((a, b) => a.ts - b.ts)
+    if (interruptions.length) joined.add(index)
+    write(previousIndex, folds ? { ...previous, blocks: [], hidden: true } : { ...previous, blocks: remaining })
+    write(index, withRecoveryEvents(row, [
+      ...(folds ? previous.recovery_events || [] : []),
+      { type: 'pause', source: pause.source, ts: pausedAt },
+      ...interruptions,
+      { type: 'resume', reason: row.continuation_reason, ts: row.ts },
+    ]))
+  })
+  return result === messages ? timeline : { ...timeline, messages: result }
 }
 
-/** Run ordinary activity folding beside a combined recovery timeline. Folding
- * looks past hidden rows for an adjoining tool stretch, but a pause row folded
- * into a resume notice still marks where the pause happened: mail from before
- * it must not jump into the resumed reply. Show the fold that row as an empty
- * boundary, then hide it again. */
-export function foldBesideRecovery(recovery, fold) {
-  const { messages } = recovery
-  if (!messages.some(row => row?.recovery_folded)) return fold(messages)
-  const folded = fold(messages.map(row => (row?.recovery_folded ? { ...row, hidden: false } : row)))
-  return { ...folded, messages: folded.messages.map((row, index) => (messages[index]?.recovery_folded ? messages[index] : row)) }
+/** Group recovery history for display around `fold`, the ordinary activity
+ * folding into tool stretches. Helpers a restart interrupted are lifted out
+ * first so they join the restart card instead of a tool stretch; everything
+ * else folds exactly as it would without grouping, and only then does a pause
+ * join its resume where nothing is left between them. If a pause cannot join,
+ * its helpers go back and fold like any other activity. Neither stored rows
+ * nor activity are rewritten. */
+export function combineRecoveryHistory(timeline, fold = projected => projected) {
+  let helpers = restartHelpers(timeline)
+  for (;;) {
+    const joined = new Set()
+    const drop = new Set([...helpers.values()].flatMap(notes => [...notes]))
+    const combined = combineFolded(fold(withoutNotes(timeline, drop)), helpers, joined)
+    if (joined.size === helpers.size) return combined
+    helpers = new Map([...helpers].filter(([index]) => joined.has(index)))
+  }
 }
 
 /** A visible transcript row authored by the owner, excluding product events

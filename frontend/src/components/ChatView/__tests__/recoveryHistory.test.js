@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { combineRecoveryHistory, supersedeResumedPauseBlocks } from '../chatRuntimeState.js'
+import { foldPeerActivity } from '../peerTimeline.js'
 
 const pause = (kind = 'usage_limit', extra = {}) => ({ role: 'assistant', blocks: [
   { type: 'error', resumable: true, pause: { kind }, ...extra },
@@ -193,4 +194,67 @@ test('activity drawn before the pause on a kept row stays there and never blocks
   const combined = project([bare, resume('restart')], { positions })
   assert.equal(combined.messages[1].recovery_events, undefined)
   assert.equal(combined.positions, positions)
+})
+
+// Recovery grouping around the ordinary fold, as the peer timeline applies it.
+const foldInto = (rows, timeline = {}) => combineRecoveryHistory(
+  { ...timeline, messages: supersedeResumedPauseBlocks(rows) },
+  projected => foldPeerActivity(projected.messages, projected, 'chat'),
+)
+const toolResume = () => ({
+  ...resume('restart'), id: 'resumed', blocks: [{ type: 'tool', tool: 'Bash', tool_use_id: 'tool-1' }],
+})
+const peer = { id: 'peer-note', type: 'peer_message', body: 'Unrelated' }
+
+test('a peer note before a resumed tool stretch folds into it and the pause still joins the header', () => {
+  const combined = foldInto([restartPaused, toolResume()], { slots: new Map([[1, [peer]]]) })
+  assert.equal(combined.messages[0].hidden, true)
+  assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type), ['pause', 'resume'])
+  assert.equal(combined.messages[1].blocks[0].tool, 'PeerMessage')
+  assert.equal(combined.slots.size, 0)
+})
+
+test('a peer note before a pause-only row keeps its slot ahead of the recovery notice', () => {
+  const earlier = { role: 'assistant', id: 'earlier', blocks: [{ type: 'text', content: 'Working' }] }
+  const combined = foldInto([earlier, restartPaused, toolResume()], { slots: new Map([[1, [peer]]]) })
+  assert.equal(combined.messages[1].hidden, true)
+  assert.deepEqual(combined.messages[2].recovery_events.map(e => e.type), ['pause', 'resume'])
+  assert.ok(!combined.messages[2].blocks.some(block => block.tool === 'PeerMessage'))
+  assert.deepEqual([...combined.slots], [[1, [peer]]])
+})
+
+test('an interrupted helper joins the restart card while a peer note beside it folds as before', () => {
+  const combined = foldInto([restartPaused, toolResume()], { slots: new Map([[1, [peer, interrupted]]]) })
+  assert.equal(combined.messages[0].hidden, true)
+  assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type), ['pause', 'helper', 'resume'])
+  assert.deepEqual(combined.messages[1].blocks.map(block => block.tool || block.type), ['PeerMessage', 'Bash'])
+  assert.equal(combined.slots.size, 0)
+})
+
+test('a helper whose pause cannot join its resume folds like any other activity', () => {
+  // An unrelated note drawn after the pause keeps the pause card in place.
+  const after = { ...peer, display_position: { assistant_message_id: 'paused', block_index: 4 } }
+  const rows = [restartPaused, toolResume()]
+  const positioned = foldInto(rows, { positions: new Map([['paused', [interrupted, after]]]) })
+  assert.equal(positioned.messages[1].recovery_events, undefined)
+  assert.deepEqual(positioned.positions.get('paused'), [interrupted, after], 'the helper stays where it was drawn')
+  const slotted = foldInto(rows, {
+    positions: new Map([['paused', [after]]]), slots: new Map([[1, [interrupted]]]),
+  })
+  assert.equal(slotted.messages[1].recovery_events, undefined)
+  assert.equal(slotted.messages[1].blocks[0], interrupted, 'it leads the tool stretch as it did before grouping')
+  assert.equal(slotted.slots.size, 0)
+})
+
+test('a helper parked at startup joins the card by its original park, not the later sweep', () => {
+  // The parent drained cleanly at 100 and resumed at 200; the helper was
+  // parked at startup (observed at 120) and only marked interrupted at 250.
+  const rows = [restartPaused, resume('restart')]
+  const swept = { ...interrupted, restart_interrupted_at: new Date(250).toISOString() }
+  assert.equal(project(rows, { positions: new Map([['paused', [swept]]]) }).messages[1].recovery_events, undefined)
+  const parked = { ...interrupted, restart_interrupted_at: new Date(120).toISOString() }
+  const combined = project(rows, { positions: new Map([['paused', [parked]]]) })
+  assert.deepEqual(combined.messages[1].recovery_events.map(e => [e.type, e.ts]), [
+    ['pause', 100], ['helper', 120], ['resume', 200],
+  ])
 })

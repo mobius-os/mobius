@@ -13,7 +13,7 @@ import {
 } from './chatActivityQueries.js'
 import { groupTimelineRows } from './timelineRowGrouping.js'
 import { activityEventsFromPages, peerRecordTool, peerTime, foldPeerActivity } from './peerTimeline.js'
-import { combineRecoveryHistory, foldBesideRecovery } from './chatRuntimeState.js'
+import { combineRecoveryHistory } from './chatRuntimeState.js'
 
 const EMPTY_TIMELINE_MAP = new Map()
 
@@ -36,10 +36,10 @@ export function usePeerTimeline(chatId, messages, enabled, activeTools) {
   }, [enabled, hasNextPage, isFetching, isError, oldestLoaded, windowStart, fetchNextPage])
   return useMemo(
     () => {
-      const recovery = combineRecoveryHistory({
-        ...projectChatActivity(messages, events, chatId, activeTools), messages,
-      })
-      const timeline = foldBesideRecovery(recovery, rows => foldPeerActivity(rows, recovery, chatId))
+      const timeline = combineRecoveryHistory(
+        { ...projectChatActivity(messages, events, chatId, activeTools), messages },
+        projected => foldPeerActivity(projected.messages, projected, chatId),
+      )
       return {
         ...timeline,
         tools: timeline.tools.size ? timeline.tools : EMPTY_TIMELINE_MAP,
