@@ -59,13 +59,16 @@ function mountTray(props) {
 beforeEach(() => { dialogEvents.length = 0 })
 afterEach(unmountAll)
 
-test('an open helper conversation stays open when a second helper folds the list into its summary', () => {
+test('one helper expands first and its preview stays open when a second joins', () => {
   const view = mountTray({ helpers: [helper(0)] })
+  assert.ok(!helperButton(view.container, 0))
+  click(summaryButton(view.container))
+  assert.deepEqual(dialogEvents, [])
   click(helperButton(view.container, 0))
   assert.equal(dialogs(view.container).length, 1)
 
   view.rerender({ helpers: [0, 1].map(i => helper(i)) })
-  assert.ok(view.container.querySelector('.chat__handoff-summary'), 'a second helper folds the rows into one summary line')
+  assert.ok(helperButton(view.container, 1))
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-0')
   assert.deepEqual(dialogEvents, ['open del-0'], 'the same dialog stayed mounted')
   view.unmount()
@@ -85,13 +88,13 @@ test('an open helper conversation stays open while its helper moves from Working
   view.unmount()
 })
 
-test('an open helper conversation stays open when another helper leaves and the summary unfolds', () => {
+test('an open helper conversation stays open when another helper leaves the list', () => {
   const view = mountTray({ helpers: [0, 1].map(i => helper(i)) })
   click(summaryButton(view.container))
   click(helperButton(view.container, 1))
 
   view.rerender({ helpers: [helper(1)] })
-  assert.equal(view.container.querySelector('.chat__handoff-summary'), null)
+  assert.equal(summaryButton(view.container).getAttribute('aria-expanded'), 'true')
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-1')
   assert.deepEqual(dialogEvents, ['open del-1'])
   view.unmount()
@@ -111,6 +114,8 @@ test('a departing helper keeps its preview until the reader closes it, and retur
   assert.equal(dialogs(view.container).length, 0)
   view.rerender({ helpers: [helper(1)] })
   assert.equal(dialogs(view.container).length, 0)
+  assert.equal(summaryButton(view.container).getAttribute('aria-expanded'), 'false')
+  click(summaryButton(view.container))
   click(helperButton(view.container, 1))
   assert.equal(dialogs(view.container).length, 1, 'explicitly reopening still works')
   view.rerender({ chatId: 'different-parent' })
@@ -123,13 +128,13 @@ const waitToggle = container => container.querySelectorAll('button')
   .find(button => button.getAttribute('aria-label')?.includes('waiting details: Waiting · Preview responds'))
 const button = (container, text) => container.querySelectorAll('button').find(node => node.textContent === text)
 
-test('an expanded wait keeps its revealed command when helpers fold the list and it changes group', () => {
-  const view = mountTray({ helpers: [helper(0)], waits: [commandWait] })
+test('an expanded wait keeps its revealed command when the first helper folds the list and it changes group', () => {
+  const view = mountTray({ helpers: [], waits: [commandWait] })
   click(waitToggle(view.container))
   click(button(view.container, 'Show'))
   assert.ok(view.container.querySelector('.chat__wait-command-text'))
 
-  view.rerender({ helpers: [0, 1, 2].map(i => helper(i)) })
+  view.rerender({ helpers: [helper(0)] })
   click(summaryButton(view.container))
   assert.ok(view.container.querySelector('.chat__wait-command-text'), 'folding into the summary keeps the command shown')
 
@@ -142,7 +147,7 @@ test('an expanded wait keeps its revealed command when helpers fold the list and
 test('a wait being stopped stays stopping, and a refused stop keeps its reason, across regrouping', async () => {
   let settle
   const onCancel = () => new Promise(resolve => { settle = resolve })
-  const view = mountTray({ helpers: [helper(0)], waits: [commandWait], onCancel })
+  const view = mountTray({ helpers: [], waits: [commandWait], onCancel })
   // Stop is the row's two-tap ×: the first tap arms it, the second stops.
   const stopX = view.container.querySelectorAll('button')
     .find(el => el.getAttribute('aria-label')?.startsWith('Stop waiting'))
@@ -157,7 +162,7 @@ test('a wait being stopped stays stopping, and a refused stop keeps its reason, 
 
   const { act } = await import('react')
   await act(async () => settle({ disposition: 'not_withdrawable', detail: 'Its result is already on the way.' }))
-  view.rerender({ helpers: [helper(0)], onCancel })
+  view.rerender({ helpers: [], onCancel })
   assert.equal(view.container.querySelector('.chat__handoff-summary'), null)
   assert.match(view.container.querySelector('.chat__wait-error').textContent, /already on the way/)
   view.unmount()

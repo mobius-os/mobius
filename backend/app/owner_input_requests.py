@@ -2220,7 +2220,7 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
 # ---- Following a request from another chat ----------------------------------
 
 def _stage_decision_shown(db: Session, chat: models.Chat, row: models.OwnerInputRequest) -> None:
-  """Make a shown question or approval followable by `wait_for_decision`
+  """Make a shown question or approval followable by `declare_wait(decision=...)`
   under its request id, exactly like a saved decision card."""
   from app.decision_cards import stage_saved_decision
 

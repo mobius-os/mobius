@@ -781,7 +781,7 @@ test('navigation is a stationary foreground capture above travelling panes', () 
   assert.match(css, /::view-transition-group\(mode-navigation-drawer\) \{\s*z-index: 95;/)
   assert.match(modeViewTransitionSrc, /const stationaryNames = stationarySnapshotNames\(shell\)/)
   assert.match(modeViewTransitionSrc, /::view-transition-new\(\$\{name\}\)/)
-  assert.match(shellCss, /\.shell__bar \{[\s\S]*?background: var\(--bg\);[\s\S]*?border-right: 1px solid var\(--border-light\);/)
+  assert.match(shellCss, /\.shell__bar \{[\s\S]*?background: var\(--bg\);[\s\S]*?border-right: 1px solid var\(--sidebar-edge\);/)
 })
 
 test('the mode handler commits one final world inside the scene transaction', () => {
@@ -1296,7 +1296,7 @@ test('New chat and Apps share one compact navigation rhythm', () => {
 test('the Möbius header keeps its phone divider but flows into desktop navigation', () => {
   assert.match(
     shellCss,
-    /\.shell__bar\s*\{[\s\S]*?border-bottom:\s*1px solid var\(--border-light\);/,
+    /\.shell__bar\s*\{[\s\S]*?border-bottom:\s*1px solid var\(--shell-divider\);/,
   )
   assert.match(
     shellCss,
