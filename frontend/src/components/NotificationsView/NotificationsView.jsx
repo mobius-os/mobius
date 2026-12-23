@@ -318,7 +318,11 @@ export default function NotificationsView({
                         <button
                           type="button"
                           className="notifications__recovery-action"
-                          disabled={!onRecoveryAction || recoveryStatus === 'working'}
+                          disabled={!onRecoveryAction}
+                          // Not `disabled`: that drops the focus a question
+                          // recovering asks returns here (handleRecovery
+                          // ignores further presses).
+                          aria-disabled={recoveryStatus === 'working' || undefined}
                           onClick={() => handleRecovery(n, recovery)}
                         >
                           {recoveryStatus === 'working' ? 'Restoring…' : recovery.title}

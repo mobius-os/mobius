@@ -24,7 +24,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import case, func
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
@@ -2081,20 +2081,22 @@ def _retire_member_chats(member_id: str, *, removed: bool) -> None:
     log.exception("retiring member %s's chats failed", member_id)
 
 
-def _open_invite_links(db: Session, project_id: str):
-  """The project's unused invite links. An invitation sent to an @handle is
-  not one: it is that person's. One made before invitations kept their kind
-  goes by its label, which names the handle it was sent to."""
+def _open_link_invites(db: Session, project_id: str):
+  """The project's unused invitations that anyone holding them may be able to
+  use: all but those known to be sent to an @handle, which are that person's."""
   return db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project_id,
     models.ProjectInvite.consumed_at.is_(None),
     models.ProjectInvite.revoked_at.is_(None),
     models.ProjectInvite.expires_at > now_naive_utc(),
-    func.coalesce(
-      models.ProjectInvite.kind,
-      case((models.ProjectInvite.invitee_name.like("@%"), "handle"), else_="link"),
-    ) == "link",
+    or_(models.ProjectInvite.kind.is_(None), models.ProjectInvite.kind != "handle"),
   )
+
+
+def _unclear_invite(invite: models.ProjectInvite) -> bool:
+  """An invitation from before they kept their kind, labelled like one sent
+  to an @handle. A link could carry that label too, so nothing says which."""
+  return invite.kind is None and (invite.invitee_name or "").startswith("@")
 
 
 def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
@@ -2109,7 +2111,8 @@ def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
 def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   """Recover a deleted project without the access it gave by link (the
   owner's choice, ``recover_project``): each link member is removed, as
-  ``end_project_membership`` would, and each unused invite link is revoked.
+  ``end_project_membership`` would, and each unused invitation that is, or
+  may be, a link is revoked.
   Staged in the caller's transaction, so no link session is valid again for
   a moment. Returns the ids of the removed members' private chats, which
   nobody can reach any more: they stay deleted, already stopped by the
@@ -2119,7 +2122,7 @@ def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
   for member in members:
     member.revoked_at = ended_at
     member.token_epoch += 1
-  _open_invite_links(db, project_id).update(
+  _open_link_invites(db, project_id).update(
     {models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False,
   )
   return {
@@ -2832,13 +2835,15 @@ async def recover_project(
             raise HTTPException(409, "Project files are unavailable.")
           if link_access is None:
             link_members = _link_members(db, str(project.id))
-            open_links = _open_invite_links(db, str(project.id)).count()
-            if link_members or open_links:
+            open_invites = _open_link_invites(db, str(project.id)).all()
+            if link_members or open_invites:
+              unclear = sum(map(_unclear_invite, open_invites))
               raise HTTPException(409, {
                 "code": "link_access_choice",
                 "message": "Choose whether the people who joined by link come back.",
                 "link_members": len(link_members),
-                "open_links": open_links,
+                "open_links": len(open_invites) - unclear,
+                "unclear_invites": unclear,
               })
           deleted_at = project.deleted_at
           from app.shared_app_retention import stage_project_shared_app_recovery

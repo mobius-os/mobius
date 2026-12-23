@@ -64,7 +64,7 @@ def test_recovering_without_them_ends_link_access_but_keeps_handle_members(clien
   asked = client.post(f"/api/projects/{project}/recover", headers=auth)
   assert asked.json()["detail"] == {
     "code": "link_access_choice", "message": asked.json()["detail"]["message"],
-    "link_members": 1, "open_links": 1,
+    "link_members": 1, "open_links": 1, "unclear_invites": 0,
   }
   recovered = client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth)
   assert recovered.status_code == 200, recovered.text
@@ -127,10 +127,6 @@ def test_an_invitation_sent_to_a_handle_is_not_link_access(client, auth, db):
   project = _project(client, auth)
   row = db.get(models.Project, project)
   sent = _issue_project_invite(db, row, "@ana", kind="handle")["id"]
-  # Sent before invitations kept their kind.
-  earlier = _issue_project_invite(db, row, "@bob", kind="handle")["id"]
-  db.get(models.ProjectInvite, earlier).kind = None
-  db.commit()
   _delete(client, auth, project)
   # Nothing came by link, so there is nothing to ask.
   assert client.post(f"/api/projects/{project}/recover", headers=auth).status_code == 200
@@ -145,7 +141,33 @@ def test_an_invitation_sent_to_a_handle_is_not_link_access(client, auth, db):
   assert (asked.json()["detail"]["link_members"], asked.json()["detail"]["open_links"]) == (0, 1)
   assert client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth).status_code == 200
   db.expire_all()
-  assert [db.get(models.ProjectInvite, each).revoked_at is None for each in (sent, earlier, link)] == [True, True, False]
+  assert [db.get(models.ProjectInvite, each).revoked_at is None for each in (sent, link)] == [True, False]
+
+
+def test_an_older_invitation_that_may_be_a_link_is_asked_about(client, auth, db):
+  """Before invitations kept their kind, a link could be labelled "@bob" just
+  like one sent to him."""
+  project = _project(client, auth)
+  unclear = _issue_project_invite(db, db.get(models.Project, project), "@bob", kind="link")
+  db.get(models.ProjectInvite, unclear["id"]).kind = None
+  db.commit()
+
+  _delete(client, auth, project)
+  asked = client.post(f"/api/projects/{project}/recover", headers=auth)
+  assert asked.status_code == 409, asked.text
+  detail = asked.json()["detail"]
+  assert (detail["link_members"], detail["open_links"], detail["unclear_invites"]) == (0, 0, 1)
+  assert client.post(f"/api/projects/{project}/recover?link_access=keep", headers=auth).status_code == 200
+  db.expire_all()
+  assert db.get(models.ProjectInvite, unclear["id"]).revoked_at is None
+
+  # Beside a link that asks the question, the answer covers it too.
+  _invite(client, auth, project)
+  _delete(client, auth, project)
+  detail = client.post(f"/api/projects/{project}/recover", headers=auth).json()["detail"]
+  assert (detail["open_links"], detail["unclear_invites"]) == (1, 1)
+  assert client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth).status_code == 200
+  assert _join(client, urlsplit(unclear["join_url"]).fragment, "Kim").status_code == 410
 
 
 def test_a_second_tab_answering_otherwise_is_told_what_was_applied(client, auth, db):

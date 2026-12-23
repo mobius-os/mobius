@@ -37,4 +37,15 @@ test('recovering a project asks about link access in plain words, and dismissing
   assert.equal(both.cancelLabel, undefined)
   assert.match(linkAccessQuestion({ link_members: 1 }).message, /1 person joined by link\./)
   assert.match(linkAccessQuestion({ open_links: 3 }).message, /3 invite links haven’t been used yet\./)
+  assert.doesNotMatch(both.message, /older/)
+})
+
+test('an older invitation that may be a link is named, and the answer covers it', () => {
+  const beside = linkAccessQuestion({ open_links: 1, unclear_invites: 1 })
+  assert.match(beside.message, /1 invite link hasn’t been used yet\. 1 unused older invitation may have been sent to an @handle or be a link/)
+  assert.match(beside.message, /the links and older invitations stop working/)
+  const alone = linkAccessQuestion({ unclear_invites: 2 })
+  assert.equal(alone.title, 'Keep older invitations?')
+  assert.match(alone.message, /^2 unused older invitations may .*they stop working/)
+  assert.deepEqual(alone.choices.map(choice => [choice.value, choice.label]), [['end', 'Recover without them'], ['keep', 'Keep them']])
 })

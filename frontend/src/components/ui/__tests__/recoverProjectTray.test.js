@@ -16,7 +16,10 @@ async function askedFromTray(run) {
     await page.goto(`${shell.origin}/shell/`)
     await page.getByRole('button', { name: /^Notifications/ }).click()
     page.setDefaultTimeout(5000) // the first load compiles the page; what follows is quick
-    await page.getByRole('button', { name: 'Undo' }).click()
+    await page.getByRole('button', { name: 'Undo' }).focus()
+    // The second press comes while the first is being answered.
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Enter')
     await page.getByRole('alertdialog').waitFor()
     await run(page)
   } finally {
@@ -34,6 +37,8 @@ for (const [how, leave] of Object.entries(backOut)) {
     await leave(page)
     await page.getByRole('alertdialog').waitFor({ state: 'detached' })
     await page.getByRole('button', { name: 'Undo' }).waitFor()
+    // A press outside puts the focus where it was pressed.
+    if (how !== 'a press outside') assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Undo', 'the keyboard is back on Undo')
     assert.deepEqual(await page.evaluate(() => window.recoveries), [null])
     // With no question over it, the tray closes on Escape as before.
     await page.keyboard.press('Escape')
