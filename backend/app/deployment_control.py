@@ -851,7 +851,7 @@ async def _bind_operation(
 def _require_swappable_source() -> None:
   """Refuse a replacement whose swap could not run on the served checkout."""
   try:
-    platform_update.require_swappable_source()
+    platform_update.wait_for_swappable_source()
   except platform_update.PlatformUpdateError as exc:
     raise DeploymentControlError(
       str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],

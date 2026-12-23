@@ -580,6 +580,38 @@ async def test_the_ready_boot_a_press_caused_reads_it_as_restarted(
 
 
 @pytest.mark.asyncio
+async def test_a_press_waits_for_git_before_the_writer_and_the_writer_only_decides(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  """Every chat's saves queue behind the one writer, so the seconds spent on a
+  Git lock are spent before it, and a lock that stays is refused there."""
+  import threading
+
+  from app import platform_update
+
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  waited, decided = [], []
+
+  def locked():
+    decided.append(threading.current_thread())
+    raise platform_update.PlatformUpdateError("platform_source_locked")
+
+  monkeypatch.setattr(platform_update, "restart_swaps_prepared_update", lambda: True)
+  monkeypatch.setattr(platform_update, "wait_for_git_to_finish",
+                      lambda: waited.append(threading.current_thread()))
+  monkeypatch.setattr(platform_update, "require_swappable_source", locked)
+
+  response = inputs.press_restart(client, auth, chat.id)
+
+  assert response.status_code == 409
+  assert platform_update.SOURCE_LOCKED_MESSAGE in response.json()["detail"]["message"]
+  assert len(waited) == len(decided) == 1 and waited[0] is not decided[0]
+  # Refused before it was accepted: the same request is still there to press.
+  assert inputs.request_row("restart").status == "open"
+  assert inputs.restart_wait().action_approved_at is None
+
+
+@pytest.mark.asyncio
 async def test_a_press_after_a_later_finished_reply_is_recorded_at_that_reply(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):

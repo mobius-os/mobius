@@ -12041,11 +12041,58 @@ def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
   for a moment, and must not cost a scheduled update its night."""
   _origin, platform = clone_env
   lock = _leave_index_lock(platform)
-  monkeypatch.setattr(pu.time, "sleep", lambda _seconds: lock.unlink())
+  monkeypatch.setattr(pu.time, "sleep", lambda _seconds: lock.unlink(missing_ok=True))
 
-  pu.require_swappable_source(platform)
+  pu.wait_for_swappable_source(platform)
 
   assert not lock.exists()
+
+
+def _on_each_lock_poll(monkeypatch, act) -> None:
+  """Run ``act`` where the wait for Git sleeps. ``subprocess`` sleeps through
+  the same function while a Git process ends, for its own shorter times."""
+  sleep = pu.time.sleep
+  monkeypatch.setattr(pu.time, "sleep", lambda seconds: (
+    act() if seconds == pu._INDEX_LOCK_POLL_SECONDS else sleep(seconds)))
+
+
+@pytest.mark.parametrize("head_moves_a_look_later", [False, True])
+def test_a_branch_switched_while_waiting_for_git_refuses_the_dispatch(
+  clone_env, monkeypatch, head_moves_a_look_later,
+):
+  """The Git command waited for may be the one leaving main. It frees the
+  index just before it moves HEAD, so one free look is not enough either."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+  steps = [
+    lambda: lock.unlink(),
+    lambda: _git(platform, "checkout", "-b", "work"),
+  ]
+  if not head_moves_a_look_later:
+    release, switch = steps
+    steps = [lambda: (release(), switch())]
+  _on_each_lock_poll(monkeypatch, lambda: steps.pop(0)() if steps else None)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+
+
+def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):
+  """The chat writer runs it, and every other chat's save waits behind it."""
+  _origin, platform = clone_env
+  _leave_index_lock(platform)
+  _on_each_lock_poll(monkeypatch, lambda: pytest.fail("waited"))
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.require_swappable_source(platform)
 
 
 def test_a_git_lock_does_not_block_review_when_nothing_is_offered(clone_env):

@@ -356,6 +356,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
       return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
   try:
+    await asyncio.to_thread(restart_util.wait_for_restart_source)
     await asyncio.to_thread(restart_util.validate_restart_source)
   except restart_util.RestartSourceInvalid as exc:
     return RunResult("needs_help", target, chat_id, detail=str(exc))

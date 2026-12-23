@@ -885,7 +885,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
-  require_swappable_source(repo)
+  wait_for_swappable_source(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -1009,25 +1009,50 @@ SOURCE_REFUSAL_MESSAGES = {
 # lock for a moment. One still there after this long belongs to a command that
 # is stuck or was cut off.
 _INDEX_LOCK_GRACE_SECONDS = 5.0
+_INDEX_LOCK_POLL_SECONDS = 0.1
 
 
 def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
-  """Refuse to start an update whose swap could not run on the live checkout.
+  """Refuse now, without waiting, a swap that could not run on the live checkout.
 
   The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
   lock, which it takes to carry working edits. For an image update it runs in
   the new container's boot, so a lock left by a Git command that was cut off
   fails every boot of that image until the host rolls the container back.
   Nothing here can prove such a lock dead, so it is reported, never removed.
+
+  A Git command in progress refuses too: ``wait_for_swappable_source`` first
+  gives it time to finish, wherever sleeping is allowed.
   """
   require_update_branch(repo)
-  index = _index_path(repo)
-  lock = index.with_name(f"{index.name}.lock")
+  if _index_files(repo)[1].exists():
+    raise PlatformUpdateError("platform_source_locked")
+
+
+def wait_for_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """``require_swappable_source``, once a Git command in progress had time to
+  finish. The branch is read after the wait, because that command may be the
+  one switching it. Sleeps (``wait_for_git_to_finish``)."""
+  wait_for_git_to_finish(repo)
+  require_swappable_source(repo)
+
+
+def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
+  """Give a Git command holding the live index a few seconds to finish.
+
+  Decides nothing: the caller checks the source afterwards. It sleeps, so it
+  must not run on the event loop or in the chat writer. A branch switch frees
+  the index just before it moves HEAD, so the lock has to be gone on two
+  looks, one poll apart, before the branch can be trusted.
+  """
+  lock = _index_files(repo)[1]
+  if not lock.exists():
+    return
   deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
-  while lock.exists():
-    if time.monotonic() >= deadline:
-      raise PlatformUpdateError("platform_source_locked")
-    time.sleep(0.1)
+  free_looks = 0
+  while free_looks < 2 and (free_looks or time.monotonic() < deadline):
+    time.sleep(_INDEX_LOCK_POLL_SECONDS)
+    free_looks = 0 if lock.exists() else free_looks + 1
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -4760,7 +4785,7 @@ def bind_update_operation(
       raise PlatformUpdateError("update_operation_bound")
     # A work branch checked out, or a Git lock left behind, since the update
     # was prepared would refuse this replacement's swap on every boot.
-    require_swappable_source(repo)
+    wait_for_swappable_source(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -8186,7 +8211,7 @@ def prepared_update_preview(
   if record is None or record["state"] != "prepared":
     return None
   # Finish leads to the swap: say what would stop it before the owner confirms.
-  require_swappable_source(repo)
+  wait_for_swappable_source(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -8337,7 +8362,7 @@ def platform_update_preview(
     # Say so at review rather than letting Apply refuse a plan the owner
     # already approved. Nothing to do leaves a work branch alone.
     if preview["actionable"]:
-      require_swappable_source(repo)
+      wait_for_swappable_source(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import threading
 
 import pytest
 
@@ -281,6 +282,30 @@ def test_last_chance_restart_preflight_does_not_drain_invalid_source(
   asyncio.run(ru.restart_this_worker())
 
   assert claimed == []
+
+
+@pytest.mark.parametrize("step", ["wait_for_restart_source", "validate_restart_source"])
+def test_the_last_restart_check_leaves_the_event_loop_serving(monkeypatch, step):
+  """A leftover Git lock is waited on for seconds, and the startup check takes
+  seconds: neither may stop every other request meanwhile."""
+  served = threading.Event()
+
+  def slow():
+    if not served.wait(timeout=5):
+      raise ru.RestartSourceInvalid("the event loop was blocked")
+
+  monkeypatch.setattr(ru, "wait_for_restart_source", lambda: None)
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(ru, step, slow)
+  monkeypatch.setattr(ru, "_claim_in_process_restart", lambda: False)
+
+  async def other_request():
+    served.set()
+
+  async def both():
+    return (await asyncio.gather(ru.restart_this_worker(), other_request()))[0]
+
+  assert asyncio.run(both()) is None
 
 
 def test_an_approved_restart_retries_a_commit_set_aside_for_not_starting(

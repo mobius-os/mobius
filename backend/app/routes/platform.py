@@ -58,6 +58,7 @@ from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 log = logging.getLogger("mobius.platform")
@@ -593,6 +594,7 @@ def restart_platform(
 
 
 def _restarting_response() -> JSONResponse:
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:

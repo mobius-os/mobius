@@ -151,7 +151,9 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
   baked-only installation; first-boot seeding remains owned by the entrypoint.
   For the live source (no ``platform_root``), a restart that installs a
   prepared update also needs main and an unlocked index
-  (``_refuse_an_impossible_swap``).
+  (``_refuse_an_impossible_swap``). That check never waits for a Git command
+  in progress, because the chat writer runs this inside its approval
+  transaction: callers let one finish first (``wait_for_restart_source``).
   """
   if platform_root is None:
     _refuse_an_impossible_swap()
@@ -173,6 +175,19 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
     "Ask Möbius to repair it before restarting. "
     f"Details: {failure}"
   )
+
+
+def wait_for_restart_source() -> None:
+  """Before ``validate_restart_source``, let a Git command that holds the live
+  source finish when this restart installs a prepared update.
+
+  It refuses nothing. It can sleep for seconds, so it runs in a worker thread,
+  never on the event loop or in the chat writer.
+  """
+  from app import platform_update
+
+  if platform_update.restart_swaps_prepared_update():
+    platform_update.wait_for_git_to_finish()
 
 
 def _refuse_an_impossible_swap() -> None:
@@ -420,8 +435,10 @@ async def restart_this_worker(
   # The synchronous owner-facing paths run this before acknowledging the
   # action; repeating it here closes the short source-change window without
   # draining or interrupting work when the source is invalid.
+  # It can take seconds, so it runs off the event loop, which keeps serving.
   try:
-    validate_restart_source()
+    await asyncio.to_thread(wait_for_restart_source)
+    await asyncio.to_thread(validate_restart_source)
   except RestartSourceInvalid:
     log.error("planned restart rejected by startup preflight", exc_info=True)
     return

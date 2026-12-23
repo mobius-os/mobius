@@ -2178,6 +2178,9 @@ async def press_restart_request(
   if not is_owner_input_principal(principal):
     raise HTTPException(403, detail="Only the owner can restart Möbius.")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  from app.restart_util import wait_for_restart_source
+  # Before the chat's locks and the writer, whose own check never waits.
+  await asyncio.to_thread(wait_for_restart_source)
   async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
     try:
       result = await await_ack(get_writer().submit(PressRestartRequest(
