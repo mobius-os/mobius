@@ -11,7 +11,7 @@ import { creditsMoney } from '../creditsMoney.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
-  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
+  earningsMoney, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
   walletGlance,
 } from '../creditsWallet.js'
 
@@ -343,6 +343,12 @@ test('the wallet says what is owed or on hold, why, and what it stops', () => {
   for (const clear of [{ held_micro: 0, owed_micro: 0, restriction: null }, {}]) {
     assert.doesNotMatch(wallet(clear), /owe|on hold|disputed/)
   }
+})
+
+test('keeping earnings never promises that all of it can be spent', () => {
+  // A refund after the wallet was read may leave a debt the question can't show.
+  assert.match(keepQuestion('£8.00', ''), /^Turn £8\.00 of earnings into credits\? Anything you owe is paid first, and only what is left /)
+  assert.match(keepQuestion('£8.00', '£1.38'), /Anything you owe \(£1\.38 now\) is paid first/)
 })
 
 test('buying while owing says the debt comes out first', () => {

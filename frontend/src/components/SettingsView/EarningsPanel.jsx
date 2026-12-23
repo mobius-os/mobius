@@ -17,7 +17,7 @@
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, money } from '../../lib/creditsMoney.js'
-import { amountMoney, earningsMoney, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
+import { amountMoney, earningsMoney, keepQuestion, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
 
 const MICRO_PER_MINOR = 10_000
 const SHOWN_WITHDRAWALS = 3
@@ -333,10 +333,7 @@ export default function EarningsPanel({
         ) : active === 'convert' ? (
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm">
             <p className="settings-item-panel__text">
-              {`Turn ${confirmedMoney(asking.amount_micro, currency)} of earnings into credits? ${owed ? `The ${owed} you owe comes out first, and the rest is added to`
-                // A service that doesn't say what is owed still collects it.
-                : earnings.owed_micro === 0 ? 'They are added to'
-                : 'Any credits you owe are paid from it first, and the rest is added to'} what you can spend. This cannot be turned back into money.`}
+              {keepQuestion(confirmedMoney(asking.amount_micro, currency), owed)}
             </p>
             <div className="settings-actions">
               <button type="button" className="settings__btn settings__btn--sm" onClick={keep}>Keep as credits</button>

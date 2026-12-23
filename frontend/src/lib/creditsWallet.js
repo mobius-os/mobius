@@ -296,6 +296,15 @@ export function typedMinor(text) {
   return match ? Number(match[1]) * 100 + Number((match[2] || '').padEnd(2, '0')) : null
 }
 
+/**
+ * What keeping `amount` as credits asks. The service takes what is owed when
+ * the owner answers, which may be more than `owed` (as last read, or ''), so
+ * this never says the whole amount can be spent.
+ */
+export function keepQuestion(amount, owed) {
+  return `Turn ${amount} of earnings into credits? Anything you owe${owed && ` (${owed} now)`} is paid first, and only what is left is added to what you can spend. This cannot be turned back into money.`
+}
+
 /** What each withdrawal in the wallet's list is called. */
 export function withdrawalLabel(status) {
   return {

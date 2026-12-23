@@ -7,9 +7,11 @@ const client = new QueryClient()
 client.setQueryData(['apps'], [])
 const POOR = { currency: 'gbp', available_micro: 0, available: '0.00' }
 window.presses = []
+window.reads = 0
 window.balance = POOR
 window.fetch = async url => {
   if (!String(url).includes('/credits/balance')) return Response.json([])
+  window.reads += 1
   return window.balance ? Response.json(window.balance) : Response.json({ detail: 'down' }, { status: 503 })
 }
 // Reads the balance again, as a return to the tab does. Null is a failed read.

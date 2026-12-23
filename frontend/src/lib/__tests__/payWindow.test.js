@@ -50,3 +50,28 @@ test('a failed read after a low balance lets Pay ask again', { skip }, async t =
   await pay(page).click()
   assert.deepEqual(await page.evaluate(() => window.presses), ['pay'])
 })
+
+test('a dispute settled elsewhere is found by checking again, and paying takes a fresh press', { skip }, async t => {
+  const page = await open(t)
+  await page.evaluate(balance => window.readBalance({ ...balance, restriction: 'disputed' }), RICH)
+  await page.getByText('is being disputed').waitFor()
+  assert.ok(await pay(page).isDisabled())
+  const again = page.getByRole('button', { name: 'Check again' })
+  const reads = await page.evaluate(() => window.reads)
+  await again.click()
+  await page.waitForFunction(count => window.reads > count, reads)
+  await again.waitFor()
+  assert.ok(await pay(page).isDisabled()) // nothing changed yet
+
+  await page.evaluate(balance => { window.balance = balance }, RICH)
+  await again.focus()
+  await page.keyboard.down('Enter')
+  await page.getByText('You have £9.00 to spend.').waitFor()
+  assert.equal(await again.count(), 0)
+  await armed(page)
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  assert.deepEqual(await page.evaluate(() => window.presses), [])
+  await pay(page).click()
+  assert.deepEqual(await page.evaluate(() => window.presses), ['pay'])
+})

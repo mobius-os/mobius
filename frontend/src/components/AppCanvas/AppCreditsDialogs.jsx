@@ -96,7 +96,8 @@ function closedPaymentNotice(payment, refusal) {
 // or was answered already, so there is nothing left to pay.
 // When the owner's credits can't cover it, the sheet says so before Pay would
 // be refused, and `onAddCredits` (absent where Settings can't be opened) takes
-// them to buy some; the payment keeps waiting meanwhile.
+// them to buy some; the payment keeps waiting meanwhile. "Check again" reads
+// the balance again, for what changed elsewhere while the sheet was open.
 export function AppCreditsPaymentDialog({
   appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose, onAddCredits,
 }) {
@@ -109,7 +110,7 @@ export function AppCreditsPaymentDialog({
   const name = appName || payment.app_name || 'This app'
   const figure = paymentAmount(payment)
   const notice = closedPaymentNotice(payment, refusal)
-  const { data, isError } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
+  const { data, isError, isFetching, refetch } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
   // A failed read keeps the last answer, which may be out of date by now.
   const funds = paymentFunds(payment, isError ? undefined : data)
   const pay = useArmedPress(onPay, funds.blocked)
@@ -146,6 +147,10 @@ export function AppCreditsPaymentDialog({
                 <strong>Möbius credits</strong>
                 <span role="status">{funds.text}</span>
               </div>
+              {funds.blocked && (
+                <Button variant="outline" size="sm" className="canvas-credits__recheck" aria-busy={isFetching}
+                  onClick={() => refetch()}>{isFetching ? 'Checking…' : 'Check again'}</Button>
+              )}
             </li>
           )}
         </ul>
