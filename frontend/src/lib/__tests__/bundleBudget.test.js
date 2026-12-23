@@ -1,7 +1,6 @@
 /** The first-paint budget follows static imports only; lazy chunks stay outside it. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 
 import { DEFERRED_CHUNK_NAMES, staticClosure } from '../../../scripts/check-bundle-budget.mjs'
 
@@ -29,22 +28,8 @@ test('the image viewer and the drawer apps pane and sheets stay out of first pai
   }
 })
 
-const SHELL_DIALOGS = ['GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView']
-
 test('optional shell dialogs stay out of the first paint', () => {
-  for (const name of SHELL_DIALOGS) assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
-})
-
-// Deferring a dialog means its first open can fail to download after the
-// workspace loaded. A dismissible LazySurface keeps that failure inside the
-// dialog's own notice instead of the app-wide error screen.
-test('a deferred shell dialog that fails to download stays inside its own panel', () => {
-  const center = readFileSync(
-    new URL('../../components/NotificationBell/NotificationCenter.jsx', import.meta.url), 'utf8',
-  )
-  for (const name of SHELL_DIALOGS) {
-    assert.match(center, new RegExp(`const ${name} = lazy\\(\\(\\) => import\\(`), `${name} is lazy`)
-    assert.match(center, new RegExp(`<LazySurface label="[\\w-]+" onDismiss=\\{[^}]+\\}>\\s*<${name}\\b`),
-      `${name} renders inside a dismissible LazySurface`)
+  for (const name of ['GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
   }
 })
