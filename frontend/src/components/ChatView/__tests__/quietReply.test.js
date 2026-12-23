@@ -156,11 +156,23 @@ test('an answer never folds behind the closing up or the sign-off that follows i
   const goal = tool('g', 'mcp__mobius_control__update_goal', '{"complete":true}')
   const save = tool('m', 'mcp__mobius_control__memory_remember', 'x', { routine: true })
   for (const closing of [[goal], [save], [thinking('wrap up', 5), goal],
+    [tool('r', 'mcp__mobius_control__memory_remember', 'x')], [tool('f', 'mcp__mobius_control__reflection_log_friction', 'x')],
     [{ type: 'activity', tool_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: save }] }]]) {
     assert.deepEqual(marked([work, text('It works.'), ...closing, text('All saved.')]), [], 'bookkeeping is not work')
   }
-  assert.deepEqual(marked([text(PROGRESS_1), work, text(report), work, text('Done.')]), [PROGRESS_1],
-    'a full report stays above a short sign-off, notes still fold')
+  const paragraph = `The switch is in the header. ${'It follows your theme until you flip it. '.repeat(4)}`
+  for (const answer of [report, paragraph, '- Added the switch\n- Saved the choice', '| Screen | Works |\n| --- | --- |\n| Phone | Yes |']) {
+    assert.deepEqual(marked([text(PROGRESS_1), work, text(answer), work, text('Done.')]), [PROGRESS_1],
+      'a real answer stays above a short sign-off, notes still fold')
+  }
+  assert.deepEqual(marked([text('Summary:'), text(paragraph), work, text('Done.')]), [], 'one message stays whole')
+  assert.deepEqual(marked([text('Looking.'), thinking('hm', 5), text('Found it.'), work, text(FINAL)]), ['Looking.', 'Found it.'],
+    'one message folds whole')
+  const split = foldFinishedReply([
+    { key: 'a', message: { role: 'assistant', blocks: [work, text(paragraph)] } },
+    { key: 'b', message: { role: 'assistant', blocks: [work, text('Done.')] } },
+  ])
+  assert.ok(!split.rows.some(row => row.message.blocks.some(block => block.reply_folded)), 'an answer ending a row stays')
   assert.deepEqual(marked([text(report), work, text(`${report}\n\nI also checked both themes on a phone-width screen.`)]), [report],
     'an earlier message folds once a fuller answer replaces it')
 })

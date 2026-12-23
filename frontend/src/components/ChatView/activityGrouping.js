@@ -147,9 +147,11 @@ const hasText = block => block?.type === 'text' && typeof block.content === 'str
 // (which can draw a card) keeps its place.
 const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|3d)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
 
-// Closing up after an answer: thinking, saves, and Goal, Wait, request and claim
-// calls. None of it makes the prose before it a progress note.
-const BOOKKEEPING = new Set(['GoalControl', 'WaitControl', 'AskControl', 'WorkClaim'])
+// Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
+// claim calls. None of it makes the prose before it a progress note.
+const BOOKKEEPING = new Set([
+  'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
+])
 
 function isBookkeeping(item) {
   if (item.type === 'activity') {
@@ -160,9 +162,11 @@ function isBookkeeping(item) {
   return item.type === 'thinking' || isRoutineTool(item) || BOOKKEEPING.has(effectiveToolName(item))
 }
 
-// An answer of several paragraphs is not a progress note because a shorter
-// sign-off ("Done.") came after it.
-const isFuller = (text, last) => text.trim().length > last.trim().length && /\S\s*\n\s*\n\s*\S/.test(text)
+// A real answer (a list, a table, several lines or a full paragraph) is not a
+// progress note because a shorter sign-off ("Done.") came after it. A wrong
+// guess here shows a note; it never hides an answer.
+const FULL_PARAGRAPH = 160
+const isFuller = (text, last) => text.length > last.length && (text.length >= FULL_PARAGRAPH || text.includes('\n'))
 
 function foldSteps(item) {
   if (item.type !== 'activity') return 1
@@ -178,9 +182,10 @@ const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.len
 /** The one line a finished reply's rows fold into, or null when nothing
  *  folds. Prose folds only when real work and then more prose follow it: the
  *  last prose (the answer), a fuller answer before a short sign-off, and prose
- *  leading into a card, an error or a Goal/Wait/continuation card stay. Folded prose is marked `reply_folded`;
- *  work is classified where it is drawn (foldsIntoReplyLine). `headKey` is
- *  the row that draws the line, at its first folded block. Pure. */
+ *  leading into a card, an error or a Goal/Wait/continuation card stay. Folded
+ *  prose is marked `reply_folded`; work is classified where it is drawn
+ *  (foldsIntoReplyLine). `headKey` is the row that draws the line, at its first
+ *  folded block. Pure. */
 export function foldFinishedReply(rows) {
   const seq = []
   rows.forEach((row, at) => {
@@ -190,29 +195,31 @@ export function foldFinishedReply(rows) {
     rowBlocks(message).forEach((block, index) => seq.push({ at, index, block }))
     if (message.goal_summaries?.length || message.wait_summaries?.length) seq.push({ boundary: true })
   })
-  const last = seq.findLast(({ block }) => hasText(block))?.block.content || ''
-  const folded = new Set()
+  // What the agent wrote between two pieces of real work is one message.
+  const notes = []
+  let last = ''
+  let message = null
   let steps = 0
   let head = -1
   seq.forEach(({ block, boundary }, i) => {
-    if (boundary) return
-    if (foldsIntoReplyLine(block)) {
+    if (boundary) message = null
+    else if (foldsIntoReplyLine(block)) {
       steps += foldSteps(block)
       if (head < 0) head = i
-      return
-    }
-    if (!hasText(block) || SHOWS_SOMETHING.test(block.content) || isFuller(block.content, last)) return
-    let work = false
-    for (let j = i + 1; j < seq.length && !seq[j].boundary; j += 1) {
-      const next = seq[j].block
-      if (foldsIntoReplyLine(next)) work ||= !isBookkeeping(next)
-      else if (hasText(next)) {
-        if (work) folded.add(i)
-        break
-      } else if (!isAgentWorkBlock(next) && next?.type !== 'text') break
-    }
-    if (folded.has(i) && head < 0) head = i
+      if (message && !isBookkeeping(block)) message.workAfter = true
+    } else if (hasText(block)) {
+      if (message?.workAfter) {
+        notes.push(message)
+        message = null
+      }
+      message ||= { at: [], text: '' }
+      message.at.push(i)
+      message.text = `${message.text}\n${block.content}`.trim()
+      last = message.text
+    } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
+  const folded = notes.filter(({ text }) => !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
+  if (folded.length && (head < 0 || folded[0] < head)) head = folded[0]
   if (head < 0) return null
   const marked = new Map()
   for (const i of folded) {
