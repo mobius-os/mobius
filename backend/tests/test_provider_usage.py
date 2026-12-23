@@ -537,6 +537,35 @@ async def test_usage_refusal_holds_last_reading_and_backs_off_before_probing(
 
 
 @pytest.mark.asyncio
+async def test_an_unavailable_answer_says_whether_the_provider_refused(
+  monkeypatch, tmp_path,
+):
+  from app import provider_usage
+
+  refused = provider_usage.ProviderUsageRefused(
+    "claude", provider_usage._PROVIDER_USAGE_STALE_SECONDS * 2,
+  )
+  clock, probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path,
+    [refused, refused, provider_usage._unavailable()],
+  )
+  await read()
+  clock[0] += provider_usage._PROVIDER_USAGE_FRESH_SECONDS
+  assert (await read())["stale"]
+  # The old reading expires inside the backoff, then a new probe is refused.
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS + 1
+  expired = await read()
+  assert expired["state"] == "unavailable" and expired["refused"] is True
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS
+  assert (await read())["refused"] is True
+  assert (await read())["refused"] is True
+  assert len(probes) == 3
+  # Nothing to read is not a refusal.
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS * 2
+  assert not (await read()).get("refused")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("header", ["inf", "1e309"])
 async def test_unusable_retry_after_does_not_stop_future_usage_probes(
   monkeypatch, tmp_path, header,
