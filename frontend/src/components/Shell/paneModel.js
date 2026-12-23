@@ -1270,6 +1270,19 @@ export function focusPane(ws, paneId) {
   return commit(ws, { ...ws, focusedPaneId: paneId })
 }
 
+// Bring a tab to the front of Builder: open it where no pane holds it yet,
+// then activate it and focus its pane. Standard's one screen is its slot,
+// which navigation sets, so Standard comes back unchanged: opening something
+// never switches the owner into Builder or leaves a tab behind.
+export function revealInBuilder(ws, tab) {
+  if (ws.viewMode === 'single') return ws
+  const key = tabModel.tabKey(tab)
+  const next = paneOf(ws, key) ? ws : openTab(ws, tab)
+  const pane = paneOf(next, key)
+  if (!pane) return next
+  return focusPane(setActiveTab(next, pane.id, key), pane.id)
+}
+
 function setSplitRatio(node, splitId, ratio) {
   if (!isSplit(node)) return null
   if (node.id === splitId) return { ...node, ratio: clampRatio(ratio) }

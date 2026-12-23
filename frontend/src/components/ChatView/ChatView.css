@@ -275,6 +275,49 @@
   margin-bottom: 2px;
 }
 
+/* A chat inside a project names it under the project's mark, above the title
+   (ChatLandingGreeting). The greeting stays within its pane (a centred flex
+   item would otherwise grow to its longest unbroken line), so a long name,
+   result or starter label shortens inside its own box. */
+.chat__empty-wrap > .chat__empty:not(.chat__empty--embed) {
+  min-width: 0;
+  max-width: min(768px, 100%);
+}
+.chat__empty-place {
+  margin: -4px 0 -6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+}
+
+/* Its suggested first prompts: the quick-action chips, wrapped and centred. */
+.chat__empty-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: min(560px, 100%);
+  margin-top: 4px;
+}
+.chat__empty-suggestions .chat__quick-action-chip {
+  max-width: 100%;
+  min-width: 0;
+}
+.chat__empty-suggestion-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat__empty .chat__empty-action {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 /* .chat__empty-title lives in index.css so theme toggles keep it stable. */
 .chat__empty-sub {
   font-size: 14px;

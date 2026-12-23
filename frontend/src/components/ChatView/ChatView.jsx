@@ -16,6 +16,7 @@ import {
 import { questionAnswerPatch } from './questionSubmission.js'
 import { usePeerTimeline, PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
+import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import { consumeChatChanges, subscribeChatChanges } from '../../lib/chatChangesNavigation.js'
 import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import {
@@ -7448,8 +7449,7 @@ export default function ChatView({
             )
           ) : (
             <div className="chat__empty">
-              <img className="chat__empty-glyph" src="/moebius.png" alt="" width="76" height="76" />
-              <p className="chat__empty-title">What's on your mind?</p>
+              <ChatLandingGreeting onSuggestion={restoreComposerText} draft={input} />
               {newChatStatusMessage && (
                 <>
                   <p className="chat__empty-sub" role="status">

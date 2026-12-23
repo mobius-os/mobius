@@ -14,9 +14,9 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
-import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
+import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -28,6 +28,7 @@ import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectChatList, { pinnedInOrder } from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
@@ -36,6 +37,8 @@ import ProjectNav from './ProjectNav.jsx'
 import { knowledgeQuery } from './ProjectInstructions.jsx'
 import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
+import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
@@ -97,8 +100,6 @@ export default function ProjectWorkspace({
   onBack,
   // What Back says: a link member's tab leaves the project instead.
   backLabel = 'All projects',
-  entryFile,
-  onEntryFileHandled,
   startRenaming = false,
   onRename,
   onRenameEnd,
@@ -133,7 +134,7 @@ export default function ProjectWorkspace({
   // for a chat, result or file starts on that tab.
   const openTabsKey = projectOpenTabsKey(project.id, { member })
   const [restored] = useState(() => readProjectOpenTabs(openTabsKey))
-  const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
+  const firstTab = requestedTab?.tab || ''
   const [tabs, setTabs] = useState(() => (firstTab && !restored.tabs.includes(firstTab) ? [...restored.tabs, firstTab] : restored.tabs))
   const [activeTab, setActiveTab] = useState(firstTab || restored.activeTab)
   const tabsRef = useRef(tabs)
@@ -253,15 +254,8 @@ export default function ProjectWorkspace({
     setFilesIn(false)
     openedOnChatRef.current = false
   }, [project.id])
-  // A file the shell asks to open (a project opened on its main file) opens as
-  // its tab, and so does a chat or result it asks for, in front of a phone's
-  // drawer.
-  useEffect(() => {
-    if (!entryFile?.path) return
-    showTab(`file:${entryFile.path}`)
-    onEntryFileHandled?.()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entryFile?.key, entryFile?.path])
+  // A chat, result or file the shell asks for opens as its tab, in front of
+  // a phone's drawer.
   useEffect(() => {
     if (!requestedTab?.tab) return
     showTab(requestedTab.tab)
@@ -308,7 +302,7 @@ export default function ProjectWorkspace({
   useEffect(() => {
     if (!inFront || openedOnChatRef.current) return
     openedOnChatRef.current = true
-    if (tabs.length || entryFile || requestedTab) return
+    if (tabs.length || requestedTab) return
     void withChatCreation(async () => {
       const chat = await onStartChat?.()
       // Something the owner opened meanwhile stays in front.
@@ -523,12 +517,25 @@ export default function ProjectWorkspace({
     }
     return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Artifact'
   }
-  // Nothing open: the same empty state a new Möbius chat shows.
+  // A new chat here greets as a new Möbius chat does, under the project's own
+  // mark and name, with its main result one tap away and its template's
+  // starter prompts as suggestions.
+  const mainArtifact = projectMainArtifact(project.template, artifacts)
+  const landing = {
+    mark: <ProjectIdentityIcon project={project} size={64} />,
+    name: project.name,
+    suggestions: (member ? [] : project.template?.actions || [])
+      .map(action => ({ id: action.id, label: action.name, prompt: action.prompt })),
+    primary: linkedApp ? { label: `Open ${linkedApp.name}`, onOpen: () => onOpenApp?.() }
+      : mainArtifact ? { label: `Open ${mainArtifact.name || artifactTypeName(mainArtifact)}`, onOpen: () => openTab(`artifact:${mainArtifact.id}`) }
+        : null,
+  }
+  // Nothing open yet: that greeting, before the project's chat arrives.
   const chatWaiting = (
     <div className="chat chat--empty project-tabs__waiting">
       <div className="chat__empty-wrap">
         <div className="chat__empty">
-          <p className="chat__empty-title">What’s on your mind?</p>
+          <ChatLandingGreeting />
           {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
         </div>
       </div>
@@ -537,9 +544,7 @@ export default function ProjectWorkspace({
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
   // reopens them.
-  const listedChats = chats
-    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
-    .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
   // Pinned chats have their own section, in the Möbius sidebar's order; an
   // archived one stays in the list, as there.
   const pinnedChats = pinnedInOrder(
@@ -737,6 +742,7 @@ export default function ProjectWorkspace({
           {error && <p className="projects-error" role="alert">{error}</p>}
           {canEdit && <ProjectClashes projectId={project.id} />}
 
+          <ChatLandingContext.Provider value={landing}>
           <div className="project-tabs__body">
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
@@ -834,6 +840,7 @@ export default function ProjectWorkspace({
               </div>
             ))}
           </div>
+          </ChatLandingContext.Provider>
         </div>
       </div>
       {compact && projectNav}
