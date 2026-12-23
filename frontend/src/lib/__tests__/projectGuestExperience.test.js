@@ -192,7 +192,7 @@ test('a member’s chat row is the owner’s project chat row, without the statu
   // Same row, same untitled fallback and status word; only the owner's list
   // carries the sidebar's marker column.
   assert.equal(row(member), row(owner).replace(/<span class="drawer__status-slot">[^]*?<\/span><\/button>$/, '</button>'))
-  assert.match(row(member), /class="drawer__item project-chat-row drawer__item--active" aria-current="page"><span class="drawer__item-text">New chat<\/span><small class="project-chat-row__status">Shared<\/small><\/button>/)
+  assert.match(row(member), /class="drawer__item project-chat-row drawer__item--active" aria-current="page" data-chat-id="c1"><span class="drawer__item-text">New chat<\/span><small class="project-chat-row__status">Shared<\/small><\/button>/)
 })
 
 test('a project’s chat opens as a project’s, so its frame greets and reads at the owner’s size; an app’s stays bare', async () => {

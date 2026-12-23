@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
   createdChatDetailCache,
   currentReusableEmptyChat,
   detailIsUntouchedEmptyChat,
@@ -20,6 +21,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
   reusableProjectEmptyChat,
@@ -83,6 +85,32 @@ test('resolveNewChatIntentId resumes every open intent, else mints fresh', () =>
   )
   // No pending intent -> fresh id.
   assert.equal(resolveNewChatIntentId(null, { randomUUID: mint }), mint())
+})
+
+test('New chat resumes its open intent until the list shows that chat in use', () => {
+  const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const intent = { chatId, status: 'materialized' }
+  const blank = { id: chatId, title: 'New chat', has_messages: false, running: false }
+  assert.equal(resumableNewChatIntent(null, []), null)
+  assert.equal(resumableNewChatIntent(intent, []), intent, 'a chat not listed may not exist yet')
+  assert.equal(resumableNewChatIntent(intent, [blank]), intent)
+  assert.equal(resumableNewChatIntent(intent, [{ ...blank, has_messages: true }]), null)
+  assert.equal(resumableNewChatIntent(intent, [{ ...blank, running: true }]), null)
+  assert.equal(resumableNewChatIntent(intent, [blank], { streamingChatIds: new Set([chatId]) }), null)
+  assert.equal(resumableNewChatIntent(intent, [blank], { recoveredChatIds: new Set([chatId]) }), null)
+})
+
+test('a chat whose cached transcript holds messages is used, whatever the list says', () => {
+  const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const intent = { chatId, status: 'materialized' }
+  const holdsMessages = id => id === chatId
+  assert.equal(resumableNewChatIntent(intent, [], { holdsMessages }), null, 'not listed yet')
+  assert.equal(resumableNewChatIntent(intent, [empty(chatId)], { holdsMessages }), null, 'listed as empty')
+  assert.equal(currentReusableEmptyChat([empty(chatId)], { activeChatId: chatId, holdsMessages }), null)
+  assert.equal(cachedDetailHoldsMessages(undefined), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [] }), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [{}] }), true)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [{}] }), true)
 })
 
 test('reconcileNewChatIntentCreate rotates only on authoritative conflicts', () => {

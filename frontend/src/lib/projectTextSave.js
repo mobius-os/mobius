@@ -171,6 +171,18 @@ async function settle(source, path, save) {
   }
 }
 
+// The save each file's typing began last, on this page.
+const latestSaves = new Map()
+
+/** A save of a file's typing begins (or co-editing takes the typing over):
+ * says from then on whether something later took its place. */
+export function beginSave(source, path) {
+  const file = `${source.id}\n${path}`
+  const turn = Symbol(file)
+  latestSaves.set(file, turn)
+  return () => latestSaves.get(file) !== turn
+}
+
 const newSaveId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 
 /**
@@ -184,15 +196,20 @@ const newSaveId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b
  * needsChoice) when only the person typing can go on: the file is gone or no
  * longer text, the typing and a newer edit changed the same lines on a source
  * whose server does not check combined saves, or nothing can say whether
- * `unanswered` landed.
+ * `unanswered` landed. `overtaken()` says a later save of the file began: this
+ * one then never goes on top of what it finds there, nor asks about it, and
+ * rejects with `overtaken`.
  */
-export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, since = null, unanswered = null }) {
+export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, since = null, unanswered = null, overtaken = () => false }) {
+  const stillLast = () => {
+    if (overtaken()) throw Object.assign(new Error('Newer typing in this file is being saved.'), { code: 'overtaken' })
+  }
   let mine = text
   let from = base
   let expected = baseRevision
   let opened = typedFrom
   let again = unanswered
-  let landed = again && await settle(source, path, again)
+  let landed = again && await settle(source, path, again).finally(stillLast)
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     // `typed`: the editor's text this save stands for; `text`: that text
@@ -216,12 +233,13 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
         if (cause?.code !== 'file_revision_conflict') throw cause
         if (cause.detail?.current_path) throw movedTo(cause.detail.current_path, again)
         // The first sending may have arrived only now, just before this one.
-        if (again) landed = await settle(source, path, again)
+        if (again) landed = await settle(source, path, again).finally(stillLast)
       }
     }
     if (landed) {
       if (save.typed === text) return landed
       // Typed on since: that typing goes on from what the file holds now.
+      stillLast()
       const combined = takeInNewerText(source, { text, base: save.typed }, landed.saved)
       if (!combined) throw needsChoice({ content: landed.saved, revision: landed.revision })
       opened = combined.clashed
@@ -241,7 +259,7 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       ({ from, expected, opened } = save)
       again = null
     }
-    const latest = await readText(source, path)
+    const latest = await readText(source, path).finally(stillLast)
     const combined = takeInNewerText(source, { text: mine, base: from }, latest.content)
     if (!combined) throw needsChoice(latest)
     // Typing that combined cleanly continues from the newer version, unless

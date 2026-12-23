@@ -120,6 +120,11 @@ _PLAN_ERROR_MESSAGES = {
   "stable_channel_not_hosted": (
     "Stable releases are not available on hosted Möbius yet."
   ),
+  "resolver_nested_checkout": (
+    "A Git folder was made inside the copy where the conflict is resolved, "
+    "and finishing or cancelling would delete that copy. Move the folder out, "
+    "then try again; nothing was changed."
+  ),
 }
 
 
@@ -293,6 +298,32 @@ async def get_platform_update_preview(
       detail={
         "code": "platform_preview_unavailable",
         "message": "Could not prepare the update review. Try again.",
+      },
+    ) from exc
+
+
+@router.get("/update-preview/file-diff")
+async def get_platform_update_file_diff(
+  base: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  target: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  path: str = Query(min_length=1, max_length=4096),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_update.PlatformFileDiff:
+  """One file's diff from a reviewed update whose combined diff was cut short,
+  loaded when the owner opens that file in the review."""
+  try:
+    return await asyncio.to_thread(
+      platform_update.preview_file_diff, base=base, target=target, path=path,
+    )
+  except platform_update.PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  except Exception as exc:
+    log.warning("platform update file diff failed: %r", exc)
+    raise HTTPException(
+      status_code=503,
+      detail={
+        "code": "platform_preview_unavailable",
+        "message": "Couldn’t load this file’s changes. Try again.",
       },
     ) from exc
 

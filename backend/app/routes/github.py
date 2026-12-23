@@ -6792,9 +6792,11 @@ async def autopilot_complete(
       "Autopilot's follow-up rounds keep failing to complete.",
     )
   elif result["productive"]:
-    # The round answered GitHub's feedback. An escalation is the owner's to clear.
+    # The round answered the GitHub reason it claimed. A different reason that took the
+    # slot meanwhile waits for its own round; an escalation is the owner's to clear.
     await autopilot.clear_ledger_attention(
       app_id, record_id, lifecycle.github_flags(), untyped=True, shown_only=True,
+      key=result["attention_key"],
     )
   await autopilot.mirror_to_ledger(app_id, record_id)
   # The round is over. A copy holding only the published head is regenerable;

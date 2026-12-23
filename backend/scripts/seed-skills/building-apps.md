@@ -634,6 +634,7 @@ window messages; read them with `subscribe` or a `message` listener that checks
   those fields. `"lines-v1"` means a row's `lines` below; without it put the
   change size in `meta` as text. `"ask-v1"` means `ask` below; it is listed
   only when the owner has also granted your app `chat.blocks.ask`.
+  `"tap-confirm-v1"` means `direct` in the confirmation contract below.
 - `{type:'moebius:app-block-refresh', sessionId, generation, reason}`, a hint
   to re-read your own state: `reason` is `turn` (a turn in this chat
   settled) or `visible` (the tab became visible again). It is sent only to a
@@ -650,7 +651,9 @@ window messages; read them with `subscribe` or a `message` listener that checks
   relies on this: a `confirm` still unacknowledged when the document reloads
   is held for recovery, while an unacknowledged `activate` or `cancel` is
   simply discarded and the controls come back. An action that needs no list
-  still goes through `confirming`.
+  still goes through `confirming`. A `confirm` also carries `confirmation`,
+  the list that was on screen when it was pressed, as the host read it
+  (`title` and `facts`), and a one-tap one carries the button's `label`.
 
 A message for another session or document `generation`, or for a module without
 the export, is stopped before any app listener sees it. A reload or app update
@@ -666,7 +669,7 @@ any report with a missing, older or newer generation, acknowledgements
 included.
 
 - `actions`: up to 24 `{key, label?, disabled?, busy?, hidden?, open?,
-  confirming?, confirmation?, note?, tone?, status?, statusTone?, links?,
+  confirming?, confirmation?, direct?, note?, tone?, status?, statusTone?, links?,
   badges?}`, one per key from `actions` (a key you do not report stays
   "Loading…"; use `hidden: true` to remove its control). Unknown keys are
   dropped. Text is plain and bounded (`label` and `status` 40, `note` 500);
@@ -818,6 +821,22 @@ whose first row was never on screen never sends `confirm`. Treat
 `confirm` as a request: check it again in the app before acting, and report
 `busy` and then the result.
 
+**One-tap confirmation** (`tap-confirm-v1`). When the list you would show
+after `activate` is already known from your own data, report the action as
+`confirming: true` with that `confirmation` and `direct: true` from the start.
+The list is drawn as the block's rows, and the action is one button under its
+own `label` (no "Not now"; nothing is pending to cancel) that sends `confirm`.
+It arms exactly like Confirm above. Because no `activate` ran first, the
+`confirm` approves only the list that was on screen: re-check in the app, act
+only if what you would do is still exactly the message's `confirmation` and
+`label`, and otherwise do nothing, report why, and show the current list for a
+new press. Compare with the message, not with your last report: the reader may
+have pressed just before the host drew it. A new list or label starts a new
+showing. Report `direct` only while `context.latest` is true: a confirming card
+keeps its document loaded. A host without the
+feature ignores `direct` and draws "Not now" and Confirm, so keep `activate`
+there.
+
 ---
 
 ## Storage — `window.mobius.storage` is the default
@@ -856,6 +875,8 @@ const { entries: records, complete: recordsComplete } =
 window.mobius.online                        // boolean
 await window.mobius.storage.pendingCount()  // unsynced writes — for sync logic only, never rendered as UI
 ```
+
+`set()`, `setText()`, `setBlob()` and `remove()` resolve `{ synced: true }` once the server accepted the write (removing a path that is already absent counts) and `{ queued: true }` when the server has not accepted it yet: it is saved on this device only and syncs later, or a newer write on the same path replaced it and reports its own outcome. A write the server refuses rejects with an error whose `code` is `'dead_letter'` (with its HTTP `status`), and the local copy returns to the server's value. Catch it where the person acted and tell them; never report a refused delete as done.
 
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 

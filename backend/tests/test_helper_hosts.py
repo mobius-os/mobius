@@ -778,6 +778,124 @@ def test_hosted_helper_turns_report_the_sum_of_their_own_calls(
   assert (resumed["input_tokens"], resumed["total_tokens"]) == (230, 237)
 
 
+def _report(total):
+  from claude_agent_sdk import types as sdk
+  return sdk.ResultMessage(
+    subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+    num_turns=1, session_id="host", total_cost_usd=total,
+  )
+
+
+def _host_costs(tmp_path, script, turns=("d1",), *, close=False, resumed=False):
+  """Run ``script(host, turn_by_id)`` frames through one host's stream and
+  return each turn's settled cost report, or "open" if it never settled."""
+  from claude_agent_sdk import types as sdk
+  host = _claude_host(tmp_path)
+  host._reported_cost = None if resumed else 0.0  # as start() sets it
+  made = {}
+
+  def started(dispatch_id):
+    turn = made[dispatch_id]
+    host._turn_by_tool_use[f"toolu_{dispatch_id}"] = turn
+    return sdk.TaskStartedMessage(
+      subtype="task_started", data={}, task_id=f"agent-{dispatch_id}", description="d",
+      uuid="u", session_id="s", tool_use_id=f"toolu_{dispatch_id}", task_type="local_agent",
+    )
+
+  def call(dispatch_id, message_id, input_tokens):
+    return sdk.AssistantMessage(
+      content=[sdk.TextBlock(text="x")], model="claude",
+      parent_tool_use_id=f"toolu_{dispatch_id}", message_id=message_id,
+      usage=_call(input_tokens, 1),
+    )
+
+  def ended(dispatch_id):
+    return sdk.TaskNotificationMessage(
+      subtype="task_notification", data={}, task_id=f"agent-{dispatch_id}",
+      status="completed", output_file="", summary="done", uuid="u", session_id="s",
+    )
+
+  async def scenario():
+    for dispatch_id in turns:
+      made[dispatch_id] = _turn(tmp_path, dispatch_id=dispatch_id)
+      made[dispatch_id].sink = _Sink()
+      made[dispatch_id].cost.settled = asyncio.get_running_loop().create_future()
+    frames = script(started, call, ended)
+
+    class _Stream:
+      async def receive_messages(self):
+        for frame in frames:
+          yield frame
+        if not close:
+          await asyncio.Event().wait()  # the process stays up
+
+    host._client = _Stream()
+    reader = asyncio.create_task(host._read())
+    await asyncio.sleep(0.05)
+    if close:
+      await reader
+    costs = {
+      dispatch_id: turn.cost.settled.result() if turn.cost.settled.done() else "open"
+      for dispatch_id, turn in made.items()
+    }
+    reader.cancel()
+    return costs
+  return asyncio.run(scenario())
+
+
+def test_a_lone_helper_is_charged_all_its_hosts_spend(tmp_path):
+  """A fresh process counts from zero, so the first helper is priced even when
+  it calls before the process's first report."""
+  costs = _host_costs(tmp_path, lambda started, call, ended: [
+    started("d1"), call("d1", "m1", 500), _report(0.25),
+    call("d1", "m2", 700), ended("d1"), _report(0.75),
+  ])
+  assert costs == {"d1": 0.75}
+
+
+def test_a_resumed_hosts_earlier_total_is_not_charged(tmp_path):
+  costs = _host_costs(tmp_path, lambda started, call, ended: [
+    started("d1"), _report(4.0), call("d1", "m1", 500), ended("d1"), _report(4.5),
+  ], resumed=True)
+  assert costs == {"d1": 0.5}
+
+
+def test_overlapping_helpers_split_each_increase(tmp_path):
+  """Helpers open in one host at once share each increase by their own calls'
+  input there; together they are charged exactly what the host spent, so
+  nothing is counted twice or dropped."""
+  costs = _host_costs(tmp_path, lambda started, call, ended: [
+    started("d1"), _report(2.0),
+    started("d2"), call("d1", "a1", 300), call("d2", "b1", 100), _report(3.0),
+    call("d2", "b2", 100), ended("d1"), _report(3.5),
+    ended("d2"), _report(3.6),
+  ], turns=("d1", "d2"))
+  # 2.0 at launch and 0.75 of the next 1.0; then d2 made the only calls.
+  assert costs == {"d1": pytest.approx(2.75), "d2": pytest.approx(0.85)}
+  assert sum(costs.values()) == pytest.approx(3.6)
+
+
+@pytest.mark.parametrize("frames, close", [
+  # Calls before a resumed process's first report: part of its spend is baseline.
+  (lambda s, c, e: [s("d1"), c("d1", "m1", 10), _report(4.0), e("d1"), _report(4.5)], False),
+  # A zeroed stand-in result breaks the running total.
+  (lambda s, c, e: [s("d1"), _report(4.0), c("d1", "m1", 10), _report(0.0),
+                    e("d1"), _report(4.6)], False),
+  # The host process ends before reporting again.
+  (lambda s, c, e: [s("d1"), _report(4.0), c("d1", "m1", 10), e("d1")], True),
+])
+def test_a_helper_whose_spend_cannot_be_measured_has_no_cost(tmp_path, frames, close):
+  assert _host_costs(tmp_path, frames, close=close, resumed=True) == {"d1": None}
+
+
+def test_a_helper_awaits_the_report_after_it_ends(tmp_path):
+  """Its turn settles at its end; its cost only with the host's next report."""
+  costs = _host_costs(tmp_path, lambda started, call, ended: [
+    started("d1"), _report(1.0), call("d1", "m1", 5), ended("d1"),
+  ])
+  assert costs == {"d1": "open"}
+
+
 def test_a_helper_with_no_model_calls_reports_no_usage(tmp_path, monkeypatch):
   settle = _settle_with(lambda _verb: [])
   turn, client, _saved = _host_turns(tmp_path, monkeypatch, settle)
@@ -1070,6 +1188,10 @@ def test_every_hosted_helper_gets_the_claude_register_and_text_stream(tmp_path, 
     assert options.permission_mode == "default"
     assert "replay-user-messages" in options.extra_args
     assert "PostToolUseFailure" in options.hooks
+    # The dispatcher starts and answers helpers with these two; no helper has them.
+    assert {"Agent", "SendMessage"} <= set(options.tools)
+    assert all({"Agent", "SendMessage"} <= set(a.disallowedTools) for a in options.agents.values())
+    assert options.setting_sources == ["user"] and "Skill" not in options.tools
     assert all("SubagentHandback" in agent.disallowedTools for agent in options.agents.values())
     assert set(options.agents) == {
       "mobius-helper", *(claude_host.agent_type_for(e) for e in claude_host.EFFORTS),

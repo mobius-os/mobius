@@ -105,6 +105,9 @@
      keeps a pending attachment and a sent one the same square. */
   --attach-card: 96px;
   --chat-status-font-size: 12px;
+  /* The composer's largest share of what the reader can see (tray and text
+     together); see `.chat__input`. Phones get more, below. */
+  --composer-budget: calc(var(--composer-room, 100dvh) * 0.5);
   /* The composer's gap above the bottom edge, shared by the foot, the
      transcript clearance and the fade. The shell sets --shell-bottom-inset
      to 0 while fitted above a keyboard (app frames share it); otherwise this
@@ -124,6 +127,21 @@
      left with nothing to bring it back. `hidden` is the fallback. */
   overflow: hidden;
   overflow: clip;
+}
+/* With a phone keyboard open, half the visible room is only about six lines
+   beside a picture. A long draft may take two thirds, as long as 140px of chat
+   stays; when the keyboard leaves less than that, it keeps the half share.
+   Embedded chat sheets own their own sizing. */
+@media (max-width: 620px) {
+  .chat:not(.chat-embed *) {
+    --composer-budget: max(
+      calc(var(--composer-room, 100dvh) * 0.5),
+      min(
+        calc(var(--composer-room, 100dvh) * 2 / 3),
+        calc(var(--composer-room, 100dvh) - 140px)
+      )
+    );
+  }
 }
 
 /* An external Explorer/Finder drag claims the whole conversation, rather than
@@ -410,6 +428,20 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
+/* "Sending…" under a steered message. It takes no room, so the row keeps its
+   height when the agent takes the message. */
+.chat__steer-status {
+  align-self: stretch;
+  height: 20px;
+  margin-bottom: -20px;
+  padding-top: 4px;
+  box-sizing: border-box;
+  text-align: end;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 16px;
+}
+.chat__steer-status--concealed { visibility: hidden; }
 .chat__msg--marker { align-items: stretch; }
 .chat__msg--assistant {
   --activity-block-gap: 8px;
@@ -1576,6 +1608,33 @@
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
+
+/* Activity lines (Thinking, commands, Memory and the other work rows) are
+   secondary to the reply, so their labels sit a step below it. The 14px icon
+   column and the row's hit area stay put; the glyph is centred in that
+   column by the row, not by an offset. Reply text keeps its own size. */
+:is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+  --activity-glyph-size: 12px;
+  width: var(--activity-glyph-size);
+  height: var(--activity-glyph-size);
+  flex: none;
+}
+
+@media (min-width: 1024px) {
+  /* Give fine icon details another pixel on either side of the 12px lane.
+     The even glyph stays centred without shifting the labels. */
+  :where(html.mobius-desktop-density) .chat:is(:not(.chat-embed *), .chat-embed--project *)
+    :is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
+    --activity-glyph-size: calc(100% + 2px);
+  }
+}
+
+.chat__tool-name,
+.chat__activity-label,
+.chat__activity-think-label {
+  font-size: 12px;
+  line-height: 1.5;
+}
 /* A running step keeps the muted glyph (no colour accent) and breathes, so
    live work is visible without a purple mark in the transcript. */
 .chat__tool-icon--running { animation: chat-tool-running 1.6s ease-in-out infinite; }
@@ -2219,7 +2278,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted); /* CONTRACT: calm prose voice — regular UI font, NOT --mono; identifiers live in the expanded ToolBlock */
-  font-size: 13px;
 }
 
 /* Liveness IS the label — a masked solid-text sweep (the sibling's chat-
@@ -2279,6 +2337,79 @@
 }
 
 /* A quiet rail makes the expanded parent/child hierarchy scannable. */
+/* "Viewed 3 images": the pictures sit under the line without a tap, one
+   fixed-height row that scrolls sideways when there are many. */
+.chat__viewed-strip {
+  display: flex;
+  gap: 6px;
+  height: 56px;
+  margin: 2px 0 4px;
+  padding-inline-start: 20px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  /* Written by updateIconStripEdges: each edge fades only while more pictures
+     lie that way, as the shared icon strips do. */
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+}
+
+.chat__viewed-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat__viewed-strip-item {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.chat__viewed-thumb {
+  display: flex;
+  height: 56px;
+  min-width: 40px;
+  max-width: 160px;
+  overflow: hidden;
+  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline */
+  border-radius: 8px;
+  background: var(--surface); /* CONTRACT: opaque card/panel fill */
+}
+
+.chat__viewed-thumb--placeholder {
+  width: 56px;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.chat__viewed-thumb--loading {
+  opacity: 0.6;
+}
+
+.chat__viewed-thumb-button {
+  display: block;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.chat__viewed-thumb-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.chat__viewed-thumb-image {
+  display: block;
+  width: auto;
+  height: 100%;
+  max-width: 160px;
+  object-fit: cover;
+}
+
 .chat__activity-timeline {
   display: flex;
   flex-direction: column;
@@ -2450,12 +2581,10 @@
     min-height: 36px;
     gap: 8px;
   }
-  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
-    position: relative;
-    top: 1px;
-  }
+  /* Activity labels sit one step below the 16px reply text, and their icons
+     are centred by the row (no nudge). */
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
-    font: 400 16px/1.5 var(--font);
+    font: 400 14px/1.5 var(--font);
   }
 }
 
@@ -3025,7 +3154,8 @@
   /* The composer may never swallow the conversation. `--composer-room`
      (published by ChatView) is how much of this chat the reader can actually
      SEE — it follows visualViewport, so the phone's soft keyboard counts. The
-     composer takes at most half of that, and whatever the attach tray occupies
+     composer takes at most `--composer-budget` of that (half, or up to two
+     thirds on a phone), and whatever the attach tray occupies
      comes out of the text area's share rather than being added on top of it:
      before this, a 280px text area plus a 102px attach tray made a 406px
      composer that covered the entire visible area on a phone with the keyboard
@@ -3035,7 +3165,7 @@
   max-height: clamp(
     var(--composer-input-floor, 48px),
     calc(
-      var(--composer-room, 100dvh) * 0.5
+      var(--composer-budget)
       - var(--composer-reserve, calc(var(--pill-pad, 4px) * 2))
     ),
     280px
@@ -3134,7 +3264,7 @@
   opacity: 0;
 }
 
-/* ArrowUp keeps its established 24px SDK box, but its long straight edges read
+/* ArrowRight keeps its established 24px SDK box, but its long straight edges read
    optically light. Add a hairline around the existing path rather than
    enlarging the glyph. The idle microphone owns its lighter 22px treatment in
    ComposerMicIcon. */
@@ -3169,17 +3299,28 @@
 }
 
 .chat__send {
-  background: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  /* A compact 30px violet disc inside the unchanged 40px touch target: the
+     transparent border takes the difference and the fill stops at it. */
+  border-width: 5px;
+  padding: 0;
+  background-clip: padding-box;
+  background-color: var(--accent); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
-  background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
+  background-color: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
-  background: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
+  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
   cursor: not-allowed;
+}
+
+/* Forced colours draw a transparent border as a system-colour ring; keep it
+   the original hairline rather than a 5px band. */
+@media (forced-colors: active) {
+  .chat__send { border-width: 1px; }
 }
 
 /* Stop button — keep the 40px touch target, but remove the visible circular
@@ -3653,14 +3794,14 @@
   /* The tray, not the pill, takes the extra side inset, so cards keep their
      10px edge gap while the text row stays exactly where it was. */
   --tray-pad-inline: 6px;
-  /* With the keyboard open, half the visible room is ~230px on a phone: a
-     full 96px card plus its chrome left the text ~4 lines. The words are what
-     the owner is writing, so they are paid first: the pending card gives back
-     height until the text area can show six lines (16px × 1.45 plus its 8px
-     padding), and only once the card is down to its 24px remove-control badge
-     does the text shrink below that. The pill's total stays inside the same
-     half-room budget, so the conversation keeps the larger share. */
+  /* With the keyboard open, a full 96px card plus its chrome leaves the text
+     few lines. The words are what the owner is writing, so they are paid
+     first: the pending card gives back height until the text area can show six
+     lines (16px × 1.45 plus its 8px padding; ten on a phone, below), and only
+     once the card is down to its floor does the text shrink below that. The
+     pill's total stays inside the same budget as plain text. */
   --composer-input-floor: 24px;
+  --composer-card-floor: 24px; /* its remove control */
   --composer-text-floor: calc(6 * 16px * 1.45 + 8px);
   --composer-stack-chrome: calc(
     var(--tray-pad-top) + var(--tray-pad-bottom)
@@ -3669,9 +3810,9 @@
     + var(--pill-border) * 2
   );
   --composer-attach-card: clamp(
-    24px,
+    var(--composer-card-floor),
     calc(
-      var(--composer-room, 100dvh) * 0.5
+      var(--composer-budget)
       - var(--composer-stack-chrome)
       - var(--composer-text-floor)
     ),
@@ -3693,6 +3834,14 @@
 @media (min-width: 1024px) {
   .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__pill--with-attach {
     --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
+  }
+}
+/* A phone's larger budget has room for ten lines, and for a picture that stays
+   recognisable beside its ×. */
+@media (max-width: 620px) {
+  .chat:not(.chat-embed *) .chat__pill--with-attach {
+    --composer-text-floor: calc(10 * 16px * 1.45 + 8px);
+    --composer-card-floor: 40px;
   }
 }
 /* Keep the text row's alignment independent of the attachment tray;
@@ -5258,19 +5407,27 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 /* ── Queued messages tray ──────────────────────────── */
 
+/* A slim card: one row height, start inset and icon column for the header and
+   every message, and bare trailing controls. */
 .queued {
+  --foot-row-h: 32px;
+  --foot-row-pad-start: 12px;
+  --foot-row-pad-end: 2px;
+  --foot-row-gap: 8px;
+  /* Hit area of every trailing control (the glyphs themselves are smaller). */
+  --foot-row-control: 32px;
   /* Same column as the composer/rail/CTA (720px) — the tray previously sat
      48px wider than the pill it feeds (owner catch, 2026-07-17). */
+  box-sizing: border-box;
   width: 100%;
   max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
+  overflow: clip;
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 12px;
-  padding: 6px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
   /* Same transform/opacity entrance as the CTA — the tray shares the foot's
      ResizeObserver, so no height/margin animation here. No fill mode: see the
      CTA button's entrance note. */
@@ -5280,23 +5437,23 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .queued__bar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  border-bottom: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  margin-bottom: 4px;
+  padding-inline-end: var(--foot-row-pad-end);
 }
 
 .queued__hdr {
   flex: 1;
   min-width: 0;
+  min-height: var(--foot-row-h);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 4px 8px 6px;
-  gap: 8px;
+  gap: var(--foot-row-gap);
+  padding: 0 calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)) 0 var(--foot-row-pad-start);
   cursor: pointer;
-  border-radius: 6px;
+  border-radius: 11px;
   transition: background 0.15s;
   user-select: none;
+  font-size: var(--chat-status-font-size);
+  line-height: 1.3;
 }
 
 .queued__hdr:focus-visible {
@@ -5304,47 +5461,34 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   outline-offset: -2px;
 }
 
-.queued--collapsed .queued__bar {
-  border-bottom: 0;
-  margin-bottom: 0;
-}
-
-.queued__send-held {
-  margin-top: 0;
-}
-
-.queued--collapsed {
-  gap: 0;
-}
-
-.queued__hdr-chevron {
+.queued__icon {
   flex-shrink: 0;
+  color: var(--text); /* CONTRACT: same ink as the Goal flag and Waiting clock */
+}
+
+.queued__chevron {
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
   transition: transform 0.15s;
 }
+.queued [aria-expanded="true"] > .queued__chevron { transform: rotate(90deg); }
 
-.queued__hdr-chevron--collapsed {
-  transform: rotate(-90deg);
-}
-
+/* Many queued messages scroll inside the tray, so the composer keeps its room. */
 .queued__items {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  max-height: calc(var(--composer-room, 100dvh) * 0.4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .queued__count {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
 }
 
 .queued__hint {
-  font-size: 11px;
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
-  opacity: 0.75;
   flex: 1;
   text-align: right;
   overflow: hidden;
@@ -5353,24 +5497,33 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 .queued__row {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 0;
-  border-radius: 8px;
+  padding-inline-end: var(--foot-row-pad-end);
   transition: background 0.15s;
+}
+
+.queued__bar + .queued__items > .queued__row,
+.queued__row + .queued__row {
+  border-block-start: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
 }
 
 .queued__toggle {
   flex: 1;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: var(--foot-row-gap);
   margin-right: 4px;
-  padding: 8px 6px 8px 10px;
+  min-height: var(--foot-row-h);
+  padding: 6px 0 6px var(--foot-row-pad-start);
   background: none;
   border: none;
   text-align: left;
   font: inherit;
+  font-size: 13px;
+  line-height: 20px;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   cursor: pointer;
   min-width: 0;
@@ -5385,20 +5538,17 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   cursor: default;
 }
 
-.queued__chevron {
-  flex-shrink: 0;
-  margin-top: 5px;
-  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
-  transition: transform 0.15s;
+.queued__toggle:focus-visible {
+  outline: 2px solid var(--accent); /* CONTRACT: focus ring inside the clipped card */
+  outline-offset: -2px;
 }
 
-.queued__chevron--open {
-  transform: rotate(180deg);
-}
+/* Icons stay on the first line of an expanded message. */
+.queued__toggle > .queued__icon,
+.queued--sending .queued__toggle > svg { flex-shrink: 0; margin-top: 3px; }
+.queued__toggle > .queued__chevron { margin-top: 4px; }
 
 .queued__text {
-  font-size: 14px;
-  line-height: 1.4;
   white-space: pre-wrap;
   word-break: break-word;
   min-width: 0;
@@ -5411,23 +5561,27 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   text-overflow: ellipsis;
 }
 
+/* An opened message shows about eight lines and scrolls inside itself. */
+.queued__row--expanded .queued__text {
+  max-height: 160px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 /* Files attached to a queued message. A message that is only a picture has no
-   text, so this is the whole row; with text it sits after it. */
+   text, so this is the whole row; with text only their number sits after it. */
 .queued__files {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
+  gap: 4px;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 50%;
-  font-size: 13px;
-  line-height: 1.5;
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-variant-numeric: tabular-nums;
 }
 
 .queued__files--only {
   flex: 1;
-  max-width: none;
 }
 
 .queued__files svg {
@@ -5450,116 +5604,122 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 .queued__in-composer {
   flex-shrink: 0;
-  height: 30px;
-  margin: 3px 4px 0 2px;
+  height: var(--foot-row-control);
   padding: 0 8px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: 8px;
   background: none;
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--chat-status-font-size);
   line-height: 1.2;
   color: var(--text); /* CONTRACT: theme text on the tinted row */
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.15s, border-color 0.15s;
+  transition: background-color 0.15s;
 }
 .queued__in-composer:disabled {
   cursor: default;
 }
 .queued__in-composer:not(:disabled):active {
-  background: color-mix(in srgb, var(--text) 14%, var(--surface-2)); /* CONTRACT: neutral press fill, as the other queued actions give on touch */
+  background: color-mix(in srgb, var(--text) 14%, transparent); /* CONTRACT: neutral press fill, as the other queued actions give on touch */
 }
 .queued__in-composer:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--accent); /* CONTRACT: focus ring on the visible well */
+  outline: 2px solid var(--accent); /* CONTRACT: focus ring on the hit area */
+  outline-offset: -2px;
 }
 
-/* Compact, evenly spaced send / edit / cancel wells. The button IS the visible
-   well now (no oversized transparent target or per-button nudges), so the row
-   of actions takes less of the queued message's width and spaces uniformly. */
+/* A steered message whose place in the transcript is out of view: its row stays
+   above the chat box, without actions, until the agent has it. It replaces the
+   queued row in place, so it does not rise again. */
+.queued--in-place { animation: none; }
+.queued--sending .queued__toggle { margin-right: calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)); }
+.queued__sending {
+  flex-shrink: 0;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: var(--chat-status-font-size);
+}
+
+/* Bare send / edit / cancel glyphs in 32px hit areas side by side, so the row
+   needs no taller button wells. */
 .queued__action {
   flex-shrink: 0;
-  width: 30px;
-  height: 30px;
-  /* Sit the well against the first line of queued text. */
-  margin-top: 3px;
+  width: var(--foot-row-control);
+  height: var(--foot-row-control);
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--surface-2); /* CONTRACT: neutral compact well on opaque fill */
-  border: 1px solid var(--border-light); /* CONTRACT: subtle hairline around the well */
+  padding: 0;
+  background: transparent;
+  border: 0;
   border-radius: 8px;
   color: var(--muted); /* CONTRACT: low-contrast icon on opaque fill */
   cursor: pointer;
-  transition: color 0.15s, background-color 0.15s, border-color 0.15s, transform 0.08s;
-}
-
-/* One consistent, tight gap between every action. */
-.queued__action + .queued__action {
-  margin-left: 3px;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.15s, background-color 0.15s, transform 0.08s;
 }
 
 .queued__action svg {
   display: block;
 }
 
-/* Repeated as :hover inside the fine-pointer block below; one selector list
-   would put hover back on touch. */
+.queued__action:not(:disabled):active {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  transform: scale(0.9);
+}
+
 .queued__cancel:not(:disabled):active {
   color: var(--danger); /* CONTRACT: removal becomes destructive only at interaction */
-  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
-  border-color: color-mix(in srgb, var(--danger) 32%, var(--border-light));
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+/* A mouse needs less: the same slimmer row whether one message waits or
+   several, with tighter corners to match. Touch keeps the 32px target. */
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .queued { --foot-row-h: 28px; --foot-row-control: 28px; border-radius: 10px; }
+  .queued__toggle { padding-block: 4px; }
 }
 
 /* Hover fills belong to fine pointers only. A touch tap leaves :hover on the
    tapped element until the next tap elsewhere, so an ungated rule kept the
    header or row lit after every expand/collapse. The row lifts halfway toward
-   --surface-2 rather than sinking to --bg (which read as a hole punched in the
-   tray) or reaching --surface-2 itself, the action wells' own fill, which
-   would erase them. */
+   --surface-2 rather than sinking to --bg, which read as a hole punched in the
+   tray. */
 @media (hover: hover) and (pointer: fine) {
   .queued__hdr:hover {
     background: var(--surface-2); /* CONTRACT: secondary opaque fill */
   }
 
   .queued__row:hover {
-    background: color-mix(in srgb, var(--surface-2) 50%, var(--surface)); /* CONTRACT: opaque lift that stays below the wells' --surface-2 */
+    background: color-mix(in srgb, var(--surface-2) 50%, var(--surface)); /* CONTRACT: opaque lift on the tray's fill */
   }
 
   .queued__row--in-composer:hover {
     background: var(--sel-fill, var(--surface-2));
   }
 
-  /* Every action lights a fill of its own: a colour change alone left Edit
-     without a highlight, unlike Send now and Cancel, whose own fills follow
-     and win. Stop editing's wash stands clear of its tinted row's. */
-  .queued__action:not(:disabled):hover {
-    color: var(--text);
-    background: color-mix(in srgb, var(--text) 9%, var(--surface-2)); /* CONTRACT: neutral raised fill on opaque surface */
-    border-color: color-mix(in srgb, var(--text) 22%, var(--border-light));
-  }
-
+  .queued__action:not(:disabled):hover,
   .queued__in-composer:not(:disabled):hover {
-    background: color-mix(in srgb, var(--text) 9%, var(--surface-2)); /* CONTRACT: neutral raised fill on opaque surface */
-    border-color: color-mix(in srgb, var(--text) 22%, var(--border-light));
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
   }
 
   .queued__steer:not(:disabled):hover {
     color: var(--accent); /* CONTRACT: forwarding stays neutral at rest and reveals its meaning on interaction */
-    background: color-mix(in srgb, var(--accent) 9%, var(--surface));
-    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-light));
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
   .queued__cancel:not(:disabled):hover {
     color: var(--danger); /* CONTRACT: removal becomes destructive only at interaction */
-    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
-    border-color: color-mix(in srgb, var(--danger) 32%, var(--border-light));
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
   }
 }
 
-.queued__action:not(:disabled):active {
-  transform: scale(0.9);
+/* The first tap turned × into ✓: it stands out until the second, under a
+   pointer too. */
+.queued__cancel[data-armed]:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 14%, transparent); /* CONTRACT: neutral raised fill on opaque surface */
 }
 
 .queued__action:disabled {
@@ -5568,13 +5728,13 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .queued__action { transition: color 0.15s, background-color 0.15s, border-color 0.15s; }
+  .queued__action { transition: color 0.15s, background-color 0.15s; }
   .queued__action:not(:disabled):active { transform: none; }
 }
 
 .queued__action:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--accent); /* CONTRACT: focus ring on the visible well */
+  outline: 2px solid var(--accent); /* CONTRACT: focus ring on the hit area */
+  outline-offset: -2px;
 }
 
 /* ── Screen-reader-only utility ─────────────────────────────────────────── */
@@ -5592,8 +5752,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 /* ── Hit-area expansion for small × buttons ─────────────────────────────── */
-/* Queued actions already carry real 44×44 targets. The attachment remove
-   control is absolutely positioned and keeps the inset-expansion pattern. */
+/* The attachment remove control is absolutely positioned and keeps the
+   inset-expansion pattern. */
 .chat__attach-card-remove::after {
   content: '';
   position: absolute;
@@ -5633,7 +5793,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   display: block;
   white-space: normal;
   color: var(--danger);
-  font-size: 14px;
+  font-size: var(--chat-status-font-size);
   line-height: 1.4;
 }
 

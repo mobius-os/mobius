@@ -15,9 +15,9 @@ export function queuedPreview(text) {
   return { preview: `${firstLine.slice(0, end)}…`, needsTruncation }
 }
 
-// What the tray shows for a message's attached files: the first name, plus how
-// many more. Without it a message that is only a picture has no text at all
-// and its row would be blank.
+// Names a message's attached files: the first name, plus how many more. A
+// message that is only a picture has no text at all, so this is its whole row;
+// beside text the tray shows only the count and keeps this as its label.
 export function queuedFilesLabel(attachments) {
   const names = (attachments || []).map(file => file?.name).filter(Boolean)
   if (names.length === 0) return ''

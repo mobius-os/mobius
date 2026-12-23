@@ -1093,10 +1093,12 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # Additions name uploads in this chat; metadata and existing attachments
-  # are taken from the server. Identity and ordering belong to the queue.
+  # Additions name uploads in this chat and removals name files already on the
+  # message; metadata and every other existing attachment are taken from the
+  # server. Identity and ordering belong to the queue.
   content: str
   add_attachments: list[str] = Field(default_factory=list)
+  remove_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):
@@ -1147,6 +1149,8 @@ class NotificationAction(BaseModel):
   completed_at: datetime | None = None
   deleted_at: datetime | None = None
   expires_at: datetime | None = None
+  # What recovering the project did with the people who joined it by link.
+  link_access: Literal["keep", "end"] | None = None
 
   @model_validator(mode="after")
   def require_coherent_action(self):
@@ -1155,6 +1159,8 @@ class NotificationAction(BaseModel):
       "recover_app": "app",
       "recover_project": "project",
     }.get(self.action)
+    if self.link_access is not None and recovery_type != "project":
+      raise ValueError("only recovering a project settles link access")
     has_recovery_fields = any(value is not None for value in (
       self.resource_type, self.resource_id, self.resource_generation,
     ))

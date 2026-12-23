@@ -39,11 +39,12 @@ from pathlib import Path
 from typing import Any
 
 from app import helper_hosts
+from app.claude_costs import turn_cost
 from app.helper_hosts import Host, HostKey, TurnEnvFile
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.runtime_types import prompt_not_sent_result
 from app.silent_chat_note import split_notes
-from app.usage_metrics import normalize_claude_helper_usage
+from app.usage_metrics import claude_call_input_tokens, normalize_claude_helper_usage
 
 log = logging.getLogger(__name__)
 
@@ -253,6 +254,28 @@ class HelperReport:
     return self.stop_message if self.stop_message else self.candidate
 
 @dataclasses.dataclass
+class HostCostShare:
+  """One helper turn's part of the spend its host process reports.
+
+  The host's ResultMessages carry the Claude CLI's running cost for the whole
+  process (its dispatcher and every helper, output counted in full), and one
+  normally follows each helper's end, when Claude wakes the dispatcher with its
+  notification. Each report's increase goes to the helpers that ran since the
+  previous one, split by their own calls' input there. A share is therefore an
+  estimate, though the shares add up to what the host spent.
+  """
+  weight: int = 0  # this turn's call input since the host's last report
+  usd: float = 0.0
+  known: bool = True
+  # Resolves to the USD, or None when unknown, once the turn settles.
+  settled: asyncio.Future | None = None
+
+  def settle(self) -> None:
+    if self.settled is not None and not self.settled.done():
+      self.settled.set_result(round(self.usd, 6) if self.known else None)
+
+
+@dataclasses.dataclass
 class HelperTurn:
   """One helper turn dispatched into the host."""
   dispatch_id: str
@@ -268,6 +291,7 @@ class HelperTurn:
   report: HelperReport = dataclasses.field(default_factory=HelperReport)
   # Per-call usage of this turn's own model calls, by Claude message id.
   call_usage: dict = dataclasses.field(default_factory=dict)
+  cost: HostCostShare = dataclasses.field(default_factory=HostCostShare)
   dispatch_error: str | None = None
   dispatch_tool_error: bool = False
   dispatch_consumed: bool = False
@@ -394,6 +418,10 @@ class ClaudeHelperHost(Host):
     self.dispatcher_last: str | None = None
     self.session_id: str | None = None
     self.process_group_id: int | None = None
+    # The process's last reported running cost (None: the next report is only a
+    # baseline), and the started turns still owed a share, by dispatch id.
+    self._reported_cost: float | None = None
+    self._costed: dict[str, HelperTurn] = {}
 
   # ------------------------------------------------------------------ life
 
@@ -459,6 +487,8 @@ class ClaudeHelperHost(Host):
       )) from exc
     self._client = client
     self.session_id = resume
+    # A resumed session may restore its earlier total; a fresh one starts at 0.
+    self._reported_cost = None if resume else 0.0
     self._oom_kills_at_start = cgroup_oom_kill_count()
     self.process_group_id = _claude_process_group_id(client)
     lower_process_group_priority(
@@ -474,6 +504,7 @@ class ClaudeHelperHost(Host):
       dispatch.cancel()
     for turn in list(self._turn_by_dispatch.values()):
       turn.finish("failed", "The helper host shut down.")
+    self._settle_costs_unknown()
     if self._reader is not None:
       self._reader.cancel()
     client, self._client = self._client, None
@@ -712,6 +743,7 @@ class ClaudeHelperHost(Host):
           continue
         if isinstance(message, ResultMessage):
           self._save_session(getattr(message, "session_id", None))
+          self._on_cost_report(message.total_cost_usd)
           self._dispatcher_replied(message)
           continue
         parent = getattr(message, "parent_tool_use_id", None)
@@ -739,6 +771,8 @@ class ClaudeHelperHost(Host):
           # Claude repeats one model call's message per content block; the
           # latest copy carries that call's most complete usage.
           if message.message_id and isinstance(message.usage, dict):
+            if message.message_id not in turn.call_usage:
+              turn.cost.weight += claude_call_input_tokens(message.usage)
             turn.call_usage[message.message_id] = message.usage
           turn.refused = message.stop_reason == "refusal"
           if error:
@@ -790,6 +824,38 @@ class ClaudeHelperHost(Host):
       if not turn.done.is_set():
         turn.host_lost = True
       turn.finish("failed", summary)
+    self._settle_costs_unknown()
+
+  def _on_cost_report(self, total) -> None:
+    """Credit the host's spend since its last report to the helpers that ran."""
+    if not isinstance(total, (int, float)) or isinstance(total, bool):
+      return
+    previous, delta = self._reported_cost, turn_cost(total, self._reported_cost)
+    # A regression (a zeroed stand-in result) is no baseline: the next report
+    # starts a fresh one. A turn that already made calls before a baseline has
+    # an unknown share.
+    self._reported_cost = None if previous is not None and delta is None else float(total)
+    turns = list(self._costed.values())
+    if delta is None:
+      for turn in turns:
+        if turn.cost.weight or previous is not None:
+          turn.cost.known = False
+    else:
+      recipients = [turn for turn in turns if turn.cost.weight] or turns
+      weight = sum(turn.cost.weight for turn in recipients)
+      for turn in recipients:
+        turn.cost.usd += delta * (turn.cost.weight / weight if weight else 1 / len(recipients))
+    for turn in turns:
+      turn.cost.weight = 0
+      if turn.done.is_set():
+        del self._costed[turn.dispatch_id]
+        turn.cost.settle()
+
+  def _settle_costs_unknown(self) -> None:
+    for turn in self._costed.values():
+      turn.cost.known = False
+      turn.cost.settle()
+    self._costed.clear()
 
   def _turn_for_parent(self, tool_use_id: str) -> HelperTurn | None:
     agent = self._agent_of_tool_use.get(tool_use_id)
@@ -823,6 +889,7 @@ class ClaudeHelperHost(Host):
       if turn.launch_tool_use_id is None:
         turn.launch_tool_use_id = message.tool_use_id
     turn.started.set()
+    self._costed[turn.dispatch_id] = turn
     identity = self._agent_identity.pop(message.task_id, None)
     if identity is not None and not identity.done():
       identity.set_result(turn)
@@ -1125,9 +1192,10 @@ def _host_options(
   from app.claude_sdk_runner import (
     _CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
     _CLAUDE_NATIVE_SCHEDULING_TOOLS,
-    _CLAUDE_UNUSED_BUILTINS,
+    CLAUDE_BUILTIN_TOOLS,
     _claude_cli_path,
     _system_prompt_with_register,
+    claude_setting_sources,
   )
   from app.connectors import claude_mcp_config_handle
   from app.platform_tools import CONTROL_SERVER_NAME, claude_control_servers
@@ -1142,7 +1210,7 @@ def _host_options(
     *BUILTIN_HELPER_TOOLS,
     *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
     *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-    *_CLAUDE_UNUSED_BUILTINS,
+    "SendMessage",
   ]
 
   # The Agent tool accepts only model aliases, so the exact model lives on
@@ -1176,7 +1244,7 @@ def _host_options(
       env=host_env,
       resume=resume,
       strict_mcp_config=True,
-      setting_sources=["user", "project"] if skills_enabled else None,
+      setting_sources=claude_setting_sources(skills_enabled),
       include_partial_messages=True,
       # Without this the SDK forwards helper tools, but not the text that
       # owns its visible answer.
@@ -1184,10 +1252,13 @@ def _host_options(
       # Pinned like the chat runner: an unset mode is auto mode on newer CLIs.
       permission_mode="default",
       can_use_tool=allow_all,
+      # The pool every helper draws from, plus the two the dispatcher uses.
+      # Never `Skill`: the SDK's skill filter covers only the dispatcher, so
+      # helpers would be sent every bundled skill.
+      tools=[*CLAUDE_BUILTIN_TOOLS, "Agent", "SendMessage"],
       disallowed_tools=[
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
         *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-        *_CLAUDE_UNUSED_BUILTINS,
         "Workflow",
       ],
       agents=agents,
@@ -1214,8 +1285,6 @@ def _host_options(
       extra_args={"settings": json.dumps({"disableWorkflows": True}),
                   "replay-user-messages": None},
     )
-    if skills_enabled:
-      options["skills"] = "all"
     # tools/list precedes any child call, so it cannot use a child's bearer.
     # Share reviewed metadata only, for this host's lifetime. Execution still
     # fetches the live catalogue with the hook-stamped exact child identity.
@@ -1320,6 +1389,7 @@ async def run_claude_host_turn(
       sink=bc, env_file=env_file, compaction_refresh=compaction_refresh,
     )
 
+  turn.cost.settled = asyncio.get_running_loop().create_future()
   factory = _host_options(
     key=helper_host_key, host_env=host_env, skill_text=skill_text,
     connector_plan=connector_plan, skills_enabled=skills_enabled, model=model,
@@ -1375,6 +1445,8 @@ async def run_claude_host_turn(
         "session_id": resume_reference(host.session_id, turn),
         "cost_usd": None,
         "error": None,
+        # The host reports this turn's cost after it ends; see HostCostShare.
+        "cost_report": turn.cost.settled,
       }
       if turn.provider_responded:
         result["provider_responded"] = True

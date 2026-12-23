@@ -168,6 +168,25 @@ for (const how of ['the retry', 'a refresh']) {
   })
 }
 
+// The save may have landed, so the text put back is not in the file yet.
+for (const leaving of [false, true]) {
+  test(`text put back as it was after a lost answer is saved ${leaving ? 'as the project is left' : 'once the connection is back'}`, async () => {
+    const finder = await typeWhileAway('lost', 'mine\n')
+    try {
+      finder.type('one\n')
+      await settle()
+      const closing = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(closing)
+      assert.equal(closing.defaultPrevented, true, 'closing the page asks first')
+      assert.equal(server.files['notes.txt'], 'mine\n')
+      server.away = null
+      if (leaving) finder.view.unmount()
+      else assert.ok(await until(() => finder.status() === 'Saved'))
+      assert.ok(await until(() => server.files['notes.txt'] === 'one\n'))
+    } finally { finder.view.unmount() }
+  })
+}
+
 test('a refresh that finds the text already saved clears the warning', async () => {
   const finder = await typeWhileAway('lost', 'mine\n')
   try {

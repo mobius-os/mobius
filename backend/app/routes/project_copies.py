@@ -5,6 +5,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import secrets
 import uuid
@@ -72,13 +73,42 @@ def eligible(path: str, excluded: frozenset[str] = EXCLUDED) -> bool:
   return not is_credential_file(rel.name)
 
 
+# How many left-out paths the owner's review names before "and more".
+LEFT_OUT_SHOWN = 20
+
+
+def _left_out_as(path: str) -> str:
+  """How the review names a file or folder (with a trailing slash) a copy
+  never includes: by the outermost folder that keeps it out, else by itself."""
+  parts = path.split('/')
+  for depth in range(1, len(parts)):
+    folder = '/'.join(parts[:depth])
+    if not eligible(folder + '/x'):
+      return folder + '/'
+  return path
+
+
+def _shown(path: str) -> str:
+  """A path as text, no two alike: bytes that are not valid UTF-8 and control
+  characters show escaped, and so do the backslashes a name really has."""
+  text = os.fsencode(path.replace('\\', '\\\\')).decode('utf-8', 'backslashreplace')
+  return re.sub(r'[\x00-\x1f\x7f]', lambda odd: f'\\x{ord(odd[0]):02x}', text)
+
+
 def digest(value: dict) -> str:
   return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def source_package(project) -> dict:
+def source_package(project, left_out: set[str] | None = None) -> dict:
+  """Every file of the project a copy may hold. ``left_out``, when given,
+  collects what it never does (``eligible``; links too): the owner sees it
+  before sharing, rather than hearing of it from the recipient. Both come
+  from one bounded look at the project, so a list is never partial: a
+  project too large to look through is refused."""
   root = _project_root(project)
-  listing = workspace_files.list_entries(root, root, recursive=True, hidden_dirs=EXCLUDED)
+  passed_over: list[str] = []
+  looked_in: list[str] = []
+  listing = workspace_files.list_entries(root, root, recursive=True, hidden_dirs=EXCLUDED, left_out=passed_over, looked_in=looked_in)
   if listing['truncated']:
     raise HTTPException(413, 'Too many files to review. Reduce the project files before sharing.')
   files = []
@@ -86,6 +116,7 @@ def source_package(project) -> dict:
   for item in sorted(listing['entries'], key=lambda row: row['path']):
     path = item['path']
     if not eligible(path):
+      passed_over.append(path)
       continue
     target = workspace_files.resolve_path(root, path)
     if not target.is_file():
@@ -99,6 +130,11 @@ def source_package(project) -> dict:
   package = {'format': 'mobius-project-copy-v1', 'name': project.name, 'project_type': project.project_type, 'files': files}
   if len(json.dumps(package).encode()) > MAX_PACKAGE:
     raise HTTPException(413, 'The project copy exceeds the sharing limit.')
+  if left_out is not None:
+    # A folder that keeps its files out (``Data``) is named even with nothing
+    # in it, and once for everything below it.
+    passed_over += [folder for folder in looked_in if not eligible(folder + 'x')]
+    left_out.update(map(_left_out_as, passed_over))
   return package
 
 
@@ -149,7 +185,12 @@ def share_view(row):
 
 @router.get('/projects/{project_id}/preview')
 def preview_source(project_id: str, _: models.Owner = Depends(get_current_owner_for_lifecycle_control), db: Session = Depends(get_db)):
-  return preview(source_package(_live_project(db, project_id)), selection=True)
+  left_out: set[str] = set()
+  package = source_package(_live_project(db, project_id), left_out)
+  return {
+    **preview(package, selection=True),
+    'left_out': [_shown(path) for path in sorted(left_out)[:LEFT_OUT_SHOWN]], 'left_out_more': len(left_out) > LEFT_OUT_SHOWN,
+  }
 
 @router.get('/projects/{project_id}/shares')
 def list_shares(project_id: str, _: models.Owner = Depends(get_current_owner_for_lifecycle_control), db: Session = Depends(get_db)):

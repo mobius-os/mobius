@@ -492,3 +492,21 @@ test('a second lost answer is settled too, and so is one that breaks off', async
   assert.ok(broken.unanswered)
   assert.equal(saveFailure(broken, true).offline, true)
 })
+
+test('settling a lost save for typing a later save has overtaken neither saves nor asks', async () => {
+  for (const [lands, removed] of [[true, false], [false, false], [true, true]]) {
+    const server = fakeServer('a.txt', 'one\n')
+    const from = { path: 'a.txt', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null, since: server.log.rows.length }
+    loseNext(server, { lands })
+    const { unanswered } = await saveTypedText(server.source, { ...from, text: 'mine\n' }).then(() => null, error => error)
+    const saves = server.writes.length
+    if (removed) delete server.files['a.txt']
+    else server.files['a.txt'] = 'the later typing\n'
+    const older = await saveTypedText(server.source, { ...from, text: 'mine, longer\n', unanswered, overtaken: () => true })
+      .then(() => null, error => error)
+    assert.equal(older?.code, 'overtaken')
+    assert.equal(older.choice, undefined)
+    assert.equal(server.writes.length, saves)
+    assert.equal(server.files['a.txt'], removed ? undefined : 'the later typing\n')
+  }
+})

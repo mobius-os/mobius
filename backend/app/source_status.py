@@ -590,6 +590,11 @@ def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
   written whole, never split into a shared index in the Git directory, and
   no file system monitor is started for it.
 
+  The copy keeps the index's own timestamp. Git reads a file again, rather
+  than trusting its recorded size and time, when the file is as new as the
+  index ("racily clean"); a copy stamped later would hide a same-size rewrite
+  made in the index's tick, and the tree would name bytes no longer on disk.
+
   A nested checkout with no commit yet cannot be staged; it is left out and
   named in ``left_out`` so the rest of the tree is still read.
   """
@@ -604,7 +609,7 @@ def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
     store.mkdir()
     private_index = Path(scratch, "index")
     if index.is_file():
-      shutil.copyfile(index, private_index)
+      shutil.copy2(index, private_index)
     env = {
       "GIT_INDEX_FILE": str(private_index),
       "GIT_OBJECT_DIRECTORY": str(store),

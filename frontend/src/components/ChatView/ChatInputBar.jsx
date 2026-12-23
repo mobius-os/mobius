@@ -45,7 +45,7 @@
  * ║      Without it, tapping × steals focus → iOS collapses kb.      ║
  * ║                                                                  ║
  * ║   4. ICONS COME FROM THE APPS-SDK-UI PACKAGE                     ║
- * ║      Primary action: `ArrowUp` (24) for send, filtered SDK       ║
+ * ║      Primary action: `ArrowRight` (24) for send, filtered SDK    ║
  * ║      `Mic` (22) for idle, and `Stop` (28) while streaming.       ║
  * ║      The package ships these — don't substitute hand-rolled      ║
  * ║      paths.                                                       ║
@@ -88,7 +88,7 @@ import { useCallback, useRef, useState, useEffect, useLayoutEffect } from 'react
 import ComposerEditor from './ComposerEditor.jsx'
 import { editorText, editorSelection, selectEditorRange, markdownEditorView } from './textEditor.js'
 import FileChips from './FileChips.jsx'
-import { ArrowUp, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowRight, DoubleChevronRight, Stop } from '@openai/apps-sdk-ui/components/Icon'
 import {
   composerHistoryDirection,
 } from './composerHistory.js'
@@ -171,7 +171,7 @@ function draftLeadsWithCommand(text) {
 export function PrimaryActionGlyphs({ action }) {
   return (
     <span className={`chat__action-glyphs chat__action-glyphs--${action}`} aria-hidden="true">
-      <ArrowUp className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
+      <ArrowRight className="chat__action-glyph chat__action-glyph--send" width={24} height={24} />
       <DoubleChevronRight className="chat__action-glyph chat__action-glyph--steer" width={20} height={20} />
       <Stop className="chat__action-glyph chat__action-glyph--stop" width={28} height={28} />
     </span>
@@ -335,7 +335,13 @@ export function PrimaryAction({
  *   messageHistory     — sent owner messages as composerHistory entries,
  *                        oldest first (composerHistoryFromMessages).
  *   queuedMessages     — visible queued rows; ↑ and the pencil open them here.
- *   onSaveQueued       — the queue's save, (cid, text) → outcome string.
+ *   onSaveQueued       — the queue's save, (cid, text, chips) → outcome string.
+ *   queuedEditFiles    — the files of queued messages, one chip each with the
+ *                        message's cid as `group`; `saved` marks a file already
+ *                        on the message (useQueuedEditFiles). While one is open
+ *                        here its chips replace the draft's in the tray.
+ *   onRemoveQueuedEditFile — takes one of those chips off, by chip.
+ *   onDiscardQueuedEditFiles — drops a message's unsaved file changes, by cid.
  *   draftAside         — { set, take }: keeps the draft stored while history
  *                        shows another message, and hands it back.
  *   queuedComposerRef  — caller-owned ref. The bar installs
@@ -390,6 +396,7 @@ export default function ChatInputBar({
   onSaveQueued,
   queuedEditFiles = [],
   onRemoveQueuedEditFile,
+  onDiscardQueuedEditFiles,
   draftAside,
   queuedComposerRef,
   onQueuedInComposerChange,
@@ -568,16 +575,19 @@ export default function ChatInputBar({
     }
     return () => { slashTriggerRef.current = null }
   }, [slashTriggerRef, input, inputRef])
-  const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
+  // Once the open message starts, its own files went with it; only files added
+  // in this edit are still the owner's to place.
+  const openedStarted = composerHistory.position?.kind === 'started'
+  const editingFiles = openedQueuedKey
+    ? queuedEditFiles.filter(file => file.group === openedQueuedKey && !(openedStarted && file.saved))
+    : []
   const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
-  const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
+  const startedWithFiles = openedStarted && editingFiles.length > 0
   const backToDraft = useCallback(() => {
     if (composerHistory.saving) return
-    for (const file of queuedEditFiles) {
-      if (file.group === openedQueuedKey) onRemoveQueuedEditFile?.(file.id)
-    }
+    if (openedQueuedKey) onDiscardQueuedEditFiles?.(openedQueuedKey)
     escape()
-  }, [composerHistory.saving, escape, openedQueuedKey, queuedEditFiles, onRemoveQueuedEditFile])
+  }, [composerHistory.saving, escape, openedQueuedKey, onDiscardQueuedEditFiles])
 
   // The queue tray is ChatView's sibling of this bar; its pencil, × and Stop
   // editing reach the box through this caller-owned ref, like
@@ -968,7 +978,9 @@ export default function ChatInputBar({
             <FileChips
               files={activeFiles}
               disabled={composerHistory.saving}
-              onRemove={openedQueuedKey ? onRemoveQueuedEditFile : onRemoveFile}
+              onRemove={openedQueuedKey
+                ? id => onRemoveQueuedEditFile?.(editingFiles.find(file => file.id === id))
+                : onRemoveFile}
               chatId={chatId}
             />
           )}

@@ -1,0 +1,357 @@
+"""A guest room's processes and threads: counted against a small budget given
+here, refused past it without touching anything outside the room, and ended
+when the room's program exits.
+
+The room runs for real (``scripts/mobius_fence.py``: seccomp, the supervisor,
+the task count), minus its Landlock walls, which need Linux 6.12 or later; the
+last test runs a complete room, with its walls, where the host can build one.
+Every program here also caps its own forks, whatever the room allows.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+FENCE = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
+HARD_CAP = 64
+
+
+def _fence():
+  spec = importlib.util.spec_from_file_location("fence_under_test", FENCE)
+  fence = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(fence)
+  return fence
+
+
+pytestmark = pytest.mark.skipif(
+  not _fence().availability()["seccomp"], reason="libseccomp is not installed"
+)
+
+_HARNESS = """
+import importlib.util, json, os, sys, time
+fence_path, config, options, home, *command = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("fence", fence_path)
+fence = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fence)
+fence.landlock_abi = lambda: fence.MIN_LANDLOCK_ABI
+fence._apply_walls = lambda **_: None
+config, options = json.loads(config), json.loads(options)
+made = []
+fence.GuestTasks.for_container = classmethod(lambda cls: made.append(cls(**config)) or made[-1])
+admit, answers = fence.GuestTasks.admit, []
+def slowed(self):
+  answers.append(1)
+  if len(answers) <= options.get("slow_answers", 0):
+    time.sleep(0.3)
+  return admit(self)
+fence.GuestTasks.admit = slowed
+if options.get("held_door"):
+  # One worker holds the first connect() until the program has finished.
+  fence.CONNECT_WORKERS, fence.CONNECT_QUEUE = 1, 2
+  parse = fence._parse_sockaddr
+  def held(raw):
+    open(home + "/held", "w").close()
+    deadline = time.monotonic() + 20
+    while not os.path.exists(home + "/release") and time.monotonic() < deadline:
+      time.sleep(0.02)
+    return parse(raw)
+  fence._parse_sockaddr = held
+if options.get("unkillable"):
+  fence.os.kill = lambda *_: None
+fence.GUEST_END_SECONDS = options.get("end_seconds", fence.GUEST_END_SECONDS)
+code = fence.run_in_room(
+  command, home=home, guest_limits=True, doors={tuple(d) for d in options.get("doors", [])},
+)
+open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
+sys.exit(code)
+"""
+
+_FORKER = f"""
+import errno, os, sys, time
+HARD_CAP = {HARD_CAP}
+home = sys.argv[1]
+
+def fork_until_refused():
+  children, refusal = [], None
+  while len(children) < HARD_CAP:
+    r, w = os.pipe()
+    try:
+      pid = os.fork()
+    except OSError as exc:
+      os.close(r); os.close(w)
+      refusal = errno.errorcode[exc.errno]
+      break
+    if pid == 0:
+      for _, held in children:
+        os.close(held)
+      os.close(w)
+      os.read(r, 1)
+      os._exit(0)
+    os.close(r)
+    children.append((pid, w))
+  return children, refusal
+
+def release(children):
+  for pid, w in children:
+    os.close(w)
+    os.waitpid(pid, 0)
+
+first, refusal = fork_until_refused()
+open(home + "/full", "w").write("")
+deadline = time.monotonic() + 30
+while not os.path.exists(home + "/go") and time.monotonic() < deadline:
+  time.sleep(0.02)
+release(first)
+time.sleep(0.3)
+again, _ = fork_until_refused()
+release(again)
+print(len(first), refusal, len(again))
+"""
+
+_LEAVER = """
+import os, sys
+home = sys.argv[1]
+middle = os.fork()
+if middle == 0:
+  os.setsid()
+  stray = os.fork()
+  if stray == 0:
+    quiet = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+      os.dup2(quiet, stream)
+    os.execve("/bin/sleep", ["sleep", "300"], {})
+  open(home + "/stray", "w").write(str(stray))
+  os._exit(0)
+os.waitpid(middle, 0)
+"""
+
+_WORKLOAD = """
+import subprocess, sys, threading
+THREADED = "import threading\\n" \\
+  "ts = [threading.Thread(target=sum, args=(range(10000),)) for _ in range(4)]\\n" \\
+  "[t.start() for t in ts]; [t.join() for t in ts]"
+for _ in range(5):
+  procs = [subprocess.Popen([sys.executable, "-I", "-c", THREADED]) for _ in range(8)]
+  assert all(p.wait() == 0 for p in procs)
+for _ in range(30):
+  ts = [threading.Thread(target=sum, args=(range(1000),)) for _ in range(10)]
+  [t.start() for t in ts]; [t.join() for t in ts]
+print("done")
+"""
+
+
+# glibc's fork() blocks signals while it waits, so this calls clone() itself.
+_INTERRUPTED = """
+import ctypes, os, platform, signal
+clone = {"x86_64": 56, "aarch64": 220}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+signal.signal(signal.SIGALRM, lambda *_: None)
+signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+done = tries = 0
+while done < 3 and tries < 1000:  # most tries are withdrawn and create nothing
+  tries += 1
+  pid = libc.syscall(clone, signal.SIGCHLD, 0, 0, 0, 0)
+  if pid == 0:
+    os._exit(0)
+  if pid > 0:
+    os.waitpid(pid, 0)
+    done += 1
+signal.setitimer(signal.ITIMER_REAL, 0)
+print(done)
+"""
+
+_FORK_BEHIND_A_HELD_DOOR = """
+import errno, os, socket, sys, threading, time
+home, results = sys.argv[1], []
+
+def connect():
+  results.append(socket.socket().connect_ex(("127.0.0.1", 9)))
+
+def until(ready):
+  while not ready():
+    time.sleep(0.02)
+
+threading.Thread(target=connect, daemon=True).start()
+until(lambda: os.path.exists(home + "/held"))
+for _ in range(8):  # two of these may wait; the room refuses the rest
+  threading.Thread(target=connect, daemon=True).start()
+until(lambda: len(results) >= 6)
+for _ in range(5):
+  pid = os.fork()
+  if pid == 0:
+    os._exit(0)
+  os.waitpid(pid, 0)
+print(len(results), {errno.errorcode[r] for r in results})
+open(home + "/release", "w").close()
+"""
+
+
+def _room(tmp_path, program, *, budget, cap_level=None, line=None, **options):
+  home = tmp_path / "home"
+  home.mkdir(exist_ok=True)
+  (tmp_path / "program.py").write_text(program)
+  (tmp_path / "harness.py").write_text(_HARNESS)
+  config = json.dumps({"budget": budget, "cap_level": cap_level, "line": line})
+  return home, subprocess.Popen(
+    [sys.executable, "-I", str(tmp_path / "harness.py"), str(FENCE), config,
+     json.dumps(options), str(home), sys.executable, "-I", str(tmp_path / "program.py"),
+     str(home)],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+  )
+
+
+@pytest.fixture
+def start_room(tmp_path):
+  rooms = []
+
+  def start(program, **options):
+    home, room = _room(tmp_path, program, **options)
+    rooms.append(room)
+    return home, room
+
+  yield start
+  for room in rooms:
+    if room.poll() is None:
+      os.killpg(room.pid, signal.SIGKILL)
+    room.communicate()
+
+
+def _wait_for(path: Path, room: subprocess.Popen) -> None:
+  deadline = time.monotonic() + 30
+  while not path.exists():
+    assert room.poll() is None, room.communicate()
+    assert time.monotonic() < deadline, "the room never filled"
+    time.sleep(0.02)
+
+
+def test_forks_past_the_budget_are_refused_and_the_rest_of_the_system_is_untouched(start_room):
+  home, room = start_room(_FORKER, budget=16)
+  _wait_for(home / "full", room)
+  # The room is full: outside it, processes and threads still start.
+  assert subprocess.run(["/bin/true"]).returncode == 0
+  (home / "go").write_text("")
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  # The program itself is one of the sixteen; once its children exit, a
+  # recount frees their places again.
+  assert out.split() == ["15", "EAGAIN", "15"]
+
+
+def test_no_guest_room_starts_a_task_once_the_container_is_at_the_line(tmp_path, start_room):
+  cgroup = tmp_path / "cgroup"
+  cgroup.mkdir()
+  (cgroup / "pids.current").write_text("900\n")
+  home, room = start_room(_FORKER, budget=16, cap_level=str(cgroup), line=500)
+  _wait_for(home / "full", room)
+  (cgroup / "pids.current").write_text("100\n")
+  (home / "go").write_text("")
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  assert out.split() == ["0", "EAGAIN", "15"]
+
+
+def test_ordinary_processes_and_threads_run_and_reuse_their_places(start_room):
+  # 500 starts in all, never more than 41 at once, against a budget of 64.
+  _, room = start_room(_WORKLOAD, budget=64)
+  out, err = room.communicate(timeout=120)
+  assert (room.returncode, out.strip()) == (0, "done"), err
+
+
+def test_what_the_room_left_running_ends_with_it_and_nothing_else(start_room):
+  outside = subprocess.Popen(["/bin/sleep", "60"])
+  try:
+    home, room = start_room(_LEAVER, budget=16)
+    _, err = room.communicate(timeout=60)
+    assert room.returncode == 0, err
+    # Its own session and an empty environment (no run marker) do not help.
+    stray = int((home / "stray").read_text())
+    assert not Path(f"/proc/{stray}").exists()
+    assert outside.poll() is None
+  finally:
+    outside.kill()
+    outside.wait()
+
+
+def test_a_door_that_never_answers_holds_up_neither_forks_nor_the_supervisor(start_room):
+  # Every fork finishes while the connect() is still held, and the connects
+  # past the short queue are refused instead of piling up outside the room.
+  _, room = start_room(_FORK_BEHIND_A_HELD_DOOR, budget=16, doors=[["127.0.0.1", 9]],
+                       held_door=True)
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  assert out.strip() == "6 {'EAGAIN'}"
+
+
+def test_a_start_withdrawn_by_a_signal_is_not_counted(start_room):
+  # The supervisor answers the first three starts slowly, so the program's
+  # timer withdraws them; each restart asks again.
+  home, room = start_room(_INTERRUPTED, budget=16, slow_answers=3)
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  counted, answered = map(int, (home / "counted").read_text().split())
+  assert out.strip() == "3"
+  # The three slow ones always miss the timer. A signal can also make the
+  # kernel restart a start already let through, which then counts again.
+  assert 1 + 3 <= counted <= 1 + answered - 3
+
+
+def test_the_room_ends_even_if_a_leftover_will_not(start_room):
+  # The leftover outlives this wait by far, so only the deadline ends the room.
+  home, room = start_room(_LEAVER, budget=16, unkillable=True, end_seconds=0.5)
+  try:
+    _, err = room.communicate(timeout=60)
+    assert room.returncode == 0, err
+  finally:
+    stray = int((home / "stray").read_text())
+    if b"sleep" in Path(f"/proc/{stray}/cmdline").read_bytes():
+      os.kill(stray, signal.SIGKILL)
+
+
+_LIMITS = """
+import os, resource
+mine = resource.getrlimit(resource.RLIMIT_NPROC)
+resource.setrlimit(resource.RLIMIT_NPROC, mine)
+theirs = resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE)
+try:
+  resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE, theirs)
+  print("changed")
+except PermissionError:
+  print("refused")
+"""
+
+
+def test_the_room_sets_its_own_limits_but_not_another_processs(start_room):
+  # Its parent here is the supervisor; the server shares the same user too.
+  _, room = start_room(_LIMITS, budget=16)
+  out, err = room.communicate(timeout=60)
+  assert (room.returncode, out.strip()) == (0, "refused"), err
+
+
+@pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
+def test_a_full_guest_room_runs_ordinary_work_and_ends_its_leftovers(tmp_path):
+  # With its walls and the container's own budget, as members' chats run.
+  home = tmp_path / "home"
+  home.mkdir()
+
+  def run(program):
+    (home / "program.py").write_text(program)
+    return subprocess.run(
+      [sys.executable, "-I", str(FENCE), "--home", str(home), "--guest-limits", "--",
+       sys.executable, "-I", str(home / "program.py"), str(home)],
+      capture_output=True, text=True, timeout=120,
+    )
+
+  work = run(_WORKLOAD)
+  assert (work.returncode, work.stdout.strip()) == (0, "done"), work.stderr
+  left = run(_LEAVER)
+  assert left.returncode == 0, left.stderr
+  assert not Path(f"/proc/{int((home / 'stray').read_text())}").exists()

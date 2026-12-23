@@ -103,7 +103,7 @@ test('opening an update review closes a docked repair preview it would cover', a
   update.clearError = () => {}
   view.rerender(settings())
   assert.ok(view.container.querySelector('[role="dialog"]'), 'the preview survives the status refresh')
-  click(button('Review update'))
+  click(button('Review'))
   assert.equal(view.container.querySelector('[role="dialog"]'), null)
 })
 

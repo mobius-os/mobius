@@ -136,25 +136,56 @@ export function currentReusableEmptyChat(chats, {
   activeChatId,
   recoveredChatIds = new Set(),
   streamingChatIds = new Set(),
+  holdsMessages,
 } = {}) {
   if (activeChatId == null) return null
 
   const activeId = normalizedId(activeChatId)
   const chat = (chats || []).find(row => normalizedId(row?.id) === activeId)
-  const isReusableBlank = reusableBlankRule({ recoveredChatIds, streamingChatIds })
+  const isReusableBlank = reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages })
   return isReusableBlank(chat) ? chat : null
 }
 
+/** Whether a cached chat detail (ChatView's cache shape) holds any message. */
+export function cachedDetailHoldsMessages(detail) {
+  return !!(detail?.messages?.length || detail?.pending_messages?.length)
+}
+
 /**
- * The list-level rule both New chat paths share: the row has no messages, no
- * run, and this browser is neither streaming into it nor recovering it.
+ * The rule both New chat paths share: the row has no messages, no run, and
+ * this browser is neither streaming into it nor recovering it. The drawer list
+ * can lag the chat itself, so a chat whose cached transcript `holdsMessages`
+ * is used whatever its row says.
  */
-function reusableBlankRule({ recoveredChatIds, streamingChatIds }) {
+function reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages = () => false }) {
   const busyIds = new Set([...recoveredChatIds, ...streamingChatIds].map(normalizedId))
   return chat => {
     const id = normalizedId(chat?.id)
     return id != null && !chat.has_messages && !chat.running && !busyIds.has(id)
+      && !holdsMessages(id)
   }
+}
+
+/**
+ * The open New Chat intent, unless its chat is already in use. The first
+ * message normally retires the intent, but not while its reply from the server
+ * is outstanding, nor when it was sent just before the page reloaded or from
+ * another window; resuming it would show that conversation until the server's
+ * create verdict rotated the id. A chat the list does not hold may simply not
+ * exist yet, so it stays resumable unless its cached transcript
+ * `holdsMessages`: that transcript is exactly what would be shown.
+ */
+export function resumableNewChatIntent(intent, chats, {
+  recoveredChatIds = new Set(),
+  streamingChatIds = new Set(),
+  holdsMessages,
+} = {}) {
+  if (!intent) return null
+  const id = normalizedId(intent.chatId)
+  const chat = (chats || []).find(row => normalizedId(row?.id) === id) || { id }
+  return reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages })(chat)
+    ? intent
+    : null
 }
 
 /**

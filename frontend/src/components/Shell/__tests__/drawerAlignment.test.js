@@ -47,7 +47,7 @@ test('the expanded desktop drawer edge continues through its header', () => {
 
   assert.match(
     desktopDrawerHeader,
-    /border-right:\s*1px solid var\(--border-light\);/,
+    /border-right:\s*1px solid var\(--sidebar-edge\);/,
   )
 })
 
@@ -99,11 +99,27 @@ test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () =
   assert.doesNotMatch(drawerCss, /date-toggle::after/)
 })
 
-test('Updates small actions are 44px tall on touch and note buttons never touch', () => {
+test('a date heading chevron turns with the group it opens and collapses', () => {
+  const jsx = readFileSync(new URL('../../Drawer/RecentsDateHeading.jsx', import.meta.url), 'utf8')
+  assert.match(jsx, /className="drawer__date-toggle"\s+aria-expanded=\{!collapsed\}/)
+  assert.match(jsx, /className="drawer__date-chevron"/)
+  assert.match(ruleBody(drawerCss, '.drawer__date-toggle[aria-expanded="true"] .drawer__date-chevron'), /transform: rotate\(180deg\);/)
+})
+
+test('Updates small actions have a 44px touch target and note buttons never touch', () => {
+  // In a row the 32px button keeps its height and an unseen 44px target
+  // surrounds it: 30px inside its border plus 7px on each side.
+  const button = readFileSync(new URL('../../ui/Button.css', import.meta.url), 'utf8')
+  assert.equal(px(ruleBody(button, '.m-btn:where([data-size="sm"]),\n.settings__btn--sm'), 'min-height'), 32)
+  assert.match(button.slice(button.indexOf('@media (pointer: coarse)')), /\.settings__btn--sm::after\s*\{[^}]*content: "";/)
+  const version = readFileSync(new URL('../../SettingsView/VersionRows.css', import.meta.url), 'utf8')
+  assert.equal(px(ruleBody(version, '.release-channel__option'), 'min-height'), 28)
+  assert.match(version.slice(version.indexOf('@media (pointer: coarse)')), /\.release-channel__option::after\s*\{[^}]*inset:\s*-8px 0;/)
   const css = readFileSync(new URL('../../SettingsView/PlatformUpdates.css', import.meta.url), 'utf8')
   const at = css.indexOf('@media (pointer: coarse)')
   assert.ok(at > 0 && !css.slice(0, at).includes('min-height: 44px'))
-  assert.match(css.slice(at), /\.platform-updates \.settings__btn--sm\s*\{\s*min-height:\s*44px/)
+  assert.match(css.slice(at), /\.settings-item__trail > \.settings__btn--sm::after\s*\{\s*inset:\s*-7px 0;/)
+  assert.match(css.slice(at), /\.platform-updates__description > \.settings__btn--sm\s*\{\s*min-height:\s*44px/)
   assert.match(css, /\.platform-updates__description > \.settings__btn\s*\{\s*margin:\s*0 8px 8px 0/)
 })
 
