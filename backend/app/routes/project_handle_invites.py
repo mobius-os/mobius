@@ -453,7 +453,6 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   a retry with the same key gets a fresh pass for the same membership, with
   the same expiry, rather than a 410 for an invitation it already spent.
   """
-  now = now_naive_utc()
   key_hash = _invite_hash(body.redeem_key)
 
   def addressed_invite() -> models.ProjectInvite:
@@ -472,6 +471,8 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   db.commit()
   db.execute(text("BEGIN IMMEDIATE"))
   try:
+    # Expiry counts from here: the wait for the lock can outlast it.
+    now = now_naive_utc()
     invite = addressed_invite()
     project = _live_project(db, str(invite.project_id))
     owner = db.query(models.Owner).first()

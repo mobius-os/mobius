@@ -4,12 +4,15 @@ the link route may spend (``routes/projects.redeem_project_invite``)."""
 from __future__ import annotations
 
 import threading
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 import pytest
+from sqlalchemy import text
 
 from app import models
-from app.routes import identity, projects
+from app.routes import identity, project_handle_invites, projects
+from app.timeutil import now_naive_utc
 
 
 @pytest.fixture(autouse=True)
@@ -149,21 +152,46 @@ def test_the_owners_handle_is_known_without_anyone_opening_people(client, auth, 
   project = _project(client, auth)
   secret = _secret(_invite(client, auth, project))
 
-  def expire():
-    projects._owner_labels.update({key: (0.0, label) for key, (_until, label) in projects._owner_labels.items()})
-
   # Nothing looked it up yet (Möbius just started).
   assert "owner" in _join(client, secret, "Lena_B").json()["detail"]
-  # Renamed since: once the remembered answer is old, the new handle counts.
+  # Renamed since: the new handle counts at once and the old one is free,
+  # though People still shows what it remembers.
+  assert client.get(f"/api/projects/{project}/collaboration", headers=auth).status_code == 200
   handles["now"] = "lena_c"
-  expire()
   assert "owner" in _join(client, secret, "lena_c").json()["detail"]
+  assert _join(client, _secret(_invite(client, auth, project)), "lena_b").status_code == 200
   # The service cannot say: the last handle it gave still counts, and nobody
   # is kept out by the outage.
   handles["now"] = None
-  expire()
   assert "owner" in _join(client, secret, "lena_c").json()["detail"]
-  assert _join(client, secret, "lena_b").status_code == 200
+  assert _join(client, secret, "lena_d").status_code == 200
+
+
+@pytest.mark.parametrize("route", ["link", "handle"])
+def test_an_invitation_that_expires_while_someone_joins_is_not_spent(client, auth, db, monkeypatch, route):
+  project = _project(client, auth)
+  invite = _invite(client, auth, project)
+  late = timedelta(0)
+  module = projects if route == "link" else project_handle_invites
+  monkeypatch.setattr(module, "now_naive_utc", lambda: now_naive_utc() + late)
+
+  def wait_for_the_lock(statement):
+    nonlocal late
+    late = timedelta(days=30)
+    return text(statement)
+
+  monkeypatch.setattr(module, "text", wait_for_the_lock)
+  if route == "link":
+    answer = _join(client, _secret(invite), "Sam")
+  else:
+    db.get(models.ProjectInvite, invite["id"]).kind = "handle"
+    db.commit()
+    answer = client.post("/api/project-invites/redeem", json={"invite": _secret(invite), "redeem_key": "k" * 43})
+  assert late, "it got as far as the lock"
+  assert answer.status_code == 410, answer.text
+  db.expire_all()
+  assert db.get(models.ProjectInvite, invite["id"]).consumed_at is None
+  assert db.query(models.ProjectMember).filter_by(project_id=project).count() == 0
 
 
 def test_joining_never_waits_long_for_the_owners_handle(client, auth, monkeypatch):

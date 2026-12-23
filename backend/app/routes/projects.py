@@ -651,10 +651,15 @@ async def _owner_label(db: Session, owner: models.Owner) -> str:
   they have one, else the local username. Remembered for a few minutes,
   because the handle comes from the Möbius account service and People
   refreshes every few seconds."""
-  now = time.monotonic()
   cached = _owner_labels.get(owner.id)
-  if cached and cached[0] > now:
+  if cached and cached[0] > time.monotonic():
     return cached[1]
+  return await _look_up_owner_label(db, owner)
+
+
+async def _look_up_owner_label(db: Session, owner: models.Owner) -> str:
+  """``_owner_label`` as the account service says it is now."""
+  cached = _owner_labels.get(owner.id)
   try:
     from app.routes.identity import owner_handle
     handle = await owner_handle(db, owner)
@@ -663,7 +668,7 @@ async def _owner_label(db: Session, owner: models.Owner) -> str:
     # The account service cannot be reached: the last answer it gave stands.
     handle = None
     label = cached[1] if cached else (owner.username or "Owner")
-  _owner_labels[owner.id] = (now + (_OWNER_LABEL_TTL if handle else 60.0), label)
+  _owner_labels[owner.id] = (time.monotonic() + (_OWNER_LABEL_TTL if handle else 60.0), label)
   return label
 
 
@@ -673,8 +678,8 @@ _OWNER_LABEL_WAIT = 5.0
 
 def _owner_names(owner_id: int) -> list[str]:
   """What the owner goes by in a project, for checking that a joining guest
-  uses neither: their username and their @handle as it is now (``_owner_label``).
-  When the account service cannot say, the last handle it gave counts, and
+  uses neither: their username and their @handle, looked up now because the
+  one People remembers may be from before a rename. When the account service cannot say, the last handle it gave counts, and
   with none known since Möbius started only the username does: an outage there
   never keeps people out of a project. From a synchronous route, before it
   takes the write lock."""
@@ -686,7 +691,7 @@ def _owner_names(owner_id: int) -> list[str]:
       owner = db.get(models.Owner, owner_id)
       username = owner.username or ""
       try:
-        label = await asyncio.wait_for(_owner_label(db, owner), _OWNER_LABEL_WAIT)
+        label = await asyncio.wait_for(_look_up_owner_label(db, owner), _OWNER_LABEL_WAIT)
       except TimeoutError:
         label = (_owner_labels.get(owner_id) or (0.0, ""))[1]
       return [username, label]
@@ -1811,9 +1816,7 @@ def redeem_project_invite(
 ):
   """Atomically spend an invitation and mint one project-only session. A
   refused name spends nothing: the guest picks another with the same link."""
-  now = now_naive_utc()
-
-  def open_invite() -> models.ProjectInvite:
+  def open_invite(now: datetime) -> models.ProjectInvite:
     invite = db.query(models.ProjectInvite).filter(
       models.ProjectInvite.token_hash == _invite_hash(body.invite),
       models.ProjectInvite.revoked_at.is_(None),
@@ -1829,7 +1832,7 @@ def redeem_project_invite(
     return invite
 
   # Unknown secrets are refused before the lookup and the write lock.
-  open_invite()
+  open_invite(now_naive_utc())
   owner_id = db.query(models.Owner.id).scalar()
   if owner_id is None:
     raise HTTPException(503, "The project owner is unavailable.")
@@ -1837,7 +1840,9 @@ def redeem_project_invite(
   owner_names = _owner_names(owner_id)
   db.execute(text("BEGIN IMMEDIATE"))
   try:
-    invite = open_invite()
+    # The invitation may have expired during the lookup or the wait for the lock.
+    now = now_naive_utc()
+    invite = open_invite(now)
     project = _live_project(db, str(invite.project_id))
     refusal = _member_name_refusal(db, str(project.id), body.display_name, owner_names)
     if refusal:
