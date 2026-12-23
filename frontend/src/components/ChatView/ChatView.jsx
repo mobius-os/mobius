@@ -36,7 +36,7 @@ import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getAuthSessionCacheKey, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -102,6 +102,7 @@ import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
 import useFileUpload from './useFileUpload.js'
+import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
 import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
 import { uploadStagedFiles } from './chatOutboxTransport.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
@@ -3950,6 +3951,14 @@ export default function ChatView({
     bridgeHook.markBridged()
   }
 
+  // Sent images keep their composer previews, keyed by message cid, so the
+  // transcript draws them at once instead of an empty tile until the media
+  // token and the uploaded bytes arrive. One handoff per chat and sign-in.
+  const previewAuthority = getAuthSessionCacheKey()
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh handoff per chat and sign-in.
+  const sentAttachmentPreviews = useMemo(() => createSentAttachmentPreviews(), [chatId, previewAuthority])
+  useEffect(() => sentAttachmentPreviews.clear, [sentAttachmentPreviews])
+
   const stagedSendRef = useRef(false)
   const doSend = useCallback(async (text, opts = {}) => {
     if (isProviderSwitchBlocking(chatId)) return false
@@ -4051,7 +4060,7 @@ export default function ChatView({
       clearFiles({ revoke: false })
     }
     function releaseComposerFilesAfterAccepted() {
-      if (usesComposerFiles) releaseFiles(composerFileSnapshot)
+      if (usesComposerFiles) releaseFiles(sentAttachmentPreviews.accept(cid, composerFileSnapshot))
     }
     function clearComposerFailedAttempt() {
       if (fromComposer) clearFailedAttempt()
@@ -4059,7 +4068,10 @@ export default function ChatView({
     function restoreComposerAfterFailedSend() {
       if (!fromComposer) return
       restoreComposerText(text, { preserveFailedAttempt: true })
-      if (usesComposerFiles) restoreFiles(composerFileSnapshot)
+      if (usesComposerFiles) {
+        sentAttachmentPreviews.reject(cid)
+        restoreFiles(composerFileSnapshot)
+      }
     }
     function clearComposerForSend() {
       if (!fromComposer) return
@@ -4111,6 +4123,14 @@ export default function ChatView({
         draftIdentity,
         mintCid: mintSendCid,
       })
+
+    // Lend the uploaded images' previews to the sent message. A deferred batch
+    // still belongs to the draft until the outbox takes its bytes, and later
+    // uploads can rename its files, so it uses the persisted path instead.
+    if (fromComposer && usesComposerFiles && !stagesFiles && !chatIdStaleRef.current
+        && getAuthSessionCacheKey() === previewAuthority) {
+      sentAttachmentPreviews.stage(cid, composerFileSnapshot)
+    }
 
     // ACTIVE-TURN PATH: every send gets one optimistic pending row immediately.
     // Ordinary sends present it in the queue; a direct steer reserves it in the
@@ -4608,6 +4628,8 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    sentAttachmentPreviews,
+    previewAuthority,
     forgetFiles,
     inputValueRef,
     acknowledgeFirstMessageAccepted,
@@ -7946,6 +7968,8 @@ export default function ChatView({
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-      onInternalNav={internalNav}>{pane}</HelperPanelHost>
+      onInternalNav={internalNav}>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+    </HelperPanelHost>
   </PaneHostProvider>
 }
