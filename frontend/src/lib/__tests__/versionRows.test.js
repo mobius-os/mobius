@@ -8,6 +8,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const { VersionRowsView } = await vite.ssrLoadModule('/src/components/SettingsView/VersionRows.jsx')
+const { LocalChangesBody } = await vite.ssrLoadModule('/src/components/SettingsView/LocalChangesModal.jsx')
 afterEach(unmountAll)
 after(() => vite.close())
 
@@ -16,6 +17,8 @@ const main = { channel: 'main', stable_available: true, waiting: null, stable_re
   running: { sha, committed_at: null, version: null, behind: 0 }, local: null }
 const stable = { ...main, channel: 'stable', stable_release: { sha, version: 'v0.0.2' },
   running: { ...main.running, version: 'v0.0.2' } }
+const changedStable = { ...stable, saved: 2, local: { head_sha: 'b'.repeat(40), comparison_sha: sha, tree_sha: 'd'.repeat(40),
+  commits: 3, uncommitted: false, files: 5, insertions: 9, deletions: 2 } }
 const hosted = { ...main, stable_available: false }
 
 const row = props => renderToStaticMarkup(createElement(VersionRowsView, { choose: async () => true, ...props }))
@@ -41,13 +44,13 @@ test('Version is one row: a labelled Latest and Stable switch with the saved cha
   assert.match(html, /aria-pressed="true"[^>]*>Latest<\/button><button[^>]*aria-pressed="false"[^>]*>Stable<\/button>/)
   // Nothing to note: the row's notes panel stays empty and collapses.
   assert.match(html, /platform-updates__notes"><\/div>/)
-  // Neither a sheet to choose in nor the local changes.
-  assert.doesNotMatch(html, /popover|dialog|Local changes|behind/)
+  // No sheet to choose in, and nothing under the title about the changes.
+  assert.doesNotMatch(html, /popover|dialog|settings-item__sub|behind/)
 })
 
-test('while the version loads, or Settings is in the background, nothing can be switched', () => {
+test('while the version loads, or Settings is in the background, nothing can be pressed', () => {
   for (const props of [{ view: null }, { view: main, active: false }]) {
-    assert.equal((row(props).match(/<button[^>]*disabled=""/g) || []).length, 2)
+    assert.equal((row(props).match(/<button[^>]*disabled=""/g) || []).length, 3)
   }
   assert.match(text(row({ view: null })), /Version Checking…/)
   assert.match(text(row({ view: null, loadError: 'Could not read the version.' })), /Version Could not read the version\./)
@@ -103,4 +106,43 @@ test('a saved switch whose details could not be read keeps the saved channel and
   assert.doesNotMatch(html, /No Stable release is known yet|v0\.0\.2/)
   assert.match(html, /role="alert"><p>Saved: Stable\. The details for it could not be read yet/)
   assert.match(html, />Try again<\/button>/)
+})
+
+test('the changes open from an icon named View changes that also says how many there are', () => {
+  const button = view => row({ view }).match(/<button[^>]*aria-label="View changes"[^>]*>.*?<\/button>/)[0]
+  assert.match(button(changedStable), /title="3 local changes in 5 files · 2 saved"/)
+  assert.match(button(changedStable), /><svg[^>]*aria-hidden="true"/)
+  assert.equal(text(button(changedStable)).trim(), '')
+  // With nothing local it still opens: saved changes are restored from there.
+  assert.doesNotMatch(button(main), /disabled/)
+})
+
+test('the changes view lists the files and the diff it was given', () => {
+  const shown = {
+    head_sha: changedStable.local.head_sha, comparison_sha: sha, files_truncated: false, diff_truncated: false,
+    files: [{ path: 'backend/app/local.py', insertions: 1, deletions: 0, binary: false }],
+    diff: 'diff --git a/backend/app/local.py b/backend/app/local.py\nnew file mode 100644\n--- /dev/null\n+++ b/backend/app/local.py\n@@ -0,0 +1 @@\n+LOCAL = 1\n',
+  }
+  const html = renderToStaticMarkup(createElement(LocalChangesBody, { view: changedStable, shown, error: '' }))
+  assert.match(text(html), /differs from Stable v0\.0\.2, the release it is based on/)
+  assert.match(html, /local\.py/)
+  const loading = renderToStaticMarkup(createElement(LocalChangesBody, { view: changedStable, shown: null, error: '' }))
+  assert.match(loading, /role="status">Loading the changes…</)
+  const failed = renderToStaticMarkup(createElement(LocalChangesBody, { view: changedStable, shown: null, error: 'Could not show the local changes. Try again.' }))
+  assert.match(text(failed), /Could not show the local changes\. Try again\./)
+  assert.doesNotMatch(failed, />Try again<\/button>/)
+})
+
+test('a failed read in the changes view offers to read again, and never to reopen it', () => {
+  const failed = renderToStaticMarkup(createElement(LocalChangesBody, {
+    view: changedStable, shown: null, error: 'Could not read the local changes again. Try again.', onRetry: () => {},
+  }))
+  assert.match(failed, /role="alert"><p>Could not read the local changes again\. Try again\.<\/p><button type="button"[^>]*>Try again<\/button>/)
+  assert.doesNotMatch(text(failed), /open it again|reopen/i)
+})
+
+test('the changes view names the nested checkouts it could not read', () => {
+  const shown = { files: [], files_truncated: false, diff: '', diff_truncated: false, left_out: ['child/'] }
+  const html = renderToStaticMarkup(createElement(LocalChangesBody, { view: changedStable, shown, error: '' }))
+  assert.match(text(html), /Left out: child\/\. It is a separate Git checkout with no commit yet, so its files cannot be compared\./)
 })

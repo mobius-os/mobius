@@ -2958,6 +2958,20 @@ export default function ChatView({
       ? activationLatestCacheState
       : activationCacheEntryState
     remapAnchorMatch(activationAnchorMatch)
+    // The entry gate below opens on this cache, so the view must show this
+    // cache. A fresh mount was seeded from it; a retained copy returning from
+    // hidden (Standard after a Builder switch) still holds its own older rows,
+    // and restoring against them dropped a just-sent message's saved place
+    // onto the old tail. Same list: no render.
+    if (activationShownCacheState !== 'missing' && Array.isArray(activationCache?.messages)) {
+      applyMessagesToView(
+        activationCache.messages,
+        Number.isInteger(activationCache.offset) ? activationCache.offset : 0,
+      )
+      // Whether newer rows are unloaded belongs to the same window: restore
+      // reads it (no latest-turn reservation while detached).
+      setHasUnloadedNewer(hasUnloadedNewerMessages(activationCache))
+    }
     chatIdStaleRef.current = false
     setLoadError(false)
     setLoading(activationShownCacheState === 'missing')

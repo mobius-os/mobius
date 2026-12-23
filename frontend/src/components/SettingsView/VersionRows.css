@@ -35,3 +35,51 @@
   .release-channel__option::after { position: absolute; inset: -8px 0; content: ""; }
 }
 .release-channel__error { color: var(--danger-text, var(--danger)); }
+
+/* The changes icon is a square beside the switch, with a 44px touch target.
+   Its second class wins over the Updates list's shared button width. */
+.platform-updates .settings-item__trail > .settings__btn.version-row__view { min-width: 34px; padding-inline: 0; }
+@media (pointer: coarse) {
+  .platform-updates .settings-item__trail > .settings__btn.version-row__view::after { inset: -7px -6px; }
+}
+
+/* A failed read in the changes view: its sentence, then a way to read again. */
+.release-channel__retry { display: grid; gap: var(--m-space-2, 8px); justify-items: start; }
+.release-channel__retry p { margin: 0; }
+
+/* The changes view needs room for the diff. */
+.urm.release-channel__changes { width: min(760px, 100%); }
+
+/* Inside the changes sheet: the Return card, the saved sets, what a restore
+   does with each change, and the answers to a change, on the 8px grid. */
+.local-changes { display: grid; gap: var(--m-gap, 8px); align-content: start; }
+.local-changes > p { margin: 0; }
+.local-changes .local-changes__heading { margin: 16px 0 0; }
+.local-changes__list, .local-changes__units { display: grid; gap: var(--m-gap, 8px); margin: 0; padding: 0; list-style: none; }
+.local-changes__card {
+  display: grid; gap: var(--m-gap, 8px); padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: var(--m-radius-card, 12px);
+}
+.local-changes__card-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-gap, 8px); }
+.local-changes .local-changes__card-title { margin: 0; font-size: 14px; font-weight: 600; }
+.local-changes .local-changes__meta { margin: 0; color: var(--muted); font-size: 13px; }
+.local-changes__actions { display: flex; flex-wrap: wrap; gap: var(--m-gap, 8px); }
+.local-changes__units li {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--m-gap, 8px);
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--m-radius-control, 8px);
+}
+.local-changes__pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; line-height: 16px; color: var(--muted); background: var(--surface-2);
+  white-space: nowrap;
+}
+.local-changes__pill[data-tone="ok"] { color: var(--green-text, var(--green)); }
+.local-changes__pill[data-tone="warn"] { color: var(--warning-text, var(--warning)); }
+.local-changes__pill[data-tone="bad"] { color: var(--danger-text, var(--danger)); }
+.local-changes .local-changes__refusal, .local-changes .local-changes__done {
+  display: grid; gap: var(--m-gap, 8px); margin: 0; padding: 10px 12px;
+  border-radius: var(--m-radius-control, 8px); border: 1px solid;
+}
+.local-changes__refusal { border-color: var(--danger); color: var(--danger-text, var(--text)); }
+.local-changes .local-changes__refusal p { margin: 0; }
+.local-changes__done { border-color: var(--green); color: var(--green-text, var(--text)); }
