@@ -1,7 +1,6 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
-import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -17,6 +16,7 @@ import {
 import { questionAnswerPatch } from './questionSubmission.js'
 import { usePeerTimeline, PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
+import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import { consumeChatChanges, subscribeChatChanges } from '../../lib/chatChangesNavigation.js'
 import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import {
@@ -37,7 +37,7 @@ import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getAuthSessionCacheKey, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -102,13 +102,15 @@ import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
-import useFileUpload from './useFileUpload.js'
-import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
+import useQueuedEditFiles from './hooks/useQueuedEditFiles.js'
+import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
+import { attachmentKeyName, blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
 import { uploadStagedFiles } from './chatOutboxTransport.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
+import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
@@ -819,23 +821,6 @@ export default function ChatView({
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
   const [queuedInComposer, setQueuedInComposer] = useState(null)
-  const {
-    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
-    forgetFiles: forgetQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
-  } = useFileUpload({ chatId, deferUnavailable: isOwnerWorkspace() })
-  const addChatFiles = useCallback((files) => (
-    queuedInComposer?.cid
-      ? addQueuedEditFiles(files, queuedInComposer.cid)
-      : handleComposerAddFiles(files)
-  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
-  // Big uploads wait here until the owner chooses to share the folder instead.
-  const uploadGate = useSharedFolderUploadGate({
-    chatId, addFiles: addChatFiles, appendToComposer,
-  })
-  // The question block's file chooser lives with the chat, not the block: a
-  // file chosen while the block moved or was drawn again still lands, on its
-  // entry or, when that entry can no longer take it, in the message box.
-  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -1083,6 +1068,26 @@ export default function ChatView({
     initialRevision: cached?.pending_revision,
   })
   const { acknowledgeLocalAnswers, localAnswerIntents } = pendingQueue
+  const {
+    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
+    removedKeysFor: removedQueuedFileKeys, discardEdit: discardQueuedEditFiles,
+    settleEdit: settleQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
+  } = useQueuedEditFiles({
+    chatId, queuedMessages: pendingQueue.pendingMessages, deferUnavailable: isOwnerWorkspace(),
+  })
+  const addChatFiles = useCallback((files) => (
+    queuedInComposer?.cid
+      ? addQueuedEditFiles(files, queuedInComposer.cid)
+      : handleComposerAddFiles(files)
+  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
+  // Big uploads wait here until the owner chooses to share the folder instead.
+  const uploadGate = useSharedFolderUploadGate({
+    chatId, addFiles: addChatFiles, appendToComposer,
+  })
+  // The question block's file chooser lives with the chat, not the block: a
+  // file chosen while the block moved or was drawn again still lands, on its
+  // entry or, when that entry can no longer take it, in the message box.
+  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   useEffect(() => {
     // The POST error and the server's durable transcript can settle in either
     // order. If a later SSE/reconcile render proves this exact cid is already
@@ -3951,6 +3956,14 @@ export default function ChatView({
     bridgeHook.markBridged()
   }
 
+  // Sent images keep their composer previews, keyed by message cid, so the
+  // transcript draws them at once instead of an empty tile until the media
+  // token and the uploaded bytes arrive. One handoff per chat and sign-in.
+  const previewAuthority = getAuthSessionCacheKey()
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh handoff per chat and sign-in.
+  const sentAttachmentPreviews = useMemo(() => createSentAttachmentPreviews(), [chatId, previewAuthority])
+  useEffect(() => sentAttachmentPreviews.clear, [sentAttachmentPreviews])
+
   const stagedSendRef = useRef(false)
   const doSend = useCallback(async (text, opts = {}) => {
     if (isProviderSwitchBlocking(chatId)) return false
@@ -4052,7 +4065,7 @@ export default function ChatView({
       clearFiles({ revoke: false })
     }
     function releaseComposerFilesAfterAccepted() {
-      if (usesComposerFiles) releaseFiles(composerFileSnapshot)
+      if (usesComposerFiles) releaseFiles(sentAttachmentPreviews.accept(cid, composerFileSnapshot))
     }
     function clearComposerFailedAttempt() {
       if (fromComposer) clearFailedAttempt()
@@ -4060,7 +4073,10 @@ export default function ChatView({
     function restoreComposerAfterFailedSend() {
       if (!fromComposer) return
       restoreComposerText(text, { preserveFailedAttempt: true })
-      if (usesComposerFiles) restoreFiles(composerFileSnapshot)
+      if (usesComposerFiles) {
+        sentAttachmentPreviews.reject(cid)
+        restoreFiles(composerFileSnapshot)
+      }
     }
     function clearComposerForSend() {
       if (!fromComposer) return
@@ -4112,6 +4128,14 @@ export default function ChatView({
         draftIdentity,
         mintCid: mintSendCid,
       })
+
+    // Lend the uploaded images' previews to the sent message. A deferred batch
+    // still belongs to the draft until the outbox takes its bytes, and later
+    // uploads can rename its files, so it uses the persisted path instead.
+    if (fromComposer && usesComposerFiles && !stagesFiles && !chatIdStaleRef.current
+        && getAuthSessionCacheKey() === previewAuthority) {
+      sentAttachmentPreviews.stage(cid, composerFileSnapshot)
+    }
 
     // ACTIVE-TURN PATH: every send gets one optimistic pending row immediately.
     // Ordinary sends present it in the queue; a direct steer reserves it in the
@@ -4609,6 +4633,8 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    sentAttachmentPreviews,
+    previewAuthority,
     forgetFiles,
     inputValueRef,
     acknowledgeFirstMessageAccepted,
@@ -5439,9 +5465,13 @@ export default function ChatView({
   }, [chatId, setSendFailure])
 
   const updateQueuedContent = useCallback(async (cid, content, chips) => {
-    const { attachments, files } = chatAttachmentPayload(chips)
+    // The message's own files stay unless taken off; only added ones are sent.
+    const added = chips.filter(chip => !chip.saved)
+    const queuedRow = () => pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const removed = removedQueuedFileKeys(cid, queuedRow()?.attachments)
+    const { attachments, files } = chatAttachmentPayload(added)
     const local = await editLocalIntent(cid, {
-      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files,
+      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files, removed,
     })
     if (local.status === 'saved') return 'saved'
     if (local.status === 'unsupported') return 'context_pending'
@@ -5451,25 +5481,33 @@ export default function ChatView({
     // the server already knows about rather than racing its POST.
     const queueWrite = queuedSendRequestsRef.current.get(cid)
     if (getDeliveryReadySnapshot() && queueWrite) await Promise.allSettled([queueWrite])
-    const currentRow = pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const currentRow = queuedRow()
     if ((local.status === 'uncertain' || currentRow?.localOnly) && currentRow?.serverTs !== true) return 'confirming'
     if (!getDeliveryReadySnapshot()) return 'waiting'
+    // Its upload renamed files while this save waited: a removal could now name
+    // another one, so the owner sees the new list before anything is removed.
+    if (removed.length && !removedQueuedFileKeys(cid, currentRow?.attachments).length) return 'attachment_error'
     try {
       if (files.length) {
         const uploaded = await uploadStagedFiles(chatId, files)
         if (!uploaded.attachments) return 'attachment_error'
-        const localChips = chips.filter(chip => chip.status === 'deferred')
+        const localChips = added.filter(chip => chip.status === 'deferred')
         markQueuedEditFilesUploaded(new Map(localChips.map((chip, index) => [chip.id, uploaded.attachments[index]])))
         attachments.push(...uploaded.attachments)
         if (!getDeliveryReadySnapshot()) return 'waiting'
       }
       const addAttachments = attachments.map(attachment => attachment.name)
+      const removeAttachments = removed.map(attachmentKeyName)
       const res = await apiFetch(
         `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content, ...(addAttachments.length ? { add_attachments: addAttachments } : {}) }),
+          body: JSON.stringify({
+            content,
+            ...(addAttachments.length ? { add_attachments: addAttachments } : {}),
+            ...(removeAttachments.length ? { remove_attachments: removeAttachments } : {}),
+          }),
           timeoutMs: CHAT_FETCH_TIMEOUT_MS,
         },
       )
@@ -5478,7 +5516,9 @@ export default function ChatView({
         // This edit confirms only its own row, not the pre-cut snapshot of
         // siblings. A concurrent steer must not be undone by that old list.
         const serverMsg = data.pending_messages.find(row => cidOf(row) === cid)
-        if (addAttachments.some(name => !serverMsg?.attachments?.some(file => file.name === name))) {
+        const has = name => !!serverMsg?.attachments?.some(file => file.name === name)
+        if (!addAttachments.every(has)
+            || removeAttachments.some(name => has(name) && !addAttachments.includes(name))) {
           return 'attachment_error'
         }
         if (serverMsg) {
@@ -5494,18 +5534,15 @@ export default function ChatView({
     } catch {
       return 'error'
     }
-  }, [chatId, pendingQueue, markQueuedEditFilesUploaded])
+  }, [chatId, pendingQueue, markQueuedEditFilesUploaded, removedQueuedFileKeys])
 
   const handleUpdatePending = useCallback((cid, content, chips = []) => (
     queuedEditOrder.run(cid, async () => {
       const result = await updateQueuedContent(cid, content, chips)
-      if (result === 'saved' && chips.length) {
-        const remaining = forgetQueuedEditFiles(new Set(chips.map(chip => chip.id)))
-        if (remaining.some(chip => chip.group === cid)) return 'saved_more'
-      }
+      if (result === 'saved' && settleQueuedEditFiles(cid, chips)) return 'saved_more'
       return result
     })
-  ), [queuedEditOrder, updateQueuedContent, forgetQueuedEditFiles])
+  ), [queuedEditOrder, updateQueuedContent, settleQueuedEditFiles])
 
   async function handleStop() {
     // Stop interrupts the running turn and nothing else. The server holds
@@ -7250,7 +7287,11 @@ export default function ChatView({
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
-  const jumpToLatestVisible = hasUnloadedNewer || jumpToLatestShown({
+  const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
+    scrollRef, footRef, isTouchPrimary() && (ownerRequestsNow.length > 0 || hasPendingQuestion),
+    ownerRequestsNow.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+  )
+  const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
     // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
     // reader escape. Its keyboard-close reachability floor can temporarily
     // extend the physical tail before the viewport grows, so suppress the
@@ -7260,7 +7301,7 @@ export default function ChatView({
     questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
     blockNudgeShown,
     resumeNudgeShown,
-  })
+  }))
   const offscreenControlsVisible = questionNudgeShown
     || ownerRequestNudgeShown
     || blockNudgeShown
@@ -7867,6 +7908,7 @@ export default function ChatView({
           onSaveQueued={handleUpdatePending}
           queuedEditFiles={queuedEditFiles}
           onRemoveQueuedEditFile={removeQueuedEditFile}
+          onDiscardQueuedEditFiles={discardQueuedEditFiles}
           draftAside={composerDraftAside}
           queuedComposerRef={queuedComposerRef}
           onQueuedInComposerChange={setQueuedInComposer}
@@ -7946,6 +7988,8 @@ export default function ChatView({
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-      onInternalNav={internalNav}>{pane}</HelperPanelHost>
+      onInternalNav={internalNav}>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+    </HelperPanelHost>
   </PaneHostProvider>
 }

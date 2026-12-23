@@ -1,6 +1,6 @@
 /* A reply owns continuous prose and saved/live sources. The reply ending a
    complete answer stretch holds its time, Copy, Branch and References. */
-import { Fragment, memo, useCallback, useContext, useMemo } from 'react'
+import { Fragment, memo, useCallback, useContext, useMemo, useRef } from 'react'
 import MsgContent from './MsgContent.jsx'
 import MessageSources from './MessageSources.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
@@ -10,6 +10,10 @@ import { mergeProjectedActivity } from './peerTimeline.js'
 import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
+import { foldFinishedReply, replyFoldLabel } from './activityGrouping.js'
+import { ReplyFoldContext } from './replyFoldContext.js'
+import { useDisclosureState } from './disclosureState.js'
+import { preserveTogglePosition } from './preserveTogglePosition.js'
 
 // Both the component and payload stay memoized: a composer edit must not
 // recreate the expensive answer tree or its live-to-saved disclosure identities.
@@ -78,10 +82,26 @@ function AssistantReply({
   const activity = useMemo(() => presentAssistantActivity(proseRows, {
     activeIndex: liveActivityIndex, positions,
   }), [proseRows, liveActivityIndex, positions])
-  const rows = activity.rows
+  // Once the reply is finished, its work folds into one line (see
+  // foldFinishedReply); while it runs, everything streams as it is.
+  const plan = useMemo(() => (isStreaming ? null : foldFinishedReply(activity.rows)),
+    [activity.rows, isStreaming])
+  const rows = plan ? plan.rows : activity.rows
   // Copy names this answer to ChatView's one handler, which builds the text
   // only when pressed.
   const answerKey = presentationRows[0].key
+  const [foldOpen, setFoldOpen] = useDisclosureState(chatId, `${answerKey}:reply-fold`)
+  const setFoldOpenRef = useRef(setFoldOpen)
+  setFoldOpenRef.current = setFoldOpen
+  const toggleFold = useCallback(header => {
+    // The header stays where it is; its first body's `hidden` marks the commit.
+    preserveTogglePosition(header, header?.closest('.chat__reply')?.querySelector('.chat__reply-fold-body'))
+    setFoldOpenRef.current(open => !open)
+  }, [])
+  const foldLabel = plan && replyFoldLabel(plan)
+  const fold = useMemo(() => plan && {
+    open: foldOpen, toggle: toggleFold, headKey: plan.headKey, label: foldLabel,
+  }, [plan, foldOpen, toggleFold, foldLabel])
   const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
   if (!msg) return null
@@ -148,7 +168,7 @@ function AssistantReply({
     // move its live tools into an earlier row than the streaming one.
     data-current-response={activeRowIndex >= 0 ? 'true' : undefined}
   >
-    <ul className="chat__reply-rows" role="presentation">
+    <ReplyFoldContext.Provider value={fold}><ul className="chat__reply-rows" role="presentation">
       {rows.map((row, index) => {
         const active = index === activeRowIndex
         const tail = index === lastVisibleRow
@@ -192,7 +212,7 @@ function AssistantReply({
           </li>}
         </Fragment>
       })}
-    </ul>
+    </ul></ReplyFoldContext.Provider>
     {footerPart === 'inside' && metaRow}
   </li></PeerTimelineContext.Provider>
 }

@@ -1616,6 +1616,33 @@ def owner_projection(db: Session, chat: models.Chat) -> dict[str, Any]:
           "block_run_id": block_run_id, "requests_version": version or 0}
 
 
+def open_approvals(db: Session) -> list[dict[str, Any]]:
+  """Every chat's open approvals the owner was shown, one item per chat, the
+  longest waiting first: the Notifications panel's one list of them.
+
+  Entries are the ones the chat itself shows, so they are answered through
+  that chat at the revision given here. A chat whose barring card hides its
+  requests offers none, an approval set aside (`is_muted`) stays in its chat
+  alone, and a project member's chat is that member's, never the owner's.
+  """
+  rows = (
+    _shown_open(db).add_columns(models.Chat.title)
+    .join(models.Chat, models.Chat.id == models.OwnerInputRequest.chat_id)
+    .filter(
+      _not_muted(), models.Chat.deleted_at.is_(None), models.Chat.pending_question_id.is_(None),
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
+    )
+    .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
+    .all()
+  )
+  chats: dict[str, dict[str, Any]] = {}
+  for row, title in rows:
+    if request_kind(row.spec_json) == APPROVAL:
+      chat = chats.setdefault(row.chat_id, {"chat_id": row.chat_id, "title": title, "requests": []})
+      chat["requests"].append(_entry(row, None, None))
+  return list(chats.values())
+
+
 def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   """Whether a projection's entries need the owner now (attention: a muted
   entry does not); the projection-side twin of `needs_owner`."""

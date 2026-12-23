@@ -182,6 +182,15 @@ export default defineConfig({
   ],
   build: {
     rolldownOptions: {
+      // The SDK's icons come from one index that re-exports every icon, and
+      // its package.json does not say they are free of side effects. Without
+      // this, each icon used anywhere (Settings, Projects) lands in the chunk
+      // the first screen downloads; with it, an icon ships with its users.
+      treeshake: {
+        moduleSideEffects: [
+          { test: /[\\/]apps-sdk-ui[\\/]dist[\\/]es[\\/]components[\\/]Icon[\\/]/, sideEffects: false },
+        ],
+      },
       output: {
         codeSplitting: {
           groups: [

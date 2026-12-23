@@ -27,3 +27,9 @@ test('the image viewer and the drawer apps pane and sheets stay out of first pai
     assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
   }
 })
+
+test('optional shell dialogs stay out of the first paint', () => {
+  for (const name of ['GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})

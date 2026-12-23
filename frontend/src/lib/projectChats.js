@@ -1,7 +1,7 @@
 // A project's chat rows come from the project's own query, which is fetched
 // when the project opens. The shell's chat list is the live source for the
-// same chats: it learns the generated title, the first message, and the running
-// state as they happen. Overlay those live facts so the project never shows a
+// same chats: it learns the generated title, the first message, the running state
+// and the last activity as they happen. Overlay those live facts so the project never shows a
 // stale "New chat · Empty" while its agent is working.
 export function liveProjectChat(row, liveRow) {
   if (!liveRow) return { ...row, running: !!row?.running }
@@ -11,6 +11,7 @@ export function liveProjectChat(row, liveRow) {
     has_messages: !!(liveRow.has_messages || row?.has_messages),
     archived_at: liveRow.archived_at === undefined ? row?.archived_at : liveRow.archived_at,
     running: !!liveRow.running,
+    activity_at: liveRow.activity_at || row?.activity_at,
   }
 }
 

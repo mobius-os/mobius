@@ -439,8 +439,7 @@ textarea:focus-visible {
   }
 
   /* Only these controls use a shadow instead of an outline for the ring. */
-  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back,
-      .queued__in-composer, .queued__action)[data-quiet-focus]:focus-visible {
+  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back)[data-quiet-focus]:focus-visible {
     box-shadow: none;
   }
 }
@@ -464,10 +463,13 @@ textarea:focus-visible {
    36px tall with a 14px label, a 9px corner and 16px sides, at the card's
    trailing edge. On a touch screen its tap area reaches 4px above and below
    (an absolutely placed ::after, or a transparent border where the button
-   clips), so a thumb still gets 44px without a taller drawn button. */
+   clips), so a thumb still gets 44px without a taller drawn button. An
+   outlined button's ::after is placed from its padding box, inside its 1px
+   border, so it reaches one border further (--card-action-outlined-reach). */
 :root {
   --card-action-height: 36px;
   --card-action-touch-reach: 4px;
+  --card-action-outlined-reach: calc(var(--card-action-touch-reach) + 1px);
   --card-action-min-width: 104px;
   --card-action-pad: 16px;
   --card-action-radius: 9px;

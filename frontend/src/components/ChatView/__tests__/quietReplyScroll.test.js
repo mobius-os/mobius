@@ -1,0 +1,160 @@
+// When a reply finishes, everything the agent did folds into one line above
+// its answer (foldFinishedReply). That switch must not move the reader. The
+// real App and scroll controller run in Chromium over an in-page fake backend
+// (quietReply.fixture.jsx): the reply streams up to its answer, then the run
+// ends. On a desktop and a phone-sized window:
+// - scrolled up to an earlier message: that message stays put;
+// - a reply shorter than the screen, read at the tail: the owner's message
+//   keeps its place at the top and the scroll position does not change (the
+//   chat's reserved room below the latest exchange absorbs the fold, as it
+//   absorbs any collapse);
+// - following a reply taller than the screen: the reader stays at the tail.
+//   The folded exchange now fits, so by the same rule it shows from the
+//   owner's message down, with the answer in full view.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mountedShell, settled } from './mountedShellHarness.js'
+
+const shell = await mountedShell(() => 'quietReply.fixture.jsx', 'the mounted quiet-reply scroll test')
+const { skip } = shell
+
+const SIZES = [{ width: 1280, height: 900 }, { width: 426, height: 860 }]
+const ANSWER = 'remembers your choice'
+
+async function openLive(viewport, query = '') {
+  const page = await shell.browser.newPage({ viewport })
+  const errors = []
+  page.on('pageerror', error => { if (!/WebSocket closed without opened/.test(error.message)) errors.push(error.message) })
+  await page.goto(`${shell.origin}/shell/?chat=quiet&state=live${query}`)
+  await page.waitForSelector('.chat__list .chat__reply', { timeout: 60000 })
+  await settled(page)
+  await page.evaluate(() => window.answer())
+  await page.waitForFunction(text => [...document.querySelectorAll('.chat__list')]
+    .some(list => list.checkVisibility() && list.textContent.includes(text)), ANSWER, { timeout: 30000 })
+  await settled(page)
+  return { page, errors }
+}
+
+// A real reader gesture over the transcript, then its quiet edge.
+async function wheel(page, deltaY) {
+  const box = await page.locator('.chat__scroll:has(.chat__msg)').boundingBox()
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.wheel(0, deltaY)
+  await page.waitForTimeout(400)
+  await settled(page)
+}
+
+// Where the first prose or owner row containing `text` sits in the chat.
+function measure(page, text) {
+  return page.evaluate(text => {
+    // The shell keeps an empty pane's list too; the chat is the one with rows.
+    const list = [...document.querySelectorAll('.chat__list')].find(node => node.checkVisibility() && node.querySelector('.chat__msg'))
+    const scroller = list.closest('.chat__scroll')
+    const target = [...list.querySelectorAll('.chat__text, .chat__msg--user')].find(node => node.textContent.includes(text))
+    return {
+      top: target ? target.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+      scrollTop: scroller.scrollTop,
+      mode: scroller.dataset.scrollMode,
+      folded: !!list.querySelector('.chat__reply-fold'),
+      progressShown: list.textContent.includes('mostly wiring'),
+    }
+  }, text)
+}
+
+async function finish(page) {
+  await page.evaluate(() => window.finish())
+  await page.waitForSelector('.chat__reply-fold', { timeout: 30000 })
+  await settled(page)
+}
+
+const holds = (before, after, what) => assert.ok(Math.abs(after.top - before.top) <= 1,
+  `${what} stays where the reader sees it (${before.top} -> ${after.top}, ${before.mode} -> ${after.mode})`)
+
+for (const viewport of SIZES) {
+  test(`following a long reply, the reader stays at the tail when the work folds (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await openLive(viewport, '&long=1')
+    try {
+      await wheel(page, 4000)
+      const before = await measure(page, ANSWER)
+      assert.equal(before.mode, 'FOLLOW_BOTTOM', 'the reader follows the tail')
+      assert.equal(before.folded, false, 'nothing folds while the reply runs')
+      assert.equal(before.progressShown, true, 'live work streams in full')
+      await finish(page)
+      const after = await measure(page, ANSWER)
+      const owner = await measure(page, 'dark mode switch')
+      assert.equal(after.progressShown, false, 'the progress messages fold into the line')
+      assert.equal(after.mode, 'FOLLOW_BOTTOM', 'the reader still follows the tail')
+      assert.ok(Math.abs(owner.top - 4) <= 2, `the exchange shows from the owner's message (${owner.top})`)
+      assert.ok(after.top > owner.top && after.top < viewport.height - 120, `the answer is in full view (${after.top})`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
+  test(`a short reply folds under the owner's message without moving it (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await openLive(viewport)
+    try {
+      await wheel(page, 4000)
+      const before = await measure(page, 'dark mode switch')
+      assert.equal(before.folded, false)
+      await finish(page)
+      const after = await measure(page, 'dark mode switch')
+      assert.equal(after.folded, true)
+      holds(before, after, "the owner's message")
+      assert.ok(Math.abs(after.scrollTop - before.scrollTop) <= 1, `the scroll position holds (${before.scrollTop} -> ${after.scrollTop})`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
+  test(`scrolled up, an earlier message holds when the work folds (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await openLive(viewport, '&long=1')
+    try {
+      await wheel(page, -viewport.height * 2)
+      const before = await measure(page, 'Tidy part 3')
+      assert.ok(before.top != null && before.top > -200 && before.top < viewport.height, `the earlier message is in view (${before.top})`)
+      assert.notEqual(before.mode, 'FOLLOW_BOTTOM', 'the reader has left the tail')
+      await finish(page)
+      const after = await measure(page, 'Tidy part 3')
+      assert.equal(after.folded, true)
+      holds(before, after, 'the message the reader was reading')
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}
+
+for (const viewport of SIZES) {
+  test(`opening and closing the line keeps it in place, by keyboard (${viewport.width}px)`, { skip }, async () => {
+    const page = await shell.browser.newPage({ viewport })
+    const errors = []
+    page.on('pageerror', error => { if (!/WebSocket closed without opened/.test(error.message)) errors.push(error.message) })
+    try {
+      await page.goto(`${shell.origin}/shell/?chat=quiet&state=done&long=1`)
+      await page.waitForSelector('.chat__reply-fold', { timeout: 60000 })
+      await settled(page)
+      await wheel(page, -viewport.height / 3)
+      const line = page.locator('.chat__reply-fold .chat__activity-header')
+      const top = async () => (await line.boundingBox()).y
+      const before = await top()
+      await line.focus()
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => document.querySelector('.chat__reply-fold-body:not([hidden])'))
+      await settled(page)
+      assert.equal(await line.getAttribute('aria-expanded'), 'true')
+      assert.ok(Math.abs(await top() - before) <= 1, `opening holds the line (${before} -> ${await top()})`)
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('.chat__list')].some(list => list.textContent.includes('mostly wiring'))), true,
+        'the progress message is reachable inside')
+      await page.keyboard.press('Enter')
+      await settled(page)
+      assert.equal(await line.getAttribute('aria-expanded'), 'false')
+      assert.ok(Math.abs(await top() - before) <= 1, `closing holds the line (${before} -> ${await top()})`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}
