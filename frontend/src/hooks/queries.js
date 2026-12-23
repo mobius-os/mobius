@@ -1037,6 +1037,7 @@ export const ownerQueries = {
 const notificationsListKey = ['notifications', 'history']
 const notificationsUnreadKey = ['notifications', 'unread-count']
 const notificationsNewKey = ['notifications', 'new-count']
+const approvalsKey = ['notifications', 'approvals']
 const NOTIFICATIONS_PREVIEW_SIZE = 8
 
 async function fetchNotificationsPage({ pageParam = null } = {}) {
@@ -1094,6 +1095,18 @@ function useNewCountQuery({ enabled = true } = {}) {
   })
 }
 
+async function fetchOpenApprovals() {
+  const res = await api.chats.openApprovals()
+  // A shared-browser guest has no list of the owner's approvals.
+  if (res.status === 403) return []
+  const data = await jsonOrThrow(res, 'approvals fetch failed:')
+  return Array.isArray(data) ? data : []
+}
+
+function useOpenApprovalsQuery() {
+  return useQuery({ queryKey: approvalsKey, queryFn: fetchOpenApprovals, staleTime: 0 })
+}
+
 export const notificationQueries = {
   list: {
     key: notificationsListKey,
@@ -1110,6 +1123,12 @@ export const notificationQueries = {
     key: notificationsNewKey,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
+  },
+  // The chats with approvals open: `[{ chat_id, title, requests }]` (ApprovalsScreen).
+  approvals: {
+    key: approvalsKey,
+    useQuery: useOpenApprovalsQuery,
+    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: approvalsKey }),
   },
 }
 

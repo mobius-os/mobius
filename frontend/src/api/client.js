@@ -1114,6 +1114,8 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Every chat's open approvals: `[{ chat_id, title, requests }]`.
+    openApprovals: () => apiFetch('/chats/input-requests/approvals'),
     // Answer some of the chat's open owner requests:
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
@@ -1567,7 +1569,10 @@ export const api = {
     remove: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     }),
-    recover: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover`, {
+    // `linkAccess` ('keep' or 'end'): whether people who joined by link come
+    // back with it; a project that had any answers 409 link_access_choice
+    // until it is given.
+    recover: (projectId, payload, linkAccess = null) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover${linkAccess ? `?link_access=${linkAccess}` : ''}`, {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
     }),

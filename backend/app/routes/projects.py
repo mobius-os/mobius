@@ -24,6 +24,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
@@ -1974,7 +1975,7 @@ def create_project_invite(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return _issue_project_invite(db, project, body.invitee_name)
+  return _issue_project_invite(db, project, body.invitee_name, kind="link")
 
 
 # Everyone in a shared project is one kind of member, the owner's equal in
@@ -1988,6 +1989,7 @@ MEMBER_ROLE = "maintainer"
 
 def _issue_project_invite(
   db: Session, project: models.Project, invitee_name: str | None,
+  *, kind: Literal["link", "handle"],
 ) -> dict[str, Any]:
   """Create and commit one single-use invitation; return it with its join URL.
 
@@ -2007,7 +2009,7 @@ def _issue_project_invite(
   now = now_naive_utc()
   invite = models.ProjectInvite(
     id=str(uuid.uuid4()), project_id=project.id,
-    token_hash=_invite_hash(secret), invitee_name=invitee_name,
+    token_hash=_invite_hash(secret), kind=kind, invitee_name=invitee_name,
     role=MEMBER_ROLE, created_at=now, expires_at=now + _INVITE_TTL,
   )
   db.add(invite)
@@ -2077,6 +2079,58 @@ def _retire_member_chats(member_id: str, *, removed: bool) -> None:
     from_thread.run(retire)
   except Exception:
     log.exception("retiring member %s's chats failed", member_id)
+
+
+def _open_link_invites(db: Session, project_id: str):
+  """The project's unused invitations that anyone holding them may be able to
+  use: all but those known to be sent to an @handle, which are that person's."""
+  return db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+    or_(models.ProjectInvite.kind.is_(None), models.ProjectInvite.kind != "handle"),
+  )
+
+
+def _unclear_invite(invite: models.ProjectInvite) -> bool:
+  """An invitation from before they kept their kind, labelled like one sent
+  to an @handle. A link could carry that label too, so nothing says which."""
+  return invite.kind is None and (invite.invitee_name or "").startswith("@")
+
+
+def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
+  """The people in the project who joined by link."""
+  return db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+    models.ProjectMember.handle.is_(None),
+  ).all()
+
+
+def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
+  """Recover a deleted project without the access it gave by link (the
+  owner's choice, ``recover_project``): each link member is removed, as
+  ``end_project_membership`` would, and each unused invitation that is, or
+  may be, a link is revoked.
+  Staged in the caller's transaction, so no link session is valid again for
+  a moment. Returns the ids of the removed members' private chats, which
+  nobody can reach any more: they stay deleted, already stopped by the
+  project's deletion. The ones they shared come back with the project."""
+  ended_at = now_naive_utc()
+  members = _link_members(db, project_id)
+  for member in members:
+    member.revoked_at = ended_at
+    member.token_epoch += 1
+  _open_link_invites(db, project_id).update(
+    {models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False,
+  )
+  return {
+    row.chat_id for row in db.query(models.ProjectGuestChat).filter(
+      models.ProjectGuestChat.member_id.in_([member.id for member in members]),
+      models.ProjectGuestChat.shared_at.is_(None),
+    )
+  }
 
 
 @router.delete(
@@ -2740,6 +2794,11 @@ async def delete_project(
 async def recover_project(
   project_id: str,
   body: schemas.RecoveryRequest | None = None,
+  # Whether the people who joined by link, and its unused invite links, come
+  # back with it. A project that had any is not recovered until the owner
+  # says (409 ``link_access_choice``): a link is a bearer pass, and bringing
+  # it back silently would hand the project to whoever holds it.
+  link_access: Literal["keep", "end"] | None = Query(default=None),
   owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
@@ -2762,6 +2821,7 @@ async def recover_project(
               "project", project.created_at,
             ),
             deleted_at=project.deleted_at,
+            link_access=link_access,
           )
           already_completed = completed_at is not None
         if already_completed:
@@ -2773,6 +2833,18 @@ async def recover_project(
             raise HTTPException(410, "Recovery window has expired.")
           if not _project_root(project).is_dir():
             raise HTTPException(409, "Project files are unavailable.")
+          if link_access is None:
+            link_members = _link_members(db, str(project.id))
+            open_invites = _open_link_invites(db, str(project.id)).all()
+            if link_members or open_invites:
+              unclear = sum(map(_unclear_invite, open_invites))
+              raise HTTPException(409, {
+                "code": "link_access_choice",
+                "message": "Choose whether the people who joined by link come back.",
+                "link_members": len(link_members),
+                "open_links": len(open_invites) - unclear,
+                "unclear_invites": unclear,
+              })
           deleted_at = project.deleted_at
           from app.shared_app_retention import stage_project_shared_app_recovery
           stage_project_shared_app_recovery(db, str(project.id), deleted_at)
@@ -2780,6 +2852,9 @@ async def recover_project(
             models.Chat.project_id == project.id,
             models.Chat.deleted_at == deleted_at,
           ).all()
+          if link_access == "end":
+            left_out = _stage_end_link_access(db, str(project.id))
+            chats = [chat for chat in chats if chat.id not in left_out]
           project.deleted_at = None
           for chat in chats:
             chat.deleted_at = None
@@ -2793,8 +2868,12 @@ async def recover_project(
               resource_generation=recovery_resource_generation(
                 "project", project.created_at,
               ),
+              link_access=link_access,
             )
           db.commit()
+    if link_access == "end":
+      from app import project_feed
+      project_feed.touch(str(project.id), "members")
     # Repeat these idempotent post-commit steps for a completed receipt. The
     # first request may have committed the database transaction and then lost
     # its response before the in-memory registry or live shell converged.
