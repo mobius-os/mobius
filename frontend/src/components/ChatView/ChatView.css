@@ -428,6 +428,20 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
+/* "Sending…" under a steered message. It takes no room, so the row keeps its
+   height when the agent takes the message. */
+.chat__steer-status {
+  align-self: stretch;
+  height: 20px;
+  margin-bottom: -20px;
+  padding-top: 4px;
+  box-sizing: border-box;
+  text-align: end;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 16px;
+}
+.chat__steer-status--concealed { visibility: hidden; }
 .chat__msg--marker { align-items: stretch; }
 .chat__msg--assistant {
   --activity-block-gap: 8px;
@@ -5540,6 +5554,17 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   outline-offset: -2px;
 }
 
+/* A steered message whose place in the transcript is out of view: its row stays
+   above the chat box, without actions, until the agent has it. It replaces the
+   queued row in place, so it does not rise again. */
+.queued--in-place { animation: none; }
+.queued--sending .queued__toggle { margin-right: calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)); }
+.queued__sending {
+  flex-shrink: 0;
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: var(--chat-status-font-size);
+}
+
 /* Bare send / edit / cancel glyphs in 32px hit areas side by side, so the row
    needs no taller button wells. */
 .queued__action {
@@ -5614,6 +5639,13 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
     color: var(--danger); /* CONTRACT: removal becomes destructive only at interaction */
     background: color-mix(in srgb, var(--danger) 12%, transparent);
   }
+}
+
+/* The first tap turned × into ✓: it stands out until the second, under a
+   pointer too. */
+.queued__cancel[data-armed]:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 14%, transparent); /* CONTRACT: neutral raised fill on opaque surface */
 }
 
 .queued__action:disabled {

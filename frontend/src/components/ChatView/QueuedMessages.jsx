@@ -6,7 +6,6 @@ import {
   DoubleChevronRight,
   Paperclip,
   Pencil,
-  X,
 } from '@openai/apps-sdk-ui/components/Icon'
 // The SDK set has no queue glyph.
 import ListEnd from 'lucide-react/dist/esm/icons/list-end.mjs'
@@ -14,6 +13,7 @@ import { stripAugmentation } from './msgText.js'
 import { cidOf } from './messageIdentity.js'
 import { queuedHint, queuedHintMatters } from './queuedHint.js'
 import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
+import { RowDismissButton } from './RowDismissButton.jsx'
 import {
   pointerSelectionChangedWithin,
   textSelectionSnapshot,
@@ -33,8 +33,8 @@ import {
  * opens the message in the chat box (ChatInputBar's history), where Enter
  * saves it in the same queue position; while it is open there the row offers
  * Stop editing instead of the pencil (or "Saving…" while Enter's save runs),
- * and stays shown even when the tray is collapsed. The X cancels (DELETE the
- * pending message on the backend).
+ * and stays shown even when the tray is collapsed. The X cancels on a second
+ * tap (DELETE the pending message on the backend), like the other foot rows.
  *
  * Visual model: one flat card of equal-height rows, sharing an inset, an icon
  * column and bare trailing controls. Lives between the chat list and the input
@@ -286,16 +286,14 @@ export default function QueuedMessages({
                     <Pencil width={16} height={16} aria-hidden="true" />
                   </button>
                 )}
-                <button
-                  type="button"
+                <RowDismissButton
+                  label={rejected ? 'Discard local copy of this message' : 'Cancel queued message'}
+                  confirmLabel={rejected ? 'Confirm discard local copy' : 'Confirm cancel queued message'}
+                  resetKey={`${key}:${rejected ? 'discard' : 'cancel'}`}
+                  onConfirm={() => onCancel?.(key)}
                   className="queued__action queued__cancel"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => onCancel?.(cidOf(msg))}
-                  aria-label={rejected ? 'Discard local copy of this message' : 'Cancel queued message'}
-                  title={rejected ? 'Discard local copy' : 'Cancel'}
-                >
-                  <X width={16} height={16} aria-hidden="true" />
-                </button>
+                  iconSize={16}
+                />
               </div>
             )
           })}

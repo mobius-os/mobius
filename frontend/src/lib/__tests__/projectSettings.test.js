@@ -101,6 +101,17 @@ test('a member gets the settings icon too, and its window holds Knowledge and a 
   assert.match(view, /Ana · You/)
 })
 
+test('People offers a link member Leave, by name, and no one else', () => {
+  const remote = { ...PROJECT, id: 'remote-project-1' }
+  const membership = { role: 'editor', members: [{ id: 'm1', display_name: 'Ana', role: 'editor', online: true, you: true }] }
+  const guest = render(card({ project: remote, membership, section: 'people', onLeave() {} }))
+  assert.match(guest, /Leave project/)
+  assert.match(guest, /You’ll need a new invitation to come back/)
+  assert.match(render(card({ project: remote, membership: { role: 'editor', members: [] }, section: 'people', onLeave() {} })), /Only you so far\.[\s\S]*Leave project/)
+  assert.doesNotMatch(render(card({ project: remote, membership, section: 'people' })), /Leave project/)
+  assert.doesNotMatch(render(card({ section: 'people' })), /Leave project/)
+})
+
 test('Escape inside any text box stays with the box instead of closing the window', () => {
   // The window asks the key's target whether it sits in a text box.
   const target = inTextBox => ({ closest: selector => {
