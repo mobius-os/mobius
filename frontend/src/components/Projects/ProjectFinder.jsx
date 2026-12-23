@@ -449,7 +449,8 @@ export default function ProjectFinder({
   // until that typing is in the file. Otherwise this editor's save was
   // refused; it stays until a save lands.
   const [notSaved, setNotSaved] = useState(null)
-  useEffect(() => { setNotSaved(null) }, [selected])
+  // Both are about the file shown, not the next one while it loads.
+  useEffect(() => { setNotSaved(null); setRemoteChange(null) }, [selected])
 
   // Per file with unsaved typing that replaced someone else's lines when it
   // took their edit in: the revision (and text) that typing started from.
@@ -1275,20 +1276,25 @@ export default function ProjectFinder({
     if (!selected || busy || saving) return
     setBusy(true); setError('')
     try {
-      const target = await writeDraftCopy(selected, content)
       const original = selected
-      // Anything typed since is not in the copy: that stays kept.
-      copies.drop(original, content)
+      const target = await writeDraftCopy(original, content)
+      // The original goes back to the shared version, or closes when that file
+      // is gone. What was typed while the copy was written goes on in the new
+      // file; nothing is waited for before that, so no typing falls between.
+      const typed = (shownRef.current.selected === original ? shownRef.current : draftsRef.current[original])?.content ?? content
+      if (typed !== content) {
+        setDrafts(current => ({ ...current, [target]: { content: typed, baseline: content, revision: null } }))
+        copies.note(target, typed)
+        copies.flush()
+      }
+      copies.drop(original, typed)
       copies.release(original)
-      const removed = !!remoteChange?.deleted
+      discardTyping(original)
       setRemoteChange(null)
+      openFileAt(target)
+      if (remoteChange?.deleted) forgetRemoved(original)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
-      // The copy holds the draft now: the original's tab reloads the shared
-      // version, or closes when that file is gone.
-      settledRef.current = original
-      openFileAt(target)
-      if (removed) forgetRemoved(original)
     } catch (cause) {
       setError(cause?.message || 'Could not preserve the draft as a copy.')
     } finally { setBusy(false) }

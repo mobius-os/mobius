@@ -333,6 +333,65 @@ for (const coEdited of [false, true]) {
   })
 }
 
+// The original is gone, or the same line changed there too (an app's source,
+// whose server leaves that choice to the editor).
+for (const gone of [true, false]) {
+  test(`typing on while “Keep as a new file” is at work goes on in the new file (${gone ? 'the original is gone' : 'changed elsewhere'})`, async () => {
+    let finder
+    let open = Object.keys(server.files)
+    const source = fileSource(gone ? {} : { keepVersion: undefined })
+    const show = path => { finder.show(path, { ...workspace, openFiles: open }) }
+    const workspace = {
+      fileSource: source,
+      onOpenFile: path => { open = [...new Set([...open, path])]; show(path) },
+      onFilesRemoved: path => { open = open.filter(tab => tab !== path); finder.show(open.at(-1), { ...workspace, openFiles: open }) },
+    }
+    finder = openFinder({ source, ...workspace })
+    await typing(finder, 'one\nmine\n')
+    if (gone) delete server.files['notes.txt']
+    else server.files['notes.txt'] = 'one\ntheirs\n'
+    window.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+    assert.ok(await until(() => finder.button('Keep as a new file')))
+    let written
+    let refreshed
+    server.holds.push(new Promise(resolve => { written = resolve }))
+    source.invalidate = () => new Promise(resolve => { refreshed = resolve })
+    finder.button('Keep as a new file').props.onClick()
+    assert.ok(await until(() => server.writes.length === 1))
+    finder.editor().props.onChange('one\nmine\nduring\n')
+    await settle()
+    written()
+    assert.ok(await until(() => refreshed))
+    const made = server.writes[0].path
+    assert.match(made, /^notes-draft-\d+\.txt$/)
+    assert.equal(finder.editor().props.value, 'one\nmine\nduring\n')
+    assert.equal(finder.editor().props.label, `Edit ${made}`)
+    finder.editor().props.onChange('one\nmine\nduring\nafter\n')
+    await settle()
+    window.dispatchEvent(new Event('pagehide'))
+    assert.deepEqual(copied(), ['one\nmine\nduring\nafter\n'], 'copied once, for the new file')
+    refreshed()
+    assert.ok(await until(() => server.files[made] === 'one\nmine\nduring\nafter\n'))
+    assert.ok(await until(() => copied().length === 0))
+    assert.equal(server.files['notes.txt'], gone ? undefined : 'one\ntheirs\n')
+    assert.equal(open.includes('notes.txt'), !gone)
+  })
+}
+
+test('what is asked about one file is not asked about the next while it loads', async () => {
+  const source = fileSource()
+  const read = source.readFile
+  source.readFile = (path, options) => (path === 'other.txt' ? new Promise(() => {}) : read(path, options))
+  const finder = openFinder({ source })
+  await typing(finder)
+  delete server.files['notes.txt']
+  window.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+  assert.ok(await until(() => finder.button('Keep as a new file')))
+  finder.show('other.txt', { fileSource: source })
+  await settle()
+  assert.equal(finder.button('Keep as a new file'), undefined)
+})
+
 test('a tab closed without saving lets its typing go: neither saved nor offered', async () => {
   const discardTypingRef = { current: null }
   const finder = openFinder({ discardTypingRef })
