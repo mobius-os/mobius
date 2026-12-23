@@ -1567,7 +1567,10 @@ export const api = {
     remove: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     }),
-    recover: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover`, {
+    // `linkAccess` ('keep' or 'end'): whether people who joined by link come
+    // back with it; a project that had any answers 409 link_access_choice
+    // until it is given.
+    recover: (projectId, payload, linkAccess = null) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover${linkAccess ? `?link_access=${linkAccess}` : ''}`, {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
     }),

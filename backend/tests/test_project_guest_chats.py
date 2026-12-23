@@ -398,7 +398,8 @@ def test_deleting_and_recovering_a_project_tells_the_owner_only_of_her_own_chats
   monkeypatch.setattr(get_system_broadcast(), "publish", published.append)
 
   assert client.delete(f"/api/projects/{project}", headers=auth).status_code == 204
-  recovered = client.post(f"/api/projects/{project}/recover", headers=auth)
+  # The owner chose to bring back the people who joined by link.
+  recovered = client.post(f"/api/projects/{project}/recover?link_access=keep", headers=auth)
   assert recovered.status_code == 200, recovered.text
   # The member's chat comes back with the project, unseen by the owner.
   db.expire_all()
