@@ -432,6 +432,55 @@ def skills_enabled(data_dir: str) -> bool:
   return bool(_load_agent_settings(data_dir).get("skills_enabled") is True)
 
 
+# The compaction limits the owner may choose, in tokens. Claude Code accepts
+# 100k and up; no Claude model has a window above 1M.
+CLAUDE_COMPACT_WINDOW_MIN = 100_000
+CLAUDE_COMPACT_WINDOW_MAX = 1_000_000
+
+
+def claude_compact_window(data_dir: str) -> int | None:
+  """The context size at which the owner wants Claude chats compacted.
+
+  None leaves Anthropic's own default, which it adjusts remotely. An absent or
+  out-of-range value reads as None, so a bad file never changes compaction.
+  """
+  value = _load_agent_settings(data_dir).get("claude_compact_window")
+  if type(value) is not int:
+    return None
+  in_range = CLAUDE_COMPACT_WINDOW_MIN <= value <= CLAUDE_COMPACT_WINDOW_MAX
+  return value if in_range else None
+
+
+# Anthropic's default compaction size, used until Claude Code reports the
+# current one after a reply. Anthropic adjusts it remotely, per model.
+CLAUDE_DEFAULT_COMPACT_WINDOW = 400_000
+_reported_compact_windows: dict[str, int] = {}
+
+
+def remember_default_compact_window(model: str, window: int) -> None:
+  """Keep the default compaction size Claude Code reported for ``model``."""
+  _reported_compact_windows[model] = window
+
+
+def _with_compact_windows(
+  data_dir: str, entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+  """Claude's models with the size at which their chats compact now."""
+  chosen = claude_compact_window(data_dir)
+
+  def compact_window(entry: dict[str, Any]) -> int:
+    limit = chosen or _reported_compact_windows.get(
+      entry["id"], CLAUDE_DEFAULT_COMPACT_WINDOW,
+    )
+    return min(limit, entry["context_window"])
+
+  return [
+    {**entry, "compact_window": compact_window(entry)}
+    if entry.get("context_window") else entry
+    for entry in entries
+  ]
+
+
 def write_agent_settings(data_dir: str, settings: dict) -> bool:
   """Persists `settings` to /data/shared/agent-settings.json.
 
@@ -1035,6 +1084,11 @@ class ClaudeProvider(BaseProvider):
     if creds.exists():
       env["CLAUDE_CONFIG_DIR"] = str(creds.parent)
     env.update(CLAUDE_CLI_POLICY_ENV)
+    compact_window = claude_compact_window(data_dir)
+    if compact_window is not None:
+      # Outranks Anthropic's remote default; Claude Code caps it at the
+      # model's real window, so smaller models are unaffected.
+      env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
     # Per-chat agent-browser session.  Every agent-browser invocation
     # spawned by the SDK runner picks up AGENT_BROWSER_SESSION via env,
     # so each chat gets its own isolated Chrome instance and they
@@ -3475,6 +3529,9 @@ async def model_registry_snapshot(
     defaults = DEFAULT_BACKGROUND_MODELS.copy()
     broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
 
+  # Outside the catalog cache, so a changed limit shows at once.
+  if "claude" in models:
+    models["claude"] = _with_compact_windows(data_dir, models["claude"])
   replacements = {}
   if broker is not None:
     models["mobius"] = broker["models"]

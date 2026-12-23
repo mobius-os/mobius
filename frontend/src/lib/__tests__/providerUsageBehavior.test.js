@@ -23,6 +23,7 @@ const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModul
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
 const { default: BrainUsageButton } = await vite.ssrLoadModule('/src/components/ChatView/BrainUsageButton.jsx')
 const { default: ChatSettingsPanel } = await vite.ssrLoadModule('/src/components/ChatView/ChatSettingsPanel.jsx')
+const { default: ClaudeContextLimit, contextLimitChoices } = await vite.ssrLoadModule('/src/components/SettingsView/ClaudeContextLimit.jsx')
 const { settingsQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 after(() => vite.close())
 
@@ -443,4 +444,29 @@ test('the provider page\'s Usage section never shows a window whose reset has pa
   assert.doesNotMatch(mixed, /92%/)
   assert.match(mixed, /Weekly<\/span><span class="provider-usage__percent">64%</)
   assert.doesNotMatch(mixed, /Usage unavailable/)
+})
+
+function contextLimitRow(settings) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } })
+  if (settings) client.setQueryData(settingsQueries.owner.key, settings)
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ClaudeContextLimit)))
+}
+
+test('the context limit row selects the saved size, and Default when none is chosen', () => {
+  assert.match(contextLimitRow({ claude_compact_window: 1_000_000 }), /<option value="1000000" selected="">1M</)
+  assert.match(contextLimitRow({ claude_compact_window: null }), /<option value="" selected="">Default</)
+  // Nothing can be saved before the server has reported the setting.
+  assert.match(contextLimitRow({ claude_compact_window: null }), /<select(?![^>]*disabled)/)
+  assert.match(contextLimitRow(null), /<select[^>]*disabled/)
+})
+
+test('a saved size outside the offered ones stays selectable, in order', () => {
+  assert.deepEqual(contextLimitChoices(450_000).slice(1, 5), [300_000, 400_000, 450_000, 500_000])
+  assert.equal(contextLimitChoices(400_000), contextLimitChoices(null))
+})
+
+test('only a provider whose context limit can be set names it in the section title', () => {
+  const title = contextLimit => renderToStaticMarkup(createElement(ProviderUsage, { id: 'u', contextLimit })).match(/<h2[^>]*>([^<]+)</)[1]
+  assert.equal(title(null), 'Usage')
+  assert.equal(title('row'), 'Usage and context')
 })

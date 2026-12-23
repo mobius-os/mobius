@@ -1050,6 +1050,27 @@ def test_connector_capabilities_do_not_change_the_host_key(monkeypatch):
   assert first == second
 
 
+def test_a_new_compaction_limit_gives_claude_helpers_a_new_host(monkeypatch):
+  import types
+  from app import chat as chat_mod
+
+  query = types.SimpleNamespace(first=lambda: ("parent-1",))
+  query.filter = lambda *_a: query
+  db = types.SimpleNamespace(query=lambda *_a: query)
+  policy = types.SimpleNamespace(delegation_id="d", cwd="/data", model="m")
+
+  def keys(limit):
+    monkeypatch.setattr(chat_mod, "claude_compact_window", lambda _data_dir: limit)
+    return [
+      chat_mod._helper_host_key(db, policy, provider_id=pid, connector_plan=None)
+      for pid in ("claude", "codex")
+    ]
+
+  (claude_before, codex_before), (claude_after, codex_after) = keys(None), keys(1_000_000)
+  assert claude_before != claude_after
+  assert codex_before == codex_after
+
+
 @pytest.mark.parametrize("supports_effort", [True, False])
 def test_every_hosted_helper_gets_the_claude_register_and_text_stream(tmp_path, supports_effort):
   """Hosted helpers get the same Claude register as a top-level turn."""
