@@ -189,6 +189,9 @@ test('a background helper row in the foot previews its own chat as well', async 
     { id: 'd2', task_key: 'verify-build', title: 'Checking the build', provider: 'claude', status: 'running', child_chat_id: 'child-2' },
   ] }, null)
   const view = mountChat(1200, h(WaitingChip, { chatId: 'parent', helpers: rows }))
+  assert.equal(view.container.querySelector('.chat__subagent--openable'), null)
+  click(view.container.querySelector('.chat__handoff-summary').querySelector('button'))
+  assert.equal(view.container.querySelector('[role="dialog"]'), null)
   click(view.container.querySelector('.chat__subagent--openable'))
   await flush()
   assert.match(dialog(view).textContent, /Checking the build/)

@@ -14,9 +14,10 @@
 
 .settings-group__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   margin: 0 0 10px;
 }
 .settings-group__heading { min-width: 0; }
@@ -71,9 +72,6 @@
   background: var(--settings-list-fill);
 }
 [data-theme="dark"] .settings-list { --settings-list-fill: var(--bg); }
-[data-theme="light"] .settings-list {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
-}
 /* :not(:first-child) outranks a row's own `border: 0`. */
 .settings-list > :not(:first-child) { border-top: 1px solid var(--border); }
 
@@ -84,9 +82,6 @@
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
-}
-[data-theme="light"] .settings-card {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
 }
 
 /* ── Rows ─────────────────────────────────────────────────────────────── */
@@ -250,21 +245,15 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .settings-github__panel .settings-item-panel__text { margin: 0; }
 .settings-github__check {
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  justify-self: start;
+  align-items: flex-start;
+  gap: 10px;
   color: var(--text);
   font-size: 13px;
   cursor: pointer;
 }
-.settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
-.settings-github__standing {
-  display: grid;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.settings-github__standing .settings-input { flex: 1 1 14ch; min-width: 0; }
-.settings-github__standing-uses { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+.settings-github__check input { flex: 0 0 auto; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--text); }
+.settings-github__check small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-github__permission-guide {
   display: grid;
   gap: 10px;
@@ -336,21 +325,41 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
-.settings-google__style-form { display: grid; gap: 12px; }
-.settings-google__style-form .settings-input { max-width: 12ch; }
-.settings-google__style {
-  max-height: 320px;
-  margin: 0;
-  overflow: auto;
-  padding: 12px;
+/* The saved guide: one bordered row that opens the formatted guide under it. */
+.settings-google__guide {
+  overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
+}
+.settings-google__guide-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px 0 14px;
+  border: 0;
+  background: none;
   color: var(--text);
-  font-family: var(--mono);
-  font-size: 12px;
-  font-variant-ligatures: none;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.settings-google__guide-toggle:focus-visible,
+.settings-google__guide-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-google__guide-body {
+  max-height: min(60vh, 520px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 14px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: 14px;
   line-height: 1.5;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .settings-google__fallback summary { width: fit-content; color: var(--muted); font-size: 13px; cursor: pointer; }
@@ -494,7 +503,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-.provider-usage__window .settings-meter__track { height: 8px; }
+.provider-usage__window .settings-meter__track { height: 6px; }
 .provider-usage__msg { margin: 4px 0 0; }
 
 /* A native label makes the whole row activate its switch. */
@@ -517,7 +526,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   display: flex;
   align-items: center;
   gap: 14px;
-  margin-bottom: 26px;
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--border);
 }
 .settings-subhead__back {
   position: relative;
@@ -566,7 +577,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 22px;
   font-weight: 600;
   line-height: 1.2;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -647,6 +658,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   line-height: 1.45;
 }
 .settings-message--error { color: var(--danger-text, var(--danger)); }
+.gemini-foot-link { display: inline-flex; align-items: center; gap: 4px; font-size: inherit; }
 
 @container settings (max-width: 400px) {
   .settings-item { padding: 12px 14px; }

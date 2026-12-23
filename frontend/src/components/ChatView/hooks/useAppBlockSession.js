@@ -60,7 +60,7 @@ export default function useAppBlockSession({ block, near, granted = true, revisi
   const authoritative = negotiation.supported === true && authority !== null && authority === negotiation.generation
   const arming = useConfirmArming({ state: authoritative ? state : null, generation: negotiation.generation, supported: negotiation.supported,
     confirmView, listStartView, listEndView })
-  const { disarm, noteReport, mayConfirm } = arming
+  const { disarm, noteReport, armedConfirmation } = arming
   const retained = sessionRetained(state, event)
   // Viewport entry starts the first read, not another read of an idle card.
   // A refresh marks a sleeping card's saved display stale, so its next entry
@@ -139,16 +139,17 @@ export default function useAppBlockSession({ block, near, granted = true, revisi
     // (`context.latest`), so it is not refused here.
     if (!admittedRef.current || eventRef.current || current.supported !== true
       || current.generation === null || authorityRef.current !== current.generation || !keys.has(key)) return false
-    if (kind === 'confirm' && !mayConfirm(key)) return false
+    const confirmed = kind === 'confirm' ? armedConfirmation(key) : null
+    if (kind === 'confirm' && !confirmed) return false
     // Every owner event ends the showing, Confirm included: a press spends
     // it, so another confirm needs a new showing and a fresh visible delay.
     disarm()
-    const message = { sessionId, generation: current.generation, key, event: kind, nonce: crypto.randomUUID() }
+    const message = { sessionId, generation: current.generation, key, event: kind, nonce: crypto.randomUUID(), ...confirmed }
     setPresentation(null)
     eventRef.current = message
     setEvent(message)
     return true
-  }, [sessionId, keys, disarm, mayConfirm])
+  }, [sessionId, keys, disarm, armedConfirmation])
 
   // Only a read-only activation can cross a sleeping document boundary.
   // Confirmation, cancellation and asks always require current authority.

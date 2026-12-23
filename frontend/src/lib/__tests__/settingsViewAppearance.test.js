@@ -48,6 +48,18 @@ test('appearance keeps one icon switch in the header without making the section 
   assert.match(css, /\.settings__appearance-toggle\s*\{[^}]*grid-template-columns:\s*repeat\(2, 34px\);/s)
 })
 
+test('the slimmer theme toggle keeps a 44 px touch target around its 36 px box', () => {
+  const box = css.match(/\.settings__appearance-toggle\s*\{([^}]*)\}/)[1]
+  assert.match(box, /position:\s*relative;/)
+  assert.match(box, /height:\s*36px;/)
+  assert.match(box, /border:\s*1px solid/)
+  // The inset starts inside the border: 34 px plus 5 px on each side is 44 px.
+  const target = css.match(/\.settings__appearance-toggle::before\s*\{([^}]*)\}/)?.[1] || ''
+  assert.match(target, /content:\s*'';/)
+  assert.match(target, /position:\s*absolute;/)
+  assert.match(target, /inset:\s*-5px;/)
+})
+
 test('provider priority copy is short and does not override the last-picked new-chat model', () => {
   assert.match(view, /Drag to set background-task priority\./)
   assert.doesNotMatch(view, /Disconnected providers stay below|New chats still use your last-picked chat model/)
@@ -448,4 +460,16 @@ test('effort stops on touch: 44 px tall areas that meet halfway and do not grow 
   assert.match(touch, /\.effort-stepper__stop \{ transition: background 0\.15s, border-color 0\.15s; \}/,
     'on touch the scale does not animate, so the area never moves under a quick second tap')
   assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
+})
+
+test('Settings opens without moving: providers load into rows of their final size', () => {
+  // A loading notice and late usage bars used to grow the list twice and push
+  // every section below it down. The placeholder rows are the real row boxes.
+  const usage = readFileSync(new URL('../../components/SettingsView/ProviderUsage.jsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(view, /Loading providers…<\/div>/)
+  assert.match(view, /<ProviderRowsSkeleton\s+providers=\{effectiveBackgroundDraft\.map/)
+  assert.match(view, /className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton"/)
+  assert.match(view, /usagePending=\{!!usageQueries\[row\.provider\]\?\.isPending\}/)
+  assert.match(usage, /if \(!usage && pending\)[\s\S]*settings-meter--pending/)
+  assert.match(css, /\.settings-skeleton__text \{[^}]*display: inline-block/)
 })

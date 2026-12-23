@@ -19,6 +19,9 @@ from sqlalchemy import Text, and_, cast, or_
 from sqlalchemy.orm import Session, load_only, object_session
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
+from app import owner_typed_messages
+from app.owner_typed_messages import OwnerMessageCitation
+from app.timeutil import now_naive_utc
 from app import contribution_review_list as list_view
 from app import contribution_review_lifecycle as review_lifecycle
 from app import contribution_review_queries as queries
@@ -1785,11 +1788,11 @@ class ChatRepairScope(RepairScopeAmendment):
 
 
 # The actions an owner may approve on a platform-written card in a live,
-# top-level owner conversation. Each card shows the owner's own confirm-sheet
-# words, pins the exact request and the connected GitHub account, and is spent
-# once through the same guarded path as the owner's button. The two run actions
-# also need the conversation to own the review run. Verdicts, repair discards
-# and review starts deliberately have no entry here.
+# top-level owner conversation. Each card is written by the platform, pins the
+# exact request and the connected GitHub account, and is spent once through the
+# same guarded path as the owner's button. The two run actions also need the
+# conversation to own the review run. Verdicts, repair discards and review
+# starts deliberately have no entry here.
 CHAT_STATUS_MODELS = {
   "close": PullStatusChange,
   "draft": PullStatusChange,
@@ -1808,6 +1811,10 @@ class ChatStatusIntent(BaseModel):
   action: Literal["close", "draft", "request-review", "request-reviewers", "ask-approval",
                   "ready", "merge", "repair-push", "repair-scope"]
   payload: dict
+  # The owner's approval given in chat: a message they typed in their own
+  # session, cited instead of asking with a card. The server checks only its
+  # provenance (owner_typed_messages); the agent judges what it approves.
+  owner_message: OwnerMessageCitation | None = None
 
 
 def _chat_status_actor(db, principal):
@@ -1852,7 +1859,7 @@ def _scope_request(body: ChatRepairScope) -> RepairScopeAmendment:
 
 
 async def _chat_action_sheet(db, principal, action, body) -> dict:
-  """The owner's confirm-sheet words for this exact request, with the identity the card pins."""
+  """What the card says for this exact request, with the identity it pins."""
   from app.routes import contribution_owner_grants as sheets
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -1866,13 +1873,129 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
   return await sheets._describe_status(ask, action, chat_approval=True)
 
 
-async def _apply_chat_action(db, principal, approval, action, body, identity, authorize,
-                             *, expected_base_sha=None) -> dict:
+# A cited owner message approves a merge or an opening for review only on the
+# owner's own pull request, with conditions the server checks itself (they are
+# what an owner's standing "merge my own PRs once reviewed" asks for):
+CITED_NOT_OWN_PULL = ("A cited message approves a merge or opening for review only of a pull request the "
+                      "connected GitHub account authored. Ask with the approval card.")
+CITED_CHECKS_NOT_GREEN = ("Every check on this exact head must have passed (none registered is not enough) "
+                          "before a cited message can merge it. Wait for them, or ask with the approval card.")
+CITED_NOT_REVIEWED = ("This pull request is in this conversation's review run, and its exact head and live "
+                      "base have no independent all-clear there. Get a fresh independent review first.")
+CITED_BASE_MOVED = ("The target branch moved since the independent review, so a cited message does not "
+                    "cover this version. Get a fresh independent review against the new base.")
+CITED_ACCOUNT_CHANGED = "The connected GitHub account is not the one the review run names. Nothing was sent."
+CITED_CONDITIONED = ("merge", "ready")
+
+
+def _all_clear_receipt(item: dict, target: dict) -> dict:
+  """The run's independent all-clear receipt for the exact head and base, still its reviewer's latest."""
+  # A private receipt (a review-only revision's) is never action evidence.
+  receipts = item.get("independent_reviews", [])
+  receipt = next((r for r in receipts if r.get("id") == item.get("independent_receipt_id")
+                  and not reviews.is_private_review(r)), None)
+  latest = next((r for r in reversed(receipts)
+                 if receipt and r.get("delegation_id") == receipt.get("delegation_id")), None)
+  if (item.get("state") != "all_clear" or item.get("head_sha") != target["head_sha"]
+      or receipt is None or latest is not receipt
+      or receipt.get("state") != "all_clear" or receipt.get("tests_passed") is not True
+      or receipt.get("head_sha") != target["head_sha"] or receipt.get("base_sha") != target["base_sha"]):
+    raise HTTPException(403, CITED_NOT_REVIEWED)
+  return receipt
+
+
+def _chat_run_item(db, principal, body):
+  """The newest review run this conversation owns that names this PR, or None."""
+  wanted = reviews.key(body.model_dump())
+  runs = db.query(models.ContributionReviewRun).filter_by(
+    owner_id=principal.owner.id, chat_id=principal.chat_id).order_by(
+      models.ContributionReviewRun.created_at.desc()).all()
+  return next((run for run in runs if any(reviews.key(t) == wanted for t in run.targets_json or [])), None)
+
+
+def _run_evidence(db, principal, body) -> dict | None:
+  """For a PR in this conversation's review run: its all-clear receipt on the exact head and base."""
+  run = _chat_run_item(db, principal, body)
+  if run is None:
+    return None
+  db.refresh(run)
+  original = next(t for t in run.targets_json if reviews.key(t) == reviews.key(body.model_dump()))
+  target = reviews.effective_target(run, original)
+  if target["head_sha"] != body.head_sha:
+    raise HTTPException(403, CITED_NOT_REVIEWED)
+  receipt = _all_clear_receipt((run.outcomes_json or {}).get(reviews.key(original), {}), target)
+  return {"review_run_id": run.id, "github_actor_id": run.github_actor_id,
+          "independent_receipt_id": receipt["id"], "base_sha": receipt["base_sha"]}
+
+
+def _require_green(checks: dict, head_sha: str) -> None:
+  """Every check on the head has passed; none registered yet is not enough."""
+  commits = (checks.get("commits") or {}).get("nodes") or []
+  rollup = (commits[0].get("commit") or {}).get("statusCheckRollup") if len(commits) == 1 else None
+  if checks.get("headRefOid") != head_sha or not rollup or rollup.get("state") != "SUCCESS":
+    raise HTTPException(403, CITED_CHECKS_NOT_GREEN)
+
+
+def _read_cited_facts(gh, cwd, body, action) -> dict:
+  """GitHub now: the connected account, the PR's author, its target-branch tip, and for a merge its checks."""
+  try:
+    actor = direct_merge._read_object(gh, cwd, "user")
+    repo = direct_merge._read_object(gh, cwd, f"repos/{body.repo}")
+    pull = direct_merge._read_object(gh, cwd, f"repos/{body.repo}/pulls/{body.number}")
+    if (pull.get("head") or {}).get("sha") != body.head_sha:
+      raise HTTPException(409, direct_merge.CHANGED)
+    target = direct_merge._merge_target(gh, cwd, body, repo, pull)
+    checks = reviews.pull_checks(gh, cwd, target) if action == "merge" else None
+  except direct_merge._READ_FAILURES as exc:
+    raise HTTPException(404, direct_merge.UNREADABLE) from exc
+  return {"actor_id": actor.get("id"), "author_id": (pull.get("user") or {}).get("id"),
+          "base_sha": target["base_sha"], "checks": checks}
+
+
+def _check_cited_facts(facts: dict, evidence: dict | None, action: str, head_sha: str) -> None:
+  if not facts["actor_id"] or str(facts["author_id"]) != str(facts["actor_id"]):
+    raise HTTPException(403, CITED_NOT_OWN_PULL)
+  if evidence is not None:
+    if str(evidence["github_actor_id"]) != str(facts["actor_id"]):
+      raise HTTPException(403, CITED_ACCOUNT_CHANGED)
+    if facts["base_sha"] != evidence["base_sha"]:
+      raise HTTPException(403, CITED_BASE_MOVED)
+  if action == "merge":
+    _require_green(facts["checks"], head_sha)
+
+
+async def _cited_conditions(db, principal, action, body) -> tuple[dict, object] | None:
+  """Check what a cited message needs for a merge or opening for review; the run evidence, if any.
+
+  Own PR (the author is the connected account); for a merge, every check on
+  the exact head passed; and for a PR in this conversation's review run, an
+  independent all-clear on its exact head and the live base. Other actions
+  approved by a message keep the card's guards. Returns the run evidence
+  ({} outside a run) and the connected account's id.
+  """
+  if action not in CITED_CONDITIONED:
+    return None
+  evidence = _run_evidence(db, principal, body)
+  facts = await asyncio.to_thread(_read_cited_facts, _gh, Path(get_settings().data_dir) / "platform", body, action)  # unsettled: read-only (GitHub account, pull request, base tip and checks)
+  _check_cited_facts(facts, evidence, action, body.head_sha)
+  return evidence or {}, facts["actor_id"]
+
+
+def _cited_merge_guard(evidence: dict, head_sha: str, actor_id):
+  """The same conditions on the facts the merge itself reads, pinning a reviewed base."""
+  def guard(target, pull, checks):
+    _check_cited_facts({"actor_id": actor_id, "author_id": (pull.get("user") or {}).get("id"),
+                        "base_sha": target["base_sha"], "checks": checks},
+                       evidence or None, "merge", head_sha)
+  return guard
+
+
+async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize,
+                             owner_message=None, merge_guard=None) -> dict:
   """Spend an approval through the guarded path the owner's own button uses.
 
-  `approval` is what the saved receipt names: an answered card, or a use of the
-  owner's standing grant (standing_pull_grants.py). `expected_base_sha` makes a
-  merge refuse when the target branch is no longer the tip that was reviewed.
+  The approval is an answered card or, with ``owner_message``, the owner's own
+  cited chat message; a repair's saved receipt names whichever it was.
   """
   cwd = Path(get_settings().data_dir) / "platform"
   if action in ("repair-push", "repair-scope"):
@@ -1882,6 +2005,8 @@ async def _apply_chat_action(db, principal, approval, action, body, identity, au
       authorize()
       _parent(db, row, principal)
 
+    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id,
+                **({"owner_message": owner_message} if owner_message else {})}
     if action == "repair-scope":
       if scope_identity(row) != identity:
         raise HTTPException(409, "The review run or its GitHub account changed. Nothing was recorded.")
@@ -1897,8 +2022,7 @@ async def _apply_chat_action(db, principal, approval, action, body, identity, au
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
     return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
-                                               pr_job=pr_job, expected_identity=identity,
-                                               expected_base_sha=expected_base_sha)
+                                               pr_job=pr_job, expected_identity=identity, guard=merge_guard)
   return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
@@ -1906,7 +2030,16 @@ async def _apply_chat_action(db, principal, approval, action, body, identity, au
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
-  """Ask the owner with platform-written, exact-scope words; never an agent label."""
+  """Ask the owner with platform-written, exact-scope words; never an agent label.
+
+  With ``owner_message`` the owner already approved in this conversation:
+  the cited message's provenance is verified (owner_typed_messages.verify),
+  and for a merge or opening for review the server's own conditions too
+  (``_cited_conditions``: own PR, green checks for a merge, an independent
+  all-clear in this conversation's review run). The approval is then saved
+  answered by it, with a visible record in the chat and no card; the same
+  one-use apply spends it (github-workflows, "Chat-approved actions").
+  """
   _chat_status_actor(db, principal)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
@@ -1916,7 +2049,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # This is deliberately not the agent-editable approval path. The note and
   # every recipient appear in full, exactly as they will be sent.
   spec = {"kind": "approval", "prompt": sheet["headline"],
-          "context": "\n".join(f"{fact['label']}: {fact['value']}" for fact in sheet["facts"]),
+          "context": sheet["context"],
           "options": [{"label": "Approve this exact action"}, {"label": "Not now"}],
           "work_key": f"pr-status:{binding}"}
   # normalize_spec's ordinary context cap is for agent prose. The server
@@ -1924,12 +2057,29 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
     _chat_status_actor(db, principal)
+    cited = (owner_typed_messages.verify(db, principal, intent.owner_message)
+             if intent.owner_message is not None else None)
+    if cited is not None:
+      # Refused here, before anything is saved, when the message cannot cover it.
+      await _cited_conditions(db, principal, intent.action, body)
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
     if existing is not None:
-      return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+      if cited is None:
+        return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+      # The owner already said yes in chat: their message settles the open card.
+      if not owner_input_requests.stage_answered(
+          db, existing, _owner_message_answer(cited), revision=existing.revision,
+          by=owner_input_requests.OWNER_MESSAGE_ANSWER):
+        db.rollback()
+        raise HTTPException(409, "The open approval changed. Ask again.")
+      owner_input_requests.stage_owner_message_record(db, existing, cited)
+      db.commit()
+      return _approved_by_message(existing.id, spec, cited)
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
+      if sheet["changes"]:
+        normalized["changes"] = sheet["changes"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
@@ -1943,9 +2093,36 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
       goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
       spec_json=normalized, blocks_json={}, status="open")
+    if cited is not None:
+      # Saved already answered by the owner's message: no card is shown, and
+      # the same one-use apply below spends it.
+      row.status, row.answer_json, row.answered_revision = "answered", _owner_message_answer(cited), 1
+      row.answered_by, row.answered_at = owner_input_requests.OWNER_MESSAGE_ANSWER, now_naive_utc()
     db.add(row)
+    if cited is not None:
+      db.flush()
+      owner_input_requests.stage_owner_message_record(db, row, cited)
     db.commit()
+    if cited is not None:
+      return _approved_by_message(row.id, spec, cited)
     return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+
+
+def _owner_message_answer(cited: dict) -> dict:
+  return {"selected": ["0"], "owner_message": cited}
+
+
+def _approved_by_message(approval_id: str, spec: dict, cited: dict) -> dict:
+  return {"approval_id": approval_id, "state": "approved_by_owner_message",
+          "work_key": spec["work_key"], "owner_message": cited}
+
+
+def _recheck_owner_message(db, principal, cited) -> None:
+  """The cited message still verifies and still has the words it was approved with."""
+  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(
+    chat_id=cited["chat_id"], cid=cited["cid"]))
+  if again["content_sha256"] != cited["content_sha256"]:
+    raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 
 
 @asynccontextmanager
@@ -1967,18 +2144,33 @@ async def _chat_status_job(db, owner_id, repo, number):
 async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
                                      db: Session = Depends(get_db),
                                      principal: Principal = Depends(get_agent_run_principal)):
-  """Burn an owner's exact yes before any GitHub read/write; unknown effects are never replayed."""
+  """Burn an owner's exact yes before any GitHub write; unknown effects are never replayed."""
   _chat_status_actor(db, principal)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
-  if (row is None or row.status != "answered" or row.answered_by != owner_input_requests.OWNER_ANSWER
+  if (row is None or row.status != "answered" or row.answered_by not in owner_input_requests.OWNER_APPROVERS
       or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
       or (row.answer_json or {}).get("selected") != ["0"]):
     raise HTTPException(403, "The owner has not approved this exact status change.")
+  cited = None
+  if row.answered_by == owner_input_requests.OWNER_MESSAGE_ANSWER:
+    cited = (row.answer_json or {}).get("owner_message")
+    if not isinstance(cited, dict):
+      raise HTTPException(403, "The owner has not approved this exact status change.")
+  # A cited message's own conditions (merge and ready) are read from GitHub before the burn,
+  # so a refusal leaves the approval unspent; the merge checks them again on its own read.
+  checked = await _cited_conditions(db, principal, intent.action, body) if cited is not None else None
+  evidence = checked[0] if checked else None
+
   # A released or transferred claim cannot carry consent into another acquisition.
   def authorize():
     _chat_status_actor(db, principal)
+    if cited is not None:
+      # A deleted or rewritten message withdraws the approval it gave.
+      _recheck_owner_message(db, principal, cited)
+      if evidence and _run_evidence(db, principal, body) != evidence:
+        raise HTTPException(409, "The review evidence changed. Nothing was sent.")
     newest = db.query(models.OwnerInputRequest.id).filter_by(
       chat_id=principal.chat_id, key=row.key).order_by(
         models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
@@ -1997,9 +2189,12 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if burned != 1:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
-  return await _apply_chat_action(db, principal, approval, intent.action, body,
-                                  row.spec_json["github_identity"], authorize)
+  merge_guard = (_cited_merge_guard(evidence, body.head_sha, checked[1])
+                 if checked and intent.action == "merge" else None)
+  result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
+                                    row.spec_json["github_identity"], authorize, owner_message=cited,
+                                    merge_guard=merge_guard)
+  return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
@@ -2547,10 +2742,13 @@ AWAITING_PUSH_DECISION = ("This repair is waiting for the owner's push decision 
 PUSH_DECISION_SUMMARY = "A repair is ready for you. Read it, then push it or discard it."
 
 
-async def _validated_repair(db, row, principal, target, previous, cwd) -> dict:
+async def _validated_repair(db, row, principal, target, previous, cwd, *, proved_base=None) -> dict:
   """Derive the repair from its server checkout and today's GitHub; this only reads and checks.
 
-  Returns the validation (candidate head, diff hash, files) on the live base it was proved against.
+  Returns the validation (candidate head, diff hash, files) and the base it was proved against:
+  the live tip for a new proposal, or a push's ``proved_base`` (its proposal's base) while the
+  target branch still contains it. A branch that only advanced never stales a repair; a
+  rewritten one does.
   """
   from app import contribution_review_repairs as repairs
   actor = await asyncio.to_thread(reviews.read, _gh, cwd, "user")  # unsettled: read-only (GitHub observation; no mutation)
@@ -2560,17 +2758,21 @@ async def _validated_repair(db, row, principal, target, previous, cwd) -> dict:
   principal.authorize()
   current_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
   await asyncio.to_thread(reviews.assert_approved_base_ancestry, _gh, cwd, target, current_base)  # unsettled: read-only (GitHub ancestry proof; no mutation)
+  base = proved_base or current_base
+  if not await asyncio.to_thread(repairs.target_contains, _gh, cwd, target["repo"], base, current_base):  # unsettled: read-only (GitHub ancestry proof; no mutation)
+    raise HTTPException(409, "The target branch no longer contains the base this repair was validated on.")
   try:
     validation = await settled.run_settled(repairs.validate_repair, _gh, cwd, row, target,
-                                           previous.get("checkout"), target["allowed_files"], base_sha=current_base)
+                                           previous.get("checkout"), target["allowed_files"], base_sha=base)
   except HTTPException as exc:
     reviews.save_outcome(db, row, reviews.key(target), {**previous, "state": "needs_you", "summary": str(exc.detail)})
     raise
-  if await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"]) != current_base:  # unsettled: read-only (GitHub observation; no mutation)
-    raise HTTPException(409, "The target base moved during repair validation. Test the new combined result first.")
+  live = await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+  if not await asyncio.to_thread(repairs.target_contains, _gh, cwd, target["repo"], base, live):  # unsettled: read-only (GitHub ancestry proof; no mutation)
+    raise HTTPException(409, "The target branch was rewritten during repair validation. Test the new combined result first.")
   if previous.get("queue_removal") and validation["head_sha"] == target["head_sha"]:
     raise HTTPException(409, "A removed queue head cannot be retried. Prepare a new repaired successor.")
-  return {**validation, "base_sha": current_base}
+  return {**validation, "base_sha": base}
 
 
 def _require_repair_evidence(body, previous, target):
@@ -2588,7 +2790,7 @@ def _waiting_proposals(attempts, head_sha) -> list:
 
 
 def _proposal_matches(proposal, base_sha, scope_extension) -> bool:
-  """Whether a waiting proposal could still be pushed: a push rechecks both its base and its scope."""
+  """Whether a waiting proposal is on the live base and active scope, so a rebuild would only repeat it."""
   return (proposal.get("base_sha") == base_sha
           and proposal.get("scope_extension", []) == scope_extension)
 
@@ -2597,8 +2799,10 @@ async def _stale_proposals(attempts, head_sha, target, cwd) -> set:
   """Ids of this head's waiting proposals proved on a base the target has since left,
   or under a repair scope (`target["scope_extension"]`) that is no longer the active one.
 
-  Such a proposal can never be pushed, so it neither blocks its rebuild nor
-  spends a repair round; the rebuilt proposal supersedes it (`_supersede_stale`).
+  One on an older base can still be pushed while the target branch contains
+  that base, but the agent may rebuild it on the newer base: it neither blocks
+  that rebuild nor spends a repair round, and the rebuilt proposal supersedes
+  it (`_supersede_stale`).
   """
   waiting = _waiting_proposals(attempts, head_sha)
   if not waiting:
@@ -2616,8 +2820,8 @@ async def _earlier_repair_answer(db, row, original, attempts, head_sha, cwd, sta
   """A repair of this head already pushed or waiting for the owner: reconcile or wait, never repeat.
 
   A waiting proposal blocks only while the target base is still the one it was
-  proved against; a `stale` one can never be pushed, so the run's agent may
-  rebuild and propose a replacement.
+  proved against; for a `stale` one the run's agent may rebuild and propose a
+  replacement, which supersedes it.
   """
   pending = next((r for r in attempts if r.get("from_sha") == head_sha
                   and r.get("state") in {"pushing", "push_unknown", "pushed"}), None)
@@ -2757,14 +2961,16 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       actor_id=row.github_actor_id,
       job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id))
     pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
-    validation = await _validated_repair(db, row, owner, target, previous, cwd)
+    # Proved again on the proposal's own base: a target branch that only advanced since
+    # does not stale it. The pushed head still needs its own fresh review and checks.
+    validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
     if (validation["head_sha"], validation["diff_sha256"], validation["base_sha"],
         validation.get("scope_extension", [])) != (attempt["head_sha"], attempt["diff_sha256"],
                                                    attempt["base_sha"], attempt.get("scope_extension", [])):
       raise HTTPException(409, "The repair or its target branch changed since it was proposed. Nothing was pushed. "
                                "Discard it, or ask the agent to rebuild it on the current base: "
                                "its new proposal replaces this one.")
-    decided = {"pushed_by": approval["source"], "chat_approval": approval} if approval else {"pushed_by": "owner"}
+    decided = {"pushed_by": "chat", "chat_approval": approval} if approval else {"pushed_by": "owner"}
     receipt = {**attempt, **validation, "state": "pushing", **decided, "decided_at": reviews.utc_now_iso()}
     return await repair_actions.publish_attempt(db, row, target, validation, receipt, owner,
       gh=_gh, cwd=cwd, authorize=owner.authorize)
@@ -2775,8 +2981,8 @@ def _repair_resume_note(target, attempt) -> str:
   return {
     "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
                f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
-               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap, "
-               "their approval card for that exact action, or their standing approval where it covers it."),
+               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap "
+               "or their approval for that exact action (a card, or their own chat message cited as owner_message)."),
     "push_unknown": (f"The owner pushed your repair of {pr}, but GitHub did not confirm it. Do not push again: "
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "

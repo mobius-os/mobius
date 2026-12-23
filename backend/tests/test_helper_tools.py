@@ -826,7 +826,7 @@ def test_helper_preview_distinguishes_ordinary_failure_from_completion(
 
 def test_spawn_and_list_receipts_name_the_helpers_peer_chat_id(monkeypatch):
   # Steering a live helper takes its chat id, not helper_id; the receipts
-  # carry it so no list_agent_peers round trip is needed.
+  # carry it so no list_agents(peers=true) round trip is needed.
   control = _control(monkeypatch, CHAT_ID="parent-1")
   _fake_capabilities(control)
   _capture_api(control, monkeypatch, {

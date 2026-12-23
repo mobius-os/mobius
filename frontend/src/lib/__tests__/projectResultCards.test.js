@@ -53,10 +53,10 @@ test('those who cannot build see no build or delete action', () => {
 
 test('the viewer offers full screen only where the browser supports it', () => {
   const view = () => render(React.createElement(ArtifactWorkspace, { projectId: 'p', artifactId: 'site', readOnly: true }), 'p', RESULTS)
-  assert.doesNotMatch(view(), />Full screen</)
+  assert.doesNotMatch(view(), /Full screen/)
   globalThis.document = { fullscreenEnabled: true }
   try {
-    assert.match(view(), /role="toolbar" aria-label="Artifact actions"><button type="button">Full screen</)
+    assert.match(view(), /role="toolbar" aria-label="Artifact actions">.*aria-label="Full screen"/)
   } finally {
     delete globalThis.document
   }
