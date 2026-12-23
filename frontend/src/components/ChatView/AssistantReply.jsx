@@ -11,7 +11,7 @@ import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQue
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 import { foldFinishedReply } from './activityGrouping.js'
-import { REVEAL_FOLDED_EVENT, ReplyFoldContext } from './replyFoldContext.js'
+import { REVEAL_FOLDED_EVENT, ReplyFoldContext, ReplyFoldLineContext } from './replyFoldContext.js'
 import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
@@ -124,8 +124,10 @@ function AssistantReply({
     node.addEventListener(REVEAL_FOLDED_EVENT, reveal)
     return () => node.removeEventListener(REVEAL_FOLDED_EVENT, reveal)
   }, [])
-  const fold = useMemo(() => ({ open: foldOpen, toggle: toggleFold, plan }),
-    [plan, foldOpen, toggleFold])
+  const headKey = plan?.headKey ?? null
+  const planLive = !!plan?.live
+  const fold = useMemo(() => ({ open: foldOpen, live: planLive, headKey }), [foldOpen, planLive, headKey])
+  const foldLine = useMemo(() => ({ open: foldOpen, toggle: toggleFold, plan }), [foldOpen, toggleFold, plan])
   const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
   if (!msg) return null
@@ -193,7 +195,7 @@ function AssistantReply({
     // move its live tools into an earlier row than the streaming one.
     data-current-response={activeRowIndex >= 0 ? 'true' : undefined}
   >
-    <ReplyFoldContext.Provider value={fold}><ul className="chat__reply-rows" role="presentation">
+    <ReplyFoldLineContext.Provider value={foldLine}><ReplyFoldContext.Provider value={fold}><ul className="chat__reply-rows" role="presentation">
       {rows.map((row, index) => {
         const active = index === activeRowIndex
         const tail = index === lastVisibleRow
@@ -237,7 +239,7 @@ function AssistantReply({
           </li>}
         </Fragment>
       })}
-    </ul></ReplyFoldContext.Provider>
+    </ul></ReplyFoldContext.Provider></ReplyFoldLineContext.Provider>
     {footerPart === 'inside' && metaRow}
   </li></PeerTimelineContext.Provider>
 }

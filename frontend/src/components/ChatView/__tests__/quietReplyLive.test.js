@@ -170,6 +170,65 @@ test('the same line goes from Working to Worked: an opened line stays open and i
   }
 })
 
+for (const viewport of SIZES) {
+  test(`a step the reader opened stays open in its place until they close it (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await open(viewport, 'upto=9')
+    // The build step runs, and the reader opens it to follow its output.
+    const row = page.locator('.chat__reply .chat__tools:not(.chat__reply-fold):visible').filter({ hasText: /build/i }).last()
+    const header = row.locator('[aria-expanded]').first()
+    const state = () => header.evaluate(node => ({
+      same: node === window.openedRow, expanded: node.getAttribute('aria-expanded'),
+      inLine: !!node.closest('.chat__reply-fold-body'), top: node.getBoundingClientRect().top,
+    }))
+    try {
+      await next(page, true)
+      await header.click()
+      await settled(page)
+      await header.evaluate(node => { window.openedRow = node; node.focus() })
+      const before = await state()
+      assert.equal(before.expanded, 'true')
+      const holds = async what => {
+        const now = await state()
+        assert.deepEqual([now.same, now.expanded, now.inLine], [true, 'true', false], what)
+        assert.equal(await header.evaluate(node => node === document.activeElement), true, `${what}: keeps the keyboard's place`)
+        return now
+      }
+      await next(page)
+      assert.ok(near((await holds('when it finishes')).top, before.top), 'when it finishes, it does not move')
+      await next(page, true)
+      assert.ok(near((await holds('when the next step starts')).top, before.top), 'when the next step starts, it does not move')
+      const count = (await snapshot(page)).label
+      assert.match(count, /· 8 steps$/, 'the line still counts it')
+      await next(page)
+      await next(page)
+      await page.evaluate(() => { window.answer(); window.finish() })
+      await page.locator(LINE).filter({ hasText: /^Worked for/ }).first().waitFor({ timeout: 30000 })
+      await settled(page)
+      await holds('when the run ends')
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}
+
+test('a step the reader closed again moves into the line like the others', { skip }, async () => {
+  const { page, errors } = await open(SIZES[0], 'upto=9')
+  const row = page.locator('.chat__reply .chat__tools:not(.chat__reply-fold):visible').filter({ hasText: /build/i })
+  try {
+    await next(page, true)
+    await row.locator('[aria-expanded]').first().click()
+    await next(page)
+    await row.locator('[aria-expanded="true"]').first().click()
+    await next(page)
+    await next(page)
+    assert.equal(await row.count(), 0)
+    assert.deepEqual(errors, [])
+  } finally {
+    await page.close()
+  }
+})
+
 test('when an earlier note folds at the end, the same opened line moves up to it', { skip }, async () => {
   const { page, errors } = await open({ width: 1280, height: 900 }, 'lead=1')
   try {

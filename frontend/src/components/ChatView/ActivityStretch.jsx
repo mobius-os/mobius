@@ -20,7 +20,8 @@ import ActivityLineHeader, { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import SubagentChips from './SubagentChips.jsx'
 import { agentHelperEntries } from './toolTasks.js'
 import { useThinkingTrace } from './useThinkingTrace.js'
-import { useDisclosureState } from './disclosureState.js'
+import { disclosureIsOpen, useDisclosureState } from './disclosureState.js'
+import { staysOutsideReplyFold } from './activityGrouping.js'
 import { mergePositionedActivityEntries } from './activityPosition.js'
 import { restartCardActivityEntries } from './streamReducers.js'
 import HelperResultCard from './HelperResultCard.jsx'
@@ -134,12 +135,37 @@ function TimelineThought({ label, thought, chatId, disclosureKey, direct = false
   )
 }
 
+// A step drawn as its own row keeps its open state apart from the same step
+// inside an opened stretch or reply line, so MsgContent can tell which rows
+// the reader left open on screen (see stepsLeftOpen).
+const standingStepKey = (surfaceKey, item, idx) => `${surfaceKey}:step:${assistantBlockKey(item, idx)}`
+
+/** The entries of one activity run whose row the reader opened, each with its
+ *  row's key: a step's own row, or a stretch from its first step on. They stay
+ *  where they are instead of moving into the reply's line until closed. */
+export function stepsLeftOpen(entries, chatId, surfaceKey) {
+  const left = new Map()
+  let stretch = null
+  for (const entry of entries) {
+    // A compact saved run is known by its first step, as its row is.
+    const { item, idx } = entry.item.type === 'activity' ? entry.item.entries?.[0] || entry : entry
+    if (staysOutsideReplyFold(item)) {
+      stretch = null
+      continue
+    }
+    const stretchRow = `${surfaceKey}:activity:${assistantBlockKey(item, idx)}`
+    if (!stretch && disclosureIsOpen(chatId, stretchRow)) stretch = stretchRow
+    const stepRow = standingStepKey(surfaceKey, item, idx)
+    if (stretch || disclosureIsOpen(chatId, stepRow)) left.set(entry, stretch || stepRow)
+  }
+  return left
+}
+
 function SingleActivity({
   entry, chatId, live, surfaceKey, onInternalNav,
   generatedFiles, generatedCapturePending,
 }) {
   const { item, idx } = entry
-  const blockKey = assistantBlockKey(item, idx)
   if (item.type === 'thinking') {
     return (
       <TimelineThought
@@ -147,7 +173,7 @@ function SingleActivity({
         label={live ? 'Thinking' : thoughtDurationLabel(item.duration_ms)}
         thought={item}
         chatId={chatId}
-        disclosureKey={`${surfaceKey}:thought:${blockKey}`}
+        disclosureKey={standingStepKey(surfaceKey, item, idx)}
         direct
         live={live}
       />
@@ -164,7 +190,7 @@ function SingleActivity({
       compact
       generatedFiles={generatedFiles}
       generatedCapturePending={generatedCapturePending}
-      disclosureKey={`${surfaceKey}:tool:${blockKey}`}
+      disclosureKey={standingStepKey(surfaceKey, item, idx)}
       onInternalNav={onInternalNav}
     />
   )

@@ -4,9 +4,10 @@
    each second for the first minute, then each minute, paused while the tab is
    hidden. The label is plain text, never a live region, and the button's name
    leaves the time out, so a focused button is not read again each second. */
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { replyFoldLabel, replyFoldTick } from './activityGrouping.js'
+import { ReplyFoldLineContext } from './replyFoldContext.js'
 
 function useClock(running, startedAt) {
   const [now, setNow] = useState(() => Date.now())
@@ -30,7 +31,8 @@ function useClock(running, startedAt) {
   return now
 }
 
-export default function ReplyFoldLine({ fold }) {
+export default function ReplyFoldLine() {
+  const fold = useContext(ReplyFoldLineContext)
   const plan = fold.plan
   const running = plan.live && !plan.waiting && Number.isFinite(plan.startedAt)
   const now = useClock(running, plan.startedAt)

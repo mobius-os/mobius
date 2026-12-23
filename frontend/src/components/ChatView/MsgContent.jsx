@@ -11,7 +11,7 @@ import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
 import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
-import ActivityStretch from './ActivityStretch.jsx'
+import ActivityStretch, { stepsLeftOpen } from './ActivityStretch.jsx'
 import {
   activitySummaryTools,
   groupActivityRuns,
@@ -819,18 +819,23 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
-    // A reply's folded work (AssistantReply's ReplyFoldContext). Each folded
-    // node keeps its slot and key, empty while the line is closed, so the
-    // reader's place holds as steps move into the line; opened, its steps
-    // show there, in order. Moments and the running step stay drawn.
-    const folding = !!fold?.plan && msg.role === 'assistant'
-    const inLine = item => item.reply_folded || foldsIntoReplyLine(item, fold.plan.live)
-    const foldedNodes = nodes.map(node => folding
-      && (node.group ? node.group.some(entry => inLine(entry.item)) : inLine(node.single.item)))
+    // A reply's folded work (AssistantReply's ReplyFoldContext). Each node of
+    // work keeps one slot and key from its first running step to the finished
+    // reply, so nothing on screen is drawn anew or moves: its folded steps are
+    // empty there while the line is closed and show there, in order, once it
+    // is opened. Moments, the running step and a row the reader left open
+    // stay drawn.
+    const folding = fold?.headKey != null && msg.role === 'assistant'
+    const canFold = item => folding && (item.reply_folded || foldsIntoReplyLine(item, fold.live))
+    const entriesOf = node => node.group || [node.single]
+    const foldedNodes = nodes.map(node => entriesOf(node).some(entry => canFold(entry.item)))
+    const holdsWork = nodes.map((node, nodeIdx) => foldedNodes[nodeIdx]
+      || (!!fold && (node.group ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+        : node.single.item.type === 'activity')))
     // The line goes just before the first folded block. It is a keyed sibling,
     // so when the run ends and an earlier note folds, React moves the same
     // element up rather than drawing a new one.
-    const headRow = folding && messageKey === fold.plan.headKey
+    const headRow = folding && messageKey === fold.headKey
     const headAt = headRow ? foldedNodes.findIndex(Boolean) : -1
     const foldBody = (key, content) => (
       <div key={key} className="chat__reply-fold-body" hidden={!fold.open}>{fold.open && content}</div>
@@ -838,8 +843,11 @@ function MsgContentInner({
     const renderFolded = (node, nodeIdx) => {
       const first = node.group ? node.group[0] : node.single
       const parts = []
-      if (node.single) parts.push(foldBody('body', renderBlock(node.single.item, node.single.idx)))
-      else {
+      const leftOpen = stepsLeftOpen(entriesOf(node), chatId, messageKey)
+      if (node.single) {
+        const block = renderBlock(node.single.item, node.single.idx)
+        parts.push(leftOpen.size || !canFold(node.single.item) ? block : foldBody('body', block))
+      } else {
         let run = []
         let liveRun = []
         const flush = () => {
@@ -862,13 +870,16 @@ function MsgContentInner({
           run = []
           liveRun = []
         }
-        for (const entry of node.group) {
-          if (inLine(entry.item)) {
+        // Until the reply's first text its steps share one row.
+        if (!folding) liveRun = node.group
+        else for (const entry of node.group) {
+          if (canFold(entry.item) && !leftOpen.has(entry)) {
             if (liveRun.length) flush()
             run.push(entry)
-          } else if (!staysOutsideReplyFold(entry.item) && entry.item.type !== 'activity') {
-            // The step the running reply is on streams below the line.
-            if (run.length) flush()
+          } else if (!staysOutsideReplyFold(entry.item)) {
+            // The step the running reply is on streams below the line; a row
+            // left open keeps its own steps and takes no others.
+            if (run.length || (liveRun.length && leftOpen.get(liveRun[0]) !== leftOpen.get(entry))) flush()
             liveRun.push(entry)
           } else {
             flush()
@@ -895,8 +906,8 @@ function MsgContentInner({
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
-          if (foldedNodes[nodeIdx]) {
-            const line = nodeIdx === headAt ? [<ReplyFoldLine key="reply-fold" fold={fold} />] : []
+          if (holdsWork[nodeIdx]) {
+            const line = nodeIdx === headAt ? [<ReplyFoldLine key="reply-fold" />] : []
             return [...before, ...line, renderFolded(node, nodeIdx), ...stepAttachments(node)]
           }
           if (node.group) {
@@ -936,7 +947,7 @@ function MsgContentInner({
           return [...before, renderBlock(node.single.item, node.single.idx)]
         })}
         {/* Folded work always has its line, even if this row draws none of it. */}
-        {headRow && headAt < 0 && <ReplyFoldLine key="reply-fold" fold={fold} />}
+        {headRow && headAt < 0 && <ReplyFoldLine key="reply-fold" />}
         {/* The final attachment owns each deliverable, before any terminal question. */}
         {beforeQuestionNode < 0 && fileAttachments}
         {!isStreaming && <GoalHistory msg={msg} onInternalNav={onInternalNav} />}
