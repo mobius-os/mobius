@@ -15,7 +15,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { appQueries } from '../../hooks/queries.js'
 import {
-  armPay, armingWait, paymentAmount, pressCounts, restartArming, startArming,
+  armPay, armingWait, paymentAmount, paymentFunds, pressCounts, restartArming, startArming,
 } from '../../lib/creditsPayment.js'
 import AppIcon from '../AppIcon.jsx'
 import Button from '../ui/Button.jsx'
@@ -26,7 +26,9 @@ function now() {
 
 // Pay's handlers, whether it has armed yet, and `onActivity` for every press
 // or key anywhere on the sheet, which restarts the wait while Pay is off.
-function useArmedPress(onPress) {
+// Pay also waits again when `blocked` changes, so a tap meant for what stood
+// in its place never pays.
+function useArmedPress(onPress, blocked) {
   const [arming, setArming] = useState(() => startArming(now()))
   const pressStartedAt = useRef(null)
   useEffect(() => {
@@ -43,6 +45,7 @@ function useArmedPress(onPress) {
     wait()
     return () => clearTimeout(timer)
   }, [arming])
+  useEffect(() => { setArming(startArming(now())) }, [blocked])
   const { armedAt } = arming
   return {
     armed: armedAt != null,
@@ -91,19 +94,24 @@ function closedPaymentNotice(payment, refusal) {
 // With `refusal` ({ title, message, failed }, see answerRefusalSheet), the
 // payment is no longer waiting and the sheet says why: it lapsed (`failed`),
 // or was answered already, so there is nothing left to pay.
+// When the owner's credits can't cover it, the sheet says so before Pay would
+// be refused, and `onAddCredits` (absent where Settings can't be opened) takes
+// them to buy some; the payment keeps waiting meanwhile.
 export function AppCreditsPaymentDialog({
-  appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose,
+  appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose, onAddCredits,
 }) {
   const dialogRef = useRef(null)
   const cancelRef = useRef(null)
   const titleId = useId()
-  const pay = useArmedPress(onPay)
   useDialogFocus({
     containerRef: dialogRef, initialFocusRef: cancelRef, onClose: refusal ? onClose : onCancel,
   })
   const name = appName || payment.app_name || 'This app'
   const figure = paymentAmount(payment)
   const notice = closedPaymentNotice(payment, refusal)
+  const { data: balance } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
+  const funds = paymentFunds(payment, balance)
+  const pay = useArmedPress(onPay, funds.blocked)
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -111,7 +119,7 @@ export function AppCreditsPaymentDialog({
       <section className="app-consent canvas-credits__sheet">
         <CreditsSheetHead appId={appId} name={name} titleId={titleId}
           eyebrow="Credits payment"
-          title={notice?.title || 'Confirm your purchase'} />
+          title={notice?.title || (funds.blocked ? 'You can’t pay for this yet' : 'Confirm your purchase')} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
           <span className="canvas-credits__unit">in credits</span>
@@ -129,7 +137,7 @@ export function AppCreditsPaymentDialog({
             <li className="app-consent__row">
               <div>
                 <strong>Möbius credits</strong>
-                <span>Taken from your Möbius credits balance.</span>
+                <span role="status">{funds.text}</span>
               </div>
             </li>
           )}
@@ -145,18 +153,25 @@ export function AppCreditsPaymentDialog({
           <>
             <p className="app-consent__meta">{payment.retrying
               ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
-              : 'Nothing is paid until you confirm.'}</p>
+              : !funds.blocked ? 'Nothing is paid until you confirm.'
+              : funds.canAdd && !onAddCredits
+                ? 'Nothing has been paid. Add credits in Möbius, in Settings under Credits, then come back.'
+              : 'Nothing has been paid.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
               <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef}
                 onClick={onCancel} disabled={busy}>Cancel</Button>
               {/* Off while arming without `disabled`, which would swallow the
                   presses that must restart the wait. */}
-              <Button size="lg" className="app-consent__btn"
-                onPointerDown={pay.onPointerDown} onClick={pay.onClick}
-                disabled={busy} aria-disabled={pay.armed ? undefined : true}>
-                {busy ? 'Paying…' : `Pay ${figure} in credits`}
-              </Button>
+              {funds.canAdd && onAddCredits ? (
+                <Button size="lg" className="app-consent__btn" onClick={onAddCredits} disabled={busy}>Add credits</Button>
+              ) : (
+                <Button size="lg" className="app-consent__btn"
+                  onPointerDown={pay.onPointerDown} onClick={pay.onClick}
+                  disabled={busy || funds.blocked} aria-disabled={pay.armed ? undefined : true}>
+                  {busy ? 'Paying…' : `Pay ${figure} in credits`}
+                </Button>
+              )}
             </div>
           </>
         )}

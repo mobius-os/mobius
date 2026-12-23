@@ -59,6 +59,42 @@ export function paymentAmount(payment) {
   return creditsMoney(payment?.price, payment?.currency)
 }
 
+/** Micro-credits as money, rounded up: having the amount shown is enough. */
+function moneyUp(micro, currency) {
+  return creditsMoney((Math.ceil(micro / 10_000) / 100).toFixed(2), currency)
+}
+
+/**
+ * How the owner's `balance` stands against a waiting payment: `{ blocked,
+ * text, canAdd }`. `blocked` means the credits service would refuse the
+ * payment now, and `canAdd` that buying credits would fix it. The service
+ * decides either way, so nothing is blocked that it might still take: a
+ * balance nobody could read, the owner's own app (free), or a retry of a
+ * payment that may have gone through already.
+ */
+export function paymentFunds(payment, balance) {
+  const price = payment?.price_micro
+  const available = balance?.available_micro
+  const plain = { blocked: false, text: 'Taken from your Möbius credits balance.', canAdd: false }
+  if (!Number.isSafeInteger(price) || !Number.isSafeInteger(available) || payment.retrying
+    || price === 0 || (balance.handle && balance.handle === payment.seller)) return plain
+  const { currency } = balance
+  const owed = Number(balance.owed_micro) || 0
+  if (owed > 0) {
+    return { blocked: true, canAdd: true,
+      text: `You owe ${creditsMoney(balance.owed, currency)} after a card payment was refunded or disputed. Credits you buy pay that first, then you can pay for this.` }
+  }
+  if (balance.restriction) {
+    return { blocked: true, canAdd: false,
+      text: 'One of your card payments is being disputed. You can’t pay creators with credits until that is settled.' }
+  }
+  if (available < price) {
+    return { blocked: true, canAdd: true,
+      text: `You have ${creditsMoney(balance.available, currency)}. You need ${moneyUp(price - available, currency)} more.` }
+  }
+  return { ...plain, text: `You have ${creditsMoney(balance.available, currency)} to spend.` }
+}
+
 /**
  * Why an answer to a payment did not go through, in the server's words when
  * it gave any. The payment is no longer waiting, so this is all the owner

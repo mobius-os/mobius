@@ -1380,6 +1380,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {

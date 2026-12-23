@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PRESS_ARM_MS, WAITING_PAYMENTS_POLL_MS, WAITING_PAYMENTS_SAFETY_POLL_MS, answerRefusal,
-  answerRefusalSheet, armPay, armingWait, paymentAmount, paysWithCredits, pressCounts,
+  answerRefusalSheet, armPay, armingWait, paymentAmount, paymentFunds, paysWithCredits, pressCounts,
   restartArming, startArming, waitingPaymentNotice, waitingPaymentsRefresh, withoutPayment,
 } from '../creditsPayment.js'
 
@@ -164,4 +164,36 @@ test('a payment from an app on screen raises no notice: its Pay sheet shows', ()
   const apps = [{ id: 7, name: 'Market' }]
   assert.equal(waitingPaymentNotice({ appId: '7', visibleAppIds: new Set([7]), apps }), null)
   assert.equal(waitingPaymentNotice({ appId: null, visibleAppIds: [], apps }), null)
+})
+
+test('the Pay sheet says whether the owner can pay, before the service would refuse', () => {
+  const payment = { price_micro: 400_000, seller: 'ana' }
+  const balance = { available_micro: 1_000_000, available: '1.00', owed_micro: 0, owed: '0.00',
+    restriction: null, currency: 'gbp', handle: 'me' }
+  const funds = (fields, asked = payment) => paymentFunds(asked, { ...balance, ...fields })
+
+  assert.deepEqual(funds({}), { blocked: false, canAdd: false, text: 'You have £1.00 to spend.' })
+  assert.equal(funds({ available_micro: 400_000, available: '0.40' }).blocked, false)
+
+  const short = funds({ available_micro: 100_001, available: '0.10' })
+  // What is missing rounds up, so buying that much is enough.
+  assert.deepEqual(short, { blocked: true, canAdd: true, text: 'You have £0.10. You need £0.30 more.' })
+
+  const owing = funds({ owed_micro: 1_380_000, owed: '1.38', restriction: 'credits are owed' })
+  assert.deepEqual([owing.blocked, owing.canAdd], [true, true])
+  assert.match(owing.text, /^You owe £1\.38 /)
+
+  // Buying more does not settle a dispute.
+  const disputed = funds({ restriction: 'a card payment is disputed' })
+  assert.deepEqual([disputed.blocked, disputed.canAdd], [true, false])
+
+  // Nothing is stopped that the service might still take.
+  const poor = { available_micro: 0, available: '0.00' }
+  assert.equal(paymentFunds(payment, undefined).blocked, false)
+  assert.equal(paymentFunds(payment, {}).blocked, false)
+  assert.equal(funds({ ...poor, handle: 'ana' }).blocked, false)
+  assert.equal(funds(poor, { ...payment, retrying: true }).blocked, false)
+  assert.equal(funds(poor, { ...payment, price_micro: 0 }).blocked, false)
+  // An older service that names no debt or restriction still answers the balance.
+  assert.equal(paymentFunds(payment, { ...poor, currency: 'gbp' }).blocked, true)
 })

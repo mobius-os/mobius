@@ -9,7 +9,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, money } from '../../lib/creditsMoney.js'
-import { activityLabel, canReconnect } from '../../lib/creditsWallet.js'
+import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
 import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
 
@@ -25,7 +25,8 @@ export default function WalletSection({
   // A finished purchase closes the amounts again.
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
-  const owed = typeof balance?.balance === 'string' && balance.balance.startsWith('-')
+  const owed = balance?.owed_micro > 0
+  const held = balance?.held_micro > 0
   const canBuy = Boolean(balance && terms?.amounts_cents?.length)
   const notices = {
     checking: 'Checking your payment…',
@@ -48,9 +49,7 @@ export default function WalletSection({
             <span className="settings-item__body">
               <span className="settings-item__title settings-item__title--wrap">
                 {balance
-                  ? owed
-                    ? `You owe ${creditsMoney(balance.balance.slice(1), balance.currency)} in credits`
-                    : `${creditsMoney(balance.available, balance.currency)} in credits available`
+                  ? `${creditsMoney(balance.available, balance.currency)} in credits available`
                   : 'Balance unavailable'}
               </span>
               <span className="settings-item__sub settings-item__sub--wrap">
@@ -62,7 +61,6 @@ export default function WalletSection({
               </span>
             </span>
             <span className="settings-item__trail">
-              {owed && <span className="settings-badge settings-badge--warning">Owed</span>}
               {canBuy && (
                 <button
                   ref={addButton}
@@ -77,6 +75,20 @@ export default function WalletSection({
               )}
             </span>
           </div>
+          {owed && (
+            <WalletBlock badge="Owed" title={`You owe ${creditsMoney(balance.owed, balance.currency)}`}>
+              A card payment was refunded or disputed after its credits were used. The next
+              credits you buy or earnings you keep pay this first. Until then you can’t pay
+              creators with credits.
+            </WalletBlock>
+          )}
+          {(held || (balance?.restriction && !owed)) && (
+            <WalletBlock badge="On hold"
+              title={held ? `${creditsMoney(balance.held, balance.currency)} on hold` : 'A card payment is disputed'}>
+              {held && 'One of your card payments is being disputed. These credits come back if the dispute goes your way. '}
+              Until it’s settled you can’t pay creators with credits or withdraw.
+            </WalletBlock>
+          )}
           {!balance && canReconnect(summary) && (
             <div className="settings-item settings-item--block">
               <div className="settings-actions">
@@ -86,7 +98,7 @@ export default function WalletSection({
           )}
           {canBuy && buying ? (
             // A choice or waiver for one service never carries over to another.
-            <WalletBuyForm key={terms.pairing} terms={terms} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
+            <WalletBuyForm key={terms.pairing} terms={terms} owed={owed ? creditsMoney(balance.owed, balance.currency) : ''} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
           ) : null}
         </div>
         {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
@@ -103,9 +115,25 @@ export default function WalletSection({
   )
 }
 
+/** Money that stops the wallet from paying or withdrawing, and why. */
+function WalletBlock({ badge, title, children }) {
+  return (
+    <div className="settings-item">
+      <span className="settings-item__body">
+        <span className="settings-item__title settings-item__title--wrap">{title}</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{children}</span>
+      </span>
+      <span className="settings-item__trail">
+        <span className="settings-badge settings-badge--warning">{badge}</span>
+      </span>
+    </div>
+  )
+}
+
 /** One line of wallet activity: which way the money went, what, when, how much. */
 export function ActivityRow({ entry, when, currency }) {
-  const out = String(entry.amount).startsWith('-')
+  const { text, way } = activityAmount(entry, currency)
+  const out = way !== 'in'
   const Arrow = out ? ArrowTopRightSm : ArrowBottomLeftSm
   return (
     <li className="settings-item">
@@ -117,10 +145,8 @@ export function ActivityRow({ entry, when, currency }) {
         <span className="settings-item__sub">{when}</span>
       </span>
       <span className={`wallet-activity__amount${out ? '' : ' wallet-activity__amount--in'}`}>
-        <span className="wallet-activity__sr">{out ? 'Spent ' : 'Added '}</span>
-        {out
-          ? `−${creditsMoney(String(entry.amount).slice(1), currency)}`
-          : `+${creditsMoney(entry.amount, currency)}`}
+        {way && <span className="wallet-activity__sr">{out ? 'Spent ' : 'Added '}</span>}
+        {text}
       </span>
     </li>
   )
@@ -163,7 +189,7 @@ function ConnectButton({ busy, label, onClick }) {
   )
 }
 
-export function WalletBuyForm({ terms, busy, onBuy, onCancel }) {
+export function WalletBuyForm({ terms, owed = '', busy, onBuy, onCancel }) {
   const amounts = terms.amounts_cents
   const [cents, setCents] = useState(amounts[0])
   const [waiver, setWaiver] = useState(false)
@@ -193,6 +219,7 @@ export function WalletBuyForm({ terms, busy, onBuy, onCancel }) {
       <p className="settings-item-panel__text">
         1 credit = {money(100, terms.currency)}. Paid securely through Stripe
         {terms.stripe_mode === 'test' ? ' (test mode — no real money moves)' : ''}.
+        {owed && ` The ${owed} you owe comes out of it first.`}
       </p>
       {terms.waiver_required && (
         <label className="credits__waiver settings-item-panel__text">

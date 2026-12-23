@@ -7,7 +7,7 @@
  */
 
 import { openerThemeToken } from '../utils/authWindow.js'
-import { creditsMoney, currencySymbol, money } from './creditsMoney.js'
+import { creditsMoney, currencySymbol } from './creditsMoney.js'
 
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
@@ -151,9 +151,7 @@ export function walletGlance(summary) {
   if (creditsSection(summary) === 'connect') return { kind: 'unconnected' }
   const balance = summary?.mode === 'customer' ? summary.balance : null
   if (!balance) return null
-  if (typeof balance.balance === 'string' && balance.balance.startsWith('-')) {
-    return { kind: 'owed', figure: creditsMoney(balance.balance.slice(1), balance.currency) }
-  }
+  if (balance.owed_micro > 0) return { kind: 'owed', figure: creditsMoney(balance.owed, balance.currency) }
   return typeof balance.available === 'string'
     ? { kind: 'balance', figure: creditsMoney(balance.available, balance.currency) }
     : null
@@ -196,30 +194,77 @@ export function activityDays(entries, now = new Date(), locale = undefined) {
   return days
 }
 
+// The service writes a line for each place money moves out of and into, so one
+// event can have two for the same amount. These are the second of each pair.
+const MIRRORED = new Set([
+  'earnings:kept_as_credits', 'debt:debt_repaid', 'held:dispute_hold', 'held:dispute_released',
+])
+
+/** Whether a line of the service's history is shown, or only repeats another. */
+export function showsActivity(entry) {
+  return !MIRRORED.has(`${entry?.bucket}:${entry?.kind}`)
+}
+
 /**
  * One line of wallet activity, in words.
  *
- * A charge is described by the service as "Used <seller>/<app>/<action>"; the
- * action names an internal id, so the line keeps the seller and the app.
+ * A charge is described by the service as "Used <seller>/<app>/<action>" and
+ * a sale as "Sold <seller>/<app>/<action>"; the action names an internal id,
+ * so the line keeps the app, and who was paid.
  */
 export function activityLabel(entry) {
   const description = String(entry?.description || '')
+  if (entry?.bucket === 'debt') {
+    return entry.amount_micro > 0 ? 'Owed after a refund or lost dispute' : 'No longer owed'
+  }
   if (entry?.kind === 'app_call') {
     const match = /^Used ([^/]+)\/([^/]+)\//.exec(description)
     if (match) return `Paid @${match[1]} in ${match[2]}`
   }
+  if (entry?.kind === 'sale') {
+    const match = /^Sold [^/]+\/([^/]+)\//.exec(description)
+    if (match) return `Sale in ${match[1]}`
+  }
   if (entry?.kind === 'topup') return 'Bought credits'
+  if (entry?.kind === 'kept_as_credits') return 'Kept earnings as credits'
+  if (entry?.kind === 'debt_repaid') return 'Paid off what you owed'
+  if (entry?.kind === 'dispute_released') return 'Held credits returned'
+  if (entry?.kind === 'dispute_lost' && entry.bucket === 'held') return 'Dispute lost, held credits taken'
   return description || 'Credits moved'
 }
 
 /**
+ * The amount beside a line of activity: `{ text, way }`, `way` being what it
+ * did to the owner's money: 'in', 'out', or '' for a change that moved none
+ * now (a debt, and held credits, which left the balance when they were held).
+ * An amount under a cent is written in full rather than as £0.00.
+ */
+export function activityAmount(entry, currency) {
+  const raw = String(entry?.amount ?? '')
+  const micro = Math.abs(Number(entry?.amount_micro) || 0)
+  const size = micro > 0 && micro < 10_000
+    ? String((micro / 1_000_000).toFixed(6)).replace(/0+$/, '')
+    : raw.replace(/^-/, '')
+  const text = creditsMoney(size, currency)
+  if (entry?.bucket === 'debt' || entry?.bucket === 'held') return { text, way: '' }
+  const out = raw.startsWith('-')
+  return { text: `${out ? '−' : '+'}${text}`, way: out ? 'out' : 'in' }
+}
+
+/**
  * An earnings or payout amount the service gives as decimal credits ("8.004"),
- * rounded half up to the cent in its currency, whole amounts without ".00"
- * ("$8"). One credit is one unit of that currency. Rounding reads the decimal
- * digits themselves, so "1.005" is $1.01 rather than a binary float's $1.
+ * rounded half up to the cent in its currency ("$8.00", as the wallet writes
+ * its balance). One credit is one unit of that currency. Rounding reads the
+ * decimal digits themselves, so "1.005" is $1.01 rather than a binary float's
+ * $1.00.
  */
 export function earningsMoney(credits, currency) {
-  return money(centsOf(credits), currency)
+  return amountMoney(centsOf(credits), currency)
+}
+
+/** Minor units as an amount with its cents, e.g. 7500 gbp -> "£75.00". */
+export function amountMoney(minorUnits, currency) {
+  return creditsMoney((Number(minorUnits) / 100).toFixed(2), currency)
 }
 
 function centsOf(credits) {
