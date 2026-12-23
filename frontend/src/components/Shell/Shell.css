@@ -80,7 +80,7 @@
   padding-left: 16px;
   padding-right: 16px;
   background: var(--bg); /* CONTRACT: opaque — bar floats above content, must hide whatever scrolls under it */
-  border-bottom: 1px solid var(--border-light); /* Phone header keeps a subtle edge; desktop removes it below. */
+  border-bottom: 1px solid var(--shell-divider); /* Phone header keeps a faint edge; desktop removes it below. */
   position: relative;
   z-index: 100;
   -webkit-tap-highlight-color: transparent;
@@ -363,7 +363,7 @@
   height: var(--drawer-top-offset);
   z-index: -1;
   background: var(--bg);
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
 }
 
 .shell--compact-menu-open .shell__bar > .shell__brand {
@@ -564,7 +564,7 @@
   overflow-x: auto;
   overflow-y: hidden;
   padding: 4px 8px;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
   background: var(--bg);
   /* Keep the tab row pannable without exposing the browser's transient native
      horizontal-scroll thumb as a stray mark beneath the first tab. These
@@ -1209,7 +1209,7 @@
     z-index: 2;
     width: var(--desktop-rail-width);
     background: var(--bg);
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1228,7 +1228,7 @@
     align-items: center;
     background: var(--bg);
     border: 0;
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1296,7 +1296,7 @@
     align-items: center;
     /* Continue the drawer's right edge through its desktop header so the
        brand and quick actions belong to one visually bounded column. */
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     border-bottom: 0;
   }
 

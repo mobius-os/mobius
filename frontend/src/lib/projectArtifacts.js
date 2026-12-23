@@ -85,6 +85,19 @@ export function artifactTypeName(artifact) {
   return artifact?.builder === 'app' ? 'App' : 'Artifact'
 }
 
+// Results can share a name: draft/main.tex and final/main.tex both build
+// "main". By id, for those only, what tells each from the others of its name:
+// its source file, else its type.
+export function resultQualifiers(artifacts) {
+  const nameOf = artifact => artifact.name || artifact.id
+  return new Map(artifacts.flatMap(artifact => {
+    const others = artifacts.filter(row => row !== artifact && nameOf(row) === nameOf(artifact))
+    if (!others.length) return []
+    const own = [row => row.source, artifactTypeName].find(of => of(artifact) && others.every(row => of(row) !== of(artifact)))
+    return [[artifact.id, own ? own(artifact) : artifact.id]]
+  }))
+}
+
 // Where a result stands alone (a tab, a Recents row) it is named for its
 // project, so two "Document" results from different projects stay distinct.
 // A project's only result reads by its type ("Thesis · PDF"); several results

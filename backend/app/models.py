@@ -1461,6 +1461,40 @@ class App(Base):
   )
 
 
+class AppToolRevision(Base):
+  """One recorded revision of the agent tools an app offers (app_tool_revisions.py).
+
+  Möbius's own tools are a versioned, checked-in contract (tool_contract.py);
+  an app's come from its accepted capability contract and change with any
+  apply, install or update. Every accepted contract is compared with the
+  app's last recorded surface, and a changed one is recorded here with what
+  changed and from which app version: never an approval step, just the
+  record that lets a run or training example name the exact tool set it
+  saw. Rows outlive their app (no foreign key), so history survives a purge.
+  ``create_all`` adds the table.
+  """
+
+  __tablename__ = "app_tool_revisions"
+  __table_args__ = (UniqueConstraint("app_id", "revision", name="uq_app_tool_revision"),)
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  app_id = Column(Integer, nullable=False, index=True)
+  # Per app, from 1.
+  revision = Column(Integer, nullable=False)
+  # sha256 of the canonical surface below.
+  digest = Column(String(64), nullable=False)
+  app_slug = Column(String(128), nullable=False)
+  app_version = Column(String(32), nullable=True)
+  source_commit = Column(String(64), nullable=True)
+  # What agents are shown: [{name (agent-facing), description, input_schema,
+  # always_load}], in listing order.
+  tools = Column(JSON, nullable=False)
+  # Against the previous revision: {added, removed, changed: {name: [fields]},
+  # from_version}.
+  changes = Column(JSON, nullable=False)
+  created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(UTC))
+
+
 class AppServiceAlias(Base):
   """One explicitly reviewed, temporary route for an app service rename.
 

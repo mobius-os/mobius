@@ -104,18 +104,23 @@ A blocked task or a promise to resume is not registration. `update_goal(defer)`
 means a manual hold with **no automatic continuation** until a later owner
 request; do not use it to mean “continue after this dependency is ready.”
 
-- **Owner decision:** a request holds only the tasks named in its `blocks`;
-  keep working the other branches, and do not hold questions back until
-  nothing else can proceed. A task named there cannot be completed while its
-  request is open, so the Goal cannot be completed while such a request is
-  open; a request that names no task of this Goal (an offer at a handoff, or
-  only `blocks.work`) does not hold completion, and an open approval's claim
-  stays held for its answer after the Goal completes.
-  The answer resumes the same Goal. An answer covering only some requests
-  leaves the rest open; keep going with what it unblocked.
-- **Platform restart:** record `owner_input` with `kind: "restart"` as
-  `platform-maintenance.md` describes; do not substitute a generic question or
-  hold.
+- **Owner decision:** when a decision blocks work, record it with
+  `owner_input` at once, naming the tasks it blocks in `blocks`. Since a
+  request holds only the tasks named in its `blocks`, keep working the other
+  branches; do not hold questions back until nothing else can proceed.
+  A task named there cannot be completed while its request is open, so the
+  Goal cannot be completed while such a request is open; a request that names
+  no task of this Goal (an offer at a handoff, or only `blocks.work`) does not
+  hold completion, and an open approval's claim stays held for its answer
+  after the Goal completes. Everything still open is shown together when your
+  turn ends, and the answer resumes the same Goal. An answer covering only some
+  requests leaves the rest open; keep going with what it unblocked.
+- **Platform restart:** record `owner_input` with `kind: "restart"` after the
+  activation preflight in `platform-maintenance.md`. Each chat owing activation
+  verification records its own restart request, even when another chat will
+  execute the restart. One later ready boot can resume every registered chat;
+  a peer's card or promise does not register this Goal. Do not substitute a
+  generic question or hold.
 - **Owner action:** give concrete instructions, explain the dependency, then
   record a question or approval request naming the work it blocks. Its answer
   resumes the same work. For a task the owner must perform elsewhere, choices such as
@@ -126,7 +131,7 @@ request; do not use it to mean “continue after this dependency is ready.”
   this chat; keep the Goal open for it and add no second Wait or hold on top.
   Never promise a wake for an unarmed condition or manual hold.
 - **Another chat's decision:** finish independent work, then use
-  `wait_for_decision(chat_id: "SOURCE_CHAT", question_id: "EXACT_ID")` on its
+  `declare_wait(decision: {chat_id: "SOURCE_CHAT", question_id: "EXACT_ID"})` on its
   already-shown question or approval request (or saved card). This is a real handoff for your exact open
   Goal, not polling owner action. Never duplicate the card, poll its transcript,
   or ask its agent to interrupt you. Results are facts, not transferred approval;
@@ -143,10 +148,22 @@ request; do not use it to mean “continue after this dependency is ready.”
   that healthy work is under way.
 - **Deferred work:** an answered **Not now** defers that step, not every other
   authorized task. Record its reason, then continue independent work without
-  retrying the declined action. When nothing independent remains, that Not now
-  is the owner's choice of a manual hold, not a wait for an event above: call
-  `update_goal(defer: 'What is on manual hold and why', tasks: [...])`
-  and end normally, without asking again.
+  retrying the declined action. Before deciding that nothing can proceed,
+  reconcile the plan as **Completed** below describes, adding actionable
+  omissions back; do not expand authorization or invent work merely to keep a
+  Goal open.
+
+  A scoped deferral stays scoped: leaving one domain to a collaborator does not
+  defer unrelated repairs, review coverage or verification. Continue safe work
+  within the agreed scope. If the next useful step instead needs approval, use
+  its approval request rather than treating absent approval as a request
+  to hold the whole Goal. An explicit Stop or whole-outcome deferral still wins.
+  Only when the owner chose to pause the remaining work, rather than wait for
+  an event or decision above, first finish independent authorized work, then
+  call `update_goal(defer: 'What the owner put on manual hold and why', tasks: [...])`
+  and end normally. When nothing
+  independent remains, an answered Not now is that choice of a manual hold:
+  defer without asking again.
   This records **On hold**, preserves the original outcome and checklist, and
   releases this Goal's claims without calling them completed. It does not stop
   your reply or require another question. Resolve existing helpers, open owner
@@ -196,7 +213,7 @@ Only when the owner explicitly asks you to stop, summarize, then honor it last w
 
 A Goal plan describes work, not agents or execution attempts. Create a task for a
 meaningful outcome; several reviewers or retries may work on the same task.
-Helpers assigned to a task can use `update_goal_tasks(tasks=[...])` to add and
+Helpers assigned to a task can use `update_goal(tasks=[...])` to add and
 update substeps within that branch, then file children under those steps with
 `spawn_agent(plan_task=...)`. Prefix new task ids with the branch id to avoid
 collisions. Helpers without a filed assignment have no checklist-write scope.

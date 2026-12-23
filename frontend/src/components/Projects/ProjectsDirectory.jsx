@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
@@ -191,15 +191,20 @@ function ProjectSortMenu({ sort, onChange }) {
   )
 }
 
-// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that way).
+// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that
+// way). A phone's row keeps only what fits calmly: "26 chats · 3 Nov 2026".
 function projectSummary(project, sort) {
   const chats = Array.isArray(project.chats) ? project.chats.length : 0
   const when = formatProjectDate(sort === 'created' ? project.created_at : project.updated_at)
-  return [
-    project.template?.name,
+  const rest = [
     chats ? `${chats} chat${chats === 1 ? '' : 's'}` : '',
-    when ? `${sort === 'created' ? 'created' : 'edited'} ${when}` : '',
-  ].filter(Boolean).join(' · ')
+    when ? <Fragment key="when"><span className="projects-collection__more">{sort === 'created' ? 'created ' : 'edited '}</span>{when}</Fragment> : '',
+  ].filter(Boolean)
+  const type = project.template?.name
+  return <>
+    {type && <span className="projects-collection__more">{type}{rest.length > 0 && ' · '}</span>}
+    {rest[0]}{rest.length > 1 && <> · {rest[1]}</>}
+  </>
 }
 
 function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onColor, onPin, onDelete }) {
