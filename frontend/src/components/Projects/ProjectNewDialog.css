@@ -9,7 +9,9 @@
 @keyframes project-new-fade { from { opacity: 0; } }
 .project-new {
   --own-dialog-radius: 18px;
-  width: min(640px, 100%);
+  /* The search window's near black, not a menu's grey. */
+  --own-dialog-fill: color-mix(in srgb, var(--bg) 96%, var(--surface));
+  width: min(520px, 100%);
   max-height: calc(100dvh - 40px);
   display: flex; flex-direction: column;
   overflow: hidden;
@@ -42,36 +44,27 @@
 .project-new__group { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
 .project-new__group > legend { margin-bottom: 8px; padding: 0; }
 
-.project-new__types { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+/* One tile per type, side by side: its icon and one word. The chosen type's
+   description is the line below, two lines tall so choosing never moves the
+   window. */
+.project-new__types { display: grid; grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)); gap: 6px; }
 .project-new__type {
-  position: relative; min-width: 0; min-height: 60px;
-  display: flex; align-items: center; gap: 10px;
-  padding: 9px 12px 9px 10px;
+  min-width: 0; min-height: 72px;
+  display: grid; align-content: center; justify-items: center; gap: 8px;
+  padding: 8px 2px;
   border: 1px solid var(--border-light); border-radius: 12px;
-  color: var(--text); background: transparent; font: inherit; text-align: start; cursor: pointer;
-  transition: border-color .12s, background .12s;
+  color: var(--muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer;
+  transition: border-color .12s, color .12s;
 }
-.project-new__type:hover:not(:disabled) { border-color: color-mix(in srgb, var(--text) 22%, var(--border)); }
-.project-new__type[aria-checked="true"] { border-color: color-mix(in srgb, var(--text) 40%, var(--border)); background: var(--surface-2); }
-.project-new__type > span:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
-.project-new__type strong, .project-new__sharing strong { font-size: 13.5px; font-weight: 600; }
-.project-new__type small, .project-new__sharing small {
+.project-new__type > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-new__type:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
+.project-new__type[aria-checked="true"] { color: var(--text); border-color: color-mix(in srgb, var(--text) 55%, var(--border)); }
+.project-new__about {
   display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-  color: var(--muted); font-size: 12px; line-height: 1.35;
+  min-height: 2.8em; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.4;
 }
 
-.project-new__sharing { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.project-new__sharing > button {
-  min-width: 0; display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px;
-  border: 1px solid var(--border-light); border-radius: 12px;
-  color: var(--text); background: transparent; font: inherit; text-align: start; cursor: pointer;
-}
-.project-new__sharing > button > svg { flex: 0 0 auto; margin-top: 1px; color: var(--muted); }
-.project-new__sharing > button > span { min-width: 0; display: grid; gap: 2px; }
-.project-new__sharing > button[aria-checked="true"] { border-color: color-mix(in srgb, var(--text) 40%, var(--border)); background: var(--surface-2); }
-.project-new__sharing > button[aria-checked="true"] > svg { color: var(--accent); }
-
-.project-new__invite { display: grid; gap: 10px; margin-top: 2px; }
+.project-new__invite { display: grid; gap: 12px; padding-bottom: 4px; }
 .project-new__handles {
   min-height: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   padding: 6px 10px; box-sizing: border-box;
@@ -85,24 +78,23 @@
 }
 .project-new__chip button { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: inherit; background: transparent; cursor: pointer; }
 .project-new__chip button:hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
-.project-new__check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13.5px; }
+.project-new__check { min-height: 40px; display: flex; align-items: center; gap: 10px; color: var(--text); font-size: 14px; }
 .project-new__check > span { flex: 1; min-width: 0; }
 .project-new__check > svg { flex: none; color: var(--muted); }
-.project-new__check small { color: var(--muted); font-size: 12px; }
+.project-new__check small { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; }
 .project-new__notice {
   margin: 0; padding: 9px 11px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 11px; background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 11px;
   color: var(--muted); font-size: 12.5px; line-height: 1.45;
 }
 
 .project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
-.project-new__imports { display: flex; flex-wrap: wrap; gap: 4px; }
-.project-new__imports > button {
-  min-height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px;
-  border: 0; border-radius: 9px; color: var(--muted); background: transparent; font: inherit; font-size: 12.5px; cursor: pointer;
+.project-new__import {
+  min-height: 44px; padding: 0; border: 0; color: var(--muted); background: transparent;
+  font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
 }
-.project-new__imports > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.project-new__import:hover:not(:disabled) { color: var(--text); }
 /* The dialog's main action is ui/Button (lg), pushed to the trailing edge. */
 .project-new__primary { margin-left: auto; }
 .project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -127,7 +119,5 @@
 @media (max-width: 560px) {
   .project-new__overlay { align-items: flex-end; padding: 0; }
   .project-new { max-height: 92dvh; border-radius: var(--m-radius-sheet, 18px) var(--m-radius-sheet, 18px) 0 0; }
-  .project-new__sharing { grid-template-columns: 1fr; }
-  .project-new__types { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { .project-new, .project-new__overlay { animation: none; } }

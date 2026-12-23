@@ -159,6 +159,7 @@ function BackgroundProviderRow({
   index,
   models,
   usage,
+  usagePending = false,
   dragging,
   dropTarget,
   dragStyle,
@@ -187,7 +188,8 @@ function BackgroundProviderRow({
     <div
       ref={rowRef}
       className={
-        'settings-bg-row settings-bg-row--reordering'
+        'settings-bg-row'
+        + (configured ? ' settings-bg-row--reordering' : '')
         + (enabled ? '' : ' settings-bg-row--off')
         + (configured ? '' : ' settings-bg-row--disconnected')
         + (dragging ? ' settings-bg-row--dragging' : '')
@@ -196,7 +198,7 @@ function BackgroundProviderRow({
       style={dragStyle}
       aria-label={configured ? `${label} background priority ${index + 1}` : `${label}, ${offLabel.toLowerCase()}`}
     >
-      {configured ? (
+      {configured && (
         <button
           type="button"
           className="settings-bg-row__drag-handle"
@@ -225,7 +227,7 @@ function BackgroundProviderRow({
           {/* The SDK has no drag/reorder glyph; DotsVertical is a menu action. */}
           <GripVertical size={18} strokeWidth={2} aria-hidden="true" />
         </button>
-      ) : <span className="settings-bg-row__drag-spacer" aria-hidden="true" />}
+      )}
       <div className="settings-bg-row__body">
         {/* The row opens the provider's own page, so it carries no arrow:
             arrows in Settings mean "expands here". */}
@@ -243,11 +245,45 @@ function BackgroundProviderRow({
               : <small>{configured ? `Background: ${modelLabel}` : offLabel}</small>}
           </span>
           {configured
-            ? <UsageMeter usage={usage} />
+            ? <UsageMeter usage={usage} pending={usagePending} />
             : status?.available !== false && connectPrompt && <Button as="span" variant="outline" size="sm" className="settings-item__cta">{connectPrompt}</Button>}
         </button>
       </div>
     </div>
+  )
+}
+
+// Usage readings exist for these providers; their placeholder rows reserve the
+// bar so the list keeps its height when the real rows and figures arrive.
+const USAGE_PROVIDERS = new Set(['claude', 'codex', 'mobius'])
+
+/** The provider list's shape while it loads: same rows, no text yet.
+ * `connected` is the set of connected providers once known (null before): a
+ * provider known to be unconnected gets no usage bar, as its loaded row has none. */
+export function ProviderRowsSkeleton({ providers, connected = null }) {
+  const rows = providers.length ? providers : ['claude', 'codex', 'mobius', 'gemini']
+  return (
+    <>
+      {/* Outside the list: its first row draws the card's rounded top. */}
+      <span className="settings-sr-only" role="status">Loading providers…</span>
+      <div className="settings-list settings-bg-list" aria-hidden="true">
+        {rows.map(provider => (
+          <div key={provider} className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton">
+            <span className="settings-bg-row__drag-spacer" />
+            <div className="settings-bg-row__body">
+              <span className="settings-provider-summary">
+                <span className="settings-provider-summary__icon settings-skeleton" />
+                <span className="settings-provider-summary__copy">
+                  <span><span className="settings-skeleton settings-skeleton__text" style={{ width: '32%' }} /></span>
+                  <small><span className="settings-skeleton settings-skeleton__text" style={{ width: '52%' }} /></small>
+                </span>
+                {USAGE_PROVIDERS.has(provider) && (connected?.has(provider) ?? true) && <UsageMeter usage={null} pending />}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
   )
 }
 
@@ -1262,6 +1298,7 @@ export default function SettingsView({
                   index={index}
                   models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
+                  usagePending={!!usageQueries[row.provider]?.isPending}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={
                     backgroundDrag?.toIndex === index
@@ -1289,7 +1326,10 @@ export default function SettingsView({
           ) : providerError ? (
             <Alert color="danger" variant="soft" description={providerErrorMsg} actions={<button className="settings__btn settings__btn--outline settings__btn--sm" type="button" onClick={retryProviders}>Retry</button>} />
           ) : (
-            <div className="settings__notice" role="status">Loading providers…</div>
+            <ProviderRowsSkeleton
+              providers={effectiveBackgroundDraft.map(row => row.provider)}
+              connected={providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY ? configuredProviders : null}
+            />
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>

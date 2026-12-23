@@ -33,6 +33,7 @@ class RequestEdit(BaseModel):
   context: str | None = None
   options: list[dict] | None = None
   multiple: bool | None = None
+  links: list[dict] | None = None
   # approval: the exact action it authorises, claimed when the request is added
   work_key: str | None = None
   # secret: the sealed card's prompts and its pre-authored local consumer
@@ -54,7 +55,7 @@ class RequestEdit(BaseModel):
   def spec(self) -> dict:
     return self.model_dump(
       include={
-        "kind", "prompt", "context", "options", "multiple", "work_key",
+        "kind", "prompt", "context", "options", "multiple", "links", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
         *(("reason",) if self.kind == requests.EDIT_MODE else ()),
       },

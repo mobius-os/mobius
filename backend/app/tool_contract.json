@@ -1,6 +1,6 @@
 {
- "revision": 3,
- "digest": "0ad4dda2101189004e79eee98a38f229512ba665616cb6efc02b773f72327a3b",
+ "revision": 4,
+ "digest": "f0cdd161737faba799d2f27588a949921379e6616470ca1cd0384128a109ae4d",
  "tools": [
   {
    "name": "spawn_agent",
@@ -215,6 +215,31 @@
      "multiple": {
       "type": "boolean",
       "description": "Several options may be picked together, plus typed text. Otherwise, and on an approval, the owner sends one option or typed text, never both."
+     },
+     "links": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "Pages the owner should be able to open before deciding (question and approval requests): the document, issue, deploy or app page it is about. A pull request named in full in the prompt (owner/repo#123) or the work_key (github:owner/repo:pr:123:…) is linked for you.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 80
+        },
+        "url": {
+         "type": "string",
+         "maxLength": 500,
+         "description": "A full https:// address or a /shell/ page."
+        }
+       },
+       "required": [
+        "label",
+        "url"
+       ],
+       "additionalProperties": false
+      }
      },
      "blocks": {
       "type": "object",
