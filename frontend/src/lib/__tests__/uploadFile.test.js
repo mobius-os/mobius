@@ -7,6 +7,7 @@ import { requestOutboxDelivery, uploadStagedFiles } from '../../components/ChatV
 import useFileUpload from '../../components/ChatView/useFileUpload.js'
 import { inMemoryCopy } from '../uploadFile.js'
 
+const MiB = 1024 * 1024
 const picture = () => new File(['picture bytes'], 'shot (1).png', { type: 'image/png' })
 
 // A Blob appended with a name becomes a File inside FormData, so what the
@@ -20,7 +21,7 @@ function recordUploads(t, reply) {
   })
   t.mock.method(globalThis, 'fetch', async url => (
     String(url).endsWith('/upload-limits')
-      ? Response.json({ max_bytes: 50 * 1024 * 1024 })
+      ? Response.json({ max_bytes: 50 * MiB, max_request_bytes: 64 * MiB })
       : Response.json(reply)
   ))
   return parts
@@ -59,6 +60,41 @@ test('a queued file that can no longer be read is refused rather than retried fo
   )
   assert.equal(outcome, 'failed')
   assert.equal(parts.length, 0)
+})
+
+// Reports `size` without holding it, and counts how often its bytes are read.
+function bigVideo(size) {
+  const blob = new File(['x'], 'clip.mp4', { type: 'video/mp4' })
+  const video = { name: blob.name, blob, reads: 0 }
+  Object.defineProperty(blob, 'size', { value: size })
+  blob.arrayBuffer = async () => { video.reads += 1; return new ArrayBuffer(1) }
+  return video
+}
+
+for (const [what, sizes] of [
+  ['a queued file over the per-file limit', [51 * MiB]],
+  ['queued files that together exceed the request limit', [40 * MiB, 40 * MiB]],
+]) {
+  test(`${what} is refused without being read`, async t => {
+    const parts = recordUploads(t, [])
+    const files = sizes.map(bigVideo)
+    const outcome = await deliverIntent(
+      { chatId: 'chat', cid: 'c1', body: { content: 'look' }, files }, requestOutboxDelivery,
+    )
+    assert.equal(outcome, 'failed')
+    assert.deepEqual(files.map(file => file.reads), sizes.map(() => 0))
+    assert.equal(parts.length, 0)
+  })
+}
+
+test('a queued file waits, unread, while the limits cannot be checked', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  const video = bigVideo(10 * MiB)
+  const outcome = await deliverIntent(
+    { chatId: 'chat', cid: 'c1', body: { content: 'look' }, files: [video] }, requestOutboxDelivery,
+  )
+  assert.equal(outcome, 'retry')
+  assert.equal(video.reads, 0)
 })
 
 test('a file attached in the composer is uploaded from memory', async t => {
