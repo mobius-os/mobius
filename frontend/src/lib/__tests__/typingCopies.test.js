@@ -94,6 +94,19 @@ test('a renamed folder takes its copies along; a discarded one lets them go', ()
   assert.deepEqual(leftTyping('p1').map(({ path, text }) => [path, text]), [['e/a.txt', 'one']])
 })
 
+test('a renamed file’s copy the browser has no room to write again stays as it was', () => {
+  const copies = typingCopies('p1')
+  copies.note('a.txt', 'one')
+  copies.flush()
+  copies.note('a.txt', 'one two')
+  const { setItem } = localStorage
+  localStorage.setItem = () => { throw new Error('QuotaExceededError') }
+  copies.moved('a.txt', 'a-longer-name.txt')
+  copies.close()
+  localStorage.setItem = setItem
+  assert.deepEqual(leftTyping('p1').map(({ path, text }) => [path, text]), [['a.txt', 'one']])
+})
+
 test('forgetting what was offered spares newer text under the same key, and tells listeners', () => {
   const copies = typingCopies('p1')
   copies.note('a.txt', 'one')

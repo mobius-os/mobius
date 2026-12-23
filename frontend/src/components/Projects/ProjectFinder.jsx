@@ -927,7 +927,7 @@ export default function ProjectFinder({
     const isPdf = blob.type === 'application/pdf' || selectedAtStart.toLowerCase().endsWith('.pdf')
     const pdf = isPdf ? new Uint8Array(await blob.arrayBuffer()) : null
     if (liveFileRef.current?.selected !== selectedAtStart) return
-    if (liveFileRef.current.dirty || copies.has(selectedAtStart)) {
+    if (liveFileRef.current.dirty || copies.text(selectedAtStart) !== undefined) {
       // An image or a PDF took the file's place: unsaved text stays, to keep
       // as a new file.
       setRemoteChange({ deleted: true, replaced: true })
@@ -1278,21 +1278,24 @@ export default function ProjectFinder({
     try {
       const original = selected
       const target = await writeDraftCopy(original, content)
-      // The original goes back to the shared version, or closes when that file
-      // is gone. What was typed while the copy was written goes on in the new
-      // file; nothing is waited for before that, so no typing falls between.
-      const typed = (shownRef.current.selected === original ? shownRef.current : draftsRef.current[original])?.content ?? content
-      if (typed !== content) {
-        setDrafts(current => ({ ...current, [target]: { content: typed, baseline: content, revision: null } }))
-        copies.note(target, typed)
-        copies.flush()
+      copies.drop(original, content)
+      // Left meanwhile, the project has saved or kept what was typed since.
+      if (stay.open) {
+        // The original goes back to the shared version, or closes when that
+        // file is gone. What was typed while the copy was written goes on in
+        // the new file; nothing is waited for before that, so no typing falls
+        // between.
+        const typed = copies.text(original)
+          ?? (shownRef.current.selected === original ? shownRef.current : draftsRef.current[original])?.content ?? content
+        if (typed !== content) {
+          setDrafts(current => ({ ...current, [target]: { content: typed, baseline: content, revision: null } }))
+          copies.moved(original, target)
+        }
+        discardTyping(original)
+        setRemoteChange(null)
+        openFileAt(target)
+        if (remoteChange?.deleted) forgetRemoved(original)
       }
-      copies.drop(original, typed)
-      copies.release(original)
-      discardTyping(original)
-      setRemoteChange(null)
-      openFileAt(target)
-      if (remoteChange?.deleted) forgetRemoved(original)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
     } catch (cause) {
