@@ -464,7 +464,63 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
+  """The step was accepted and found the file untouched, but its time ends
+  before it replaces it: the agent's next command has saved the file since."""
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=later.md", headers=mo, json={
+    "content": "also Mo\n", "expected_revision": None,
+  }).status_code == 200
+  until, keep = time.monotonic() + 60, project_versions.keep
+
+  def paused(*args):
+    # Between the scan and the replacement.
+    monkeypatch.setattr(agent_workspaces, "_out_of_time", lambda given: given == until)
+    (codex.folder / "app.py").write_text("one by Codex\ntwo\nthree\nfour\nfive\n")
+    return keep(*args)
+
+  monkeypatch.setattr(project_versions, "keep", paused)
+  late = _step(codex, until=until)
+  monkeypatch.undo()
+  assert late.incoming == [] and "tried again after your next command" in late.note()
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive\n"
+  assert sorted(path.name for path in codex.folder.iterdir()) == ["README.md", "app.py"]  # nor anything half-written
+  # The step after that command publishes its edit and brings in Mo's.
+  report = _step(codex, until=time.monotonic() + 60)
+  assert report.incoming == ["app.py", "later.md"] and not report.out_of_time
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive by Mo\n"
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
+
+def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_here(client, auth, db, monkeypatch):
+  from app import auth as auth_module
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  monkeypatch.setitem(agent_workspaces._active, codex.chat_id, codex)
+  owner = db.query(models.Owner).first()
+  token = auth_module.create_agent_token(codex.chat_id, owner.username, token_epoch=owner.token_epoch)
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  (codex.folder / "mine.md").write_text("by Codex\n")
+
+  def ask(until):
+    answer = client.get(f"/api/project-agent/{codex.chat_id}/notes?until={until!r}",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert answer.status_code == 200
+    return answer.json()["note"]
+
+  assert "tried again after your next command" in ask(time.monotonic())
+  assert (_root(db, project) / "mine.md").read_text() == "by Codex\n"
+  assert (codex.folder / "app.py").read_text() == FILE
+  assert "Others changed, now updated in your workspace: app.py" in ask(time.monotonic() + 60)
+  assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
+
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   """Notes come from the agent's own copy (agent_workspaces.step_note); a chat
@@ -473,11 +529,11 @@ def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   owner = db.query(models.Owner).first()
   token = auth_module.create_agent_token("codex-chat", owner.username, token_epoch=owner.token_epoch)
   headers = {"Authorization": f"Bearer {token}"}
-  assert client.get("/api/project-agent/someone-else/notes", headers=headers).status_code == 403
-  mine = client.get("/api/project-agent/codex-chat/notes", headers=headers)
+  assert client.get("/api/project-agent/someone-else/notes?until=0", headers=headers).status_code == 403
+  mine = client.get("/api/project-agent/codex-chat/notes?until=0", headers=headers)
   assert mine.status_code == 200 and mine.json() == {"note": None}
   # A plain owner token is not an agent run.
-  assert client.get("/api/project-agent/codex-chat/notes", headers=auth).status_code == 403
+  assert client.get("/api/project-agent/codex-chat/notes?until=0", headers=auth).status_code == 403
 
 
 def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
@@ -493,8 +549,8 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")  # set in an editing project room
   calls = []
 
-  def fake_call(method, path, payload=None, **_):
-    calls.append((method, path))
+  def fake_call(method, path, payload=None, *, timeout):
+    calls.append((method, path, timeout))
     return {"note": "Others changed n.txt (Mo)."}
 
   monkeypatch.setattr(module, "_agent_api_call", fake_call)
@@ -506,7 +562,12 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   module.main()
   printed = json.loads(out.getvalue().strip().splitlines()[-1])
   assert printed == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Others changed n.txt (Mo)."}}
-  assert ("GET", "/api/project-agent/codex-chat/notes") in calls
+  [(method, path, timeout)] = calls
+  assert (method, path) == ("GET", f"/api/project-agent/codex-chat/notes?until={module.STEP_UNTIL!r}")
+  # The hook waits past the step's end, and Codex waits past the hook's.
+  from app import codex_sdk_runner
+  codex_waits = int(codex_sdk_runner._codex_owner_card_hook_override().split("timeout=")[1].split("}")[0])
+  assert module.STEP_UNTIL < time.monotonic() + timeout < module.STEP_UNTIL + codex_waits - module.STEP_SECS - 1
 
 
 def test_the_codex_hook_says_when_the_step_was_not_confirmed(monkeypatch, capsys):

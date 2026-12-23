@@ -14,6 +14,15 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
+
+# Codex runs the agent's next command once this hook ends, at the latest after
+# ``codex_sdk_runner._codex_owner_card_hook_override``'s timeout. The step may
+# change the agent's copy only until STEP_UNTIL, and this hook waits a little
+# past it for the answer, so a step still running then never meets that command.
+STEP_SECS = 10
+ANSWER_SECS = 2
+STEP_UNTIL = time.monotonic() + STEP_SECS
 
 _BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_BACKEND))
@@ -45,9 +54,9 @@ def _load_turn_identity(thread_id: str) -> None:
   load(thread_id)
 
 
-def _agent_api_call(*args):
+def _agent_api_call(*args, **kwargs):
   from mobius_control_mcp import _agent_api_call as call
-  return call(*args)
+  return call(*args, **kwargs)
 
 
 def project_changes_context(payload: dict) -> str | None:
@@ -64,14 +73,18 @@ def project_changes_context(payload: dict) -> str | None:
   chat_id = os.environ.get("CHAT_ID")
   if not chat_id:
     return None
-  answer = _agent_api_call("GET", f"/api/project-agent/{chat_id}/notes")
+  answer = _agent_api_call(
+    "GET", f"/api/project-agent/{chat_id}/notes?until={STEP_UNTIL!r}",
+    timeout=STEP_UNTIL + ANSWER_SECS - time.monotonic(),
+  )
   note = answer.get("note") if isinstance(answer, dict) else None
   return note if isinstance(note, str) and note else None
 
 
 STEP_UNCONFIRMED = (
   "Möbius has not confirmed the step after this command. Your latest changes may not be published yet, and your "
-  "copy may not have what others changed. This is tried again after your next command."
+  "copy may not have what others changed. Read a file again before editing it. This is tried again after your next "
+  "command."
 )
 
 

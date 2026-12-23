@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -962,16 +963,17 @@ def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeyp
 
 @pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
 @pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
-@pytest.mark.parametrize("fails", [False, True])
-def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth, db, tmp_path, monkeypatch, fails):
+@pytest.mark.parametrize("step", ["answers", "refused", "slow"])
+def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth, db, tmp_path, monkeypatch, step):
   """The installed Codex in a real room, against this server: what someone
   else saves while one of its commands runs is there to read and edit with
-  the next. When the step between them fails, the agent is told, and a later
-  step brings it."""
+  the next. When the step between them is refused, or is still running when
+  its time ends, the agent is told, what its next command saves stands, and
+  a later step brings the rest."""
   import asyncio
   import json
   import uvicorn
-  from app import agent_workspaces, codex_sdk_runner
+  from app import agent_workspaces, codex_sdk_runner, project_versions
   from app.main import app
   from tests.test_codex_goal_brief_hook import _stream
   from tests.test_codex_sdk_runner import _FakeBroadcast
@@ -980,10 +982,22 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
     monkeypatch.delenv(name, raising=False)
   pid = _project(client, auth)["id"]
   _share(client, auth, pid)
-  _save(client, auth, pid, "notes.md", "old\n")
+  _save(client, auth, pid, "notes.md", "old\n1\n2\n")
   key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
-  commands = ["cat notes.md", *(["cat notes.md"] if fails else []), "cat notes.md plan.md && echo more >> plan.md"]
-  asked, steps = [], []
+  between = {"answers": [], "refused": ["cat notes.md"], "slow": ["cat notes.md && echo mine >> notes.md"]}[step]
+  commands = ["cat notes.md", *between, "cat notes.md plan.md && echo more >> plan.md"]
+  asked, steps, copies, keep = [], [], [], project_versions.keep
+
+  def paused(project_id, content):
+    # The step has found the agent's file untouched, and goes on to replace
+    # it only once the agent's next command has saved it.
+    if step == "slow" and copies and content == b"new\n1\n2\n":
+      notes, give_up = copies.pop() / "notes.md", time.monotonic() + 40
+      while "mine" not in notes.read_text() and time.monotonic() < give_up:
+        time.sleep(0.05)
+    return keep(project_id, content)
+
+  monkeypatch.setattr(project_versions, "keep", paused)
 
   async def model(scope, receive, send):
     body = b""
@@ -997,7 +1011,8 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
     if n == 1:
       # Someone saves while the agent's first command is on its way.
       seen = (await asyncio.to_thread(client.get, f"/api/projects/{pid}/file?path=notes.md", headers=auth)).json()
-      await asyncio.to_thread(_save, client, auth, pid, "notes.md", "new\n", seen["revision"])
+      await asyncio.to_thread(_save, client, auth, pid, "notes.md", "new\n1\n2\n", seen["revision"])
+      copies.append(agent_workspaces.active(chat.id).folder)
       await asyncio.to_thread(_save, client, auth, pid, "plan.md", "the plan\n")
     output = [{
       "id": f"tool-{n}", "type": "function_call", "status": "completed", "call_id": f"call-{n}",
@@ -1012,7 +1027,7 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
   async def served(scope, receive, send):
     if scope["type"] == "http" and scope["path"].endswith("/notes"):
       steps.append(scope["path"])
-      if fails and len(steps) == 1:
+      if step == "refused" and len(steps) == 1:
         await send({"type": "http.response.start", "status": 503, "headers": []})
         await send({"type": "http.response.body", "body": b"{}"})
         return
@@ -1050,8 +1065,9 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
     for item in asked[-1]["input"] if item.get("type") == "function_call_output"
   }
   told = ["has not confirmed the step after this command" in json.dumps(request["input"]) for request in asked]
-  assert told[1] is fails
-  if fails:
-    assert outputs["call-2"] == ["old"]
-  assert outputs[f"call-{len(commands)}"] == ["new", "the plan"]
+  assert told[1] is bool(between)
+  if between:
+    assert outputs["call-2"] == ["old", "1", "2"]
+  mine = ["mine"] if step == "slow" else []
+  assert outputs[f"call-{len(commands)}"] == ["new", "1", "2", *mine, "the plan"]
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"
