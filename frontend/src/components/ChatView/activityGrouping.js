@@ -140,7 +140,7 @@ export function staysOutsideReplyFold(item) {
 // The step a running reply is on: the tail the stream is still writing
 // (presentAssistantActivity marks it), a tool that has not returned, or the
 // reply's last step while the stream has yet to attach (`reply_tail_held`).
-const isLiveStep = item => !!item?.reply_activity_live || !!item?.reply_tail_held || item?.status === 'running'
+export const isLiveStep = item => !!item?.reply_activity_live || !!item?.reply_tail_held || item?.status === 'running'
 
 export function foldsIntoReplyLine(item, live = false) {
   if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item) || (live && isLiveStep(item))) return false

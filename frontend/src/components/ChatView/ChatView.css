@@ -2432,12 +2432,13 @@
   min-width: 0;
 }
 .chat__reply-fold-part:has(> .chat__tools):not(:first-child),
-.chat__reply-fold-part ~ .chat__tools {
+.chat__reply-fold-part > .chat__tools ~ .chat__tools,
+.chat__reply-fold-part + .chat__tools {
   margin-top: var(--activity-row-gap, 4px);
 }
 .chat__text + .chat__reply-fold-part:has(> .chat__tools),
 .chat__text + .chat__reply-fold-part:not(:has(> :not([hidden]))) + .chat__tools,
-.chat__reply-fold-part ~ .chat__text--assistant {
+.chat__reply-fold-part + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
 .chat__reply-fold-body {

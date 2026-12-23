@@ -48,6 +48,8 @@ const STEPS = [
   { tool: tool('t6', 'Bash', 'grep -rn darkMode src', '', { output_exit_code: 1 }) },
   { tool: tool('t7', 'Bash', 'npm run build', 'built in 2.1s') },
   { thinking: 'Build passed. Check the header at phone width in both themes.', ms: 4000 },
+  // `?check=1`: one more ordinary step after that thought.
+  ...(params.get('check') ? [{ tool: tool('t9', 'Bash', 'npm test', 'ok') }] : []),
   { tool: tool('t8', 'Read', SHOT, 'Viewed image') },
   // `?long=1`: a reply taller than the screen, more checks before the answer.
   ...(params.get('long') ? Array.from({ length: 8 }, (_, i) => [
@@ -58,12 +60,28 @@ const STEPS = [
   { text: FINAL },
 ]
 
-const savedBlocks = () => STEPS.map(step => {
+const plainBlocks = () => STEPS.map(step => {
   if (step.thinking) return { type: 'thinking', content: step.thinking, duration_ms: step.ms }
   if (step.text) return { type: 'text', content: step.text }
   const { id, name, input, output, extra } = step.tool
   return { type: 'tool', tool: name, tool_use_id: id, input, output, status: 'done', ...extra }
 })
+// `?compact=1`: the edits and commands saved as one run, as the server keeps
+// a finished reply; opening it reads its steps.
+const savedRun = () => {
+  const blocks = plainBlocks()
+  const start = blocks.findIndex(block => block.tool_use_id === 't4')
+  return { start, entries: blocks.slice(start, start + 4).map((item, at) => ({ item, idx: start + at })) }
+}
+const savedBlocks = () => {
+  const blocks = plainBlocks()
+  if (!params.get('compact')) return blocks
+  const { start, entries } = savedRun()
+  return [...blocks.slice(0, start), {
+    type: 'activity', activity_id: 'run-saved', message_index: 7, start, end: start + 4,
+    tool_count: 4, entries,
+  }, ...blocks.slice(start + 4)]
+}
 const stepEvents = (step, index) => {
   if (step.thinking) return [{ type: 'thinking', content: step.thinking, segment_id: `th${index}` }]
   if (step.text) return [{ type: 'text', content: step.text, text_item_id: `x${index}` }]
@@ -162,6 +180,7 @@ function serve(path) {
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, running: running() })))
   if (path === `/api/chats/${CHAT}`) return json(detail())
+  if (path === `/api/chats/${CHAT}/activity-detail`) return json({ entries: savedRun().entries })
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
   if (path === `/api/chats/${CHAT}/media-token`) return json({ token: 'media-fixture' })
   // A picture run passes the server's theme for its mode.

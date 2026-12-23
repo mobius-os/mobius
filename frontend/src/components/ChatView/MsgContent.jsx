@@ -17,7 +17,7 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
 import { ReplyFoldContext } from './replyFoldContext.js'
 import ReplyFoldLine from './ReplyFoldLine.jsx'
 import QuestionCard from './QuestionCard.jsx'
@@ -441,7 +441,7 @@ function MsgContentInner({
     // Render a stretch-breaking block by type. Activity entries (tool/thinking)
     // are folded into an ActivityStretch below; this renders only the `single`
     // nodes — text, question, error, and provider context compaction.
-    const renderBlock = (block, i) => {
+    const renderBlock = (block, i, surfaceKey = messageKey) => {
       if (block.type === 'goal_history') {
         return <GoalHistoryCard key={`goal-${block.summary.id}`} summary={block.summary} onInternalNav={onInternalNav} />
       }
@@ -488,7 +488,7 @@ function MsgContentInner({
               generatedFiles={generatedFiles}
               generatedCapturePending={isStreaming}
               live={Boolean(block.reply_activity_live)}
-              surfaceKey={messageKey}
+              surfaceKey={surfaceKey}
               detailRef={block.detail_segments ? null : {
                 message_index: block.message_index,
                 start: block.start,
@@ -845,8 +845,10 @@ function MsgContentInner({
       const parts = []
       const leftOpen = stepsLeftOpen(entriesOf(node), chatId, messageKey)
       if (node.single) {
-        const block = renderBlock(node.single.item, node.single.idx)
-        parts.push(leftOpen.size || !canFold(node.single.item) ? block : foldBody('body', block))
+        const { item, idx } = node.single
+        // Opened inside the line, a saved run is not a row left open outside it.
+        parts.push(leftOpen.size || !canFold(item) ? renderBlock(item, idx)
+          : foldBody('body', renderBlock(item, idx, `${messageKey}:line`)))
       } else {
         let run = []
         let liveRun = []
@@ -862,8 +864,8 @@ function MsgContentInner({
               <div key={assistantBlockKey(liveRun[0].item, liveRun[0].idx)} className="chat__tools">
                 <ActivityStretch entries={liveRun} chatId={chatId} generatedFiles={generatedFiles}
                   generatedCapturePending={isStreaming} surfaceKey={messageKey} onInternalNav={onInternalNav}
-                  live={(isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
-                    || liveRun.some(entry => entry.item.reply_activity_live)} />
+                  live={(!folding && isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
+                    || liveRun.some(entry => isLiveStep(entry.item))} />
               </div>,
             )
           }

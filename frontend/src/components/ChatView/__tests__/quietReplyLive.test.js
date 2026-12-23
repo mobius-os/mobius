@@ -182,6 +182,7 @@ for (const viewport of SIZES) {
     }))
     try {
       await next(page, true)
+      assert.equal(await row.count(), 1, 'the running step shows')
       await header.click()
       await settled(page)
       await header.evaluate(node => { window.openedRow = node; node.focus() })
@@ -223,7 +224,55 @@ test('a step the reader closed again moves into the line like the others', { ski
     await next(page)
     await next(page)
     assert.equal(await row.count(), 0)
+    assert.match((await snapshot(page)).label, /· 9 steps$/, 'and is counted there')
     assert.deepEqual(errors, [])
+  } finally {
+    await page.close()
+  }
+})
+
+test('steps left open read as finished and keep the row gap while later steps run', { skip }, async () => {
+  const { page, errors } = await open(SIZES[0], 'check=1&upto=9')
+  const rows = page.locator('.chat__reply .chat__reply-fold-part > .chat__tools:visible')
+  const header = text => rows.filter({ hasText: text }).last().locator('[aria-expanded]').first()
+  try {
+    await next(page, true)
+    await header(/build/i).click()
+    await next(page)
+    await next(page, true)
+    await header(/Thinking/).click()
+    await next(page)
+    await next(page, true)
+    const thought = header(/Thought for/)
+    assert.equal(await thought.getAttribute('aria-expanded'), 'true', 'the finished thought stays open')
+    assert.doesNotMatch(await thought.getAttribute('aria-label'), /in progress/)
+    const gaps = await rows.evaluateAll(nodes => nodes.slice(1)
+      .map((node, at) => node.getBoundingClientRect().top - nodes[at].getBoundingClientRect().bottom))
+    assert.ok(gaps.length >= 2 && gaps.every(gap => gap >= 3), `every row keeps its gap (${gaps})`)
+    assert.deepEqual(errors, [])
+  } finally {
+    await page.close()
+  }
+})
+
+test('a saved run opened inside the line closes with the line', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: SIZES[0] })
+  const run = page.locator('.chat__reply .chat__activity-header:visible').filter({ hasText: /Edited code/ })
+  try {
+    await page.goto(`${shell.origin}/shell/?chat=quiet&state=done&compact=1`)
+    const line = page.locator(LINE).first()
+    await line.waitFor({ timeout: 60000 })
+    await settled(page)
+    await line.click()
+    await run.click()
+    await settled(page)
+    assert.equal(await run.getAttribute('aria-expanded'), 'true')
+    await line.click()
+    await settled(page)
+    assert.equal(await run.count(), 0, 'it does not come out of the closed line')
+    await line.click()
+    await settled(page)
+    assert.equal(await run.getAttribute('aria-expanded'), 'true', 'and is still open inside it')
   } finally {
     await page.close()
   }
