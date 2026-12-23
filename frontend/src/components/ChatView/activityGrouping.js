@@ -1,5 +1,6 @@
 import {
   bareControlName, effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
+  serviceCallFailed,
 } from './toolActivityLabel.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
@@ -119,10 +120,11 @@ export function foldAppActivityOperations(entries) {
 
 // A FINISHED reply folds everything the agent did into one quiet line above
 // its answer (owner choice, 2026-12-23): progress messages, thinking, reads,
-// edits and commands, harmless failures included. What the owner must see
-// still stands on its own: Memory lookups, pictures, messages to and from
-// other agents, notifications and helper results, plus every card, error and
-// file (those are never agent work). Live work is never folded.
+// edits and commands, failed commands included. What the owner must see still
+// stands on its own: Memory lookups, pictures, messages to and from other
+// agents, notifications, helper results and a failed call to a connected
+// service or app, plus every card, error and file (those are never agent
+// work). Live work is never folded.
 const MESSAGE_CONTROLS = new Set(['send_agent_message', 'read_agent_message', 'memory_search', 'memory_read'])
 
 export function staysOutsideReplyFold(item) {
@@ -130,7 +132,7 @@ export function staysOutsideReplyFold(item) {
   if (item?.type !== 'tool' || isRoutineTool(item)) return false
   const name = effectiveToolName(item)
   return isDistinctiveActivityTool(item) || (name === 'PeerMessage' && !!item.peer_message) || name === 'NotifyControl'
-    || MESSAGE_CONTROLS.has(bareControlName(item.tool))
+    || MESSAGE_CONTROLS.has(bareControlName(item.tool)) || serviceCallFailed(item)
 }
 
 export function foldsIntoReplyLine(item) {

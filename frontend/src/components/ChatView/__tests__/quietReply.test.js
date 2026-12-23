@@ -81,6 +81,13 @@ function render(messages, { isStreaming = false, open = false } = {}) {
 
 const rowsOf = messages => assistantReplyGroups(messages).get(0).rows
 
+const FAILED_SERVICE_CALLS = [
+  tool('g0', 'mcp__mobius_connector_4_gmail__send_message', '{"to":"a@example.com"}', { status: 'failed' }),
+  tool('g2', 'mcp__mobius_connector_4_gmail__send_message', '{"to":"a@example.com"}', { output: '{"isError":true}' }),
+  tool('a1', 'mcp__mobius_control__recipes_save_recipe', '{"name":"Soup"}', { status: 'failed' }),
+  tool('a2', 'mcp__mobius_control__app_tool', '{"tool":"recipes_save_recipe","arguments":{"name":"Soup"}}', { status: 'failed' }),
+]
+
 test('one line for the whole reply, across its rows: progress folds, the answer stays', () => {
   const rows = rowsOf(twoRows())
   const plan = foldFinishedReply(rows)
@@ -99,6 +106,7 @@ test('the owner-facing moments stay out of the line; ordinary work and harmless 
     tool('n1', 'mcp__mobius_control__notify_owner', 'Build finished'),
     tool('s1', 'mcp__mobius_control__send_agent_message', 'note'),
     { type: 'helper_result', id: 'h1', status: 'completed' },
+    ...FAILED_SERVICE_CALLS,
   ]) {
     assert.equal(staysOutsideReplyFold(item), true, JSON.stringify(item).slice(0, 80))
     assert.equal(foldsIntoReplyLine(item), false)
@@ -106,6 +114,8 @@ test('the owner-facing moments stay out of the line; ordinary work and harmless 
   for (const item of [
     tool('b1', 'Bash', 'grep x', { output_exit_code: 1 }),
     tool('e1', 'Edit', 'a.js'),
+    tool('g1', 'mcp__mobius_connector_4_gmail__send_message', '{"to":"a@example.com"}', { output: '{"id":"m1"}' }),
+    tool('u1', 'mcp__mobius_control__update_goal', '{"complete":true}', { status: 'failed' }), // the agent's to retry
     thinking('…', 10),
     tool('p2', 'PeerMessage', ''), // no card to show: it folds with the rest
   ]) assert.equal(foldsIntoReplyLine(item), true, JSON.stringify(item).slice(0, 80))
@@ -155,6 +165,13 @@ test('finished: one closed line, then Memory, the picture and the answer; the re
   }
   assert.ok(html.indexOf('Worked for') < html.indexOf('Searched Memory') && html.indexOf('Searched Memory') < html.indexOf('Viewed an image')
     && html.indexOf('Viewed an image') < html.indexOf(FINAL))
+})
+
+test('a failed call to a service stays on screen, in words, beside the closed line', () => {
+  const html = render(twoRows([FAILED_SERVICE_CALLS[0], text('I could not send it.')]))
+  assert.match(html, /aria-expanded="false" aria-label="Worked for/)
+  assert.match(html, /Gmail: send message failed/)
+  assert.ok(html.indexOf('Gmail: send message failed') < html.indexOf('I could not send it.'))
 })
 
 test('live: nothing folds while the agent works', () => {
