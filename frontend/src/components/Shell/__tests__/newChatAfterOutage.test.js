@@ -197,15 +197,21 @@ test('New chat pressed again on a chat that could not start closes the drawer ov
   })
 ))
 
-test('a New chat that could not start and was left waits for the next New chat', { skip }, () => (
-  onPhone(async page => {
-    const id = await failNewChat(page, 'phone')
+const leave = {
+  'left before the reload': async page => {
     await fromDrawer(page, 'Garden plan')
     await page.waitForSelector(`${painted}[data-chat-id="pin"]`)
     await page.reload()
+  },
+  'replaced by a link': page => page.goto(`${shell.origin}/shell/?chat=pin`),
+}
+for (const [how, go] of Object.entries(leave)) test(`a New chat that could not start waits for the next New chat when ${how}`, { skip }, () => (
+  onPhone(async page => {
+    const id = await failNewChat(page, 'phone')
+    await go(page)
     await page.waitForSelector(`${painted}[data-chat-id="pin"] [data-key="a7"]`, { timeout: 60000 })
     await settled(page)
-    assert.deepEqual(await page.evaluate(() => window.creates), [], 'a reload elsewhere creates nothing')
+    assert.deepEqual(await page.evaluate(() => window.creates), [], 'nothing asks for a chat that is not open')
     await fromDrawer(page, 'New chat')
     await page.locator(`${painted}[data-chat-id="${id}"] .chat__editor-content`).filter({ hasText: TEXT }).waitFor()
     await settled(page)

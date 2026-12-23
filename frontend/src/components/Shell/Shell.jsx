@@ -986,21 +986,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // The tiny focus lease carries mobile activation, never user text.
   //
   // A reload forgets the session but not the intent. An id still allocating or
-  // failed was never created, so while its chat is open its session comes back:
-  // a 404 for it stays "not created yet", and its creation is retried once below
-  // with the same id. Closed or left, it waits for the next New chat as before.
-  // A materialized intent was created; a 404 for it really is deletion.
+  // failed was never created, so its session comes back: a 404 for it stays
+  // "not created yet", and its creation is retried once below, with the same
+  // id, when its chat is open. A materialized intent was created; a 404 for it
+  // really is deletion.
   const [newChatPresentation, setNewChatPresentation] = useState(() => {
     const intent = newChatIntentRef.current
     if (!intent || intent.status === 'materialized') return null
     const ws = workspaceStateRef.current.ws
     const paneKey = `chat:${intent.chatId}`
     const panes = ws.viewMode === 'panes'
-    const pane = panes ? paneModel.paneOf(ws, paneKey) : null
-    const open = panes
-      ? pane != null
-      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === intent.chatId
-    if (!open) return null
     return {
       token: 1,
       chatId: intent.chatId,
@@ -1011,7 +1006,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
       leaseOwner: {},
       viewMode: ws.viewMode,
-      paneId: pane?.id ?? null,
+      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? null) : null,
       paneActiveKey: panes ? paneKey : null,
     }
   })
@@ -4581,15 +4576,22 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
   // A session restored after a reload lost its request with the old page. Ask
-  // once, when delivery is first ready, unless a newer session took over. No
-  // focus: a reload must not summon the keyboard.
+  // once, when delivery is ready and its chat is open; a chat closed or left
+  // waits for the next New chat, which takes the session over. No focus: a
+  // reload must not summon the keyboard.
   useEffect(() => {
     const restored = restoredNewChatRetryRef.current
     if (!deliveryReady || !restored) return
+    // The live workspace, which a link that opened this page may just have moved.
+    const { ws } = workspaceStateRef.current
+    const open = ws.viewMode === 'panes'
+      ? paneModel.paneOf(ws, `chat:${restored.chatId}`) != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === restored.chatId
+    const superseded = newChatPresentationRef.current?.token !== restored.token
+    if (!open && !superseded) return
     restoredNewChatRetryRef.current = null
-    if (newChatPresentationRef.current?.token !== restored.token) return
-    retryDraftFirstNewChat()
-  }, [deliveryReady, retryDraftFirstNewChat])
+    if (!superseded) retryDraftFirstNewChat()
+  }, [deliveryReady, workspace, workspaceStateRef, retryDraftFirstNewChat])
 
   function startUserNewChatPresentation({ forceNew = false } = {}) {
     const ws = workspaceStateRef.current.ws
