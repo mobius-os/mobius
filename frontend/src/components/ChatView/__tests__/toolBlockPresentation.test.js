@@ -128,7 +128,7 @@ test('viewed images expand directly without repeating their path or result card'
 test('cold tool and image detail reveal only after their final layout is ready', () => {
   assert.match(
     toolBlock,
-    /const detailReady = previewReady && imageReady\s*const open = desiredOpen && detailReady/,
+    /const detailReady = previewReady && imageReady && !waitsForEditViewer\s*const open = desiredOpen && detailReady/,
     'user intent is distinct from the one rendered open boundary',
   )
   assert.match(

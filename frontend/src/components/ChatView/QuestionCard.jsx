@@ -43,10 +43,7 @@ import {
 import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
-import KeyRequestDetails from './KeyRequestDetails.jsx'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
-import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
-import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
 
 
 // The server's bound on one answer's files; checked here so the owner hears
@@ -239,6 +236,8 @@ export default function QuestionCard({
   onInternalNav,
   platformAction,
   // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
+  // It also brings what this card draws for it (`details`, `valueField`), so
+  // the key vault's code loads only with a key card.
   keyCard = null,
   submittedOptions,
   attachments,
@@ -778,7 +777,7 @@ export default function QuestionCard({
               ? <div className="qcard__header">{APPROVAL_LABEL}</div>
               : q.header && <div className="qcard__header"><InlineMarkdown text={q.header} /></div>}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
-            {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
+            {keyCard && !answered && keyCard.details}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
@@ -833,11 +832,8 @@ export default function QuestionCard({
             {ownerOnly && selectionLocked && writtenAnswer && (
               <div className="qcard__action-status" role="status">{writtenAnswer}</div>
             )}
-            {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
-              keyCard.unlock
-                ? <KeyUnlockField card={keyCard} disabled={inactive} />
-                : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
-            )}
+            {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW
+              && keyCard.valueField(inactive)}
             {/* A legacy Restart card keeps only a written response to read back. */}
             {(restartAction ? respondedRestartAction : !completedAction)
               && !keyCard && !ownerOnly && (

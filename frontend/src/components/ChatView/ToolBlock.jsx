@@ -34,11 +34,21 @@ import {
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
-import ToolEditPreview from './ToolEditPreview.jsx'
 import OwnerInputActivity from './OwnerInputActivity.jsx'
+import { recordClientError } from '../../lib/errorLog.js'
 import { toolEditPreview } from './toolEditPreview.js'
 
 const EMPTY_GENERATED_FILES = []
+
+// The edit diff viewer (ToolEditPreview.jsx with DiffView and its styles)
+// downloads the first time an edit step is prepared, not with every chat.
+// Once it has arrived every later step draws it at once.
+let loadedToolEditPreview = null
+function loadToolEditPreview() {
+  return import('./ToolEditPreview.jsx').then(module => {
+    loadedToolEditPreview = module.default
+  })
+}
 
 // Render an already-formatted tool result (see toolResultFormat.js) so shell
 // output reads as a terminal (stdout / stderr / exit code) and a structured
@@ -163,10 +173,17 @@ function GenericToolBlock({
   // Historical activities can contain many closed edits. Keep the durable
   // marker cheap and defer parsing until this disclosure is prepared.
   const wantsPreparation = prepareRequested || desiredOpen
-  const editPreview = useMemo(
+  const parsedEditPreview = useMemo(
     () => (wantsPreparation && !failed ? toolEditPreview(t.edit_preview) : null),
     [failed, t.edit_preview, wantsPreparation],
   )
+  // The viewer's code is the edit preview's last layout input: the step opens
+  // once it is here. If it cannot download, the step opens with the plain
+  // Input and Result an unpreviewable edit shows.
+  const [editViewerDownload, setEditViewerDownload] = useState(null)
+  const ToolEditPreview = loadedToolEditPreview
+  const waitsForEditViewer = !!parsedEditPreview && !ToolEditPreview && editViewerDownload !== 'failed'
+  const editPreview = ToolEditPreview ? parsedEditPreview : null
   const stepImage = useMemo(() => ({
     savedImage: t.saved_image,
     files: generatedFiles,
@@ -311,7 +328,7 @@ function GenericToolBlock({
       ? imagePreview.status === 'ready' || imagePreview.status === 'failed'
       : previewReady
   )
-  const detailReady = previewReady && imageReady
+  const detailReady = previewReady && imageReady && !waitsForEditViewer
   const open = desiredOpen && detailReady
   const opening = desiredOpen && !open
   // A successful edit preview already owns the complete disclosure: its file
@@ -348,6 +365,20 @@ function GenericToolBlock({
       : copyState === 'copying'
         ? 'Copying…'
         : copyLabel
+
+  useEffect(() => {
+    if (!waitsForEditViewer) return undefined
+    let cancelled = false
+    loadToolEditPreview().then(() => 'loaded', error => {
+      recordClientError({ where: 'tool-edit-preview', error })
+      return 'failed'
+    }).then(outcome => {
+      if (cancelled) return
+      revealBeforeReady()
+      setEditViewerDownload(outcome)
+    })
+    return () => { cancelled = true }
+  }, [waitsForEditViewer])
 
   useEffect(() => () => {
     clearTimeout(copyTimerRef.current)
