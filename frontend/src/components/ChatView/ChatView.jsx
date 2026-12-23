@@ -36,7 +36,7 @@ import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getAuthSessionCacheKey, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -102,12 +102,14 @@ import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
 import useFileUpload from './useFileUpload.js'
+import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
 import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
 import { uploadStagedFiles } from './chatOutboxTransport.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
+import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
@@ -115,8 +117,6 @@ import useCompactCommands from './hooks/useCompactCommands.js'
 import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
 import { chatCommandRejection, mobiusChatCommand } from './slashCommands.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
-import SideQuestionCard from './SideQuestionCard.jsx'
-import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
@@ -135,6 +135,7 @@ import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalCo
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
 import QueuedMessages from './QueuedMessages.jsx'
+import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
 import MsgContent from './MsgContent.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
@@ -324,6 +325,9 @@ const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
 const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
 const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
 const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
+// Cards above the chat box that only a `/btw` question or a large upload opens.
+const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
+const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -871,6 +875,11 @@ export default function ChatView({
   // Whether a server projection was applied since this view mounted: only
   // then may drafts restored for requests no longer listed be rescued.
   const [ownerProjectionFresh, setOwnerProjectionFresh] = useState(false)
+  // A copy off screen goes stale: once it is hidden, only a projection applied
+  // while it is on screen counts. One applied while hidden (an answer's
+  // response landing there) still updates its list, but returning to view
+  // re-runs the load, whose projection is the one that counts.
+  useLayoutEffect(() => { if (hidden) setOwnerProjectionFresh(false) }, [hidden])
   const ownerProjectionRef = useRef(ownerEnvelope(cached))
   // Shown requests an applied projection closed, kept as trace sources until
   // the record the same commit wrote arrives (closedAwaitingRecord): a
@@ -889,7 +898,7 @@ export default function ChatView({
     const incoming = acceptedOwnerEnvelope(previous, envelope)
     if (!incoming) return false
     ownerProjectionRef.current = incoming
-    setOwnerProjectionFresh(true)
+    if (!hiddenRef.current) setOwnerProjectionFresh(true)
     setOwnerClosedAwaitingRecord(kept => closedAwaitingRecord(kept, previous, incoming))
     if (!incoming.hidden && (previous?.requests || []).some(old => !incoming.requests.some(now => now.id === old.id))) {
       setOwnerClosedSerial(value => value + 1)
@@ -980,6 +989,8 @@ export default function ChatView({
   const canReadUsage = !embedded || Boolean(embedOperations?.includes('chat:usage'))
   const canCondense = !embedded || Boolean(embedOperations?.includes('chat:lifecycle'))
   const changesReturnFocusRef = useRef(null)
+  // The steered message that last left the queue tray.
+  const [traySteerCid, setTraySteerCid] = useState(null)
   const [visibleMessageMetaKey, setVisibleMessageMetaKey] = useState(null)
   const messageMetaTimerRef = useRef(null)
   // Build-milestone rail: phases accumulated from chat-scoped `build_phase`
@@ -1327,6 +1338,8 @@ export default function ChatView({
   onOwnerActivityRef.current = onOwnerActivity
   const onFirstMessageRef = useRef(onFirstMessage)
   onFirstMessageRef.current = onFirstMessage
+  // Accepted by the server, or kept on this device to be sent later: either way
+  // this is no longer an untouched new chat.
   const acknowledgeFirstMessageAccepted = useCallback(() => {
     if (hadMessagesRef.current) return false
     hadMessagesRef.current = true
@@ -3939,6 +3952,14 @@ export default function ChatView({
     bridgeHook.markBridged()
   }
 
+  // Sent images keep their composer previews, keyed by message cid, so the
+  // transcript draws them at once instead of an empty tile until the media
+  // token and the uploaded bytes arrive. One handoff per chat and sign-in.
+  const previewAuthority = getAuthSessionCacheKey()
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh handoff per chat and sign-in.
+  const sentAttachmentPreviews = useMemo(() => createSentAttachmentPreviews(), [chatId, previewAuthority])
+  useEffect(() => sentAttachmentPreviews.clear, [sentAttachmentPreviews])
+
   const stagedSendRef = useRef(false)
   const doSend = useCallback(async (text, opts = {}) => {
     if (isProviderSwitchBlocking(chatId)) return false
@@ -4040,7 +4061,7 @@ export default function ChatView({
       clearFiles({ revoke: false })
     }
     function releaseComposerFilesAfterAccepted() {
-      if (usesComposerFiles) releaseFiles(composerFileSnapshot)
+      if (usesComposerFiles) releaseFiles(sentAttachmentPreviews.accept(cid, composerFileSnapshot))
     }
     function clearComposerFailedAttempt() {
       if (fromComposer) clearFailedAttempt()
@@ -4048,7 +4069,10 @@ export default function ChatView({
     function restoreComposerAfterFailedSend() {
       if (!fromComposer) return
       restoreComposerText(text, { preserveFailedAttempt: true })
-      if (usesComposerFiles) restoreFiles(composerFileSnapshot)
+      if (usesComposerFiles) {
+        sentAttachmentPreviews.reject(cid)
+        restoreFiles(composerFileSnapshot)
+      }
     }
     function clearComposerForSend() {
       if (!fromComposer) return
@@ -4100,6 +4124,14 @@ export default function ChatView({
         draftIdentity,
         mintCid: mintSendCid,
       })
+
+    // Lend the uploaded images' previews to the sent message. A deferred batch
+    // still belongs to the draft until the outbox takes its bytes, and later
+    // uploads can rename its files, so it uses the persisted path instead.
+    if (fromComposer && usesComposerFiles && !stagesFiles && !chatIdStaleRef.current
+        && getAuthSessionCacheKey() === previewAuthority) {
+      sentAttachmentPreviews.stage(cid, composerFileSnapshot)
+    }
 
     // ACTIVE-TURN PATH: every send gets one optimistic pending row immediately.
     // Ordinary sends present it in the queue; a direct steer reserves it in the
@@ -4160,6 +4192,7 @@ export default function ChatView({
             if (inputValueRef.current === boxAtSubmit) setComposerInput('')
             forgetFiles(new Set(composerFileSnapshot.map(chip => chip.id)))
           }
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(cid)
           if (result.status === 'locally_settled') void fetchMessages({ force: true, authoritative: true })
           if (!stagesFiles) releaseComposerFilesAfterAccepted()
@@ -4312,6 +4345,7 @@ export default function ChatView({
         // protects the original POST race; it must be cleared once that POST
         // has failed so an authoritative hydrate can reconcile the cid.
         if (keepQueued) {
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(queuedMsg.cid)
           releaseComposerFilesAfterAccepted()
           clearComposerFailedAttempt()
@@ -4415,6 +4449,7 @@ export default function ChatView({
       if (result?.status === 'locally_queued' || result?.status === 'locally_settled') {
         // Readiness can change while a pending settings write settles. That
         // deferred receipt is not permission to keep an optimistic run alive.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(message => !(message.role === 'user' && cidOf(message) === cid && message.optimistic)))
         if (result.status === 'locally_queued') {
           pendingQueue.add({ ...userMsg, optimistic: false, queued: true, localOnly: true }, { inFlight: false })
@@ -4526,6 +4561,7 @@ export default function ChatView({
         // The optimistic transcript row becomes the durable-outbox tray row.
         // Keep its cid so the drain's confirmed server row reconciles rather
         // than rendering a second owner message.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(
           message => !(message?.role === 'user' && cidOf(message) === cid && message.optimistic),
         ))
@@ -4593,6 +4629,8 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    sentAttachmentPreviews,
+    previewAuthority,
     forgetFiles,
     inputValueRef,
     acknowledgeFirstMessageAccepted,
@@ -5792,6 +5830,7 @@ export default function ChatView({
       // provider cut is deferred.
       landSentMessage(steerCid, { intent: explicitSteerIntent })
       pendingQueue.reserveForSteer(consumePendingCids)
+      setTraySteerCid(steerCid)
       const result = await streamSend(content, attachments, {
         forceSteer: true,
         consumePendingCids,
@@ -7056,6 +7095,12 @@ export default function ChatView({
   const reservedSteerMessage = combineOwnerMessagesForDisplay(
     pendingQueue.steerReservedMessages,
   )
+  // A reader who is not at the tail keeps their place when they steer, so the
+  // message's own row can be out of view, or scroll away while it waits.
+  const [steerNoteEl, steerNoteRef] = useNudgeTargetRef()
+  const steerNoteOffscreen = useOffscreenNudge(
+    scrollRef, reservedSteerMessage != null, steerNoteEl, footRef,
+  )
 
   // A DB refresh may commit the steer before its cut reaches this socket.
   // Keep the identity-owned active row in its transcript slot through that
@@ -7157,6 +7202,7 @@ export default function ChatView({
       requests={ownerRequestsNow}
       authoritative={ownerProjectionFresh}
       hidden={ownerRequestsHidden}
+      offscreen={hidden}
       placementHidden={ownerPlacement.detached}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={pressOwnerRestart}
@@ -7226,7 +7272,11 @@ export default function ChatView({
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
-  const jumpToLatestVisible = hasUnloadedNewer || jumpToLatestShown({
+  const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
+    scrollRef, footRef, isTouchPrimary() && (ownerRequestsNow.length > 0 || hasPendingQuestion),
+    ownerRequestsNow.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+  )
+  const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
     // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
     // reader escape. Its keyboard-close reachability floor can temporarily
     // extend the physical tail before the viewport grows, so suppress the
@@ -7236,7 +7286,7 @@ export default function ChatView({
     questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
     blockNudgeShown,
     resumeNudgeShown,
-  })
+  }))
   const offscreenControlsVisible = questionNudgeShown
     || ownerRequestNudgeShown
     || blockNudgeShown
@@ -7574,6 +7624,10 @@ export default function ChatView({
                   chatId={chatId}
                   messageKey={dataKey}
                 />
+                <SteerSendingNote
+                  noteRef={steerNoteRef}
+                  concealed={visibleMessageMetaKey === dataKey}
+                />
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
                   copyText={copyText}
@@ -7731,6 +7785,13 @@ export default function ChatView({
           error={connectionError}
           onRetry={retry}
         />
+        {reservedSteerMessage && steerNoteOffscreen && (
+          <SteerSendingRow
+            key={cidOf(reservedSteerMessage)}
+            message={reservedSteerMessage}
+            fromQueue={cidOf(reservedSteerMessage) === traySteerCid}
+          />
+        )}
         <QueuedMessages
             items={pendingQueue.visiblePendingMessages}
             onCancel={cid => {
@@ -7761,18 +7822,26 @@ export default function ChatView({
           onStartOver={() => runCompactCommand('', null)}
           onStop={stopCompactCommand}
         />
-        <SideQuestionCard
-          sideQuestion={sideQuestions.sideQuestion}
-          onAdd={sideQuestions.add}
-          onClose={sideQuestions.close}
-          onRetry={sideQuestions.retry}
-        />
-        <SharedFolderUploadPrompt
-          pending={uploadGate.pending}
-          onUploadAnyway={uploadGate.uploadAnyway}
-          onCancel={uploadGate.cancel}
-          onShared={uploadGate.folderShared}
-        />
+        {sideQuestions.sideQuestion && (
+          <LazySurface label="side-question-card" onDismiss={sideQuestions.close}>
+            <SideQuestionCard
+              sideQuestion={sideQuestions.sideQuestion}
+              onAdd={sideQuestions.add}
+              onClose={sideQuestions.close}
+              onRetry={sideQuestions.retry}
+            />
+          </LazySurface>
+        )}
+        {uploadGate.pending && (
+          <LazySurface label="shared-folder-upload-prompt" onDismiss={uploadGate.cancel}>
+            <SharedFolderUploadPrompt
+              pending={uploadGate.pending}
+              onUploadAnyway={uploadGate.uploadAnyway}
+              onCancel={uploadGate.cancel}
+              onShared={uploadGate.folderShared}
+            />
+          </LazySurface>
+        )}
         {readOnly && (
           <section className="chat__waits" aria-label="Read-only chat">
             <div className="chat__wait-card chat__archived-card">
@@ -7904,6 +7973,8 @@ export default function ChatView({
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-      onInternalNav={internalNav}>{pane}</HelperPanelHost>
+      onInternalNav={internalNav}>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+    </HelperPanelHost>
   </PaneHostProvider>
 }

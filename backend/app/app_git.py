@@ -534,13 +534,12 @@ _OBJECT_QUARANTINE: ContextVar[tuple[str, str, str] | None] = ContextVar(
 
 
 @contextmanager
-def quarantined_objects(source_dir: str | Path) -> Iterator[Path]:
+def quarantined_objects(source_dir: str | Path) -> Iterator[None]:
   """Let a read-only caller run planners that write trees and commits.
 
   Git calls on ``source_dir`` inside the block still read every object of the
   repository, but the objects they create go to a temporary store deleted on
   exit, so nothing is added to the repository. Refs must not move inside it.
-  It yields that store, for another writer to add objects the planners read.
   """
   repo = Path(source_dir).resolve()
   common = _run(repo, "rev-parse", "--git-common-dir").stdout.strip()
@@ -548,7 +547,7 @@ def quarantined_objects(source_dir: str | Path) -> Iterator[Path]:
   with tempfile.TemporaryDirectory(prefix="mobius-quarantine-") as tmp:
     token = _OBJECT_QUARANTINE.set((str(repo), tmp, str(objects)))
     try:
-      yield Path(tmp)
+      yield
     finally:
       _OBJECT_QUARANTINE.reset(token)
 

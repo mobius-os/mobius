@@ -575,11 +575,6 @@ class WorkingTreeSnapshot:
   # snapshot leaves them out and names them, rather than failing.
   left_out: tuple[str, ...] = ()
 
-  @property
-  def index(self) -> Path:
-    """The private index the tree was written from; it is removed on exit."""
-    return Path(self.env["GIT_INDEX_FILE"])
-
   def inventory(self, left: str) -> dict[str, Any]:
     """``left`` against the snapshot, in ``_diff_inventory``'s bounded shape."""
     return _diff_inventory(self.repo, left, self.tree, env=self.env)[0]
@@ -592,9 +587,7 @@ class WorkingTreeSnapshot:
 
 
 @contextmanager
-def working_tree_snapshot(
-  repo: Path, *, objects_into: Path | None = None,
-) -> Iterator[WorkingTreeSnapshot | None]:
+def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
   """Freeze the working tree, staged, unstaged and untracked files included, as
   one Git tree, or None when Git cannot read it.
 
@@ -612,10 +605,6 @@ def working_tree_snapshot(
   index ("racily clean"); a copy stamped later would hide a same-size rewrite
   made in the index's tick, and the tree would name bytes no longer on disk.
 
-  ``objects_into`` keeps the new objects in that store instead (the
-  repository's own, or an ``app_git.quarantined_objects`` store), for a
-  caller that goes on to use the tree.
-
   A nested checkout with no commit yet cannot be staged; it is left out and
   named in ``left_out`` so the rest of the tree is still read.
   """
@@ -626,16 +615,16 @@ def working_tree_snapshot(
     return
   index, objects = (repo / path for path in paths)
   with tempfile.TemporaryDirectory(prefix="mobius-tree-") as scratch:
+    store = Path(scratch, "objects")
+    store.mkdir()
     private_index = Path(scratch, "index")
     if index.is_file():
       shutil.copy2(index, private_index)
-    env = {"GIT_INDEX_FILE": str(private_index)}
-    if objects_into is None:
-      objects_into = Path(scratch, "objects")
-      objects_into.mkdir()
-    if objects_into.resolve() != objects.resolve():
-      env["GIT_OBJECT_DIRECTORY"] = str(objects_into)
-      env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects.resolve())
+    env = {
+      "GIT_INDEX_FILE": str(private_index),
+      "GIT_OBJECT_DIRECTORY": str(store),
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects.resolve()),
+    }
     private = ("-c", "core.splitIndex=false", "-c", "core.fsmonitor=false")
     left_out: tuple[str, ...] = ()
     staged = _git(repo, *private, "add", "--all", "--", ".", env=env)

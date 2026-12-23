@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 2
+CONTRACT_REVISION = 3
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -394,6 +394,27 @@ TOOL_DEFINITIONS = {
             "Several options may be picked together, plus typed text. Otherwise, "
             "and on an approval, the owner sends one option or typed text, never both."
           ),
+        },
+        "links": {
+          "type": "array", "maxItems": 4,
+          "description": (
+            "Pages the owner should be able to open before deciding "
+            "(question and approval requests): the document, issue, deploy "
+            "or app page it is about. A pull request named in full in the "
+            "prompt (owner/repo#123) or the work_key "
+            "(github:owner/repo:pr:123:…) is linked for you."
+          ),
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {"type": "string", "minLength": 1, "maxLength": 80},
+              "url": {
+                "type": "string", "maxLength": 500,
+                "description": "A full https:// address or a /shell/ page.",
+              },
+            },
+            "required": ["label", "url"], "additionalProperties": False,
+          },
         },
         "blocks": {
           "type": "object",
@@ -1103,4 +1124,5 @@ def replacement_call(name: str, arguments: dict | None = None) -> dict | None:
 REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
+  3: "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
 }

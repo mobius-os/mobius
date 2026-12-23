@@ -820,7 +820,7 @@ function MsgContentInner({
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
         <AnswerCause msg={msg} onInternalNav={onInternalNav} />
-        {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
+        {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
           if (node.group) {
@@ -873,7 +873,7 @@ function MsgContentInner({
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
       <AnswerCause msg={msg} onInternalNav={onInternalNav} />
-      {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
+      {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
       {text ? (
         <div
           className={`chat__text chat__text--${msg.role}`}

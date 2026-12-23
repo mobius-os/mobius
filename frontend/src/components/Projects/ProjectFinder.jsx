@@ -8,14 +8,15 @@ import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import GitCommitHorizontal from 'lucide-react/dist/esm/icons/git-commit-horizontal.mjs'
+import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
+import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
-import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -23,11 +24,13 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { beginSave, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
+import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
+import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
 import { projectQueries } from '../../hooks/queries.js'
@@ -60,7 +63,8 @@ import {
   PROJECT_CHANGES_ACTIVE_MS,
   nextProjectChangesDelay,
 } from '../../lib/projectChangeCadence.js'
-import ProjectPdfPreview from './ProjectPdfPreview.jsx'
+import ProjectPdfPreview, { PdfPages, usePdfView } from './ProjectPdfPreview.jsx'
+import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
@@ -133,7 +137,8 @@ export default function ProjectFinder({
   // Inside a project (ProjectWorkspace) the open file is the project's tab in
   // front: `file` is its path (null while another tab is in front),
   // `onOpenFile(path)` opens or shows a file's tab, `openFiles` lists the file
-  // tabs, and the explorer draws into the project's sidebar (`explorerNode`).
+  // tabs, and the explorer draws into the project's sidebar (`explorerNode`,
+  // with Add, or the totals of Changes, in its title row: `explorerAsideNode`).
   // Moves, deletes and unsaved edits are reported so the tabs follow them.
   // Without `onOpenFile` the Finder is a page of its own: the tree beside the
   // one file it shows (a shared project, an app's source).
@@ -141,16 +146,20 @@ export default function ProjectFinder({
   onOpenFile = null,
   openFiles = null,
   explorerNode = null,
+  explorerAsideNode = null,
   onFilesMoved,
   onFilesRemoved,
   onUnsavedChange,
+  // Set to a function that lets go of a file's unsaved typing, for a tab
+  // closed without saving.
+  discardTypingRef = null,
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
-  // Opens the project's finder (file names and text inside files).
-  onSearch = null,
 }) {
   const inProject = !!onOpenFile
+  // The bar's place for a PDF's page buttons.
+  const pdfView = usePdfView()
   const queryClient = useQueryClient()
   const source = useMemo(() => fileSource || ({
     id: String(projectId),
@@ -201,6 +210,20 @@ export default function ProjectFinder({
   // (lib/heldTyping.js): typing here on top of it is not saved until it is.
   const heldRef = useRef(null)
   heldRef.current ??= heldTyping()
+  // This stay in the source: this browser's copies of typing not saved yet
+  // (lib/typingCopies.js), and `leaving`, the files whose editor closed on
+  // co-edited typing not yet confirmed, which its session sends for a moment
+  // longer: path -> { draft, stop }.
+  const stay = useMemo(() => ({ copies: typingCopies(source.id), leaving: new Map(), open: true }), [source.id])
+  const { copies } = stay
+  // That typing is shown or saved here again: it goes on from here alone.
+  const endLeaving = useCallback(path => {
+    for (const [left, { stop }] of [...stay.leaving]) {
+      if (!isAtOrUnder(left, path)) continue
+      stay.leaving.delete(left)
+      stop()
+    }
+  }, [stay])
   // The file that was shown, for keeping its edit when another takes its place.
   const shownRef = useRef(null)
   // A shown file whose edit is already kept elsewhere (a saved copy).
@@ -246,8 +269,11 @@ export default function ProjectFinder({
   useEffect(() => {
     if (openFilesKey == null) return
     const open = new Set(openFilesKey ? openFilesKey.split('\n') : [])
+    for (const path of Object.keys(draftsRef.current)) {
+      if (!open.has(path) && !stay.leaving.has(path)) copies.release(path)
+    }
     dropDrafts(path => !open.has(path))
-  }, [dropDrafts, openFilesKey])
+  }, [copies, dropDrafts, openFilesKey, stay])
 
   // A moved file or folder takes its open file and kept edits along.
   const followMove = useCallback((from, to) => {
@@ -259,21 +285,38 @@ export default function ProjectFinder({
         ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision } }
         : {}),
     }))
+    if (live?.dirty && isAtOrUnder(live.selected, from)) settledRef.current = live.selected
     heldRef.current.moved(from, to)
+    endLeaving(from)
+    copies.moved(from, to)
     if (inProject) onFilesMoved?.(from, to)
     else setOwnSelected(current => (current ? movedPath(current, from, to) : current))
-  }, [inProject, onFilesMoved, setDrafts])
+  }, [copies, endLeaving, inProject, onFilesMoved, setDrafts])
 
   const followMoveRef = useRef(followMove)
   followMoveRef.current = followMove
 
+  // The person lets go of a file's typing, or of all in a folder.
+  const discardTyping = useCallback(path => {
+    dropDrafts(draft => isAtOrUnder(draft, path))
+    endLeaving(path)
+    copies.drop(path)
+    const shown = liveFileRef.current?.selected
+    if (shown && isAtOrUnder(shown, path)) settledRef.current = shown
+  }, [copies, dropDrafts, endLeaving])
+  useEffect(() => {
+    if (!discardTypingRef) return undefined
+    discardTypingRef.current = discardTyping
+    return () => { discardTypingRef.current = null }
+  }, [discardTyping, discardTypingRef])
+
   // A deleted file or folder closes what was open inside it.
   const forgetRemoved = useCallback(path => {
-    dropDrafts(draft => isAtOrUnder(draft, path))
+    discardTyping(path)
     heldRef.current.removed(path)
     if (inProject) onFilesRemoved?.(path)
     else setOwnSelected(current => (current && isAtOrUnder(current, path) ? null : current))
-  }, [dropDrafts, inProject, onFilesRemoved])
+  }, [discardTyping, inProject, onFilesRemoved])
 
   // Leaving the file on a page of its own also leaves its history entry.
   useEffect(() => {
@@ -393,9 +436,13 @@ export default function ProjectFinder({
   // goes once another file opens or a new name is typed.
   const [existsError, setExistsError] = useState('')
   useEffect(() => { setExistsError('') }, [selected])
-  const dirty = fileKind === 'text' && editing && content !== baseline
+  // Until a newly shown file has loaded, the text here is the last one's.
+  const loadedFileRef = useRef(null)
+  const loaded = !!selected && loadedFileRef.current === selected
+  const dirty = fileKind === 'text' && loaded && content !== baseline
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
-  const savingRef = useRef(false)
+  // The save of the shown file under way: { path, text }.
+  const savingRef = useRef(null)
   const afterSaveTimer = useRef(null)
   // The text whose save just failed: autosave waits for more typing (or
   // Done) instead of retrying the same failure.
@@ -406,7 +453,8 @@ export default function ProjectFinder({
   // until that typing is in the file. Otherwise this editor's save was
   // refused; it stays until a save lands.
   const [notSaved, setNotSaved] = useState(null)
-  useEffect(() => { setNotSaved(null) }, [selected])
+  // Both are about the file shown, not the next one while it loads.
+  useEffect(() => { setNotSaved(null); setRemoteChange(null) }, [selected])
 
   // Per file with unsaved typing that replaced someone else's lines when it
   // took their edit in: the revision (and text) that typing started from.
@@ -416,28 +464,47 @@ export default function ProjectFinder({
   // cleanly continues from the newer version instead. Cleared once saved.
   const typedFromRef = useRef({})
   const noteTypedFrom = useCallback((path, typedRevision, text) => {
-    if (path && typedRevision && !typedFromRef.current[path]) typedFromRef.current[path] = { revision: typedRevision, text }
+    if (path && !typedFromRef.current[path]) typedFromRef.current[path] = { revision: typedRevision, text }
   }, [])
 
   // Write typed text into the file, combined with anything that reached it
   // meanwhile (lib/projectTextSave.js). Resolves to { saved, revision }.
-  const persistText = useCallback(async (path, text, base, baseRevision) => {
-    heldRef.current.check(path)
-    const typedFrom = typedFromRef.current[path] || (baseRevision ? { revision: baseRevision, text: base } : null)
-    const result = await saveTypedText(source, { path, text, base, baseRevision, typedFrom })
-    if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
-    return result
-  }, [source])
+  const persistText = useCallback((path, text, base, baseRevision) => {
+    const save = async () => {
+      heldRef.current.check(path)
+      endLeaving(path)
+      const overtaken = beginSave(source, path)
+      // Text a co-editing session handed back comes without its revision.
+      const revision = baseRevision || await textRevision(base)
+      const noted = typedFromRef.current[path]
+      const typedFrom = noted ? { text: noted.text, revision: noted.revision || await textRevision(noted.text) } : { revision, text: base }
+      const result = await saveTypedText(source, { path, text, base, baseRevision: revision, typedFrom, overtaken })
+      if (noted && typedFromRef.current[path] === noted) delete typedFromRef.current[path]
+      return result
+    }
+    const work = save()
+    copies.saving(path, text, work)
+    return work
+  }, [copies, endLeaving, source])
 
   // A file left with typing not yet saved keeps it as a draft (shown again on
   // return) and saves it in the background like any other typing. The saved
   // change then shows in the changes list (and, for an app, as unpublished).
+  const outputChangedRef = useRef(null)
   const saveDraftInBackground = useCallback((path, draft) => {
+    copies.note(path, draft.content)
+    copies.flush()
     void persistText(path, draft.content, draft.baseline, draft.revision).then(() => {
       if (draftsRef.current[path] === draft) dropDrafts(candidate => candidate === path)
       void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
-    }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
-  }, [dropDrafts, persistText, queryClient, source])
+      void outputChangedRef.current(path, { typing: true })
+    }).catch(cause => {
+      // Kept as a draft; showing the file again saves it again. One that can
+      // not be shown again (its tab closed, its name gone) has its copy offered.
+      if (cause?.code === 'file_moved' && !openFilesRef.current) dropDrafts(candidate => candidate === path)
+      if (!draftsRef.current[path] && liveFileRef.current?.selected !== path) copies.release(path)
+    })
+  }, [copies, dropDrafts, persistText, queryClient, source])
 
   // Co-editing (lib/liveDocument.js): while the open file's session is up,
   // everyone's typing meets in one text on the server, which keeps it; the
@@ -451,8 +518,11 @@ export default function ProjectFinder({
   const [peers, setPeers] = useState([])
   const editorChanged = useCallback(text => {
     setContent(text)
+    // The page or the file can go before this renders.
+    copies.note(shownRef.current.selected, text)
     if (liveUpRef.current && liveUpRef.current === liveFileRef.current?.selected) setBaseline(text)
-  }, [])
+    else shownRef.current = { ...shownRef.current, content: text, dirty: text !== shownRef.current.baseline }
+  }, [copies])
   // Co-editing ended. Typing it could not get confirmed goes the ordinary
   // way, which combines it with the file line by line (typing the server did
   // accept is already in the file, so it combines as the same change). With
@@ -462,28 +532,62 @@ export default function ProjectFinder({
   // base) and this editor's typing on top stays unsaved until that is in
   // the file. A clash on joining means the session held nothing (it says
   // so before its text).
-  const liveEnded = useCallback(async (path, handoff) => {
-    if (liveUpRef.current === path) liveUpRef.current = null
+  const liveEnded = useCallback((path, handoff) => {
+    if (handoff.mounted && liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
     if (handoff.reason === 'conflict') heldRef.current.release(path)
     if (handoff.reason === 'held') {
       heldRef.current.hold(path, handoff.message)
       setNotSaved({ path, message: handoff.message, held: true })
     }
-    if (handoff.mounted) setLivePending(false)
     // The base is only what this editor's typing merges with; whether the
     // session still holds its typing is the session's to say (heldTyping.js).
-    const baseRevision = await textRevision(handoff.base)
-    if (handoff.base === handoff.text && !handoff.mounted) return
-    if (handoff.mounted && liveFileRef.current?.selected === path) {
-      setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
+    if (handoff.mounted) {
+      setLivePending(false)
+      if (liveFileRef.current?.selected !== path) return
+      setContent(handoff.text); setBaseline(handoff.base); setRevision(null)
       return
     }
-    if (!handoff.pending) return
-    const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
-    setDrafts(current => ({ ...current, [path]: draft }))
-    saveDraftInBackground(path, draft)
-  }, [saveDraftInBackground, setDrafts])
+    // Its editor closed first (liveLeft). Typing that went on from here
+    // meanwhile is no longer this session's.
+    const leaving = stay.leaving.get(path)
+    if (!leaving) return
+    stay.leaving.delete(path)
+    const { draft } = leaving
+    if (stay.open && liveFileRef.current?.selected === path) {
+      setContent(current => mergeText(draft.content, current, handoff.text).text)
+      setBaseline(handoff.pending ? handoff.base : handoff.text); setRevision(null)
+    } else if (handoff.pending) {
+      const unsent = { content: handoff.text, baseline: handoff.base, revision: null }
+      if (draftsRef.current[path] === draft) setDrafts(current => ({ ...current, [path]: unsent }))
+      saveDraftInBackground(path, unsent)
+    } else {
+      if (draftsRef.current[path] === draft) dropDrafts(candidate => candidate === path)
+      copies.drop(path, draft.content)
+    }
+    if (!stay.open && !stay.leaving.size) copies.close()
+  }, [copies, dropDrafts, saveDraftInBackground, setDrafts, stay])
+  // The co-editing editor of a file closed, on another file, another view of
+  // this one, or with the project. Its session sends what is not confirmed
+  // for a moment longer (liveEnded says how that went); until then that is
+  // unsaved typing like any other.
+  const liveLeft = useCallback((path, left) => {
+    const joined = liveUpRef.current === path
+    if (joined) liveUpRef.current = null
+    setLivePending(false)
+    setPeers([])
+    // Typing from before the session answered is this editor's own, and
+    // typing the person let go of is no one's.
+    if (!joined || settledRef.current === path) { left.stop(); return }
+    if (!left.pending) { copies.drop(path); return }
+    const draft = { content: left.text, baseline: left.base, revision: null }
+    stay.leaving.set(path, { draft, stop: left.stop })
+    copies.note(path, left.text)
+    copies.flush()
+    if (stay.open && liveFileRef.current?.selected === path) {
+      setBaseline(left.base); setRevision(null)
+    } else if (stay.open) setDrafts(current => ({ ...current, [path]: draft }))
+  }, [copies, setDrafts, stay])
   const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
     ? {
         url: source.documentUrl,
@@ -493,6 +597,7 @@ export default function ProjectFinder({
         opened: baseline,
         onUp: text => {
           liveUpRef.current = selected
+          beginSave(source, selected)
           heldRef.current.release(selected)
           if (liveFileRef.current?.selected !== selected) return
           setContent(text); setBaseline(text); setRemoteChange(null); setNotSaved(null)
@@ -502,19 +607,30 @@ export default function ProjectFinder({
           if (liveFileRef.current?.selected !== selected) return
           setPeers([...new Map(list.map(peer => [peer.actor, peer])).values()])
         },
-        onDetach: () => {
-          if (liveUpRef.current === selected) liveUpRef.current = null
-          setLivePending(false)
-          setPeers([])
-        },
-        onEnd: handoff => { void liveEnded(selected, handoff) },
+        onDetach: left => liveLeft(selected, left),
+        onEnd: handoff => liveEnded(selected, handoff),
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
+  // The copy of the shown file's typing follows it; typed back to what is
+  // saved, there is nothing to keep.
+  useEffect(() => {
+    if (!loaded) return
+    if (dirty || unconfirmed) copies.note(selected, content)
+    else copies.drop(selected)
+  }, [content, copies, dirty, loaded, selected, unconfirmed])
+  // Closing or reloading the page asks first while something is not saved.
+  const holdsTyping = dirty || unconfirmed || draftPaths.size > 0
+  useEffect(() => {
+    if (!holdsTyping) return undefined
+    const ask = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', ask)
+    return () => window.removeEventListener('beforeunload', ask)
+  }, [holdsTyping])
+
   const pendingEditRef = useRef(null)
-  const loadedFileRef = useRef(null)
 
   // An artifact request enters the editor in a kept tab; a draft in the shown
   // tab stays with its own tab.
@@ -631,11 +747,16 @@ export default function ProjectFinder({
     const previous = shownRef.current
     const settled = settledRef.current
     settledRef.current = null
-    if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
-      && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
-      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision }
-      setDrafts(current => ({ ...current, [previous.selected]: draft }))
-      saveDraftInBackground(previous.selected, draft)
+    // The same file through a changed source (the person's role): typing in
+    // it stays.
+    const again = previous?.selected === selected && previous.sourceId === source.id
+    if (again && previous.dirty) return undefined
+    if (previous?.selected && previous.selected !== selected && previous.dirty) {
+      if (previous.selected !== settled && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
+        const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision }
+        setDrafts(current => ({ ...current, [previous.selected]: draft }))
+        saveDraftInBackground(previous.selected, draft)
+      } else copies.release(previous.selected)
     }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
@@ -646,8 +767,9 @@ export default function ProjectFinder({
       loadedFileRef.current = null
       return undefined
     }
-    const draft = draftsRef.current[selected]
+    const draft = draftsRef.current[selected] || stay.leaving.get(selected)?.draft
     if (draft) {
+      endLeaving(selected)
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
       setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
@@ -660,7 +782,7 @@ export default function ProjectFinder({
     }
     const controller = new AbortController()
     let active = true
-    loadedFileRef.current = null
+    if (!again) loadedFileRef.current = null
     setFileError('')
     setEditing(false)
     const spinner = setTimeout(() => { if (active) setFileLoading(true) }, SLOW_SCAN_DELAY_MS)
@@ -676,7 +798,7 @@ export default function ProjectFinder({
         const type = res.headers.get('content-type') || ''
         if (type.includes('application/json')) {
           const data = await jsonOrThrow(res, 'File open failed:')
-          if (!active) return
+          if (!active || (again && liveFileRef.current.dirty)) return
           setContent(data.content); setBaseline(data.content); setFileKind('text')
           loadedFileRef.current = selected
           if (pendingEditRef.current === selected) {
@@ -715,10 +837,22 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground])
+  }, [source, selected, replaceObjectUrl, readOnly, copies, dropDrafts, endLeaving, setDrafts, saveDraftInBackground, stay])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
-  useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
+  useEffect(() => { shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision, readOnly, save: saveDraftInBackground } })
+  // Leaving the project saves at once what was still waiting for a pause.
+  useEffect(() => {
+    stay.open = true
+    return () => {
+      stay.open = false
+      const { selected: path, dirty: typed, readOnly: locked, save, content: text, baseline: base, revision: from } = shownRef.current
+      const underWay = savingRef.current?.path === path && savingRef.current.text === text
+      if (typed && !locked && !underWay && settledRef.current !== path) save(path, { content: text, baseline: base, revision: from })
+      // The file's own editor closes after this (liveLeft).
+      queueMicrotask(() => { if (!stay.open && !stay.leaving.size) stay.copies.close() })
+    }
+  }, [stay])
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
@@ -781,6 +915,7 @@ export default function ProjectFinder({
       setContent(data.content)
       setBaseline(data.content)
       setFileKind('text')
+      loadedFileRef.current = selectedAtStart
       setRevision(nextRevision)
       setRemoteChange(null)
       setPdfData(null)
@@ -794,9 +929,18 @@ export default function ProjectFinder({
     const blob = await res.blob()
     if (liveFileRef.current?.selected !== selectedAtStart) return
     const isPdf = blob.type === 'application/pdf' || selectedAtStart.toLowerCase().endsWith('.pdf')
+    const pdf = isPdf ? new Uint8Array(await blob.arrayBuffer()) : null
+    if (liveFileRef.current?.selected !== selectedAtStart) return
+    if (liveFileRef.current.dirty || copies.text(selectedAtStart) !== undefined) {
+      // An image or a PDF took the file's place: unsaved text stays, to keep
+      // as a new file.
+      setRemoteChange({ deleted: true, replaced: true })
+      return
+    }
+    loadedFileRef.current = null
     if (isPdf) {
       replaceObjectUrl(null)
-      setPdfData(new Uint8Array(await blob.arrayBuffer()))
+      setPdfData(pdf)
       setFileKind('pdf')
     } else if (blob.type.startsWith('image/')) {
       setPdfData(null)
@@ -811,7 +955,7 @@ export default function ProjectFinder({
     setBaseline('')
     setRevision(nextRevision)
     setRemoteChange(null)
-  }, [noteTypedFrom, replaceObjectUrl, source])
+  }, [copies, noteTypedFrom, replaceObjectUrl, source])
 
   // The durable cursor repairs missed owner events and gives invited editors
   // the same near-live file refresh without granting them the shell event
@@ -989,6 +1133,7 @@ export default function ProjectFinder({
       setError(cause?.message || 'The source changed, but its output could not update.')
     }
   }
+  outputChangedRef.current = refreshOutputAfterSourceChange
 
   async function initializeVersioning() {
     if (!source.initGit || versionBusy) return
@@ -1046,7 +1191,7 @@ export default function ProjectFinder({
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
-    savingRef.current = true
+    savingRef.current = { path, text }
     failedTextRef.current = null
     setSaving(true); setError('')
     try {
@@ -1060,55 +1205,103 @@ export default function ProjectFinder({
       setRemoteChange(null)
       setNotSaved(null)
       if (finish && liveFileRef.current.content === text) setEditing(false)
-      window.clearTimeout(afterSaveTimer.current)
-      afterSaveTimer.current = window.setTimeout(() => {
+      window.clearTimeout(afterSaveTimer.current?.id)
+      const id = window.setTimeout(() => {
+        afterSaveTimer.current = null
         void refetchWorkspace()
         void refreshOutputAfterSourceChange(path, { typing: true })
         // A change that landed while this save was in flight shows up now.
         void refreshSelectedFromRemote().catch(() => {})
       }, AFTER_SAVE_MS)
+      afterSaveTimer.current = { id, path }
     } catch (cause) {
       if (cause?.code === 'file_moved') followMove(path, cause.movedTo)
       else if (cause?.code === 'file_removed') setRemoteChange({ deleted: true })
       else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
-      else {
+      else if (cause?.code !== 'overtaken') {
         failedTextRef.current = text
         setNotSaved({ path, message: cause?.message || 'Could not save that file.', held: cause?.code === 'held' })
       }
     } finally {
-      savingRef.current = false
+      savingRef.current = null
       setSaving(false)
     }
   }
 
-  // No Save button: typing saves itself shortly after each pause.
+  // No Save button: typing saves itself shortly after each pause, and at once
+  // when the page is hidden (a phone may discard it).
+  const autosaves = () => dirty && !readOnly && !busy && !saving && !remoteChange && content !== failedTextRef.current
+  const pageHiddenRef = useRef(null)
+  pageHiddenRef.current = () => {
+    copies.flush()
+    if (autosaves()) void saveFile()
+  }
   useEffect(() => {
-    if (!dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
+    const onHide = event => { if (event.type === 'pagehide' || document.hidden) pageHiddenRef.current() }
+    window.addEventListener('pagehide', onHide)
+    document.addEventListener('visibilitychange', onHide)
+    return () => {
+      window.removeEventListener('pagehide', onHide)
+      document.removeEventListener('visibilitychange', onHide)
+    }
+  }, [])
+  useEffect(() => {
+    if (!autosaves()) return undefined
     const timer = window.setTimeout(() => { void saveFile() }, AUTOSAVE_MS)
     return () => window.clearTimeout(timer)
     // saveFile reads the current render's state; the timer restarts with it,
     // and once held typing lands (notSaved clears).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dirty, busy, saving, remoteChange, content, notSaved])
-  useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
+  // Leaving the project does not wait for that longer pause.
+  useEffect(() => () => {
+    if (!afterSaveTimer.current) return
+    window.clearTimeout(afterSaveTimer.current.id)
+    void outputChangedRef.current(afterSaveTimer.current.path, { typing: true })
+  }, [])
+
+  const writeDraftCopy = (path, text) => saveDraftCopy(path, async target => {
+    await jsonOrThrow(await source.writeFile(target, text, null), 'Draft copy failed:')
+  })
+
+  // Typing an earlier visit left (KeptTyping), as a file of its own.
+  async function keepTyping(copy) {
+    setBusy(true)
+    try {
+      const target = await writeDraftCopy(copy.path, copy.text)
+      forgetLeftTyping(copy)
+      await refetchWorkspace()
+      await refreshOutputAfterSourceChange(target)
+      openFileAt(target)
+    } finally { setBusy(false) }
+  }
 
   async function saveConflictCopy() {
     if (!selected || busy || saving) return
     setBusy(true); setError('')
     try {
-      const target = await saveDraftCopy(selected, async path => {
-        await jsonOrThrow(await source.writeFile(path, content, null), 'Draft copy failed:')
-      })
       const original = selected
-      const removed = !!remoteChange?.deleted
-      setRemoteChange(null)
+      const target = await writeDraftCopy(original, content)
+      copies.drop(original, content)
+      // Left meanwhile, the project has saved or kept what was typed since.
+      if (stay.open) {
+        // The original goes back to the shared version, or closes when that
+        // file is gone. What was typed while the copy was written goes on in
+        // the new file; nothing is waited for before that, so no typing falls
+        // between.
+        const typed = copies.text(original)
+          ?? (shownRef.current.selected === original ? shownRef.current : draftsRef.current[original])?.content ?? content
+        if (typed !== content) {
+          setDrafts(current => ({ ...current, [target]: { content: typed, baseline: content, revision: null } }))
+          copies.moved(original, target)
+        }
+        discardTyping(original)
+        setRemoteChange(null)
+        openFileAt(target)
+        if (remoteChange?.deleted) forgetRemoved(original)
+      }
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
-      // The copy holds the draft now: the original's tab reloads the shared
-      // version, or closes when that file is gone.
-      settledRef.current = original
-      openFileAt(target)
-      if (removed) forgetRemoved(original)
     } catch (cause) {
       setError(cause?.message || 'Could not preserve the draft as a copy.')
     } finally { setBusy(false) }
@@ -1263,6 +1456,7 @@ export default function ProjectFinder({
   useEffect(() => { onUnsavedChangeRef.current?.(unsaved) }, [unsaved])
 
   const inspecting = !!selected
+  const keptTyping = <KeptTyping key={source.id} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
   const selectedName = selected ? selected.split('/').pop() : ''
 
   const hasVersioning = gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))
@@ -1274,63 +1468,50 @@ export default function ProjectFinder({
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
       {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
-      <div className="project-finder__git-controls">
-        {gitStatus?.available && !canInitializeProjectGit(gitStatus) && (
-          <div
-            className="project-finder__git-summary"
-            title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
-            aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}, ${gitTotal ? `${gitTotal} changed ${gitTotal === 1 ? 'file' : 'files'}` : 'clean'}`}
-          >
-            <GitBranch size={13} aria-hidden="true" />
-            <span>{gitIdentityLabel(gitStatus)}</span>
-          </div>
-        )}
-        {inProject && gitStatus?.available && !onlyNewSharedFiles && <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />}
-        {!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus) && source.initGit && (
-          <button
-            type="button"
-            className="project-finder__version-action"
-            disabled={versionBusy}
-            title={gitStatus?.repository_scope === 'shared' ? 'Create an independent repository for this project' : undefined}
-            onClick={initializeVersioning}
-          >
-            <GitBranch size={13} aria-hidden="true" /> {versionBusy ? 'Starting…' : 'Start versioning'}
-          </button>
-        )}
-        {onOpenGit && <button type="button" className="project-finder__version-action" onClick={onOpenGit}>GitHub</button>}
-      </div>
+      {/* One quiet line: whether the project keeps a history, and which one. */}
+      {gitQuery.isSuccess && canInitializeProjectGit(gitStatus) ? (
+        <div className="project-finder__history">
+          <History size={16} aria-hidden="true" />
+          <span>History is off</span>
+          {!readOnly && source.initGit && <button type="button" disabled={versionBusy} onClick={initializeVersioning}>{versionBusy ? 'Turning on…' : 'Turn on'}</button>}
+        </div>
+      ) : gitStatus?.available && (
+        <div
+          className="project-finder__history"
+          title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+        >
+          <GitBranch size={16} aria-hidden="true" />
+          <span aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}`}>{gitIdentityLabel(gitStatus)}</span>
+          {onOpenGit && <button type="button" onClick={onOpenGit}>GitHub</button>}
+        </div>
+      )}
       {canCommit && (
         <form className="project-finder__commit" onSubmit={commitChanges}>
-          <label htmlFor={`project-commit-${source.id}`}><GitCommitHorizontal size={13} aria-hidden="true" /> Commit changes</label>
-          <div><input id={`project-commit-${source.id}`} value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
+          <div><input aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</button></div>
           {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
       {versionError && <p className="projects-error" role="alert">{versionError}</p>}
-      {onlyNewSharedFiles && <ChangeLineCounts {...gitStatus.line_stats} />}
       {gitStatus?.available && (
-        <>
-          <div className="project-finder__section-label">Changed files <span>{gitTotal}</span></div>
           <div className="project-finder__change-list">
             {gitChanges.length === 0
               ? <p className="project-finder__hint">No changes since the last commit.</p>
-              : gitChanges.map(change => (
-                <ProjectChangeDiff key={change.path} change={change} active={selected === change.path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />
-              ))}
+              : <ProjectChangeTree changes={gitChanges} isActive={path => selected === path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />}
             {gitStatus.truncated && <small>Showing a partial change list.</small>}
             {discardChanges && gitChanges.length > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(gitChanges.map(change => change.path))}>Discard all changes</button>}
             {discardError && <p className="projects-error" role="alert">{discardError}</p>}
           </div>
-        </>
       )}
     </>
   )
+  const addMenu = !readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />
 
   const explorer = inProject && explorerView === 'changes' ? (
     <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
   ) : (
     <div className="project-finder__explorer-scroll">
       {overview}
+      {!inspecting && keptTyping}
 
       {!inProject && (
         <div className="project-finder__explorer-head">
@@ -1352,7 +1533,7 @@ export default function ProjectFinder({
       )}
       {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
 
-      <div className="project-finder__bar">
+      {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">
           <Search size={15} aria-hidden="true" />
           <input
@@ -1374,11 +1555,9 @@ export default function ProjectFinder({
             }}
           />
         </label>
-        {onSearch && <button type="button" className="project-finder__tool" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={onSearch}><Search size={15} aria-hidden="true" /></button>}
-
-        {!readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />}
-        <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
-      </div>
+        {addMenu}
+      </div>}
+      <input ref={uploadRef} type="file" multiple hidden onChange={uploadFiles} />
 
       {!readOnly && creation && (
         <ProjectNameRow
@@ -1425,9 +1604,15 @@ export default function ProjectFinder({
     </div>
   )
 
+  const editState = saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })
+  const diffLayouts = [['split', 'Side by side', Columns2], ['unified', 'Inline', Rows2]]
+    .map(([id, label, Icon]) => ({ id, label, Icon, checked: diffLayout === id, onClick: () => setDiffLayout(id) }))
   return (
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
+      {inProject && explorerAsideNode && createPortal(explorerView === 'changes'
+        ? gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
+        : addMenu, explorerAsideNode)}
       <div className="project-finder__body">
         {!inProject && <div className="project-finder__explorer">{explorer}</div>}
 
@@ -1439,19 +1624,28 @@ export default function ProjectFinder({
             </div>
           ) : (
             <>
-              <header className="project-finder__pane-head">
-                <button type="button" className="project-icon-button project-finder__pane-back" aria-label="Back to files" onClick={closeFileView}><ArrowLeft size={18} /></button>
-                <div className="project-finder__pane-title">
-                  <strong>{selectedName}</strong>
-                  {selected !== selectedName && <small>{selected}</small>}
-                </div>
-                {gitDiff?.available && gitDiff.status !== 'clean' && <ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} />}
-                <div className="project-finder__pane-actions">
-                  {['image', 'pdf', 'binary'].includes(fileKind) && (
-                    <button type="button" onClick={() => downloadFile()}>Download</button>
+              <ProjectToolbar>
+                {!inProject && <>
+                  <ToolbarButton label="Back to files" Icon={ArrowLeft} action className="project-finder__pane-back" onClick={closeFileView} />
+                  <strong className="project-toolbar__title" title={selected}>{selectedName}</strong>
+                </>}
+                {(viewCount > 1 || fileView === 'changes') && <div className="project-toolbar__group" role="group" aria-label="File view">
+                  {previewable && <ToolbarButton aria-pressed={fileView === 'preview'} onClick={() => selectView('preview')}>Preview</ToolbarButton>}
+                  {fileKind === 'text' && <ToolbarButton aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</ToolbarButton>}
+                  {gitStatus?.available && <ToolbarButton aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</ToolbarButton>}
+                </div>}
+                {fileKind === 'pdf' && <PdfPages view={pdfView} />}
+                {inProject && parentPath(selected) && <span className="project-toolbar__path" title={selected}>{parentPath(selected)}</span>}
+                <div className="project-toolbar__end">
+                  {gitDiff?.available && gitDiff.status !== 'clean' && <span className="project-toolbar__wide"><ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} /></span>}
+                  {fileView === 'changes' && (
+                    <div className="project-toolbar__group project-toolbar__wide" role="group" aria-label="Diff layout">
+                      {diffLayouts.map(({ id, label, Icon, checked, onClick }) => <ToolbarButton key={id} label={label} Icon={Icon} aria-pressed={checked} onClick={onClick} />)}
+                    </div>
                   )}
-                  {!readOnly && fileKind === 'text' && !windowed && !editing && (
-                    <button type="button" onClick={() => { setEditing(true); selectView('code') }}><Pencil size={14} aria-hidden="true" /> Edit</button>
+                  {['image', 'pdf', 'binary'].includes(fileKind) && <ToolbarButton label="Download" Icon={Download} action onClick={() => downloadFile()} />}
+                  {!readOnly && loaded && fileKind === 'text' && !windowed && !editing && (
+                    <ToolbarButton action onClick={() => { setEditing(true); selectView('code') }}><Pencil size={13} aria-hidden="true" /> Edit</ToolbarButton>
                   )}
                   {fileKind === 'text' && editing && (
                     <>
@@ -1462,23 +1656,13 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })}</span>
-                      <button type="button" disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</button>
+                      <span className="project-source-editor__state" role="status" title={editState}>{editState}</span>
+                      <ToolbarButton action disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</ToolbarButton>
                     </>
                   )}
+                  {fileView === 'changes' && <ToolbarActions actions={diffLayouts.map(layout => ({ ...layout, inMenu: true }))} />}
                 </div>
-              </header>
-              {(viewCount > 1 || fileView === 'changes') && <div className="project-finder__view-switch" role="group" aria-label="File view">
-                {previewable && <button type="button" aria-pressed={fileView === 'preview'} onClick={() => selectView('preview')}>Preview</button>}
-                {fileKind === 'text' && <button type="button" aria-pressed={fileView === 'code'} onClick={() => selectView('code')}>Code{dirty || unconfirmed ? ' •' : ''}</button>}
-                {gitStatus?.available && <button type="button" aria-pressed={fileView === 'changes'} onClick={() => selectView('changes')}>Changes</button>}
-                {fileView === 'changes' && (
-                  <div className="project-finder__diff-layout" role="group" aria-label="Diff layout">
-                    <button type="button" aria-pressed={diffLayout === 'split'} onClick={() => setDiffLayout('split')}><Columns2 size={13} aria-hidden="true" /> Side by side</button>
-                    <button type="button" aria-pressed={diffLayout === 'unified'} onClick={() => setDiffLayout('unified')}><Rows2 size={13} aria-hidden="true" /> Inline</button>
-                  </div>
-                )}
-              </div>}
+              </ProjectToolbar>
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
               {shownNotSaved && (
                 <p className="projects-error" role="alert">
@@ -1487,10 +1671,11 @@ export default function ProjectFinder({
                     : 'Your text is still here: keep typing or press Done to try again.'}
                 </p>
               )}
+              {keptTyping}
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
                   <div>
-                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : 'This file changed elsewhere'}</strong>
+                    <strong>{remoteChange.replaced ? 'This file was replaced elsewhere' : remoteChange.deleted ? 'This file was removed elsewhere' : 'This file changed elsewhere'}</strong>
                     <span>{remoteChange.deleted
                       ? 'Your text is still here. Keep it as a new file, or close it.'
                       : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
@@ -1598,7 +1783,7 @@ export default function ProjectFinder({
                     </button>
                   </div>
                 ) : fileKind === 'pdf' ? (
-                  <ProjectPdfPreview data={pdfData} title={selected} />
+                  <ProjectPdfPreview data={pdfData} title={selected} view={pdfView} />
                 ) : fileKind === 'binary' ? (
                   <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><button type="button" onClick={() => downloadFile()}>Download</button></div>
                 ) : fileKind === 'error' ? (

@@ -1114,6 +1114,8 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Every chat's open approvals: `[{ chat_id, title, requests }]`.
+    openApprovals: () => apiFetch('/chats/input-requests/approvals'),
     // Answer some of the chat's open owner requests:
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
@@ -1380,6 +1382,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {
@@ -1566,7 +1569,10 @@ export const api = {
     remove: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     }),
-    recover: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover`, {
+    // `linkAccess` ('keep' or 'end'): whether people who joined by link come
+    // back with it; a project that had any answers 409 link_access_choice
+    // until it is given.
+    recover: (projectId, payload, linkAccess = null) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover${linkAccess ? `?link_access=${linkAccess}` : ''}`, {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
     }),
@@ -1662,6 +1668,12 @@ export const api = {
           confirmed: true,
         }),
       },
+    ),
+    // One page of names and lines matching `query` across the project's files;
+    // the page's `next` cursor asks for the rest.
+    search: (projectId, query, cursor, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/search?q=${encodeURIComponent(query)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      { signal },
     ),
     readFile: (projectId, path, { download = false, signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}${download ? '&download=true' : ''}`,
@@ -2073,6 +2085,7 @@ export const api = {
     check: () => apiFetch('/platform/check', { method: 'POST' }),
     // Read-only preview of the incoming update, shown for review before Apply.
     updatePreview: ({ intent = 'update' } = {}) => apiFetch(`/platform/update-preview?intent=${encodeURIComponent(intent)}`),
+    updateFileDiff: ({ base, target, path }) => apiFetch(`/platform/update-preview/file-diff?${new URLSearchParams({ base, target, path })}`),
     updateProgress: () => apiFetch('/platform/update-progress'),
     apply: (plan) => apiFetch('/platform/apply', {
       method: 'POST',
@@ -2099,25 +2112,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
-    // The release channel, the running version and its local changes.
+    // The release channel and the running version.
     version: () => apiFetch('/platform/version'),
-    versionDiff: ({ head, comparison, tree }) => apiFetch(
-      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
-    ),
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
-    // Save the local changes summarised as head/comparison/tree, then run the
-    // official version they were made on; and the saved sets that keeps.
-    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
-      method: 'POST',
-      body: JSON.stringify({ head, comparison, tree }),
-    }),
-    savedChanges: () => apiFetch('/platform/version/saved'),
-    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
-    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
-    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

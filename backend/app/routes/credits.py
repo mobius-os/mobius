@@ -156,6 +156,12 @@ def start_credits_topup(
     body.amount_cents, body.waiver_accepted, body.pairing)
 
 
+@router.get("/balance")
+def read_credits_balance(_owner: models.Owner = Depends(get_credits_reader)):
+  """What the owner can spend now, which the Pay sheet shows beside a price."""
+  return _credits(credits_client.balance)
+
+
 @router.get("/purchase-terms")
 def read_credits_purchase_terms(_owner: models.Owner = Depends(get_credits_reader)):
   return _credits(credits_client.purchase_terms)

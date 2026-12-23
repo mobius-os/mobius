@@ -145,6 +145,17 @@ var DurableWriteError = class extends Error {
 		this.retryable = fields.retryable === true;
 	}
 };
+function refusedWriteError(method, path, writeId, result) {
+	const code = result.status === 412 ? "conflict" : "dead_letter";
+	return new DurableWriteError(`mobius.storage.${method}: ${path} rejected (${result.status})`, {
+		code,
+		status: result.status,
+		path,
+		writeId,
+		refusedValue: result.refusedValue,
+		retryable: code === "conflict"
+	});
+}
 function openDb() {
 	return new Promise((resolve, reject) => {
 		let settled = false;
@@ -1096,21 +1107,26 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	function getBlob(path) {
 		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "blob") : getDirect(path, "blob"));
 	}
+	async function plainWrite(method, path, write) {
+		let op;
+		try {
+			op = await withPathLock(path, write);
+		} catch (e) {
+			if (e && e.code === "superseded") return { queued: true };
+			throw e;
+		}
+		if (op.direct) return op.direct.durability === "queued" || op.direct.queued ? { queued: true } : { synced: true };
+		const result = await settle(path, op.writeId);
+		if (result.rejected) throw refusedWriteError(method, path, op.writeId, result);
+		return result.synced ? { synced: true } : { queued: true };
+	}
 	function set(path, data) {
-		return withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await writeDirect(path, data, "json", null) };
-			return writeLocal(path, data, "json", null);
-		}).then((op) => op?.directResult ? op.directResult.durability === "queued" ? { queued: true } : { synced: true } : op ? settle(path, op.writeId, true) : { synced: true });
+		return plainWrite("set", path, async () => await hasIndexedDb() ? writeLocal(path, data, "json", null) : { direct: await writeDirect("set", path, data, "json", null) });
 	}
 	async function setText(path, text, opts) {
 		if (typeof text !== "string") throw new Error("mobius.storage.setText: value must be a string");
 		const ct = opts && opts.contentType || "text/plain;charset=utf-8";
-		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await writeDirect(path, text, "text", ct) };
-			return writeLocal(path, text, "text", ct);
-		});
-		if (op?.directResult) return op.directResult.durability === "queued" ? { queued: true } : { synced: true };
-		return op ? settle(path, op.writeId, true) : { synced: true };
+		return plainWrite("setText", path, async () => await hasIndexedDb() ? writeLocal(path, text, "text", ct) : { direct: await writeDirect("setText", path, text, "text", ct) });
 	}
 	async function setBlob(path, blob, opts) {
 		if (!(blob instanceof Blob)) throw new Error("mobius.storage.setBlob: value must be a Blob or File");
@@ -1118,18 +1134,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const hasIdb = await hasIndexedDb();
 		if (hasIdb && !await blobStorable()) throw new Error("mobius.storage.setBlob: this browser cannot store Blobs offline");
 		const ct = opts && opts.contentType || blob.type || "application/octet-stream";
-		const op = await withPathLock(path, async () => {
-			if (!hasIdb) return { directResult: await writeDirect(path, blob, "blob", ct) };
-			return writeLocal(path, blob, "blob", ct);
-		});
-		if (op?.directResult) return op.directResult.durability === "queued" ? { queued: true } : { synced: true };
-		return op ? settle(path, op.writeId, true) : { synced: true };
+		return plainWrite("setBlob", path, async () => hasIdb ? writeLocal(path, blob, "blob", ct) : { direct: await writeDirect("setBlob", path, blob, "blob", ct) });
 	}
 	function remove(path) {
-		return withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await removeDirect(path) };
-			return removeLocal(path);
-		}).then((op) => op?.directResult ? op.directResult.durability === "queued" || op.directResult.queued ? { queued: true } : { synced: true } : op ? settle(path, op.writeId, true) : { synced: true });
+		return plainWrite("remove", path, async () => await hasIndexedDb() ? removeLocal(path) : { direct: await removeDirect(path) });
 	}
 	function listSignals() {
 		return withSignalStore("readonly", (store, box) => {
@@ -1491,7 +1499,15 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return null;
 		}
 	}
-	async function writeDirect(path, data, kind, contentType, opts = {}) {
+	async function sendDirect(method, op) {
+		try {
+			return await send(op);
+		} catch (e) {
+			if (e && (e.fatal || e.conflict)) throw refusedWriteError(method, op.path, null, { status: e.status });
+			throw e;
+		}
+	}
+	async function writeDirect(method, path, data, kind, contentType, opts = {}) {
 		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
@@ -1505,7 +1521,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			}
 		]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
-		const sent = await send({
+		const sent = await sendDirect(method, {
 			method: "PUT",
 			path,
 			data,
@@ -1521,7 +1537,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
-		const sent = await send({
+		const sent = await sendDirect("remove", {
 			method: "DELETE",
 			path,
 			kind: "json"
@@ -1603,21 +1619,20 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			seq: queued && queued.seq
 		};
 	}
-	async function settle(path, writeId, legacyShape = false) {
+	async function settle(path, writeId) {
 		const awaited = writeId && outcomeKey(writeId);
 		if (awaited) awaitedOutcomes.add(awaited);
 		try {
-			return await settledResult(path, writeId, legacyShape);
+			return await settledResult(path, writeId);
 		} finally {
 			awaitedOutcomes.delete(awaited);
 		}
 	}
-	async function settledResult(path, writeId, legacyShape) {
+	async function settledResult(path, writeId) {
 		await drainNow();
 		const ops = await listOps();
 		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const stillQueued = writeId ? ops.some((op) => op.ver === writeId || op.seq === writeId) : ops.some((op) => op.path === path);
-		if (legacyShape) return stillQueued ? { queued: true } : { synced: true };
 		if (outcome && (outcome.state === "rejected" || outcome.state === "conflict")) return {
 			rejected: true,
 			status: outcome.status,
@@ -1673,7 +1688,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			throwIfAborted(opts.signal);
 			if (!hasIdb) return {
 				direct: true,
-				sent: await writeDirect(path, value, kind, contentType, {
+				sent: await writeDirect("durableWrite", path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
 					ifNoneMatch: opts.ifNoneMatch,
 					conflictContext: opts.conflictContext
@@ -1696,19 +1711,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				...op.sent?.version ? { version: op.sent.version } : {}
 			};
 		}
-		const result = await settle(path, op.writeId, false);
+		const result = await settle(path, op.writeId);
 		throwIfAborted(opts.signal);
-		if (result.rejected) {
-			const code = result.status === 412 ? "conflict" : "dead_letter";
-			throw new DurableWriteError(`mobius.storage.durableWrite: ${path} rejected (${result.status})`, {
-				code,
-				status: result.status,
-				path,
-				writeId: op.writeId,
-				refusedValue: result.refusedValue,
-				retryable: code === "conflict"
-			});
-		}
+		if (result.rejected) throw refusedWriteError("durableWrite", path, op.writeId, result);
 		if (result.superseded) throw new DurableWriteError(`mobius.storage.durableWrite: ${path} was superseded`, {
 			code: "superseded",
 			path,

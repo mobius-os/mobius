@@ -51,6 +51,18 @@ function changedElsewhere(latest) {
   return error
 }
 
+// The save each file's typing began last, on this page.
+const latestSaves = new Map()
+
+/** A save of a file's typing begins (or co-editing takes the typing over):
+ * says from then on whether something later took its place. */
+export function beginSave(source, path) {
+  const file = `${source.id}\n${path}`
+  const turn = Symbol(file)
+  latestSaves.set(file, turn)
+  return () => latestSaves.get(file) !== turn
+}
+
 /**
  * `source`: { writeFile(path, text, expectedRevision, { openedRevision }),
  * readFile(path), keepVersion?(revision, text) }. `typedFrom`: { revision,
@@ -58,9 +70,11 @@ function changedElsewhere(latest) {
  * { saved, revision }: the text the file holds now and its revision. Rejects
  * with `file_changed` (and `latest`: { content, revision }) when the typing
  * and a newer edit changed the same lines on a source whose server does not
- * check combined saves.
+ * check combined saves. `overtaken()` says a later save of the file began:
+ * this one then never goes on top of what it finds there, and rejects with
+ * `overtaken`.
  */
-export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom }) {
+export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, overtaken = () => false }) {
   let mine = text
   let from = base
   let expected = baseRevision
@@ -95,6 +109,11 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       }
     }
     const latest = await source.readFile(path)
+    if (overtaken()) {
+      const older = new Error('Newer typing in this file is being saved.')
+      older.code = 'overtaken'
+      throw older
+    }
     if (latest.status === 404) {
       const gone = new Error('This file was removed elsewhere.')
       gone.code = 'file_removed'

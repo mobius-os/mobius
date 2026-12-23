@@ -894,6 +894,28 @@ _WAIT_CONDITIONS = ("github_checks", "command", "delay_secs")
 _WAIT_FORMS = (*_WAIT_CONDITIONS, "decision", "cancel")
 
 
+# What the platform keeps on a wait or work claim and no agent acts on.
+_RECEIPT_INTERNALS = frozenset({
+  "chat_id", "created_at", "can_withdraw", "checks_count", "received_run_id",
+  "acquisition_id", "owner_goal_id", "revision", "transfer_notice_revision",
+  "dependency_delivery",
+})
+
+
+def _receipt(payload: Any, arguments: dict[str, Any]) -> Any:
+  """A write's answer without what the call itself said, empties and internals."""
+  if not isinstance(payload, dict):
+    return payload
+  own = payload.get("owner_chat_id") == (_run_environ().get("CHAT_ID") or "")
+  return {
+    key: value for key, value in payload.items()
+    if value is not False and value not in (None, "", [], {})
+    and key not in _RECEIPT_INTERNALS
+    and not (own and key in ("owner_chat_id", "owner_name"))
+    and not (key in arguments and value == arguments[key])
+  }
+
+
 def _call_declare_wait(arguments: dict[str, Any]) -> dict:
   """One wait operation: declare a condition, follow a decision, or cancel.
 
@@ -928,7 +950,7 @@ def _call_declare_wait(arguments: dict[str, Any]) -> dict:
         raise ValueError("cancel must be the exact wait_id from active_waits")
       if len(wait_id) > 64:
         raise ValueError("cancel must be a wait_id of 64 characters or fewer")
-      return _cancel_wait(wait_id)
+      return _receipt(_cancel_wait(wait_id), given)
     decision = given["decision"]
     if any(not isinstance(decision.get(key), str) or not decision[key].strip()
            for key in ("chat_id", "question_id")):
@@ -951,7 +973,7 @@ def _call_declare_wait(arguments: dict[str, Any]) -> dict:
     raise ValueError("command waits need a condition_owner")
   if command and arguments.get("deadline_secs") is None:
     raise ValueError("command waits need an explicit deadline_secs")
-  return _declare_wait(
+  return _receipt(_declare_wait(
     description.strip(),
     command=command,
     condition_owner=(
@@ -961,7 +983,7 @@ def _call_declare_wait(arguments: dict[str, Any]) -> dict:
     interval_secs=_optional_int(arguments, "interval_secs"),
     deadline_secs=_optional_int(arguments, "deadline_secs"),
     github_checks=arguments.get("github_checks"),
-  )
+  ), given)
 
 
 def _call_list_agent_peers() -> dict:
@@ -1083,14 +1105,16 @@ def _call_claim_agent_work(arguments: dict[str, Any]) -> dict:
   }
   if not {"work_key", "summary"}.issubset(arguments) or not set(arguments).issubset(allowed):
     raise ValueError("claim_agent_work needs work_key and summary")
-  return _agent_api_call("POST", "/api/agent-coordination/work-claims", arguments)
+  return _receipt(
+    _agent_api_call("POST", "/api/agent-coordination/work-claims", arguments), arguments)
 
 
 def _call_finish_agent_work(arguments: dict[str, Any]) -> dict:
   allowed = {"work_key", "outcome", "release", "work_report"}
   if not {"work_key", "outcome"}.issubset(arguments) or not set(arguments).issubset(allowed):
     raise ValueError("finish_agent_work needs work_key and outcome")
-  return _agent_api_call("POST", "/api/agent-coordination/work-claims/finish", arguments)
+  return _receipt(
+    _agent_api_call("POST", "/api/agent-coordination/work-claims/finish", arguments), arguments)
 
 
 def _read_claim_text(arguments: dict[str, Any]) -> str:

@@ -192,7 +192,7 @@ test('rendering retains a failed Restart attempt before the card-owned request',
   }, { tools: new Map(), positions: new Map() })
 
   assert.match(html, /chat__tool--failed/)
-  assert.match(html, /Asked to restart Möbius/)
+  assert.match(html, /Asking to restart Möbius failed/)
   assert.match(html, /Restart\?/)
 })
 
