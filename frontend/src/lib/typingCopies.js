@@ -53,7 +53,8 @@ export function typingCopies(scope) {
     release(copy)
   }
   const copies = {
-    has: path => held.has(path),
+    /** The file's unsaved typing, if there is any. */
+    text: path => held.get(path)?.text,
     /** The file's unsaved typing as it is now. */
     note(path, text) {
       let copy = held.get(path)
@@ -99,6 +100,8 @@ export function typingCopies(scope) {
       copies.flush()
       if (held.has(path)) release(held.get(path))
     },
+    /** The typing goes on under another name. It keeps its key, so a copy
+     * the browser has no room to write again stays as it was. */
     moved(from, to) {
       for (const copy of [...held.values()]) {
         if (!isAtOrUnder(copy.path, from)) continue

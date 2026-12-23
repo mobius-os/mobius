@@ -378,6 +378,60 @@ for (const gone of [true, false]) {
   })
 }
 
+test('typing on while “Keep as a new file” is at work stays copied when the browser has no room for another copy', async () => {
+  let finder
+  const source = fileSource()
+  const show = path => finder.show(path, { ...workspace, openFiles: [path] })
+  const workspace = { fileSource: source, onOpenFile: show, onFilesRemoved() {} }
+  finder = openFinder({ source, ...workspace })
+  await typing(finder)
+  delete server.files['notes.txt']
+  window.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+  assert.ok(await until(() => finder.button('Keep as a new file')))
+  let written
+  server.holds.push(new Promise(resolve => { written = resolve }))
+  finder.button('Keep as a new file').props.onClick()
+  assert.ok(await until(() => server.writes.length === 1))
+  finder.editor().props.onChange('one\ntwo\nmine\nduring\n')
+  await settle()
+  window.dispatchEvent(new Event('pagehide'))
+  localStorage.setItem = () => { throw new Error('QuotaExceededError') }
+  written()
+  const made = server.writes[0].path
+  assert.ok(await until(() => finder.editor()?.props.label === `Edit ${made}`))
+  assert.equal(finder.editor().props.value, 'one\ntwo\nmine\nduring\n')
+  server.down = true
+  assert.ok(await until(() => server.writes.length === 2))
+  await settle()
+  assert.deepEqual(copied(), ['one\ntwo\nmine\nduring\n'], 'the save was refused')
+  server.down = false
+  finder.editor().props.onSave()
+  assert.ok(await until(() => server.files[made] === 'one\ntwo\nmine\nduring\n'))
+  assert.ok(await until(() => copied().length === 0))
+})
+
+test('a project left while “Keep as a new file” is at work offers what was typed since', async () => {
+  const finder = openFinder()
+  const session = await coEditing(finder)
+  delete server.files['notes.txt']
+  window.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+  assert.ok(await until(() => finder.button('Keep as a new file')))
+  let written
+  server.holds.push(new Promise(resolve => { written = resolve }))
+  finder.button('Keep as a new file').props.onClick()
+  assert.ok(await until(() => server.writes.length === 1))
+  const text = 'one\ntwo\nmine\nduring\n'
+  finder.editor().props.onChange(text)
+  await settle()
+  finder.leave()
+  session.live.onDetach({ pending: true, base: 'one\ntwo\n', text, stop: () => session.end({ text }) })
+  written()
+  assert.ok(await until(() => Object.values(server.files).includes('one\ntwo\nmine\n')))
+  await settle()
+  session.end({ text })
+  assert.ok(await until(() => offered().includes(text)))
+})
+
 test('what is asked about one file is not asked about the next while it loads', async () => {
   const source = fileSource()
   const read = source.readFile
