@@ -328,12 +328,18 @@ def _publication_timestamp(value: Any) -> float | None:
 def _remote_publication_is_current(
   remote: dict[str, Any], local: dict[str, Any],
 ) -> bool:
-  if str(remote.get("status") or "").casefold() != "live":
-    return False
   same_repository = (
     str(remote.get("repository") or "").casefold()
     == str(local.get("repository") or "").casefold()
   )
+  review = remote.get("review")
+  if (
+    same_repository and isinstance(review, dict) and review.get("commit_sha")
+    and review["commit_sha"] == local.get("admission_commit_sha")
+  ):
+    return True  # The Store has this version, even if its answer never arrived.
+  if str(remote.get("status") or "").casefold() != "live":
+    return False
   remote_commit = str(remote.get("commit_sha") or "").casefold()
   if same_repository and remote_commit in {
     str(local.get("commit_sha") or "").casefold(),

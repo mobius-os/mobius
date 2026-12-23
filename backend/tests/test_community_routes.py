@@ -1244,14 +1244,17 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer_arrives, app_status", [
+  (True, "live"), (False, "live"), (False, "in_review"),
+])
 async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
-  monkeypatch, db,
+  monkeypatch, db, answer_arrives, app_status,
 ):
   _local_app(db)
   sent = {}
   registry = {
     "id": "pub_public_1234", "local_app_id": "app:42:pocket-list",
-    "status": "live", "repository": "octo-owner/pocket-list",
+    "status": app_status, "repository": "octo-owner/pocket-list",
     "commit_sha": "e" * 40, "updated_at": "2026-08-29T12:00:00+00:00",
     "review": {"status": "in_review", "commit_sha": "f" * 40, "version": "1.1.0", "note": ""},
   }
@@ -1267,6 +1270,8 @@ async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
 
   async def fake_host(_method, _path, *, body, **_kwargs):
     sent.update(body)
+    if not answer_arrives:
+      raise HTTPException(503, {"code": "community_unavailable", "message": "No answer."})
     return JSONResponse({"id": "app_12345678", "status": "in_review"}, 202)
 
   async def fake_publications(*_args, **_kwargs):
@@ -1283,14 +1288,18 @@ async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
   monkeypatch.setattr(community, "_request", fake_host)
   monkeypatch.setattr(community, "_broker_result", fake_publications)
 
-  answer = await community.publish_local_app_to_github(
+  publishing = community.publish_local_app_to_github(
     community.PublishLocalGitHubAppIn(
       app_id=42, repository_name="pocket-list", confirm_source_public=True,
     ),
     db, None, "store:publish-local:waiting-0001",
   )
-
-  assert (answer.status_code, json.loads(answer.body)["status"]) == (202, "in_review")
+  if answer_arrives:
+    answer = await publishing
+    assert (answer.status_code, json.loads(answer.body)["status"]) == (202, "in_review")
+  else:
+    with pytest.raises(HTTPException):
+      await publishing
   assert sent["accepts_review"] is True
   # Whatever the review decides, the next read shows it.
   for registry["review"] in (
