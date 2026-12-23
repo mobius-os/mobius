@@ -5471,7 +5471,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 /* Icons stay on the first line of an expanded message. */
-.queued__toggle > .queued__icon { margin-top: 3px; }
+.queued__toggle > .queued__icon,
+.queued--sending .queued__toggle > svg { flex-shrink: 0; margin-top: 3px; }
 .queued__toggle > .queued__chevron { margin-top: 4px; }
 
 .queued__text {
