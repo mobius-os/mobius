@@ -5004,6 +5004,15 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   padding: 2px 9px 2px 8px;
 }
 
+/* The row whose conversation is raised above the card, and its way back down. */
+.chat__helper-list .chat__subagent[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.chat__helper-list .chat__subagent-open { transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1); }
+.chat__helper-list .chat__subagent[aria-expanded="true"] .chat__subagent-open {
+  transform: rotate(90deg);
+}
+
 .chat__helper-list-note {
   margin: 4px 0 2px 16px;
   color: var(--muted);
