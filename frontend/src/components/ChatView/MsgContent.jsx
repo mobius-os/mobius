@@ -53,6 +53,7 @@ import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
+import { withoutSpeech } from './markdown/speechCarrier.js'
 import { goalMessageObjectiveFromText } from './goalProgress.js'
 import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
@@ -101,7 +102,7 @@ function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
     if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
-    return msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? ''
+    return withoutSpeech(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
   }
 
   return (
@@ -433,8 +434,8 @@ function MsgContentInner({
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), item.markdown_range
-          ? markdownRangeSource(item.markdown_range) : item.content]] : []
+        return fullyRendered ? [[String(idx), withoutSpeech(item.markdown_range
+          ? markdownRangeSource(item.markdown_range) : item.content)]] : []
       }),
     )
 

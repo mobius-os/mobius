@@ -2,6 +2,7 @@ import {
   bareControlName, effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
   serviceCallFailed,
 } from './toolActivityLabel.js'
+import { withoutSpeech } from './markdown/speechCarrier.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -142,7 +143,9 @@ export function foldsIntoReplyLine(item) {
     .some(entry => staysOutsideReplyFold(entry?.item))
 }
 
-const hasText = block => block?.type === 'text' && typeof block.content === 'string' && !!block.content.trim()
+// What the reader sees of a text block: a spoken companion is no prose, though
+// the Listen control it draws keeps its place like anything else shown.
+const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutSpeech(block.content) : '')
 // Prose that shows a picture, an app, a 3D scene or a link on its own line
 // (which can draw a card) keeps its place.
 const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|3d)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
@@ -207,18 +210,20 @@ export function foldFinishedReply(rows) {
       steps += foldSteps(block)
       if (head < 0) head = i
       if (message && !isBookkeeping(block)) message.workAfter = true
-    } else if (hasText(block)) {
+    } else if (proseOf(block).trim()) {
       if (message?.workAfter) {
         notes.push(message)
         message = null
       }
-      message ||= { at: [], text: '' }
+      message ||= { at: [], text: '', speaks: false }
       message.at.push(i)
-      message.text = `${message.text}\n${block.content}`.trim()
+      const prose = proseOf(block)
+      message.speaks ||= prose !== block.content
+      message.text = `${message.text}\n${prose}`.trim()
       last = message.text
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
-  const folded = notes.filter(({ text }) => !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
+  const folded = notes.filter(({ text, speaks }) => !speaks && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
   if (folded.length && (head < 0 || folded[0] < head)) head = folded[0]
   if (head < 0) return null
   const marked = new Map()
