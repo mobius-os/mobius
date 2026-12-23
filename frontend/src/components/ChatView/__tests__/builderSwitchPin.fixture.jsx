@@ -5,7 +5,8 @@
 // `other` only makes Builder hold two tabs. A send is saved as the server saves
 // it and starts a turn whose reply streams on until `window.turn.end()`, in the
 // server's recorded order (ownerFakeServer.js).
-// `window.outage(true)` makes the backend unreachable. All content is invented.
+// `window.outage(true)` makes the backend unreachable; `window.creates` lists
+// the ids New chat asked to create since the page loaded. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
 
 const now = Date.now()
@@ -28,6 +29,7 @@ let running = null
 let turns = 0
 let reply = ''
 let offline = false
+window.creates = []
 const detail = id => {
   const messages = transcripts[id]
   const busy = running?.chatId === id
@@ -102,7 +104,9 @@ async function serve(path, options) {
   }
   if (path === '/api/events/system') return system.open()
   if (path === '/api/chats' && method === 'POST') {
-    const { id } = JSON.parse(options.body)
+    const asked = JSON.parse(options.body).id ?? null
+    window.creates.push(asked)
+    const id = asked ?? crypto.randomUUID()
     // As slow as over a phone connection, so what shows meanwhile is painted.
     await new Promise(done => setTimeout(done, 300))
     if (!transcripts[id]) {

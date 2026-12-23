@@ -974,23 +974,49 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const composerFocusLeaseRef = useRef(null)
   const composerFocusLeaseDraftIdRef = useRef(null)
   const composerFocusLeaseDirtyRef = useRef(false)
-  // One creation session owns the client id until allocation finishes, even
-  // while another route is visible. Its presentation hints only authorize
-  // focus/navigation; leaving that presentation must not erase row ownership.
-  // The tiny focus lease carries mobile activation, never user text.
-  const [newChatPresentation, setNewChatPresentation] = useState(null)
-  const newChatPresentationRef = useRef(null)
-  const newChatPresentationSeqRef = useRef(0)
-  const newChatAllocationPromisesRef = useRef(new Map())
-  const settleDraftFirstNewChatRef = useRef(null)
-  const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const newChatIntentLoadedRef = useRef(false)
   const newChatIntentRef = useRef(null)
   if (!newChatIntentLoadedRef.current) {
     newChatIntentLoadedRef.current = true
     newChatIntentRef.current = readNewChatIntent()
   }
+  // One creation session owns the client id until allocation finishes, even
+  // while another route is visible. Its presentation hints only authorize
+  // focus/navigation; leaving that presentation must not erase row ownership.
+  // The tiny focus lease carries mobile activation, never user text.
+  //
+  // A reload forgets the session but not the intent. An id still allocating or
+  // failed was never created, so its session comes back: a 404 for it stays
+  // "not created yet", and its creation is retried once below, with the same
+  // id, when its chat is open. A materialized intent was created; a 404 for it
+  // really is deletion.
+  const [newChatPresentation, setNewChatPresentation] = useState(() => {
+    const intent = newChatIntentRef.current
+    if (!intent || intent.status === 'materialized') return null
+    const ws = workspaceStateRef.current.ws
+    const paneKey = `chat:${intent.chatId}`
+    const panes = ws.viewMode === 'panes'
+    return {
+      token: 1,
+      chatId: intent.chatId,
+      materialized: false,
+      chatInfo: null,
+      failure: null,
+      failedAtRecoveryGeneration: null,
+      submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
+      leaseOwner: {},
+      viewMode: ws.viewMode,
+      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? null) : null,
+      paneActiveKey: panes ? paneKey : null,
+    }
+  })
+  const newChatPresentationRef = useRef(newChatPresentation)
+  const newChatPresentationSeqRef = useRef(newChatPresentation ? 1 : 0)
+  const restoredNewChatRetryRef = useRef(newChatPresentation)
+  const newChatAllocationPromisesRef = useRef(new Map())
+  const settleDraftFirstNewChatRef = useRef(null)
+  const rotateDraftFirstNewChatRef = useRef(null)
+  const builderNewChatRequestRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
     const next = {
       chatId: String(intent.chatId),
@@ -4549,6 +4575,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retryDraftFirstNewChat()
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
+  // A session restored after a reload lost its request with the old page. Ask
+  // once, when delivery is ready and its chat is open; a chat closed or left
+  // waits for the next New chat, which takes the session over. No focus: a
+  // reload must not summon the keyboard.
+  useEffect(() => {
+    const restored = restoredNewChatRetryRef.current
+    if (!deliveryReady || !restored) return
+    // The live workspace, which a link that opened this page may just have moved.
+    const { ws } = workspaceStateRef.current
+    const open = ws.viewMode === 'panes'
+      ? paneModel.paneOf(ws, `chat:${restored.chatId}`) != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === restored.chatId
+    const superseded = newChatPresentationRef.current?.token !== restored.token
+    if (!open && !superseded) return
+    restoredNewChatRetryRef.current = null
+    if (!superseded) retryDraftFirstNewChat()
+  }, [deliveryReady, workspace, workspaceStateRef, retryDraftFirstNewChat])
+
   function startUserNewChatPresentation({ forceNew = false } = {}) {
     const ws = workspaceStateRef.current.ws
     // An explicit owner action supersedes the automatic null-slot repair. Its
@@ -4561,6 +4605,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
       requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,
