@@ -1270,7 +1270,7 @@ export default function Drawer({
                         {tab === 'recents'
                           ? <Clock className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                           : <Archive className="drawer__section-icon" width={16} height={16} aria-hidden="true" />}
-                        {tab === 'recents' ? 'Recents' : 'Archived'}
+                        <span className="drawer__tab-name">{tab === 'recents' ? 'Recents' : 'Archived'}</span>
                         {tab === 'archived' && archivedItems.some(({ item }) => (
                           ownerInputSet.has(item.id) || failedSet.has(item.id)
                         )) && (
