@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -6108,13 +6108,19 @@ class ChatWriterActor:
       or chat.dismissed_goal_id == goal.id
     ):
       return None
-    from app.chat_handoffs import goal_handoffs
-    # Presentation and settlement share native ownership; admission remains
-    # authoritative here and at each receiving run's provider boundary.
-    if goal_handoffs(db, goal).prevents_settlement:
-      return None
+    from app.chat_handoffs import after_clean_end, goal_handoffs
     from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
-    if recovery_attempted(db, prior, reason="goal_settlement"):
+    # The Goal status reads this same owner; admission remains authoritative
+    # here and at each receiving run's provider boundary. The ending run is
+    # still the chat's live attempt in this transaction, but owns nothing once
+    # it ends.
+    owner = replace(goal_handoffs(db, goal), running=False).next_step_owner
+    outcome = after_clean_end(owner, follow_up_allowed=not recovery_attempted(
+      db, prior, reason="goal_settlement",
+    ))
+    if outcome == "owned":
+      return None
+    if outcome == "unfinished_note":
       # A broken execution is not a declaration that the owner's outcome is
       # impossible. Preserve intent and surface technical recovery, with no
       # unlimited provider loop and no manufactured success/capitulation.

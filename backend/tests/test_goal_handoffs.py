@@ -33,12 +33,12 @@ def test_armed_and_owed_waits_belong_to_the_exact_goal(db, chat):
   second, goal_b = _run(db, chat, "second-attempt", "goal-b")
 
   owned = goal_handoffs(db, goal_a)
-  assert len(owned.waits) == 2 and owned.prevents_settlement
+  assert len(owned.waits) == 2 and owned.next_step_owner.owned
   assert {wait.wait_id for wait in owned.waits} == {"armed-a", "owed-a"}
   assert {wait.kind for wait in owned.waits} == {"timer"}
   assert any(wait.delivery_pending for wait in owned.waits)
   assert goal_handoffs(db, goal_b).waits == ()
-  assert not goal_handoffs(db, goal_b).prevents_settlement
+  assert not goal_handoffs(db, goal_b).next_step_owner.owned
   assert _goal_handoff(db, second, goal_b) == {"kind": "none", "reason": None}
 
 
@@ -67,7 +67,7 @@ def test_legacy_helper_exact_goal_root_prevents_settlement(db, chat, monkeypatch
   monkeypatch.setattr(delegations, "_self_resuming_helper_rows", lambda *_: rows)
 
   native = goal_handoffs(db, goal)
-  assert native.helper_count == 1 and native.prevents_settlement
+  assert native.helper_count == 1 and native.next_step_owner.owned
   assert native.helpers[0].delegation_id == "own-helper"
   assert _goal_handoff(db, db.get(models.ChatRun, "helper-attempt"), goal) == {
     "kind": "automatic", "reason": None,
@@ -85,7 +85,7 @@ def test_continuation_park_keeps_its_run_identity(db, chat, monkeypatch):
 
   native = goal_handoffs(db, goal)
   assert native.park.run_id == run.id
-  assert native.park.kind == "automatic" and native.prevents_settlement
+  assert native.park.kind == "automatic" and native.next_step_owner.owned
   assert _goal_handoff(db, run, goal) == {"kind": "automatic", "reason": "memory"}
 
 
@@ -112,8 +112,8 @@ def test_claim_dependency_is_exact_goal_handoff_and_blocks_settlement(db, chat, 
   monkeypatch.setattr(goal_dependencies, "goal_dependency_handoffs", projection)
 
   native = goal_handoffs(db, goal_a)
-  assert native.prevents_settlement and native.dependencies[0].id == "follow-a"
-  assert not goal_handoffs(db, goal_b).prevents_settlement
+  assert native.next_step_owner.owned and native.dependencies[0].id == "follow-a"
+  assert not goal_handoffs(db, goal_b).next_step_owner.owned
   assert _goal_handoff(db, first, goal_a) == {"kind": "automatic", "reason": "dependency"}
   assert _goal_handoff(db, second, goal_b) == {"kind": "none", "reason": None}
 
@@ -129,7 +129,7 @@ def test_lost_claim_source_is_recovery_not_healthy_handoff(db, chat, monkeypatch
       "delivery_pending": False, "resume_blocker": "source_missing", "outcome": None,
     }]
   monkeypatch.setattr(goal_dependencies, "goal_dependency_handoffs", projection)
-  assert not goal_handoffs(db, goal).prevents_settlement
+  assert not goal_handoffs(db, goal).next_step_owner.owned
   assert _goal_handoff(db, run, goal) == {"kind": "recovery", "reason": "dependency_source"}
 
 
@@ -144,10 +144,10 @@ def test_owed_claim_result_remains_a_handoff_until_receipt(db, chat, monkeypatch
     assert include_foreign_context is True
     return [row]
   monkeypatch.setattr(goal_dependencies, "goal_dependency_handoffs", projection)
-  assert goal_handoffs(db, goal).prevents_settlement
+  assert goal_handoffs(db, goal).next_step_owner.owned
   assert _goal_handoff(db, run, goal) == {"kind": "automatic", "reason": "dependency"}
   row["delivery_pending"] = False
-  assert not goal_handoffs(db, goal).prevents_settlement
+  assert not goal_handoffs(db, goal).next_step_owner.owned
 
 
 _DEPENDENCY = {

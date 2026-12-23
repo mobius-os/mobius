@@ -1295,11 +1295,15 @@ saved card, or genuine automatic wake. The existing writer/continuation runner
 admits one bounded settlement pass after a clean unhanded ending; another such
 ending records a visible technical recovery failure, not a fabricated outcome.
 No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
-Settlement and Goal labels share `chat_handoffs.goal_handoffs`: typed records
-for that exact Goal's cards, Waits, self-resuming helpers, claim dependencies,
-and eligible parks. A viable pending claim follow or owed automatic outcome
-prevents settlement; a missing or failed source is manual recovery, not a
-healthy handoff. The Goal presentation names the source chat and condition
+Settlement, claim-source checks and Goal labels read one answer,
+`GoalHandoffs.next_step_owner`, built from typed records for that exact Goal's
+cards, Waits, self-resuming helpers, claim dependencies and parks: running,
+owner input, queued work, a Wait, a helper, a dependency or an automatic park
+owns the next step; a manual park or nothing does not, and the owner sees
+Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
+follow-up, or the visible unfinished note. A viable pending claim follow or
+owed automatic outcome owns the next step; a missing or failed source is
+manual recovery, not a healthy handoff. The Goal presentation names the source chat and condition
 without implying a polling deadline;
 chat-wide handoff guards conflicting actions without borrowing another task's
 question. Retired revision-budget columns remain inert historical schema.

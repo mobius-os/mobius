@@ -61,6 +61,73 @@ class GoalDependencyHandoff:
             if key != "truncated" or value}
 
 
+# How a fired, undelivered Wait result's resume blocker reads
+# (`chat_waits.wait_resume_blocker`). An automatic blocker clears by itself;
+# a manual one needs Resume. Other blockers (an owner card, a parent's Stop)
+# belong to their own owner.
+AUTOMATIC_WAIT_BLOCKERS = frozenset({None, "provider_park", "live_turn"})
+MANUAL_WAIT_BLOCKERS = frozenset({"manual_resume", "resume_failed", "restart"})
+
+# Who owns an open Goal's next step. The first seven own it: something will
+# move the Goal without the owner pressing Resume. A manual park and none own
+# nothing, so the owner sees Resume.
+OWNING_KINDS = frozenset({
+  "running", "owner_input", "queued", "wait", "helper", "dependency", "automatic_park",
+})
+NEXT_STEP_KINDS = OWNING_KINDS | {"manual_park", "none"}
+
+
+@dataclass(frozen=True)
+class NextStepOwner:
+  """The one read-side answer to "who owns this Goal's next step"."""
+
+  kind: str
+  reason: str | None = None
+
+  @property
+  def owned(self) -> bool:
+    return self.kind in OWNING_KINDS
+
+
+def after_clean_end(owner: NextStepOwner, *, follow_up_allowed: bool) -> str:
+  """What a clean run end does for its open Goal: exactly one of three.
+
+  ``owned``: something already moves it. ``follow_up``: nothing does and the
+  progress allowance permits one automatic follow-up. ``unfinished_note``:
+  the visible note with Resume. A manual park never earns a follow-up: a
+  Resume it needs is the owner's, not settlement's.
+  """
+  if owner.owned:
+    return "owned"
+  if owner.kind == "none" and follow_up_allowed:
+    return "follow_up"
+  return "unfinished_note"
+
+
+def present_next_step(owner: NextStepOwner) -> dict:
+  """The Goal status's handoff, derived from the same answer settlement reads."""
+  match owner.kind:
+    case "running":
+      return {"kind": "working", "reason": None}
+    case "owner_input" if owner.reason == "other_card":
+      return {"kind": "blocked", "reason": "other_work"}
+    case "owner_input" if owner.reason in {"saved", "in_turn", "owner_requests"}:
+      return {"kind": "owner_input", "reason": "saved_card"}
+    case "owner_input":
+      return {"kind": "owner_input", "reason": owner.reason}
+    case "queued":
+      return {"kind": "automatic", "reason": "queued_continuation"}
+    case "dependency":
+      return {"kind": "automatic", "reason": "dependency"}
+    case "wait" | "helper" | "automatic_park":
+      return {"kind": "automatic", "reason": owner.reason}
+    case "manual_park":
+      return {"kind": "recovery", "reason": owner.reason}
+  if owner.reason is not None:
+    return {"kind": "recovery", "reason": owner.reason}
+  return {"kind": "none", "reason": None}
+
+
 @dataclass(frozen=True)
 class GoalHandoffs:
   """Exact native and cross-chat handoffs share this read-side seam.
@@ -87,27 +154,45 @@ class GoalHandoffs:
     return len(self.helpers)
 
   @property
-  def park_presentation(self) -> dict[str, str | None]:
-    return ({"kind": self.park.kind, "reason": self.park.reason} if self.park
-            else {"kind": "none", "reason": None})
+  def next_step_owner(self) -> NextStepOwner:
+    """Who moves this Goal next. Settlement, source checks and status read it.
 
-  @property
-  def progress_owned(self) -> bool:
-    """A real executor or eligible native handoff still owns the next step."""
-    return (self.running or self.owner_input or bool(self.queued) or bool(self.helpers)
-      or any(not wait.delivery_pending or wait.resume_blocker not in {
-        "manual_resume", "resume_failed", "restart",
-      } for wait in self.waits)
-      or (self.park is not None and self.park.kind in {"automatic", "owner_input"}))
-
-  @property
-  def prevents_settlement(self) -> bool:
-    """A native owner still owes this Goal a next step or result."""
-    return (self.owner_input or bool(self.waits) or bool(self.helpers) or bool(self.queued)
-            or any(dep.automatic and (
-              dep.outcome is None or dep.delivery_pending
-            ) for dep in self.dependencies)
-            or (self.park is not None and self.park.kind in {"automatic", "owner_input"}))
+    Earlier checks win: an owner card or a live run outranks a park, and any
+    executor that will wake the chat outranks a lost dependency or a failed
+    attempt, which only explain why the owner sees Resume.
+    """
+    pending = [wait.resume_blocker for wait in self.waits if wait.delivery_pending]
+    park = self.park.kind if self.park is not None else None
+    if self.card is not None:
+      return NextStepOwner("owner_input", self.card.kind)
+    if self.running:
+      return NextStepOwner("running")
+    if self.queued:
+      return NextStepOwner("queued")
+    if "owner_input" in pending:
+      return NextStepOwner("owner_input", "other_card")
+    if park == "owner_input":
+      return NextStepOwner("owner_input", self.park.reason)
+    if park == "recovery":
+      return NextStepOwner("manual_park", self.park.reason)
+    manual = next((blocker for blocker in pending if blocker in MANUAL_WAIT_BLOCKERS), None)
+    if manual is not None:
+      return NextStepOwner("manual_park", manual)
+    if park == "automatic":
+      return NextStepOwner("automatic_park", self.park.reason)
+    if self.helpers:
+      return NextStepOwner("helper")
+    if any(not wait.delivery_pending or wait.resume_blocker in AUTOMATIC_WAIT_BLOCKERS
+           for wait in self.waits):
+      return NextStepOwner("wait")
+    if any(dep.automatic and (dep.outcome is None or dep.delivery_pending)
+           for dep in self.dependencies):
+      return NextStepOwner("dependency")
+    if any(not dep.automatic for dep in self.dependencies):
+      return NextStepOwner("none", "dependency_source")
+    if self.failed_attempt:
+      return NextStepOwner("none", "execution")
+    return NextStepOwner("none")
 
 
 def native_goal_handoffs(db: Session, goal: models.ChatGoal) -> GoalHandoffs:
@@ -261,14 +346,11 @@ def project_handoff(*, owner_input: bool, running: bool, waits: list[dict],
     return {"kind": "working", "reason": None}
   if park["kind"] in {"owner_input", "recovery"}:
     return park
-  if any(blocker in {"manual_resume", "resume_failed", "restart"} for blocker in blockers):
-    return {"kind": "recovery", "reason": next(
-      blocker for blocker in blockers if blocker in {"manual_resume", "resume_failed", "restart"}
-    )}
+  manual = next((blocker for blocker in blockers if blocker in MANUAL_WAIT_BLOCKERS), None)
+  if manual is not None:
+    return {"kind": "recovery", "reason": manual}
   if park["kind"] == "automatic" or helper_count > 0 or any(
-    not wait.get("delivery_pending") or wait.get("resume_blocker") in {
-      None, "provider_park", "live_turn",
-    }
+    not wait.get("delivery_pending") or wait.get("resume_blocker") in AUTOMATIC_WAIT_BLOCKERS
     for wait in waits
   ):
     return {"kind": "automatic", "reason": park.get("reason")}

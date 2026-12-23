@@ -206,7 +206,7 @@ def _native_handoff_diagnostics(handoffs):
     ]}
   return {
     'running': handoffs.running, 'failed_attempt': handoffs.failed_attempt,
-    'progress_owned': handoffs.progress_owned,
+    'next_step_owner': asdict(handoffs.next_step_owner),
     'card': asdict(handoffs.card) if handoffs.card else None,
     'park': asdict(handoffs.park) if handoffs.park else None,
     'waits': sample(handoffs.waits), 'helpers': sample(handoffs.helpers),
@@ -268,7 +268,7 @@ def dependency_source_blocker(db: Session, row: models.GoalDependency, *,
   if claim.owner_goal_id:
     if goal is None or goal.status != 'open':
       return 'source_held' if goal is not None and goal.status == 'stopped' else 'source_failed'
-    if handoffs.progress_owned:
+    if handoffs.next_step_owner.owned:
       return None
     # FinishRun commits before PromotePending admits the one bounded clean
     # settlement. A reconciler in that gap must not declare the source dead.
@@ -307,7 +307,7 @@ def dependency_source_blocker(db: Session, row: models.GoalDependency, *,
   else:
     if run is None:
       return 'owner_not_progressing'
-    if handoffs.progress_owned:
+    if handoffs.next_step_owner.owned:
       return None
     return 'owner_not_progressing'
 
