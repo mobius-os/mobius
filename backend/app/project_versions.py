@@ -191,16 +191,21 @@ def keeps_file_of(size: int) -> bool:
   return size <= MAX_VERSION_BYTES
 
 
-def _read_version(target: Path) -> tuple[str, bytes | None] | None:
-  """The file's revision and content now (None for the content of one larger
-  than any project version); None when there is no regular file there."""
+_ANY_VERSION = object()
+
+
+def keep_file(project_id: str, target: Path, *, planned: str | None | object = _ANY_VERSION) -> str | None:
+  """Keep the file's current content and return its revision; None when
+  there is no regular file there. A file larger than any project version is
+  not kept here (``keeps_file_of``; a write that replaces it keeps it whole
+  first: ``keep_original``), but its revision is still returned so callers
+  record the truth; nor, with ``planned``, is any version but that one."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
     size = target.stat().st_size
     if not keeps_file_of(size):
-      revision = workspace_files.file_revision(target)
-      return (revision, None) if revision is not None else None
+      return workspace_files.file_revision(target)
     with target.open("rb") as source:
       # A direct writer can grow the file after the size check. Hash
       # the rest on the same handle without buffering the whole file.
@@ -212,24 +217,12 @@ def _read_version(target: Path) -> tuple[str, bytes | None] | None:
           digest.update(extra)
           for chunk in iter(lambda: source.read(128 * 1024), b""):
             digest.update(chunk)
-          return digest.hexdigest(), None
+          return digest.hexdigest()
         content += extra
   except OSError:
     return None
-  return revision_of(content), content
-
-
-def keep_file(project_id: str, target: Path) -> str | None:
-  """Keep the file's current content and return its revision; None when
-  there is no regular file there. A file larger than any project version is
-  not kept here (``keeps_file_of``; a write that replaces it keeps it whole
-  first: ``keep_original``), but its revision is still returned so callers
-  record the truth."""
-  found = _read_version(target)
-  if found is None:
-    return None
-  revision, content = found
-  return revision if content is None else keep(project_id, content)
+  revision = revision_of(content)
+  return keep(project_id, content) if planned is _ANY_VERSION or revision == planned else revision
 
 
 def _stored_size_limit(size: int) -> int:
@@ -661,13 +654,8 @@ def keep_original(
   except OSError:
     return None
   if size <= MAX_VERSION_BYTES:
-    found = _read_version(target)
-    if found is None:
-      return None
-    revision, content = found
-    if revision == planned and content is not None:
-      keep(project_id, content)
-    return Kept(revision)
+    revision = keep_file(project_id, target, planned=planned)
+    return Kept(revision) if revision is not None else None
   originals = _originals(project_id)
   with _project_lock(project_id, exclusive=False):
     originals.mkdir(exist_ok=True)

@@ -578,8 +578,8 @@ def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
   real = project_versions.keep_file
   done = []
 
-  def keep_then_edit(project_id, path):
-    kept = real(project_id, path)
+  def keep_then_edit(project_id, path, **planned):
+    kept = real(project_id, path, **planned)
     if path == target and not done:
       done.append(True)
       target.write_text(text)
@@ -812,8 +812,8 @@ def test_a_delete_never_removes_a_folder_put_in_place_of_the_file_it_decided_on(
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_swap(project, path):
-    kept = real(project, path)
+  def keep_then_swap(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and path.is_file():
       path.unlink()
       path.mkdir()
@@ -837,8 +837,8 @@ def test_a_failed_move_never_removes_a_file_it_did_not_write_at_its_new_name(cli
   project_id, _mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_interfere(project, path):
-    kept = real(project, path)
+  def keep_then_interfere(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and not (root / "renamed.txt").exists():
       (root / "renamed.txt").write_text("written directly\n")
       path.write_text("edited meanwhile\n")
@@ -2521,6 +2521,7 @@ def test_an_edit_made_between_plan_and_backup_leaves_nothing_uncounted(client, a
     target.write_bytes(planned)
   write = project_writes.Write(
     project_id=project_id, root=root, path="file.bin", content=b"theirs",
+    replaces=project_versions.revision_of(planned) if planned is not None else None,
     actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
   )
   before = _versions_counted(project_id)
