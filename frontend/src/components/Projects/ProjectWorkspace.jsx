@@ -102,6 +102,8 @@ export default function ProjectWorkspace({
   onRenameEnd,
   membership = null,
   onDelete,
+  // A link member's way out (SharedProjectWorkspace), offered in Settings › People.
+  onLeave = null,
 }) {
   const member = membership != null
   const canEdit = !member || roleAllows(membership.role, 'editor')
@@ -121,6 +123,8 @@ export default function ProjectWorkspace({
   const openQuickOpen = useCallback(() => { openQuickOpenHistory(); setQuickOpen(true) }, [openQuickOpenHistory])
   // Filing one of the owner's existing chats under this project.
   const [linkingChat, setLinkingChat] = useState(false)
+  const { open: openChatLinkerHistory, close: closeChatLinker } = useHistoryDismiss(() => setLinkingChat(false))
+  const openChatLinker = () => { openChatLinkerHistory(); setLinkingChat(true) }
   // Back closes the settings window, but never past unsaved Knowledge text:
   // the window puts its history entry back and asks first (settingsLeaveRef).
   const settingsLeaveRef = useRef(null)
@@ -170,7 +174,7 @@ export default function ProjectWorkspace({
   const stepBack = useProjectBackSteps({
     phone: compact,
     inFront,
-    overlayOpen: quickOpen || !!settingsSection,
+    overlayOpen: quickOpen || linkingChat || !!settingsSection,
     drawerOpen,
     setDrawerOpen,
     filesIn,
@@ -573,12 +577,11 @@ export default function ProjectWorkspace({
         id={`project-chats-${project.id}`}
         tab={chatsTab}
         onTab={setChatsTab}
-        extra={!member && chatsTab === 'mine' && !linkingChat && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={() => setLinkingChat(true)}><Plus size={14} aria-hidden="true" /></button>}
+        extra={!member && chatsTab === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
       />
       <div id={`project-chats-${project.id}-panel`} role="tabpanel" aria-labelledby={`project-chats-${project.id}-tab-${chatsTab}`}>
         {chatsTab === 'mine' ? (
           <>
-            {!member && linkingChat && <ProjectChatLinker projectId={project.id} onClose={() => setLinkingChat(false)} />}
             {listState(chatsQuery) || (member ? (
               // A member's chats live on the owner's Möbius and open in their own tab.
               <GuestChatList
@@ -738,6 +741,7 @@ export default function ProjectWorkspace({
                   linkedApp={linkedApp}
                   onOpenApp={onOpenApp}
                   canBuild={canEdit}
+                  compact={compact}
                   onOpen={artifactId => openTab(`artifact:${artifactId}`)}
                   onEditSource={path => { openTab(`file:${path}`); setRequestedFile({ path, key: Date.now() }) }}
                 />
@@ -837,6 +841,7 @@ export default function ProjectWorkspace({
       {compact && projectNav}
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
+      {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
       {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
       {settingsSection && <ProjectSettings
         project={project}
@@ -848,6 +853,7 @@ export default function ProjectWorkspace({
         membership={membership}
         onRename={onRename}
         onDelete={onDelete}
+        onLeave={onLeave}
         onOpenChat={onOpenChat}
       />}
     </section>

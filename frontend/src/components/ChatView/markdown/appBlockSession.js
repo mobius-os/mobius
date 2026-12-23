@@ -22,9 +22,11 @@ const SESSION_TONES = new Set(['neutral', 'success', 'attention', 'danger', 'acc
  *  `context` (chat id, newest block) and `moebius:app-block-refresh` hints.
  *  `lines-v1` draws a row's `lines` change size after its `meta`.
  *  `ask-v1` (only for an app admitted to `chat.blocks.ask`, passiveAskAllowed)
- *  adds the host-drawn `ask`. An app that does not see a feature is on an
+ *  adds the host-drawn `ask`. `tap-confirm-v1` lets a confirming action say
+ *  `direct: true`: its list is drawn as the rows from the start and its own
+ *  label is the one Confirm, with no Not now (nothing is pending to cancel). An app that does not see a feature is on an
  *  older host, or lacks the grant, and should keep its older presentation. */
-export const SESSION_FEATURES = Object.freeze(['row-state', 'rows-v2', 'lines-v1'])
+export const SESSION_FEATURES = Object.freeze(['row-state', 'rows-v2', 'lines-v1', 'tap-confirm-v1'])
 export const ASK_FEATURE = 'ask-v1'
 const RECOVERY_ERROR = 'This app session needs recovery. Open the app to check the result before trying again.'
 export const INCOMPLETE_CONFIRMATION = 'Open the app to review this action. Its full current identity is unavailable here.'
@@ -74,6 +76,8 @@ function sessionAction(raw) {
   return {
     key: raw.key, label: shortText(raw.label, SESSION_LIMITS.label),
     disabled: raw.disabled === true || incomplete, busy: raw.busy === true, confirming, confirmation,
+    // One-tap Confirm: the same app-built list and arming, drawn under the action's label.
+    direct: confirming && raw.direct === true,
     hidden: raw.hidden === true,
     note: incomplete ? INCOMPLETE_CONFIRMATION : shortText(raw.note, SESSION_LIMITS.note),
     tone: tone(raw.tone), status: shortText(raw.status, SESSION_LIMITS.status), statusTone: tone(raw.statusTone),

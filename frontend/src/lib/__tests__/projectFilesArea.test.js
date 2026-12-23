@@ -129,11 +129,11 @@ test('the view switch shows only with something to switch to', () => {
   const inProject = { file: 'readme.md', onOpenFile() {}, openFiles: ['readme.md'] }
   // Only the file's changes to show, and they are not chosen: no switch.
   const plain = renderFinder({ ...inProject, status: changed([{ path: 'readme.md', status: 'modified' }]) })
-  assert.match(plain, /<strong>readme\.md<\/strong>/)
-  assert.doesNotMatch(plain, /project-finder__view-switch/)
+  assert.match(plain, /class="project-toolbar"/)
+  assert.doesNotMatch(plain, /aria-label="File view"/)
   // A removed file opens on its changes: the switch is there to show them.
   const removed = renderFinder({ ...inProject, status: changed([{ path: 'readme.md', status: 'deleted' }]) })
-  assert.match(removed, /class="project-finder__view-switch" role="group" aria-label="File view"/)
+  assert.match(removed, /role="group" aria-label="File view"/)
   assert.match(removed, /aria-pressed="true"[^>]*>Changes</)
 })
 

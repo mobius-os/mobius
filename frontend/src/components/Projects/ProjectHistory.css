@@ -12,18 +12,9 @@
 .project-versions__more:hover { color: var(--text); background: var(--surface); }
 
 .project-version { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.project-version__head { flex: none; min-height: 42px; display: flex; align-items: center; gap: 10px; padding: 4px clamp(9px, 2vw, 13px); border-bottom: 1px solid var(--border-light); }
-.project-version__title { flex: 1 1 96px; min-width: 0; display: flex; align-items: baseline; gap: 10px; overflow: hidden; white-space: nowrap; }
-.project-version__title strong { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.project-version__title span { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; }
-.project-version .project-finder__diff-layout { flex: none; display: flex; gap: 2px; margin-left: 0; padding: 0; border: 0; }
-.project-version .project-finder__diff-layout button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
-.project-version .project-finder__diff-layout button:hover { color: var(--text); }
-.project-version .project-finder__diff-layout button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
-.project-version__actions { flex: none; }
-.project-version__actions button { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 9px; border: 0; border-radius: 7px; color: var(--text); background: transparent; font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
-.project-version__actions button:hover { background: var(--surface); }
-.project-version__actions button:disabled { opacity: .5; cursor: default; }
+.project-version__title { flex: 1 1 96px; min-width: 0; display: flex; align-items: baseline; gap: 10px; padding: 0 6px; overflow: hidden; white-space: nowrap; }
+.project-version__title strong { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-version__title span { overflow: hidden; color: var(--muted); text-overflow: ellipsis; }
 .project-version__files { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 32px; }
 .project-version__files > :first-child { margin-top: 12px; }
 /* The files are the shared change viewer's cards (DiffView), as in a chat's
@@ -40,18 +31,13 @@
 .project-version__file-actions button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px; color: var(--muted); background: transparent; cursor: pointer; }
 .project-version__file-actions button:hover { color: var(--text); background: var(--surface-2); }
 .project-version__file-actions button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
-.project-version .project-version__expand { flex: none; min-height: 30px; padding: 0 9px; border: 0; border-radius: 7px; color: var(--muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
-.project-version .project-version__expand:hover { color: var(--text); background: var(--surface); }
 .project-version--undone .file-diff-list__panel { opacity: .5; }
 .project-version__refused { display: grid; gap: 10px; justify-items: start; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--surface); font-size: 13px; line-height: 1.5; }
 .project-version__refused p { margin: 0; }
 .project-version__refused button { min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-weight: 500; cursor: pointer; }
 /* A phone's bar already names the change. */
-.project-workspace--compact .project-version__title strong,
-.project-workspace--compact .project-version > header .project-version__expand { display: none; }
+.project-workspace--compact .project-version__title strong { display: none; }
 @media (hover: none) {
-  .project-version .project-finder__diff-layout button { width: 44px; height: 44px; }
-  .project-version__actions button,
   .project-version__refused button, .project-versions__more { min-height: 44px; }
   .project-version__file-actions button { width: 44px; height: 44px; }
 }

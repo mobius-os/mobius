@@ -1139,11 +1139,23 @@ def test_settings_reads_the_amounts_the_service_sells(client, auth, service):
   assert read.json() == {**terms, "pairing": pairing}
 
 
+def test_the_pay_sheet_reads_the_balance_alone(client, auth, service):
+  assert client.get("/api/identity/credits/balance", headers=auth).status_code == 409
+  credits_client.pair("https://www.mobius.you/credits", "mbc_example_key")
+  answer = {"available": "0.10", "available_micro": 100_000, "owed_micro": 0, "restriction": None, "currency": "gbp"}
+  service.answers["balance"] = (200, answer)
+  calls = len(service.calls)
+  read = client.get("/api/identity/credits/balance", headers=auth)
+  assert (read.status_code, read.json()) == (200, answer)
+  assert [call["url"] for call in service.calls[calls:]] == ["https://www.mobius.you/credits/api/billing/balance"]
+
+
 # --- Credits management is its own grant ---------------------------------------
 
 # Every route that reads or moves the owner's money, with a body it accepts.
 OWNER_CREDIT_ROUTES = [
   ("GET", "/api/identity/credits", None),
+  ("GET", "/api/identity/credits/balance", None),
   ("GET", "/api/identity/credits/transactions", None),
   ("GET", "/api/identity/credits/purchase-terms", None),
   ("GET", f"/api/identity/credits/topups/{TOPUP_ID}", None),

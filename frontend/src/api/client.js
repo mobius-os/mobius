@@ -1380,6 +1380,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {
@@ -2086,6 +2087,7 @@ export const api = {
     check: () => apiFetch('/platform/check', { method: 'POST' }),
     // Read-only preview of the incoming update, shown for review before Apply.
     updatePreview: ({ intent = 'update' } = {}) => apiFetch(`/platform/update-preview?intent=${encodeURIComponent(intent)}`),
+    updateFileDiff: ({ base, target, path }) => apiFetch(`/platform/update-preview/file-diff?${new URLSearchParams({ base, target, path })}`),
     updateProgress: () => apiFetch('/platform/update-progress'),
     apply: (plan) => apiFetch('/platform/apply', {
       method: 'POST',

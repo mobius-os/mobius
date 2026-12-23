@@ -258,7 +258,7 @@ test('a recovery hold says why once, in the block notice, not again on each acti
 
 test('the host advertises row-state and rows-v2, and a report can opt in to value-only row facts', async () => {
   const { SESSION_FEATURES } = await import('../markdown/appBlockSession.js')
-  assert.deepEqual([...SESSION_FEATURES], ['row-state', 'rows-v2', 'lines-v1'], 'rows-v2 extends row-state, which older apps still look for')
+  assert.deepEqual([...SESSION_FEATURES], ['row-state', 'rows-v2', 'lines-v1', 'tap-confirm-v1'], 'rows-v2 extends row-state, which older apps still look for')
   assert.equal(parseRows({ itemFacts: 'values' }).itemFacts, 'values')
   assert.equal(parseRows({ itemFacts: 'labels' }).itemFacts, '')
   assert.equal(sessionSnapshot(rowBlock(), parseRows({ itemFacts: 'values' })).itemFacts, 'values')

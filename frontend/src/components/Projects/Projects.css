@@ -437,9 +437,6 @@
 .project-workspace__results > h2 { margin-bottom: 14px; font-size: 17px; font-weight: 600; }
 .project-workspace__results > .project-artifacts { max-width: 760px; }
 .project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
-/* The phone's top bar already names the open file: its header keeps only
-   the folder path (ProjectFinder shows one for a file in a folder). */
-.project-workspace--compact .project-finder__pane-head strong { display: none; }
 /* The project's own tabs: the Möbius tab strip's look (.shell__tabstrip and
    .shell__tab), above the tab in front. Chats and results stay mounted while
    another tab is in front. */
@@ -546,9 +543,6 @@
 .project-preview--asset img { max-width: 100%; max-height: 100%; margin: auto; object-fit: contain; }
 .project-preview--asset iframe { min-height: 100%; border-radius: 8px; }
 .project-pdf { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface-2); }
-.project-pdf__toolbar { min-height: 38px; display: flex; align-items: center; justify-content: center; gap: 9px; border-bottom: 1px solid var(--border-light); color: var(--text); background: var(--surface); font-size: 12px; }
-.project-pdf__toolbar button { width: 30px; height: 30px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; color: inherit; background: transparent; cursor: pointer; }
-.project-pdf__toolbar button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
 .project-pdf__viewport { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 14px; }
 .project-pdf__viewport canvas { display: block; max-width: 100%; background: white; box-shadow: 0 4px 16px rgba(0, 0, 0, .28); }
 .project-document__empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 28px; color: var(--muted); text-align: center; }
@@ -650,8 +644,7 @@
 .project-finder__commit button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 13.5px; font-weight: 500; cursor: pointer; }
 .project-finder__commit button:disabled { opacity: .5; cursor: default; }
 .project-finder__commit small { color: var(--muted); font-size: 12px; }
-/* "History is off · Turn on", or the branch and GitHub: one quiet line on the
-   rows' own edges. */
+/* The branch and GitHub: one quiet line on the rows' own edges. */
 .project-finder__history { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; color: var(--muted); font-size: 14px; }
 .project-finder__history > svg { flex: none; }
 .project-finder__history > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -780,7 +773,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder[data-inspecting] .project-finder__explorer { display: none; }
 /* Inside a project the tree is in its sidebar: the Finder is the open file. */
 .project-finder--in-project .project-finder__pane { display: flex; }
-.project-finder--in-project .project-finder__pane-back { display: none; }
 .project-finder[data-inspecting] .project-finder__pane { display: flex; }
 
 @container project-finder (min-width: 680px) {
@@ -936,45 +928,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__menu button:hover { background: var(--surface-2); }
 .project-tree__menu .project-menu__danger { color: var(--danger); }
 
-.project-finder__pane-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 42px;
-  padding: 4px clamp(9px, 2vw, 13px);
-  border-bottom: 1px solid var(--border-light);
-}
-/* The file name keeps at least 96px; the actions give way instead, though
-   only what can shrink does (co-editors' names), so Done stays in view. */
-.project-finder__pane-title { flex: 1 0 96px; min-width: 0; display: grid; gap: 1px; }
-.project-finder__pane-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.project-finder__pane-head small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
-.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-finder__diff-total b { color: var(--green); font: inherit; }
 .project-finder__diff-total i { color: var(--danger); font: inherit; font-style: normal; }
 /* In the sidebar the counts are part of the row, in its own type. */
 .project-nav .project-finder__diff-total { font: 400 12px/1 var(--font); font-variant-numeric: tabular-nums; }
-.project-finder__pane-actions { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; }
-.project-finder__pane-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--text);
-  background: var(--surface);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-@container project-finder (max-width: 679px) {
-  .project-finder__pane-back { display: grid; }
-}
+/* Where the tree and the open file take turns, the file's bar starts with the
+   way back to the tree. */
 @container project-finder (min-width: 680px) {
-  .project-finder__pane-back { display: none; }
+  .project-finder .project-finder__pane-back { display: none; }
 }
 .project-finder__surface { flex: 1; min-height: 0; display: flex; }
 .project-finder__surface textarea {
@@ -1139,6 +1101,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   padding: 0;
 }
 .project-artifacts__list { width: 100%; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.project-artifacts__list--rows { grid-template-columns: minmax(0, 1fr); }
 .project-artifacts__row {
   width: 100%;
   display: grid;
@@ -1252,6 +1215,24 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* A phone's row: icon, name and state, and one menu. */
+.project-artifacts__card--row { overflow: visible; border-radius: 14px; }
+.project-artifacts__card--row .project-artifacts__meta { flex-wrap: nowrap; padding: 6px 6px 6px 8px; }
+.project-artifacts__card--row .project-artifacts__main { flex: 1 1 0; min-height: 52px; gap: 12px; }
+.project-artifacts__card--row .project-artifacts__copy { gap: 3px; }
+.project-artifacts__card--row .project-artifacts__copy strong { font-size: 14px; }
+.project-artifacts__card--row .project-artifacts__copy small { font-size: 12px; }
+.project-artifacts__card--row .project-artifacts__qualifier { white-space: normal; overflow-wrap: anywhere; }
+.project-artifacts__state--error { color: var(--danger-text); }
+.project-artifacts__state--stale { color: var(--warning-text); }
+.project-artifacts__state--ready { color: var(--green-text); }
+.project-artifacts__menu { position: relative; flex: none; }
+.project-artifacts__menu > .project-artifacts__action { width: 44px; }
+.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; overflow-y: auto; }
+.project-artifacts__menu .project-artifacts__menu-list--up { top: auto; bottom: calc(100% + 2px); }
+.project-artifacts__menu .m-menu__row { width: 100%; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger-text); }
+.project-artifacts__menu .m-menu__row:disabled { opacity: .45; cursor: default; }
 /* ── Status pill ────────────────────────────────────────────────────────────── */
 .artifact-pill {
   flex: 0 0 auto;
@@ -1281,18 +1262,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   color: var(--text);
   background: var(--bg);
 }
-.artifact-workspace__header {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 60px;
-  padding: 10px clamp(14px, 3vw, 30px);
-  border-bottom: 1px solid var(--border-light);
-}
-.artifact-workspace__identity { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.artifact-workspace__identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
-.artifact-workspace__identity small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
 .artifact-workspace__edit,
 .artifact-workspace__open-project {
   min-height: 36px;
@@ -1315,7 +1284,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .artifact-workspace__edit:focus-visible,
 .artifact-workspace__open-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .artifact-workspace__surface { flex: 1; min-height: 0; display: flex; }
-.artifact-workspace__surface:fullscreen { background: var(--bg); }
 .artifact-preview { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .artifact-preview__frame { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .artifact-preview--image { align-items: center; justify-content: center; overflow: auto; padding: 18px; }
@@ -1360,16 +1328,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > button { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .artifact-workspace__header {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-inline: 10px;
-  }
-  .artifact-workspace__header .project-use-together-button {
-    grid-column: 1 / -1;
-    width: 100%;
-  }
   .artifact-workspace__edit span { display: none; }
   .artifact-workspace__edit { width: 38px; padding: 0; }
   .project-build-button span { display: none; }
@@ -1469,16 +1427,26 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
      faint, rather than hidden behind a blind tap. */
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
 }
+/* A phone: the title with New project beside it, then the search with Sort at
+   its end, then one quiet line per project. Unpin is in the row's ••• menu. */
 @container projects-directory (max-width: 640px) {
-  .projects-directory__header { flex-wrap: wrap; align-items: flex-start; gap: 12px; }
-  .projects-directory__heading { flex: 1 1 100%; }
-  .projects-directory__actions { margin-left: auto; }
-  /* Once the header wraps, the sort button can sit far from the right edge, so
-     anchoring the 200px menu to it can push it off the left of the screen.
-     Anchor to the (relative) header instead and clamp the width so the menu
-     always stays within the viewport. */
-  .projects-sort { position: static; }
+  .projects-directory__header {
+    display: grid; grid-template: 'title create' auto 'search search' auto / minmax(0, 1fr) auto;
+    align-items: center; gap: 14px 10px; margin-bottom: 22px;
+  }
+  .projects-directory__heading p { display: none; }
+  .projects-directory__actions { display: contents; }
+  .projects-directory__actions .projects-add-menu { grid-area: create; margin: 0; }
+  .projects-directory__search { grid-area: search; width: auto; padding-right: 48px; }
+  .projects-sort { grid-area: search; justify-self: end; position: static; }
+  .projects-directory__tool { width: 44px; }
+  .projects-directory__tool:hover { background: transparent; }
+  /* Anchored to the (relative) header, so the menu always stays on screen. */
   .projects-sort__menu { right: 0; left: auto; width: min(200px, calc(100cqw - 24px)); }
+  .projects-collection__more { display: none; }
+  .projects-collection--rows .projects-collection__main { min-height: 60px; padding-block: 8px; }
+  .projects-collection--rows .projects-collection__pin { display: none; }
+  .projects-collection--rows .project-identity-icon { --project-icon-size: 36px !important; }
 }
 
 
@@ -1524,23 +1492,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__git-badge--modified { color: var(--warning); }
 .project-finder__git-badge--added, .project-finder__git-badge--untracked { color: var(--green); }
 .project-finder__git-badge--deleted, .project-finder__git-badge--conflict { color: var(--danger); }
-.project-finder__view-switch { display: flex; flex: 0 0 auto; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--border-light); }
-.project-finder__view-switch button { min-height: 36px; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
-.project-finder__view-switch button:hover { color: var(--text); background: var(--surface); }
-.project-finder__view-switch button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
-/* Side by side or inline, at the end of the file's views. */
-.project-finder__diff-layout { display: flex; gap: 2px; margin-left: auto; padding: 2px; border: 1px solid var(--border-light); border-radius: 8px; }
-.project-finder__view-switch .project-finder__diff-layout button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 9px; }
-/* On a phone, Edit and Done and the view switch are a finger's size; a
-   narrow pane under a mouse keeps the compact desktop sizes. After
-   their base rules, so it wins over them. */
-@media (hover: none) {
-  @container project-finder (max-width: 679px) {
-    .project-finder__pane-actions button,
-    .project-finder__view-switch button,
-    .project-finder__view-switch .project-finder__diff-layout button { min-height: 44px; }
-  }
-}
 
 /* Side-by-side diff: the last commit on the left, the file now on the right. */
 .project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); }

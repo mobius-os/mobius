@@ -15,9 +15,10 @@ import {
 import { formatRelativeTime } from '../../lib/relativeTime.js'
 import FileDiffList from '../DiffView/FileDiffList.jsx'
 import Spinner from '../ui/Spinner.jsx'
-import DiffLayoutSwitch, { useDiffLayout } from './DiffLayout.jsx'
+import { useDiffLayout } from './DiffLayout.jsx'
 import { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import { entryIcon } from './ProjectFileTree.jsx'
+import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import useNarrowerThan from './useNarrowerThan.js'
 import './ProjectHistory.css'
 
@@ -118,7 +119,7 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
 export function ProjectVersionView({ projectId, versionId, history, undo, canUndo = true, jump, onOpenFile }) {
   const [node, setNode] = useState(null)
   const narrow = !!useNarrowerThan(node, SPLIT_WIDTH)
-  const [layout, setLayout] = useDiffLayout(narrow)
+  const [layout, layouts] = useDiffLayout(narrow)
   const [whole, setWhole] = useState(() => new Set())
   const [foldable, setFoldable] = useState(() => new Set())
   const [expansion, setExpansion] = useState(null)
@@ -154,6 +155,11 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
   const refused = undo.refused?.id === version.id ? undo.refused : null
   const hidden = version.file_count - version.files.length
   const expanded = expansion?.expanded === true
+  // How the files are read: buttons where there is room, in the bar's menu where there is not.
+  const views = rows.length > 1 ? [...layouts, {
+    id: 'expand', label: expanded ? 'Collapse all files' : 'Expand all files', Icon: expanded ? FoldVertical : UnfoldVertical,
+    onClick: () => setExpansion({ expanded: !expanded }),
+  }] : layouts
   const toggleWhole = path => setWhole(current => {
     const next = new Set(current)
     if (!next.delete(path)) next.add(path)
@@ -180,22 +186,24 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
   )
   return (
     <section ref={setNode} className={`project-version${undone ? ' project-version--undone' : ''}`} aria-label={version.title}>
-      <header className="project-version__head">
+      <ProjectToolbar>
         <div className="project-version__title">
           <strong>{version.title}</strong>
           <span>{undone ? 'Undone' : version.first ? '' : `${versionAuthor(version)} · `}{undone ? ' · ' : ''}{fileCountLabel(version.file_count)} · {formatRelativeTime(savedAt(version))}</span>
         </div>
-        {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
-        {rows.length > 1 && <button type="button" className="project-version__expand" onClick={() => setExpansion({ expanded: !expanded })}>{expanded ? 'Collapse all' : 'Expand all'}</button>}
-        <DiffLayoutSwitch layout={layout} onLayout={setLayout} iconOnly />
-        {canUndo && !version.first && (
-          <div className="project-version__actions">
-            <button type="button" disabled={!!undo.busy} onClick={() => void undo.toggle(version)}>
-              {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />} {label}
-            </button>
+        <div className="project-toolbar__end">
+          {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
+          <div className="project-toolbar__group project-toolbar__wide" role="group" aria-label="Files view">
+            {views.map(({ id, label: name, Icon: ViewIcon, checked, onClick }) => <ToolbarButton key={id} label={name} Icon={ViewIcon} aria-pressed={checked} onClick={onClick} />)}
           </div>
-        )}
-      </header>
+          {canUndo && !version.first && (
+            <ToolbarButton action disabled={!!undo.busy} onClick={() => void undo.toggle(version)}>
+              {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />} {label}
+            </ToolbarButton>
+          )}
+          <ToolbarActions actions={views.map(view => ({ ...view, inMenu: true }))} />
+        </div>
+      </ProjectToolbar>
       <div className="project-version__files">
         {refused && (
           <div className="project-version__refused" role="alert">
