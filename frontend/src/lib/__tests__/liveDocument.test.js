@@ -715,3 +715,41 @@ test('the code editor forwards every connection option the page gives it', async
     assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
   }
 })
+
+test('typing from before the session answered is reported unconfirmed again once it is up', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  a.type(0, 'early\n')
+  assert.deepEqual(a.events, [['pending', true]])
+  while (!a.events.some(([what]) => what === 'up')) server.queue.shift()()
+  assert.deepEqual(a.events.slice(1), [['up', 'early\none\ntwo\n'], ['pending', true]])
+  server.flush()
+  assert.deepEqual(a.events.at(-1), ['pending', false])
+})
+
+test('an editor that closed can end its session at once, handing back what was not confirmed', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'mine\n')
+  assert.equal(a.doc.confirmed(), 'one\ntwo\n')
+  a.doc.detach()
+  a.doc.stop()
+  a.doc.stop()
+  assert.deepEqual(a.events.filter(([what]) => what === 'end'), [
+    ['end', { reason: 'closed', pending: true, base: 'one\ntwo\n', text: 'mine\none\ntwo\n' }],
+  ])
+  assert.equal(server.sockets[0].closed, true)
+})
+
+test('a newer version reaching the editor before its session is what typing is based on', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\nthree\n')
+  let opened = 'one\ntwo\nthree\n'
+  const a = editor(server, FakeSocket, { opened, tokens: { opened: () => opened } })
+  // The file as it was read again, before the session wrote its last line.
+  opened = 'one\ntwo\n'
+  a.type(8, '', 14)
+  server.flush()
+  assert.equal(a.text(), 'one\ntwo\nthree\n')
+  assert.equal(server.text.toString(), 'one\ntwo\nthree\n', 'not taken for a deletion')
+})
