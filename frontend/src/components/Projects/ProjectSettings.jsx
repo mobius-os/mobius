@@ -130,6 +130,8 @@ export function ProjectSettingsCard({
   onClose,
   onRename = null,
   onDelete = null,
+  // A link member leaving the project (it asks first): People offers it.
+  onLeave = null,
   // People and Version control belong to the project's own owner, not a live copy.
   canShare = true,
   // Version control: a contribution chat opens beside it.
@@ -174,7 +176,7 @@ export function ProjectSettingsCard({
           {current.id === 'general' && <GeneralSection key={project.id} project={project} onRename={onRename} onDelete={onDelete} />}
           {current.id === 'knowledge' && <ProjectInstructions key={project.id} project={project} isOwner={membership == null} readOnly={membership != null && !roleAllows(membership.role, 'editor')} onDirtyChange={onDirtyChange} />}
           {current.id === 'people' && (membership != null
-            ? <MemberPeople people={membership.members || []} />
+            ? <MemberPeople people={membership.members || []} onLeave={onLeave} />
             : <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />)}
           {current.id === 'version-control' && <ProjectGitPanel key={project.id} project={project} onOpenChat={onOpenChat} onClose={onClose} />}
         </div>
@@ -185,10 +187,24 @@ export function ProjectSettingsCard({
 
 function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 
-// A member's read-only view of who is in the project.
-function MemberPeople({ people }) {
-  if (people.length === 0) return <p className="project-collab__empty">Only you so far.</p>
+// A member's read-only view of who is in the project, and (for a link
+// member) the way to leave it.
+function MemberPeople({ people, onLeave = null }) {
+  const leave = onLeave && <>
+    <h3 className="project-settings__danger-label">Leave</h3>
+    <div className="project-settings__danger">
+      <div className="project-settings__row">
+        <span>
+          <strong>Leave project</strong>
+          <small>Ends your access here. You’ll need a new invitation to come back.</small>
+        </span>
+        <Button variant="outline" color="danger" className="project-settings__button" onClick={onLeave}>Leave</Button>
+      </div>
+    </div>
+  </>
+  if (people.length === 0) return <><p className="project-collab__empty">Only you so far.</p>{leave}</>
   return (
+    <>
     <div className="project-collab__claims">
       {people.map(person => (
         <div key={person.id} className="project-collab__claim">
@@ -197,6 +213,8 @@ function MemberPeople({ people }) {
         </div>
       ))}
     </div>
+    {leave}
+    </>
   )
 }
 

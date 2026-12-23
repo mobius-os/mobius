@@ -32,19 +32,19 @@ test('Automatic updates is one icon row: schedule with next run, then the last r
   assert.match(html, /^<section class="platform-updates__group auto-update__group" aria-label="Automatic updates">/)
   assert.match(html, /<h3[^>]*>Automatic updates<\/h3>/)
   assert.match(html, /settings-item__icon settings-item__icon--dot settings-item__icon--dot-on/)
-  assert.match(html, /Every Sunday at 03:00 · next Sun 20 Dec<\/span>/)
-  assert.match(html, /auto-update__last">Last run Sun 13 Dec at 03:00 · no update was available<\/span>/)
-  assert.match(html, />Edit schedule<\/button>/)
+  assert.match(html, /Sundays at 03:00 · next 20 Dec<\/span>/)
+  assert.match(html, /auto-update__last">Last run 13 Dec at 03:00 · no update was available<\/span>/)
+  assert.match(html, /<button[^>]*aria-label="Edit schedule"[^>]*>Edit<\/button>/)
   assert.doesNotMatch(html, /<dl|<dt>|<hr/)
   assert.equal((html.match(/<section/g) || []).length, 1)
 })
 
-test('the last run dot follows the outcome: green updated, amber waiting, red failed, none without a run', () => {
+test('the last run follows the outcome: only its time when it updated, and otherwise what happened, amber waiting and red failed', () => {
   const previous = { ...controller.view }
   const withRun = last_run => { controller.view = { ...previous, last_run } }
   try {
     withRun({ at: '2026-12-12T14:00:00Z', outcome: 'updated', tone: 'ok', text: 'Updated. Your local changes are kept.' })
-    assert.match(renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true })), /auto-update__last auto-update__last--ok">Last run [^<]* · updated, your changes kept</)
+    assert.match(renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true })), /auto-update__last auto-update__last--ok">Last run 13 Dec at 03:00</)
     withRun({ at: '2026-12-12T14:00:00Z', outcome: 'needs_help', tone: 'warn', text: 'Stopped: the update needs help.' })
     assert.match(renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true })), /auto-update__last--warn"/)
     withRun({ at: '2026-12-12T14:00:00Z', outcome: 'failed', tone: 'warn', text: 'Failed. Nothing changed.' })
@@ -138,7 +138,7 @@ test('missing schedules disable editing, distinguish loading from failure, and e
   try {
     Object.assign(controller, { view: null, loadError: '', loading: true })
     const loading = renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true }))
-    assert.match(loading, /<button[^>]*disabled=""[^>]*>Edit schedule<\/button>/)
+    assert.match(loading, /<button[^>]*disabled=""[^>]*>Edit<\/button>/)
     assert.equal((loading.match(/Checking…/g) || []).length, 2)
     Object.assign(controller, { loadError: 'Could not refresh the schedule. Try again.', loading: false })
     const failed = renderToStaticMarkup(createElement(AutomaticUpdatesRows, { active: true }))

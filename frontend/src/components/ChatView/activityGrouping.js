@@ -1,4 +1,4 @@
-import { isDistinctiveActivityTool, isRoutineTool } from './toolActivityLabel.js'
+import { isDistinctiveActivityTool, isRoutineTool, isViewedImageTool } from './toolActivityLabel.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -138,7 +138,13 @@ export function groupActivityRuns(entries) {
     if (type === 'text' && typeof content === 'string' && !content.trim()) continue
     if (isDistinctiveActivityTool(entry?.item)) {
       flush()
-      nodes.push({ group: [entry] })
+      // Back-to-back image views share one line and one thumbnail strip.
+      const last = nodes[nodes.length - 1]
+      if (isViewedImageTool(entry.item) && last?.group?.every(prior => isViewedImageTool(prior.item))) {
+        last.group.push(entry)
+      } else {
+        nodes.push({ group: [entry] })
+      }
     } else if (isActivityRunEntry(entry)) {
       run.push(entry)
     } else {

@@ -108,8 +108,8 @@ const QUOTE = { payout_id: 'w-1', send_minor: 15_000, fee_minor: 2_000, quote_ve
 test('a quote shows the fee and what arrives, with only confirm and cancel', () => {
   const html = render({ ...READY, withdraw_available: false, quote: QUOTE,
     withdraw_unavailable_reason: 'confirm or cancel the withdrawal you were quoted first' })
-  for (const words of ['\\$170<', '−\\$20<', '341\\.23 BAM', 'Nothing is sent until you confirm',
-    'If your bank sends the money back later, Stripe keeps its \\$20 fee']) {
+  for (const words of ['\\$170\\.00<', '−\\$20\\.00<', '341\\.23 BAM', 'Nothing is sent until you confirm',
+    'If your bank sends the money back later, Stripe keeps its \\$20\\.00 fee']) {
     assert.match(html, new RegExp(words))
   }
   assert.match(html, /<button(?![^>]*disabled)[^>]*>Confirm withdrawal</)
@@ -143,13 +143,33 @@ test('recent withdrawals say where each one stands', () => {
   const html = render({ ...READY, withdrawals: ['quoted', 'returned', 'needs_review', 'canceled', 'sent'].map(row) })
   assert.match(html, /Withdrawal · Returned by your bank/)
   // Only a returned one names what came back, without the fee Stripe kept.
-  assert.equal(html.split('$150 back in your earnings').length, 2)
+  assert.equal(html.split('$150.00 back in your earnings').length, 2)
   assert.match(html, /Withdrawal · Being checked by Möbius/)
   // The open quote is asked about above, and only the newest three are listed.
   assert.doesNotMatch(html, /Waiting for you|Withdrawal · Sent/)
   // What the bank receives is said only of money that went or is going there.
   assert.doesNotMatch(html, /341/)
   assert.match(render({ ...READY, withdrawals: [row('sent', 0)] }), /341\.23 BAM/)
+})
+
+test('a withdrawal the bank refused says why, and the newest asks for new details', () => {
+  const row = (id, fields) => ({ id, status: 'returned', amount_minor: 17_000, fee_minor: 0, created_at: '2026-12-20T10:00:00Z', ...fields })
+  const wrong = { bank_details_reason: 'The account number is wrong.' }
+  const html = render({ ...READY, withdrawals: [row('b', wrong), row('a', { ...wrong, status: 'canceled' })] })
+  assert.equal(html.split('The account number is wrong.').length, 3)
+  assert.equal(html.split('Change your bank details before you withdraw again.').length, 2)
+  // Returned without a fee, all of it is back.
+  assert.match(html, /\$170\.00 back in your earnings/)
+  assert.doesNotMatch(render({ ...READY, withdrawals: [row('b', { bank_details_reason: null })] }), /Change your bank details/)
+})
+
+test('earnings say what is owed and that it comes out first', () => {
+  const owing = { owed_micro: 1_380_000, owed: '1.38' }
+  const html = render({ ...READY, ...owing })
+  assert.match(html, /You owe<[\s\S]*never out of your bank[\s\S]*−\$1\.38</)
+  assert.match(render({ ...owing, convert_available: false }), /When it does, the \$1\.38 you owe comes out first/)
+  assert.doesNotMatch(render({ ...READY, owed_micro: 0, owed: '0.00' }), /owe/)
+  assert.doesNotMatch(render(READY), /You owe/)
 })
 
 test('incomplete or imprecise amounts cannot be confirmed', () => {

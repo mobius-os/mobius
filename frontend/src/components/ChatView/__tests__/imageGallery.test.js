@@ -12,7 +12,7 @@ const gallerySource = readFileSync(
   'utf8',
 )
 const lightboxSource = readFileSync(
-  new URL('../markdown/ImageLightbox.jsx', import.meta.url),
+  new URL('../markdown/ImageLightboxViewer.jsx', import.meta.url),
   'utf8',
 )
 const markdownCss = readFileSync(
