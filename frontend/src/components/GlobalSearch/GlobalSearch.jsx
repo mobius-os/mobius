@@ -1,14 +1,8 @@
 /* GlobalSearch is the shell command palette and cross-workspace search dialog. */
-import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Chat,
-  MagnifyingGlassSearch,
-  X,
-} from '@openai/apps-sdk-ui/components/Icon'
+import { Chat, MagnifyingGlassSearch } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
-import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { requestChatSearchReveal } from '../../lib/chatSearchReveal.js'
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
 import AppIcon from '../AppIcon.jsx'
@@ -37,8 +31,7 @@ import {
   readRecentSelections,
   resolveRecentSelections,
 } from '../../lib/recentSelections.js'
-import './GlobalSearch.css'
-import { useOverlayHost } from '../ui/PaneHost.jsx'
+import SearchWindow from './SearchWindow.jsx'
 
 const SEARCH_DEBOUNCE_MS = 180
 
@@ -207,11 +200,8 @@ function useNarrowSearchField() {
 }
 
 export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onRunCommand }) {
-  // Window-scoped by design (PaneHost.jsx): search spans the whole workspace.
-  const windowHost = useOverlayHost('window').host
   const dialogRef = useRef(null)
   const narrowField = useNarrowSearchField()
-  const inputRef = useRef(null)
   const contentRef = useRef(null)
   const chatSearchControllerRef = useRef(null)
   const latestQueryRef = useRef('')
@@ -230,12 +220,6 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
   // paged; read any older recent chat's row by id.
   chatQueries.list.useRowsPresent(recentSelectionRefs, chatsQuery.data)
   const projectsQuery = projectQueries.list.useQuery()
-
-  useDialogFocus({
-    containerRef: dialogRef,
-    initialFocusRef: inputRef,
-    onClose,
-  })
 
   useEffect(() => {
     const normalizedQuery = query.trim()
@@ -449,149 +433,104 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
       selection.kind === 'app' ? appsQuery.isLoading : chatsQuery.isLoading
     ))
 
-  return createPortal(
-    <div
-      className="global-search__overlay"
-      role="presentation"
-      onPointerDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
+  return (
+    <SearchWindow
+      id="global-search-dialog"
+      title="Search & commands"
+      subtitle="Workspace actions, chats, projects, and installed apps"
+      shortcut={shortcutLabel(SHELL_SHORTCUTS.openSearch)}
+      query={query}
+      onQuery={next => { setQuery(next); setSelectionIndex(0) }}
+      dialogRef={dialogRef}
+      contentRef={contentRef}
+      input={{
+        onKeyDown: handleSearchKeyDown,
+        placeholder: narrowField ? NARROW_SEARCH_PLACEHOLDER : SEARCH_PLACEHOLDER,
+        'aria-label': SEARCH_PLACEHOLDER,
+        role: 'combobox',
+        'aria-autocomplete': 'list',
+        'aria-controls': resultListIds || undefined,
+        'aria-expanded': selectableResults.length > 0,
+        'aria-activedescendant': activeResultIndex === -1
+          ? undefined
+          : `global-search-result-${activeResultIndex}`,
       }}
+      onClose={onClose}
     >
-      <div
-        id="global-search-dialog"
-        ref={dialogRef}
-        className="global-search"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="global-search-title"
-      >
-        <header className="global-search__header">
-          <div>
-            <h2 id="global-search-title" className="global-search__title">Search &amp; commands</h2>
-            <p className="global-search__subtitle">Workspace actions, chats, projects, and installed apps</p>
-          </div>
-          <button
-            type="button"
-            className="global-search__close"
-            aria-label="Close search"
-            onClick={onClose}
-          >
-            <X width={20} height={20} aria-hidden="true" />
-          </button>
-        </header>
+      {!normalizedQuery && resultGroups.length === 0 && (
+        <div className="global-search__empty">
+          <span className="global-search__empty-icon" aria-hidden="true">
+            <MagnifyingGlassSearch width={30} height={30} />
+          </span>
+          <h3>{loadingRecentSelections ? 'Loading recent destinations…' : 'No commands are available'}</h3>
+          <p>
+            {loadingRecentSelections
+              ? 'Your recently opened chats and apps will appear here.'
+              : 'Search for a command, chat, or app.'}
+          </p>
+        </div>
+      )}
 
-        <label className="global-search__input-wrap">
-          <MagnifyingGlassSearch width={21} height={21} aria-hidden="true" />
-          <input
-            ref={inputRef}
-            type="search"
-            value={query}
-            onChange={event => {
-              setQuery(event.target.value)
-              setSelectionIndex(0)
-              if (contentRef.current) contentRef.current.scrollTop = 0
-            }}
-            onKeyDown={handleSearchKeyDown}
-            placeholder={narrowField ? NARROW_SEARCH_PLACEHOLDER : SEARCH_PLACEHOLDER}
-            aria-label={SEARCH_PLACEHOLDER}
-            role="combobox"
-            aria-autocomplete="list"
-            aria-controls={resultListIds || undefined}
-            aria-expanded={selectableResults.length > 0}
-            aria-activedescendant={
-              activeResultIndex === -1
-                ? undefined
-                : `global-search-result-${activeResultIndex}`
-            }
-            autoComplete="off"
-            spellCheck="false"
-          />
-          <kbd>{shortcutLabel(SHELL_SHORTCUTS.openSearch)}</kbd>
-        </label>
-
-        <div
-          ref={contentRef}
-          className="global-search__content"
-          aria-live="polite"
-        >
-          {!normalizedQuery && resultGroups.length === 0 && (
-            <div className="global-search__empty">
-              <span className="global-search__empty-icon" aria-hidden="true">
-                <MagnifyingGlassSearch width={30} height={30} />
-              </span>
-              <h3>{loadingRecentSelections ? 'Loading recent destinations…' : 'No commands are available'}</h3>
-              <p>
-                {loadingRecentSelections
-                  ? 'Your recently opened chats and apps will appear here.'
-                  : 'Search for a command, chat, or app.'}
-              </p>
-            </div>
-          )}
-
-          {resultGroups.length > 0 && (
-            <div className="global-search__groups">
-              {resultGroups.map(group => (
-                <section
-                  key={group.listId}
-                  className="global-search__group"
+      {resultGroups.length > 0 && (
+        <div className="global-search__groups">
+          {resultGroups.map(group => (
+            <section
+              key={group.listId}
+              className="global-search__group"
+              aria-labelledby={group.headingId}
+            >
+              <div className="global-search__group-heading">
+                <h3 id={group.headingId}>
+                  {group.label} <span>{group.rows.length}</span>
+                </h3>
+                {group.clearable && (
+                  <button
+                    type="button"
+                    className="global-search__clear"
+                    onClick={clearSelectionHistory}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {group.status === 'loading' && (
+                <p className="global-search__status" role="status">Searching chats…</p>
+              )}
+              {group.status === 'error' && (
+                <p className="global-search__status global-search__status--error" role="alert">
+                  Chat search is unavailable right now. App results still work.
+                </p>
+              )}
+              {group.rows.length > 0 && (
+                <div
+                  id={group.listId}
+                  className="global-search__results"
+                  role="listbox"
                   aria-labelledby={group.headingId}
                 >
-                  <div className="global-search__group-heading">
-                    <h3 id={group.headingId}>
-                      {group.label} <span>{group.rows.length}</span>
-                    </h3>
-                    {group.clearable && (
-                      <button
-                        type="button"
-                        className="global-search__clear"
-                        onClick={clearSelectionHistory}
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                  {group.status === 'loading' && (
-                    <p className="global-search__status" role="status">Searching chats…</p>
-                  )}
-                  {group.status === 'error' && (
-                    <p className="global-search__status global-search__status--error" role="alert">
-                      Chat search is unavailable right now. App results still work.
-                    </p>
-                  )}
-                  {group.rows.length > 0 && (
-                    <div
-                      id={group.listId}
-                      className="global-search__results"
-                      role="listbox"
-                      aria-labelledby={group.headingId}
-                    >
-                      {group.rows.map(row => (
-                        <GlobalSearchResult
-                          key={`${row.kind}-${row.value.id}`}
-                          row={row}
-                          activeResultIndex={activeResultIndex}
-                          onOpen={openResult}
-                          onPointerActivity={handleResultPointerActivity}
-                          onSelect={setSelectionIndex}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </section>
-              ))}
-
-              {noResults && (
-                <div className="global-search__empty global-search__empty--results">
-                  <h3>No matches</h3>
-                  <p>Try a shorter phrase or an app detail such as “offline”, “schedule”, or a skill name.</p>
+                  {group.rows.map(row => (
+                    <GlobalSearchResult
+                      key={`${row.kind}-${row.value.id}`}
+                      row={row}
+                      activeResultIndex={activeResultIndex}
+                      onOpen={openResult}
+                      onPointerActivity={handleResultPointerActivity}
+                      onSelect={setSelectionIndex}
+                    />
+                  ))}
                 </div>
               )}
+            </section>
+          ))}
+
+          {noResults && (
+            <div className="global-search__empty global-search__empty--results">
+              <h3>No matches</h3>
+              <p>Try a shorter phrase or an app detail such as “offline”, “schedule”, or a skill name.</p>
             </div>
           )}
         </div>
-
-      </div>
-    </div>,
-    windowHost,
+      )}
+    </SearchWindow>
   )
 }

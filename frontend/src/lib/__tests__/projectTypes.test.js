@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { globalProjectTemplates, projectAppTemplates, defaultProjectName, normalizeProjectColor, projectIdentityTone, projectTypeKind } from '../projectTypes.js'
+import { globalProjectTemplates, projectAppTemplates, shortTypeName, defaultProjectName, normalizeProjectColor, projectIdentityTone, projectTypeKind } from '../projectTypes.js'
 
 const core = [{ key: 'blank', name: 'Blank project', kind: 'blank' }, { key: 'app', name: 'App project', kind: 'mini-app' }]
 
@@ -35,4 +35,11 @@ test('existing projects retain their type identity and owner color', () => {
   assert.equal(normalizeProjectColor('blue'), null)
   assert.deepEqual(projectIdentityTone({template:{kind:'latex'},color:'#E11D48'}), {kind:'latex',accent:'#e11d48'})
   assert.equal(defaultProjectName(core[0]), 'Untitled project')
+})
+
+test('a type’s tile says it in one word', () => {
+  assert.equal(shortTypeName({ name: 'App project' }), 'App')
+  assert.equal(shortTypeName({ name: 'LaTeX document' }), 'LaTeX')
+  assert.equal(shortTypeName({ name: 'Website' }), 'Website')
+  assert.equal(shortTypeName({ name: 'Document' }), 'Document')
 })

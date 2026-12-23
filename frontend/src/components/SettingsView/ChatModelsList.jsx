@@ -50,6 +50,8 @@ export default function ChatModelsList({ provider }) {
         const visible = !hidden.has(model.id)
         const label = model.label || model.id
         const switchId = `chat-model-${provider}-${model.id}`.replace(/[^A-Za-z0-9_-]/g, '-')
+        const paidOnly = provider === 'gemini' && GEMINI_PAID_ONLY_MODELS.has(model.id)
+        const paidBadgeId = paidOnly ? `${switchId}-paid` : undefined
         return (
           <div className="settings-item" key={model.id}>
             <span className="settings-item__body">
@@ -57,12 +59,13 @@ export default function ChatModelsList({ provider }) {
               {provider !== 'mobius' && label !== model.id && <span className="settings-item__sub">{model.id}</span>}
             </span>
             <span className="settings-item__trail">
-              {provider === 'gemini' && GEMINI_PAID_ONLY_MODELS.has(model.id) && (
-                <span className="settings-badge settings-badge--warning">Needs billing</span>
+              {paidOnly && (
+                <span id={paidBadgeId} className="settings-badge settings-badge--plain">Paid</span>
               )}
               <Switch
                 className="settings-switch"
                 id={switchId}
+                aria-describedby={paidBadgeId}
                 checked={visible}
                 disabled={unavailable || prefsQuery.isPending}
                 onCheckedChange={(next) => setVisible(model.id, next)}
