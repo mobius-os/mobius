@@ -71,7 +71,7 @@ test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside t
   // Back stands where the project's icon was, then its name.
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
   assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
-  const order = ['>New chat<', '>Files<', 'Artifacts <span class="icon-strip__count">', 'My chats</button>'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', 'My chats</span></button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -99,7 +99,7 @@ test('the project shows its chats, artifacts, Files and the Artifacts page as it
   const results = renderWorkspace(RESULTS)
   assert.match(results, /data-kind="page"[^]*?>Artifacts</)
   assert.match(results.slice(results.indexOf('project-tabs__body')), />Artifacts<\/h2>/)
-  assert.match(sidebarOf(results), /class="drawer__apps-card-open drawer__apps-card-open--active" aria-current="page"[^]*?>Artifacts </)
+  assert.match(sidebarOf(results), /class="drawer__apps-card-open" aria-current="page"[^]*?>Artifacts</)
 })
 
 test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
@@ -168,8 +168,8 @@ test('pinned chats have their own section under Artifacts, in pin order, and lea
   const titles = markup => [...markup.matchAll(/project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1])
   // An archived chat stays in the list even while pinned; other projects' pins are not this one's.
   const sidebar = render(['saving', 'elsewhere', 'first', 'second', 'filed'])
-  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</button>')]
-  assert.ok(sidebar.indexOf('Artifacts <span') < start && start < end)
+  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</span></button>')]
+  assert.ok(sidebar.indexOf('Artifacts<span') < start && start < end)
   assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
   assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
   assert.deepEqual(titles(sidebar.slice(end)), ['plain', 'filed'])
@@ -186,11 +186,11 @@ test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest 
     pinnedChatIds: new Set(['pinned']),
     chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
   }))
-  const list = sidebar.slice(sidebar.indexOf('My chats</button>'))
+  const list = sidebar.slice(sidebar.indexOf('My chats</span></button>'))
   const order = [...list.matchAll(/drawer__date-toggle-text">([^<]*)<|project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1] || match[2])
   assert.deepEqual(order, ['Today', 'revived', 'Yesterday', 'yesterday', 'This week', 'week', 'Earlier', 'old'])
   // Pinned chats have no date headings.
-  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</button>')), /drawer__date-label/)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</span></button>')), /drawer__date-label/)
 })
 
 test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
@@ -205,7 +205,7 @@ test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading w
     React.createElement(ProjectWorkspace, { project: { id: 'project-1', name: 'Research notes', chats: [] }, onCreateChat() {} })))
   const strip = sidebarOf(markup).slice(sidebarOf(markup).indexOf('class="drawer__apps-card project-nav__artifacts"'))
   assert.match(strip, /aria-label="Artifacts, 4\. Open all artifacts"/)
-  assert.match(strip, />Artifacts <span class="icon-strip__count">4<\/span>/)
+  assert.match(strip, />Artifacts<span class="icon-strip__count">4<\/span>/)
   assert.match(strip, /class="icon-strip__grid icon-strip__grid--row"/)
   assert.match(strip, /class="icon-strip__tile" aria-label="Website, Building"[^]*?drawer__apps-card-dot--building/)
   assert.match(strip, /aria-label="Paper, Build failed"[^]*?drawer__apps-card-dot--needs/)
@@ -566,7 +566,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived: My
   // chats shows first, with the member's own; others' wait under Shared chats.
-  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/button>/)
+  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/span><\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/span><\/button>/)
   assert.match(sidebar, /role="tabpanel"[^]*Beds<\/span><\/button>/)
   assert.doesNotMatch(sidebar, /Paths/)
   assert.doesNotMatch(markup, /Plan beds/)

@@ -1,6 +1,22 @@
-/* Shared rendering contract for navigation glyphs in the rail and drawer. */
+/* Shared rendering contract for navigation glyphs in the rail and drawer: the
+   same ink as the label beside them, and a hairline around the SDK outline so
+   it carries the label's medium weight. The current item's glyph thickens with
+   its label (Drawer.css). A stroke only paints, so nothing moves. */
+.navigation-action-icon,
+.drawer__section-icon {
+  stroke: currentColor;
+  stroke-width: var(--nav-icon-stroke, 0.3px);
+  stroke-linejoin: round;
+}
 .navigation-action-icon {
   width: 1em;
   height: 1em;
-  opacity: 0.85;
 }
+/* Lucide glyphs (a project's Files, Changes and chat lists) are drawn by their
+   stroke rather than filled, so the hairline adds to that line. Written as a
+   multiple because desktop density rounds a plain 1.4px to 1px. */
+:is(.navigation-action-icon, .drawer__section-icon).lucide {
+  stroke-width: calc(1.4 * 1px + var(--nav-icon-stroke, 0.3px));
+}
+/* In screen pixels, so a 20 and a 24 unit drawing thicken alike. */
+:is(.navigation-action-icon, .drawer__section-icon) * { vector-effect: non-scaling-stroke; }
