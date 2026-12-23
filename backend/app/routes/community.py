@@ -155,6 +155,12 @@ class InstallReceiptIn(BaseModel):
   )
 
 
+class SubmissionDecisionIn(BaseModel):
+  commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+  decision: Literal["approved", "rejected"]
+  note: str = Field(default="", max_length=4000)
+
+
 class EditorialAssetIn(BaseModel):
   mime_type: Literal["image/png", "image/jpeg", "image/webp", "image/avif"]
   data_base64: str = Field(min_length=4, max_length=1_850_000)
@@ -755,7 +761,7 @@ async def publish_local_app_to_github(
       _record_source_public(journal)
       response = await _request(
         "POST", f"{COMMUNITY_PREFIX}/apps",
-        body=admission_payload,
+        body={**admission_payload, "accepts_review": True},
         idempotency_key=admission_key,
       )
     except HTTPException as exc:
@@ -770,7 +776,11 @@ async def publish_local_app_to_github(
         },
         headers=exc.headers,
       ) from exc
-    _record_admission_success(journal)
+    if response.status_code == 202:
+      # It waits for the Store's review, and only mobius.you knows how that ends.
+      delete_publication_journal(local_app_id)
+    else:
+      _record_admission_success(journal)
 
   response.headers["X-Mobius-Accepted-Source-Commit"] = accepted_commit
   response.headers["X-Mobius-GitHub-Repository"] = repository
@@ -1335,7 +1345,7 @@ async def _publish_existing_github_revision(
   )
   return await _request(
     "POST", f"{COMMUNITY_PREFIX}/apps",
-    body=payload,
+    body={**payload, "accepts_review": True},
     idempotency_key=key,
   )
 
@@ -1408,6 +1418,39 @@ async def withdraw_community_app(
     "POST",
     f"{COMMUNITY_PREFIX}/apps/{_safe_public_id(app_id, 'App id')}/withdraw",
     idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/submissions/next", dependencies=[Depends(reject_cross_site)])
+async def next_community_submission(
+  _: models.Owner = Depends(_store_owner_control),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """The app version that has waited longest for the Store's review.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/submissions/next",
+    idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post(
+  "/submissions/{revision_id}/decision",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def decide_community_submission(
+  revision_id: str,
+  body: SubmissionDecisionIn,
+  _: models.Owner = Depends(_store_owner_control),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """Approve or reject the exact commit the reviewer was handed."""
+  return await _request(
+    "POST",
+    f"{COMMUNITY_PREFIX}/submissions/{_safe_public_id(revision_id, 'Version id')}/decision",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
   )
 
 
