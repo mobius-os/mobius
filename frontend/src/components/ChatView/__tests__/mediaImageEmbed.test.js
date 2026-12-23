@@ -461,19 +461,11 @@ describe('imageDimensionsForHref', () => {
 
 describe('imageVarsFromDims — server dimensions fix the first layout', () => {
   test('sets an exact aspect-ratio custom property', () => {
-    const vars = imageVarsFromDims(800, 600, 900)
+    const vars = imageVarsFromDims(800, 600)
     assert.equal(vars['--md-image-ratio'], '800 / 600')
   })
 
-  test('portrait dims produce a fit-width narrower than the 520px cap (no gray letterbox)', () => {
-    // A tall phone screenshot: cappedH * ratio is small, so fit-width shrinks.
-    const vars = imageVarsFromDims(412, 915, 900)
-    const fit = Number.parseInt(vars['--md-image-fit-width'], 10)
-    assert.ok(fit < 520, 'portrait frame width shrinks below the max so the frame hugs the image')
-    assert.ok(fit >= 120, 'but never below the min width')
-  })
-
-  test('falls back to a default viewport when none is given', () => {
+  test('does not need a viewport to set first-paint dimensions', () => {
     assert.ok(imageVarsFromDims(800, 600), 'produces vars even without a viewport height')
     assert.equal(imageVarsFromDims(0, 100), null, 'invalid dims still yield null')
   })

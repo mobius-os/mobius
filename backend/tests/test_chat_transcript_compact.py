@@ -16,7 +16,7 @@ from sqlalchemy import event
 from app.memory_recall import EMPTY_RECALL_BINDING
 
 
-def test_anchor_window_keeps_predecessor_and_authoritative_tail():
+def test_anchor_window_keeps_predecessor_and_stays_bounded_in_a_long_chat():
   messages = [
     {"role": "user" if index % 2 == 0 else "assistant", "ts": 1000 + index}
     for index in range(45)
@@ -31,9 +31,54 @@ def test_anchor_window_keeps_predecessor_and_authoritative_tail():
 
   assert found is True
   assert offset == 10
-  assert page == messages[10:]
+  # One predecessor plus `limit` rows from the saved spot, not the whole tail:
+  # the client sees `offset + len(page) < total` and pages newer with `after`.
+  assert page == messages[10:31]
   assert page[1] is messages[11]
-  assert page[-1] is messages[-1]
+
+
+def test_anchor_window_near_the_end_reaches_the_latest_message():
+  messages = [{"role": "user", "ts": 1000 + index} for index in range(45)]
+
+  page, offset, found = _chat_detail_window(
+    messages, limit=20, before=None, anchor_key="user-1040",
+  )
+
+  assert found is True
+  assert offset == 39
+  assert page == messages[39:]
+  assert offset + len(page) == len(messages)
+
+
+def test_after_cursor_pages_newer_rows_at_the_requested_offset():
+  messages = [{"role": "user", "ts": index} for index in range(45)]
+
+  def window(after):
+    page, offset, found = _chat_detail_window(
+      messages, limit=20, before=None, after=after, anchor_key=None,
+    )
+    assert found is None
+    return page, offset
+
+  assert window(31) == (messages[31:45], 31)
+  assert window(5) == (messages[5:25], 5)
+  # Clamped like `before`: a negative cursor starts at the first message and a
+  # cursor past the end is an empty page at the end, never a wrapped slice.
+  assert window(-3) == (messages[:20], 0)
+  assert window(99_999) == ([], 45)
+
+
+def test_anchor_wins_over_after_and_after_wins_over_before():
+  messages = [{"role": "user", "ts": 1000 + index} for index in range(45)]
+
+  _, offset, found = _chat_detail_window(
+    messages, limit=5, before=40, after=30, anchor_key="user-1010",
+  )
+  assert (offset, found) == (9, True)
+  page, offset, _ = _chat_detail_window(
+    messages, limit=5, before=40, after=30, anchor_key=None,
+  )
+  assert (page, offset) == (messages[30:35], 30)
 
 
 def test_anchor_window_accepts_every_durable_row_alias():
@@ -421,6 +466,22 @@ def test_image_reads_stay_distinctive_and_question_twins_are_not_rendered():
     for block in blocks
     if isinstance(block, dict)
   )
+
+
+def test_native_image_views_survive_compaction_with_their_own_preview_references():
+  command = {"type": "tool", "tool": "Bash", "status": "done"}
+  views = [{
+    "type": "tool", "tool": "ViewImage", "tool_use_id": f"exec-{i}", "status": "done",
+    "input": f"/tmp/logo-{i}.png", "viewed_image_sha256": str(i) * 64,
+    "viewed_image_media": f"viewed-{str(i) * 64}.png",
+  } for i in range(3)]
+  messages = [{"role": "assistant", "blocks": [command, command, *views, command, command]}]
+  blocks = compact_messages_for_detail(
+    messages, message_offset=0, binding=EMPTY_RECALL_BINDING,
+  )[0]["blocks"]
+  assert blocks[0]["type"] == blocks[-1]["type"] == "activity"
+  assert blocks[1:-1] == [{**view, "raw_index": i} for i, view in enumerate(views, 2)]
+  assert all("raw_index" not in view for view in views)
 
 
 def test_image_generation_steps_stay_distinctive_for_their_pictures():
@@ -1063,3 +1124,49 @@ def test_a_routine_app_activity_folds_into_the_compact_run_unless_it_failed():
   # So does an app activity that is not routine.
   plain = {key: value for key, value in capture.items() if key != "routine"}
   assert [block.get("tool_use_id") for block in project(plain)] == ["a", "save", "b"]
+
+
+def test_request_actions_counted_without_leaking_detail_and_expand_by_evidence(client, auth, db):
+  from app.tool_summaries import summarize_tool_input
+
+  args = {"op": "resolve", "key": "format", "answer": "Plain text with headings and line breaks, without any formatting codes.",
+          "source": "owner_message", "reason": "The owner's message."}
+  tool = {"type": "tool", "tool": "mcp__mobius_control__owner_input", "status": "done"}
+  resolve = {**tool, "input": json.dumps(args)}
+  failed = {**resolve, "observation": {"outcome": "failed"}}
+  refused = {**resolve, "output": json.dumps({"content": [{"text": '{"error":{"code":"refused"}}'}]})}
+  added = {**tool, "input": "op=add, key=test, kind=approval, prompt=Publish?"}
+  rejected = {**resolve, "output": '{"isError":true,"content":[{"text":"Invalid request"}]}'}
+  blocks = [failed, refused, resolve, added, added, added, rejected]
+  message = {"role": "assistant", "content": "Done", "blocks": blocks}
+  assert json.loads(summarize_tool_input(tool["tool"], args)) == args
+  created = client.post("/api/chats", headers=auth, json={"title": "Choices", "messages": [message]})
+  chat_id = created.json()["id"]
+
+  def record(prompt, reason):
+    db.add(models.OwnerInputRequest(
+      id=prompt, chat_id=chat_id, key="format", status="answered", answered_by="agent:owner_message",
+      answer_json={"text": args["answer"]}, spec_json={"prompt": prompt}, outcome_json={"reason": reason},
+    ))
+    db.commit()
+
+  record("Wrong prompt", "A different time")
+  record("Which format?", args["reason"])
+  path = f"/api/chats/{chat_id}"
+  compact = client.get(path + "?limit=20&compact=1", headers=auth).json()["messages"][0]["blocks"][0]
+  assert compact["tool_count"] == 7
+  assert [entry["item"]["request_summary"] for entry in compact["entries"]] == [
+    {"op": "resolve", "kind": "question", "count": 3, "failed": True},
+    {"op": "resolve", "kind": "question", "count": 1, "failed": False},
+    {"op": "add", "kind": "approval", "count": 3, "failed": False},
+  ]
+  assert all(s not in json.dumps(compact) for s in ["Plain text", "Which format?", "Publish?", "refused"])
+
+  def expanded():
+    detail = client.get(path + "/activity-detail?message_index=0&start=0&end=7", headers=auth)
+    return [entry["item"].get("resolution_prompt") for entry in detail.json()["entries"]]
+
+  assert expanded() == [None, None, "Which format?", None, None, None, None]
+  assert client.get(path, headers=auth).json()["messages"][0]["blocks"][2]["resolution_prompt"] == "Which format?"
+  record("Ambiguous", args["reason"])
+  assert expanded() == [None] * 7

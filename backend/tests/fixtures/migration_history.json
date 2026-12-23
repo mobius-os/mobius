@@ -153,6 +153,7 @@
     "0140_bind_agent_relay_grants_to_invites": "89f1e70536bfb840dc8c746448fafe9ce10f6e7fdfce4301ab6d1a4760d79403",
     "0139_retire_saved_copy_sessions": "c3e35597e17324fcaa4792c40fc5e3bcaafe0be3e439ea6725279cc0b58af195",
     "0141_credits_stable_installations": "6b4fc98e78ecbddfc8bde9ec44f15f80e30690a51953ffa5cc3bcb8491b5599e",
-    "0142_agent_relay_ticket_tokens": "2f8e88146ef25fea0fb344e63b2ef1fd49bdf294d386663c6e971aa569c18361"
+    "0142_retire_standing_pull_grants": "0896a1427a637a91234c3e8348bc129bd8e7acd25c061d88ac6bc32c42d691ba",
+    "0143_agent_relay_ticket_tokens": "2f8e88146ef25fea0fb344e63b2ef1fd49bdf294d386663c6e971aa569c18361"
   }
 }

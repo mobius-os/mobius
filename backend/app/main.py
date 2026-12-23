@@ -79,7 +79,9 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
+from app.project_names import NameRefused
 from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -107,7 +109,7 @@ from app.routes import (
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router, standing_pull_grants_router,
+  contribution_reviews_router, owner_grants_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
@@ -258,6 +260,19 @@ def _install_pm_commit_launcher(source: Path, target: Path) -> bool:
   return True
 
 
+def _record_app_tool_surfaces() -> None:
+  """Record app tool surfaces written outside the ORM or before the check
+  existed (app_tool_revisions.py). Never blocks boot."""
+  from app.app_tool_revisions import reconcile_all
+  from app.database import SessionLocal
+
+  try:
+    with SessionLocal() as db:
+      reconcile_all(db)
+  except Exception as exc:  # noqa: BLE001 - a record is never a boot dependency
+    print(f"WARNING: could not record app tool surfaces: {exc}")
+
+
 def _init_db():
   """Create missing tables, then migrate existing ones, with retries.
 
@@ -274,6 +289,7 @@ def _init_db():
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
+      _record_app_tool_surfaces()
       gaps = mapped_schema_gaps(engine)
       if gaps:
         # A mapped column with no migration fails at first query, not at
@@ -430,6 +446,13 @@ async def lifespan(app):
       await helper_hosts.MANAGER.close_all()
     except Exception as exc:
       _log.error("helper host shutdown failed: %s", exc, exc_info=True)
+    try:
+      from app import claude_warm
+      kept = claude_warm.POOL.evict_all("shutdown")
+      if kept:
+        await asyncio.wait(kept, timeout=10)
+    except Exception as exc:
+      _log.error("kept Claude process shutdown failed: %s", exc, exc_info=True)
     # Supervisors stop before the persistence actor they monitor.
     await supervisors.stop()
     # Do not leave a stopped owner published after lifespan exits. Re-entering
@@ -489,6 +512,50 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(NameRefused)
+async def _name_refused_handler(_request: Request, exc: NameRefused):
+  return JSONResponse(
+    status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}},
+  )
+
+
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset that could not be wholly undone: every file not put
+  # back is named, and its earlier version is kept. Something new in a
+  # file's place stays; a full disk still says so.
+  from app.routes.projects import DISK_FULL, is_disk_full
+  kept = "The earlier version is kept on the server for 7 days."
+  if is_disk_full(exc.cause):
+    return JSONResponse(status_code=507, content={"detail": {
+      "code": "disk_full",
+      "message": f"{DISK_FULL} {', '.join(exc.paths)} could not be put back as it was. {kept}",
+      "paths": exc.paths,
+    }})
+  changed = [path for path in exc.paths if path in exc.taken_over]
+  lost = [path for path in exc.paths if path not in exc.taken_over]
+  parts = ([f"{', '.join(changed)} changed meanwhile"] if changed else []) + (
+    [f"{', '.join(lost)} could not be put back"] if lost else [])
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {'; '.join(parts)}. {kept}",
+      "paths": exc.paths,
+    }},
   )
 
 
@@ -1267,7 +1334,6 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
-app.include_router(standing_pull_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)

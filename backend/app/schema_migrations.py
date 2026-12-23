@@ -8552,6 +8552,19 @@ def _record_credits_stable_installations(eng) -> None:
     ))
 
 
+def _retire_standing_pull_grants(eng) -> None:
+  """Drop the retired Settings switch's standing pull-request grants.
+
+  A guarded GitHub action now cites the owner's own chat message as its
+  approval (owner_typed_messages.py), so the per-organization grant and its
+  use log mean nothing. Dropped uses-first for the foreign key; idempotent.
+  """
+  from sqlalchemy import text
+  with eng.begin() as conn:
+    conn.execute(text("DROP TABLE IF EXISTS github_standing_pull_grant_uses"))
+    conn.execute(text("DROP TABLE IF EXISTS github_standing_pull_grants"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8719,7 +8732,8 @@ _SCHEMA_MIGRATIONS = (
   ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
   ("0141_credits_stable_installations", _record_credits_stable_installations),
-  ("0142_agent_relay_ticket_tokens", _add_agent_relay_ticket_tokens),
+  ("0142_retire_standing_pull_grants", _retire_standing_pull_grants),
+  ("0143_agent_relay_ticket_tokens", _add_agent_relay_ticket_tokens),
 )
 
 
