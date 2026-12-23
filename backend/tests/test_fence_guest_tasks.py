@@ -6,6 +6,9 @@ The room runs for real (``scripts/mobius_fence.py``: seccomp, the supervisor,
 the task count), minus its Landlock walls, which need Linux 6.12 or later; the
 last test runs a complete room, with its walls, where the host can build one.
 Every program here also caps its own forks, whatever the room allows.
+
+The room's doors are here too, since they share its supervisor. This runs in an
+ordinary container, whose own filter refuses what the kernel would allow there.
 """
 
 from __future__ import annotations
@@ -14,8 +17,11 @@ import importlib.util
 import json
 import os
 import signal
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -291,6 +297,92 @@ def test_a_door_that_never_answers_holds_up_neither_forks_nor_the_supervisor(sta
   assert out.strip() == "6 {'EAGAIN'}"
 
 
+_CLIENTS = """
+import asyncio, errno, json, os, socket, sys
+port, shut = map(int, open(sys.argv[1] + "/ports").read().split())
+said = {}
+
+def echo(sock):
+  sock.sendall(b"hello")
+  return sock.recv(5).decode()
+
+with socket.socket() as plain:
+  before = plain.fileno()
+  plain.connect(("127.0.0.1", port))
+  said["blocking"] = [echo(plain), plain.fileno() == before, os.get_blocking(before),
+                      os.get_inheritable(before), plain.getpeername() == ("127.0.0.1", port)]
+
+with socket.socket() as kept:
+  kept.setblocking(False)
+  kept.set_inheritable(True)
+  kept.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+  connected = kept.connect_ex(("127.0.0.1", port)) in (0, errno.EINPROGRESS)
+  said["flags"] = [connected, os.get_blocking(kept.fileno()), os.get_inheritable(kept.fileno()),
+                   kept.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0]
+
+async def stream():
+  reader, writer = await asyncio.open_connection("127.0.0.1", port)
+  writer.write(b"hello")
+  said["event loop"] = (await reader.readexactly(5)).decode()
+  writer.close()
+asyncio.run(stream())
+
+def attempt(sock, *address):
+  return errno.errorcode.get(sock.connect_ex(address), "connected")
+
+with socket.socket() as retried:
+  said["nothing listens"] = attempt(retried, "127.0.0.1", shut)
+  said["retried"] = [attempt(retried, "127.0.0.1", port), echo(retried)]
+with socket.socket() as other:
+  said["same port, other host"] = attempt(other, "127.0.0.2", port)
+  said["same host, other port"] = attempt(other, "127.0.0.1", 1)
+
+with open(sys.argv[1] + "/file", "w") as handle, socket.socket() as gone:
+  os.dup2(handle.fileno(), gone.fileno())
+  said["not a socket"] = attempt(gone, "127.0.0.1", port)
+print(json.dumps(said))
+"""
+
+_CLIENTS_SAY = {
+  "blocking": ["hello", True, True, False, True],
+  "flags": [True, False, True, True],
+  "event loop": "hello",
+  "nothing listens": "ECONNREFUSED",
+  "retried": ["connected", "hello"],
+  "same port, other host": "EACCES",
+  "same host, other port": "EACCES",
+  "not a socket": "ENOTSOCK",
+}
+
+
+@pytest.fixture
+def echo_ports(tmp_path):
+  """An echo server's port, and one where nothing listens."""
+  class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+      while data := self.request.recv(64):
+        self.request.sendall(data)
+
+  home = tmp_path / "home"
+  home.mkdir()
+  with (socketserver.ThreadingTCPServer(("0.0.0.0", 0), Echo) as server,
+        socket.socket() as reserved):
+    reserved.bind(("127.0.0.1", 0))  # held, never listening
+    ports = server.server_address[1], reserved.getsockname()[1]
+    (home / "ports").write_text("%d %d" % ports)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield ports
+    server.shutdown()
+
+
+def test_programs_connect_through_a_door_and_nowhere_else(start_room, echo_ports):
+  # The echo server answers on every local address, so only the room refuses.
+  _, room = start_room(_CLIENTS, budget=16, doors=[["127.0.0.1", port] for port in echo_ports])
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  assert json.loads(out) == _CLIENTS_SAY
+
+
 def test_a_start_withdrawn_by_a_signal_is_not_counted(start_room):
   # The supervisor answers the first three starts slowly, so the program's
   # timer withdraws them; each restart asks again.
@@ -337,19 +429,22 @@ def test_the_room_sets_its_own_limits_but_not_another_processs(start_room):
 
 
 @pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
-def test_a_full_guest_room_runs_ordinary_work_and_ends_its_leftovers(tmp_path):
+def test_a_full_guest_room_connects_runs_ordinary_work_and_ends_its_leftovers(tmp_path, echo_ports):
   # With its walls and the container's own budget, as members' chats run.
   home = tmp_path / "home"
-  home.mkdir()
+  doors = [arg for port in echo_ports for arg in ("--door", f"127.0.0.1:{port}")]
 
   def run(program):
     (home / "program.py").write_text(program)
     return subprocess.run(
-      [sys.executable, "-I", str(FENCE), "--home", str(home), "--guest-limits", "--",
+      [sys.executable, "-I", str(FENCE), "--home", str(home), *doors, "--guest-limits", "--",
        sys.executable, "-I", str(home / "program.py"), str(home)],
       capture_output=True, text=True, timeout=120,
     )
 
+  clients = run(_CLIENTS)
+  assert clients.returncode == 0, clients.stderr
+  assert json.loads(clients.stdout) == _CLIENTS_SAY
   work = run(_WORKLOAD)
   assert (work.returncode, work.stdout.strip()) == (0, "done"), work.stderr
   left = run(_LEAVER)

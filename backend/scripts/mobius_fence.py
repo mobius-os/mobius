@@ -22,8 +22,12 @@ inherits it and can only narrow it further:
   limits, and ``no_new_privs`` stops ``sudo``.
 - Doors (Landlock ports + seccomp user notification): a connect() succeeds
   only to an exact ``--door`` address. Landlock alone matches ports, not
-  hosts, so a supervisor *outside* the room checks each connect() and performs
-  it itself on the program's own socket: the checked address is the one used.
+  hosts, so a supervisor *outside* the room checks each connect(), makes the
+  connection itself and puts the connected socket in place of the program's
+  own: the checked address is the one used. Docker's default seccomp profile
+  allows that, but not reaching into the program for its socket. The new socket
+  keeps the descriptor and its flags; other socket options set before connect()
+  are lost.
   Only TCP sockets (and route netlink, to list interfaces) can be made;
   io_uring and TCP Fast Open (ways around the doors) are refused. If the supervisor dies, every connect() fails.
 
@@ -68,7 +72,6 @@ MIN_LANDLOCK_ABI = 6
 _SYS_LANDLOCK_CREATE_RULESET = 444
 _SYS_LANDLOCK_ADD_RULE = 445
 _SYS_LANDLOCK_RESTRICT_SELF = 446
-_SYS_PIDFD_GETFD = 438
 _LANDLOCK_RULE_PATH_BENEATH = 1
 _LANDLOCK_RULE_NET_PORT = 2
 _PR_SET_NO_NEW_PRIVS = 38
@@ -192,6 +195,16 @@ class _NotifResp(ctypes.Structure):
   ]
 
 
+class _NotifAddFd(ctypes.Structure):
+  _fields_ = [
+    ("id", ctypes.c_uint64),
+    ("flags", ctypes.c_uint32),
+    ("srcfd", ctypes.c_uint32),
+    ("newfd", ctypes.c_uint32),
+    ("newfd_flags", ctypes.c_uint32),
+  ]
+
+
 def _iowr(nr: int, size: int) -> int:
   return (3 << 30) | (size << 16) | (ord("!") << 8) | nr
 
@@ -199,6 +212,8 @@ def _iowr(nr: int, size: int) -> int:
 _NOTIF_RECV = _iowr(0, ctypes.sizeof(_Notif))
 _NOTIF_SEND = _iowr(1, ctypes.sizeof(_NotifResp))
 _NOTIF_ID_VALID = (1 << 30) | (8 << 16) | (ord("!") << 8) | 2
+_NOTIF_ADDFD = (1 << 30) | (ctypes.sizeof(_NotifAddFd) << 16) | (ord("!") << 8) | 3
+_ADDFD_FLAG_SETFD = 1
 _libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -575,6 +590,35 @@ def _reply(listener: int, notif_id: int, error: int, flags: int = 0) -> bool:
   return _libc.ioctl(listener, _NOTIF_SEND, ctypes.byref(resp)) == 0
 
 
+def _open_door(listener: int, notif_id: int, pid: int, fd: int, address: tuple[str, int]) -> int:
+  """Connect a new socket to ``address`` and give it to the waiting program as
+  its ``fd``; the negative errno connect() returns, or 0.
+
+  A non-blocking connect() is answered once it is settled, as the kernel may.
+  A failed one leaves the program's own socket in place, ready to try again."""
+  try:
+    if not os.readlink(f"/proc/{pid}/fd/{fd}").startswith("socket:"):
+      return -errno.ENOTSOCK
+    with open(f"/proc/{pid}/fdinfo/{fd}") as info:
+      flags = int(next(line for line in info if line.startswith("flags:")).split()[1], 8)
+  except FileNotFoundError:
+    return -errno.EBADF
+  family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+  with socket.socket(family, socket.SOCK_STREAM) as sock:
+    # Clients set this before connecting; without it small requests stall.
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if error := sock.connect_ex(address):
+      return -error
+    os.set_blocking(sock.fileno(), not flags & os.O_NONBLOCK)
+    # Not ADDFD's one-step reply: it answers with the descriptor's number, and
+    # callers expect 0. A signal in between ends connect() with EINTR on a
+    # connected socket, as when the kernel finishes connecting in background.
+    given = _NotifAddFd(notif_id, _ADDFD_FLAG_SETFD, sock.fileno(), fd, flags & os.O_CLOEXEC)
+    if _libc.ioctl(listener, _NOTIF_ADDFD, ctypes.byref(given)) < 0:
+      return -ctypes.get_errno()
+  return 0
+
+
 def _answer_connects(
   listener: int, doors: set[tuple[str, int]], pending: queue.Queue,
 ) -> None:
@@ -585,8 +629,6 @@ def _answer_connects(
     try:
       with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
         host, port = _parse_sockaddr(os.pread(mem.fileno(), min(length, 128), ptr))
-      with open(f"/proc/{pid}/status") as status:
-        tgid = int(next(line for line in status if line.startswith("Tgid:")).split()[1])
       # The request must still be pending, or the memory read may describe
       # another program reusing the thread id.
       if (
@@ -595,14 +637,7 @@ def _answer_connects(
       ):
         continue
       if host is not None and (normal_host(host), port) in doors:
-        pidfd = os.pidfd_open(tgid)
-        local = _libc.syscall(_SYS_PIDFD_GETFD, pidfd, fd, 0)
-        os.close(pidfd)
-        if local >= 0:
-          sock = socket.socket(fileno=local)
-          error = -sock.connect_ex((host, port))
-          sock.detach()
-          os.close(local)
+        error = _open_door(listener, notif_id, pid, ctypes.c_int32(fd).value, (host, port))
     except (OSError, StopIteration, ValueError):
       pass
     _reply(listener, notif_id, error)
