@@ -61,6 +61,13 @@ def _clean_text(value: Any, *, field: str, required: bool) -> str:
   return cleaned
 
 
+def completed_task_count(goal: models.ChatGoal) -> int:
+  """How many tasks of the Goal's saved plan are marked completed."""
+  tasks = goal.plan_json.get("tasks") if isinstance(goal.plan_json, dict) else None
+  return sum(isinstance(task, dict) and task.get("status") == "completed"
+             for task in tasks or ())
+
+
 def fold_parent_chain(by_id: dict, task_id: str, memo: dict, step) -> Any:
   """``memo[task_id]`` from its parent's value, walking each chain once.
 

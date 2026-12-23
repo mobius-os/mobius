@@ -4485,6 +4485,12 @@ class ChatWriterActor:
           source_work_id=cmd.source_work_id,
           goal_id=goal_id,
           supersedes_run_token=cmd.supersedes_run_token,
+          # A physical retry continues the same follow-up, so it keeps that
+          # follow-up's progress mark; only the owner's Resume clears it.
+          goal_follow_up=(
+            (superseded.continuation_json or {}).get("goal_follow_up")
+            if superseded is not None and cmd.reason != "manual" else None
+          ),
         )
         if control_only else None
       ),
@@ -6092,7 +6098,7 @@ class ChatWriterActor:
     return prior
 
   def _settle_unhanded_goal(self, db, chat, cmd: PromotePending) -> dict | None:
-    """Keep exact clean Goal responsibility, bounded to one settlement pass.
+    """Keep exact clean Goal responsibility, bounded by checklist progress.
 
     This is attempt admission at the existing queue drain, not a Goal worker
     or a reconstruction of promises from prose. Owner queue/card barriers win
@@ -6109,15 +6115,15 @@ class ChatWriterActor:
     ):
       return None
     from app.chat_handoffs import after_clean_end, goal_handoffs
-    from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
+    from app.continuations import goal_follow_up_allowed, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
     # The Goal status reads this same owner; admission remains authoritative
     # here and at each receiving run's provider boundary. The ending run is
     # still the chat's live attempt in this transaction, but owns nothing once
     # it ends.
     owner = replace(goal_handoffs(db, goal), running=False).next_step_owner
-    outcome = after_clean_end(owner, follow_up_allowed=not recovery_attempted(
-      db, prior, reason="goal_settlement",
-    ))
+    outcome = after_clean_end(
+      owner, follow_up_allowed=goal_follow_up_allowed(db, prior, goal),
+    )
     if outcome == "owned":
       return None
     if outcome == "unfinished_note":
@@ -6150,9 +6156,9 @@ class ChatWriterActor:
     return self._admit_goal_settlement(db, chat, prior, goal=goal)
 
   def _admit_goal_settlement(self, db, chat, prior, *, goal) -> dict:
-    """One actor-owned admission for the bounded, provider-only Goal settlement."""
+    """One actor-owned admission for a bounded, provider-only Goal follow-up."""
     from app.continuations import (
-      continuation_control_envelope, continuation_protocol_source,
+      continuation_control_envelope, continuation_protocol_source, goal_follow_up_mark,
     )
     token = "goal-settlement-" + hashlib.sha256(prior.id.encode()).hexdigest()[:48]
     source = continuation_protocol_source(
@@ -6196,6 +6202,7 @@ class ChatWriterActor:
       continuation_json=continuation_control_envelope(
         reason="goal_settlement", control_id=token, source_work_id=prior.id,
         goal_id=goal.id if goal else None, supersedes_run_token=prior.id,
+        goal_follow_up=goal_follow_up_mark(goal) if goal else None,
       ),
     )
     chat.updated_at = now

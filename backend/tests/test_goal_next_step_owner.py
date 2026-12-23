@@ -2,7 +2,8 @@
 
 When a run ends cleanly, settlement, the cross-chat source checks and the Goal
 status read one answer to "who owns this Goal's next step". These tests pin
-that no state leaves the Goal quiet.
+that no state leaves the Goal quiet, and that the automatic follow-up allowance
+follows checklist progress rather than one pass per run lineage.
 """
 from datetime import UTC, datetime, timedelta
 import itertools
@@ -54,6 +55,23 @@ def _end_cleanly(db, chat, ending_run_token, successor="successor"):
   return response
 
 
+def _admitted_follow_up(db, response):
+  token = response["promoted"]["_run_token"]
+  run = db.get(models.ChatRun, token)
+  assert run.continuation_json["reason"] == "goal_settlement"
+  run.provider_execution_admitted = True
+  db.commit()
+  return run
+
+
+def _complete_task(db, run, task_id):
+  from app.goals import update_goal_record
+  goal = db.get(models.ChatGoal, "goal")
+  update_goal_record(db, run, goal, goal.revision,
+                     tasks=[{"id": task_id, "status": "completed"}])
+  db.expire_all()
+
+
 def _unfinished_notes(db, chat):
   return [block for message in transcript_rows.history(db.get(models.Chat, chat.id))
           for block in message.get("blocks") or []
@@ -90,6 +108,70 @@ def test_a_result_held_for_manual_resume_never_leaves_a_clean_ending_silent(db, 
   db.commit()
   assert goal_handoffs(db, goal).next_step_owner.kind == "manual_park"
   assert _goal_handoff(db, run, goal) == {"kind": "recovery", "reason": "manual_resume"}
+
+
+def test_a_follow_up_that_completes_a_task_earns_the_next_one(db, chat):
+  """Progress every run keeps going; the first run without progress is the last."""
+  _owner_goal_run(db, chat)
+  first = _admitted_follow_up(db, _end_cleanly(db, chat, "owner-run", "provisional-1"))
+  assert first.continuation_json["goal_follow_up"] == {"goal_id": "goal", "completed_tasks": 0}
+  _complete_task(db, first, "first")
+
+  second = _admitted_follow_up(db, _end_cleanly(db, chat, first.id, "provisional-2"))
+  assert second.continuation_json["goal_follow_up"] == {"goal_id": "goal", "completed_tasks": 1}
+  _complete_task(db, second, "second")
+
+  third = _admitted_follow_up(db, _end_cleanly(db, chat, second.id, "provisional-3"))
+  response = _end_cleanly(db, chat, third.id, "provisional-4")
+
+  assert response["promoted"] is None and response["settlement_error"]
+  assert len(_unfinished_notes(db, chat)) == 1
+  assert db.get(models.ChatGoal, "goal").status == "open"
+
+
+def test_reopening_and_recompleting_a_task_is_not_progress(db, chat):
+  from app.goals import update_goal_record
+  _owner_goal_run(db, chat, plan={"version": 1, "tasks": [
+    {"id": "done", "title": "Done", "status": "completed", "depends_on": []},
+    {"id": "next", "title": "Next", "status": "running", "depends_on": []},
+  ]})
+  follow_up = _admitted_follow_up(db, _end_cleanly(db, chat, "owner-run", "provisional"))
+  goal = db.get(models.ChatGoal, "goal")
+  update_goal_record(db, follow_up, goal, goal.revision, tasks=[{"id": "done", "status": "running"}])
+  goal = db.get(models.ChatGoal, "goal")
+  update_goal_record(db, follow_up, goal, goal.revision, tasks=[{"id": "done", "status": "completed"}])
+  db.expire_all()
+
+  response = _end_cleanly(db, chat, follow_up.id, "again")
+
+  assert response["promoted"] is None and response["settlement_error"]
+
+
+def test_resource_recovery_of_a_follow_up_keeps_its_progress_mark(db, chat):
+  """A physical retry continues the same follow-up; it does not earn a new one."""
+  from app.chat_writer import StartContinuation
+  from app.continuations import goal_follow_up_allowed
+  _owner_goal_run(db, chat)
+  follow_up = _admitted_follow_up(db, _end_cleanly(db, chat, "owner-run", "provisional"))
+  follow_up.status = "resume_pending"
+  follow_up.park_reason = "memory"
+  follow_up.parked_until = datetime.now(UTC) - timedelta(minutes=1)
+  db.commit()
+
+  get_writer().submit(StartContinuation(
+    chat_id=chat.id, run_token="memory-retry", root_run_id=follow_up.root_run_id,
+    supersedes_run_token=follow_up.id, reason="memory", cid="memory-retry",
+    content="continue",
+  )).result(timeout=5)
+  db.expire_all()
+
+  retry = db.get(models.ChatRun, "memory-retry")
+  goal = db.get(models.ChatGoal, "goal")
+  assert retry.continuation_json["goal_follow_up"] == {"goal_id": "goal", "completed_tasks": 0}
+  assert goal_follow_up_allowed(db, retry, goal) is False
+  _complete_task(db, retry, "first")
+  assert goal_follow_up_allowed(db, db.get(models.ChatRun, "memory-retry"),
+                                db.get(models.ChatGoal, "goal")) is True
 
 
 # Every combination of the parts of a Goal's handoff. The settlement outcome
@@ -176,3 +258,29 @@ def test_a_manual_park_never_grants_an_automatic_follow_up(blocker):
                     "no_park", False, False).next_step_owner
   assert owner.kind == "manual_park" and owner.reason == blocker
   assert after_clean_end(owner, follow_up_allowed=True) == "unfinished_note"
+
+
+@pytest.mark.parametrize(("helper", "dependency", "park", "kind"), [
+  (True, "no_dependency", "no_park", "helper"),
+  (False, "live", "no_park", "dependency"),
+  (False, "no_dependency", "automatic", "automatic_park"),
+  (True, "no_dependency", "recovery", "manual_park"),
+])
+def test_one_held_wait_result_does_not_hide_what_will_wake_the_goal(
+  helper, dependency, park, kind,
+):
+  """Only a park that holds the whole chat outranks a live executor."""
+  owner = _handoffs(None, False, "owed_resume_failed", helper, dependency,
+                    park, False, False).next_step_owner
+  assert owner.kind == kind
+
+
+def test_a_new_result_allows_one_follow_up_without_task_progress(db, chat):
+  """A Wait, helper or dependency result is new input, not a spent follow-up."""
+  from app.continuations import goal_follow_up_allowed
+  _owner_goal_run(db, chat)
+  follow_up = _admitted_follow_up(db, _end_cleanly(db, chat, "owner-run", "provisional"))
+  goal = db.get(models.ChatGoal, "goal")
+  assert goal_follow_up_allowed(db, follow_up, goal) is False
+  result_run = models.ChatRun(id="result-run", chat_id=chat.id, goal_id="goal")
+  assert goal_follow_up_allowed(db, result_run, goal) is True

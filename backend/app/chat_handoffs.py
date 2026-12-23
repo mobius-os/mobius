@@ -157,9 +157,10 @@ class GoalHandoffs:
   def next_step_owner(self) -> NextStepOwner:
     """Who moves this Goal next. Settlement, source checks and status read it.
 
-    Earlier checks win: an owner card or a live run outranks a park, and any
-    executor that will wake the chat outranks a lost dependency or a failed
-    attempt, which only explain why the owner sees Resume.
+    Earlier checks win: an owner card or a live run outranks a park, and a park
+    that needs Resume holds the whole chat, so it outranks what would wake it.
+    Any executor that will wake the chat outranks one held Wait result, a lost
+    dependency or a failed attempt, which only explain why the owner sees Resume.
     """
     pending = [wait.resume_blocker for wait in self.waits if wait.delivery_pending]
     park = self.park.kind if self.park is not None else None
@@ -175,9 +176,6 @@ class GoalHandoffs:
       return NextStepOwner("owner_input", self.park.reason)
     if park == "recovery":
       return NextStepOwner("manual_park", self.park.reason)
-    manual = next((blocker for blocker in pending if blocker in MANUAL_WAIT_BLOCKERS), None)
-    if manual is not None:
-      return NextStepOwner("manual_park", manual)
     if park == "automatic":
       return NextStepOwner("automatic_park", self.park.reason)
     if self.helpers:
@@ -188,6 +186,9 @@ class GoalHandoffs:
     if any(dep.automatic and (dep.outcome is None or dep.delivery_pending)
            for dep in self.dependencies):
       return NextStepOwner("dependency")
+    manual = next((blocker for blocker in pending if blocker in MANUAL_WAIT_BLOCKERS), None)
+    if manual is not None:
+      return NextStepOwner("manual_park", manual)
     if any(not dep.automatic for dep in self.dependencies):
       return NextStepOwner("none", "dependency_source")
     if self.failed_attempt:

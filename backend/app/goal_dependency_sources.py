@@ -270,10 +270,11 @@ def dependency_source_blocker(db: Session, row: models.GoalDependency, *,
       return 'source_held' if goal is not None and goal.status == 'stopped' else 'source_failed'
     if handoffs.next_step_owner.owned:
       return None
-    # FinishRun commits before PromotePending admits the one bounded clean
-    # settlement. A reconciler in that gap must not declare the source dead.
-    # Only the chat's latest exact Goal attempt can own this allowance; an
-    # already-attempted settlement, failed run, or later foreign Goal cannot.
+    # FinishRun commits before PromotePending admits a clean ending's
+    # follow-up. A reconciler in that gap must not declare the source dead.
+    # Only the chat's latest exact Goal attempt can earn that follow-up; one
+    # without progress since the last, a manual park, a failed run, or a
+    # later foreign Goal cannot.
     latest = db.query(models.ChatRun).filter(
       models.ChatRun.chat_id == goal.chat_id,
     ).order_by(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()).first()
@@ -282,8 +283,11 @@ def dependency_source_blocker(db: Session, row: models.GoalDependency, *,
         and latest.provider_execution_admitted is True
         and latest.initiated_by_app_id is None
         and chat.dismissed_goal_id != goal.id):
-      from app.continuations import recovery_attempted
-      if not recovery_attempted(db, latest, reason='goal_settlement'):
+      from app.chat_handoffs import after_clean_end
+      from app.continuations import goal_follow_up_allowed
+      if after_clean_end(handoffs.next_step_owner, follow_up_allowed=goal_follow_up_allowed(
+        db, latest, goal,
+      )) == "follow_up":
         return None
     # Follow a finite chain of real sources, not the existence of a stale row.
     # Direct cycles are rejected on writes. Longer cycles remain representable,

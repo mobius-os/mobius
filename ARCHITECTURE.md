@@ -1292,15 +1292,24 @@ inherited recovery. Automatic results and parks cannot override held/settled wor
 
 An unfinished Goal retains responsibility until a truthful outcome, answerable
 saved card, or genuine automatic wake. The existing writer/continuation runner
-admits one bounded settlement pass after a clean unhanded ending; another such
-ending records a visible technical recovery failure, not a fabricated outcome.
-No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
+admits a bounded settlement follow-up after a clean unhanded ending. Each
+follow-up records how many Goal tasks were complete when it began
+(`continuation_json.goal_follow_up`), and resource, restart and capacity
+retries carry that mark forward. Another follow-up is admitted only when the
+Goal has more completed tasks than that mark; owner input, a manual Resume or
+a new Wait, helper or dependency result starts without a mark. A follow-up that completes no task and ends unhanded
+records a visible technical recovery failure, not a fabricated outcome. There
+is no numeric cap: every further pass is bought by a completed task recorded
+in a new plan revision, the count is a high-water mark (reopening a task does
+not raise it, and plan edits never remove tasks), and Stop, holds, dismissal,
+owner cards and resource admission still win before this seam. No separate
+Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
 Settlement, claim-source checks and Goal labels read one answer,
 `GoalHandoffs.next_step_owner`, built from typed records for that exact Goal's
 cards, Waits, self-resuming helpers, claim dependencies and parks: running,
 owner input, queued work, a Wait, a helper, a dependency or an automatic park
-owns the next step; a manual park or nothing does not, and the owner sees
-Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
+owns the next step; a manual park, or only a Wait result held for Resume, does
+not, and the owner sees Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
 follow-up, or the visible unfinished note. A viable pending claim follow or
 owed automatic outcome owns the next step; a missing or failed source is
 manual recovery, not a healthy handoff. The Goal presentation names the source chat and condition
