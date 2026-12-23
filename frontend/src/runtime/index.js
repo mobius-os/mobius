@@ -29,7 +29,10 @@
 //   window.mobius.ownerGrant.request(action, scope?, body?) -> Promise<boolean> (shell-confirmed; false = cancelled)
 //   window.mobius.keys.showRequestIn(element, key) -> unmark fn; Möbius draws its own card for the app's request for `key` there instead of in a dialog (keySpots.js)
 //   window.mobius.storage.setBlob(path, blob, opts?)-> {synced} | {queued}  opts.contentType; <=25 MiB
-//   window.mobius.storage.remove(path)            -> {synced} | {queued}
+//   window.mobius.storage.remove(path)            -> {synced} | {queued}   (removing an absent path is synced)
+//     set/setText/setBlob/remove reject with DurableWriteError{code:'dead_letter', status} when the server refuses the write;
+//     {queued} is not yet accepted by the server: saved on this device only, or replaced by a newer write on the path
+//     that reports its own outcome.
 //   window.mobius.storage.list(prefix, opts?)     -> entries[]  (best-known compatibility view)
 //     opts.includeContent adds `content` to small JSON file entries in the
 //     server's bounded listing response; exceptional entries remain metadata-only.

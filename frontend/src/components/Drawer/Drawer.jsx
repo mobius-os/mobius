@@ -6,7 +6,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
-  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -55,16 +54,9 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
-  recentAt,
 } from './drawerInformationArchitecture.js'
-import {
-  recentsDateGroupContaining,
-  setRecentsGroupCollapsed,
-  useCollapsedRecentsGroups,
-  useGroupRecentsByDate,
-  useLocalDayStart,
-  withRecentsDateHeadings,
-} from './recentsByDate.js'
+import RecentsDateHeading from './RecentsDateHeading.jsx'
+import { useRecentsByDate } from './recentsByDate.js'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
@@ -257,33 +249,7 @@ export default function Drawer({
   // Recents may be grouped by date (a Settings choice, on by default). The
   // headings are list entries of one row height, so windowing stays exact; a
   // collapsed group's rows are left out of the list, not hidden in place.
-  // The local day is an input too, so the groups roll over at midnight even
-  // when no chat changes and the list keeps the same array.
-  const groupRecentsByDate = useGroupRecentsByDate()
-  const collapsedRecentsGroups = useCollapsedRecentsGroups()
-  const localDay = useLocalDayStart()
-  const groupedRecents = useMemo(() => (
-    groupRecentsByDate
-      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
-      : allRecents
-  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
-
-  // Arriving at a chat opens its date group if that group was collapsed, so the
-  // active row is never hidden. It runs once per chat and group: collapsing the
-  // group again afterwards is the owner's choice and is kept.
-  const openedActiveGroupRef = useRef(null)
-  useEffect(() => {
-    if (!groupRecentsByDate || activeChatId == null) return
-    const chatId = String(activeChatId)
-    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
-      kind === 'chat' && String(item.id) === chatId
-    ), localDay)
-    if (!group) return
-    const arrival = `${chatId}:${group}`
-    if (openedActiveGroupRef.current === arrival) return
-    openedActiveGroupRef.current = arrival
-    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
-  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+  const { items: groupedRecents, toggle: toggleRecentsGroup } = useRecentsByDate(allRecents, activeChatId)
   const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
@@ -780,12 +746,11 @@ export default function Drawer({
         if (generation !== pinnedReorderGenerationRef.current) return false
         // Cancel reads started before the transaction committed; a stale response
         // must not overwrite the coherent ranks below.
-        await Promise.all([
-          queryClient.cancelQueries({ queryKey: chatKey }),
-          queryClient.cancelQueries({ queryKey: appKey }),
-          queryClient.cancelQueries({ queryKey: projectKey }),
-        ])
-        if (generation !== pinnedReorderGenerationRef.current) return false
+        const restartListReads = await pins.stopListReads(['chat', 'app', 'project'])
+        if (generation !== pinnedReorderGenerationRef.current) {
+          restartListReads()
+          return false
+        }
         const applyRank = kind => list => (list || []).map(item => {
           const pinnedAt = rank.get(`${kind}:${item.id}`)
           return pinnedAt ? { ...item, pinned_at: pinnedAt } : item
@@ -793,6 +758,7 @@ export default function Drawer({
         queryClient.setQueryData(chatKey, applyRank('chat'))
         queryClient.setQueryData(appKey, applyRank('app'))
         queryClient.setQueryData(projectKey, applyRank('project'))
+        restartListReads()
         setPinnedOrderHandoff(current => (
           current?.generation === generation
             ? {
@@ -1299,24 +1265,12 @@ export default function Drawer({
                     />
                   )}
                   {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
-                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
-                      <button
-                        type="button"
-                        className="drawer__date-toggle"
-                        aria-expanded={!item.collapsed}
-                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
-                      >
-                        <span className="drawer__date-toggle-text">
-                          {item.label}
-                          <ChevronDown
-                            className="drawer__date-chevron"
-                            width={14}
-                            height={14}
-                            aria-hidden="true"
-                          />
-                        </span>
-                      </button>
-                    </h3>
+                    <RecentsDateHeading
+                      key={`heading:${item.id}`}
+                      label={item.label}
+                      collapsed={item.collapsed}
+                      onToggle={() => toggleRecentsGroup(item)}
+                    />
                   ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}

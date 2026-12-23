@@ -288,7 +288,7 @@ async def send_handle_invite(
   if not hosts:
     raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
 
-  invite = _issue_project_invite(db, project, f"@{handle}")
+  invite = _issue_project_invite(db, project, f"@{handle}", kind="handle")
   envelope = {"format": FORMAT, "from_handle": sender, "invite_url": invite["join_url"]}
   delivered_to = None
   # A host that may hold the invitation although it never said so: one whose

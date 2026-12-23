@@ -571,8 +571,8 @@ test.describe('Logout cache wipe', () => {
     expect(before).toContain('workbox-precache-v2-https://example/')
     expect(before).toContain('unrelated-cache-keep-me')
 
-    // Force the next authenticated /api/chats call to 401. apiFetch's
-    // 401 branch runs clearToken() + (awaited) clearQueryCache() →
+    // Expire the owner session: authenticated owner reads now answer 401.
+    // apiFetch's 401 branch runs clearToken() + (awaited) clearQueryCache() →
     // wipeSwCaches, then defers a window.location.reload() 100ms later.
     // This is the genuine production path (single-owner app, the only
     // way the wipe ever fires). We DON'T stub the reload — Cache
@@ -581,22 +581,26 @@ test.describe('Logout cache wipe', () => {
     // page. Stubbing window.location.reload is unreliable in Chromium
     // anyway (the property resists reassignment).
     let forced401Count = 0
-    await page.route(/\/api\/chats\/?(?:\?.*)?$/, route => {
+    const expired = route => {
       forced401Count += 1
       return route.fulfill({ status: 401, body: '{"detail":"Not signed in"}' })
-    })
+    }
+    await page.route(/\/api\/chats\/?(?:\?.*)?$/, expired)
     // apiFetch only treats a 401 as an expired OWNER session once a probe of an
     // owner-only endpoint with the same token is rejected too (a relayed
     // upstream 401 must not sign the owner out). Genuine expiry rejects every
-    // owner request, so reject that probe as well.
-    await page.route(/\/api\/notifications\/unread-count(?:\?.*)?$/, route =>
-      route.fulfill({ status: 401, body: '{"detail":"Not signed in"}' }))
+    // owner request, so reject that probe endpoint as well. It is also an
+    // ordinary boot read (the notification bell's unread count), so it may be
+    // the first authenticated request to meet the expiry.
+    await page.route(/\/api\/notifications\/unread-count(?:\?.*)?$/, expired)
 
     // Trigger a real apiFetch through the live client's authenticated boot.
     // Navigation presentation no longer owns data refreshes: tying this test to
     // opening the drawer would make a cache-security contract depend on an
-    // unrelated UI implementation detail. A shell reload reliably requests the
-    // chat list through apiFetch, whose 401 path performs the production wipe.
+    // unrelated UI implementation detail. Since #1503 a reload no longer reads
+    // the persisted chat list at mount (the system stream reads it once its
+    // subscription opens), so whichever owner read meets the expiry first, the
+    // bell's or the list's, takes apiFetch's 401 path and its production wipe.
     // The handler then schedules its own logged-out reload.
     await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {})
     await expect.poll(() => forced401Count, { timeout: 5000 }).toBeGreaterThan(0)
@@ -604,7 +608,10 @@ test.describe('Logout cache wipe', () => {
     // Wait through the apiFetch-deferred reload. The token was cleared,
     // so the reloaded page shows the login form — wait for it so we read
     // caches on a stable, post-wipe page rather than racing the reload.
+    // The expired-session notice proves it was the 401 path, not a sign-out.
     await expect(page.locator('.login')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByText(/session expired/i)).toBeVisible()
+    expect(await page.evaluate(() => localStorage.getItem('token'))).toBeNull()
 
     // Owner-scoped caches are gone. Retain the build-owned precache: an
     // already-active service worker needs it to reopen the installed PWA.

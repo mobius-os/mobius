@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
   createdChatDetailCache,
   currentReusableEmptyChat,
   detailIsUntouchedEmptyChat,
@@ -97,6 +98,19 @@ test('New chat resumes its open intent until the list shows that chat in use', (
   assert.equal(resumableNewChatIntent(intent, [{ ...blank, running: true }]), null)
   assert.equal(resumableNewChatIntent(intent, [blank], { streamingChatIds: new Set([chatId]) }), null)
   assert.equal(resumableNewChatIntent(intent, [blank], { recoveredChatIds: new Set([chatId]) }), null)
+})
+
+test('a chat whose cached transcript holds messages is used, whatever the list says', () => {
+  const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const intent = { chatId, status: 'materialized' }
+  const holdsMessages = id => id === chatId
+  assert.equal(resumableNewChatIntent(intent, [], { holdsMessages }), null, 'not listed yet')
+  assert.equal(resumableNewChatIntent(intent, [empty(chatId)], { holdsMessages }), null, 'listed as empty')
+  assert.equal(currentReusableEmptyChat([empty(chatId)], { activeChatId: chatId, holdsMessages }), null)
+  assert.equal(cachedDetailHoldsMessages(undefined), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [] }), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [{}] }), true)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [{}] }), true)
 })
 
 test('reconcileNewChatIntentCreate rotates only on authoritative conflicts', () => {

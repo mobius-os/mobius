@@ -1841,6 +1841,10 @@ class ProjectInvite(Base):
     nullable=False, index=True,
   )
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
+  # "handle": sent to one person's Möbius, named by ``invitee_name``
+  # ("@handle"). "link": spent by whoever opens the link; ``invitee_name`` is
+  # only a label. None: made before this was recorded.
+  kind = Column(String(16), nullable=True)
   invitee_name = Column(String(128), nullable=True)
   role = Column(String(16), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
