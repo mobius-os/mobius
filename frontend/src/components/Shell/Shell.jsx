@@ -986,15 +986,21 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // The tiny focus lease carries mobile activation, never user text.
   //
   // A reload forgets the session but not the intent. An id still allocating or
-  // failed was never created, so its session comes back: a 404 for it stays
-  // "not created yet", and its creation is retried once below with the same
-  // id. A materialized intent was created; a 404 for it really is deletion.
+  // failed was never created, so while its chat is open its session comes back:
+  // a 404 for it stays "not created yet", and its creation is retried once below
+  // with the same id. Closed or left, it waits for the next New chat as before.
+  // A materialized intent was created; a 404 for it really is deletion.
   const [newChatPresentation, setNewChatPresentation] = useState(() => {
     const intent = newChatIntentRef.current
     if (!intent || intent.status === 'materialized') return null
     const ws = workspaceStateRef.current.ws
     const paneKey = `chat:${intent.chatId}`
     const panes = ws.viewMode === 'panes'
+    const pane = panes ? paneModel.paneOf(ws, paneKey) : null
+    const open = panes
+      ? pane != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === intent.chatId
+    if (!open) return null
     return {
       token: 1,
       chatId: intent.chatId,
@@ -1005,7 +1011,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
       leaseOwner: {},
       viewMode: ws.viewMode,
-      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? ws.focusedPaneId) : null,
+      paneId: pane?.id ?? null,
       paneActiveKey: panes ? paneKey : null,
     }
   })
@@ -4597,6 +4603,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
       requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,

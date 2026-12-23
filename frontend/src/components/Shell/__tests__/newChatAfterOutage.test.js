@@ -136,28 +136,36 @@ const pressNewChat = {
   builder: page => page.getByRole('button', { name: 'New chat', exact: true }).first().click(),
 }
 
+const TEXT = 'Plan the herb pots'
+
+// Presses New chat while the server refuses to create it, and types TEXT into
+// that chat. Returns its id.
+async function failNewChat(page, where) {
+  await page.evaluate(() => {
+    const serve = window.fetch
+    window.fetch = (input, options = {}) => {
+      const path = new URL(String(input?.url || input), location.href).pathname
+      if (path === '/api/chats' && options.method === 'POST') {
+        return Promise.resolve(Response.json({ detail: 'temporarily unavailable' }, { status: 503 }))
+      }
+      return serve(input, options)
+    }
+  })
+  await pressNewChat[where](page)
+  const blank = page.locator(`${painted}:not([data-chat-id="pin"])`)
+  await blank.getByText('Couldn’t start a new chat', { exact: false }).waitFor()
+  const id = await blank.getAttribute('data-chat-id')
+  await blank.locator('.chat__editor-content').fill(TEXT)
+  await page.waitForFunction(([id, text]) => (
+    JSON.parse(sessionStorage.getItem(`draft:${id}`) || 'null')?.input === text
+  ), [id, TEXT])
+  assert.deepEqual(await intent(page), { chatId: id, status: 'failed' })
+  return id
+}
+
 for (const [where, open] of [['phone', onPhone], ['builder', onDesktopBuilder]]) test(`a New chat that could not start keeps its id and text across a reload (${where})`, { skip }, () => (
   open(async page => {
-    const TEXT = 'Plan the herb pots'
-    await page.evaluate(() => {
-      const serve = window.fetch
-      window.fetch = (input, options = {}) => {
-        const path = new URL(String(input?.url || input), location.href).pathname
-        if (path === '/api/chats' && options.method === 'POST') {
-          return Promise.resolve(Response.json({ detail: 'temporarily unavailable' }, { status: 503 }))
-        }
-        return serve(input, options)
-      }
-    })
-    await pressNewChat[where](page)
-    const blank = page.locator(`${painted}:not([data-chat-id="pin"])`)
-    await blank.getByText('Couldn’t start a new chat', { exact: false }).waitFor()
-    const id = await blank.getAttribute('data-chat-id')
-    await blank.locator('.chat__editor-content').fill(TEXT)
-    await page.waitForFunction(id => (
-      JSON.parse(sessionStorage.getItem(`draft:${id}`) || 'null')?.input === 'Plan the herb pots'
-    ), id)
-    assert.deepEqual(await intent(page), { chatId: id, status: 'failed' })
+    const id = await failNewChat(page, where)
 
     await page.reload()
     const restored = page.locator(`${painted}[data-chat-id="${id}"]`)
@@ -176,6 +184,31 @@ for (const [where, open] of [['phone', onPhone], ['builder', onDesktopBuilder]])
     await pressNewChat[where](page)
     await settled(page)
     assert.deepEqual(await page.locator(painted).evaluateAll(nodes => nodes.map(node => node.dataset.chatId)), [id])
+    assert.deepEqual(await page.evaluate(() => window.creates), [id])
+  })
+))
+
+test('New chat pressed again on a chat that could not start closes the drawer over it', { skip }, () => (
+  onPhone(async page => {
+    const id = await failNewChat(page, 'phone')
+    await fromDrawer(page, 'New chat')
+    await page.locator('.drawer--open').waitFor({ state: 'detached', timeout: 5000 })
+    await page.locator(`${painted}[data-chat-id="${id}"] .chat__editor-content`).filter({ hasText: TEXT }).waitFor()
+  })
+))
+
+test('a New chat that could not start and was left waits for the next New chat', { skip }, () => (
+  onPhone(async page => {
+    const id = await failNewChat(page, 'phone')
+    await fromDrawer(page, 'Garden plan')
+    await page.waitForSelector(`${painted}[data-chat-id="pin"]`)
+    await page.reload()
+    await page.waitForSelector(`${painted}[data-chat-id="pin"] [data-key="a7"]`, { timeout: 60000 })
+    await settled(page)
+    assert.deepEqual(await page.evaluate(() => window.creates), [], 'a reload elsewhere creates nothing')
+    await fromDrawer(page, 'New chat')
+    await page.locator(`${painted}[data-chat-id="${id}"] .chat__editor-content`).filter({ hasText: TEXT }).waitFor()
+    await settled(page)
     assert.deepEqual(await page.evaluate(() => window.creates), [id])
   })
 ))
