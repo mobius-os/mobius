@@ -16,6 +16,7 @@ const hooks = shimHooksFor({
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
+  '/components/Projects/ProjectPdfPreview.jsx': {},
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
@@ -80,7 +81,7 @@ function openFinder() {
   return {
     view,
     editor: () => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt'),
-    button: label => all().find(element => element.type === 'button' && [element.props.children].flat().includes(label)),
+    button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && [element.props.children].flat().includes(label)),
   }
 }
 

@@ -368,6 +368,7 @@ for (const action of ['edit', 'cancel']) {
       await expect(f.surface.getByRole('button', { name: 'Save queued message' })).toHaveCount(0)
     } else {
       await row.getByRole('button', { name: 'Cancel queued message' }).click()
+      await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
       await expect(row).toHaveCount(0)
     }
     expect(network.attempts()).toBe(0)
@@ -405,6 +406,7 @@ test('cancellation cannot overtake a claimed background delivery', async ({ page
     await network.reconnect()
     await expect.poll(() => f.attempts.length).toBe(2)
     await row.getByRole('button', { name: 'Cancel queued message' }).click()
+    await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
     await expect(f.surface.getByText('Delivery is not confirmed yet. Try cancelling after delivery is confirmed.')).toBeVisible()
     expect(f.mutations.some(request => request.method === 'DELETE')).toBe(false)
     await expect(row).toHaveCount(1)
@@ -446,6 +448,7 @@ for (const action of ['edit', 'cancel']) {
         await expect(row).toContainText('CONFIRMED-QUEUE-MESSAGE')
       } else {
         await row.getByRole('button', { name: 'Cancel queued message' }).click()
+        await row.getByRole('button', { name: 'Confirm cancel queued message' }).click()
         await expect(f.surface.getByText('Delivery is not confirmed yet. Try cancelling after delivery is confirmed.')).toBeVisible()
       }
       expect(f.mutations.some(request => request.path.includes('/pending/'))).toBe(false)

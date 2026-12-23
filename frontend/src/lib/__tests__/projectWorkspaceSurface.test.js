@@ -68,7 +68,9 @@ test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside t
   // No project tabs open yet; the only tabs are the chat lists' toggle.
   assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
-  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
+  // Back stands where the project's icon was, then its name.
+  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
   const order = ['>New chat<', '>Files<', 'Artifacts <span class="icon-strip__count">', 'My chats</button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
@@ -102,10 +104,9 @@ test('the project shows its chats, artifacts, Files and the Artifacts page as it
 
 test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
-  // One level in: Back to the project and the Files title, where the tree draws.
+  // One level in: its name, which steps back, then where the tree draws.
   const inside = markup.slice(markup.indexOf('project-nav__level--in'))
-  assert.match(inside, /class="project-nav__back"[^]*?<span>Research notes<\/span>/)
-  assert.match(inside, /<h2>Files<\/h2>[^]*?class="project-nav__files"/)
+  assert.match(inside, /<h2><button type="button" class="project-nav__back"[^>]*aria-label="Files, back"[^]*?<span>Files<\/span><\/button><\/h2>[^]*?class="project-nav__files"/)
   const strip = markup.slice(markup.indexOf('<div class="shell__tabstrip project-tabs__strip"'), markup.indexOf('project-tabs__body'))
   assert.match(strip, /class="shell__tab shell__tab--active" data-kind="file"[^]*?>notes.md</)
   // The open file is the Finder's pane; its tree is not on the page.
@@ -116,7 +117,7 @@ test('Files steps the sidebar into the project\'s files, and an open file is one
   assert.doesNotMatch(markup, /project-build-button/)
 })
 
-test('the file explorer owns filtering and creation in one row above the tree', () => {
+test('a file explorer on a page of its own keeps filtering and creation in one row above the tree', () => {
   const markup = renderFinder()
   assert.match(markup, /class="project-finder__explorer"/)
   assert.match(markup, /aria-label="Research notes workspace"/)
@@ -351,7 +352,7 @@ test('source control uses aggregate and per-file line counts, not prose status',
 test('a clean working tree shows zero line changes', () => {
   const markup = renderFinder({}, { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} })
   assert.match(markup, /0 additions and 0 deletions/)
-  assert.doesNotMatch(markup, /Commit changes/)
+  assert.doesNotMatch(markup, /What changed\?/)
 })
 
 
@@ -401,9 +402,8 @@ test('a shared repository of new files explains the summary while retaining expa
   assert.match(summary, /> New files<|>New files</)
   assert.match(summary, />1 file</)
   assert.doesNotMatch(summary, /121 additions/)
-  assert.match(changes, /Start versioning/)
-  assert.match(changes, /121 additions and 0 deletions/)
-  assert.match(changes, /View changes in index.html/)
+  assert.match(changes, /History is off<\/span><button type="button">Turn on</)
+  assert.match(changes, /View changes in index.html, added[^]*121 additions and 0 deletions/)
 })
 
 test('tracked changes and project-owned repositories retain their ordinary line summary', () => {
@@ -432,25 +432,31 @@ test('Files names its changed files, which open Changes one level further in', (
   const markup = renderWorkspace({ entryFile: OPEN_FILE }, status)
   assert.match(sidebarOf(markup), /drawer__item-text">Files<\/span><span class="drawer__item-count">2 changed</)
   const inside = markup.slice(markup.indexOf('project-nav__level--in'))
-  assert.match(inside, /<h2>Files<\/h2><button type="button" class="project-changes-count" aria-label="2 changed, show changes">/)
+  assert.match(inside, /drawer__item-text">Changes<\/span><span class="drawer__item-count">2</)
 })
 
-test('the Changes list gives each file its letter and Discard, and Discard all past one', () => {
+test('a conflicted file says so in its row, not only to a screen reader', () => {
+  const status = { available: true, branch: 'main', repository_scope: 'project', head: 'abc', changes: [{ path: 'docs/a.md', status: 'conflict' }], counts: { conflict: 1 } }
+  assert.match(renderFinder({}, status), />a\.md<\/span><\/span><span class="project-change-diff__conflict">Conflict</)
+})
+
+test('the Changes list gives each file its folder, counts and Discard, and Discard all past one', () => {
   const status = {
     available: true, branch: 'main', repository_scope: 'project', head: 'abc',
     line_stats: { available: true, additions: 3, deletions: 1 },
     changes: [
       { path: 'a.md', status: 'modified', additions: 1, deletions: 1 },
-      { path: 'new.md', status: 'untracked', additions: 2, deletions: 0 },
+      { path: 'notes/new.md', status: 'untracked', additions: 2, deletions: 0 },
     ],
     counts: { modified: 1, untracked: 1 },
   }
   const changes = renderFinder({}, status)
-  assert.match(changes, /git-badge--modified" title="Modified">M</)
-  assert.match(changes, /git-badge--untracked" title="Added">A</)
+  assert.match(changes, /aria-label="View changes in a.md, modified"/)
+  // Its folder is a row of its own above it, as in Files.
+  assert.match(changes, /aria-expanded="true"[^]*?project-tree__name">notes<\/span>[^]*?aria-label="View changes in notes\/new.md, added"[^]*?>new.md</)
   assert.match(changes, /aria-label="Discard changes to a.md"/)
   assert.match(changes, />Discard all changes</)
-  assert.match(changes, /Commit changes/)
+  assert.match(changes, /placeholder="What changed\?"[^]*>Commit</)
   // Viewers who may not change the files see no Discard.
   const readOnly = renderFinder({ fileSource: {
     id: 'viewer', readOnly: true,
@@ -461,7 +467,7 @@ test('the Changes list gives each file its letter and Discard, and Discard all p
   // A project inside a shared repository has no Discard: it always refuses
   // until the project starts its own versioning.
   const shared = renderFinder({}, { ...status, repository_scope: 'shared' })
-  assert.match(shared, /git-badge--modified" title="Modified">M</)
+  assert.match(shared, /aria-label="View changes in a.md, modified"/)
   assert.doesNotMatch(shared, /Discard/)
 })
 
@@ -623,16 +629,12 @@ test('an app\'s View source offers Build & update app whenever saved source is n
   assert.doesNotMatch(published, />Build &amp; update app<\/button>|class="project-source-notice"/)
 })
 
-test('the project finder searches file names and text from the file tree and Ctrl+P', async () => {
+test('the project has one search, in its header', () => {
   const markup = renderWorkspace({ entryFile: OPEN_FILE })
-  // The file tree draws into the sidebar; the finder's button sits in its bar.
-  const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const finder = renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
-    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes', onSearch() {} })))
-  assert.match(finder, /aria-label="Search file names and text \(Ctrl\+P\)"/)
-  assert.doesNotMatch(renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
-    React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Research notes' }))), /Search file names and text/)
+  const header = markup.slice(markup.indexOf('project-nav__header'), markup.indexOf('project-nav__track'))
+  assert.match(header, /aria-label="Search file names and text \(Ctrl\+P\)"/)
+  assert.equal(markup.match(/Search file names and text \(Ctrl\+P\)" title/g).length, 1)
+  assert.doesNotMatch(markup, /Filter files/)
   assert.doesNotMatch(markup, /role="dialog" aria-label="Search this project"/)
 })
 
