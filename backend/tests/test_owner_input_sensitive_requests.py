@@ -579,6 +579,79 @@ async def test_the_ready_boot_a_press_caused_reads_it_as_restarted(
   assert dispatched == [True]
 
 
+def _source_locked():
+  from app.platform_update import SOURCE_LOCKED_MESSAGE
+  from app.restart_util import RestartSourceInvalid
+
+  return RestartSourceInvalid(
+    f"Restart stopped: {SOURCE_LOCKED_MESSAGE}", {"reason": "platform_source_locked"})
+
+
+@pytest.mark.asyncio
+async def test_a_restart_refused_after_its_press_was_accepted_settles_that_press(
+  client, auth, chat, db, run_auth, monkeypatch,
+):
+  """The lock appeared between the accepted press and the last check. No boot
+  will come, so the press reads as refused at once, its chat is resumed with
+  the reason, and a fresh request can be pressed."""
+  from app import chat_waits, restart_util
+  from app.chat_writer import StartContinuation
+  from app.platform_restart import activation_notice
+
+  outcomes = [_source_locked(), None]
+  dispatched = []
+
+  async def restart():
+    dispatched.append(True)
+    return outcomes.pop(0)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  assert inputs.press_restart(client, auth, chat.id).json()["status"] == "restart_requested"
+
+  row = inputs.request_row("restart")
+  assert row.status == "answered"
+  assert row.answer_json == {
+    "text": "Möbius did not restart", "status": "restart_refused", "pressed": True,
+    "reason": "platform_source_locked", "recorded_in": None,
+    "block_run_id": inputs.asking_run_id(chat)}
+  wait = inputs.restart_wait()
+  # Closed and owed to its chat now, not after the confirmation deadline.
+  assert wait.status == "failed" and wait.resume_delivered_at is None
+  assert wait.id in chat_waits._select_wait_sweep(requests.now_naive_utc(), None)[1]
+  notice = activation_notice(wait, "uncertain")
+  assert "Möbius did not restart" in notice and "Git has M" in notice
+  assert '"outcome":"refused"' in notice
+  item = requests._restart_record_item(row, {"id": row.id})
+  assert (item["restart"], item["restart_reason"]) == ("restart_refused", "platform_source_locked")
+
+  # The press stays spent: repeating it restarts nothing.
+  retry = inputs.press_restart(client, auth, chat.id)
+  assert retry.status_code == 202 and retry.json()["status"] == "restart_refused"
+  assert dispatched == [True]
+  # Neither a late boot's check nor a second settlement rewrites it.
+  assert await chat_waits.settle_refused_restart(row.id, _source_locked()) is False
+  assert await chat_waits._check_one(wait.id) is False
+
+  # The turn that reports it asks again: a new request, with its own press.
+  resume = f"activation-resume-{wait.id}"
+  started = get_writer().submit(StartContinuation(
+    chat_id=chat.id, run_token=resume, root_run_id=wait.root_run_id, content=notice,
+    cid=f"activation-result-{wait.id}", reason="wait_result",
+    message_kind="platform_activation_result", source_work_id=wait.created_by_run_id,
+    hidden=True, activation_wait_id=wait.id,
+  )).result(timeout=5)
+  assert isinstance(started, dict)
+  asked = inputs.edit(client, chat.id, inputs.agent_auth(db, chat.id, resume),
+                      op="add", key="restart-again", kind="restart")
+  assert asked.status_code == 200, asked.text
+  await inputs.complete_turn(chat.id, monkeypatch, resume)
+  again = inputs.press_restart(client, auth, chat.id, key="restart-again")
+  assert again.status_code == 202, again.text
+  assert dispatched == [True, True]
+  assert inputs.restart_wait("restart-again").status == "armed"
+
+
 @pytest.mark.asyncio
 async def test_a_press_waits_for_git_before_the_writer_and_the_writer_only_decides(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,

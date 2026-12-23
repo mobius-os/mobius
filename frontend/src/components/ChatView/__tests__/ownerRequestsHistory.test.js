@@ -62,12 +62,12 @@ test('an answer leaves the block read-only with no duplicate unanswered trace', 
   assert.equal((html.match(/qcard__submit/g) || []).length, 1)
 })
 
-test('a Restart now pressed from the block shows in its record as it stands: requested, then restarted', () => {
+test('a Restart now pressed from the block shows in its record as it stands: requested, then restarted or refused', () => {
   const asked = { id: 'r-restart', kind: 'restart', prompt: 'Restart Möbius now?', options: [] }
-  const record = status => renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
+  const record = (status, reason) => renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'pick', kind: 'question', prompt: 'Which one?', selected: ['A'], chosen: ['0'],
       asked: { id: 'r-pick', kind: 'question', prompt: 'Which one?', options: [{ id: '0', label: 'A' }] } },
-    { key: 'restart', kind: 'restart', prompt: asked.prompt, restart: status, asked },
+    { key: 'restart', kind: 'restart', prompt: asked.prompt, restart: status, restart_reason: reason, asked },
   ] }))
   const requested = record('restart_requested')
   assert.match(requested, /Restart now/)
@@ -77,6 +77,11 @@ test('a Restart now pressed from the block shows in its record as it stands: req
   assert.match(restarted, /Möbius restarted/)
   assert.doesNotMatch(restarted, /Requested\. Restarts once work finishes|not answered here/)
   assert.equal((restarted.match(/aria-checked="true"/g) || []).length, 2, 'A and Restart now')
+  // Refused after it was accepted: never "restarted", and why when it is known.
+  const locked = record('restart_refused', 'platform_source_locked')
+  assert.match(locked, /Not restarted: Git had Möbius’s own source locked/)
+  assert.match(record('restart_refused'), /Not restarted; nothing was stopped/)
+  assert.doesNotMatch(locked, /Möbius restarted|Requested\. Restarts/)
 })
 
 test('a record saved before answers kept their request shows its picks and text in the block layout', () => {

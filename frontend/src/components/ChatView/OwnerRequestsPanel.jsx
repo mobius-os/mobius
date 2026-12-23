@@ -560,11 +560,20 @@ const ASIDE_NOTE = 'Not sent: an option is picked. Type here to send this reply 
  * read-only, once sent. A plain render function, so the panel's own tree
  * holds the controls.
  */
-// What a pressed restart came to, as its record shows it once Möbius restarted.
+// What a pressed restart came to, as its record shows it once it is known.
 const RESTARTED_NOTES = {
   activated: 'Möbius restarted',
   activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
+  restart_refused: 'Not restarted; nothing was stopped. The agent is checking why',
 }
+// Why, for the refusals that name one.
+const RESTART_REFUSED_NOTES = {
+  platform_source_locked: 'Not restarted: Git had Möbius’s own source locked. The agent is checking it',
+  platform_source_off_main: 'Not restarted: Möbius’s own source is on a work branch. The agent is checking it',
+}
+const restartedNote = entry => RESTARTED_NOTES[entry.restartStatus]
+  && ((entry.restartStatus === 'restart_refused' && RESTART_REFUSED_NOTES[entry.restartReason])
+    || RESTARTED_NOTES[entry.restartStatus])
 
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
@@ -580,7 +589,7 @@ function answerEntry({
     ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
     ...(state === RESTART_REQUESTED || entry.restartStatus === RESTART_REQUESTED
       ? { description: 'Requested. Restarts once work finishes.' } : {}),
-    ...(entry.restartStatus && RESTARTED_NOTES[entry.restartStatus] ? { description: RESTARTED_NOTES[entry.restartStatus] } : {}),
+    ...(restartedNote(entry) ? { description: restartedNote(entry) } : {}),
   }
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'

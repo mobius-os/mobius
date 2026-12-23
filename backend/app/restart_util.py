@@ -400,8 +400,13 @@ async def _drain_exact_restart(
 
 async def restart_this_worker(
   ready_path: Path | None = None,
-) -> None:
+) -> RestartSourceInvalid | None:
   """Drain live turns, then restart this uvicorn worker with the current code.
+
+  Returns the refusal when the last check stops the restart: nothing was
+  drained, and whoever recorded an accepted restart must settle it as refused,
+  because no boot will. Returns None once a restart is under way, this one or
+  one already admitted, whose boot then answers this request too.
 
   Runs as an async BackgroundTask (after the response is flushed), so the drain
   executes on the event loop where the runner handles + writer acks live. The
@@ -439,12 +444,16 @@ async def restart_this_worker(
   try:
     await asyncio.to_thread(wait_for_restart_source)
     await asyncio.to_thread(validate_restart_source)
-  except RestartSourceInvalid:
+  except RestartSourceInvalid as exc:
+    if restart_admission_in_progress():
+      # Another request's restart got in first. Its own drain changes the
+      # source this check reads, and takes Git's lock to do it.
+      return None
     log.error("planned restart rejected by startup preflight", exc_info=True)
-    return
+    return exc
 
   if not _claim_in_process_restart():
-    return
+    return None
 
   # An approved restart of source that passed its startup check is an explicit
   # retry: a commit that boot set aside for not finishing its start gets new
@@ -493,6 +502,7 @@ async def restart_this_worker(
       exc_info=True,
     )
     _fail_this_boot(pid)
+  return None
 
 
 async def prepare_container_cutover(

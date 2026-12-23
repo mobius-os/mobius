@@ -2205,8 +2205,11 @@ async def press_restart_request(
   background = None
   if result["dispatch"]:
     async def execute_restart() -> None:
+      from app.chat_waits import settle_refused_restart
       from app.restart_util import restart_this_worker
-      await restart_this_worker()
+      refusal = await restart_this_worker()
+      if refusal is not None:
+        await settle_refused_restart(request_id, refusal)
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
     "status": result["status"], **_owner_projection_now(db, chat),

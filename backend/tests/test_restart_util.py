@@ -279,9 +279,11 @@ def test_last_chance_restart_preflight_does_not_drain_invalid_source(
     ru, "_claim_in_process_restart", lambda: claimed.append(True) or True,
   )
 
-  asyncio.run(ru.restart_this_worker())
+  refusal = asyncio.run(ru.restart_this_worker())
 
   assert claimed == []
+  # Whoever recorded the accepted restart settles it with this.
+  assert str(refusal) == "broken"
 
 
 @pytest.mark.parametrize("step", ["wait_for_restart_source", "validate_restart_source"])
@@ -306,6 +308,16 @@ def test_the_last_restart_check_leaves_the_event_loop_serving(monkeypatch, step)
     return (await asyncio.gather(ru.restart_this_worker(), other_request()))[0]
 
   assert asyncio.run(both()) is None
+
+
+def test_a_refusal_during_another_restart_is_answered_by_that_restart(monkeypatch):
+  """Its drain takes the Git lock this check reads, and its boot settles every
+  accepted press: none of them may read as refused."""
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: (_ for _ in ()).throw(
+    ru.RestartSourceInvalid("locked", {"reason": "platform_source_locked"})))
+  monkeypatch.setattr(ru, "restart_admission_in_progress", lambda: True)
+
+  assert asyncio.run(ru.restart_this_worker()) is None
 
 
 def test_an_approved_restart_retries_a_commit_set_aside_for_not_starting(
