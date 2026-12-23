@@ -677,12 +677,32 @@ jobs:
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
 
   e2e:
+    # The required browser check. The browser jobs run in the merge queue and on
+    # manual dispatch; an ordinary pull request skips them, which passes here.
+    # Anywhere else a skipped or cancelled job must not read as success.
+    # Require this job, not the shards: a skipped matrix never reports its
+    # per-shard names, so a pull request would wait on them forever.
+    if: always()
+    needs: [e2e-boot, e2e-tests]
     runs-on: ubuntu-latest
-    # Keep the browser suite available for manual dispatches and any future
-    # merge-group runs, but do not block ordinary pull requests while the
-    # merge queue is disabled. Backend, frontend-unit, privacy, and
-    # upgrade-path remain required. Sharding reduces elapsed browser-suite time for the runs that
-    # do execute.
+    timeout-minutes: 5
+    steps:
+      - name: Require every browser job
+        env:
+          BOOT: ${{ needs.e2e-boot.result }}
+          TESTS: ${{ needs.e2e-tests.result }}
+        run: |
+          echo "e2e-boot: $BOOT, e2e-tests: $TESTS ($GITHUB_EVENT_NAME)"
+          case "$GITHUB_EVENT_NAME $BOOT $TESTS" in
+            *" success success" | "pull_request skipped skipped") exit 0 ;;
+          esac
+          exit 1
+
+  e2e-tests:
+    runs-on: ubuntu-latest
+    # Browser tests gate the merge queue, not each pull request push: they need
+    # a full image build. Contribute can dispatch this workflow on a branch to
+    # run them earlier.
     if: github.event_name != 'pull_request'
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
     # before Playwright starts. Leave enough room for one shard's third of the

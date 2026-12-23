@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 from app.platform_activation import dependency_fingerprint_paths
 from scripts.verify_test_runtime import PLATFORM_ROOT, platform_head, validate_runtime
@@ -859,7 +860,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
-  e2e = test_workflow.split("\n  e2e:\n", 1)[1]
+  e2e = test_workflow.split("\n  e2e-tests:\n", 1)[1]
 
   assert "pull_request:\n" in test_triggers
   assert "workflow_dispatch:\n" in test_triggers
@@ -1016,6 +1017,29 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert '[ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]' in prove
   assert "'{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json" in prove
   assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
+
+
+@pytest.mark.parametrize("event, shards, boot, passes", [
+  ("merge_group", "success", "success", True),
+  ("merge_group", "failure", "success", False),
+  ("merge_group", "success", "failure", False),
+  ("merge_group", "skipped", "skipped", False),
+  ("merge_group", "cancelled", "success", False),
+  ("workflow_dispatch", "skipped", "skipped", False),
+  ("pull_request", "skipped", "skipped", True),
+  ("pull_request", "failure", "skipped", False),
+])
+def test_the_required_browser_check_passes_only_when_the_browser_jobs_did(event, shards, boot, passes):
+  # Pull requests skip the browser jobs; nowhere else may a skip pass.
+  job = yaml.safe_load(
+    (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+  )["jobs"]["e2e"]
+  assert job["if"] == "always()" and set(job["needs"]) == {"e2e-boot", "e2e-tests"}
+  result = subprocess.run(
+    ["bash", "-e", "-c", job["steps"][0]["run"]], capture_output=True,
+    env={"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "TESTS": shards, "BOOT": boot},
+  )
+  assert (result.returncode == 0) is passes
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():
