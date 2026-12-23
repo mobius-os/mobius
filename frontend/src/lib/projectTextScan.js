@@ -10,7 +10,16 @@ const MAX_FILE_BYTES = 256 * 1024
 const MAX_LINES = 300
 const MAX_LINES_PER_FILE = 50
 
+const BEFORE_MATCH = 60
+const SHOWN = 200
+
 const extensionOf = name => name.slice(name.lastIndexOf('.') + 1).toLowerCase()
+
+// A long line is shown around its first match, as the server's search does.
+function aroundMatch(line, needle) {
+  const from = Math.max(0, line.toLowerCase().indexOf(needle) - BEFORE_MATCH)
+  return `${from ? '…' : ''}${line.slice(from, from + SHOWN)}${line.length > from + SHOWN ? '…' : ''}`
+}
 
 /** One page of results in the shape the server's search answers with
  * (backend project_search.py), for the project's file index: its `files`,
@@ -42,7 +51,7 @@ export async function scanProjectText(source, { files, truncated }, query, signa
       .map((value, index) => ({ path, name, line: index + 1, text: value }))
       .filter(hit => hit.text.toLowerCase().includes(needle))
     if (hits.length > MAX_LINES_PER_FILE) limited = true
-    lines.push(...hits.slice(0, MAX_LINES_PER_FILE).map(hit => ({ ...hit, text: hit.text.trim().slice(0, 200) })))
+    lines.push(...hits.slice(0, MAX_LINES_PER_FILE).map(hit => ({ ...hit, text: aroundMatch(hit.text.trim(), needle) })))
   }
   return { names, lines, next: null, limited }
 }

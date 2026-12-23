@@ -174,6 +174,71 @@ def test_a_file_edited_between_its_pages_is_listed_again_from_its_start_once(tmp
   assert _next_pages(tmp_path, "hit", third)[-1]["path"] == "z.txt"
 
 
+@pytest.mark.parametrize("becomes", ["deleted", "binary", "folder", "link", "unshared"])
+def test_a_file_gone_between_its_pages_takes_its_lines_back(tmp_path, monkeypatch, becomes):
+  monkeypatch.setattr(project_search, "PAGE_SIZE", 3)
+  _write(tmp_path, "logs/a.txt", "hit\n" * 8)
+  _write(tmp_path, "logs/b.txt", "hit\n")
+  first = project_search.search(tmp_path, "hit")
+  assert {row["path"] for row in first["lines"]} == {"logs/a.txt"}
+  log = tmp_path / "logs/a.txt"
+  log.unlink()
+  if becomes == "binary":
+    log.write_bytes(b"hit \xff\n")
+  elif becomes == "folder":
+    log.mkdir()
+    _write(tmp_path, "logs/a.txt/inner.txt", "hit\n")
+  elif becomes == "link":
+    log.symlink_to(tmp_path / "logs/b.txt")
+  elif becomes == "unshared":
+    monkeypatch.setattr(project_search.project_scan, "eligible", lambda path: path != "logs/a.txt")
+  second = project_search.search(tmp_path, "hit", first["next"])
+  assert second["again"] == "logs/a.txt"
+  later = ["logs/a.txt/inner.txt", "logs/b.txt"] if becomes == "folder" else ["logs/b.txt"]
+  assert [row["path"] for row in second["lines"]] == later
+  # Also when it was the last file, or had been listed again before.
+  (tmp_path / "logs/b.txt").unlink()
+  if becomes == "deleted":
+    last = project_search.search(tmp_path, "hit", "t:3:~:logs/a.txt")
+    assert (last["again"], last["lines"], last["next"]) == ("logs/a.txt", [], None)
+
+
+@pytest.mark.parametrize("swapped", ["listing", "reading"])
+def test_a_folder_swapped_for_a_link_meanwhile_leads_nowhere(tmp_path, monkeypatch, swapped):
+  root, outside = tmp_path / "project", tmp_path / "outside"
+  _write(root, "docs/deep/notes.md", "needle inside\n")
+  _write(root, "z.md", "needle last\n")
+  _write(outside, "deep/notes.md", "needle outside\n")
+  _write(outside, "deep/secret.md", "needle outside\n")
+
+  def swap():
+    if not (root / "docs").is_symlink():
+      (root / "docs").rename(root / "moved")
+      (root / "docs").symlink_to(outside, target_is_directory=True)
+
+  real_children, real_read = project_search._children, project_search._read
+  if swapped == "listing":
+    monkeypatch.setattr(project_search, "_children", lambda at, parts: (swap() if parts else None, real_children(at, parts))[1])
+  else:
+    monkeypatch.setattr(project_search, "_read", lambda at, path: (swap(), real_read(at, path))[1])
+  before = len(os.listdir("/proc/self/fd"))
+  page = project_search.search(root, "needle", "t:0::")
+  assert (root / "docs").is_symlink()
+  assert [row["text"] for row in page["lines"]] == ["needle last"]
+  assert len(os.listdir("/proc/self/fd")) == before, "every folder it opened is closed"
+
+
+def test_a_binary_file_with_a_long_text_start_is_neither_found_nor_opened_as_text(tmp_path):
+  from app import workspace_files
+  content = b"needle header\n" * 1000 + b"\0\1\2 needle"
+  _write(tmp_path, "model.dat", content)
+  _write(tmp_path, "plain.dat", b"needle header\n" * 1000)
+  _, lines, _ = _all_pages(tmp_path, "needle header")
+  assert {row["path"] for row in lines} == {"plain.dat"}
+  assert workspace_files.read_file(tmp_path / "model.dat", "model.dat")[0] is None
+  assert workspace_files.read_file(tmp_path / "plain.dat", "plain.dat")[0] is not None
+
+
 def test_finding_files_is_held_to_the_time_budget_and_never_starts_over(tmp_path, monkeypatch):
   for folder in range(5):
     _write(tmp_path, f"f{folder}/notes.md", "needle\n")

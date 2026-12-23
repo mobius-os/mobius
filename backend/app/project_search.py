@@ -14,17 +14,22 @@ them, stops where it is and the next request goes on, without walking what
 came before again. A page that ends inside a file names that file's version.
 If the file changed since, its lines are listed again from its start and the
 page says so (``again``), once: a file written all the time then continues by
-line number rather than holding the search up.
+line number rather than holding the search up. If it is gone, or no longer
+text, the page says ``again`` with no lines of it.
 
 What is searched is what the project shares (``project_scan.eligible``):
 version-control data, dependency and cache folders, credentials and build
 output under ``artifacts/`` are left out, as are symbolic links and names that
 are not text (no route can open one). A line is found only in a file that
-opens as text (``workspace_files.read_text``).
+opens as text (``workspace_files.read_text``). Every folder and file is opened
+from the project's own open folder, one name at a time and never through a
+link (``_open_folder``), so a folder swapped for a link while a page is at
+work leads nowhere outside the project.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import time
@@ -53,11 +58,38 @@ class BadCursor(ValueError):
   """The cursor was not one this module hands out."""
 
 
-def _children(folder: str, parts: tuple[str, ...]) -> list[tuple[str, bool]]:
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@contextlib.contextmanager
+def _open_folder(root: int, parts: tuple[str, ...]) -> Iterator[int]:
+  """The folder ``parts`` names under the open folder ``root``, opened one
+  name at a time. OSError when any of them is a link, or no folder."""
+  folder = os.dup(root)
+  try:
+    for name in parts:
+      inner = os.open(name, _FOLDER, dir_fd=folder)
+      os.close(folder)
+      folder = inner
+    yield folder
+  finally:
+    os.close(folder)
+
+
+def _read(root: int, path: str) -> str | None:
+  *parts, name = path.split("/")
+  try:
+    with _open_folder(root, tuple(parts)) as folder:
+      return workspace_files.read_text(name, folder)
+  except OSError:
+    return None
+
+
+def _children(root: int, parts: tuple[str, ...]) -> list[tuple[str, bool]]:
   """The shared entries of one folder in name order: (name, is a folder)."""
   found: list[tuple[str, bool]] = []
   try:
-    with os.scandir(folder) as entries:
+    with _open_folder(root, parts) as folder, os.scandir(folder) as entries:
       for child in entries:
         try:
           child.name.encode("utf-8")
@@ -76,12 +108,12 @@ def _children(folder: str, parts: tuple[str, ...]) -> list[tuple[str, bool]]:
   return found
 
 
-def _walk(root: Path, after: str, *, inclusive: bool = False) -> Iterator[tuple[str, bool]]:
+def _walk(root: int, after: str, *, inclusive: bool = False) -> Iterator[tuple[str, bool]]:
   """(path, is a file) for every shared file and folder past ``after`` in path
   order, a folder just before what is in it. Folders wholly before ``after``
   are not read. ``inclusive`` starts at ``after`` itself, if it is there."""
   def level(parts: tuple[str, ...], bound: tuple[str, ...]):
-    for name, is_folder in _children(os.path.join(root, *parts), parts):
+    for name, is_folder in _children(root, parts):
       if bound and name < bound[0]:
         continue
       on_the_way = bool(bound) and name == bound[0]
@@ -149,12 +181,24 @@ def search(root: Path, query: str, cursor: str | None = None) -> dict:
   search, or is ``None`` once every file has been searched. ``again`` names
   the file whose lines this page lists anew, replacing earlier ones.
   """
+  try:
+    folder = os.open(root, _FOLDER)
+  except OSError:
+    return {"names": [], "lines": [], "next": None}
+  try:
+    return _search(folder, query, cursor)
+  finally:
+    os.close(folder)
+
+
+def _search(root: int, query: str, cursor: str | None) -> dict:
   deadline = time.monotonic() + TIME_BUDGET_S
   needle = query.lower()
   names: list[dict] = []
   lines: list[dict] = []
-  again: str | None = None
   first_pass, first_line, first_version, after = _parse(cursor)
+  # The file the last page ended in, until its lines are seen to still stand.
+  again: str | None = after if first_version else None
 
   def page(next_cursor: str | None) -> dict:
     # Within a page the shortest path first; pages follow path order.
@@ -172,13 +216,14 @@ def search(root: Path, query: str, cursor: str | None = None) -> dict:
             return page(_cursor(at_pass, last))
           names.append({"path": path, "name": _name(path)})
       elif is_file:
-        text = workspace_files.read_text(root / path)
+        text = _read(root, path)
         if text is not None:
           version, skip = "", 0
           if first_version and path == after:
-            version, skip = first_version, first_line
-            if version not in (_ANY_VERSION, _version(text)):
-              version, skip, again = _ANY_VERSION, 0, path
+            if first_version in (_ANY_VERSION, _version(text)):
+              version, skip, again = first_version, first_line, None
+            else:
+              version = _ANY_VERSION
           for number, value in enumerate(text.split("\n")[skip:], start=skip):
             lowered = value.lower()
             found = lowered.find(needle)

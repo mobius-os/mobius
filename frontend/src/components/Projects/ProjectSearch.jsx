@@ -4,7 +4,7 @@
    "Show more results" asks for the next, so no match is ever out of reach.
    A project on an older Möbius says it has no such search; its text files are
    then read from here, within bounds (lib/projectTextScan.js). */
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
@@ -54,7 +54,23 @@ function Highlighted({ text, needle }) {
   return parts.map((part, index) => (part.toLowerCase() === needle.toLowerCase() ? <mark key={index}>{part}</mark> : part))
 }
 
-const IDLE = { query: '', source: null, names: [], lines: [], next: null, answered: false, busy: false, error: '', limited: false }
+// A line of text with its first match always in view: in a narrow row the
+// text around the match is cut, never the match while it fits.
+function HitText({ text, needle }) {
+  const at = text.search(new RegExp(escapeRegExp(needle), 'i'))
+  if (at < 0) return <code><span className="project-quick-open__after">{text}</span></code>
+  const end = at + needle.length
+  return (
+    <code>
+      {at > 0 && <span className="project-quick-open__before"><bdi>{text.slice(0, at)}</bdi></span>}
+      <mark>{text.slice(at, end)}</mark>
+      <span className="project-quick-open__after"><Highlighted text={text.slice(end)} needle={needle} /></span>
+    </code>
+  )
+}
+
+// `asked`: 'more' or 'retry' once the person asked for the rows on their way.
+const IDLE = { query: '', source: null, names: [], lines: [], next: null, answered: false, busy: false, asked: null, error: '', limited: false }
 
 // The results in hand with one more page: a file listed `again` (it changed
 // between pages) replaces its earlier lines.
@@ -91,10 +107,13 @@ export function useProjectSearch(source, query, index) {
     const controller = new AbortController()
     const { signal } = controller
     let found = { names: [], lines: [], next: null }
+    let running = false
     const show = more => { if (!signal.aborted) setState(value => ({ ...value, ...more })) }
-    const run = async () => {
+    const run = async (asked = null) => {
+      if (running) return
+      running = true
       const goal = found.names.length + found.lines.length + PAGE_ROWS
-      show({ busy: true, error: '' })
+      show({ busy: true, asked, error: '' })
       try {
         do {
           const page = how === 'here'
@@ -107,15 +126,17 @@ export function useProjectSearch(source, query, index) {
       } catch (cause) {
         if (cause?.name === 'AbortError') return
         show({ busy: false, error: `Couldn’t search inside files. ${cause?.message || ''}`.trim() })
+      } finally {
+        running = false
       }
     }
     runRef.current = run
     setState({ ...IDLE, busy: true, query: needle, source })
-    const timer = window.setTimeout(run, 250)
+    const timer = window.setTimeout(() => { void run() }, 250)
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [how, needle, source])
 
-  const searchOn = useCallback(() => { void runRef.current?.() }, [])
+  const searchOn = useCallback(asked => { void runRef.current?.(asked) }, [])
   return { ...state, searchOn }
 }
 
@@ -160,6 +181,7 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const index = useProjectFileIndex(source, true)
   const search = useProjectSearch(source, query, index)
   const inputRef = useRef(null)
+  const listRef = useRef(null)
   const needle = query.trim()
   // Only results found for what is typed now: Enter never opens a line found
   // for an earlier query while the search for this one is still running.
@@ -169,6 +191,31 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const searching = !!needle && (!current || current.busy)
   const firstLine = matches.findIndex(row => row.line != null)
   const open = row => { onOpen(row.path, true, row.line); onClose() }
+  // The button that asks for more stays while the rows it asked for are on
+  // their way, so the keyboard stays on it.
+  const canAsk = !!current && (current.busy ? !!current.asked : !!current.next || (!!current.error && needle.length <= MAX_QUERY))
+  const asks = canAsk && (current.busy ? current.asked : current.error ? 'retry' : 'more')
+  const rowsBefore = useRef(new Set())
+  function askForMore() {
+    if (current.busy) return
+    rowsBefore.current = new Set(matches.map(row => row.key))
+    current.searchOn(asks)
+  }
+  // When it goes, having brought the last rows, focus it still had goes to the
+  // first row it brought.
+  const moreRef = useRef(null)
+  const lostFocus = useRef(false)
+  const keepMore = useCallback(node => {
+    if (!node) lostFocus.current = !!moreRef.current && moreRef.current === document.activeElement
+    moreRef.current = node
+  }, [])
+  useLayoutEffect(() => {
+    if (!lostFocus.current) return
+    lostFocus.current = false
+    const rows = listRef.current?.querySelectorAll('[role="option"]') || []
+    const brought = matches.findIndex(row => !rowsBefore.current.has(row.key))
+    ;(rows[brought] || rows[rows.length - 1] || inputRef.current)?.focus()
+  })
   useEffect(() => { inputRef.current?.focus() }, [])
   useEffect(() => { setCursor(0) }, [query])
   return createPortal(
@@ -187,14 +234,14 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
             else if (event.key === 'Enter' && matches[cursor]) { event.preventDefault(); open(matches[cursor]) }
           }}
         />
-        <div className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
+        <div ref={listRef} className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
           {index.isLoading && !needle ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && found && !found.next && !found.error ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
             <Fragment key={row.key}>
               {position === firstLine && <p className="project-quick-open__heading">In files</p>}
               <button type="button" role="option" aria-selected={position === cursor} className={`${position === cursor ? 'is-active' : ''}${row.line != null ? ' project-quick-open__hit' : ''}`} onMouseEnter={() => setCursor(position)} onClick={() => open(row)} title={row.path}>
                 <span aria-hidden="true">{entryIcon(row.entry, 14)}</span>
                 {row.line != null
-                  ? <><span>{row.entry.name}</span><code><Highlighted text={row.text} needle={needle} /></code><small>{folderOf(row.path) ? `${folderOf(row.path)} · ` : ''}{row.line}</small></>
+                  ? <><span>{row.entry.name}</span><HitText text={row.text} needle={needle} /><small>{folderOf(row.path) ? `${folderOf(row.path)} · ` : ''}{row.line}</small></>
                   : <><span>{row.entry.name}</span><small>{folderOf(row.path)}</small></>}
               </button>
             </Fragment>
@@ -202,9 +249,10 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
           {searching && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
           {current?.error && <p className="project-quick-open__hint" role="alert">{current.error}</p>}
           {found?.limited && <p className="project-quick-open__hint">This project’s Möbius can’t search all its text yet, so some matches may be missing.</p>}
-          {current && !current.busy && (current.next || (current.error && needle.length <= MAX_QUERY)) && (
-            <button type="button" className="project-quick-open__more" onClick={current.searchOn}>
-              {current.error ? 'Try again' : 'Show more results'}
+          {canAsk && (
+            // Not `disabled` while busy: that would drop the focus.
+            <button ref={keepMore} type="button" className="project-quick-open__more" aria-disabled={current.busy || undefined} onClick={askForMore}>
+              {asks === 'retry' ? 'Try again' : 'Show more results'}
             </button>
           )}
         </div>

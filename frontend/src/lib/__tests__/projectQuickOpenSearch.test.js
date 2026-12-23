@@ -301,6 +301,14 @@ test('a project on an older Möbius keeps its text search', async () => {
   assert.match(String(cut.hints().at(-1)), /some matches may be missing/)
 })
 
+test('on an older Möbius a line is shown around its match, however far along', async () => {
+  const text = { 'notes.md': `${'x'.repeat(500)}gamma${'y'.repeat(500)}`, 'docs/alpha.md': 'plain' }
+  const { scanProjectText } = await vite.ssrLoadModule('/src/lib/projectTextScan.js')
+  const finder = openFinder({ searchable: false, text })
+  const { lines: [line] } = await scanProjectText(finder.source, { files: FILES }, 'gamma')
+  assert.equal(line.text, `…${'x'.repeat(60)}gamma${'y'.repeat(135)}…`)
+})
+
 test('a phrase longer than the server takes says how long it may be', async () => {
   const finder = openFinder()
   finder.type('g'.repeat(1001))

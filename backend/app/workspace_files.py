@@ -197,7 +197,7 @@ def list_entries(
   return {"path": path, "entries": entries, "truncated": truncated}
 
 
-# A file with a NUL byte near its start is binary, whatever it says it is.
+# Told by this much of its start, a binary file is not read whole.
 _SNIFF_BYTES = 8192
 
 
@@ -210,14 +210,15 @@ def _known_text(name: str, media_type: str) -> bool:
   )
 
 
-def _opens_as_text(name: str, media_type: str, start: bytes) -> bool:
-  """Whether a file called ``name`` opens as text, by its name or its first
-  bytes. The one rule for opening a file and for searching inside it, so
-  text that is found can be read: a ``Makefile`` and a notebook are text,
-  and what has a viewer of its own (an image, a PDF) opens there."""
+def _opens_as_text(name: str, media_type: str, content: bytes) -> bool:
+  """Whether a file called ``name`` opens as text, by its name or by what it
+  holds: one of no known kind with a NUL byte anywhere is binary. The one rule
+  for opening a file and for searching inside it, so text that is found can
+  be read: a ``Makefile`` and a notebook are text, and what has a viewer of
+  its own (an image, a PDF) opens there."""
   return _known_text(name, media_type) or not (
     media_type.startswith(("image/", "audio/", "video/", "font/"))
-    or media_type == "application/pdf" or b"\0" in start
+    or media_type == "application/pdf" or b"\0" in content
   )
 
 
@@ -229,11 +230,14 @@ def _text_bytes(handle, name: str) -> bytes | None:
   """What ``handle`` holds, or ``None`` when it does not open as text: a
   binary file is told by its start, not read whole."""
   start = handle.read(_SNIFF_BYTES)
-  if not _opens_as_text(name, _media_type(name), start):
+  media_type = _media_type(name)
+  if not _opens_as_text(name, media_type, start):
     return None
   raw = start + handle.read(READ_MAX + 1 - len(start))
   if len(raw) > READ_MAX:
     raise OverflowError("File is too large to open in this workspace.")
+  if not _opens_as_text(name, media_type, raw):
+    return None
   try:
     raw.decode("utf-8")
   except UnicodeDecodeError:
@@ -241,11 +245,12 @@ def _text_bytes(handle, name: str) -> bytes | None:
   return raw
 
 
-def read_text(target: Path) -> str | None:
-  """The text of the plain file at ``target``, or ``None`` for anything that
-  does not open as text here (``read_file``), or not at all."""
+def read_text(name: str, folder: int) -> str | None:
+  """The text of the plain file ``name`` in the open folder ``folder``, or
+  ``None`` for anything that does not open as text here (``read_file``), or
+  not at all."""
   try:
-    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
   except OSError:
     return None
   try:
@@ -253,7 +258,7 @@ def read_text(target: Path) -> str | None:
     if not stat.S_ISREG(info.st_mode) or info.st_size > READ_MAX:
       return None
     with os.fdopen(fd, "rb", closefd=False) as handle:
-      raw = _text_bytes(handle, target.name)
+      raw = _text_bytes(handle, name)
   except (OSError, OverflowError):
     return None
   finally:
