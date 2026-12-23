@@ -292,9 +292,22 @@ test.describe('Spacer mechanics', () => {
     const scroll = page.locator('[data-chat-surface="painted"] .chat__scroll')
     const composer = page.getByRole('textbox', { name: 'Message Möbius…' })
     await expect(scroll).toHaveAttribute('data-scroll-mode', 'PIN_USER_MSG')
+    const settled = await measure(page)
+    expect(settled.spacerH).toBeGreaterThan(0)
     await composer.fill('Second message')
     await expectComposerValue(composer, 'Second message')
-    await expect(scroll).toHaveAttribute('data-scroll-mode', 'FOLLOW_BOTTOM')
+    // Contract v1.28: typing while a sent prompt still has reserved reply
+    // room keeps that pin; it is not a request to follow the tail. Let the
+    // edit's scroll intent settle first, so a late release is not missed.
+    await page.evaluate(() => new Promise(r =>
+      requestAnimationFrame(() => requestAnimationFrame(r))
+    ))
+    expect(await scroll.getAttribute('data-scroll-mode')).toBe('PIN_USER_MSG')
+    const drafting = await measure(page)
+    // Within layout rounding, like the other position checks in this file.
+    expect(Math.abs(drafting.lastUserTop - settled.lastUserTop)).toBeLessThanOrEqual(2)
+    expect(Math.abs(drafting.scrollTop - settled.scrollTop)).toBeLessThanOrEqual(2)
+    assertUserMsgAtTop(drafting, 'while drafting')
     await composer.press('Enter')
     await page.evaluate(() => new Promise(r =>
       requestAnimationFrame(() => requestAnimationFrame(r))
@@ -1285,6 +1298,42 @@ test.describe('Scroll edge cases', () => {
       const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
       return s ? s.scrollHeight - s.scrollTop - s.clientHeight : Infinity
     })).toBeLessThan(50)
+  })
+
+  test('24c. A composer edit from a reader hold at the physical tail follows', async ({ page }) => {
+    // Contract v1.28: a composer press or edit that begins at the physical
+    // bottom engages FOLLOW_BOTTOM from any hold other than a pinned prompt
+    // with reply room (that case is test 2).
+    await setup(page)
+    await createChat(page)
+    await sendMessage(page, 'Composer tail follow test')
+    await injectContent(page, 'Existing streamed content. ', 140)
+
+    const scroll = page.locator('[data-chat-surface="painted"] .chat__scroll')
+    const box = await scroll.boundingBox()
+    expect(box).not.toBeNull()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.wheel(0, -500)
+    await expect(scroll).toHaveAttribute('data-scroll-mode', 'ANCHOR_AT', {
+      timeout: 3000,
+    })
+
+    // Hold at the physical tail without a follow gesture (as in 24b).
+    await page.evaluate(() => {
+      const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
+      if (s) s.scrollTop = s.scrollHeight
+    })
+    await page.evaluate(() => new Promise(resolve => (
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )))
+    await expect(scroll).toHaveAttribute('data-scroll-mode', 'ANCHOR_AT')
+    const held = await measure(page)
+    expect(held.scrollH - held.scrollTop - held.clientH).toBeLessThanOrEqual(2)
+
+    const composer = page.getByRole('textbox', { name: 'Message Möbius…' })
+    await composer.fill('Typed at the tail')
+    await expectComposerValue(composer, 'Typed at the tail')
+    await expect(scroll).toHaveAttribute('data-scroll-mode', 'FOLLOW_BOTTOM')
   })
 
   test('26. Fresh second send while scrolled up preserves the reading anchor', async ({ page }) => {
