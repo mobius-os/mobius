@@ -1447,10 +1447,17 @@ def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installe
     {"id": 8, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
     # Built here: it shares its name with the official app, not its source.
     {"id": 9, "slug": "habits", "manifest_url": None},
+    # Installed before the app moved to its present repository.
+    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/someone/app-social/main"},
+    # The Store's and Habits' paths on another host are neither of them.
+    {"id": 11, "slug": "store-2", "manifest_url": "https://apps.example/mobius-os/app-store/main"},
+    {"id": 12, "slug": "habits-2", "manifest_url": "https://apps.example/mobius-os/app-habits/main"},
   ]
   catalog = {"apps": [
     {"id": "gym", "name": "Workout", "description": "Log every set.", "repo": "mobius-os/app-workout"},
     {"id": "habits", "name": "Habits", "description": "Track habits.", "repo": "mobius-os/app-habits"},
+    {"id": "social", "name": "Social", "description": "Your people.", "repo": "mobius-os/app-social",
+     "previous_repositories": ["Someone/app-social"]},
   ]}
   replies = {
     "/api/apps/": apps,
@@ -1463,7 +1470,11 @@ def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installe
      "store_page": "/shell/?app=7&intent=app:gym"},
     {"name": "Habits", "description": "Track habits.", "installed": False,
      "store_page": "/shell/?app=7&intent=app:habits"},
+    {"name": "Social", "description": "Your people.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:social"},
   ]
+  with pytest.raises(ValueError, match="takes no filter"):
+    control._call_list_apps({"official": True, "slug": "habits"})
   del apps[0]
   with pytest.raises(RuntimeError, match="App Store is not installed"):
     control._call_list_apps({"official": True})
