@@ -78,8 +78,8 @@ export default function WalletSection({
           {owed && (
             <WalletBlock badge="Owed" title={`You owe ${creditsMoney(balance.owed, balance.currency)}`}>
               A card payment was refunded or disputed after its credits were used. The next
-              credits you buy or earnings you keep pay this first. Until then you can’t pay
-              creators with credits.
+              credits you buy or earnings you keep pay this first. While you owe, you can’t
+              pay creators with credits.
             </WalletBlock>
           )}
           {(held || (balance?.restriction && !owed)) && (

@@ -182,6 +182,8 @@ test('the Pay sheet says whether the owner can pay, before the service would ref
   const owing = funds({ owed_micro: 1_380_000, owed: '1.38', restriction: 'credits are owed' })
   assert.deepEqual([owing.blocked, owing.canAdd], [true, true])
   assert.match(owing.text, /^You owe £1\.38 /)
+  // The debt may use up what is bought, and a dispute may still stand.
+  assert.match(owing.text, /only what is left can pay for this\.$/)
 
   // Buying more does not settle a dispute.
   const disputed = funds({ restriction: 'a card payment is disputed' })

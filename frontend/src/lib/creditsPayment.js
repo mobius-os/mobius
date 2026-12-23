@@ -67,7 +67,8 @@ function moneyUp(micro, currency) {
 /**
  * How the owner's `balance` stands against a waiting payment: `{ blocked,
  * text, canAdd }`. `blocked` means the credits service would refuse the
- * payment now, and `canAdd` that buying credits would fix it. The service
+ * payment now, and `canAdd` that buying credits is what to do next; it may not
+ * be enough, since a debt is paid first and hides a dispute. The service
  * decides either way, so nothing is blocked that it might still take: a
  * balance nobody could read, the owner's own app (free), or a retry of a
  * payment that may have gone through already.
@@ -82,7 +83,7 @@ export function paymentFunds(payment, balance) {
   const owed = Number(balance.owed_micro) || 0
   if (owed > 0) {
     return { blocked: true, canAdd: true,
-      text: `You owe ${creditsMoney(balance.owed, currency)} after a card payment was refunded or disputed. Credits you buy pay that first, then you can pay for this.` }
+      text: `You owe ${creditsMoney(balance.owed, currency)} after a card payment was refunded or disputed. Credits you buy go to that first, and only what is left can pay for this.` }
   }
   if (balance.restriction) {
     return { blocked: true, canAdd: false,

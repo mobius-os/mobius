@@ -215,7 +215,7 @@ export function showsActivity(entry) {
 export function activityLabel(entry) {
   const description = String(entry?.description || '')
   if (entry?.bucket === 'debt') {
-    return entry.amount_micro > 0 ? 'Owed after a refund or lost dispute' : 'No longer owed'
+    return entry.amount_micro > 0 ? 'Owed after a refund or lost dispute' : 'Debt reduced'
   }
   if (entry?.kind === 'app_call') {
     const match = /^Used ([^/]+)\/([^/]+)\//.exec(description)
@@ -227,7 +227,7 @@ export function activityLabel(entry) {
   }
   if (entry?.kind === 'topup') return 'Bought credits'
   if (entry?.kind === 'kept_as_credits') return 'Kept earnings as credits'
-  if (entry?.kind === 'debt_repaid') return 'Paid off what you owed'
+  if (entry?.kind === 'debt_repaid') return 'Paid toward what you owed'
   if (entry?.kind === 'dispute_released') return 'Held credits returned'
   if (entry?.kind === 'dispute_lost' && entry.bucket === 'held') return 'Dispute lost, held credits taken'
   return description || 'Credits moved'

@@ -26,8 +26,8 @@ function now() {
 
 // Pay's handlers, whether it has armed yet, and `onActivity` for every press
 // or key anywhere on the sheet, which restarts the wait while Pay is off.
-// Pay also waits again when `blocked` changes, so a tap meant for what stood
-// in its place never pays.
+// Pay also waits again when `blocked` changes: the sheet then shows another
+// button (each has its own `key`), so a press begun on the old one never pays.
 function useArmedPress(onPress, blocked) {
   const [arming, setArming] = useState(() => startArming(now()))
   const pressStartedAt = useRef(null)
@@ -109,9 +109,16 @@ export function AppCreditsPaymentDialog({
   const name = appName || payment.app_name || 'This app'
   const figure = paymentAmount(payment)
   const notice = closedPaymentNotice(payment, refusal)
-  const { data: balance } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
-  const funds = paymentFunds(payment, balance)
+  const { data, isError } = appQueries.creditsBalance.useQuery({ enabled: !refusal })
+  // A failed read keeps the last answer, which may be out of date by now.
+  const funds = paymentFunds(payment, isError ? undefined : data)
   const pay = useArmedPress(onPay, funds.blocked)
+  const addsCredits = funds.canAdd && Boolean(onAddCredits)
+  // A button that left with the focus gives it to the sheet itself, where a
+  // key still held down presses nothing.
+  useEffect(() => {
+    if (document.activeElement === document.body) dialogRef.current?.focus({ preventScroll: true })
+  }, [funds.blocked, addsCredits])
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -163,10 +170,10 @@ export function AppCreditsPaymentDialog({
                 onClick={onCancel} disabled={busy}>Cancel</Button>
               {/* Off while arming without `disabled`, which would swallow the
                   presses that must restart the wait. */}
-              {funds.canAdd && onAddCredits ? (
-                <Button size="lg" className="app-consent__btn" onClick={onAddCredits} disabled={busy}>Add credits</Button>
+              {addsCredits ? (
+                <Button key="add" size="lg" className="app-consent__btn" onClick={onAddCredits} disabled={busy}>Add credits</Button>
               ) : (
-                <Button size="lg" className="app-consent__btn"
+                <Button key={funds.blocked ? 'blocked' : 'pay'} size="lg" className="app-consent__btn"
                   onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                   disabled={busy || funds.blocked} aria-disabled={pay.armed ? undefined : true}>
                   {busy ? 'Paying…' : `Pay ${figure} in credits`}

@@ -307,11 +307,11 @@ test('one event is one line of activity, named by what it did to the owner', () 
     [line('held', 'dispute_hold', 5_000_000, '5.00')],
     [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+£5.00', 'in'],
     [line('held', 'dispute_released', -5_000_000, '-5.00')],
-    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid off what you owed', '−£1.25', 'out'],
+    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−£1.25', 'out'],
     [line('debt', 'debt_repaid', -1_250_000, '-1.25')],
     // A debt is never money coming in, and held credits left when they were held.
     [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '£1.25', ''],
-    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'No longer owed', '£1.25', ''],
+    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '£1.25', ''],
     [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '£5.00', ''],
     [line('earnings', 'sale', 320_000, '0.32', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.32', 'in'],
     // Less than a cent is not nothing.
