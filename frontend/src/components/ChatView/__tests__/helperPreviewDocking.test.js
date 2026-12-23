@@ -152,6 +152,100 @@ test(`closing a preview whose row has left returns focus to the composer (${kind
 })
 }
 
+test('a helper above the composer rises over its chat and its own row takes it down, at any width', async () => {
+  for (const width of [390, 1200]) {
+    const { view, pane } = mountPane(width, { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] })
+    const survey = footRow(pane, 'Survey')
+    assert.equal(survey.getAttribute('aria-expanded'), 'false')
+    click(survey)
+    await flush()
+    assert.ok(pane.querySelector('.integrated-chat-layer--rise'), `rises from the card at ${width}px`)
+    assert.equal(survey.getAttribute('aria-expanded'), 'true')
+    assert.equal(closeButton(), undefined, 'the row is the way back, so there is no separate Close')
+    click(survey)
+    assert.equal(dialogs().length, 0)
+    assert.equal(survey.getAttribute('aria-expanded'), 'false')
+
+    // Folding the list the conversation rose from takes it down too.
+    click(survey)
+    await flush()
+    click(pane.querySelector('.chat__handoff-summary').querySelector('button'))
+    assert.equal(dialogs().length, 0)
+    view.unmount()
+  }
+})
+
+test('a transcript row leaves the preview it already shows alone', async () => {
+  const { pane } = mountPane(1200, { transcript: [helper('one', 'Survey')] })
+  click(rowNamed(pane, 'Survey'))
+  await flush()
+  const [shown] = dialogs()
+  click(rowNamed(pane, 'Survey'))
+  await flush()
+  assert.equal(dialogs().length, 1)
+  assert.ok(dialogs()[0] === shown, 'the same preview, not a fresh one')
+})
+
+test('a tap on the row while its conversation sinks raises it again', async () => {
+  window.matchMedia = () => ({ matches: false })
+  const { pane } = mountPane(390, { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] })
+  const survey = footRow(pane, 'Survey')
+  click(survey)
+  await flush()
+  click(pane.querySelector('.integrated-chat__scrim'))
+  assert.equal(survey.getAttribute('aria-expanded'), 'false', 'the row knows at once')
+  assert.ok(pane.querySelector('.integrated-chat-layer--leaving'))
+  click(survey)
+  await flush()
+  assert.equal(survey.getAttribute('aria-expanded'), 'true')
+  assert.equal(pane.querySelector('.integrated-chat-layer--leaving'), null)
+})
+
+for (const width of [390, 1200]) {
+test(`changing helpers above the composer never returns to the previous row (${width}px)`, async () => {
+  const { pane } = mountPane(width, { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] })
+  const [survey, draft] = [footRow(pane, 'Survey'), footRow(pane, 'Draft')]
+  document.body.focus()
+  click(survey)
+  await flush()
+  click(draft)
+  await flush()
+  assert.equal(dialogs().length, 1)
+  assert.match(dialogs()[0].textContent, /Draft/)
+  assert.deepEqual([survey, draft].map(row => row.getAttribute('aria-expanded')), ['false', 'true'])
+  assert.ok(document.activeElement === document.body, 'nothing was focused, so nothing is')
+  // Focus the preview held goes to the row that takes over.
+  dialogs()[0].focus()
+  click(survey)
+  await flush()
+  assert.ok(document.activeElement === survey)
+})
+}
+
+test('Escape closes a raised helper from the message box, its row or the page, but not from elsewhere', async () => {
+  const listeners = new Set()
+  const { addEventListener, removeEventListener } = document
+  document.addEventListener = (type, listener) => { if (type === 'keydown') listeners.add(listener) }
+  document.removeEventListener = (_type, listener) => { listeners.delete(listener) }
+  const escape = target => act(() => {
+    for (const listener of [...listeners]) listener({ key: 'Escape', target, defaultPrevented: false, preventDefault() {} })
+  })
+  try {
+    const { pane, composer } = mountPane(390, { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] })
+    const survey = footRow(pane, 'Survey')
+    for (const from of [composer, survey, document.body]) {
+      from.focus()
+      click(survey)
+      await flush()
+      escape(pane.querySelector('.chat__scroll'))
+      assert.equal(dialogs().length, 1)
+      escape(from)
+      assert.equal(dialogs().length, 0)
+      assert.ok(document.activeElement === from, 'focus stays where the reader had it')
+    }
+  } finally { Object.assign(document, { addEventListener, removeEventListener }) }
+})
+
 // Each helper's read: its own transcript, or a failure for the one named.
 function readsByHelper(failing) {
   globalThis.__dockingRead = async url => {
@@ -163,14 +257,16 @@ function readsByHelper(failing) {
   }
 }
 
-for (const [caller, options, rowFor] of [
+// Raised from the foot, the shown helper's own row closes it.
+for (const [caller, options, rowFor, closer] of [
   // Two working helpers fold into the summary line; the reader unfolds it.
   ['the in-progress list', { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] },
-    footRow],
+    footRow, footRow],
   ['a background-helper list', { subagent: {
     one: { description: 'Survey', status: 'done', summary: 'done' },
     two: { description: 'Draft', status: 'done', summary: 'done' },
-  } }, (pane, name) => pane.querySelectorAll('button').find(node => node.getAttribute('aria-label') === `Open ${name} conversation`)],
+  } }, (pane, name) => pane.querySelectorAll('button').find(node => node.getAttribute('aria-label') === `Open ${name} conversation`),
+  closeButton],
 ]) {
   test(`switching helpers within ${caller} starts a fresh preview with the right transcript and return target`, async () => {
     readsByHelper('two')
@@ -189,7 +285,8 @@ for (const [caller, options, rowFor] of [
     assert.match(dialogs()[0].textContent, /Draft/)
     assert.doesNotMatch(dialogs()[0].textContent, /notes-of-one/, 'a failed read never leaves the previous helper\'s transcript under the new title')
     assert.ok(dialogs()[0].querySelector('.integrated-chat__notice--error'), 'the failed read shows as an error')
-    click(closeButton())
+    click(closer(pane, 'Draft'))
+    assert.equal(dialogs().length, 0)
     assert.ok(document.activeElement === draft, 'closing returns focus to the row that opened this helper')
   })
 }

@@ -75,8 +75,8 @@ import {
 import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
-import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
-import { projectOpenTabsKey, readProjectOpenTabs, settleTabRequest } from '../../lib/projectOpenTabs.js'
+import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -294,7 +294,8 @@ const SettingsView = lazy(() => import('../SettingsView/SettingsView.jsx'))
 // local to that surface and holds the launch cover while a visible one loads.
 const AppCanvas = lazy(() => import('../AppCanvas/AppCanvas.jsx'))
 const ProjectsDirectory = lazy(() => import('../Projects/ProjectsDirectory.jsx'))
-const ProjectWorkspace = lazy(() => import('../Projects/ProjectWorkspace.jsx'))
+const loadProjectWorkspace = () => import('../Projects/ProjectWorkspace.jsx')
+const ProjectWorkspace = lazy(loadProjectWorkspace)
 const AppSourceWorkspace = lazy(() => import('../Projects/AppSourceWorkspace.jsx'))
 const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx'))
 // A project that lives on another Möbius, its results and its chats.
@@ -974,23 +975,49 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const composerFocusLeaseRef = useRef(null)
   const composerFocusLeaseDraftIdRef = useRef(null)
   const composerFocusLeaseDirtyRef = useRef(false)
-  // One creation session owns the client id until allocation finishes, even
-  // while another route is visible. Its presentation hints only authorize
-  // focus/navigation; leaving that presentation must not erase row ownership.
-  // The tiny focus lease carries mobile activation, never user text.
-  const [newChatPresentation, setNewChatPresentation] = useState(null)
-  const newChatPresentationRef = useRef(null)
-  const newChatPresentationSeqRef = useRef(0)
-  const newChatAllocationPromisesRef = useRef(new Map())
-  const settleDraftFirstNewChatRef = useRef(null)
-  const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const newChatIntentLoadedRef = useRef(false)
   const newChatIntentRef = useRef(null)
   if (!newChatIntentLoadedRef.current) {
     newChatIntentLoadedRef.current = true
     newChatIntentRef.current = readNewChatIntent()
   }
+  // One creation session owns the client id until allocation finishes, even
+  // while another route is visible. Its presentation hints only authorize
+  // focus/navigation; leaving that presentation must not erase row ownership.
+  // The tiny focus lease carries mobile activation, never user text.
+  //
+  // A reload forgets the session but not the intent. An id still allocating or
+  // failed was never created, so its session comes back: a 404 for it stays
+  // "not created yet", and its creation is retried once below, with the same
+  // id, when its chat is open. A materialized intent was created; a 404 for it
+  // really is deletion.
+  const [newChatPresentation, setNewChatPresentation] = useState(() => {
+    const intent = newChatIntentRef.current
+    if (!intent || intent.status === 'materialized') return null
+    const ws = workspaceStateRef.current.ws
+    const paneKey = `chat:${intent.chatId}`
+    const panes = ws.viewMode === 'panes'
+    return {
+      token: 1,
+      chatId: intent.chatId,
+      materialized: false,
+      chatInfo: null,
+      failure: null,
+      failedAtRecoveryGeneration: null,
+      submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
+      leaseOwner: {},
+      viewMode: ws.viewMode,
+      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? null) : null,
+      paneActiveKey: panes ? paneKey : null,
+    }
+  })
+  const newChatPresentationRef = useRef(newChatPresentation)
+  const newChatPresentationSeqRef = useRef(newChatPresentation ? 1 : 0)
+  const restoredNewChatRetryRef = useRef(newChatPresentation)
+  const newChatAllocationPromisesRef = useRef(new Map())
+  const settleDraftFirstNewChatRef = useRef(null)
+  const rotateDraftFirstNewChatRef = useRef(null)
+  const builderNewChatRequestRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
     const next = {
       chatId: String(intent.chatId),
@@ -1766,7 +1793,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     combine: combineRemoteChatTitles,
   })
   const [projectRenameId, setProjectRenameId] = useState(null)
-  const [projectEntryFile, setProjectEntryFile] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
   // { projectId, tab, key }: the shell asking a project to show one of its
   // own tabs ('chat:<id>' or 'artifact:<id>').
@@ -1858,49 +1884,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return [...ids].sort()
   }, [openTabs, workspace.singleScreen, activeRemoteChatRef])
 
+  // A project opens in the world the owner is in: Standard shows it as its one
+  // screen, Builder as a tab. Fresh, it opens on a chat (ProjectWorkspace),
+  // whose landing names the project and offers its main result.
   function openProject(project) {
     if (!project?.id) return
     navTo('project', { projectId: project.id })
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const projectKey = tabModel.tabKey(tabModel.projectTab(project.id))
-        if (!paneModel.paneOf(next, projectKey)) {
-          next = paneModel.openTab(next, tabModel.projectTab(project.id))
-        }
-        const projectPane = paneModel.paneOf(next, projectKey)
-        if (!projectPane) return next
-        next = paneModel.setActiveTab(next, projectPane.id, projectKey)
-        return paneModel.focusPane(next, projectPane.id)
-      },
+      resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
     })
-  }
-
-  // An ordinary entry (the list, Recents, a launcher, a new project) that opens
-  // a project's tab fresh shows its main result, or else its main file, rather
-  // than an empty pane. Re-entering an open tab, Back to project, chips, and
-  // restored tabs keep whatever the project already shows, and so does a
-  // project this browser tab has a saved place in: that place comes first.
-  function enterProject(project) {
-    if (!project?.id) return
-    const projectId = String(project.id)
-    const alreadyOpen = openTabs.some(tab => tab.kind === 'project' && String(tab.id) === projectId)
-    openProject(project)
-    const row = projectById.get(projectId) || project
-    if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
-    const target = projectEntryTarget(row, { place: readProjectOpenTabs(projectOpenTabsKey(projectId)) })
-    if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
-    else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
   }
 
   function openAppSource(app) {
     if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
   }
 
-  // Open a project artifact in its OWN workspace tab (website iframe / latex
-  // pdf preview). Mirrors openProject: reveal builder, open/activate the
-  // artifact tab, focus its pane.
+  // Open a project artifact on its own (website iframe / latex pdf preview).
+  // Mirrors openProject: Standard's one screen, or a focused Builder tab.
   function openArtifact(project, artifactId) {
     const projectId = typeof project === 'object' ? project?.id : project
     if (projectId == null || artifactId == null) return
@@ -1913,17 +1914,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const artifactRef = tabModel.artifactTabId(projectId, artifactId)
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const artifactKey = tabModel.tabKey(tabModel.makeTab('artifact', artifactRef))
-        if (!paneModel.paneOf(next, artifactKey)) {
-          next = paneModel.openTab(next, tabModel.makeTab('artifact', artifactRef))
-        }
-        const pane = paneModel.paneOf(next, artifactKey)
-        if (!pane) return next
-        next = paneModel.setActiveTab(next, pane.id, artifactKey)
-        return paneModel.focusPane(next, pane.id)
-      },
+      resolve: current => paneModel.revealInBuilder(current, tabModel.makeTab('artifact', artifactRef)),
     })
   }
 
@@ -2162,7 +2153,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
-    enterProject(project)
+    openProject(project)
     return project
   }
 
@@ -2284,8 +2275,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }
   const openProjectRef = useRef(openProject)
   openProjectRef.current = openProject
-  const enterProjectRef = useRef(enterProject)
-  enterProjectRef.current = enterProject
 
   // Per-chat repair callback for a mounted chat pane (design §2 M13). A pane
   // whose chat reports a real 404 drops its tab; the derived triple follows the
@@ -3373,7 +3362,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           client: api.projects,
           readJson: jsonOrThrow,
           browseProjects: () => navToRef.current('projects'),
-          openProject: project => enterProjectRef.current(project),
+          openProject: project => openProjectRef.current(project),
           publishProjects: rows => {
             projectsRef.current = rows
             queryClient.setQueryData(projectQueries.keys.all, rows)
@@ -3659,23 +3648,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.chatId) confirmChatRecovered(ev.chatId)
       void invalidateShellListCache('chats').then(refreshChats)
     } else if (ev.type === 'project_deleted') {
-      if (ev.projectId) {
-        const projectId = String(ev.projectId)
-        queryClient.setQueryData(projectQueries.keys.all, current => (
-          Array.isArray(current)
-            ? current.filter(project => String(project.id) !== projectId)
-            : current
-        ))
-        navStackRef.current = navStackRef.current.filter(
-          entry => String(entry.projectId ?? '') !== projectId,
-        )
-        tombstoneRoute('project', projectId)
-        dispatchWorkspace({
-          type: 'CLOSE_TAB',
-          tabKey: tabModel.tabKey(tabModel.projectTab(projectId)),
-          reason: 'deleted',
-        })
-      }
+      // It reads live refs, so it is no dependency of this handler.
+      if (ev.projectId) closeRemovedProject(ev.projectId)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
       void projectQueries.list.invalidate(queryClient)
@@ -4013,7 +3987,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     markChatOwnerInput, markChatRunState, markShellUpdateAvailable,
     markStreamingAcknowledged, markStreamingEnd, notifyShell, observeManagedAppEvent,
     onNotificationCreated, openSettingsSection, placeInWorkspace, projectChatLookup,
-    queryClient, refreshApps, refreshChatRows, refreshChats, tombstoneRoute, warmAppCode,
+    queryClient, refreshApps, refreshChatRows, refreshChats, warmAppCode,
   ])
 
   // Shell-level SSE subscription for system events. Stays open for
@@ -4549,6 +4523,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retryDraftFirstNewChat()
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
+  // A session restored after a reload lost its request with the old page. Ask
+  // once, when delivery is ready and its chat is open; a chat closed or left
+  // waits for the next New chat, which takes the session over. No focus: a
+  // reload must not summon the keyboard.
+  useEffect(() => {
+    const restored = restoredNewChatRetryRef.current
+    if (!deliveryReady || !restored) return
+    // The live workspace, which a link that opened this page may just have moved.
+    const { ws } = workspaceStateRef.current
+    const open = ws.viewMode === 'panes'
+      ? paneModel.paneOf(ws, `chat:${restored.chatId}`) != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === restored.chatId
+    const superseded = newChatPresentationRef.current?.token !== restored.token
+    if (!open && !superseded) return
+    restoredNewChatRetryRef.current = null
+    if (!superseded) retryDraftFirstNewChat()
+  }, [deliveryReady, workspace, workspaceStateRef, retryDraftFirstNewChat])
+
   function startUserNewChatPresentation({ forceNew = false } = {}) {
     const ws = workspaceStateRef.current.ws
     // An explicit owner action supersedes the automatic null-slot repair. Its
@@ -4561,6 +4553,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
       requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,
@@ -5077,9 +5070,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       confirmChatDeleted(chatId)
       clearComposerDraft(chatId)
       chatQueries.messages.remove(queryClient, chatId)
+      tombstoneRoute('chat', chatId)
     }
     navStackRef.current = navStackRef.current.filter(entry => !chatIds.includes(String(entry.chatId ?? '')))
-    for (const chatId of chatIds) tombstoneRoute('chat', chatId)
     closeRemovedProject(projectId, { showProjects: true })
     for (const chatId of chatIds) {
       dispatchWorkspace({
@@ -5113,7 +5106,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     ))
     navStackRef.current = navStackRef.current.filter(entry => String(entry.projectId ?? '') !== id)
     tombstoneRoute('project', id)
-    if (showProjects || showing) navTo('projects')
+    // Text its Settings still held unsaved has no project left to be saved in.
+    void loadProjectWorkspace().then(project => project.forgetDrafts(id))
+    if (showProjects || showing) navToRef.current('projects')
     dispatchWorkspace({ type: 'CLOSE_PROJECT_TABS', projectId: id })
   }
 
@@ -5544,7 +5539,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         activeAppId={activeAppId}
         projects={projects}
         activeProjectChatProjectId={activeProjectChatProjectId}
-        onProject={enterProject}
+        onProject={openProject}
         onProjectsOpen={() => navTo('projects')}
         chats={chats}
         chatsStatus={chatsStatus}
@@ -6025,13 +6020,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
                     liveStates={projectLiveStates}
+                    liveChatById={chatById}
+                    pinnedChatIds={pinnedChatIds}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
                       projectsQuery.refetch(),
                       projectTemplatesQuery.refetch(),
                     ])}
-                    onOpen={enterProject}
+                    onOpen={openProject}
                     onCreate={createProjectFromTemplate}
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
@@ -6111,9 +6108,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === projectId ? projectEntryFile : null}
                     onTabRequestHandled={handledProjectTabRequest}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === projectId ? null : current))}
                   />
                 ) : (
                   <ProjectWorkspace
@@ -6139,9 +6134,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
                     onTabRequestHandled={handledProjectTabRequest}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
                     onRenameEnd={() => setProjectRenameId(null)}

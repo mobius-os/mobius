@@ -1661,12 +1661,13 @@ test('a deleted project tab is closed on proof of deletion, never left blank', (
   assert.match(effect, /projectById\.has\(id\) \|\| parseAppSourceProjectId\(id\)/)
   assert.match(effect, /verdict === 'deleted' && !reappeared\) closeRemovedProject\(projectId\)/)
   const helper = shell.slice(shell.indexOf('function closeRemovedProject'), start)
-  assert.match(helper, /if \(showProjects \|\| showing\) navTo\('projects'\)/)
+  assert.match(helper, /if \(showProjects \|\| showing\) navToRef\.current\('projects'\)/)
   // One reducer action clears builder panes AND the Standard single-screen slot;
   // a per-tab close would miss a result saved only in that slot.
   assert.match(helper, /dispatchWorkspace\(\{ type: 'CLOSE_PROJECT_TABS', projectId: id \}\)/)
   assert.doesNotMatch(helper, /type: 'CLOSE_TAB'/)
-  // Deleting a project here takes the same path.
+  // Deleting a project here, or hearing that it was deleted, takes the same path.
+  assert.match(shell, /ev\.type === 'project_deleted'\) \{[^}]*if \(ev\.projectId\) closeRemovedProject\(ev\.projectId\)/)
   assert.match(shell, /closeRemovedProject\(projectId, \{ showProjects: true \}\)/)
 })
 

@@ -14,9 +14,9 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
-import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
+import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -28,16 +28,23 @@ import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectChatList, { pinnedInOrder } from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
+import { knowledgeQuery } from './ProjectInstructions.jsx'
+import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
+import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+
+// For the shell, once a project is gone (closeRemovedProject).
+export { forgetDrafts } from '../../lib/projectDraftStore.js'
 
 // Below this width the project's sidebar becomes a screen of its own, one step
 // back from what is open.
@@ -46,14 +53,14 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, then its chats;
-// Settings, with Share and Activity, sits beside its name), beside its own
-// strip of tabs. Its chats, its results, its files and the Results page all
-// open as those tabs, so the project covers the Möbius tab strips while it is
+// sidebar (New chat, Files, its results, its starter prompts, then its chats,
+// with Settings as the bottom row), beside its own strip of tabs. Its chats,
+// its results, its files, the Results page and its Settings all open as those
+// tabs, so the project covers the Möbius tab strips while it is
 // in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
+// Tab ids: 'results', 'settings', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerName,
@@ -93,8 +100,6 @@ export default function ProjectWorkspace({
   onBack,
   // What Back says: a link member's tab leaves the project instead.
   backLabel = 'All projects',
-  entryFile,
-  onEntryFileHandled,
   startRenaming = false,
   onRename,
   onRenameEnd,
@@ -111,9 +116,9 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  // The settings window's open section (general, people, version-control,
-  // activity), or null.
-  const [settingsSection, setSettingsSection] = useState(null)
+  // The page Settings shows ('' is its list), kept while its tab is open.
+  const [settingsSection, setSettingsSection] = useState('')
+  const openSettings = (section = '') => { setSettingsSection(section); showTab('settings') }
   // The project finder (Ctrl+P): file names and text inside files. Back
   // closes it.
   const [quickOpen, setQuickOpen] = useState(false)
@@ -123,22 +128,13 @@ export default function ProjectWorkspace({
   const [linkingChat, setLinkingChat] = useState(false)
   const { open: openChatLinkerHistory, close: closeChatLinker } = useHistoryDismiss(() => setLinkingChat(false))
   const openChatLinker = () => { openChatLinkerHistory(); setLinkingChat(true) }
-  // Back closes the settings window, but never past unsaved Knowledge text:
-  // the window puts its history entry back and asks first (settingsLeaveRef).
-  const settingsLeaveRef = useRef(null)
-  const settingsHistory = useHistoryDismiss(() => void dismissSettingsFromHistory(settingsLeaveRef.current, {
-    closeNow: () => setSettingsSection(null),
-    keepOpen: () => settingsHistory.open(),
-    closeAfterDiscard: () => settingsHistory.close(),
-  }))
-  const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front. A reload
   // brings back what was open (projectOpenTabs); a project the shell opens
   // for a chat, result or file starts on that tab.
   const openTabsKey = projectOpenTabsKey(project.id, { member })
   const [restored] = useState(() => readProjectOpenTabs(openTabsKey))
-  const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
+  const firstTab = requestedTab?.tab || ''
   const [tabs, setTabs] = useState(() => (firstTab && !restored.tabs.includes(firstTab) ? [...restored.tabs, firstTab] : restored.tabs))
   const [activeTab, setActiveTab] = useState(firstTab || restored.activeTab)
   const tabsRef = useRef(tabs)
@@ -174,13 +170,15 @@ export default function ProjectWorkspace({
   const stepBack = useProjectBackSteps({
     phone: compact,
     inFront,
-    overlayOpen: quickOpen || linkingChat || !!settingsSection,
+    overlayOpen: quickOpen || linkingChat,
     drawerOpen,
     setDrawerOpen,
     filesIn,
     setFilesIn,
     filesView,
     setFilesView,
+    settingsIn: activeTab === 'settings' && settingsSection !== '',
+    leaveSettingsPage: () => setSettingsSection(''),
   })
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
@@ -256,15 +254,8 @@ export default function ProjectWorkspace({
     setFilesIn(false)
     openedOnChatRef.current = false
   }, [project.id])
-  // A file the shell asks to open (a project opened on its main file) opens as
-  // its tab, and so does a chat or result it asks for, in front of a phone's
-  // drawer.
-  useEffect(() => {
-    if (!entryFile?.path) return
-    showTab(`file:${entryFile.path}`)
-    onEntryFileHandled?.()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entryFile?.key, entryFile?.path])
+  // A chat, result or file the shell asks for opens as its tab, in front of
+  // a phone's drawer.
   useEffect(() => {
     if (!requestedTab?.tab) return
     showTab(requestedTab.tab)
@@ -311,7 +302,7 @@ export default function ProjectWorkspace({
   useEffect(() => {
     if (!inFront || openedOnChatRef.current) return
     openedOnChatRef.current = true
-    if (tabs.length || entryFile || requestedTab) return
+    if (tabs.length || requestedTab) return
     void withChatCreation(async () => {
       const chat = await onStartChat?.()
       // Something the owner opened meanwhile stays in front.
@@ -352,7 +343,9 @@ export default function ProjectWorkspace({
   }
   // Typing saves itself a moment after each pause, so a file closed mid-edit
   // waits briefly for that save; only one that still can't save asks.
+  // Settings asks the same about text not saved yet.
   async function closeTab(id) {
+    if (id === 'settings' && !(await settingsMayClose(project.id, queryClient.getQueryData(knowledgeQuery(project.id).queryKey)))) return
     const path = id.startsWith('file:') ? id.slice(5) : null
     if (path && unsavedRef.current.has(path)) {
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
@@ -505,6 +498,7 @@ export default function ProjectWorkspace({
 
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
+    if (id === 'settings') return 'Settings'
     if (id.startsWith('file:')) {
       // Two open files with one name read with their folder.
       const path = id.slice(5)
@@ -523,12 +517,25 @@ export default function ProjectWorkspace({
     }
     return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Artifact'
   }
-  // Nothing open: the same empty state a new Möbius chat shows.
+  // A new chat here greets as a new Möbius chat does, under the project's own
+  // mark and name, with its main result one tap away and its template's
+  // starter prompts as suggestions.
+  const mainArtifact = projectMainArtifact(project.template, artifacts)
+  const landing = {
+    mark: <ProjectIdentityIcon project={project} size={64} />,
+    name: project.name,
+    suggestions: (member ? [] : project.template?.actions || [])
+      .map(action => ({ id: action.id, label: action.name, prompt: action.prompt })),
+    primary: linkedApp ? { label: `Open ${linkedApp.name}`, onOpen: () => onOpenApp?.() }
+      : mainArtifact ? { label: `Open ${mainArtifact.name || artifactTypeName(mainArtifact)}`, onOpen: () => openTab(`artifact:${mainArtifact.id}`) }
+        : null,
+  }
+  // Nothing open yet: that greeting, before the project's chat arrives.
   const chatWaiting = (
     <div className="chat chat--empty project-tabs__waiting">
       <div className="chat__empty-wrap">
         <div className="chat__empty">
-          <p className="chat__empty-title">What’s on your mind?</p>
+          <ChatLandingGreeting />
           {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
         </div>
       </div>
@@ -537,9 +544,7 @@ export default function ProjectWorkspace({
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
   // reopens them.
-  const listedChats = chats
-    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
-    .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
   // Pinned chats have their own section, in the Möbius sidebar's order; an
   // archived one stays in the list, as there.
   const pinnedChats = pinnedInOrder(
@@ -632,7 +637,10 @@ export default function ProjectWorkspace({
   // own list, then out of the project.
   const named = ['chat:', 'shared:', 'artifact:', 'file:'].some(kind => activeTab.startsWith(kind))
   const goBack = stepBack || onBack
-  const goBackLabel = !stepBack ? backLabel : drawerOpen && filesView === 'changes' ? 'Back to Files' : `Back to ${project.name}`
+  const goBackLabel = !stepBack ? backLabel
+    : drawerOpen && filesView === 'changes' ? 'Back to Files'
+      : !drawerOpen && activeTab === 'settings' && settingsSection ? 'Back to Settings'
+        : `Back to ${project.name}`
   const header = (
     <>
       {goBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={goBackLabel} title={goBackLabel} onClick={goBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
@@ -650,10 +658,9 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       header={compact ? null : header}
-      // Settings sits where the Möbius sidebar keeps it: the bottom row. It
-      // opens over a phone's drawer, so closing it returns there.
+      // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
-        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog" onClick={() => openSettings(member ? 'knowledge' : 'general')}>
+        <button type="button" className={`drawer__item drawer__item--settings project-nav__settings${activeTab === 'settings' ? ' drawer__item--active' : ''}`} aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
           <span className="drawer__item-icon" aria-hidden="true"><SettingsNavIcon /></span>
           <span className="drawer__item-text">Settings</span>
         </button>
@@ -735,6 +742,7 @@ export default function ProjectWorkspace({
           {error && <p className="projects-error" role="alert">{error}</p>}
           {canEdit && <ProjectClashes projectId={project.id} />}
 
+          <ChatLandingContext.Provider value={landing}>
           <div className="project-tabs__body">
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
@@ -748,6 +756,22 @@ export default function ProjectWorkspace({
                   compact={compact}
                   onOpen={artifactId => openTab(`artifact:${artifactId}`)}
                   onEditSource={path => { openTab(`file:${path}`); setRequestedFile({ path, key: Date.now() }) }}
+                />
+              </div>
+            )}
+            {/* Settings keeps the page and the text in it across tab switches. */}
+            {tabs.includes('settings') && wasShown('settings') && (
+              <div className="project-tabs__panel" hidden={activeTab !== 'settings'}>
+                <ProjectSettings
+                  project={project}
+                  section={settingsSection}
+                  onSection={setSettingsSection}
+                  canShare={!member}
+                  membership={membership}
+                  onRename={onRename}
+                  onDelete={onDelete}
+                  onLeave={onLeave}
+                  onOpenChat={onOpenChat}
                 />
               </div>
             )}
@@ -816,6 +840,7 @@ export default function ProjectWorkspace({
               </div>
             ))}
           </div>
+          </ChatLandingContext.Provider>
         </div>
       </div>
       {compact && projectNav}
@@ -823,19 +848,6 @@ export default function ProjectWorkspace({
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
       {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
-      {settingsSection && <ProjectSettings
-        project={project}
-        section={settingsSection}
-        onSection={setSettingsSection}
-        onClose={settingsHistory.close}
-        leaveRef={settingsLeaveRef}
-        canShare={!member}
-        membership={membership}
-        onRename={onRename}
-        onDelete={onDelete}
-        onLeave={onLeave}
-        onOpenChat={onOpenChat}
-      />}
     </section>
   )
 }

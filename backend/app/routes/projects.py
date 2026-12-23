@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import sqlite3
 import time
+import unicodedata
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -24,7 +26,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
@@ -304,8 +306,9 @@ class ProjectInviteCreate(BaseModel):
   @field_validator("invitee_name")
   @classmethod
   def clean_invitee_name(cls, value: str | None) -> str | None:
-    value = value.strip() if value is not None else None
-    return value or None
+    # A link's label is only a label (``ProjectInvite.kind``), and never reads
+    # like a handle.
+    return _clean_member_name(value).lstrip("@ ") or None if value is not None else None
 
 
 class ProjectInviteRedeem(BaseModel):
@@ -317,10 +320,55 @@ class ProjectInviteRedeem(BaseModel):
   @field_validator("display_name")
   @classmethod
   def clean_display_name(cls, value: str) -> str:
-    value = value.strip()
+    value = _clean_member_name(value)
     if not value:
       raise ValueError("display name must not be blank")
     return value
+
+
+def _clean_member_name(value: str) -> str:
+  """A name as typed, without the invisible characters that make one name
+  look like another (zero-width and direction marks, control characters),
+  with its spaces collapsed."""
+  value = unicodedata.normalize("NFKC", value)
+  value = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf"})
+  return " ".join(value.split())
+
+
+def _name_key(value: str | None) -> str:
+  """What two names have in common when people would read them as the same:
+  the clean name whatever its case, without a handle's @. Names saved before
+  names were cleaned are compared by it too, and stay as they are."""
+  return unicodedata.normalize("NFKC", _clean_member_name(value or "").casefold()).lstrip("@ ")
+
+
+# Words that would make a link member's name read as someone else's role:
+# "Sam (owner)", "Möbius", "Project agent".
+_RESERVED_NAME_WORDS = {"owner", "mobius", "möbius", "admin", "administrator", "system", "assistant", "agent"}
+
+
+def _member_name_refusal(db: Session, project_id: str, name: str, owner_names: list[str]) -> str | None:
+  """Why a link member may not use ``name``, or None. The name is all others
+  see of them beside their edits, chats and presence, so it may not pose as
+  the owner (known by ``owner_names``), as someone invited by @handle, as
+  Möbius, or as another member. The caller holds the database's write lock
+  until the member is saved, so two guests never pass with one name."""
+  if name.startswith("@"):
+    return "Names can’t start with @. That marks people invited by their Möbius handle."
+  words = set(re.findall(r"\w+", name.casefold()))
+  if words & _RESERVED_NAME_WORDS or name.casefold() in {"you", "collaborator"}:
+    return "That name could be mistaken for the project’s owner or for Möbius. Please use your own name."
+  key = _name_key(name)
+  if key in {_name_key(each) for each in owner_names} - {""}:
+    return "That’s the project owner’s name. Please use your own name."
+  # People invited by handle are shown as @handle.
+  taken = db.query(models.ProjectMember.display_name).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+  )
+  if any(_name_key(row[0]) == key for row in taken):
+    return "Someone in this project already uses that name. Please add something to tell you apart."
+  return None
 
 
 OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
@@ -603,18 +651,52 @@ async def _owner_label(db: Session, owner: models.Owner) -> str:
   they have one, else the local username. Remembered for a few minutes,
   because the handle comes from the Möbius account service and People
   refreshes every few seconds."""
-  now = time.monotonic()
   cached = _owner_labels.get(owner.id)
-  if cached and cached[0] > now:
+  if cached and cached[0] > time.monotonic():
     return cached[1]
+  return await _look_up_owner_label(db, owner)
+
+
+async def _look_up_owner_label(db: Session, owner: models.Owner) -> str:
+  """``_owner_label`` as the account service says it is now."""
+  cached = _owner_labels.get(owner.id)
   try:
     from app.routes.identity import owner_handle
     handle = await owner_handle(db, owner)
-  except Exception:  # an unreachable account service only loses the handle
+    label = f"@{handle}" if handle else (owner.username or "Owner")
+  except Exception:
+    # The account service cannot be reached: the last answer it gave stands.
     handle = None
-  label = f"@{handle}" if handle else (owner.username or "Owner")
-  _owner_labels[owner.id] = (now + (_OWNER_LABEL_TTL if handle else 60.0), label)
+    label = cached[1] if cached else (owner.username or "Owner")
+  _owner_labels[owner.id] = (time.monotonic() + (_OWNER_LABEL_TTL if handle else 60.0), label)
   return label
+
+
+# How long someone joining waits for the owner's handle to be looked up.
+_OWNER_LABEL_WAIT = 5.0
+
+
+def _owner_names(owner_id: int) -> list[str]:
+  """What the owner goes by in a project, for checking that a joining guest
+  uses neither: their username and their @handle, looked up now because the
+  one People remembers may be from before a rename. When the account service cannot say, the last handle it gave counts, and
+  with none known since Möbius started only the username does: an outage there
+  never keeps people out of a project. From a synchronous route, before it
+  takes the write lock."""
+  from anyio import from_thread
+  from app.database import SessionLocal
+
+  async def look_up() -> list[str]:
+    with SessionLocal() as db:
+      owner = db.get(models.Owner, owner_id)
+      username = owner.username or ""
+      try:
+        label = await asyncio.wait_for(_look_up_owner_label(db, owner), _OWNER_LABEL_WAIT)
+      except TimeoutError:
+        label = (_owner_labels.get(owner_id) or (0.0, ""))[1]
+      return [username, label]
+
+  return from_thread.run(look_up)
 
 
 def _project_collaboration_view(
@@ -1732,48 +1814,57 @@ def redeem_project_invite(
   body: ProjectInviteRedeem,
   db: Session = Depends(get_db),
 ):
-  """Atomically spend an invitation and mint one project-only session."""
-  now = now_naive_utc()
-  invite = db.query(models.ProjectInvite).filter(
-    models.ProjectInvite.token_hash == _invite_hash(body.invite),
-    models.ProjectInvite.revoked_at.is_(None),
-    models.ProjectInvite.consumed_at.is_(None),
-    models.ProjectInvite.expires_at > now,
-  ).first()
-  if invite is None:
-    raise HTTPException(410, "This project invitation is invalid or has expired.")
-  project = _live_project(db, str(invite.project_id))
-  member_id = str(uuid.uuid4())
-  member = models.ProjectMember(
-    id=member_id,
-    project_id=project.id,
-    display_name=body.display_name,
-    role=MEMBER_ROLE,
-    token_epoch=0,
-    joined_at=now,
-  )
-  db.add(member)
-  db.flush()
-  claimed = db.query(models.ProjectInvite).filter(
-    models.ProjectInvite.id == invite.id,
-    models.ProjectInvite.revoked_at.is_(None),
-    models.ProjectInvite.consumed_at.is_(None),
-    models.ProjectInvite.expires_at > now,
-  ).update({
-    models.ProjectInvite.consumed_at: now,
-    models.ProjectInvite.accepted_member_id: member_id,
-  }, synchronize_session=False)
-  if claimed != 1:
-    db.rollback()
-    raise HTTPException(410, "This project invitation has already been used.")
-  try:
-    db.commit()
-  except IntegrityError as exc:
-    db.rollback()
-    raise HTTPException(409, "Project access could not be created.") from exc
-  owner = db.query(models.Owner).first()
-  if owner is None:
+  """Atomically spend an invitation and mint one project-only session. A
+  refused name spends nothing: the guest picks another with the same link."""
+  def open_invite(now: datetime) -> models.ProjectInvite:
+    invite = db.query(models.ProjectInvite).filter(
+      models.ProjectInvite.token_hash == _invite_hash(body.invite),
+      models.ProjectInvite.revoked_at.is_(None),
+      models.ProjectInvite.consumed_at.is_(None),
+      models.ProjectInvite.expires_at > now,
+    ).first()
+    # An invitation sent to an @handle is spent only by that person's own
+    # Möbius (``project_handle_invites.redeem_handle_invite``), as them. One
+    # from before invitations kept their kind may be either, whatever its
+    # label looks like: it works here, as it always did, until it expires.
+    if invite is None or invite.kind == "handle":
+      raise HTTPException(410, "This project invitation is invalid or has expired.")
+    return invite
+
+  # Unknown secrets are refused before the lookup and the write lock.
+  open_invite(now_naive_utc())
+  owner_id = db.query(models.Owner.id).scalar()
+  if owner_id is None:
     raise HTTPException(503, "The project owner is unavailable.")
+  db.commit()
+  owner_names = _owner_names(owner_id)
+  db.execute(text("BEGIN IMMEDIATE"))
+  try:
+    # The invitation may have expired during the lookup or the wait for the lock.
+    now = now_naive_utc()
+    invite = open_invite(now)
+    project = _live_project(db, str(invite.project_id))
+    refusal = _member_name_refusal(db, str(project.id), body.display_name, owner_names)
+    if refusal:
+      raise HTTPException(422, refusal)
+    member_id = str(uuid.uuid4())
+    member = models.ProjectMember(
+      id=member_id,
+      project_id=project.id,
+      display_name=body.display_name,
+      role=MEMBER_ROLE,
+      token_epoch=0,
+      joined_at=now,
+    )
+    db.add(member)
+    db.flush()
+    invite.consumed_at = now
+    invite.accepted_member_id = member_id
+    db.commit()
+  except BaseException:
+    db.rollback()
+    raise
+  owner = db.get(models.Owner, owner_id)
   # The project may have just become shared: the owner's agents lock down.
   from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(project.id))

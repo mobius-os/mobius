@@ -12,11 +12,12 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule(
   '/src/components/Projects/ProjectWorkspace.jsx',
 )
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { default: ChatLandingGreeting } = await vite.ssrLoadModule('/src/components/ChatView/ChatLandingGreeting.jsx')
 
 after(() => vite.close())
 
 // A file the shell asks to open (search, a link) opens as the project's tab.
-const OPEN_FILE = { projectId: 'project-1', path: 'notes.md', key: 1 }
+const OPEN_FILE = { tab: 'file:notes.md', key: 1 }
 // The shell asking the project to show its Results page.
 const RESULTS = { requestedTab: { tab: 'results', key: 1 } }
 
@@ -71,14 +72,14 @@ test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside t
   // Back stands where the project's icon was, then its name.
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
   assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
-  const order = ['>New chat<', '>Files<', 'Artifacts <span class="icon-strip__count">', 'My chats</button>'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', 'My chats</span></button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
   assert.match(sidebar, /class="drawer__item project-nav__row drawer__item--new"><span class="drawer__item-icon" aria-hidden="true">.*?<\/span><span class="drawer__item-text">New chat</)
   // Until its first chat opens, the page shows a new Möbius chat's empty state.
   const page = markup.slice(markup.indexOf('</nav>'))
-  assert.match(page, /What’s on your mind\?/)
+  assert.match(page, /What&#x27;s on your mind\?/)
   assert.doesNotMatch(page, /role="tablist"|project-finder/)
   assert.doesNotMatch(renderWorkspace(), /aria-label="All projects"/)
 })
@@ -99,11 +100,11 @@ test('the project shows its chats, artifacts, Files and the Artifacts page as it
   const results = renderWorkspace(RESULTS)
   assert.match(results, /data-kind="page"[^]*?>Artifacts</)
   assert.match(results.slice(results.indexOf('project-tabs__body')), />Artifacts<\/h2>/)
-  assert.match(sidebarOf(results), /class="drawer__apps-card-open drawer__apps-card-open--active" aria-current="page"[^]*?>Artifacts </)
+  assert.match(sidebarOf(results), /class="drawer__apps-card-open" aria-current="page"[^]*?>Artifacts</)
 })
 
 test('Files steps the sidebar into the project\'s files, and an open file is one of its tabs', () => {
-  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  const markup = renderWorkspace({ requestedTab: OPEN_FILE })
   // One level in: its name, which steps back, then where the tree draws.
   const inside = markup.slice(markup.indexOf('project-nav__level--in'))
   assert.match(inside, /<h2><button type="button" class="project-nav__back"[^>]*aria-label="Files, back"[^]*?<span>Files<\/span><\/button><\/h2>[^]*?class="project-nav__files"/)
@@ -168,8 +169,8 @@ test('pinned chats have their own section under Artifacts, in pin order, and lea
   const titles = markup => [...markup.matchAll(/project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1])
   // An archived chat stays in the list even while pinned; other projects' pins are not this one's.
   const sidebar = render(['saving', 'elsewhere', 'first', 'second', 'filed'])
-  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</button>')]
-  assert.ok(sidebar.indexOf('Artifacts <span') < start && start < end)
+  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</span></button>')]
+  assert.ok(sidebar.indexOf('Artifacts<span') < start && start < end)
   assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
   assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
   assert.deepEqual(titles(sidebar.slice(end)), ['plain', 'filed'])
@@ -186,11 +187,11 @@ test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest 
     pinnedChatIds: new Set(['pinned']),
     chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
   }))
-  const list = sidebar.slice(sidebar.indexOf('My chats</button>'))
+  const list = sidebar.slice(sidebar.indexOf('My chats</span></button>'))
   const order = [...list.matchAll(/drawer__date-toggle-text">([^<]*)<|project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1] || match[2])
   assert.deepEqual(order, ['Today', 'revived', 'Yesterday', 'yesterday', 'This week', 'week', 'Earlier', 'old'])
   // Pinned chats have no date headings.
-  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</button>')), /drawer__date-label/)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</span></button>')), /drawer__date-label/)
 })
 
 test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
@@ -205,7 +206,7 @@ test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading w
     React.createElement(ProjectWorkspace, { project: { id: 'project-1', name: 'Research notes', chats: [] }, onCreateChat() {} })))
   const strip = sidebarOf(markup).slice(sidebarOf(markup).indexOf('class="drawer__apps-card project-nav__artifacts"'))
   assert.match(strip, /aria-label="Artifacts, 4\. Open all artifacts"/)
-  assert.match(strip, />Artifacts <span class="icon-strip__count">4<\/span>/)
+  assert.match(strip, />Artifacts<span class="icon-strip__count">4<\/span>/)
   assert.match(strip, /class="icon-strip__grid icon-strip__grid--row"/)
   assert.match(strip, /class="icon-strip__tile" aria-label="Website, Building"[^]*?drawer__apps-card-dot--building/)
   assert.match(strip, /aria-label="Paper, Build failed"[^]*?drawer__apps-card-dot--needs/)
@@ -276,7 +277,7 @@ test('unavailable linked apps keep source accessible without falling back to dup
   const markup = renderWorkspace({ project: {
     id: 'missing-app', name: 'Clock', chats: [],
     template: { imported_from: { kind: 'app', id: '12', management: 'linked' } },
-  }, entryFile: OPEN_FILE })
+  }, requestedTab: OPEN_FILE })
   assert.match(markup, /linked app is unavailable/)
   assert.match(markup, /data-kind="file"[^]*?>notes.md</)
   assert.doesNotMatch(markup, />Build &amp; update app<\/button>/)
@@ -329,7 +330,7 @@ test('an Edit source request is handled once', async () => {
 test('Files shows only the project files, and the sidebar has no Project section (Share and Activity live in Settings)', () => {
   const files = renderFinder({})
   assert.doesNotMatch(files, /theme reference/i)
-  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  const markup = renderWorkspace({ requestedTab: OPEN_FILE })
   const sidebar = sidebarOf(markup)
   assert.doesNotMatch(sidebar, /aria-label="Project"|drawer__item-text">(Share|Activity)<\/span>/)
   assert.match(sidebar, /aria-label="Project settings"/)
@@ -429,7 +430,7 @@ test('Files names its changed files, which open Changes one level further in', (
     changes: [{ path: 'a.md', status: 'modified', additions: 1, deletions: 0 }, { path: 'b.md', status: 'untracked', additions: 2, deletions: 0 }],
     counts: { modified: 1, untracked: 1 },
   }
-  const markup = renderWorkspace({ entryFile: OPEN_FILE }, status)
+  const markup = renderWorkspace({ requestedTab: OPEN_FILE }, status)
   assert.match(sidebarOf(markup), /drawer__item-text">Files<\/span><span class="drawer__item-count">2 changed</)
   const inside = markup.slice(markup.indexOf('project-nav__level--in'))
   assert.match(inside, /drawer__item-text">Changes<\/span><span class="drawer__item-count">2</)
@@ -549,7 +550,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
       { id: 'c2', title: 'Paths', mine: false, shared: true, author: 'Ana' },
     ],
     status: { available: true, branch: 'main', repository_scope: 'project', changes: [], counts: {} },
-    props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } },
+    props: { requestedTab: OPEN_FILE },
   })
   const sidebar = sidebarOf(markup)
   // The same workspace as any project: its sidebar, Files, and Settings (Knowledge and People).
@@ -566,7 +567,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.match(sidebar, /drawer__item-text">New chat<\/span>/)
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived: My
   // chats shows first, with the member's own; others' wait under Shared chats.
-  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/button>/)
+  assert.match(sidebar, /role="tablist" aria-label="Chat lists"[^]*aria-selected="true"[^>]*>[^]*?My chats<\/span><\/button>[^]*aria-selected="false"[^>]*>[^]*?Shared chats<\/span><\/button>/)
   assert.match(sidebar, /role="tabpanel"[^]*Beds<\/span><\/button>/)
   assert.doesNotMatch(sidebar, /Paths/)
   assert.doesNotMatch(markup, /Plan beds/)
@@ -576,7 +577,7 @@ test('a remote project opens in the ordinary project workspace, without its owne
 })
 
 test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
-  const markup = renderMemberWorkspace('viewer', { props: { entryFile: { projectId: 'remote-invite-1', path: 'notes.md', key: 1 } } })
+  const markup = renderMemberWorkspace('viewer', { props: { requestedTab: OPEN_FILE } })
   assert.doesNotMatch(markup, /· Member/)
   assert.doesNotMatch(markup, /New chat|Start a chat/)
   const files = renderMemberFinder('viewer')
@@ -630,7 +631,7 @@ test('an app\'s View source offers Build & update app whenever saved source is n
 })
 
 test('the project has one search, in its header', () => {
-  const markup = renderWorkspace({ entryFile: OPEN_FILE })
+  const markup = renderWorkspace({ requestedTab: OPEN_FILE })
   const header = markup.slice(markup.indexOf('project-nav__header'), markup.indexOf('project-nav__track'))
   assert.match(header, /aria-label="Search file names and text \(Ctrl\+P\)"/)
   assert.equal(markup.match(/Search file names and text \(Ctrl\+P\)" title/g).length, 1)
@@ -641,4 +642,68 @@ test('the project has one search, in its header', () => {
 test('the owner files an existing chat under the project from its Chats heading', () => {
   const sidebar = sidebarOf(renderWorkspace())
   assert.match(sidebar, /class="project-nav__chats-head"><div class="drawer__label drawer__tabs" role="tablist"[^]*?<\/div><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
+})
+
+// A project whose blank chat is in front, its greeting drawn as the chat
+// view draws it (ChatView's empty state renders ChatLandingGreeting).
+function renderLanding({ template, artifacts = [], draft = '' } = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts('project-1'), artifacts)
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(ProjectWorkspace, {
+      project: { id: 'project-1', name: 'Research notes', project_type: 'blank', chats: [], template },
+      requestedTab: { tab: 'chat:blank', key: 1 },
+      renderChat: () => React.createElement(ChatLandingGreeting, { onSuggestion() {}, draft }),
+      onCreateChat() {},
+      onOpenChat() {},
+    })))
+}
+
+const pageOf = markup => markup.slice(markup.indexOf('project-tabs__body'))
+
+test("a project's new chat names the project under its own mark, in place of the Möbius mark", () => {
+  const page = pageOf(renderLanding())
+  assert.match(page, /class="project-identity-icon[^"]*"[^]*?<p class="chat__empty-place">Research notes<\/p><p class="chat__empty-title">What&#x27;s on your mind\?<\/p>/)
+  assert.doesNotMatch(page, /moebius\.png/)
+  // A blank project has no starters and no results: nothing else to offer.
+  assert.doesNotMatch(page, /chat__empty-suggestions|chat__empty-action/)
+})
+
+test("a project's new chat offers its template's starter prompts and keeps its main result one tap away", () => {
+  const page = pageOf(renderLanding({
+    template: {
+      previews: [{ id: 'document' }],
+      actions: [{ id: 'outline', name: 'Outline a chapter', prompt: 'Outline chapter one.' }],
+    },
+    artifacts: [
+      { id: 'notes', name: 'Notes', source: 'notes.md' },
+      { id: 'document', name: 'PDF', source: 'main.tex', has_output: false },
+    ],
+  }))
+  assert.match(page, /<button type="button" class="chat__empty-action">Open PDF<\/button>/)
+  // Each starter is a real button (no role overriding it) in a labelled group.
+  assert.match(page, /<div class="chat__empty-suggestions" role="group" aria-label="Suggestions"><button type="button" class="chat__quick-action-chip"><span class="chat__empty-suggestion-label">Outline a chapter<\/span><\/button><\/div>/)
+  // The landing is the chat: the result and its source stay closed until asked for.
+  assert.doesNotMatch(page, /project-finder|artifact-workspace/)
+})
+
+test("a project's greeting reaches its chats only inside the project, and a member gets no owner starters", () => {
+  // Outside a project the greeting is the Möbius one.
+  const plain = renderToStaticMarkup(React.createElement(ChatLandingGreeting, { onSuggestion() {} }))
+  assert.match(plain, /<img class="chat__empty-glyph" src="\/moebius\.png"[^>]*\/><p class="chat__empty-title">What&#x27;s on your mind\?<\/p>$/)
+  // Before the project's chat arrives, the waiting state already names it.
+  assert.match(pageOf(renderWorkspace()), /chat__empty-place">Research notes</)
+  const member = renderMemberWorkspace('editor')
+  assert.match(pageOf(member), /chat__empty-place">Garden</)
+  assert.doesNotMatch(member, /chat__empty-suggestions/)
+})
+
+test("a starter prompt is offered only into an empty composer, never over a typed or restored draft", () => {
+  const template = { actions: [{ id: 'outline', name: 'Outline a chapter', prompt: 'Outline chapter one.' }] }
+  // ChatView hands the greeting its composer text, which is also where a
+  // draft saved for this chat comes back: either way the chips are withheld.
+  assert.match(pageOf(renderLanding({ template, draft: '   ' })), /chat__empty-suggestions/)
+  const drafted = pageOf(renderLanding({ template, draft: 'Half a thought' }))
+  assert.doesNotMatch(drafted, /chat__empty-suggestions|Outline a chapter/)
+  assert.match(drafted, /chat__empty-place">Research notes</)
 })

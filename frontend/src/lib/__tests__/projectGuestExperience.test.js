@@ -65,6 +65,7 @@ const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModul
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
+const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
 const { inviteDigest } = await vite.ssrLoadModule('/src/lib/projectGuestSession.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
@@ -296,7 +297,8 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
       },
     },
     addEventListener: (type, fn) => listeners.set(type, fn),
-    removeEventListener: type => listeners.delete(type),
+    // As a browser does: one listener's going leaves another of its type.
+    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type) },
     setTimeout() {},
     setInterval: (fn, ms) => { const handle = timers.size + 1; timers.set(handle, { fn, ms }); return handle },
     clearInterval: handle => timers.delete(handle),
@@ -1010,6 +1012,37 @@ test('unsaved Knowledge text is held by file, replaced on each report, and forgo
   assert.deepEqual(unsavedKnowledgeSnapshot(), [])
 })
 
+test('leaving with unsaved Settings text offers it to copy and keeps nothing behind; staying keeps it', async () => {
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
+  const drafts = projectDraftStore('project-9')
+  try {
+    await flush()
+    drafts.update('AGENTS.md', { text: 'my rules', revision: 'r1', base: '' })
+    reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my rules' }])
+    const exit = page.workspace().props.exit
+    // Cancelled, then not confirmed by the server: still here, still kept.
+    await exit.onClick()
+    page.share.leave = async () => ({ ok: false, status: 503 })
+    page.share.answers.push(true, false)
+    await exit.onClick()
+    await flush()
+    assert.ok(page.workspace())
+    assert.equal(drafts.get()['AGENTS.md'].text, 'my rules')
+
+    page.share.leave = async () => ({ ok: true, status: 204 })
+    page.share.answers.push(true)
+    await exit.onClick()
+    await flush()
+    assert.ok(page.leftScreen())
+    assert.deepEqual(page.all().find(element => element.type === UnsavedTextToCopy).props.drafts.map(entry => entry.text), ['my rules'])
+    assert.deepEqual(drafts.get(), {}, 'the browser no longer asks for a project they left')
+  } finally {
+    reportUnsavedKnowledge('guest-editor', [])
+    drafts.clear()
+    page.close()
+  }
+})
+
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
   const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
   try {
@@ -1018,8 +1051,10 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
     const { all, listeners, view } = page
     assert.ok(page.workspace())
+    projectDraftStore('project-9').update('AGENTS.md', { text: 'my unsaved rules', revision: 'r1', base: '' })
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
+    assert.deepEqual(projectDraftStore('project-9').get(), {})
     // The workspace goes, and with it the editor's report.
     reportUnsavedKnowledge('guest-editor', [])
     view.rerender()

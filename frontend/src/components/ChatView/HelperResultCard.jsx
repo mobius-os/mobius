@@ -1,5 +1,5 @@
 /* A helper's one activity row; opening its conversation never resumes its parent. */
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDown, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import './SubagentChips.css'
 import { peerTime } from './peerTimeline.js'
@@ -54,8 +54,9 @@ function useElapsed(startedAt, running) {
 /* A helper's one row, from launch to result: its name, provider and model,
    then what it is doing now with a running clock, or how it ended and how long
    it took. A tap previews its conversation in the chat's one preview panel
-   (HelperPanelHost). */
-export function HelperRowLine({ event, chatId }) {
+   (HelperPanelHost). In the card above the composer (`foot`) the row is that
+   preview's toggle: it grows up out of the card, and a second tap sinks it. */
+export function HelperRowLine({ event, chatId, foot = false }) {
   const panel = useHelperPanel()
   const target = chatId && event.delegation_id ? helperPreviewTarget(event, chatId) : null
   const name = helperTitle(event)
@@ -71,6 +72,10 @@ export function HelperRowLine({ event, chatId }) {
   const sub = [helperEngine(event, registry), outcome].filter(Boolean).join(' · ')
   const canOpen = !!(panel && target)
   const running = working && !paused
+  const expanded = foot && canOpen && panel.isOpen(target)
+  const holdRow = expanded ? panel.holdRow : null
+  // Before paint, so the preview never flashes the Close button it needs only without its row.
+  useLayoutEffect(() => holdRow?.(), [holdRow])
   const body = <>
     <span className={`chat__subagent-dot chat__subagent-dot--${dot}`} aria-hidden="true" />
     <span className="chat__subagent-body">
@@ -89,9 +94,12 @@ export function HelperRowLine({ event, chatId }) {
       ? <button
           type="button"
           className={`${rowClass} chat__subagent--openable`}
-          aria-label={`${name}: ${sub}. Open its conversation`}
-          aria-haspopup="dialog"
-          onClick={click => panel.open(target, click.currentTarget)}
+          aria-label={`${name}: ${sub}. ${expanded ? 'Close' : 'Open'} its conversation`}
+          {...(foot
+            // Like the list's own line, a tap leaves focus (and a phone's keyboard) alone.
+            ? { 'aria-expanded': expanded, onPointerDown: press => press.preventDefault() }
+            : { 'aria-haspopup': 'dialog' })}
+          onClick={click => panel.open(target, click.currentTarget, { rise: foot })}
         >{body}</button>
       : <div className={rowClass}>{body}</div>}
   </div>

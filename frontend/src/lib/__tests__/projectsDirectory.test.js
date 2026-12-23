@@ -12,8 +12,8 @@ after(() => vite.close())
 afterEach(() => { delete globalThis.localStorage })
 
 const PROJECTS = [
-  { id: 'b', name: 'Bravo', template: { name: 'LaTeX document' }, chats: [{ id: 'b1' }, { id: 'b2' }], updated_at: '2026-11-03T10:00:00Z', created_at: '2026-01-03T10:00:00Z' },
-  { id: 'a', name: 'alpha', template: { name: 'Website' }, chats: [{ id: 'a1' }], updated_at: '2026-12-01T10:00:00Z', created_at: '2026-01-01T10:00:00Z' },
+  { id: 'b', name: 'Bravo', template: { name: 'LaTeX document' }, chats: [{ id: 'b1', has_messages: true }, { id: 'b2', has_messages: true }], updated_at: '2026-11-03T10:00:00Z', created_at: '2026-01-03T10:00:00Z' },
+  { id: 'a', name: 'alpha', template: { name: 'Website' }, chats: [{ id: 'a1', has_messages: true }], updated_at: '2026-12-01T10:00:00Z', created_at: '2026-01-01T10:00:00Z' },
   { id: 'c', name: 'Charlie', template: { name: 'LaTeX document' }, chats: [], updated_at: '2026-10-01T10:00:00Z', created_at: '2026-01-02T10:00:00Z', pinned_at: '2026-12-02T10:00:00Z' },
 ]
 
@@ -31,6 +31,33 @@ test('pinned projects lead under Pinned and the rest follow by recent activity u
   const markup = render()
   assert.deepEqual(names(markup), ['Charlie', 'alpha', 'Bravo'])
   assert.match(markup, /projects-directory__label">Pinned<[^]*Charlie[^]*projects-directory__label">Recent<[^]*alpha/)
+  assert.match(summaries(markup), /^Website · 1 chat · edited .+$/m)
+  assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
+})
+
+test("a project's untouched blank chat is not counted as one of its chats", () => {
+  const blank = { id: 'n1', title: 'New chat', has_messages: false }
+  const markup = render({ projects: [
+    { ...PROJECTS[1], chats: [blank] },
+    { ...PROJECTS[0], chats: [blank, ...PROJECTS[0].chats] },
+  ] })
+  assert.match(summaries(markup), /^Website · edited .+$/m)
+  assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
+})
+
+test("a project's chat count follows the sidebar's live rows and pins, not the projects list's stale rows", () => {
+  // The projects list still has a started chat as blank; the live chat list
+  // already knows it has messages, or is working. A pinned blank is listed too.
+  const stale = { id: 'n1', has_messages: false }
+  const live = new Map([['n1', { id: 'n1', has_messages: true }], ['w1', { id: 'w1', running: true }]])
+  const markup = render({
+    projects: [
+      { ...PROJECTS[1], chats: [stale] },
+      { ...PROJECTS[0], chats: [{ id: 'w1', has_messages: false }, { id: 'p1', has_messages: false }] },
+    ],
+    liveChatById: live,
+    pinnedChatIds: new Set(['p1']),
+  })
   assert.match(summaries(markup), /^Website · 1 chat · edited .+$/m)
   assert.match(summaries(markup), /^LaTeX document · 2 chats · edited .+$/m)
 })

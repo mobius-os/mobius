@@ -1810,6 +1810,177 @@ test('getWithVersion retains its ETag for an offline CAS write and reconnect dra
   assert.equal(await s.pendingCount(), 0)
 })
 
+// An offline edit guarded by getWithVersion() needs the version of the mirrored
+// value. Without it the edit goes out as create-only and the server refuses it
+// as if someone else had changed the file.
+async function editOffline(s, path, value) {
+  const { version, offline } = await s.getWithVersion(path)
+  assert.equal(offline, true)
+  return s.durableWrite(path, value, version ? { ifMatch: version } : { ifNoneMatch: true })
+}
+
+test('an offline edit after only a first plain read is accepted on reconnect', async () => {
+  for (const [path, seeded, edited, kind, read] of [
+    ['note.json', { n: 1 }, { n: 2 }, 'json', 'get'],
+    ['note.txt', 'one', 'two', 'text', 'getText'],
+    ['note.bin', new Blob(['one']), new Blob(['two']), 'blob', 'getBlob'],
+  ]) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed(path, seeded, kind)
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    await s[read](path)
+
+    server.setOnline(false)
+    const { version } = await s.getWithVersion(path, kind)
+    assert.ok(version)
+    await s.durableWrite(path, edited, { ifMatch: version, kind })
+    server.setOnline(true)
+    await s._drain()
+    assert.equal(await s.pendingCount(), 0)
+    assert.deepEqual(server.serverValue(path), edited)
+    assert.deepEqual(conflicts, [])
+  }
+})
+
+test('an offline edit after a refused write was repaired is accepted on reconnect', async () => {
+  for (const refuse of ['conflict', 'rejected']) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    const { version } = await s.getWithVersion('note.json')
+    server.seed('note.json', { n: 'remote' })
+    if (refuse === 'rejected') server.forceWrite('note.json', 422)
+    await assert.rejects(s.durableWrite('note.json', { n: 2 }, { ifMatch: version }))
+    const before = conflicts.length
+
+    server.setOnline(false)
+    assert.deepEqual(await s.get('note.json'), { n: 'remote' })
+    await editOffline(s, 'note.json', { n: 3 })
+    server.setOnline(true)
+    await s._drain()
+    assert.deepEqual(server.serverValue('note.json'), { n: 3 }, refuse)
+    assert.equal(conflicts.length, before, refuse)
+  }
+})
+
+test('undoing an offline delete restores the file without a conflict', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+
+  server.setOnline(false)
+  await s.remove('note.json')
+  assert.equal((await s.getWithVersion('note.json')).value, null)
+  await editOffline(s, 'note.json', { n: 1 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 1 })
+  assert.deepEqual(conflicts, [])
+})
+
+test('an offline undo works whether or not a delete that failed reached the server', async t => {
+  for (const reached of [true, false]) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    await s.getWithVersion('note.json')
+    const fetch = globalThis.fetch
+    t.after(() => { globalThis.fetch = fetch })
+    globalThis.fetch = async (url, opts) => {
+      if (opts?.method !== 'DELETE') return fetch(url, opts)
+      if (reached) await fetch(url, opts)
+      throw new TypeError('Failed to fetch')
+    }
+    assert.deepEqual(await s.remove('note.json'), { queued: true })
+    assert.equal(server.serverHas('note.json'), !reached)
+
+    server.setOnline(false)
+    await editOffline(s, 'note.json', { n: 1 })
+    await editOffline(s, 'note.json', { n: 2 })
+    server.setOnline(true)
+    await s._drain()
+    assert.equal(await s.pendingCount(), 0)
+    assert.deepEqual(server.serverValue('note.json'), { n: 2 })
+    assert.deepEqual(conflicts, [])
+  }
+})
+
+test('an offline edit still conflicts when the file was deleted elsewhere meanwhile', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+  server.setOnline(false)
+  await editOffline(s, 'note.json', { n: 2 })
+  server.setOnline(true)
+  await globalThis.fetch('/api/storage/apps/1/note.json', { method: 'DELETE' })
+  await s._drain()
+  await waitFor(() => conflicts.length === 1)
+  assert.equal(server.serverHas('note.json'), false)
+})
+
+test('an offline undo still conflicts when the file changed elsewhere meanwhile', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+  server.setOnline(false)
+  await s.remove('note.json')
+  await editOffline(s, 'note.json', { n: 1 })
+  server.seed('note.json', { n: 'remote' })
+  server.setOnline(true)
+  await s._drain()
+  await waitFor(() => conflicts.length === 1)
+  assert.deepEqual(server.serverValue('note.json'), { n: 'remote' })
+})
+
+test('a file found removed elsewhere can be re-created offline', async () => {
+  for (const reread of ['get', 'getWithVersion']) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    await s.getWithVersion('note.json')
+    await globalThis.fetch('/api/storage/apps/1/note.json', { method: 'DELETE' })
+    await s[reread]('note.json')
+    await waitFor(async () => (await s.get('note.json')) === null)
+
+    server.setOnline(false)
+    await editOffline(s, 'note.json', { n: 2 })
+    server.setOnline(true)
+    await s._drain()
+    assert.deepEqual(server.serverValue('note.json'), { n: 2 }, reread)
+  }
+})
+
+test('a confirmed delete forgets the version, so an offline re-create stays create-only', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  await s.getWithVersion('note.json')
+  await s.remove('note.json')
+  assert.equal(server.serverHas('note.json'), false)
+  server.setOnline(false)
+  const { version } = await s.getWithVersion('note.json')
+  assert.equal(version, null)
+  await editOffline(s, 'note.json', { n: 2 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 2 })
+})
+
 test('durableWrite({ifMatch}) sends If-Match and succeeds when the version matches', async () => {
   const { server } = freshEnv()
   const s = await newStorage()

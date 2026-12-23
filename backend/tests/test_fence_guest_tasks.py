@@ -6,6 +6,9 @@ The room runs for real (``scripts/mobius_fence.py``: seccomp, the supervisor,
 the task count), minus its Landlock walls, which need Linux 6.12 or later; the
 last test runs a complete room, with its walls, where the host can build one.
 Every program here also caps its own forks, whatever the room allows.
+
+The room's doors are here too, since they share its supervisor. This runs in an
+ordinary container, whose own filter refuses what the kernel would allow there.
 """
 
 from __future__ import annotations
@@ -14,8 +17,11 @@ import importlib.util
 import json
 import os
 import signal
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -69,9 +75,11 @@ if options.get("unkillable"):
   fence.os.kill = lambda *_: None
 fence.GUEST_END_SECONDS = options.get("end_seconds", fence.GUEST_END_SECONDS)
 code = fence.run_in_room(
-  command, home=home, guest_limits=True, doors={tuple(d) for d in options.get("doors", [])},
+  command, home=home, guest_limits=options.get("guest", True),
+  doors={tuple(d) for d in options.get("doors", [])},
 )
-open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
+if made:
+  open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
 sys.exit(code)
 """
 
@@ -291,6 +299,92 @@ def test_a_door_that_never_answers_holds_up_neither_forks_nor_the_supervisor(sta
   assert out.strip() == "6 {'EAGAIN'}"
 
 
+_CLIENTS = """
+import asyncio, errno, json, os, socket, sys
+port, shut = map(int, open(sys.argv[1] + "/ports").read().split())
+said = {}
+
+def echo(sock):
+  sock.sendall(b"hello")
+  return sock.recv(5).decode()
+
+with socket.socket() as plain:
+  before = plain.fileno()
+  plain.connect(("127.0.0.1", port))
+  said["blocking"] = [echo(plain), plain.fileno() == before, os.get_blocking(before),
+                      os.get_inheritable(before), plain.getpeername() == ("127.0.0.1", port)]
+
+with socket.socket() as kept:
+  kept.setblocking(False)
+  kept.set_inheritable(True)
+  kept.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+  connected = kept.connect_ex(("127.0.0.1", port)) in (0, errno.EINPROGRESS)
+  said["flags"] = [connected, os.get_blocking(kept.fileno()), os.get_inheritable(kept.fileno()),
+                   kept.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0]
+
+async def stream():
+  reader, writer = await asyncio.open_connection("127.0.0.1", port)
+  writer.write(b"hello")
+  said["event loop"] = (await reader.readexactly(5)).decode()
+  writer.close()
+asyncio.run(stream())
+
+def attempt(sock, *address):
+  return errno.errorcode.get(sock.connect_ex(address), "connected")
+
+with socket.socket() as retried:
+  said["nothing listens"] = attempt(retried, "127.0.0.1", shut)
+  said["retried"] = [attempt(retried, "127.0.0.1", port), echo(retried)]
+with socket.socket() as other:
+  said["same port, other host"] = attempt(other, "127.0.0.2", port)
+  said["same host, other port"] = attempt(other, "127.0.0.1", 1)
+
+with open(sys.argv[1] + "/file", "w") as handle, socket.socket() as gone:
+  os.dup2(handle.fileno(), gone.fileno())
+  said["not a socket"] = attempt(gone, "127.0.0.1", port)
+print(json.dumps(said))
+"""
+
+_CLIENTS_SAY = {
+  "blocking": ["hello", True, True, False, True],
+  "flags": [True, False, True, True],
+  "event loop": "hello",
+  "nothing listens": "ECONNREFUSED",
+  "retried": ["connected", "hello"],
+  "same port, other host": "EACCES",
+  "same host, other port": "EACCES",
+  "not a socket": "ENOTSOCK",
+}
+
+
+@pytest.fixture
+def echo_ports(tmp_path):
+  """An echo server's port, and one where nothing listens."""
+  class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+      while data := self.request.recv(64):
+        self.request.sendall(data)
+
+  home = tmp_path / "home"
+  home.mkdir()
+  with (socketserver.ThreadingTCPServer(("0.0.0.0", 0), Echo) as server,
+        socket.socket() as reserved):
+    reserved.bind(("127.0.0.1", 0))  # held, never listening
+    ports = server.server_address[1], reserved.getsockname()[1]
+    (home / "ports").write_text("%d %d" % ports)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield ports
+    server.shutdown()
+
+
+def test_programs_connect_through_a_door_and_nowhere_else(start_room, echo_ports):
+  # The echo server answers on every local address, so only the room refuses.
+  _, room = start_room(_CLIENTS, budget=16, doors=[["127.0.0.1", port] for port in echo_ports])
+  out, err = room.communicate(timeout=60)
+  assert room.returncode == 0, err
+  assert json.loads(out) == _CLIENTS_SAY
+
+
 def test_a_start_withdrawn_by_a_signal_is_not_counted(start_room):
   # The supervisor answers the first three starts slowly, so the program's
   # timer withdraws them; each restart asks again.
@@ -336,20 +430,149 @@ def test_the_room_sets_its_own_limits_but_not_another_processs(start_room):
   assert (room.returncode, out.strip()) == (0, "refused"), err
 
 
+# Each call names its target by id. Outside the room there is only a sleeping
+# process this test started (in its own group), the supervisor and the room's
+# own group, which holds it, and a user id with no processes, so a refusal that
+# went missing there would answer ESRCH rather than change anything.
+_SCHEDULING = """
+import ctypes, errno, json, os, platform, sys, threading
+home = sys.argv[1]
+outside = int(open(home + "/outside").read())
+setpriority, ioprio_set, sched_setattr = {
+  "x86_64": (141, 251, 314), "aarch64": (140, 30, 274)}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+cpus = os.sched_getaffinity(0)
+UNUSED_USER, IDLE_IO = 4000000, 3 << 13
+
+def raw(number, *args):
+  if libc.syscall(number, *args) < 0:
+    raise OSError(ctypes.get_errno(), "")
+
+class Attr(ctypes.Structure):
+  _fields_ = [("size", ctypes.c_uint32), ("policy", ctypes.c_uint32),
+              ("flags", ctypes.c_uint64), ("nice", ctypes.c_int32),
+              ("priority", ctypes.c_uint32), ("rest", ctypes.c_uint64 * 3)]
+
+def calls(target):
+  return {
+    "setpriority": lambda: os.setpriority(os.PRIO_PROCESS, target, 19),
+    "ioprio_set": lambda: raw(ioprio_set, 1, target, IDLE_IO),
+    "sched_setaffinity": lambda: os.sched_setaffinity(target, cpus),
+    "sched_setscheduler": lambda: os.sched_setscheduler(target, os.SCHED_IDLE, os.sched_param(0)),
+    "sched_setparam": lambda: os.sched_setparam(target, os.sched_param(0)),
+    "sched_setattr": lambda: raw(sched_setattr, target, ctypes.byref(Attr(48, os.SCHED_IDLE, 0, 19)), 0),
+  }
+
+def groups(group):
+  return {
+    "setpriority group": lambda: os.setpriority(os.PRIO_PGRP, group, 19),
+    "ioprio_set group": lambda: raw(ioprio_set, 2, group, IDLE_IO),
+  }
+
+def each(table):
+  result = {}
+  for name, fn in table.items():
+    try:
+      fn()
+      result[name] = "ok"
+    except OSError as exc:
+      result[name] = errno.errorcode[exc.errno]
+  return result
+
+# A second thread tries the calls on itself by id while the first waits.
+held, own = threading.Event(), {}
+def second():
+  own.update(each(calls(threading.get_native_id())))
+  held.wait()
+worker = threading.Thread(target=second)
+worker.start()
+while not own:
+  pass
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+  os.close(w)
+  os.read(r, 1)
+  os._exit(0)
+os.close(r)
+os.setpgid(child, child)
+result = {
+  "outside": each({**calls(outside), **groups(outside)}),
+  "its parent": each(calls(os.getppid())),
+  "own group": each(groups(0)),
+  "every process of a user": each({
+    "setpriority user": lambda: os.setpriority(os.PRIO_USER, UNUSED_USER, 19),
+    "ioprio_set user": lambda: raw(ioprio_set, 3, UNUSED_USER, IDLE_IO),
+  }),
+  "another of its threads": each(calls(worker.native_id)),
+  "its child": each({**calls(child), **groups(child)}),
+  "a thread naming itself": own,
+  "itself": each(calls(threading.get_native_id())),
+  "itself as 0": each(calls(0)),
+  # The kernel reads these ids as 32-bit ints, so high bits change nothing.
+  "high bits": each({
+    "outside": lambda: raw(setpriority, ctypes.c_long(0), ctypes.c_long(1 << 32 | outside), 19),
+    "itself": lambda: raw(setpriority, ctypes.c_long(0), ctypes.c_long(1 << 32), 19),
+  }),
+}
+held.set()
+os.close(w)
+os.waitpid(child, 0)
+print(json.dumps(result))
+"""
+
+_SINGLES = ["setpriority", "ioprio_set", "sched_setaffinity", "sched_setscheduler",
+            "sched_setparam", "sched_setattr"]
+_GROUPS = ["setpriority group", "ioprio_set group"]
+
+
+@pytest.mark.parametrize("guest", [True, False])
+def test_a_room_reschedules_only_the_calling_thread(tmp_path, start_room, guest):
+  # Any other id, even the room's own child or thread, could pass to another
+  # process between the check and the call; the caller, blocked in it, cannot.
+  outside = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+  try:
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "outside").write_text(str(outside.pid))
+    _, room = start_room(_SCHEDULING, budget=16, guest=guest)
+    out, err = room.communicate(timeout=60)
+    assert room.returncode == 0, err
+    result = json.loads(out)
+    refused = dict.fromkeys(_SINGLES, "EPERM")
+    assert result["outside"] == result["its child"] == {
+      **refused, **dict.fromkeys(_GROUPS, "EPERM")}
+    assert result["its parent"] == result["another of its threads"] == refused
+    assert result["own group"] == dict.fromkeys(_GROUPS, "EPERM")
+    assert result["every process of a user"] == {
+      "setpriority user": "EPERM", "ioprio_set user": "EPERM"}
+    allowed = dict.fromkeys(_SINGLES, "ok")
+    assert result["itself"] == result["itself as 0"] == result["a thread naming itself"] == allowed
+    assert result["high bits"] == {"outside": "EPERM", "itself": "ok"}
+    # The outside process kept its priority and scheduling.
+    assert os.getpriority(os.PRIO_PROCESS, outside.pid) == os.getpriority(os.PRIO_PROCESS, 0)
+    assert os.sched_getscheduler(outside.pid) == os.SCHED_OTHER
+  finally:
+    outside.kill()
+    outside.wait()
+
+
 @pytest.mark.skipif(not _fence().availability()["available"], reason="host cannot build rooms")
-def test_a_full_guest_room_runs_ordinary_work_and_ends_its_leftovers(tmp_path):
+def test_a_full_guest_room_connects_runs_ordinary_work_and_ends_its_leftovers(tmp_path, echo_ports):
   # With its walls and the container's own budget, as members' chats run.
   home = tmp_path / "home"
-  home.mkdir()
+  doors = [arg for port in echo_ports for arg in ("--door", f"127.0.0.1:{port}")]
 
   def run(program):
     (home / "program.py").write_text(program)
     return subprocess.run(
-      [sys.executable, "-I", str(FENCE), "--home", str(home), "--guest-limits", "--",
+      [sys.executable, "-I", str(FENCE), "--home", str(home), *doors, "--guest-limits", "--",
        sys.executable, "-I", str(home / "program.py"), str(home)],
       capture_output=True, text=True, timeout=120,
     )
 
+  clients = run(_CLIENTS)
+  assert clients.returncode == 0, clients.stderr
+  assert json.loads(clients.stdout) == _CLIENTS_SAY
   work = run(_WORKLOAD)
   assert (work.returncode, work.stdout.strip()) == (0, "done"), work.stderr
   left = run(_LEAVER)

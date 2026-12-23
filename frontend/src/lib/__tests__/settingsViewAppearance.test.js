@@ -17,6 +17,10 @@ const pageCss = readFileSync(
   new URL('../../components/SettingsView/SettingsPage.css', import.meta.url),
   'utf8',
 )
+const subhead = readFileSync(
+  new URL('../../components/SettingsView/SettingsSubhead.jsx', import.meta.url),
+  'utf8',
+)
 const providerPage = readFileSync(
   new URL('../../components/SettingsView/ProviderPage.jsx', import.meta.url),
   'utf8',
@@ -257,7 +261,7 @@ test('provider-dependent model controls stay unavailable until connected', () =>
 })
 
 test('Settings sub-pages open with a link back to the page they came from, 44px tall', () => {
-  assert.match(view, /className="settings-back__link" aria-label=\{`Back to \$\{parent\}`\} onClick=\{onBack\}>\s*<ChevronLeft[^>]*\/>\{parent\}/)
+  assert.match(subhead, /className="settings-back__link" aria-label=\{`Back to \$\{parent\}`\} onClick=\{onBack\}>\s*<ChevronLeft[^>]*\/>\{parent\}/)
   assert.match(pageCss, /\.settings-back__link\s*\{[^}]*min-height:\s*44px;/s)
   // One level down from Settings, the link names that page instead.
   assert.match(view, /title="Credits"\s*parent="Möbius"/)

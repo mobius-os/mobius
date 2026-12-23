@@ -14,7 +14,7 @@ import ToolBlock from './ToolBlock.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { useDisclosureState } from './disclosureState.js'
-import { imagePathFromInput, servedImageReference } from './toolImageResult.js'
+import { imagePathFromInput, servedImageReference, storedImageReference } from './toolImageResult.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import { toolBlockFailed } from './toolResultFormat.js'
 import { useSeenOnce } from './hooks/useSeenOnce.js'
@@ -52,10 +52,18 @@ function Thumb({ tool, chatId, generatedFiles }) {
   // Thumbnails load without a tap, so they only ever ask for this chat's own
   // pictures; one viewed from another chat still opens from its step.
   const elsewhere = !!resolved && resolved.chatId !== chatId
-  const reference = elsewhere ? null : resolved
+  const served = elsewhere ? null : resolved
+  // The step's own result keeps what the agent saw after the file is gone.
+  const stored = useStableImageReference(useMemo(
+    () => failed ? null : storedImageReference(tool, chatId), [failed, tool, chatId],
+  ))
+  const reference = served || stored
   const tileRef = useRef(null)
   const seen = useSeenOnce(tileRef, { margin: '240px 0px', rootSelector: '.chat__scroll' })
-  const preview = useToolImagePreview(reference, { enabled: !!reference && seen })
+  const preview = useToolImagePreview(reference, {
+    enabled: !!reference && seen,
+    fallback: served ? stored : null,
+  })
   if (preview.status === 'ready') {
     return (
       <span className="chat__viewed-thumb" title={name}>
@@ -70,11 +78,10 @@ function Thumb({ tool, chatId, generatedFiles }) {
       </span>
     )
   }
-  // Loading, a failed view, or a picture this chat cannot serve (a shared
-  // path outside its files, or another chat's): a quiet tile keeps the count honest and the
-  // strip's height fixed.
+  // Loading, a failed view, or a picture with no source left in this chat: a
+  // quiet tile keeps the count honest and the strip's height fixed.
   const unavailable = !reference || preview.status === 'failed'
-  const state = failed ? 'could not be viewed' : elsewhere ? 'from another chat' : unavailable ? 'preview unavailable' : 'loading'
+  const state = failed ? 'could not be viewed' : elsewhere && !stored ? 'from another chat' : unavailable ? 'preview unavailable' : 'loading'
   return (
     <span
       ref={tileRef}

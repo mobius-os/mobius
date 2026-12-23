@@ -83,9 +83,6 @@
     },
     "src/components/Projects/ProjectNewDialog.css": {
       ".project-new__overlay": "The New project dialog is a window-scoped modal (useOverlayHost('window')), opened from the drawer's and Projects' create buttons, not from one pane."
-    },
-    "src/components/Projects/ProjectSettings.css": {
-      ".project-settings__overlay": "The project settings window is a window-scoped modal (useOverlayHost('window')) spanning the whole workspace."
     }
   }
 }

@@ -27,6 +27,7 @@ export const DEFERRED_CHUNK_NAMES = Object.freeze([
   'codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
   'hostRuntime', 'ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet',
   'GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView',
+  'KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView',
 ])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g

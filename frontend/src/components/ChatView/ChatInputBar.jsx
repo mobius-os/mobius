@@ -127,6 +127,8 @@ import { useQuery } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { filePasteNeedsDefaultPrevented, pastedFiles } from './pasteUpload.js'
+import { copiedPhoto } from './copiedPhoto.js'
+import CopiedPhotoOffer from './CopiedPhotoOffer.jsx'
 import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
@@ -671,6 +673,7 @@ export default function ChatInputBar({
         e.preventDefault()
       }
       onAddFiles?.(files)
+      copiedPhoto.forget()
       return
     }
 
@@ -971,6 +974,8 @@ export default function ChatInputBar({
         touch={touchPrimary}
         onBack={backToDraft}
       />
+      {/* A keyboard has its own paste keys; a phone has no quick way. */}
+      {touchPrimary && !attachmentsDisabled && <CopiedPhotoOffer key={chatId} onAddFiles={onAddFiles} />}
       <div className="chat__input-row">
         {leftButtons}
         <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing && !openedQueuedKey ? ' chat__pill--draft-aside' : ''}`}>
