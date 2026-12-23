@@ -1374,16 +1374,18 @@ test.describe('Workspace drag (PR3)', () => {
     expect(underway).toBeLessThan(motion.shift * 0.2)
     expect(underway).toBeGreaterThan(motion.shift * 0.8)
 
-    // Jump the bounded animation to completion: its filled final frame is the
-    // beginning of the title, and it remains finished rather than looping.
-    const final = await title.evaluate(async (el) => {
-      const inner = el.querySelector('.shell__tab-text-inner')
-      const animation = inner.getAnimations()[0]
-      animation.finish()
-      await new Promise(resolve => requestAnimationFrame(resolve))
-      return { transform: getComputedStyle(inner).transform, playState: animation.playState }
+    // Jump the bounded animation to completion. Since #2607 a finished cycle
+    // leaves no animation behind (data-cycled turns it off), so it can neither
+    // loop nor be restarted by hover, and the title rests at its beginning.
+    await title.evaluate((el) => {
+      el.querySelector('.shell__tab-text-inner').getAnimations()[0].finish()
     })
-    expect(final.playState).toBe('finished')
+    await expect(title).toHaveAttribute('data-cycled', 'true')
+    const final = await title.evaluate((el) => {
+      const inner = el.querySelector('.shell__tab-text-inner')
+      return { transform: getComputedStyle(inner).transform, animations: inner.getAnimations().length }
+    })
+    expect(final.animations).toBe(0)
     expect(['none', 'matrix(1, 0, 0, 1, 0, 0)']).toContain(final.transform)
 
     // Opening another tab removes the animation; reopening this one creates a
