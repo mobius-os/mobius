@@ -49,7 +49,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from slowapi import Limiter
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -405,7 +405,11 @@ def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
   # owner hears of a decline only when this one did.
   won = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.token_hash == token_hash,
-    models.ProjectInvite.invitee_name.like("@%"),
+    # ``_for_handle``, as a condition.
+    or_(
+      models.ProjectInvite.kind == "handle",
+      and_(models.ProjectInvite.kind.is_(None), models.ProjectInvite.invitee_name.like("@%")),
+    ),
     models.ProjectInvite.revoked_at.is_(None),
     models.ProjectInvite.consumed_at.is_(None),
     models.ProjectInvite.expires_at > now,
@@ -431,6 +435,14 @@ def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
   return {"status": "declined"}
 
 
+def _for_handle(invite: models.ProjectInvite) -> bool:
+  """Whether an invitation was sent to an @handle. One from before
+  invitations kept their kind goes by its label."""
+  if invite.kind is None:
+    return (invite.invitee_name or "").startswith("@")
+  return invite.kind == "handle"
+
+
 @router.post("/redeem", dependencies=[Depends(reject_cross_site)])
 def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   """Spend a handle invitation once; repeat the answer to whoever spent it.
@@ -441,7 +453,6 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   a retry with the same key gets a fresh pass for the same membership, with
   the same expiry, rather than a 410 for an invitation it already spent.
   """
-  now = now_naive_utc()
   key_hash = _invite_hash(body.redeem_key)
 
   def addressed_invite() -> models.ProjectInvite:
@@ -451,7 +462,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       models.ProjectInvite.token_hash == _invite_hash(body.invite),
       models.ProjectInvite.revoked_at.is_(None),
     ).first()
-    if invite is None or not (invite.invitee_name or "").startswith("@"):
+    if invite is None or not _for_handle(invite):
       raise HTTPException(410, GONE)
     return invite
 
@@ -460,6 +471,8 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   db.commit()
   db.execute(text("BEGIN IMMEDIATE"))
   try:
+    # Expiry counts from here: the wait for the lock can outlast it.
+    now = now_naive_utc()
     invite = addressed_invite()
     project = _live_project(db, str(invite.project_id))
     owner = db.query(models.Owner).first()
