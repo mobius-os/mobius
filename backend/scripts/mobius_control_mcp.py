@@ -27,7 +27,7 @@ from html.parser import HTMLParser
 from types import ModuleType
 from typing import Any, Callable, TextIO
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -1605,15 +1605,39 @@ def _open_settings(arguments: dict[str, Any]) -> str:
   )
 
 
+def _app_repository(app: dict[str, Any]) -> str:
+  """The ``owner/repo`` an app was installed from; its slug can differ from its Store id."""
+  return "/".join(urlsplit(app.get("manifest_url") or "").path.lower().split("/")[1:3])
+
+
+def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """The official apps the installed App Store lists, from its own catalog."""
+  installed = {_app_repository(app): app["id"] for app in apps}
+  store = installed.get("mobius-os/app-store")
+  if store is None:
+    raise RuntimeError("the App Store is not installed")
+  catalog = _agent_api_json("GET", f"/api/apps/{store}/source/file?path=catalog.json", timeout=30)
+  return [
+    {
+      "name": app["name"], "description": app["description"],
+      "installed": app["repo"].lower() in installed,
+      "store_page": f"/shell/?app={store}&intent=app:{app['id']}",
+    }
+    for app in json.loads(catalog["content"])["apps"]
+  ]
+
+
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
   filters = {"id", "slug", "name", "source_dir", "chat_id"}
-  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir"})
+  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir", "official"})
   given = {key: arguments[key] for key in filters if key in arguments}
   if len(given) > 1:
     raise ValueError("list_apps takes at most one exact filter")
   apps = _agent_api_json("GET", "/api/apps/", timeout=30)
   if not isinstance(apps, list):
     raise RuntimeError("the app list was not a list")
+  if arguments.get("official"):
+    return _official_apps(apps)
   compact = []
   for app in apps:
     if not isinstance(app, dict) or any(app.get(k) != v for k, v in given.items()):

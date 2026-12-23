@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 3
+CONTRACT_REVISION = 4
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -701,7 +701,11 @@ TOOL_DEFINITIONS = {
     "description": (
       "List installed apps as id, name and slug. One exact filter (id, slug, "
       "name, source_dir, or chat_id) narrows it. Names are not unique: act on "
-      "the numeric id. with_source_dir adds each app's source directory."
+      "the numeric id. with_source_dir adds each app's source directory. "
+      "official lists the official App Store apps instead: check it when the "
+      "owner wants something a ready-made app could do, before building one, "
+      "and suggest the app that fits with a link to its store_page, where "
+      "they can install it."
     ),
     "inputSchema": {
       "type": "object", "additionalProperties": False,
@@ -709,6 +713,7 @@ TOOL_DEFINITIONS = {
         "id": {"type": "integer"}, "slug": {"type": "string"},
         "name": {"type": "string"}, "source_dir": {"type": "string"},
         "chat_id": {"type": "string"}, "with_source_dir": {"type": "boolean"},
+        "official": {"type": "boolean"},
       },
     },
   },
@@ -1125,4 +1130,5 @@ REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
   3: "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
+  4: "ca0e2037ae6fb408ce76ae6677621cad4fd77117480a0087c1653cb8b5355176",
 }
