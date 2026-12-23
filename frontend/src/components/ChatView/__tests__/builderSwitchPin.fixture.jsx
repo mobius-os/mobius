@@ -1,8 +1,11 @@
 // The real App over an in-page fake backend with two idle chats, for a send in
-// Builder followed by a switch back to Standard. `pin` is long enough to scroll;
+// Builder followed by a switch back to Standard (builderSwitchPin.test.js), and a
+// New chat after an outage (newChatAfterOutage.test.js). `pin` is long enough to
+// scroll;
 // `other` only makes Builder hold two tabs. A send is saved as the server saves
 // it and starts a turn whose reply streams on until `window.turn.end()`, in the
-// server's recorded order (ownerFakeServer.js). All content is invented.
+// server's recorded order (ownerFakeServer.js).
+// `window.outage(true)` makes the backend unreachable. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
 
 const now = Date.now()
@@ -24,6 +27,7 @@ transcripts.other.push({ role: 'assistant', id: 'o-a0', ts: (now - 190000), run_
 let running = null
 let turns = 0
 let reply = ''
+let offline = false
 const detail = id => {
   const messages = transcripts[id]
   const busy = running?.chatId === id
@@ -71,9 +75,16 @@ window.turn = {
   },
 }
 
+window.outage = down => {
+  offline = down
+  if (down) system.drop()
+  else window.dispatchEvent(new Event('online'))
+}
+
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
+  if (offline) throw new TypeError('Failed to fetch')
   return respond(() => serve(parsed.pathname, options))
 }
 
@@ -85,10 +96,25 @@ async function serve(path, options) {
     turns += 1
     running = { chatId: match[1], runId: `run-${turns}` }
     reply = `Reply ${turns}: the new bed goes by the gate. `
+    chats.find(entry => entry.id === match[1]).has_messages = true
     transcripts[match[1]].push({ role: 'user', id: `sent-${turns}`, cid: body.cid, ts: Date.now(), content: body.content })
     return json({ status: 'started' }, 202)
   }
   if (path === '/api/events/system') return system.open()
+  if (path === '/api/chats' && method === 'POST') {
+    const { id } = JSON.parse(options.body)
+    // As slow as over a phone connection, so what shows meanwhile is painted.
+    await new Promise(done => setTimeout(done, 300))
+    if (!transcripts[id]) {
+      transcripts[id] = []
+      chats.unshift({ ...chat(id, 'New chat', 0), has_messages: false })
+    }
+    const messages = transcripts[id]
+    return json({
+      ...detail(id),
+      detail: { ...detail(id), session_id: messages.length ? 'session' : null, created_by_app_id: null, effective_agent_settings: { model: 'test-model' }, has_assistant_turns: messages.length > 0, auto_resume_on_limit: false },
+    }, 201)
+  }
   if (path === '/api/chats') return json(chats.map(entry => ({ ...entry, running: running?.chatId === entry.id })))
   match = path.match(/^\/api\/chats\/([^/]+)$/)
   if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
@@ -99,7 +125,8 @@ async function serve(path, options) {
   return shellRead(path) || json({})
 }
 
-localStorage.setItem('token', 'fixture-token')
+// Shaped like the real token: a message kept on the device belongs to its owner.
+localStorage.setItem('token', `x.${btoa(JSON.stringify({ sub: 'owner', scope: 'owner', exp: 4102444800 }))}.x`)
 
 const [{ default: App }, { createRoot }] = await Promise.all([
   import('../../../App.jsx'),
