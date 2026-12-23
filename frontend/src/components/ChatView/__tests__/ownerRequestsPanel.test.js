@@ -1213,7 +1213,9 @@ test('the historical line toggles its read-only prompts, without offering any re
     const row = line.result.current
     assert.equal(row.props['data-key'], 'owner-aside:1')
     const header = byClass(row, 'chat__tool-header')[0]
-    assert.match(text(header), /Asked 2 questions/)
+    assert.match(text(header), /Asked you 2 things/)
+    // Mixed kinds: each line names its own.
+    assert.deepEqual(byClass(row, 'owner-requests__trace-kind').map(node => text(node)).map(t => /Approval/.test(t) ? 'Approval' : /Restart/.test(t) ? 'Restart' : t), ['Approval', 'Restart'])
     assert.equal(header.type, 'button')
     assert.equal(header.props['aria-expanded'], false)
     const list = () => byClass(line.result.current, 'owner-requests__trace-list')[0]
@@ -1226,6 +1228,31 @@ test('the historical line toggles its read-only prompts, without offering any re
     assert.equal(list().props.hidden, true)
   } finally { line.unmount() }
   assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
+})
+
+test('a lone approval keeps its marker in the heading, whatever the step line beside it says', () => {
+  // A compact read can strip owner_input's arguments, so the adjacent step may
+  // read "asked a question"; the trace's own heading always names the kind.
+  const asked = [{ id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [] }]
+  const line = renderHook(AsideTrace, { rowKey: 'k', asked })
+  try {
+    const header = byClass(line.result.current, 'chat__tool-header')[0]
+    assert.ok(header)
+    assert.match(text(header), /Asked for approval/)
+    assert.equal(byClass(line.result.current, 'owner-requests__trace-kind').length, 0)
+  } finally { line.unmount() }
+})
+
+test('a lone restart request is headed as one, not as a question', () => {
+  const asked = [{ id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] }]
+  const line = renderHook(AsideTrace, { rowKey: 'k', asked })
+  try {
+    const row = line.result.current
+    const header = byClass(row, 'chat__tool-header')[0]
+    assert.match(text(header), /"Asked for a restart"/)
+    assert.equal(byClass(row, 'chat__tool-icon')[0].props['data-tool-kind'], 'restart')
+    assert.equal(byClass(row, 'owner-requests__trace-kind').length, 0)
+  } finally { line.unmount() }
 })
 
 // On a phone the chooser sends the page to the background; meanwhile the

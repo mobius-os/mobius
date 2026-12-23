@@ -2319,6 +2319,79 @@
 }
 
 /* A quiet rail makes the expanded parent/child hierarchy scannable. */
+/* "Viewed 3 images": the pictures sit under the line without a tap, one
+   fixed-height row that scrolls sideways when there are many. */
+.chat__viewed-strip {
+  display: flex;
+  gap: 6px;
+  height: 56px;
+  margin: 2px 0 4px;
+  padding-inline-start: 20px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  /* Written by updateIconStripEdges: each edge fades only while more pictures
+     lie that way, as the shared icon strips do. */
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+}
+
+.chat__viewed-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat__viewed-strip-item {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.chat__viewed-thumb {
+  display: flex;
+  height: 56px;
+  min-width: 40px;
+  max-width: 160px;
+  overflow: hidden;
+  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline */
+  border-radius: 8px;
+  background: var(--surface); /* CONTRACT: opaque card/panel fill */
+}
+
+.chat__viewed-thumb--placeholder {
+  width: 56px;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.chat__viewed-thumb--loading {
+  opacity: 0.6;
+}
+
+.chat__viewed-thumb-button {
+  display: block;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.chat__viewed-thumb-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.chat__viewed-thumb-image {
+  display: block;
+  width: auto;
+  height: 100%;
+  max-width: 160px;
+  object-fit: cover;
+}
+
 .chat__activity-timeline {
   display: flex;
   flex-direction: column;
