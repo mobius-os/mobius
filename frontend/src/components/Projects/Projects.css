@@ -1455,16 +1455,26 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
      faint, rather than hidden behind a blind tap. */
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
 }
+/* A phone: the title with New project beside it, then the search with Sort at
+   its end, then one quiet line per project. Unpin is in the row's ••• menu. */
 @container projects-directory (max-width: 640px) {
-  .projects-directory__header { flex-wrap: wrap; align-items: flex-start; gap: 12px; }
-  .projects-directory__heading { flex: 1 1 100%; }
-  .projects-directory__actions { margin-left: auto; }
-  /* Once the header wraps, the sort button can sit far from the right edge, so
-     anchoring the 200px menu to it can push it off the left of the screen.
-     Anchor to the (relative) header instead and clamp the width so the menu
-     always stays within the viewport. */
-  .projects-sort { position: static; }
+  .projects-directory__header {
+    display: grid; grid-template: 'title create' auto 'search search' auto / minmax(0, 1fr) auto;
+    align-items: center; gap: 14px 10px; margin-bottom: 22px;
+  }
+  .projects-directory__heading p { display: none; }
+  .projects-directory__actions { display: contents; }
+  .projects-directory__actions .projects-add-menu { grid-area: create; margin: 0; }
+  .projects-directory__search { grid-area: search; width: auto; padding-right: 48px; }
+  .projects-sort { grid-area: search; justify-self: end; position: static; }
+  .projects-directory__tool { width: 44px; }
+  .projects-directory__tool:hover { background: transparent; }
+  /* Anchored to the (relative) header, so the menu always stays on screen. */
   .projects-sort__menu { right: 0; left: auto; width: min(200px, calc(100cqw - 24px)); }
+  .projects-collection__more { display: none; }
+  .projects-collection--rows .projects-collection__main { min-height: 60px; padding-block: 8px; }
+  .projects-collection--rows .projects-collection__pin { display: none; }
+  .projects-collection--rows .project-identity-icon { --project-icon-size: 36px !important; }
 }
 
 
