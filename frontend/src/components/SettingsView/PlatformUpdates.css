@@ -50,3 +50,7 @@
 /* The short actions share one width with centred text, so Review, Restart
    and Edit line up down the right edge. */
 .platform-updates .settings-item__trail > .settings__btn { min-width: 74px; justify-content: center; text-align: center; }
+
+/* The status line takes focus when Apply hands the run to this row; it is
+   text, not a control, so it shows no focus ring. */
+.platform-updates__status:focus { outline: none; }
