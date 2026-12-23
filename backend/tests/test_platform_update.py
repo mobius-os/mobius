@@ -12034,6 +12034,14 @@ def test_a_prepared_image_update_is_not_dispatched_with_a_leftover_git_lock(
   assert pu.prepared_update_preview(platform)["operation"] == "finish"
 
 
+def _on_each_lock_poll(monkeypatch, act) -> None:
+  """Run ``act`` where the wait for Git sleeps. ``subprocess`` sleeps through
+  the same function while a Git process ends, for its own shorter times."""
+  sleep = pu.time.sleep
+  monkeypatch.setattr(pu.time, "sleep", lambda seconds: (
+    act() if seconds == pu._INDEX_LOCK_POLL_SECONDS else sleep(seconds)))
+
+
 def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
   clone_env, monkeypatch,
 ):
@@ -12041,19 +12049,11 @@ def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
   for a moment, and must not cost a scheduled update its night."""
   _origin, platform = clone_env
   lock = _leave_index_lock(platform)
-  monkeypatch.setattr(pu.time, "sleep", lambda _seconds: lock.unlink(missing_ok=True))
+  _on_each_lock_poll(monkeypatch, lambda: lock.unlink(missing_ok=True))
 
   pu.wait_for_swappable_source(platform)
 
   assert not lock.exists()
-
-
-def _on_each_lock_poll(monkeypatch, act) -> None:
-  """Run ``act`` where the wait for Git sleeps. ``subprocess`` sleeps through
-  the same function while a Git process ends, for its own shorter times."""
-  sleep = pu.time.sleep
-  monkeypatch.setattr(pu.time, "sleep", lambda seconds: (
-    act() if seconds == pu._INDEX_LOCK_POLL_SECONDS else sleep(seconds)))
 
 
 @pytest.mark.parametrize("head_moves_a_look_later", [False, True])
