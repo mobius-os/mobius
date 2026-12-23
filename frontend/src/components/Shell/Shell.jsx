@@ -3893,6 +3893,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_wait_changed') {
       const changedChatId = ev.chat_id ?? ev.chatId
+      if (ev.source === 'owner_requests') void notificationQueries.approvals.invalidate(queryClient)
       if (changedChatId) {
         // Goal and Wait invalidations use the same always-live reconciliation owner.
         markChatRunReconcile(changedChatId)

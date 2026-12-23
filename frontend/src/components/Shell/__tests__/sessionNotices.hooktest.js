@@ -198,7 +198,7 @@ test('dismissing a pending Undo never resurrects its row when the action settles
 // Stub only the remote boundary; exercise the real center and session hooks together.
 const { registerHooks } = await import('node:module')
 const remote = { notifications: {} }
-const queries = Object.fromEntries(['unreadCount', 'newCount', 'list'].map(name => [name, {
+const queries = Object.fromEntries(['unreadCount', 'newCount', 'approvals', 'list'].map(name => [name, {
   key: [name], useQuery: () => ({ data: 0 }), invalidate: async () => {},
 }]))
 globalThis.__sessionNoticeBoundary = { api: remote, notificationQueries: queries }

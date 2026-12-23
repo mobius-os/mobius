@@ -15,6 +15,7 @@ import {
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
 import { formatRelativeTime, iconKindForSource, mergeNotificationRows } from './notificationsModel.js'
+import ApprovalsScreen, { ApprovalsLine } from './ApprovalsScreen.jsx'
 import './NotificationsView.css'
 
 const ICONS = {
@@ -62,6 +63,8 @@ export default function NotificationsView({
   const [markAllError, setMarkAllError] = useState(false)
   const [dismissState, setDismissState] = useState({})
   const [recoveryState, setRecoveryState] = useState({})
+  // Null, or how the approvals screen was last opened or left: a key press moves focus with it.
+  const [approvals, setApprovals] = useState(null)
 
   // Relative labels are live information, not a one-time formatting pass.
   // Refreshing once a minute keeps an open preview from saying "now" forever.
@@ -149,6 +152,15 @@ export default function NotificationsView({
     }
   }
 
+  if (approvals?.open) {
+    return (
+      <section id="notification-preview" className="notifications notifications--approvals" aria-labelledby="notification-preview-title">
+        <ApprovalsScreen focusBack={approvals.byKey} onOpenTarget={onOpenTarget}
+          onBack={event => setApprovals({ open: false, byKey: event.detail === 0 })} />
+      </section>
+    )
+  }
+
   return (
     <section
       ref={trayRef}
@@ -184,6 +196,7 @@ export default function NotificationsView({
         </span>
       </div>
       <div className="notifications__content" ref={contentRef}>
+        <ApprovalsLine focusLine={approvals?.byKey} onOpen={event => setApprovals({ open: true, byKey: event.detail === 0 })} />
         {confirmClear && (
           <div className="notifications__clear-confirm" role="group" aria-label="Confirm clear notifications">
             <div className="notifications__clear-confirm-copy">

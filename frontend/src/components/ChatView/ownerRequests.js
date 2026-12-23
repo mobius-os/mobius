@@ -84,6 +84,24 @@ export function approvingOption(request) {
   return options.length === 2 && yes.length === 1 ? yes[0] : null
 }
 
+/**
+ * A request's prompt with each pull request it names in full (owner/repo#12,
+ * which the platform links) as that link, and the links left to list below it.
+ * A prompt with code or links of its own is left as written.
+ */
+export function linkedPrompt({ prompt = '', links = [] }) {
+  if (/[`[]/.test(prompt)) return { prompt, links }
+  let text = prompt
+  const left = links.filter(({ url }) => {
+    const [, repo, number] = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(url) || []
+    if (!repo) return true
+    const before = text
+    text = text.replace(new RegExp(`(^|[^\\w./-])(${repo.replaceAll('.', '\\.')}#${number})(?!\\d)`, 'i'), (_, lead, name) => `${lead}[${name}](${url})`)
+    return text === before
+  })
+  return { prompt: text, links: left }
+}
+
 /** The entries drawn together as the approvals checklist: every approval a
  * tick can answer, once there are at least two. One alone is an ordinary
  * entry. */
@@ -344,11 +362,14 @@ export function ownerRequestsReducer(state, action) {
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
-      // where they were; the block holds nothing of them.
+      // where they were; the block holds nothing of them. A list with no
+      // record of its own (`keep`, the all-chats approvals) shows them as sent.
       const ids = sendingIds(state)
       const drafts = { ...state.drafts }
       for (const id of ids) delete drafts[id]
-      return { ...state, held: withoutHeld(state, ids), drafts, submitting: false, cid: null }
+      const held = withoutHeld(state, ids)
+      if (action.keep) for (const id of ids) held[id] = { ...state.held[id], status: SENT }
+      return { ...state, held, drafts, submitting: false, cid: null }
     }
     case 'submit_refused': {
       const ids = sendingIds(state)
