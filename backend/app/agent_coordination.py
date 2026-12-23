@@ -366,12 +366,15 @@ FINISHED_HELPERS_NOTE = (
 )
 
 
+def _is_finished_helper(peer: dict[str, Any]) -> bool:
+  return bool(
+    peer.get("parent_chat_id") and peer.get("status") in _FINISHED_HELPER_STATUSES
+  )
+
+
 def _finished_helpers_note(peers: list[dict[str, Any]]) -> dict[str, str]:
   """The one line a listing with finished helpers says about reaching them."""
-  finished = any(
-    peer.get("parent_chat_id") and peer.get("status") in _FINISHED_HELPER_STATUSES
-    for peer in peers
-  )
+  finished = any(_is_finished_helper(peer) for peer in peers)
   return {"finished_helpers": FINISHED_HELPERS_NOTE} if finished else {}
 
 
@@ -826,6 +829,7 @@ def peer_roster(
   after_id: str | None = None,
   include_global_goals: bool = False,
   scope_only: bool = False,
+  omit_finished_helpers: bool = False,
   viewer: str | None = None,
 ) -> PeerPage:
   """Every addressable peer: the current scope's agents, every running chat,
@@ -834,6 +838,9 @@ def peer_roster(
   ``scope_only`` keeps the roster to the scope's own agents. A Project's
   shared screen and its confined agents use it: outside chats' titles,
   status and Goals belong to the owner's instance-wide view alone.
+  ``omit_finished_helpers`` is for an agent choosing whom to message: a
+  finished helper reads notes only when its parent follows up, so it is left
+  out unless it is the parent of a helper that is listed.
   ``viewer`` is ``scope_participants``'s.
   """
   # Scope-only pages every eligible member below; cutting the scope's chats
@@ -874,6 +881,17 @@ def peer_roster(
       include_global_goals=include_global_goals,
     ):
       merged[str(peer["id"])] = peer
+  if omit_finished_helpers:
+    finished = {
+      peer_id for peer_id, peer in merged.items()
+      if _is_finished_helper(peer) and not peer["is_current"]
+    }
+    listed_parents = {
+      str(peer["parent_chat_id"]) for peer_id, peer in merged.items()
+      if peer_id not in finished and peer.get("parent_chat_id")
+    }
+    for peer_id in finished - listed_parents:
+      del merged[peer_id]
   ordered = sorted(
     merged.values(),
     key=lambda peer: (
@@ -1571,6 +1589,7 @@ def agent_network_snapshot(
     after_id=peer_after,
     include_global_goals=False,
     scope_only=scope_only,
+    omit_finished_helpers=True,
     viewer=person_of(db, chat_id) if scope.kind == "project" else None,
   )
   return {

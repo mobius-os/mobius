@@ -308,25 +308,41 @@ def test_roster_lists_a_finished_helpers_parent_and_a_note_to_it_names_that_pare
   assert "message_agent(helper='outside-builder')" in reason
 
 
-def test_roster_says_once_how_to_reach_this_scopes_finished_helpers(
+def test_an_agents_roster_leaves_out_its_own_scopes_finished_helpers(
   client, auth, db,
 ):
+  """A finished helper cannot read a note, and its parent already lists it
+  with list_agents, so the messaging list does not repeat it."""
   chats, runs = _network_fixture(db)
-  for key in ("builder", "nested"):
-    runs[key].status = "completed"
-    registry.discard_starting(chats[key].id)
-  db.commit()
+  def finish(*keys):
+    for key in keys:
+      runs[key].status = "completed"
+      registry.discard_starting(chats[key].id)
+    db.commit()
 
-  snapshot = client.get(
-    "/api/agent-coordination/room",
-    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
-  ).json()
-  finished = {row["id"]: row for row in snapshot["peers"] if row["status"] == "completed"}
+  def roster(key):
+    return client.get(
+      "/api/agent-coordination/room",
+      headers=_delegated_auth(db, chats[key].id, f"{key}-run"),
+    ).json()
 
-  assert set(finished) == {chats["builder"].id, chats["nested"].id}
-  assert all(row["parent_chat_id"] and "reach" not in row for row in finished.values())
-  assert "parent_chat_id" in snapshot["finished_helpers"]
+  finish("builder")
+  snapshot = roster("scout")
+  assert chats["builder"].id not in {row["id"] for row in snapshot["peers"]}
+  assert snapshot["peer_total"] == 5
+  assert "finished_helpers" not in snapshot
+
+  # A running helper's finished parent stays, with how to reach it.
+  finish("scout")
+  snapshot = roster("nested")
+  by_id = {row["id"]: row for row in snapshot["peers"]}
+  assert by_id[chats["scout"].id]["status"] == "completed"
+  assert by_id[chats["scout"].id]["parent_chat_id"] == chats["root"].id
   assert "message_agent" in snapshot["finished_helpers"]
+
+  # The owner's view of the agents still shows every one of them.
+  owner = client.get(f"/api/agent-coordination/chats/{chats['root'].id}", headers=auth)
+  assert chats["builder"].id in {row["id"] for row in owner.json()["peers"]}
 
 
 def test_roster_omits_idle_chats_that_last_ran_beyond_the_recent_window(
