@@ -216,6 +216,7 @@ export default function Drawer({
   const projectsActive = activeView === 'projects'
     || activeView === 'project'
     || Boolean(activeProjectChatProjectId)
+  const projectsById = useMemo(() => new Map(projects.map(project => [String(project.id), project])), [projects])
   // One source of truth for which row the focused pane is showing, so a chat
   // and an app are selected by the same rule wherever the row is rendered.
   const isRowActive = ({ kind, item }) => (
@@ -1181,6 +1182,7 @@ export default function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1322,6 +1324,7 @@ export default function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1537,6 +1540,8 @@ function NowPlaying({ session, app, onOpen, onControl }) {
 const DrawerRow = memo(function DrawerRow({
   kind,
   item,
+  // Chat rows only: the full record of the chat's project, for its icon.
+  project,
   variant = 'row',
   surface = 'drawer',
   active,
@@ -1949,9 +1954,8 @@ const DrawerRow = memo(function DrawerRow({
           }}
         >
           <ProjectIdentityIcon
-            project={{ id: projectChip.id, name: projectChip.name }}
+            project={project || projectChip}
             size={16}
-            label=""
           />
           <span>{projectChip.name}</span>
         </button>

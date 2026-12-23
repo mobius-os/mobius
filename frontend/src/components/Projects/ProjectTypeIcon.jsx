@@ -1,9 +1,33 @@
-/* Project kinds choose familiar glyphs; unfamiliar Project apps keep a neutral folder. */
-import { FileDocument, Folder, FolderShared, Chart, FileCode, FilePresentation, WebsiteNetwork, Functions, Grid } from '@openai/apps-sdk-ui/components/Icon'
+/* The line drawing for a kind of project; an unfamiliar Project app keeps the folder. */
+import Blocks from 'lucide-react/dist/esm/icons/blocks.mjs'
+import ChartLine from 'lucide-react/dist/esm/icons/chart-line.mjs'
+import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
+import Folder from 'lucide-react/dist/esm/icons/folder.mjs'
+import FolderGit2 from 'lucide-react/dist/esm/icons/folder-git-2.mjs'
+import Gamepad2 from 'lucide-react/dist/esm/icons/gamepad-2.mjs'
+import Globe from 'lucide-react/dist/esm/icons/globe.mjs'
+import Presentation from 'lucide-react/dist/esm/icons/presentation.mjs'
+import Sigma from 'lucide-react/dist/esm/icons/sigma.mjs'
+import Table2 from 'lucide-react/dist/esm/icons/table-2.mjs'
 import { defaultProjectName, projectTypeKind } from '../../lib/projectTypes.js'
-export { defaultProjectName, projectTypeKind }
-const ICONS = { github: FolderShared, latex: Functions, visualization: Chart, 'mini-app': FileCode, slides: FilePresentation, web: WebsiteNetwork, sheet: Grid, document: FileDocument }
-export default function ProjectTypeIcon({ value, size = 20, strokeWidth, ...props }) {
+
+export { defaultProjectName }
+
+// One family, so every kind has the same line weight. App, LaTeX and Document
+// match the drawings a project's own results use (ProjectArtifactIcon).
+const ICONS = {
+  document: FileText,
+  game: Gamepad2,
+  github: FolderGit2,
+  latex: Sigma,
+  'mini-app': Blocks,
+  sheet: Table2,
+  slides: Presentation,
+  visualization: ChartLine,
+  web: Globe,
+}
+
+export default function ProjectTypeIcon({ value, size = 20, strokeWidth = 1.75, ...props }) {
   const Icon = ICONS[projectTypeKind(value)] || Folder
-  return <Icon width={size} height={size} {...props} />
+  return <Icon size={size} strokeWidth={strokeWidth} {...props} />
 }
