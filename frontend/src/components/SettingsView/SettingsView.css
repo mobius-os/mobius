@@ -21,7 +21,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 26px;
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--border);
 }
 
 .settings__header .settings__title {
@@ -29,9 +31,9 @@
   margin: 0;
 }
 .settings__title {
-  font-size: 25px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: 0;
+  letter-spacing: -0.015em;
   margin-bottom: 18px;
 }
 
@@ -58,19 +60,28 @@
 }
 
 .settings__appearance-toggle {
+  position: relative;
   flex-shrink: 0;
   box-sizing: border-box;
   display: inline-grid;
   grid-template-columns: repeat(2, 34px);
   align-items: center;
-  height: 44px;
+  height: 36px;
   padding: var(--m-seg-pad, 3px);
   border: 1px solid var(--m-seg-line, var(--border));
-  border-radius: var(--m-radius-seg, 8px);
-  background: var(--m-seg-fill, var(--bg));
+  border-radius: var(--m-radius-seg, 10px);
+  background: var(--m-seg-fill, var(--surface));
   color: var(--muted);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* 44px touch target around the 36px visual toggle, measured from inside its
+   1px border: 34px plus 5px on each side. */
+.settings__appearance-toggle::before {
+  content: '';
+  position: absolute;
+  inset: -5px;
 }
 
 .settings__appearance-toggle:focus-visible {
@@ -82,10 +93,9 @@
   display: grid;
   place-items: center;
   width: 34px;
-  height: 36px;
-  border-radius: var(--m-radius-seg-thumb, 5px);
+  height: 28px;
+  border-radius: var(--m-radius-seg-thumb, 7px);
   color: var(--muted);
-  opacity: 0.68;
 }
 
 .settings__appearance-option svg {
@@ -160,7 +170,7 @@
 
 .settings-bg-row--dragging {
   border-radius: 11px;
-  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 10px 24px rgb(0 0 0 / 22%);
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 35%, var(--border))), 0 6px 16px color-mix(in srgb, var(--bg) 45%, transparent);
 }
 
 .settings-bg-row--drop-target {
@@ -386,3 +396,29 @@
 /* A provider page's sign-in notice: the badge, then when the sign-in may end. */
 .settings-signin-notice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .settings-signin-notice__when { color: var(--muted); font-size: 13px; }
+
+/* Loading placeholders: the loaded rows' own boxes, softly pulsing, so text
+   appears in place and nothing below moves when it arrives. */
+.settings-skeleton {
+  background: color-mix(in srgb, var(--text) 9%, var(--surface));
+  animation: settings-skeleton-pulse 1.6s ease-in-out infinite;
+}
+/* A bar inside the real text element it stands in for, so the line keeps
+   that text's own height and the row does not change when the words arrive. */
+.settings-skeleton__text {
+  display: inline-block;
+  height: 10px;
+  vertical-align: middle;
+  border-radius: 5px;
+}
+.settings-bg-row--skeleton { cursor: default; }
+/* Announced, not shown: the placeholder rows themselves are hidden from assistive tech. */
+.settings-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.settings-meter--pending .settings-meter__track { animation: settings-skeleton-pulse 1.6s ease-in-out infinite; }
+@keyframes settings-skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-skeleton, .settings-meter--pending .settings-meter__track { animation: none; opacity: 0.7; }
+}
