@@ -115,8 +115,6 @@ import useCompactCommands from './hooks/useCompactCommands.js'
 import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
 import { chatCommandRejection, mobiusChatCommand } from './slashCommands.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
-import SideQuestionCard from './SideQuestionCard.jsx'
-import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
@@ -265,7 +263,6 @@ import {
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
-  combineRecoveryHistory,
   serverSnapshotBehindLocal,
   shouldFreezeStreamingReturn,
   startedMessagesFromResponse,
@@ -324,6 +321,9 @@ const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
 const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
 const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
 const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
+// Cards above the chat box that only a `/btw` question or a large upload opens.
+const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
+const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -6881,19 +6881,12 @@ export default function ChatView({
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, displayedMessages))
   }, [displayedMessages])
-  const projectedTimeline = usePeerTimeline(
+  const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     !hidden && transcriptPaintable,
     streamItems,
   )
-  // Settled pause history joins its resume notice only where the projected
-  // timeline draws nothing between them.
-  const peerTimeline = useMemo(() => {
-    const combined = combineRecoveryHistory(projectedTimeline.messages, projectedTimeline)
-    return combined === projectedTimeline.messages
-      ? projectedTimeline : { ...projectedTimeline, messages: combined }
-  }, [projectedTimeline])
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0
@@ -7761,18 +7754,26 @@ export default function ChatView({
           onStartOver={() => runCompactCommand('', null)}
           onStop={stopCompactCommand}
         />
-        <SideQuestionCard
-          sideQuestion={sideQuestions.sideQuestion}
-          onAdd={sideQuestions.add}
-          onClose={sideQuestions.close}
-          onRetry={sideQuestions.retry}
-        />
-        <SharedFolderUploadPrompt
-          pending={uploadGate.pending}
-          onUploadAnyway={uploadGate.uploadAnyway}
-          onCancel={uploadGate.cancel}
-          onShared={uploadGate.folderShared}
-        />
+        {sideQuestions.sideQuestion && (
+          <LazySurface label="side-question-card" onDismiss={sideQuestions.close}>
+            <SideQuestionCard
+              sideQuestion={sideQuestions.sideQuestion}
+              onAdd={sideQuestions.add}
+              onClose={sideQuestions.close}
+              onRetry={sideQuestions.retry}
+            />
+          </LazySurface>
+        )}
+        {uploadGate.pending && (
+          <LazySurface label="shared-folder-upload-prompt" onDismiss={uploadGate.cancel}>
+            <SharedFolderUploadPrompt
+              pending={uploadGate.pending}
+              onUploadAnyway={uploadGate.uploadAnyway}
+              onCancel={uploadGate.cancel}
+              onShared={uploadGate.folderShared}
+            />
+          </LazySurface>
+        )}
         {readOnly && (
           <section className="chat__waits" aria-label="Read-only chat">
             <div className="chat__wait-card chat__archived-card">

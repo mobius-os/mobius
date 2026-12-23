@@ -161,13 +161,13 @@ function GoalHistory({ msg, onInternalNav }) {
 
 // Whatever started this answer leads it and stays visible while it streams:
 // a recovery resume (projected from its run) or a wait that woke the chat.
-function AnswerCause({ msg, onInternalNav }) {
+function AnswerCause({ msg, chatId, onInternalNav }) {
   if (msg.role !== 'assistant') return null
   const waits = (msg.wait_summaries || []).filter(waitWokeItsAnswer)
   if (!msg.continuation_reason && !waits.length) return null
   return (
     <div className="chat__answer-cause">
-      {msg.continuation_reason && <ContinuationCard msg={msg} />}
+      {msg.continuation_reason && <ContinuationCard msg={msg} chatId={chatId} />}
       {waits.map(summary => <WaitHistoryCard key={summary.id} summary={summary} onInternalNav={onInternalNav} />)}
     </div>
   )
@@ -347,7 +347,7 @@ function MsgContentInner({
   }
 
   if (isContinuationMessage(msg)) {
-    return <ContinuationCard msg={msg} />
+    return <ContinuationCard msg={msg} chatId={chatId} />
   }
 
   if (isSideQuestionMessage(msg)) {
@@ -819,7 +819,7 @@ function MsgContentInner({
 
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
-        <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+        <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
@@ -872,7 +872,7 @@ function MsgContentInner({
 
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
-      <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+      <AnswerCause msg={msg} chatId={chatId} onInternalNav={onInternalNav} />
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
       {text ? (
         <div
