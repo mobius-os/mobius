@@ -5,7 +5,9 @@
 // shown as it arrives; "Show more results" reaches every match, a page the
 // server cut short to answer promptly continues by itself, and one that fails
 // can be asked for again. A project on an older Möbius, which has no such
-// search, has its text files read from here.
+// search, has its text files read from here. Where the project's file list fails
+// or is cut short, files in opened folders are still found, and it says so
+// whenever that leaves something out.
 import test, { after, afterEach, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient } from '@tanstack/react-query'
@@ -82,13 +84,13 @@ function fakeServer(text, { pageSize = 100, slowPages = 0 } = {}) {
   }
 }
 
-function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = fakeServer(text), fail = null, searchable = true, truncated = false } = {}) {
+function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = fakeServer(text), fail = null, searchable = true, truncated = false, index = { files, truncated, searchable }, folders = {}, list = async () => { throw new Error('the index is seeded') } } = {}) {
   const asked = []
   const cursors = []
   const read = []
   const source = {
     filesKey: path => ['projects', 'files', 'p', path],
-    files: async () => { throw new Error('the index is seeded') },
+    files: list,
     readFile: async path => {
       read.push(path)
       return new Response(JSON.stringify({ content: text[path] }), { headers: { 'content-type': 'application/json' } })
@@ -104,7 +106,8 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
     }),
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData([...source.filesKey(''), 'recursive'], { files, truncated, searchable })
+  if (index) client.setQueryData([...source.filesKey(''), 'recursive'], index)
+  for (const [path, entries] of Object.entries(folders)) client.setQueryData(source.filesKey(path), { entries })
   setShimQueryClient(client)
   const opened = []
   let closed = 0
@@ -117,6 +120,7 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
   const input = () => elements().find(element => element.type === 'input')
   const more = () => elements().find(element => element.props.className === 'project-quick-open__more')
   return {
+    client,
     source,
     opened,
     asked,
@@ -139,6 +143,9 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
       more().props.onClick()
       for (let turn = 0; turn < 10; turn += 1) await flush()
     },
+    texts: role => elements().filter(element => element.props.role === role).map(element => [element.props.children].flat(3).filter(child => typeof child === 'string').join('')),
+    button: label => elements().find(element => element.type === 'button' && element.props.children === label),
+    buttons: label => elements().filter(element => element.type === 'button' && element.props.children === label).length,
     alert: () => elements().find(element => element.props.role === 'alert')?.props.children,
   }
 }
@@ -334,4 +341,123 @@ test('results are shown only for the query and source they were found for', () =
   assert.deepEqual(quickOpenRows(FILES, 'gamma', searchFor(done, 'gamma', source)).map(row => [row.path, row.line]), [['notes.md', 3]])
   // Until the search answers, names come from the file index.
   assert.deepEqual(quickOpenRows(FILES, 'alpha', null).map(row => row.path), ['docs/alpha.md'])
+})
+
+// A project's file list as the server answers it, or a network that is down.
+const listing = body => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) })
+const settle = async () => { await new Promise(resolve => setTimeout(resolve, 20)); await runTimers() }
+
+test('when the file list fails, the finder says so and offers a retry, and the project is still searched whole', async () => {
+  let offline = true
+  const finder = openFinder({
+    index: null,
+    folders: { docs: [FILES[1]] },
+    list: async (path, options) => {
+      if (!options?.recursive) return listing({ entries: [FILES[0], { name: 'docs', path: 'docs', type: 'directory' }] })
+      if (offline) throw new Error('offline')
+      return listing({ entries: FILES, searchable: true })
+    },
+    text: { ...TEXT, 'far/away.md': 'gamma too' },
+  })
+  await settle()
+  assert.match(finder.texts('alert').join(), /^Couldn’t list the whole project\. Only files in the folders you have opened are shown/)
+  assert.deepEqual(finder.rows().sort(), ['docs/alpha.md', 'notes.md'])
+  // The project's Möbius searches every file itself, listed here or not.
+  finder.type('gamma')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['notes.md (text)', 'far/away.md (text)'])
+  assert.deepEqual(finder.texts('alert'), [])
+  finder.type('')
+  offline = false
+  finder.button('Try again').props.onClick()
+  await settle()
+  assert.deepEqual(finder.texts('alert'), [])
+})
+
+test('when the file list and the search both fail, files in opened folders are found by name, and one press tries both again', async () => {
+  let offline = true
+  const finder = openFinder({
+    index: null,
+    folders: { docs: [FILES[1]] },
+    list: async (path, options) => {
+      if (!options?.recursive) return listing({ entries: [FILES[0]] })
+      if (offline) throw new Error('offline')
+      return listing({ entries: FILES, searchable: true })
+    },
+    fail: () => (offline ? 'Offline.' : null),
+  })
+  await settle()
+  finder.type('alpha')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['docs/alpha.md'])
+  assert.equal(finder.searching(), false, 'nothing is still being searched')
+  assert.match(finder.texts('alert').join(' '), /^Couldn’t search inside files\. Offline\. Couldn’t list the whole project\. Only files in the folders you have opened are searched by name/)
+  finder.type('notes')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['notes.md'], 'the top level needs no folder opened')
+  finder.type('gamma')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  assert.equal(finder.buttons('Try again'), 1)
+  offline = false
+  finder.more().props.onClick()
+  await settle()
+  await runTimers()
+  assert.deepEqual(finder.texts('alert'), [])
+  assert.deepEqual(finder.rows(), ['notes.md (text)'])
+})
+
+test('on an older Möbius, a list cut short never reads as “No matches”, and finds a file in an opened folder beyond it', async () => {
+  const beyond = { name: 'zebra.md', path: 'late/zebra.md', type: 'file', size: 1 }
+  const finder = openFinder({ searchable: false, truncated: true, folders: { '': FILES, late: [beyond] } })
+  finder.type('zebra')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['late/zebra.md'])
+  finder.type('missing')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  assert.match(finder.texts('status').join(), /No matches so far\. This project has more files than one search covers/)
+  assert.equal(finder.hints().includes('No matches'), false)
+})
+
+test('a list cut short says nothing where the project searches itself: every file was searched', async () => {
+  const finder = openFinder({ truncated: true, folders: { '': FILES } })
+  finder.type('missing')
+  await runTimers()
+  assert.deepEqual(finder.hints(), ['No matches'])
+})
+
+test('on an older Möbius, a list that cannot be updated says so beside the matches it had, and a new one is searched', async () => {
+  let offline = true
+  const added = { name: 'new.md', path: 'new.md', type: 'file', size: 5 }
+  const finder = openFinder({
+    searchable: false,
+    text: { ...TEXT, 'new.md': 'missing no more' },
+    list: async () => { if (offline) throw new Error('offline'); return listing({ entries: [...FILES, added] }) },
+  })
+  await finder.client.refetchQueries({ queryKey: [...finder.source.filesKey(''), 'recursive'] })
+  await settle()
+  finder.type('alpha')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['docs/alpha.md'])
+  assert.match(finder.texts('alert').join(), /^Couldn’t update the list of files/)
+  finder.type('missing')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  assert.match(finder.texts('alert').join(), /^No matches so far\. Couldn’t update/)
+  offline = false
+  finder.button('Try again').props.onClick()
+  await settle()
+  assert.deepEqual(finder.texts('alert'), [])
+  assert.deepEqual(finder.rows(), ['new.md (text)'])
+})
+
+test('a folder that finishes loading while the finder is open is searched without reopening it', async () => {
+  const finder = openFinder({ searchable: false, truncated: true, folders: { '': FILES } })
+  finder.type('zebra')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  finder.client.setQueryData(finder.source.filesKey('late'), { entries: [{ name: 'zebra.md', path: 'late/zebra.md', type: 'file', size: 1 }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(finder.rows(), ['late/zebra.md'])
 })

@@ -1380,6 +1380,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {
@@ -1839,9 +1840,6 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
     emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
-    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
-      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
-    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -2082,6 +2080,7 @@ export const api = {
     check: () => apiFetch('/platform/check', { method: 'POST' }),
     // Read-only preview of the incoming update, shown for review before Apply.
     updatePreview: ({ intent = 'update' } = {}) => apiFetch(`/platform/update-preview?intent=${encodeURIComponent(intent)}`),
+    updateFileDiff: ({ base, target, path }) => apiFetch(`/platform/update-preview/file-diff?${new URLSearchParams({ base, target, path })}`),
     updateProgress: () => apiFetch('/platform/update-progress'),
     apply: (plan) => apiFetch('/platform/apply', {
       method: 'POST',
@@ -2117,6 +2116,16 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
+    // Save the local changes summarised as head/comparison/tree, then run the
+    // official version they were made on; and the saved sets that keeps.
+    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
+      method: 'POST',
+      body: JSON.stringify({ head, comparison, tree }),
+    }),
+    savedChanges: () => apiFetch('/platform/version/saved'),
+    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
+    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
+    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

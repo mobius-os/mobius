@@ -1,0 +1,27 @@
+// The New project window over an in-page fake backend
+// (projectCreateMenuMounted.test.js). Two installed apps both offer a type
+// called Website. `window.refuseImport` settles a GitHub import. Content invented.
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import ProjectCreateMenu from '../../components/Projects/ProjectCreateMenu.jsx'
+import '../../index.css'
+
+const TEMPLATES = [
+  { key: 'blank', name: 'Blank project', description: 'Start with an empty folder.' },
+  { key: 'app:1:site', name: 'Website', description: 'A page you can publish.', source_app_id: 1, source_app_name: 'Web Studio' },
+  { key: 'app:2:site', name: 'Website', description: 'A shop with a cart.', source_app_id: 2, source_app_name: 'Shopkeeper' },
+]
+window.fetch = async () => new Response(JSON.stringify({ management: 'linked', artifacts: [], apps: [], link: 'https://mobius.test/join/abc' }), { headers: { 'Content-Type': 'application/json' } })
+
+createRoot(document.getElementById('root')).render(
+  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <ProjectCreateMenu
+      templates={TEMPLATES}
+      onCreate={async () => ({ id: 'p', name: 'Garden' })}
+      onImportGithub={() => new Promise((_, reject) => { window.refuseImport = () => reject(Error('GitHub refused.')) })}
+      onImportFiles={async () => {}}
+      onImportSource={async () => {}}
+    />
+  </QueryClientProvider>,
+)
