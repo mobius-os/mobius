@@ -611,6 +611,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					const queued = {
 						...op,
 						...combined == null ? {} : { conflictContext: combined },
+						...existing.some((prior) => prior.method === "DELETE" || prior.replacesDelete) ? { replacesDelete: true } : {},
 						appId,
 						appInstanceId,
 						ts: Date.now()
@@ -814,7 +815,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
-		if (!serverVersion || expectedVer == null) return Promise.resolve(false);
+		if (serverVersion === void 0 || expectedVer == null) return Promise.resolve(false);
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const get = store.get(cacheKey(path));
@@ -830,7 +831,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheDelete(path, kind = null, ver = nextVer()) {
+	function cacheDelete(path, kind, ver, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store) => {
 			store.put({
 				key: cacheKey(path),
@@ -842,6 +843,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				contentType: null,
 				present: false,
 				ver,
+				serverVersion: serverVersion || null,
 				ts: Date.now()
 			});
 		});
@@ -852,7 +854,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			else store.delete(cacheKey(path));
 		});
 	}
-	function cacheCompareSet(path, expectedVer, fresh, kind, contentType) {
+	function cacheCompareSet(path, expectedVer, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -869,6 +871,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -876,7 +879,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheRepairLegacy(path, fresh, kind, contentType) {
+	function cacheRepairLegacy(path, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -893,6 +896,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -1000,13 +1004,25 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		].includes(res.status) && !err.conflict;
 		throw err;
 	}
+	async function sendQueued(op) {
+		try {
+			return await send(op);
+		} catch (e) {
+			if (!e.conflict || !op.replacesDelete || !op.ifMatch) throw e;
+			return send({
+				...op,
+				ifMatch: null,
+				ifNoneMatch: true
+			});
+		}
+	}
 	async function drainInner() {
 		if (!onlineNow()) return;
 		const ops = await listOps();
 		for (const op of ops) try {
-			const sent = await send(op);
+			const sent = await sendQueued(op);
 			await recordWriteOutcome(outcomeFromOp(op, "confirmed", { version: sent && sent.version }));
-			await cacheConfirmVersion(op.path, op.ver, sent && sent.version);
+			await cacheConfirmVersion(op.path, op.ver, op.method === "DELETE" ? null : sent.version);
 			await deleteOp(op.seq);
 		} catch (e) {
 			if (e && e.conflict) {
@@ -1015,9 +1031,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchConflict(conflict);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
-					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1031,14 +1047,14 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchDeadLetter(rejected);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
 					if (op.ver != null) {
-						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct)) {
+						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version)) {
 							await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 							notify(op.path, fresh);
 						}
-					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1423,7 +1439,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const version = canonicalStorageVersion(res.headers && typeof res.headers.get === "function" ? res.headers.get("ETag") || res.headers.get("etag") || void 0 : void 0);
 		if (res.status === 404) return {
 			value: null,
-			version: void 0
+			version: null
 		};
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		let value;
@@ -1467,9 +1483,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
-			const data = await fetchValue(path, kind);
+			const { value: data, version } = await fetchValueWithVersion(path, kind, true);
 			const ct = kind === "blob" ? data instanceof Blob ? data.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, data, kind, ct);
+			await cachePut(path, data, kind, ct, nextVer(), version);
 			return finalizeRead(await effectiveValue(path, data), kind, ct, path);
 		} catch (e) {}
 		return finalizeRead(await effectiveValue(path, null), kind, null, path);
@@ -1571,7 +1587,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
-		await cacheDelete(path, kind, ver);
+		await cacheDelete(path, kind, ver, prev?.serverVersion);
 		let queued;
 		try {
 			queued = await enqueue({
