@@ -134,7 +134,7 @@ const missingLabel = service => (!service.detail ? 'Not set up'
 const WAIT_POLL_MS = 3000
 const WAIT_LIMIT_MS = 5 * 60_000
 
-export default function GoogleConnection({ active = true, expanded, onToggle, onExpand, onOpenKey, focusRef, attention = false }) {
+export default function GoogleConnection({ active = true, expanded, onToggle, onExpand, onOpenKey, onStartChat, focusRef, attention = false }) {
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: GOOGLE_STATUS_KEY, queryFn: fetchGoogleConnection, enabled: active, staleTime: 10_000 })
   const status = query.data
@@ -307,7 +307,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
           <button type="button" className="settings__btn settings__btn--sm settings__btn--danger" disabled={busy} onClick={() => setConfirmDisconnect(true)}>Disconnect…</button>
         </div>
         {note}
-        {status.services.some(service => service.key === 'gmail' && service.connected) ? <GoogleEmailStyle active={active} /> : null}
+        {status.services.some(service => service.key === 'gmail' && service.connected) ? <GoogleEmailStyle active={active} onStartChat={onStartChat} /> : null}
       </div>
     )
   }

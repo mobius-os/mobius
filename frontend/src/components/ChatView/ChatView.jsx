@@ -116,8 +116,6 @@ import useCompactCommands from './hooks/useCompactCommands.js'
 import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
 import { chatCommandRejection, mobiusChatCommand } from './slashCommands.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
-import SideQuestionCard from './SideQuestionCard.jsx'
-import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
@@ -325,6 +323,9 @@ const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
 const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
 const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
 const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
+// Cards above the chat box that only a `/btw` question or a large upload opens.
+const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
+const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -2959,6 +2960,20 @@ export default function ChatView({
       ? activationLatestCacheState
       : activationCacheEntryState
     remapAnchorMatch(activationAnchorMatch)
+    // The entry gate below opens on this cache, so the view must show this
+    // cache. A fresh mount was seeded from it; a retained copy returning from
+    // hidden (Standard after a Builder switch) still holds its own older rows,
+    // and restoring against them dropped a just-sent message's saved place
+    // onto the old tail. Same list: no render.
+    if (activationShownCacheState !== 'missing' && Array.isArray(activationCache?.messages)) {
+      applyMessagesToView(
+        activationCache.messages,
+        Number.isInteger(activationCache.offset) ? activationCache.offset : 0,
+      )
+      // Whether newer rows are unloaded belongs to the same window: restore
+      // reads it (no latest-turn reservation while detached).
+      setHasUnloadedNewer(hasUnloadedNewerMessages(activationCache))
+    }
     chatIdStaleRef.current = false
     setLoadError(false)
     setLoading(activationShownCacheState === 'missing')
@@ -7769,18 +7784,26 @@ export default function ChatView({
           onStartOver={() => runCompactCommand('', null)}
           onStop={stopCompactCommand}
         />
-        <SideQuestionCard
-          sideQuestion={sideQuestions.sideQuestion}
-          onAdd={sideQuestions.add}
-          onClose={sideQuestions.close}
-          onRetry={sideQuestions.retry}
-        />
-        <SharedFolderUploadPrompt
-          pending={uploadGate.pending}
-          onUploadAnyway={uploadGate.uploadAnyway}
-          onCancel={uploadGate.cancel}
-          onShared={uploadGate.folderShared}
-        />
+        {sideQuestions.sideQuestion && (
+          <LazySurface label="side-question-card" onDismiss={sideQuestions.close}>
+            <SideQuestionCard
+              sideQuestion={sideQuestions.sideQuestion}
+              onAdd={sideQuestions.add}
+              onClose={sideQuestions.close}
+              onRetry={sideQuestions.retry}
+            />
+          </LazySurface>
+        )}
+        {uploadGate.pending && (
+          <LazySurface label="shared-folder-upload-prompt" onDismiss={uploadGate.cancel}>
+            <SharedFolderUploadPrompt
+              pending={uploadGate.pending}
+              onUploadAnyway={uploadGate.uploadAnyway}
+              onCancel={uploadGate.cancel}
+              onShared={uploadGate.folderShared}
+            />
+          </LazySurface>
+        )}
         {readOnly && (
           <section className="chat__waits" aria-label="Read-only chat">
             <div className="chat__wait-card chat__archived-card">

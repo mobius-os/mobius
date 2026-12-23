@@ -198,7 +198,9 @@ const CONTROL_TOOLS = new Map([
   ['list_agents', 'HelperList'],
   ['promote_goal', 'GoalControl'],
   ['update_goal', 'GoalControl'],
+  ['update_goal_tasks', 'GoalControl'],
   ['declare_wait', 'WaitControl'],
+  ['wait_for_decision', 'WaitControl'],
   ['cancel_wait', 'WaitControl'],
   ['owner_input', 'AskControl'],
   ['request_question', 'AskControl'],
@@ -249,6 +251,7 @@ export function controlToolName(name) {
 const CONTROL_CALLS = new Map([
   ['promote_goal', ['Starting a Goal:', 'Started a Goal:', 'objective']],
   ['declare_wait', ['Setting a wait:', 'Set a wait:', 'description']],
+  ['wait_for_decision', ['Setting a wait on another chat’s decision', 'Set a wait on another chat’s decision']],
   ['cancel_wait', ['Cancelling a wait', 'Cancelled a wait']],
   ['request_question', ['Asking you', 'Asked you']],
   ['request_approval', ['Asking for approval:', 'Asked for approval:', 'question']],
@@ -281,6 +284,37 @@ function controlInputValue(input, key) {
   } catch { /* A provider's plain-text summary is not JSON. */ }
   const match = input.match(new RegExp(`(?:^|, )${key}=([\\s\\S]*?)(?=, [a-z_]+=|$)`))
   return match ? match[1].trim() : undefined
+}
+
+// `app_tool` runs an installed app's tool for a model that is not offered it
+// directly; its row reads as the app's tool, not as the way it was reached.
+function unwrapAppTool(tool) {
+  if (bareControlName(tool?.tool) !== 'app_tool') return tool
+  const name = controlInputValue(tool.input, 'tool')
+  if (typeof name !== 'string' || !name) return tool
+  const args = controlInputValue(tool.input, 'arguments')
+  return {
+    ...tool,
+    tool: `${CONTROL_PREFIXES[0]}${name}`,
+    input: args && typeof args === 'object' ? JSON.stringify(args) : args,
+  }
+}
+
+// Tools merged in contract revision 2 keep the wording of the tool each form
+// replaced, so a new call and a saved historical one read the same.
+function controlForm(tool) {
+  const bare = bareControlName(tool?.tool)
+  const has = key => {
+    const value = controlInputValue(tool?.input, key)
+    return value != null && value !== '' && value !== false && value !== 'false'
+  }
+  let legacy = null
+  if (bare === 'list_agents' && has('peers')) legacy = 'list_agent_peers'
+  else if (bare === 'declare_wait' && has('decision')) legacy = 'wait_for_decision'
+  else if (bare === 'declare_wait' && has('cancel')) legacy = 'cancel_wait'
+  else if (bare === 'read_more' && has('message_id')) legacy = 'read_agent_message'
+  else if (bare === 'read_more' && has('work_key')) legacy = 'read_work_claim'
+  return legacy ? { ...tool, tool: `${CONTROL_PREFIXES[0]}${legacy}` } : tool
 }
 
 // A refused call can arrive as a successful transport with a nested error.
@@ -422,12 +456,13 @@ function appToolCallLabel(bare, input) {
 }
 
 // The expanded row's title for a Möbius control call, or null for any other tool.
-function controlCallLabel(tool) {
+function controlCallLabel(block) {
+  const tool = controlForm(unwrapAppTool(block))
   const bare = bareControlName(tool?.tool)
   if (!bare) return null
   const running = tool?.status === 'running'
   const input = tool?.input
-  if (bare === 'update_goal') return goalCallLabel(tool)
+  if (bare === 'update_goal' || bare === 'update_goal_tasks') return goalCallLabel(tool)
   const call = CONTROL_CALLS.get(bare)
   if (call) {
     let detail = summaryValue(input, call[2])
@@ -574,7 +609,7 @@ export function effectiveToolName(tool) {
   // toolBlockFailed); a failed generation must not read "Generated".
   if (name === 'ImageGen' && Number.isInteger(tool?.output_exit_code)
       && tool.output_exit_code !== 0) return 'ImageGenFailed'
-  const control = controlToolName(name)
+  const control = controlToolName(controlForm(unwrapAppTool(tool))?.tool)
   if (control) return control
   if (name === 'Read') {
     // On the wire tool.input is the STRING summary the backend builds

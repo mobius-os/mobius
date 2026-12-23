@@ -1,7 +1,8 @@
 /* When the host-drawn Confirm may be pressed.
 
    A *showing* is one presentation of one exact confirmation: document
-   generation, action key and app list. It ends when any of those changes,
+   generation, action key, app list and, for a one-tap action, the label its
+   button shows. It ends when any of those changes,
    when the list disappears, and on every owner event (Confirm included) or
    release, so no earlier arming is ever reused.
 
@@ -23,7 +24,8 @@ export const CONFIRM_ARM_MS = 500
 
 export function confirmationIdentity(state) {
   const action = state?.actions.find(item => item.confirming && item.confirmation)
-  return action ? JSON.stringify([action.key, action.confirmation]) : null
+  // A one-tap button names its effect in its own label, so the label is part of what is confirmed.
+  return action ? JSON.stringify([action.key, action.confirmation, action.direct ? action.label : null]) : null
 }
 
 const seenFor = (view, showing) => Boolean(showing) && view?.showing === showing && view.visible === true
@@ -81,11 +83,13 @@ export default function useConfirmArming({ state, generation, supported, confirm
     if ((held ? null : confirmationIdentity(safe)) !== committed.current.identity) disarm()
   }, [disarm])
 
-  /** Whether a `confirm` for `key` may be sent now. */
-  const mayConfirm = useCallback(key => {
+  /** What a `confirm` for `key` would confirm now, exactly as shown, or null while it may not be sent. */
+  const armedConfirmation = useCallback(key => {
     const current = committed.current
-    return Boolean(current.showing) && armedRef.current === current.showing && current.action === key
+    if (!current.showing || armedRef.current !== current.showing || current.action !== key) return null
+    const [, confirmation, label] = JSON.parse(current.identity)
+    return { confirmation, ...(label === null ? {} : { label }) }
   }, [])
 
-  return { armed: ready && armed === showing, showing, disarm, noteReport, mayConfirm }
+  return { armed: ready && armed === showing, showing, disarm, noteReport, armedConfirmation }
 }

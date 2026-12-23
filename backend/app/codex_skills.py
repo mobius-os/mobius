@@ -1,12 +1,11 @@
 """Expose Möbius's shared skills through Codex's project-local skills dir.
 
-Claude gets first-class skill auto-loading via the SDK ``skills="all"`` option
-when the owner turns skills on. Codex has no such SDK switch, but its app-server
+Claude gets Möbius's skills as ``<available_skills>``. Codex's app-server
 auto-discovers skills from ``<cwd>/.codex/skills/<name>/SKILL.md`` and injects
 each skill's name + description into the model-visible prompt, loading the body
-only when the skill activates — the same on-demand shape Claude gets. Möbius runs
+only when the skill activates. Möbius runs
 Codex turns with ``cwd = data_dir``, so mirroring the shared skills into
-``<data_dir>/.codex/skills`` gives Codex the same skill parity, gated on the same
+``<data_dir>/.codex/skills`` gives Codex the same skills natively, gated on the
 ``skills_enabled`` flag.
 
 Every project-local entry is a disposable, complete copy. A legacy flat skill
