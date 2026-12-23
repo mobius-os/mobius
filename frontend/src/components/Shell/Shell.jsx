@@ -3243,6 +3243,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }, 1500)
     return () => clearTimeout(timer)
   }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -5760,6 +5763,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}
