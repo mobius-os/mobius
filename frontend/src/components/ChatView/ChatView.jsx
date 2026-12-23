@@ -135,6 +135,7 @@ import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalCo
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
 import QueuedMessages from './QueuedMessages.jsx'
+import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
 import MsgContent from './MsgContent.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
@@ -980,6 +981,8 @@ export default function ChatView({
   const canReadUsage = !embedded || Boolean(embedOperations?.includes('chat:usage'))
   const canCondense = !embedded || Boolean(embedOperations?.includes('chat:lifecycle'))
   const changesReturnFocusRef = useRef(null)
+  // The steered message that last left the queue tray.
+  const [traySteerCid, setTraySteerCid] = useState(null)
   const [visibleMessageMetaKey, setVisibleMessageMetaKey] = useState(null)
   const messageMetaTimerRef = useRef(null)
   // Build-milestone rail: phases accumulated from chat-scoped `build_phase`
@@ -1327,6 +1330,8 @@ export default function ChatView({
   onOwnerActivityRef.current = onOwnerActivity
   const onFirstMessageRef = useRef(onFirstMessage)
   onFirstMessageRef.current = onFirstMessage
+  // Accepted by the server, or kept on this device to be sent later: either way
+  // this is no longer an untouched new chat.
   const acknowledgeFirstMessageAccepted = useCallback(() => {
     if (hadMessagesRef.current) return false
     hadMessagesRef.current = true
@@ -4160,6 +4165,7 @@ export default function ChatView({
             if (inputValueRef.current === boxAtSubmit) setComposerInput('')
             forgetFiles(new Set(composerFileSnapshot.map(chip => chip.id)))
           }
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(cid)
           if (result.status === 'locally_settled') void fetchMessages({ force: true, authoritative: true })
           if (!stagesFiles) releaseComposerFilesAfterAccepted()
@@ -4312,6 +4318,7 @@ export default function ChatView({
         // protects the original POST race; it must be cleared once that POST
         // has failed so an authoritative hydrate can reconcile the cid.
         if (keepQueued) {
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(queuedMsg.cid)
           releaseComposerFilesAfterAccepted()
           clearComposerFailedAttempt()
@@ -4415,6 +4422,7 @@ export default function ChatView({
       if (result?.status === 'locally_queued' || result?.status === 'locally_settled') {
         // Readiness can change while a pending settings write settles. That
         // deferred receipt is not permission to keep an optimistic run alive.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(message => !(message.role === 'user' && cidOf(message) === cid && message.optimistic)))
         if (result.status === 'locally_queued') {
           pendingQueue.add({ ...userMsg, optimistic: false, queued: true, localOnly: true }, { inFlight: false })
@@ -4526,6 +4534,7 @@ export default function ChatView({
         // The optimistic transcript row becomes the durable-outbox tray row.
         // Keep its cid so the drain's confirmed server row reconciles rather
         // than rendering a second owner message.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(
           message => !(message?.role === 'user' && cidOf(message) === cid && message.optimistic),
         ))
@@ -5792,6 +5801,7 @@ export default function ChatView({
       // provider cut is deferred.
       landSentMessage(steerCid, { intent: explicitSteerIntent })
       pendingQueue.reserveForSteer(consumePendingCids)
+      setTraySteerCid(steerCid)
       const result = await streamSend(content, attachments, {
         forceSteer: true,
         consumePendingCids,
@@ -7056,6 +7066,12 @@ export default function ChatView({
   const reservedSteerMessage = combineOwnerMessagesForDisplay(
     pendingQueue.steerReservedMessages,
   )
+  // A reader who is not at the tail keeps their place when they steer, so the
+  // message's own row can be out of view, or scroll away while it waits.
+  const [steerNoteEl, steerNoteRef] = useNudgeTargetRef()
+  const steerNoteOffscreen = useOffscreenNudge(
+    scrollRef, reservedSteerMessage != null, steerNoteEl, footRef,
+  )
 
   // A DB refresh may commit the steer before its cut reaches this socket.
   // Keep the identity-owned active row in its transcript slot through that
@@ -7574,6 +7590,10 @@ export default function ChatView({
                   chatId={chatId}
                   messageKey={dataKey}
                 />
+                <SteerSendingNote
+                  noteRef={steerNoteRef}
+                  concealed={visibleMessageMetaKey === dataKey}
+                />
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
                   copyText={copyText}
@@ -7731,6 +7751,13 @@ export default function ChatView({
           error={connectionError}
           onRetry={retry}
         />
+        {reservedSteerMessage && steerNoteOffscreen && (
+          <SteerSendingRow
+            key={cidOf(reservedSteerMessage)}
+            message={reservedSteerMessage}
+            fromQueue={cidOf(reservedSteerMessage) === traySteerCid}
+          />
+        )}
         <QueuedMessages
             items={pendingQueue.visiblePendingMessages}
             onCancel={cid => {

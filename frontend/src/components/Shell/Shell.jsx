@@ -140,6 +140,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   resumedNewChatPresentation,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
@@ -4564,7 +4565,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
-    const openIntent = newChatIntentRef.current
+    const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
+      recoveredChatIds: recoveredChatIdsRef.current,
+      streamingChatIds: streamingChatIdsRef.current,
+    })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
     // Refocus it instead of manufacturing a second empty chat, unless an
