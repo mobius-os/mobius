@@ -185,10 +185,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     update.restart()
   }
 
-  // A parked restore of saved changes waits in the same resolver flow.
-  const restoring = conflict && !!platform?.restoring
   const primary = conflict
-    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : restoring ? 'Finish restore' : 'Finish update', act: resolveInPreview }
+    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
     : unfinished?.action === 'restart'
@@ -241,7 +239,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
               </button>
             )}
             {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
-              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>{restoring ? 'Cancel restore' : 'Cancel update'}</button>
+              <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
             )}
           </span>
         </div>

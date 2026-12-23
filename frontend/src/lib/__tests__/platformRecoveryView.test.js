@@ -192,18 +192,3 @@ test('the update row always names the code and container versions, matching or n
   assert.match(differ, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
   assert.match(differ, /Container <span class="platform-updates__version">[^<]* · ddddddd<\/span>/)
 })
-
-test('a restore of saved changes that stopped at a conflict can be finished or cancelled from the update row', () => {
-  const html = renderToStaticMarkup(createElement(PlatformUpdatesView, {
-    onOpenChat: () => {},
-    update: {
-      platform: { state: 'conflict', restoring: 'saved-20261218T103100000000Z-main-82ca9500',
-        unfinished_update: { stage: 'resolve', cancellable: true } },
-      cachedPlatform: null, rebuild: null, version: { sha: target }, phase: 'idle', busy: false, reconnecting: false,
-      error: '', errorCode: '', checkResult: '',
-    },
-  }))
-  assert.match(html, /role="status">Restoring your saved changes</)
-  assert.match(html, />Finish restore<\/button>/)
-  assert.match(html, />Cancel restore<\/button>/)
-})
