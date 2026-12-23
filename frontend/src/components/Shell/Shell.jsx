@@ -3243,6 +3243,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }, 1500)
     return () => clearTimeout(timer)
   }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -3890,6 +3893,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_wait_changed') {
       const changedChatId = ev.chat_id ?? ev.chatId
+      if (ev.source === 'owner_requests') void notificationQueries.approvals.invalidate(queryClient)
       if (changedChatId) {
         // Goal and Wait invalidations use the same always-live reconciliation owner.
         markChatRunReconcile(changedChatId)
@@ -4911,8 +4915,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,
@@ -5760,6 +5767,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}

@@ -130,6 +130,21 @@ test('a viewed agent-scratch image resolves only for the same chat', () => {
   assert.equal(scratchImageReference(path, ''), null)
   assert.equal(scratchImageReference('/data/agent-scratch-other/chat-123/a.png', 'chat-123'), null)
 })
+
+test('a path that climbs out of its folder never becomes a request address', () => {
+  for (const file of [
+    '../../../../api/apps/x.png', 'renders/../../x.png', '..', '.', './a.png', 'a//b.png', 'renders/',
+  ]) {
+    assert.equal(scratchImageReference(`/data/agent-scratch/chat-123/${file}`, 'chat-123'), null, file)
+    assert.equal(servedImageReference(`/data/agent-scratch/chat-123/${file}`, 'chat-123'), null, file)
+  }
+  for (const file of ['..', '.']) {
+    assert.equal(chatImageReference(`/data/chats/chat-123/media/${file}`), null, file)
+  }
+  // Dots inside a name are ordinary.
+  assert.equal(scratchImageReference('/data/agent-scratch/chat-123/a..b/..c.png', 'chat-123').filename, 'a..b/..c.png')
+})
+
 test('a base64 image result is an explicit fallback for non-chat paths', () => {
   const output = JSON.stringify({
     type: 'image',

@@ -57,6 +57,16 @@ function makeStore(initialFiles) {
   }
 }
 
+/** Test seam: forget every shared list, as a fresh page would. */
+export function forgetSharedFileStores() { sharedStores.clear() }
+
+/** Let a shared list go if nothing holds it any more, for an owner whose own
+ * lifetime ended outside a mount (its `isPendingSubmit` now says false). */
+export function releaseSharedFileStore(shareKey) {
+  const store = sharedStores.get(shareKey)
+  if (store) releaseIdleStore(store, shareKey)
+}
+
 function releaseIdleStore(store, shareKey) {
   // This also runs during effect cleanup, after an owner may have retired its
   // draft. `retainWhile` must only observe that draft, never resolve/create it.
@@ -70,9 +80,12 @@ function releaseIdleStore(store, shareKey) {
 export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded, isLocked, isPendingSubmit, deferUnavailable = false }) {
   const authority = getAuthSessionCacheKey()
   const authorityIsCurrent = useCallback(() => getAuthSessionCacheKey() === authority, [authority])
-  // The latest durable seed, used only when a store is (re)created.
+  // The latest durable seed, used only when a store is (re)created. A
+  // function is read at that moment, for an owner whose seed can be renewed
+  // between render and effect (a StrictMode remount recreating its record).
   const initialRef = useRef(initialFiles)
   initialRef.current = initialFiles
+  const seed = () => (typeof initialRef.current === 'function' ? initialRef.current() : initialRef.current)
   const privateRef = useRef(null)
   // Always resolve the backing store from its key, never a once-captured
   // object: a shared key maps to the one registry store (created on first use,
@@ -80,7 +93,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   // converges every copy on the same store rather than splitting or crossing.
   const resolveStore = useCallback(() => {
     if (shareKey == null) {
-      if (!privateRef.current) privateRef.current = makeStore(initialRef.current)
+      if (!privateRef.current) privateRef.current = makeStore(seed())
       return privateRef.current
     }
     // Leaving a keyless identity retires its private store; a later keyless
@@ -88,7 +101,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     privateRef.current = null
     let store = sharedStores.get(shareKey)
     if (!store) {
-      store = makeStore(initialRef.current)
+      store = makeStore(seed())
       sharedStores.set(shareKey, store)
     }
     return store
