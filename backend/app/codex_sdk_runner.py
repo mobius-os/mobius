@@ -2027,6 +2027,7 @@ async def _run_codex_sdk_turn(
       cost = codex_cost_usd(model, metrics)
       if cost is not None:
         result["cost_usd"] = cost
+        metrics["cost_estimate"] = "rate_card"
     return result
 
   def aborted_result() -> RunnerResult:
