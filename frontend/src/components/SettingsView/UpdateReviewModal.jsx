@@ -10,7 +10,7 @@ import { retiredLocalCopies, shortSha, summarizePreview } from '../../lib/platfo
 import { deploymentKindLabel, platformActivationLabel, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
-import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
+import { platformUpdateRepairReason, updateCanBeReviewedAgain } from '../../lib/platformUpdateRepair.js'
 import './UpdateReviewModal.css'
 
 const UPDATE_PHASE_LABELS = {
@@ -261,7 +261,7 @@ export default function UpdateReviewModal({
           : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={resultState === 'conflict' ? onResolve : requestClose} disabled={busy}>
             {resultState === 'conflict' ? (resolving ? 'Opening…' : 'Resolve in chat') : 'Done'}
-          </button> : (loadError || ['update_plan_stale', 'update_plan_invalid', 'activation_changed'].includes(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
+          </button> : (loadError || updateCanBeReviewedAgain(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
             : <button type="button" className="settings__btn settings__btn--sm" onClick={handleApply} disabled={busy || loading || !actionable || !hasPlan}>
               {busy ? 'Updating…' : rebuildUpdate ? 'Update now' : 'Apply update'}
             </button>}

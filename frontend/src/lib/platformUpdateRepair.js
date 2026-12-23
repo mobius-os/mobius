@@ -3,12 +3,16 @@ import { redactDiagnosticText } from './diagnosticRedaction.js'
 import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
-// Refusals whose message is a fixed sentence saying what to do, shown as is.
-const SAYS_ITS_OWN_FIX = new Set(['platform_source_off_main', 'platform_source_locked'])
-
+// Refusals the owner can clear by trying again: Git's lock usually goes away by
+// itself, and its message says what to ask an agent for when it does not.
 const REVIEW_AGAIN = new Set([
-  'update_plan_stale', 'update_plan_invalid', 'activation_changed',
+  'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'platform_source_locked',
 ])
+
+/** Whether a refused update needs a fresh review, not an agent. */
+export function updateCanBeReviewedAgain(errorCode) {
+  return REVIEW_AGAIN.has(errorCode)
+}
 
 function repairTarget({ preview, platform }) {
   return preview?.target_sha || platform?.unfinished_update?.target_sha
@@ -16,7 +20,7 @@ function repairTarget({ preview, platform }) {
 }
 
 export function platformUpdateRepairReason({ preview, platform, rebuild, error = '', errorCode = '' } = {}) {
-  if (REVIEW_AGAIN.has(errorCode)) return null
+  if (updateCanBeReviewedAgain(errorCode)) return null
   if (rebuild?.state === 'needs_recovery') {
     return 'The previous replacement still needs recovery before another update can start.'
   }
@@ -37,8 +41,9 @@ export function platformUpdateRepairReason({ preview, platform, rebuild, error =
     && ['failed', 'rolled_back'].includes(rebuild.state)) {
     return 'The last attempt to finish this update needs attention.'
   }
-  // Other refusals can carry raw startup output, so they keep the generic line.
-  if (SAYS_ITS_OWN_FIX.has(errorCode) && error) return error
+  // A restart refused for the branch says what to do in a fixed sentence;
+  // other refusals can carry raw startup output, so they keep the generic line.
+  if (errorCode === 'platform_source_off_main' && error) return error
   if (error || platform?.state === 'rolled_back') {
     return 'The update needs attention before you try again.'
   }
