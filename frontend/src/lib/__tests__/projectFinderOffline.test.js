@@ -12,6 +12,7 @@ const hooks = shimHooksFor({
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
+  '/components/Projects/ProjectPdfPreview.jsx': {},
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx?hooks')
@@ -41,6 +42,8 @@ const revisionOf = async text => Array.from(
 // after it landed ('lost') or before it arrived ('unreachable', 'host').
 // While away, nothing else is answered either. `log`: the changes made there; `pruned`: how many of them it has dropped.
 let server
+// An app's source keeps no log of changes and no versions handed to it.
+const appSource = () => ({ ...fileSource(), changes: undefined, keepVersion: undefined, liveSync: false })
 function fileSource() {
   const own = server
   return {
@@ -95,8 +98,8 @@ async function until(reached, ms = 3000) {
 }
 const textOf = node => [node?.props?.children].flat(9).map(child => (typeof child === 'string' ? child : child?.props ? textOf(child) : '')).join('')
 
-async function typeWhileAway(away, typed) {
-  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: fileSource(), file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
+async function typeWhileAway(away, typed, { source = fileSource(), promise = /saves by itself when the connection is back/ } = {}) {
+  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
   const view = renderHook(next => ProjectFinder(next), props)
   const all = () => elementsOf(view.result.current)
   const finder = {
@@ -111,7 +114,7 @@ async function typeWhileAway(away, typed) {
     },
     status: () => textOf(all().find(element => element.props.className === 'project-source-editor__state')),
     warning: () => textOf(all().find(element => element.props.className === 'projects-error' && element.props.role === 'alert')),
-    button: label => all().find(element => element.type === 'button' && textOf(element).trim() === label),
+    button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && textOf(element).trim() === label),
   }
   try {
     await finder.edit()
@@ -119,7 +122,7 @@ async function typeWhileAway(away, typed) {
     finder.type(typed)
     assert.ok(await until(() => waiting().length === 1), 'it waits to try again')
     assert.equal(finder.status(), 'Not saved')
-    assert.match(finder.warning(), /saves by itself when the connection is back/)
+    assert.match(finder.warning(), promise)
     return finder
   } catch (cause) {
     view.unmount()
@@ -232,6 +235,54 @@ test('nothing saves a file that waits for a choice: not Done, not another tab, n
     assert.equal(finder.text(), 'theirs\n')
     finder.type('theirs, and mine\n')
     assert.ok(await until(() => server.files['notes.txt'] === 'theirs, and mine\n'), 'typing saves again')
+  } finally { finder.view.unmount() }
+})
+
+test('a name another file took over is a choice, and only a copy or the latest is offered', async () => {
+  const finder = await typeWhileAway('unreachable', 'mine\n')
+  try {
+    server.files['old.txt'] = 'one\n'
+    server.log.push({ kind: 'path_moved', prior_path: 'notes.txt', path: 'old.txt', txn_id: 'theirs' }, { path: 'notes.txt', txn_id: 'theirs' })
+    server.away = null
+    retryNow()
+    assert.ok(await until(() => finder.button('Keep as a new file')))
+    assert.ok(finder.button('Load latest'))
+    assert.equal(finder.button('Save mine'), undefined)
+    await quiet()
+    assert.equal(finder.text(), 'mine\n')
+    assert.deepEqual(server.files, { 'notes.txt': 'one\n', 'old.txt': 'one\n' })
+  } finally { finder.view.unmount() }
+})
+
+test('an app’s source says it will ask, and Save mine saves over exactly the version shown', async () => {
+  const finder = await typeWhileAway('unreachable', 'mine\n', { source: appSource(), promise: /checks whether it was saved and asks you/ })
+  try {
+    server.away = null
+    retryNow()
+    assert.ok(await until(() => finder.button('Save mine')))
+    await quiet()
+    assert.equal(server.files['notes.txt'], 'one\n', 'nothing is saved before the choice')
+    // Someone saves between the card and the press: that is asked about too.
+    server.files['notes.txt'] = 'theirs\n'
+    finder.button('Save mine').props.onClick()
+    assert.ok(await until(() => finder.button('Load latest')), 'the newer edit is not saved over')
+    await quiet()
+    assert.equal(server.files['notes.txt'], 'theirs\n')
+    assert.equal(finder.text(), 'mine\n')
+  } finally { finder.view.unmount() }
+})
+
+test('Save mine ends the choice, and typing saves by itself again', async () => {
+  const finder = await typeWhileAway('unreachable', 'mine\n', { source: appSource(), promise: /asks you/ })
+  try {
+    server.away = null
+    retryNow()
+    assert.ok(await until(() => finder.button('Save mine')))
+    finder.button('Save mine').props.onClick()
+    assert.ok(await until(() => server.files['notes.txt'] === 'mine\n' && finder.status() === 'Saved'))
+    assert.equal(finder.button('Load latest'), undefined)
+    finder.type('mine, longer\n')
+    assert.ok(await until(() => server.files['notes.txt'] === 'mine, longer\n'))
   } finally { finder.view.unmount() }
 })
 

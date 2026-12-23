@@ -343,7 +343,66 @@ test('a save is found many changes back, and at the name its file has now', asyn
   assert.ok(moved.unanswered)
 })
 
-test('a rename from before the save is of another file: typing stays where it was saved', async () => {
+test('typing never goes into another file that took over the name', async () => {
+  const other = { txn_id: 'someone-else' }
+  // What became of the file typed in, and of its name, while no answer came.
+  // The other file holds the same text, so its revision says nothing.
+  const takeovers = {
+    renamed: server => {
+      server.files['b.txt'] = server.files['a.txt']
+      server.record({ kind: 'path_moved', prior_path: 'a.txt', path: 'b.txt', ...other })
+    },
+    deleted: server => server.record({ kind: 'path_deleted', path: 'a.txt', ...other }),
+  }
+  const lose = async (happened, lands, text = 'one\n') => {
+    const server = fakeServer('a.txt', 'one\n')
+    const again = await loseSave(server, 'one\n', 'mine\n', lands)
+    takeovers[happened](server)
+    server.files['a.txt'] = text
+    server.record({ path: 'a.txt', ...other })
+    return [server, () => again('mine\n').then(() => null, error => error)]
+  }
+  for (const [happened, lands] of [['renamed', false], ['deleted', false], ['deleted', true]]) {
+    const [server, retry] = await lose(happened, lands)
+    assert.deepEqual((await retry())?.choice, { content: 'one\n', revision: revisionOf('one\n'), replaced: true }, `${happened}, ${lands}`)
+    assert.equal(server.files['a.txt'], 'one\n', 'the other file is as it was')
+    assert.equal(server.writes.length, Number(lands), 'nothing is sent again')
+    delete server.files['a.txt']
+    assert.deepEqual((await retry())?.choice, { deleted: true })
+  }
+  // The save's own change says which file it landed in: that one is followed.
+  const [, retry] = await lose('renamed', true)
+  assert.equal((await retry())?.movedTo, 'b.txt')
+})
+
+test('a file ends with the folder it was deleted in, and another folder can take its name', async () => {
+  const typing = async lands => {
+    const server = fakeServer('docs/a.txt', 'one\n')
+    loseNext(server, { lands })
+    const from = { path: 'docs/a.txt', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null, since: 0, text: 'mine\n' }
+    const { unanswered } = await saveTypedText(server.source, from).then(() => null, error => error)
+    return [server, () => saveTypedText(server.source, { ...from, unanswered }).then(() => null, error => error)]
+  }
+  for (const lands of [true, false]) {
+    const [server, retry] = await typing(lands)
+    server.record({ kind: 'path_deleted', path: 'docs' })
+    server.files['new/a.txt'] = 'one\n'
+    server.record({ path: 'new/a.txt' })
+    server.record({ kind: 'path_moved', prior_path: 'new', path: 'docs' })
+    server.files['docs/a.txt'] = 'one\n'
+    assert.equal((await retry())?.choice?.replaced, true)
+    assert.equal(server.files['docs/a.txt'], 'one\n')
+    assert.equal(server.writes.length, Number(lands))
+  }
+  // Its folder renamed and back again: still the same file.
+  const [server, retry] = await typing(false)
+  server.record({ kind: 'path_moved', prior_path: 'docs', path: 'old' })
+  server.record({ kind: 'path_moved', prior_path: 'old', path: 'docs' })
+  assert.equal(await retry(), null)
+  assert.equal(server.files['docs/a.txt'], 'mine\n')
+})
+
+test('a rename from before the save is of another file: the save stays where it landed', async () => {
   // a.txt was renamed and a new a.txt made before this page heard of either.
   const reused = async (lands, { pruned = false } = {}) => {
     const server = fakeServer('a.txt', 'one\n')
@@ -357,21 +416,21 @@ test('a rename from before the save is of another file: typing stays where it wa
     if (pruned) server.log.pruned = 1
     return [server, text => saveTypedText(server.source, { ...from, text, unanswered })]
   }
-  for (const lands of [true, false]) {
-    const [server, again] = await reused(lands)
-    assert.equal((await again('mine, longer\n')).saved, 'mine, longer\n')
-    assert.deepEqual(server.files, { 'a.txt': 'mine, longer\n', 'b.txt': 'the first file\n' })
-  }
+  const [server, again] = await reused(true)
+  assert.equal((await again('mine, longer\n')).saved, 'mine, longer\n')
+  assert.deepEqual(server.files, { 'a.txt': 'mine, longer\n', 'b.txt': 'the first file\n' })
   // Found, although the log starts after the page last heard of it.
   const [landed, on] = await reused(true, { pruned: true })
   landed.record({ kind: 'path_moved', prior_path: 'a.txt', path: 'c.txt', txn_id: 'someone-else' })
   const moved = await on('mine\n').then(() => null, error => error)
   assert.equal(moved?.movedTo, 'c.txt', 'a rename after the save is followed')
-  // Nothing to go by: the file with this name is a choice, never a guess.
-  const [lost, retry] = await reused(false, { pruned: true })
-  const cause = await retry('mine\n').then(() => null, error => error)
-  assert.equal(cause?.choice?.unsure, true)
-  assert.equal(lost.files['b.txt'], 'the first file\n')
+  // It never landed: which file the typing started in is a choice, never a guess.
+  for (const pruned of [false, true]) {
+    const [lost, retry] = await reused(false, { pruned })
+    const cause = await retry('mine\n').then(() => null, error => error)
+    assert.equal(pruned ? cause?.choice?.unsure : cause?.choice?.replaced, true)
+    assert.deepEqual(lost.files, { 'a.txt': 'one\n', 'b.txt': 'the first file\n' })
+  }
 })
 
 test('a connection lost while settling keeps the save to settle; a refusal says its own reason', async () => {

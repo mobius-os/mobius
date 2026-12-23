@@ -814,7 +814,7 @@ export default function ProjectFinder({
       // Still waiting for a choice: between the typing and the file as it is now.
       const choice = choicesRef.current[selectedAtStart]
       if (choice && (!force || typedSince())) {
-        askChoice(selectedAtStart, { content: data.content, revision: nextRevision, unsure: choice.unsure })
+        askChoice(selectedAtStart, { content: data.content, revision: nextRevision, unsure: choice.unsure, replaced: choice.replaced })
         return
       }
       if (!force && nextRevision === liveFileRef.current?.revision) return
@@ -1225,6 +1225,14 @@ export default function ProjectFinder({
     } finally { setBusy(false) }
   }
 
+  // Only for a save nothing can settle: the person has seen that the file
+  // holds other text, and saves theirs over exactly that version.
+  function saveMine() {
+    setBaseline(remoteChange.content)
+    setRevision(remoteChange.revision)
+    choiceMade(selected)
+  }
+
   function setCsvRows(rows) {
     setContent(serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') }))
   }
@@ -1596,23 +1604,30 @@ export default function ProjectFinder({
                   {shownNotSaved.message} {shownNotSaved.held
                     ? 'What was typed here together is kept and saved once it can be. Anything you type now stays here and is saved as your own after that.'
                     : shownNotSaved.offline
-                      ? 'Your text is still here and saves by itself when the connection is back. Keep this page open until it says Saved.'
+                      ? source.changes
+                        ? 'Your text is still here and saves by itself when the connection is back. Keep this page open until it says Saved.'
+                        : 'Your text is still here. When the connection is back, this checks whether it was saved and asks you if it wasn’t. Keep this page open until it says Saved.'
                       : 'Your text is still here: keep typing or press Done to try again.'}
                 </p>
               )}
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
                   <div>
-                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : remoteChange.unsure ? 'Your last save may not have arrived' : 'This file changed elsewhere'}</strong>
+                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : remoteChange.replaced ? 'Another file may have this name now' : remoteChange.unsure ? 'Your last save may not have arrived' : 'This file changed elsewhere'}</strong>
                     <span>{remoteChange.deleted
                       ? 'Your text is still here. Keep it as a new file, or close it.'
                       : remoteChange.notText
                         ? 'It is no longer a text file, so your text was not saved over it. Keep it as a new file, or load the latest version.'
-                        : remoteChange.unsure
-                          ? 'Your last save got no answer, and the file now holds different text, so nothing was saved over it. Keep yours as a new file, or load the latest version.'
-                          : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
+                        : remoteChange.replaced
+                          ? 'The file you were typing in was renamed or removed, so nothing was saved over the one that is here now. Keep your text as a new file, or load the latest version.'
+                          : remoteChange.unsure
+                            ? 'Your last save got no answer, and the file holds different text. Save yours over it, keep it as a new file, or load the latest version.'
+                            : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
+                    {remoteChange.unsure && !remoteChange.replaced && (
+                      <button type="button" disabled={busy || saving} onClick={saveMine}>Save mine</button>
+                    )}
                     <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
                       Keep as a new file
                     </button>

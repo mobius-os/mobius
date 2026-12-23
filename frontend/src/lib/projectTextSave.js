@@ -11,12 +11,13 @@
 // a name of its own (`saveId`), kept on the change it makes, so the next one
 // first looks for that name in the project's changes since (`savedBefore`).
 // Found, typing goes on from what the file holds now; not there, the same
-// save is sent again. Where the changes cannot say (that stretch of the log
+// save is sent again, unless another file has taken this name meanwhile.
+// Where the changes cannot say (that stretch of the log
 // is gone), only the person typing can: the file's text alone cannot tell a
 // save that never landed from one somebody has undone since.
 
 import { jsonOrThrow } from '../api/client.js'
-import { movedPath } from './projectFinderNav.js'
+import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 import { mergeText } from './textMerge.js'
 
 const ATTEMPTS = 5
@@ -55,7 +56,8 @@ export function takeInNewerText(source, { text, base }, theirs) {
 
 /** Only the person typing can go on: `choice` is what the editor's card
  * needs, `{ deleted }`, `{ notText }`, or the file's newer `{ content,
- * revision }` (`unsure`: whether the last save landed is not known). */
+ * revision }` (`unsure`: whether the last save landed is not known;
+ * `replaced`: another file may have this name now). */
 function needsChoice(choice) {
   const error = new Error(choice.deleted ? 'This file was removed elsewhere.' : 'This file changed elsewhere.')
   error.code = choice.deleted ? 'file_removed' : 'file_changed'
@@ -111,35 +113,42 @@ async function readText(source, path) {
 }
 
 /**
- * What the project's changes since `save` was first sent say about it:
- * { landed: true | false | null (they cannot say), at: where the file it
- * landed in is now }. A host that does not recognize a save sent again still
- * names every save in its changes. Only moves after the save count: one before
- * it can be of another file that had this name. A save that never landed is
- * told of a move when it is sent, by the revision it replaces.
+ * What the project's changes since `save` was first sent say about it.
+ * Two answers, neither of which gives the other:
+ * `landed`: true, false, or null (they cannot say). A host that does not
+ *   recognize a save sent again still names every save in its changes.
+ * `at`: where the file the typing is in is now; null once it was deleted, or
+ *   when the changes cannot tell which file that is. The save's own change
+ *   says which file it landed in. One that never landed has only the name its
+ *   file was opened under: if that file moved away or was deleted and another
+ *   took the name, the typing may have started in either.
  */
 async function savedBefore(source, save) {
-  if (!source.changes || save.since == null) return { landed: null }
-  let at = null
-  let after = save.since
+  if (!source.changes || save.since == null) return { landed: null, at: save.path }
   let landed = null
+  let at = save.path
+  let reused = false
+  let after = save.since
   for (let page = null; !page || page.truncated;) {
     const next = await jsonOrThrow(await source.changes(after), 'Project refresh failed:')
     const rows = next.changes || []
     // Only the first page can start after a stretch the log no longer keeps
     // (`truncated`, which also says there is more to read).
     if (!page && !next.truncated) landed = false
-    for (const row of rows) {
-      if (row.txn_id === save.id) {
+    for (const { txn_id: name, kind, path, prior_path: prior } of rows) {
+      if (name === save.id) {
         landed = true
-        at = row.path
-      } else if (at && row.kind === 'path_moved' && row.prior_path && row.path) at = movedPath(at, row.prior_path, row.path)
+        at = path
+      } else if (!path) continue
+      else if (at && kind === 'path_deleted' && isAtOrUnder(at, path)) at = null
+      else if (at && kind === 'path_moved' && prior && isAtOrUnder(at, prior)) at = movedPath(at, prior, path)
+      else if (at !== save.path && (path === save.path || (kind === 'path_moved' && isAtOrUnder(save.path, path)))) reused = true
     }
     if (!rows.length || !(next.cursor > after)) break
     after = next.cursor
     page = next
   }
-  return { landed, at }
+  return { landed, at: reused && !landed ? null : at }
 }
 
 /** Settle a save no answer came to, without sending it. Resolves to
@@ -149,8 +158,10 @@ async function settle(source, path, save) {
   try {
     const { landed, at } = await savedBefore(source, save)
     if (at && at !== path) throw movedTo(at, save)
-    if (landed === false) return null
+    if (landed === false && at) return null
     const now = await readText(source, path)
+    // Whatever has this name now is not known to be the file typed in.
+    if (!at) throw needsChoice({ ...now, replaced: true })
     // The file holds the save's own text: nothing to choose either way.
     if (!landed && now.content !== save.text) throw needsChoice({ ...now, unsure: true })
     return { saved: now.content, revision: now.revision }
@@ -185,9 +196,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     // `typed`: the editor's text this save stands for; `text`: that text
-    // combined with what the file held at `expected` (`from`). `since`:
-    // where the changes that tell what became of it start.
-    const save = again || { id: newSaveId(), since, typed: text, text: mine, from, expected, opened }
+    // combined with what the file held at `expected` (`from`). `path` and
+    // `since`: where the changes that tell what became of it start.
+    const save = again || { id: newSaveId(), path, since, typed: text, text: mine, from, expected, opened }
     if (!landed) {
       try {
         landed = await send(source, path, save)
