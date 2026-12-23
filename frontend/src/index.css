@@ -389,6 +389,12 @@ body {
     -moz-osx-font-smoothing: auto;
   }
 }
+/* Code keeps the thinner grayscale rendering in both modes, so a monospace
+   block beside that fuller dark prose does not bloat. */
+:is(pre, code, kbd, samp) {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 
 button {
   cursor: pointer;
@@ -543,10 +549,22 @@ textarea:focus-visible {
   --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
   --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+  /* Shell dividers stay deliberately faint: they mark structure (the
+     sidebar's edge, the header and tab row seams) without reading as ruled
+     lines. Decorative, so not held to the 3:1 of a control's outline. */
+  --sidebar-edge: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --shell-divider: color-mix(in srgb, var(--text) 5%, var(--bg));
   /* The pigment of a lifted surface's soft exterior shadow. A shadow is
      darker than the page: on a dark page a light pigment reads as a
      white-grey glow, so dark mode casts black, like --lift above. */
   --lift-shadow-tone: rgb(0 0 0);
+}
+/* Asked for more contrast, the shell dividers return to the theme's border. */
+@media (prefers-contrast: more) {
+  :root {
+    --sidebar-edge: var(--border);
+    --shell-divider: var(--border);
+  }
 }
 [data-theme="light"] {
   --surface-rim: var(--surface-rim-light);
