@@ -1,0 +1,184 @@
+"""Whether the agent may change Möbius itself: the owner's switch.
+
+"Möbius itself" is the working tree of ``/data/platform``: the shell, the
+server, the constitution and the skills Möbius ships. Its ``.git`` folder is
+not part of it, so the updater's frozen merge copies stay reachable. Apps,
+pages, the theme, Memory and ``/data/shared`` are outside the switch.
+
+The switch is one per-instance record, read like the release channel's
+(``platform_channel``): no record means on, so an instance that existed
+before the switch keeps working exactly as it did. Creating the first owner
+writes it off (``mark_new_install``), so a new install starts off. Only the
+owner turns it on: the Settings switch, or Turn on on an ``edit_mode``
+request (``owner_input_requests``). While it is off, an owner's own typed
+message asking for a Möbius change allows it in that chat only
+(``chat_may_change_mobius``).
+
+The switch is guidance with a speed bump, not a wall: each turn says it is
+off (``turn_context``), and Claude's file tools refuse to write the tree
+(``platform_write_refusal``). Bash and Codex stay deliberate paths.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.storage_io import atomic_write
+
+log = logging.getLogger("mobius.platform.edit_mode")
+
+STATE_NAME = ".platform-edit-mode.json"
+_KEY = "agent_may_change_mobius"
+# Delegations nest only a few levels; a bound keeps a damaged chain finite.
+_MAX_LINEAGE = 16
+
+# One wording for the turn context and the tool refusal, so the agent learns
+# the same way to ask from either.
+HOW_TO_ASK = (
+  "If the task needs it, ask with owner_input kind edit_mode and a one-line "
+  "reason; if the owner's own message in this chat asked for this change, "
+  "record edit_mode citing that message (owner_message) instead. Otherwise do "
+  "the task without changing Möbius."
+)
+TURN_CONTEXT = (
+  "Changing Möbius itself is off on this Möbius: do not edit /data/platform "
+  f"(its code, constitution and shipped skills). {HOW_TO_ASK}"
+)
+WRITE_REFUSAL = (
+  "Changing Möbius itself is off on this Möbius, so files under "
+  f"/data/platform are not written here. {HOW_TO_ASK}"
+)
+
+
+def state_path() -> Path:
+  return Path(get_settings().data_dir) / STATE_NAME
+
+
+def platform_root() -> Path:
+  return Path(get_settings().data_dir) / "platform"
+
+
+# ── record ────────────────────────────────────────────────────────────────
+
+def agent_may_change_mobius() -> bool:
+  """The switch. No record means on: an instance that never chose keeps
+  working as it always has.
+
+  A record that cannot be read means off. Unlike the release channel, off is
+  the safe reading: the agent then asks, and the owner's answer rewrites it.
+  """
+  try:
+    raw = json.loads(state_path().read_text())
+  except FileNotFoundError:
+    return True
+  except (OSError, ValueError):
+    return False
+  return isinstance(raw, dict) and raw.get(_KEY) is True
+
+
+def set_agent_may_change_mobius(allowed: bool) -> None:
+  atomic_write(state_path(), json.dumps({_KEY: allowed}, indent=2), mode=0o600)
+
+
+def mark_new_install() -> None:
+  """A new install starts with the switch off. Called once the first owner
+  exists; a failed write leaves the switch on (as for an existing instance)
+  rather than failing the owner's creation."""
+  try:
+    set_agent_may_change_mobius(False)
+  except OSError as exc:
+    log.warning("Could not record the new install's edit mode: %s", exc)
+
+
+# ── who may change it while the switch is off ─────────────────────────────
+
+def _chat_lineage(db: Session, chat_id: str) -> list[str]:
+  """This chat and every chat above it: a helper follows the chat that
+  started it."""
+  from app import models
+
+  lineage = [chat_id]
+  while len(lineage) < _MAX_LINEAGE:
+    parent = db.query(models.Delegation.parent_chat_id).filter(
+      models.Delegation.child_chat_id == lineage[-1],
+    ).scalar()
+    if parent is None or parent in lineage:
+      break
+    lineage.append(parent)
+  return lineage
+
+
+def _is_update_resolver(lineage: list[str]) -> bool:
+  """Whether the chat merging an update or a restore (bound by the updater's
+  conflict record) is in this lineage."""
+  from app.platform_update import _read_conflict_flag
+
+  try:
+    flag = _read_conflict_flag()
+  except OSError:
+    return False
+  return bool(flag and flag.get("chat_id") in lineage)
+
+
+def chat_may_change_mobius(db: Session, chat_id: str) -> bool:
+  """Whether this chat may change Möbius while the switch is off.
+
+  Yes for the chat an update or restore bound to merge its changes, and for
+  a chat whose owner asked for a Möbius change in their own message there
+  (an ``edit_mode`` request settled by that message). A helper follows the
+  chat that started it.
+  """
+  from app import models, owner_input_requests as requests
+
+  lineage = _chat_lineage(db, chat_id)
+  if _is_update_resolver(lineage):
+    return True
+  rows = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.chat_id.in_(lineage),
+    models.OwnerInputRequest.status == "answered",
+    models.OwnerInputRequest.answered_by == requests.OWNER_MESSAGE_ANSWER,
+  ).all()
+  return any(requests.request_kind(row) == requests.EDIT_MODE for row in rows)
+
+
+def _chat_allowed(chat_id: str) -> bool:
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    return chat_may_change_mobius(db, chat_id)
+
+
+def turn_context(chat_id: str) -> str:
+  """The line each turn starts with while the switch is off for this chat,
+  else "". Read per turn, never put in the chat's frozen prompt, so a flip
+  applies from the next turn."""
+  if not chat_id or agent_may_change_mobius() or _chat_allowed(chat_id):
+    return ""
+  return TURN_CONTEXT
+
+
+def _in_platform_tree(file_path: str, cwd: str | None) -> bool:
+  """Whether a path (resolved through links) is in /data/platform's working
+  tree. Its .git folder is not: updates merge there on frozen copies."""
+  root = os.path.realpath(platform_root())
+  path = os.path.realpath(os.path.join(cwd or root, file_path))
+  if path != root and not path.startswith(root + os.sep):
+    return False
+  return not (path + os.sep).startswith(os.path.join(root, ".git") + os.sep)
+
+
+def platform_write_refusal(chat_id: str, file_path: object, cwd: str | None = None) -> str | None:
+  """Why a file tool may not write ``file_path`` in this chat, or None."""
+  if not isinstance(file_path, str) or not file_path:
+    return None
+  if not _in_platform_tree(file_path, cwd) or agent_may_change_mobius():
+    return None
+  if chat_id and _chat_allowed(chat_id):
+    return None
+  return WRITE_REFUSAL

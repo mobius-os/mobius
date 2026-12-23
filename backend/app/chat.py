@@ -7431,6 +7431,13 @@ async def _run_chat_impl_with_db(
     )
     if note_context:
       user_message = f"{note_context}\n\n{user_message}"
+    # While "Let the agent change Möbius itself" is off, every turn says so
+    # (request-scoped, so a flip applies from the next turn). A confined
+    # agent cannot reach /data/platform, so it is never told.
+    from app.platform_edit_mode import turn_context as edit_mode_turn_context
+    edit_mode_context = await asyncio.to_thread(edit_mode_turn_context, chat_id)
+    if edit_mode_context:
+      user_message = f"{edit_mode_context}\n\n{user_message}"
 
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.

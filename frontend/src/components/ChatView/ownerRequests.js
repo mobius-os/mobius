@@ -43,11 +43,11 @@ export const takesFiles = request => request.kind === 'question' || request.kind
 
 /**
  * Whether a picked option and the owner's own reply exclude each other: on
- * an approval, a restart and a one-choice question the answer is either one
+ * an approval, a restart, an edit mode request and a one-choice question the answer is either one
  * option or the reply (typed text and files), never both, so typed text never
  * rides along with an approval or a restart. Several choices take both.
  */
-export const pickOrReply = request => request.kind === 'approval' || request.kind === 'restart'
+export const pickOrReply = request => ['approval', 'restart', 'edit_mode'].includes(request.kind)
   || (request.kind === 'question' && !request.multiple)
 
 /**

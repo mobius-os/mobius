@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 2
+CONTRACT_REVISION = 3
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -322,8 +322,8 @@ TOOL_DEFINITIONS = {
       "revises it, so a retry never duplicates); update changes only the "
       "fields you pass; resolve records an answer you have without the owner "
       "answering it; withdraw closes one with a reason; list reads the open and settled requests. A refused call "
-      "records nothing. Only the owner settles approval, restart and secret "
-      "requests. An approval's add claims its work_key (do not "
+      "records nothing. Only the owner settles approval, restart, edit_mode "
+      "and secret requests. An approval's add claims its work_key (do not "
       "call claim_agent_work first) and withdrawing it releases the claim; if "
       "another chat owns the action or it already completed, nothing is "
       "recorded and the result (held_by_peer or completed) says what to do."
@@ -340,7 +340,7 @@ TOOL_DEFINITIONS = {
           ),
         },
         "kind": {
-          "type": "string", "enum": ["question", "approval", "restart", "secret"],
+          "type": "string", "enum": ["question", "approval", "restart", "secret", "edit_mode"],
           "description": (
             "add only; default question. approval: prompt, 2-3 options "
             "including a decline or defer choice, and work_key. restart: no "
@@ -349,7 +349,11 @@ TOOL_DEFINITIONS = {
             "restart yourself (read platform-maintenance). secret: title, "
             "fields and a prepared consumer command and cwd, or preset "
             "owner_credentials; values go only to that consumer, never to you "
-            "(read secure-input)."
+            "(read secure-input). edit_mode: only a one-line reason, while a "
+            "turn says changing Möbius itself is off; the platform asks Turn "
+            "on / Not now and Turn on saves the switch. With owner_message "
+            "instead, the owner's own typed message in this chat asked for "
+            "the change: it allows it in this chat only, with no card."
           ),
         },
         "key": {
@@ -455,7 +459,23 @@ TOOL_DEFINITIONS = {
         "preset": {"type": "string", "enum": ["owner_credentials"]},
         "reason": {
           "type": "string", "maxLength": 500,
-          "description": "withdraw and resolve: why; for resolve, the evidence.",
+          "description": (
+            "withdraw and resolve: why; for resolve, the evidence. edit_mode: "
+            "what the Möbius change is for, one line (at most 200 characters)."
+          ),
+        },
+        "owner_message": {
+          "type": "object",
+          "description": (
+            "edit_mode add only: the owner's own message in this chat that "
+            "asked for the Möbius change, by its chat_id and cid (or index)."
+          ),
+          "properties": {
+            "chat_id": {"type": "string"},
+            "cid": {"type": "string"},
+            "index": {"type": "integer", "minimum": 0},
+          },
+          "required": ["chat_id"], "additionalProperties": False,
         },
         "answer": {
           "type": "string", "maxLength": 2000,
@@ -651,7 +671,9 @@ TOOL_DEFINITIONS = {
       "the owner just asked to open that exact item. kind settings is always "
       "foreground and instead takes the owner to Settings, focused on section "
       "id ai-providers, "
-      "background-agents, github, google (Gmail, Calendar and Drive), keys, "
+      "background-agents, customization (colors and layout, and whether the "
+      "agent may change Möbius itself), github, google (Gmail, Calendar and "
+      "Drive), keys, "
       "models, mobius-account (the Möbius "
       "account page) or mobius-models (Möbius credit and models) "
       "(omit id for Settings "
@@ -1103,4 +1125,5 @@ def replacement_call(name: str, arguments: dict | None = None) -> dict | None:
 REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
+  3: "0ad4dda2101189004e79eee98a38f229512ba665616cb6efc02b773f72327a3b",
 }

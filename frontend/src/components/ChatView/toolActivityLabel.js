@@ -366,18 +366,20 @@ export function ownerInputAsked(tool) {
 // What an owner_input call did, in the owner's terms: by its op and the kind
 // of request, never its op name or key. A call records one request; rows a
 // stretch groups are counted per kind (ownerInputGroupLabels).
-const OWNER_INPUT_KINDS = ['question', 'approval', 'restart', 'secret']
+const OWNER_INPUT_KINDS = ['question', 'approval', 'restart', 'secret', 'edit_mode']
 const OWNER_ASKS = {
   question: [['Asking a question', 'Asked a question'], ['Asking {n} questions', 'Asked {n} questions']],
   approval: [['Asking for approval', 'Asked for approval'], ['Asking for {n} approvals', 'Asked for {n} approvals']],
   restart: [['Asking for a restart', 'Asked for a restart'], ['Asking for {n} restarts', 'Asked for {n} restarts']],
   secret: [['Asking for a secure input', 'Asked for a secure input'], ['Asking for {n} secure inputs', 'Asked for {n} secure inputs']],
+  edit_mode: [['Asking to change Möbius', 'Asked to change Möbius'], ['Asking {n} times to change Möbius', 'Asked {n} times to change Möbius']],
 }
 const OWNER_NOUNS = {
   question: ['a question', 'questions'],
   approval: ['an approval request', 'approval requests'],
   restart: ['a restart request', 'restart requests'],
   secret: ['a secure input request', 'secure input requests'],
+  edit_mode: ['a request to change Möbius', 'requests to change Möbius'],
 }
 const OWNER_EDITS = {
   update: ['Updating', 'Updated'],

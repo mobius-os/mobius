@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
-  closedAwaitingRecord, traceRequests, withoutRecorded,
+  closedAwaitingRecord, traceRequests, withoutRecorded, pickOrReply, replySetAside, takesFiles,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -379,4 +379,16 @@ test('a request listed again is open, and a hidden list closes nothing', () => {
   const kept = new Map()
   assert.equal(closedAwaitingRecord(kept, shown, { ...shown, version: 4 }), kept, 'nothing closed: the same map')
   assert.equal(traceRequests([tone], kept, []).length, 1)
+})
+
+test('an edit mode request is settled by Turn on or Not now alone: a pick sets a typed reply aside, and it takes no files', () => {
+  const editMode = {
+    id: 'r-edit', key: 'edit-mode', kind: 'edit_mode', revision: 1, prompt: 'Let the agent change Möbius itself?',
+    context: 'Needed to: fix the sidebar', options: [{ id: '0', label: 'Turn on' }, { id: '1', label: 'Not now' }],
+  }
+  assert.equal(pickOrReply(editMode), true)
+  assert.equal(takesFiles(editMode), false)
+  assert.equal(replySetAside(editMode, { selected: ['0'], text: 'Why?' }), true)
+  const local = run([{ type: 'pick', request: editMode, optionId: '0' }])
+  assert.deepEqual(answerItems(view([editMode], local).entries), [{ request_id: 'r-edit', revision: 1, selected: ['0'] }])
 })

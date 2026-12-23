@@ -2108,6 +2108,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
+    // Whether the agent may change Möbius itself; only the owner saves it.
+    editMode: () => apiFetch('/platform/edit-mode'),
+    saveEditMode: (allowed) => apiFetch('/platform/edit-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ agent_may_change_mobius: allowed }),
+    }),
     // Save the local changes summarised as head/comparison/tree, then run the
     // official version they were made on; and the saved sets that keeps.
     returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {

@@ -4177,8 +4177,8 @@ async def test_owner_input_open_requests_leave_unshown_content_for_stop(monkeypa
 
   class _Client(_FakeClient):
     async def receive_response(self):
-      (pre_card,) = self.options.hooks["PreToolUse"]
-      assert "mcp__mobius_control__owner_input" not in pre_card.matcher.split("|")
+      for before_tool in self.options.hooks["PreToolUse"]:
+        assert "mcp__mobius_control__owner_input" not in before_tool.matcher.split("|")
       decisions.append(await _fire_stop_hook(self.options))
       yield _success_result()
 
@@ -4193,7 +4193,7 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
   clients = _install_fake_client(monkeypatch)
   await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
 
-  (matcher,) = clients[0].options.hooks["PreToolUse"]
+  matcher, platform_write = clients[0].options.hooks["PreToolUse"]
   assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_key_request_hook"]
   # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
   # exact tool names, so no other tool call pays a hook round trip
@@ -4202,6 +4202,11 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
   assert set(matcher.matcher.split("|")) == {
     "mcp__mobius_control__request_key",
   }
+  # The other one is the edit-mode guard, for the file tools that write a
+  # path (test_platform_edit_mode).
+  assert [hook.__name__ for hook in platform_write.hooks] == ["before_platform_write"]
+  assert re.fullmatch(r"[a-zA-Z0-9_|]+", platform_write.matcher)
+  assert set(platform_write.matcher.split("|")) == {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 
 
 async def _call_key_request(options, **tool_input) -> dict:

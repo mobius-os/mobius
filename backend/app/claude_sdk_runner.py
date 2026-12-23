@@ -595,10 +595,43 @@ def _turn_identity_hook(env_file: str):
   return before_tool_identity
 
 
+# The file tools that write a path, checked against "Let the agent change
+# Möbius itself" (platform_edit_mode). An exact-name matcher (see
+# _ANSWER_CHECK_KEY_TOOL), so other calls pay no round trip.
+_PLATFORM_WRITE_TOOLS = "Write|Edit|MultiEdit|NotebookEdit"
+
+
+def platform_write_hook(chat_id: str):
+  """Refuse a file tool's write to Möbius's own code while this chat may not
+  change it. A speed bump, not a wall: Bash stays a deliberate path."""
+  from app import platform_edit_mode
+
+  async def before_platform_write(hook_input, tool_use_id, context):
+    del tool_use_id, context
+    tool_input = hook_input.get("tool_input")
+    if not isinstance(tool_input, dict):
+      return {"continue_": True}
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    refusal = await asyncio.to_thread(
+      platform_edit_mode.platform_write_refusal, chat_id, path, hook_input.get("cwd"),
+    )
+    if refusal is None:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PreToolUse",
+      "permissionDecision": "deny",
+      "permissionDecisionReason": refusal,
+    }}
+
+  return before_platform_write
+
+
 def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]]:
   """The SDK hook table, from one turn's callbacks or a warm process's router."""
   before_tool = [HookMatcher(
     matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[callbacks.before_key_request],
+  ), HookMatcher(
+    matcher=_PLATFORM_WRITE_TOOLS, hooks=[callbacks.before_platform_write],
   )]
   if turn_identity:
     # Without its identity a call must not run at all, never as nobody.
@@ -2172,6 +2205,7 @@ async def run_claude_sdk_turn(
       can_use_tool=can_use_tool,
       user_prompt_submit=queued_prompt_hook,
       before_key_request=visible_answer_before_key_request_hook,
+      before_platform_write=platform_write_hook(chat_id),
       after_tool=after_tool_hook,
       precompact=precompact_hook,
       session_start=context_after_compaction_session_start_hook,

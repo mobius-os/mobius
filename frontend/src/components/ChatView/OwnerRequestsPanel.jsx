@@ -643,7 +643,7 @@ function answerEntry({
             answered={!editable}
             canSubmit={canSubmit}
             placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
-              : request.kind === 'approval' ? 'Or reply without deciding…'
+              : request.kind === 'approval' || request.kind === 'edit_mode' ? 'Or reply without deciding…'
                 : options.length ? 'Something else…' : 'Type your answer…'}
             onChange={text => dispatch({ type: 'type', request, text })}
             onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}

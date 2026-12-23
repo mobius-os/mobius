@@ -146,6 +146,8 @@ test('an owner_input row says what was asked, by kind, and a stretch counts them
     [{ op: 'add', key: 'p', kind: 'approval', prompt: 'Publish?' }, 'Asked for approval', 'Asking for approval'],
     [{ op: 'add', key: 'r', kind: 'restart' }, 'Asked for a restart', 'Asking for a restart'],
     [{ op: 'add', key: 's', kind: 'secret', title: 'Mail key' }, 'Asked for a secure input', 'Asking for a secure input'],
+    [{ op: 'add', key: 'e', kind: 'edit_mode', reason: 'Fix the sidebar' }, 'Asked to change Möbius', 'Asking to change Möbius'],
+    [{ op: 'withdraw', key: 'e', kind: 'edit_mode', reason: 'Moot' }, 'Withdrew a request to change Möbius', 'Withdrawing a request to change Möbius'],
     [{ op: 'update', key: 'tone', prompt: 'How formal now?' }, 'Updated a question', 'Updating a question'],
     [{ op: 'update', key: 'p', kind: 'approval' }, 'Updated an approval request', 'Updating an approval request'],
     [{ op: 'withdraw', key: 'tone', reason: 'Moot' }, 'Withdrew a question', 'Withdrawing a question'],

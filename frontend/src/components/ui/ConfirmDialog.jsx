@@ -1,6 +1,6 @@
 /* Möbius's own confirmation: a small card over the page that asks one question
-   and answers it with Cancel or the action, optionally showing what the action
-   would do (`details`). It replaces the browser's confirm box, so a
+   and answers it with Cancel or the action, optionally listing in plain words
+   what the action allows (`points`) or showing what it would do (`details`). It replaces the browser's confirm box, so a
    confirmation looks like the rest of Möbius. Call it through `confirmDialog`
    (lib/confirmDialog.js); this file only draws it. */
 import { useId, useLayoutEffect, useRef, useState } from 'react'
@@ -30,7 +30,7 @@ function useKeyboardScrollStop() {
   return { ref, tabIndex: overflows ? 0 : undefined }
 }
 
-export default function ConfirmDialog({ title, message, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone, onAnswer }) {
+export default function ConfirmDialog({ title, message, points, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone, onAnswer }) {
   const cardRef = useRef(null)
   const cancelRef = useRef(null)
   const titleId = useId()
@@ -41,13 +41,14 @@ export default function ConfirmDialog({ title, message, details, confirmLabel = 
   return (
     <div className="confirm-dialog__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onAnswer(false) }}>
       <div ref={cardRef} className={`confirm-dialog${details ? ' confirm-dialog--details' : ''}`} role="alertdialog" aria-modal="true"
-        aria-labelledby={titleId} aria-describedby={message ? messageId : undefined} tabIndex={-1}>
+        aria-labelledby={titleId} aria-describedby={message || points?.length ? messageId : undefined} tabIndex={-1}>
         {/* The question scrolls inside a card no taller than the screen, so a
             long one (a deep folder path) is read from its start while the
             answers stay in view. */}
         <div {...bodyScroll} className="confirm-dialog__body">
           <h2 id={titleId} className="confirm-dialog__title">{title}</h2>
           {message && <p id={messageId} className="confirm-dialog__message">{message}</p>}
+          {points?.length > 0 && <ul id={message ? undefined : messageId} className="confirm-dialog__points">{points.map(point => <li key={point}>{point}</li>)}</ul>}
         </div>
         {details && <div {...detailsScroll} className="confirm-dialog__details">{details}</div>}
         <div className="confirm-dialog__actions">
