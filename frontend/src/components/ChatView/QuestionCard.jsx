@@ -13,7 +13,12 @@ import {
   readQuestionDraft,
   writeQuestionDraft,
 } from './questionDraft.js'
-import { autoGrowTextarea, textareaUsesNativeSizing } from './composerTextareaSizing.js'
+import {
+  autoGrowTextarea,
+  holdTextareaHeightForComposition,
+  releaseTextareaCompositionHold,
+  textareaUsesNativeSizing,
+} from './composerTextareaSizing.js'
 import { placeCaretAtTextEnd } from './composerFocusPolicy.js'
 import { isInlineEditorSubmit, isPlainTextPasteShortcut } from './composerShortcuts.js'
 import {
@@ -155,6 +160,13 @@ export function CustomAnswerArea({
     if (!queueClipboardTextUndoably(e.currentTarget, text, insertControlled)) insertControlled()
   }
 
+  // The final text can equal the last interim result, which changes no value,
+  // so the measured fallback sizes the field again once the hold is off.
+  function endComposition(e) {
+    releaseTextareaCompositionHold(e.currentTarget)
+    resizeCustomAnswer(e.currentTarget)
+  }
+
   // The measured fallback also reacts to width: wrapping can add lines without
   // changing the answer value when a pane or device rotates.
   useEffect(() => {
@@ -193,6 +205,13 @@ export function CustomAnswerArea({
       onChange={e => onChange(e.target.value)}
       onPaste={handlePaste}
       onKeyUp={() => { plainPasteRef.current = false }}
+      // Voice typing rewrites its whole phrase per interim result: the field
+      // must not collapse between the removal and the replacement, or the
+      // chat at its bottom bounces on every update.
+      onCompositionStart={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionUpdate={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionEnd={endComposition}
+      onBlur={endComposition}
       onFocus={e => placeCaretAtTextEnd(e.currentTarget)}
       readOnly={answered}
       disabled={disabled && !answered}
@@ -802,6 +821,10 @@ export default function QuestionCard({
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
                   number: ownerOnly ? oi + 1 : undefined,
+                  // An owner-only card reads as an owner-requests entry, so its
+                  // choices are that block's rows: in the block's stacked list a
+                  // chip's 220 px flex basis becomes each row's height.
+                  rowClass: ownerOnly ? 'owner-requests__opt' : undefined,
                 })
               })}
             </div>}

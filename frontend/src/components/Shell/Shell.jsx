@@ -128,6 +128,7 @@ import {
 } from './chatFailureAttention.js'
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -140,6 +141,7 @@ import {
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   resumedNewChatPresentation,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
@@ -224,7 +226,12 @@ import {
   PaneTab, panePanelDomId, paneTabDomId, scrollStripWheel, stripKeyDown,
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
+import useProjectTarget from './useProjectTarget.js'
+import { watchSidebarPeek } from './sidebarPeek.js'
+import { useCustomizationPref } from '../../lib/customizationPrefs.js'
+import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
 import useDesktopSidebar, {
+  DESKTOP_RAIL_WIDTH,
   DesktopSidebarContext,
   desktopContentWidthAfterSidebarToggle,
 } from './useDesktopSidebar.js'
@@ -238,10 +245,8 @@ import {
   SHARED_FOLDER_ACTIVITY_EVENT,
   SHARED_FOLDER_COMMAND_EVENT,
   SHARED_FOLDER_PAUSE_EVENT,
-  handleSharedFolderCommand,
-  showSharedFolderActivity,
-} from '../../lib/sharedFolders/folderHost.js'
-import { applyRemotePause } from '../../lib/sharedFolders/folderActions.js'
+  withSharedFolderHost,
+} from '../../lib/sharedFolders/deferredHost.js'
 import useAppFrameCache from './useAppFrameCache.js'
 import useShellVisualViewport from './useShellVisualViewport.js'
 import useShellShortcuts from '../../hooks/useShellShortcuts.js'
@@ -341,6 +346,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     desktop: desktopSidebarMode,
     open: desktopSidebarOpen,
     setOpen: setDesktopSidebarOpen,
+    followPref: followDesktopSidebarPref,
     width: desktopSidebarWidth,
     setWidth: setDesktopSidebarWidth,
   } = useDesktopSidebar(workspaceStorage)
@@ -428,7 +434,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // only once it closes does the desktop layout become interactive.
   const persistentDrawer = desktopSidebarMode && !drawerOpen
   const drawerModeTransitioning = desktopSidebarMode && drawerOpen
-  const navigationOpen = persistentDrawer ? desktopSidebarOpen : drawerOpen
+  // Settings → Customization sidebar choice (customizationPrefs.js). "hidden"
+  // drops the closed rail for a slim edge handle; "auto" also slides the
+  // sidebar over the content while the pointer is at the left edge (a peek:
+  // nothing is reserved, so panes never reflow).
+  const sidebarPref = useCustomizationPref('sidebar')
+  const railless = sidebarPref === 'hidden' || sidebarPref === 'auto'
+  const [sidebarPeek, setSidebarPeek] = useState(false)
+  const railHidden = persistentDrawer && !desktopSidebarOpen && railless
+  const peekActive = railHidden && sidebarPref === 'auto' && sidebarPeek
+  const navigationOpen = persistentDrawer ? (desktopSidebarOpen || peekActive) : drawerOpen
   const modalDrawerOpen = !persistentDrawer && drawerOpen
   const [appsDirectoryHost, setAppsDirectoryHost] = useState(null)
   // A project in front is its own workspace: it covers the content area and
@@ -457,10 +472,26 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       currentReserved: desktopSidebarReserved,
       nextReserved,
       sidebarWidth: desktopSidebarWidth,
+      railWidth: railless ? 0 : DESKTOP_RAIL_WIDTH,
     })
     const h = Math.round(el.clientHeight)
     primeContentRect({ w, h })
-  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect])
+  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect, railless])
+  // A new sidebar choice (saved or previewed) folds the sidebar away, or for
+  // "shown" brings back the remembered open/closed state; it never writes it.
+  // A preview is told apart from a saved choice, so Cancel can restore the
+  // open/closed state from before the preview (useDesktopSidebar).
+  const savedSidebarPref = useCustomizationPref('sidebar', { committed: true })
+  const sidebarPrefRef = useRef(sidebarPref)
+  useEffect(() => {
+    if (sidebarPrefRef.current !== sidebarPref) setSidebarPeek(false)
+    sidebarPrefRef.current = sidebarPref
+    followDesktopSidebarPref(sidebarPref, savedSidebarPref)
+  }, [sidebarPref, savedSidebarPref, followDesktopSidebarPref])
+  // The peek closes when the pointer leaves it (at its own boundary, so an app
+  // frame cannot keep it open), on a press outside it, Escape, or focus moving
+  // into a frame (sidebarPeek.js).
+  useEffect(() => (peekActive ? watchSidebarPeek(() => setSidebarPeek(false)) : undefined), [peekActive])
   const closeDrawerRef = useRef(closeDrawer)
   closeDrawerRef.current = closeDrawer
   useEffect(() => {
@@ -2478,6 +2509,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const nextOpen = !desktopSidebarOpen
       // A project in front keeps the sidebar's space either way.
       primeDesktopSidebarContentRect(nextOpen && !projectFocus)
+      // The logo on a peeking sidebar pins it open.
+      setSidebarPeek(false)
       setDesktopSidebarOpen(nextOpen)
       return
     }
@@ -3186,6 +3219,34 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setSettingsFocusTarget(settingsFocusRequest(section, { page }))
     if (activeViewRef.current !== 'settings') navToRef.current('settings')
   }, [activeViewRef])
+  // What's new after an update (lib/whatsNew.js): one bell notice per entry,
+  // until the owner has seen it there or used its action.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      for (const entry of unseenWhatsNew()) {
+        const seen = () => markWhatsNewSeen(entry.id)
+        notifyShell(entry.title, {
+          noticeKey: `whats-new:${entry.id}`,
+          body: entry.body,
+          onSeen: seen,
+          action: entry.settingsPage ? {
+            label: entry.actionLabel,
+            doneStatus: 'Opened',
+            onAction: () => {
+              seen()
+              notificationCenterActionsRef.current?.close?.()
+              openSettingsSection(null, { page: entry.settingsPage })
+              return true
+            },
+          } : undefined,
+        })
+      }
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -3201,7 +3262,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection,
   })
 
+  const openProjectTarget = useProjectTarget({
+    initialId: deepLink?.view === 'project' ? deepLink.projectId : null,
+    findProject: id => projectsRef.current.find(row => String(row.id) === String(id))
+      || (remoteProjectInvite(id) ? { id: String(id) } : null),
+    projects,
+    listSettled: projectsQuery.isSuccess && !projectsQuery.isFetching,
+    bootRouteApplied,
+    navigationEpochRef,
+    open: project => openProjectRef.current(project),
+    openList: () => navToRef.current('projects'),
+  })
+
   const openShellTarget = useCallback((target) => {
+    openProjectTarget(target?.view === 'project' ? target.projectId : null)
     if (target?.view === 'settings') {
       openSettingsSection(target.section)
     } else if (target?.view === 'canvas') {
@@ -3212,16 +3286,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (target.focusComposer === true && supportsDesktopPaneComposerFocus()) {
         requestComposer(target.chatId, { focus: true })
       }
-    } else if (target?.view === 'project') {
-      const project = projectsRef.current.find(
-        row => String(row.id) === String(target.projectId),
-      ) || (remoteProjectInvite(target.projectId) ? { id: String(target.projectId) } : null)
-      if (project) openProjectRef.current(project)
-      else navToRef.current('projects')
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
     }
-  }, [openAppWithIntent, openSettingsSection, requestComposer])
+  }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
   const coldDeepLinkHandledRef = useRef(false)
   useEffect(() => {
@@ -3249,18 +3317,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       () => navigationEpochRef.current === startedAtEpoch,
     )
   }, [navigationEpochRef, openAppWithIntent])
-
-  const coldProjectDeepLinkHandledRef = useRef(false)
-  useEffect(() => {
-    if (coldProjectDeepLinkHandledRef.current) return
-    if (deepLink?.view !== 'project' || !deepLink.projectId || !projectsQuery.isSuccess) return
-    coldProjectDeepLinkHandledRef.current = true
-    const project = projectsRef.current.find(
-      row => String(row.id) === String(deepLink.projectId),
-    ) || (remoteProjectInvite(deepLink.projectId) ? { id: String(deepLink.projectId) } : null)
-    if (project) openProjectRef.current(project)
-    else navToRef.current('projects')
-  }, [projectsQuery.isSuccess])
 
   // Route a mini-app crash report to the chat that built the app (its
   // `chat_id`), falling back to a new chat when that chat was deleted or
@@ -3551,11 +3607,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     observeManagedAppEvent(ev)
     if (ev.type === SHARED_FOLDER_COMMAND_EVENT) {
       // Addressed to this tab's stream only: the folder lives in this browser.
-      void handleSharedFolderCommand(ev)
+      void withSharedFolderHost(host => host.handleSharedFolderCommand(ev))
     } else if (ev.type === SHARED_FOLDER_ACTIVITY_EVENT) {
-      showSharedFolderActivity(ev)
+      void withSharedFolderHost(host => host.showSharedFolderActivity(ev))
     } else if (ev.type === SHARED_FOLDER_PAUSE_EVENT) {
-      void applyRemotePause(ev)
+      void withSharedFolderHost(host => host.applyRemotePause(ev))
     } else if (ev.type === 'agent_coordination_message') {
       // Mailbox hints refresh owner views without polling a model inbox.
       const affected = new Set([ev.senderChatId, ...(ev.recipientChatIds || [])])
@@ -3838,6 +3894,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_wait_changed') {
       const changedChatId = ev.chat_id ?? ev.chatId
+      if (ev.source === 'owner_requests') void notificationQueries.approvals.invalidate(queryClient)
       if (changedChatId) {
         // Goal and Wait invalidations use the same always-live reconciliation owner.
         markChatRunReconcile(changedChatId)
@@ -4511,7 +4568,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
-    const openIntent = newChatIntentRef.current
+    const holdsMessages = id => cachedDetailHoldsMessages(
+      queryClient.getQueryData(chatMessagesQueryKey(id)),
+    )
+    const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
+      recoveredChatIds: recoveredChatIdsRef.current,
+      streamingChatIds: streamingChatIdsRef.current,
+      holdsMessages,
+    })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
     // Refocus it instead of manufacturing a second empty chat, unless an
@@ -4534,6 +4598,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           activeChatId: activeChatIdRef.current,
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
+          holdsMessages,
         })
       : null
     if (visibleBlank) {
@@ -4856,8 +4921,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,
@@ -5300,7 +5368,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : peekActive ? ' shell--drawer-docked shell--drawer-peek' : railHidden ? ' shell--rail-hidden' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5351,6 +5419,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           mobile drawer is modal. Keep the workspace inert below, but do not inert
           the header: doing so lets the scrim intercept the toggle and strands the
           drawer without the close path its label and aria-expanded state promise. */}
+      {railHidden && !peekActive && !projectFocus && !immersiveActive && (
+        // Customization "hidden" / "auto": the only trace of the closed
+        // sidebar is this edge handle. Hidden opens it in place; auto slides
+        // it over the content as soon as the pointer reaches the edge.
+        <button
+          type="button"
+          className="shell__sidebar-handle"
+          aria-label="Open sidebar"
+          title="Open sidebar"
+          onPointerEnter={sidebarPref === 'auto' ? (event) => { if (event.pointerType === 'mouse') setSidebarPeek(true) } : undefined}
+          onClick={() => (sidebarPref === 'auto' ? setSidebarPeek(true) : handleToggleNavigation())}
+        />
+      )}
       <header
         className="shell__bar"
         style={brandBeatStyle || undefined}
@@ -5692,6 +5773,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}
@@ -6245,6 +6327,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               <SettingsView
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
+                onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}

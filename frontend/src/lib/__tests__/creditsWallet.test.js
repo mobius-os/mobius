@@ -7,10 +7,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { creditsMoney } from '../creditsMoney.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
-  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
+  activityAmount, activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
+  earningsMoney, keepQuestion, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsActivity, showsCreditsRow, termsFor,
   walletGlance,
 } from '../creditsWallet.js'
 
@@ -225,7 +226,7 @@ test('the full history groups under day headings, newest first, one group per da
 test('the account page row shows the spendable balance, a debt, or that credits are not connected', () => {
   assert.deepEqual(walletGlance(SUMMARY), { kind: 'balance', figure: '£2.25' })
   assert.deepEqual(walletGlance({
-    ...SUMMARY, balance: { balance: '-1.25', available: '0.00', currency: 'gbp' },
+    ...SUMMARY, balance: { balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' },
   }), { kind: 'owed', figure: '£1.25' })
   assert.deepEqual(walletGlance({ mode: 'unpaired', can_pair_with_account: true }), { kind: 'unconnected' })
   // Nothing trustworthy to show: still loading, unreadable, or no credits here.
@@ -296,6 +297,68 @@ test('activity labels fall back to the service wording', () => {
   assert.equal(activityLabel({ kind: 'other', description: 'Moved' }), 'Moved')
 })
 
+test('one event is one line of activity, named by what it did to the owner', () => {
+  const line = (bucket, kind, amount_micro, amount, description = '') => ({ bucket, kind, amount_micro, amount, description })
+  const cases = [
+    // Kept earnings, a held payment and a paid debt are each written twice.
+    [line('balance', 'kept_as_credits', 8_000_000, '8.00'), 'Kept earnings as credits', '+£8.00', 'in'],
+    [line('earnings', 'kept_as_credits', -8_000_000, '-8.00')],
+    [line('balance', 'dispute_hold', -5_000_000, '-5.00', 'Payment disputed; credits held'), 'Payment disputed; credits held', '−£5.00', 'out'],
+    [line('held', 'dispute_hold', 5_000_000, '5.00')],
+    [line('balance', 'dispute_released', 5_000_000, '5.00'), 'Held credits returned', '+£5.00', 'in'],
+    [line('held', 'dispute_released', -5_000_000, '-5.00')],
+    [line('balance', 'debt_repaid', -1_250_000, '-1.25'), 'Paid toward what you owed', '−£1.25', 'out'],
+    [line('debt', 'debt_repaid', -1_250_000, '-1.25')],
+    // A debt is never money coming in, and held credits left when they were held.
+    [line('debt', 'topup_refunded', 1_250_000, '1.25'), 'Owed after a refund or lost dispute', '£1.25', ''],
+    [line('debt', 'refund_failed', -1_250_000, '-1.25'), 'Debt reduced', '£1.25', ''],
+    [line('held', 'dispute_lost', -5_000_000, '-5.00'), 'Dispute lost, held credits taken', '£5.00', ''],
+    [line('earnings', 'sale', 320_000, '0.32', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.32', 'in'],
+    // Less than a cent is not nothing.
+    [line('earnings', 'sale', 4_000, '0.00', 'Sold ana/prompts/run'), 'Sale in prompts', '+£0.004', 'in'],
+  ]
+  for (const [entry, label, text, way] of cases) {
+    assert.equal(showsActivity(entry), label !== undefined, `${entry.bucket} ${entry.kind}`)
+    if (!label) continue
+    assert.equal(activityLabel(entry), label)
+    assert.deepEqual(activityAmount(entry, 'gbp'), { text, way }, label)
+  }
+})
+
+test('the wallet says what is owed or on hold, why, and what it stops', () => {
+  const wallet = balance => render({ summary: { ...SUMMARY, balance: { balance: '0.00', available: '0.00', currency: 'gbp', ...balance } } })
+  const owed = wallet({ owed_micro: 1_380_000, owed: '1.38', restriction: 'credits are owed' })
+  assert.match(owed, /You owe £1\.38/)
+  assert.match(owed, /refunded or disputed after its credits were used/)
+  assert.doesNotMatch(owed, /on hold/)
+
+  const held = wallet({ held_micro: 20_000_000, held: '20.00', owed_micro: 0, owed: '0.00', restriction: 'disputed' })
+  assert.match(held, /£20\.00 on hold/)
+  assert.match(held, /you can’t pay creators with credits or withdraw/)
+  assert.match(held, /£0\.00 in credits available/)
+  // Disputed, but its credits were spent already: nothing is held.
+  assert.match(wallet({ held_micro: 0, held: '0.00', restriction: 'disputed' }), /A card payment is disputed/)
+
+  // Clear, or an older service that says none of this.
+  for (const clear of [{ held_micro: 0, owed_micro: 0, restriction: null }, {}]) {
+    assert.doesNotMatch(wallet(clear), /owe|on hold|disputed/)
+  }
+})
+
+test('keeping earnings never promises that all of it can be spent', () => {
+  // A refund after the wallet was read may leave a debt the question can't show.
+  assert.match(keepQuestion('£8.00', ''), /^Turn £8\.00 of earnings into credits\? Anything you owe is paid first, and only what is left /)
+  assert.match(keepQuestion('£8.00', '£1.38'), /Anything you owe \(£1\.38 now\) is paid first/)
+})
+
+test('buying while owing says the debt comes out first', () => {
+  const form = owed => renderToStaticMarkup(createElement(WalletBuyForm, {
+    terms: { currency: 'gbp', amounts_cents: [500] }, owed, busy: false, onBuy: () => {}, onCancel: () => {},
+  }))
+  assert.match(form('£1.38'), /The £1\.38 you owe comes out of it first\./)
+  assert.doesNotMatch(form(''), /owe/)
+})
+
 test('settling stops at the first settled status and survives a failed read', async () => {
   const answers = [new Error('busy'), { status: 'pending' }, { status: 'paid' }, { status: 'never read' }]
   let reads = 0
@@ -359,7 +422,7 @@ test('purchase terms show only under the pairing they were read with', () => {
 })
 
 test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
-  const html = render({ summary: { ...SUMMARY, balance: { balance: '-1.25', currency: 'gbp' } } })
+  const html = render({ summary: { ...SUMMARY, balance: { balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' } } })
   for (const className of ['settings-group', 'settings-group__title', 'settings-list',
     'settings-item', 'settings-item__trail', 'settings-badge--warning', 'settings__btn']) {
     assert.ok(html.includes(className), className)
@@ -367,7 +430,7 @@ test('the wallet uses shared Settings groups, rows, badges and buttons', () => {
   assert.doesNotMatch(html, /settings__section/)
   assert.match(html, /Credits wallet/)
   assert.match(html, /Pays for apps that charge per use/)
-  assert.match(html, /You owe £1\.25 in credits/)
+  assert.match(html, /You owe £1\.25</)
   assert.match(html, /Add credits/)
 })
 
@@ -401,11 +464,12 @@ test('settlement cancellation stops before the next read', async () => {
 })
 
 const EARNINGS = {
-  connected: false, transfers_active: false, stripe_unavailable: false, destination: null,
+  recipient: null, stripe_unavailable: false, destination: null,
   earned: '12.50', withdrawable: '8.00', keepable_micro: 8_004_000, hold_days: 120,
-  withdraw_available: false, withdraw_unavailable_reason: 'connect your Stripe account first',
+  withdraw_available: false, withdraw_unavailable_reason: 'set up your payout details first',
   withdrawal_unresolved: false, convert_available: true,
 }
+const BANK = { country: 'DE', currency: 'eur', ready: true }
 const withEarnings = (earnings, props) => render({
   summary: { ...SUMMARY, balance: { ...SUMMARY.balance, currency: 'usd' }, earnings }, ...props,
 })
@@ -416,64 +480,52 @@ test('earnings show what was earned and how to start withdrawing', () => {
   const html = withEarnings(EARNINGS, { earnings: { payoutsUrl: PAYOUTS } })
   assert.match(html, /Earnings/)
   assert.match(html, /\$12\.50/)
-  assert.match(html, /\$8</)
+  assert.match(html, /\$8\.00</)
   assert.match(html, /held for 120 days/)
-  // The payout account is connected on mobius.you, signed in, never from here.
+  // Payout details are set up on mobius.you, signed in, never from here.
   assert.match(html,
-    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Connect with Stripe<\/a>/)
-  assert.match(html, /Withdrawing: Connect your Stripe account first\./)
-  assert.doesNotMatch(html, /Disconnect/)
+    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Set up payouts<\/a>/)
+  assert.match(html, /Withdrawing: Set up your payout details first\./)
 })
 
 test('a paired service that is not mobius.you is named by its host, with no sign-in link', () => {
   // Only the earnings panel: the wallet above names its own host.
   const panel = markup => markup.slice(markup.indexOf('credits-earnings-title'))
   const html = panel(withEarnings(EARNINGS, { earnings: { serviceHost: 'credits.example.net' } }))
-  assert.match(html, /Connect your Stripe account with the credits service at credits\.example\.net\./)
+  assert.match(html, /Set up your payout details with the credits service at credits\.example\.net\./)
   assert.doesNotMatch(html, /mobius\.you|signed in|<a /)
-  assert.doesNotMatch(html, /Connect with Stripe/)
+  assert.doesNotMatch(html, /Set up payouts/)
 
-  const linked = panel(withEarnings({ ...EARNINGS, connected: true, transfers_active: true },
+  const linked = panel(withEarnings({ ...EARNINGS, recipient: BANK },
     { earnings: { serviceHost: 'credits.example.net' } }))
   assert.doesNotMatch(linked, /mobius\.you|<a /)
 })
 
-test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
+test('payout details that are ready take a withdrawal and are managed on mobius.you', () => {
   const html = withEarnings({
-    ...EARNINGS, connected: true, transfers_active: true, destination: '…a1b2',
-    withdraw_available: true, withdrawable_micro: 8_000_000, withdraw_unavailable_reason: null,
-    destination_ref: 'account-a',
+    ...EARNINGS, recipient: BANK, withdraw_available: true, withdrawable_micro: 8_000_000,
+    withdraw_unavailable_reason: null, destination_ref: 'account-a',
   }, { earnings: { pairing: 'p-old' } })
-  assert.match(html, /Linked to your Stripe account \(…a1b2\)\./)
-  // Managing the account sits under the Stripe row, opened like Railway's.
-  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-stripe"/)
-  assert.doesNotMatch(html, /Connect with Stripe/)
-  assert.match(html, /<button[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw to Stripe/)
-  assert.match(html, /settings-badge--success[^>]*>Connected/)
-  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Withdraw to Stripe/)
-})
-
-test('an unconfirmed withdrawal offers a safe check instead of a second send', () => {
-  const html = withEarnings({
-    ...EARNINGS, connected: true, transfers_active: true,
-    withdraw_available: true, withdrawal_unresolved: true,
-  })
-  assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
-  assert.match(html, /never starts another/)
+  assert.match(html, /Withdrawals go to your bank account in Germany \(EUR\)\./)
+  // Managing them sits under the Payouts row, opened like Railway's.
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-payouts"/)
+  assert.match(html, /settings-badge--success[^>]*>Ready/)
+  assert.match(html, /<button(?![^>]*disabled)[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw</)
 })
 
 for (const [status, reason] of [
-  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
+  ['pending', 'a withdrawal is still being sent'],
   ['pending', 'credits are owing; the debt must be paid before this withdrawal can be sent'],
+  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
 ]) {
-  test(`a withdrawal waiting on something else says what, not to check again (${status})`, () => {
+  test(`an open withdrawal says where it stands and offers only a check (${reason})`, () => {
     const html = withEarnings({
-      ...EARNINGS, connected: true, transfers_active: true, withdrawal_status: status,
+      ...EARNINGS, recipient: BANK, withdrawal_status: status, withdrawable_micro: 8_000_000,
       withdraw_available: false, withdrawal_unresolved: true, withdraw_unavailable_reason: reason,
     })
     assert.ok(html.includes(`Withdrawing: ${reason[0].toUpperCase()}${reason.slice(1)}.`))
-    assert.doesNotMatch(html, /check again|Checking it/i)
-    assert.match(html, /<button[^>]*disabled=""[^>]*>Check withdrawal/)
+    assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
+    assert.doesNotMatch(html, />Withdraw</)
   })
 }
 
@@ -490,44 +542,54 @@ test('a wallet without earnings or payout access shows neither an earnings panel
 })
 
 test('payout outcomes say where the money went or that it is safe', () => {
-  assert.deepEqual(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
-    { provisional: false, text: '$8 is on its way to your Stripe account.' })
-  const pending = payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd')
+  const answer = { receive_amount_minor: 34_123, receive_currency: 'bam', quote: null }
+  assert.deepEqual(payoutOutcome('confirm', { ...answer, status: 'sent' }, 'gbp'),
+    { provisional: false, text: '341.23 BAM is on its way to your bank.' })
+  const pending = payoutOutcome('confirm', { ...answer, status: 'pending' }, 'gbp')
   assert.equal(pending.provisional, true)
   assert.match(pending.text, /money is safe/)
-  const review = payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd')
+  const review = payoutOutcome('confirm', { ...answer, status: 'needs_review' }, 'gbp')
   assert.equal(review.provisional, true)
   assert.match(review.text, /person at Möbius/)
-  // Reversed: the transfer comes back to earnings, but any debt repaid before
-  // it stays repaid, so nothing promises the earnings are as they were.
-  const reversed = payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd')
-  assert.deepEqual(reversed,
-    { provisional: false, text: 'Stripe reversed this transfer, and $8 went back to your earnings.' })
-  assert.doesNotMatch(reversed.text, /unchanged/)
+  assert.deepEqual(payoutOutcome('cancel', { ...answer, status: 'canceled' }, 'gbp'),
+    { provisional: false, text: 'Withdrawal cancelled. The money is back in your earnings.' })
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'canceled' }, 'gbp').text, /was not sent/)
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'returned' }, 'gbp').text, /bank returned.*less Stripe’s fee/)
+})
+
+test('a quote sends nothing: a first one shows itself, and a replacement asks again', () => {
+  assert.deepEqual(payoutOutcome('quote', { payout_id: 'w-1' }, 'gbp'), { provisional: true, text: null })
+  const replaced = payoutOutcome('confirm', { status: 'quoted', quote: { payout_id: 'w-1', quote_version: 2 } }, 'gbp')
+  assert.equal(replaced.provisional, false)
+  assert.match(replaced.text, /nothing was sent.*confirm again/)
 })
 
 test('a receipt without a readable amount never states one', () => {
   for (const amount of [undefined, null, '', 'NaN', 'abc', '-8.00', '8.00.1', {}, '1e3']) {
-    const sent = payoutOutcome('withdraw', { status: 'done', amount }, 'usd').text
-    assert.equal(sent, 'Your withdrawal is on its way to your Stripe account.', String(amount))
-    const returned = payoutOutcome('withdraw', { status: 'reversed', amount }, 'usd').text
-    assert.equal(returned, 'Stripe reversed this transfer, and the withdrawal amount went back to your earnings.')
+    const sent = payoutOutcome('confirm', { status: 'sent', receive_amount_minor: amount, receive_currency: 'bam' }, 'usd').text
+    assert.equal(sent, 'Your withdrawal is on its way to your bank.', String(amount))
     const kept = payoutOutcome('convert', { status: 'done', amount }, 'usd').text
     assert.equal(kept, 'Your earnings became credits, after paying off any credits you owed.')
-    for (const text of [sent, returned, kept]) assert.doesNotMatch(text, /\$|NaN/)
   }
 })
 
-test('only a confirmed reversal says nothing moved; any other answer is unknown, not a failure', () => {
+test('any answer that does not say what happened is unknown, not a failure', () => {
   for (const result of [{}, null, undefined, { status: '' }, { status: 'processing', amount: '8.00' }]) {
-    for (const action of ['withdraw', 'convert']) {
+    for (const action of ['confirm', 'cancel', 'convert']) {
       const outcome = payoutOutcome(action, result, 'gbp')
       assert.equal(outcome.provisional, true)
       assert.doesNotMatch(outcome.text, /unchanged|did not go through|on its way|of earnings became credits/)
       assert.match(outcome.text, /could not confirm/)
     }
   }
-  assert.match(payoutOutcome('withdraw', {}, 'gbp').text, /checking never starts another/)
+  assert.match(payoutOutcome('confirm', {}, 'gbp').text, /checking never starts another/)
+})
+
+test('received amounts use the bank currency’s own minor unit', () => {
+  for (const [amount, currency, text] of [
+    [34_123, 'bam', '341.23 BAM'], [12_000, 'gbp', '£120.00'], [12_345, 'jpy', '12345 JPY'],
+    [500, 'mga', '500 MGA'], [12_345, 'kwd', '12.345 KWD'], [null, 'bam', ''], [1.5, 'bam', ''], [100, null, ''],
+  ]) assert.equal(receivedMoney(amount, currency), text)
 })
 
 test('a payout request lost on the way is uncertain; a refusal is definite', () => {
@@ -537,7 +599,7 @@ test('a payout request lost on the way is uncertain; a refusal is definite', () 
     assert.equal(payoutErrorUncertain(lost), true, String(lost?.status))
   }
   for (const refused of [error(409, 'pairing_changed'), error(409), error(422), error(400), error(403),
-    error(502, 'payouts_unsupported')]) {
+    error(502, 'payouts_unsupported'), error(503, 'withdrawal_refused')]) {
     assert.equal(payoutErrorUncertain(refused), false, `${refused.status} ${refused.code}`)
   }
 })
@@ -545,18 +607,18 @@ test('a payout request lost on the way is uncertain; a refusal is definite', () 
 test('a conversion never promises its whole amount as spendable while credits may be owed', () => {
   // The service pays debt out of a conversion first; its receipt names the gross amount.
   const { text } = payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd')
-  assert.equal(text, '$8 of earnings became credits, after paying off any credits you owed.')
+  assert.equal(text, '$8.00 of earnings became credits, after paying off any credits you owed.')
   assert.doesNotMatch(text, /you can spend/)
 })
 
 test('credit amounts read in the service currency and reasons read as sentences', () => {
   assert.equal(earningsMoney('12.50', 'usd'), '$12.50')
-  assert.equal(earningsMoney('3', 'gbp'), '£3')
-  assert.equal(earningsMoney('8.004', 'usd'), '$8')
+  assert.equal(earningsMoney('3', 'gbp'), '£3.00')
+  assert.equal(earningsMoney('8.004', 'usd'), '$8.00')
   // Half cents round up from the digits as written, never through a float.
   assert.equal(earningsMoney('1.005', 'usd'), '$1.01')
   assert.equal(earningsMoney('1.015', 'usd'), '$1.02')
-  assert.equal(earningsMoney('1.0049', 'usd'), '$1')
+  assert.equal(earningsMoney('1.0049', 'usd'), '$1.00')
   assert.equal(earningsMoney(1_005_000 / 1_000_000, 'usd'), '$1.01')
   assert.equal(sentence('stripe is still checking your account'), 'Stripe is still checking your account.')
   assert.equal(sentence('the smallest withdrawal is $1.00'), 'The smallest withdrawal is $1.00.')

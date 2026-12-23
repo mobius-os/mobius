@@ -80,7 +80,7 @@
   padding-left: 16px;
   padding-right: 16px;
   background: var(--bg); /* CONTRACT: opaque — bar floats above content, must hide whatever scrolls under it */
-  border-bottom: 1px solid var(--border-light); /* Phone header keeps a subtle edge; desktop removes it below. */
+  border-bottom: 1px solid var(--shell-divider); /* Phone header keeps a faint edge; desktop removes it below. */
   position: relative;
   z-index: 100;
   -webkit-tap-highlight-color: transparent;
@@ -363,7 +363,7 @@
   height: var(--drawer-top-offset);
   z-index: -1;
   background: var(--bg);
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
 }
 
 .shell--compact-menu-open .shell__bar > .shell__brand {
@@ -564,7 +564,7 @@
   overflow-x: auto;
   overflow-y: hidden;
   padding: 4px 8px;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
   background: var(--bg);
   /* Keep the tab row pannable without exposing the browser's transient native
      horizontal-scroll thumb as a stray mark beneath the first tab. These
@@ -924,46 +924,55 @@
   top: 50%;
   width: 44px;
   height: 44px;
-  margin: -24px 0 0 -22px;
+  margin: -22px 0 0 -22px;
   pointer-events: none;
   z-index: 0;
   animation: shell-flame-kindle 520ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
-/* The bed: a static violet glow, gently breathing in opacity. */
+/* Geometry is concentric with the ring: the box centre is the mark's centre,
+   and the tongues rise from inside the ring's hole and spread evenly over its
+   top edge (never straddling the band, where one side would peek out and the
+   other hide). The bed: a static glow, a circle a few px wider than the 28px
+   mark so its halo is even all round, gently breathing in opacity. */
 .shell__flame::before {
   content: "";
   position: absolute;
-  inset: 8px 6px 4px;
+  inset: 4px;
   border-radius: 50%;
-  background: radial-gradient(ellipse at 50% 60%, var(--flame) 0%, var(--flame-veil) 48%, transparent 72%);
+  background: radial-gradient(circle closest-side, var(--flame) 0%, var(--flame-veil) 68%, transparent 100%);
   animation: shell-flame-breathe 6.2s ease-in-out infinite alternate;
 }
 .shell__flame-tongue {
   position: absolute;
-  bottom: 12px;
+  bottom: 18px;
   width: 9px;
   height: 22px;
   border-radius: 50% 50% 45% 45% / 70% 70% 30% 30%;
   background: radial-gradient(ellipse 50% 60% at 50% 72%, var(--flame-hot) 0%, var(--flame) 45%, var(--flame-veil) 70%, transparent 100%);
+  /* Soft roots: the base fades into the glow, so no rounded tongue bottom
+     shows through the ring's hole. A static mask, so it moves with the
+     tongue's transform and never repaints per frame. */
+  -webkit-mask-image: linear-gradient(to top, transparent, #000 55%);
+  mask-image: linear-gradient(to top, transparent, #000 55%);
   transform-origin: 50% 100%;
   will-change: transform, opacity;
 }
 .shell__flame-tongue:nth-child(1) {
-  left: 8px; height: 27px;
+  left: 11.5px; height: 24px;
   animation: shell-flame-lick-a 3.05s ease-in-out infinite;
 }
 .shell__flame-tongue:nth-child(2) {
-  left: 17px; height: 31px; width: 10px;
+  left: 17px; height: 25px; width: 10px;
   animation: shell-flame-lick-b 4.25s ease-in-out -1s infinite;
 }
 .shell__flame-tongue:nth-child(3) {
-  left: 27px; height: 25px;
+  left: 23.5px; height: 24px;
   animation: shell-flame-lick-c 5.15s ease-in-out -3s infinite;
 }
 .shell__flame-ember {
   position: absolute;
-  left: 24px;
-  bottom: 34px;
+  left: 21px;
+  bottom: 36px;
   width: 2px;
   height: 2px;
   border-radius: 50%;
@@ -1200,7 +1209,7 @@
     z-index: 2;
     width: var(--desktop-rail-width);
     background: var(--bg);
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1219,7 +1228,7 @@
     align-items: center;
     background: var(--bg);
     border: 0;
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1287,7 +1296,7 @@
     align-items: center;
     /* Continue the drawer's right edge through its desktop header so the
        brand and quick actions belong to one visually bounded column. */
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     border-bottom: 0;
   }
 
@@ -1445,4 +1454,56 @@
 .shell--project-phone .notification-center .global-search-button,
 .shell--project-phone .notification-center .notification-bell {
   display: none;
+}
+
+/* Settings → Customization sidebar "hidden" / "auto" (Shell.jsx railHidden):
+   the closed sidebar leaves no rail. The workspace takes the full width and a
+   slim handle on the left edge opens it. A peek ("auto") wears the docked
+   look over the content without reserving its width. */
+@media (min-width: 1024px) {
+  .shell--rail-hidden {
+    --desktop-rail-width: 0px;
+  }
+  .shell--rail-hidden::before,
+  .shell--rail-hidden .shell__bar {
+    display: none;
+  }
+  .shell__sidebar-handle {
+    /* Inside the shell like .shell__bar, not a window-scoped overlay. */
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 101;
+    width: 10px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .shell__sidebar-handle::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 3px;
+    width: 4px;
+    height: 40px;
+    margin-top: -20px;
+    border-radius: 2px;
+    background: var(--border);
+    transition: background-color 120ms ease, height 120ms ease;
+  }
+  .shell__sidebar-handle:hover::after,
+  .shell__sidebar-handle:focus-visible::after {
+    background: var(--muted);
+  }
+  .shell__sidebar-handle:focus-visible {
+    outline: none;
+  }
+  .shell--drawer-peek > .shell__tabstrip,
+  .shell--drawer-peek > .shell__content {
+    margin-left: 0;
+  }
+  .shell--drawer-peek::before,
+  .shell--drawer-peek .drawer--persistent {
+    box-shadow: 8px 0 32px color-mix(in srgb, #000 28%, transparent);
+  }
 }

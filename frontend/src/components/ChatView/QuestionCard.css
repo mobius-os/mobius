@@ -493,11 +493,13 @@
   cursor: pointer;
   transition: background .15s, opacity .15s;
 }
+/* Outlined: the band is placed from the padding edge, inside the 1px border,
+   so it reaches one border further to give a touch the full 44px. */
 @media (any-pointer: coarse) {
   .qcard__submit::after {
     content: "";
     position: absolute;
-    inset: calc(-1 * var(--card-action-touch-reach)) 0;
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
   }
 }
 .qcard--grouped .qcard__submit {

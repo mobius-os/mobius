@@ -218,7 +218,12 @@ of the app's source, so it is reviewed, versioned and published with the code:
 - Apply the app so the listing is in its accepted source, then check it with
   `mapi "/api/community/publications/github/preview?app_id=<id>"`. Its
   `checklist` names every unmet item at once, and `ready` is true only when
-  `listing` is exactly what the Store will publish.
+  `listing` is exactly what the Store will publish. A `payments` item is about
+  the owner's own payout setup, not the listing: leave it to them, and never
+  remove an app's payments to clear it. With `ready` true, it only says that
+  this couldn't be checked; publishing asks again. If a publish was cut off and
+  payouts were refused since, the Store's Publish tab can look for the version
+  on GitHub without sending anything.
 - The owner can also write the listing by hand in the Store's Publish tab,
   which saves it into this same source. An older app with no `mobius.json`
   needs an agent to create one first, preserving its existing permissions,
@@ -398,7 +403,11 @@ manifest, layered by how always-on they are:
   (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
   (`{"models": [rows]}`), using its own token, without an update. Rows follow
   the same rules as the manifest's `models`; the endpoint, key and
-  `default_model` stay the declared ones.
+  `default_model` stay the declared ones. For a large catalogue where the owner
+  picks the whole list and its default, add `"chosen_models": "<file>.json"`
+  instead and write `{"models": [rows], "default_model": "id"}` to that file
+  through the storage API; a valid list replaces the declared models. Neither
+  flag asks for a new permission in an update review.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
@@ -625,6 +634,7 @@ window messages; read them with `subscribe` or a `message` listener that checks
   those fields. `"lines-v1"` means a row's `lines` below; without it put the
   change size in `meta` as text. `"ask-v1"` means `ask` below; it is listed
   only when the owner has also granted your app `chat.blocks.ask`.
+  `"tap-confirm-v1"` means `direct` in the confirmation contract below.
 - `{type:'moebius:app-block-refresh', sessionId, generation, reason}`, a hint
   to re-read your own state: `reason` is `turn` (a turn in this chat
   settled) or `visible` (the tab became visible again). It is sent only to a
@@ -641,7 +651,9 @@ window messages; read them with `subscribe` or a `message` listener that checks
   relies on this: a `confirm` still unacknowledged when the document reloads
   is held for recovery, while an unacknowledged `activate` or `cancel` is
   simply discarded and the controls come back. An action that needs no list
-  still goes through `confirming`.
+  still goes through `confirming`. A `confirm` also carries `confirmation`,
+  the list that was on screen when it was pressed, as the host read it
+  (`title` and `facts`), and a one-tap one carries the button's `label`.
 
 A message for another session or document `generation`, or for a module without
 the export, is stopped before any app listener sees it. A reload or app update
@@ -657,7 +669,7 @@ any report with a missing, older or newer generation, acknowledgements
 included.
 
 - `actions`: up to 24 `{key, label?, disabled?, busy?, hidden?, open?,
-  confirming?, confirmation?, note?, tone?, status?, statusTone?, links?,
+  confirming?, confirmation?, direct?, note?, tone?, status?, statusTone?, links?,
   badges?}`, one per key from `actions` (a key you do not report stays
   "Loading…"; use `hidden: true` to remove its control). Unknown keys are
   dropped. Text is plain and bounded (`label` and `status` 40, `note` 500);
@@ -809,6 +821,22 @@ whose first row was never on screen never sends `confirm`. Treat
 `confirm` as a request: check it again in the app before acting, and report
 `busy` and then the result.
 
+**One-tap confirmation** (`tap-confirm-v1`). When the list you would show
+after `activate` is already known from your own data, report the action as
+`confirming: true` with that `confirmation` and `direct: true` from the start.
+The list is drawn as the block's rows, and the action is one button under its
+own `label` (no "Not now"; nothing is pending to cancel) that sends `confirm`.
+It arms exactly like Confirm above. Because no `activate` ran first, the
+`confirm` approves only the list that was on screen: re-check in the app, act
+only if what you would do is still exactly the message's `confirmation` and
+`label`, and otherwise do nothing, report why, and show the current list for a
+new press. Compare with the message, not with your last report: the reader may
+have pressed just before the host drew it. A new list or label starts a new
+showing. Report `direct` only while `context.latest` is true: a confirming card
+keeps its document loaded. A host without the
+feature ignores `direct` and draws "Not now" and Confirm, so keep `activate`
+there.
+
 ---
 
 ## Storage — `window.mobius.storage` is the default
@@ -848,6 +876,8 @@ window.mobius.online                        // boolean
 await window.mobius.storage.pendingCount()  // unsynced writes — for sync logic only, never rendered as UI
 ```
 
+`set()`, `setText()`, `setBlob()` and `remove()` resolve `{ synced: true }` once the server accepted the write (removing a path that is already absent counts) and `{ queued: true }` when the server has not accepted it yet: it is saved on this device only and syncs later, or a newer write on the same path replaced it and reports its own outcome. A write the server refuses rejects with an error whose `code` is `'dead_letter'` (with its HTTP `status`), and the local copy returns to the server's value. Catch it where the person acted and tell them; never report a refused delete as done.
+
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 
 ### Keys — ask once, then borrow through the vault
@@ -855,6 +885,9 @@ Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path;
 Never put API keys, access tokens, or passwords in `window.mobius.storage`, source files, shared storage, chat, or logs, and never build a field that asks the owner to paste a key into the app. Keys live in the owner's key vault (**Settings › Keys**). The owner and the owner's agents may read them; **an app never receives a value**, not in its frame, service or job. An app borrows a key: it names the key and the destination, and Möbius sends the request with the key added.
 
 1. **Ask once.** `POST /api/keys/requests` with the app's own token. It answers `granted`, `pending` or `denied`, and asking again is how the app checks. Nothing notifies the owner: Möbius asks them in a dialog over your app while they have it open (straight away, or the next time they open it), so ask when the owner does something that needs the key. Describe exactly what the app needs: the sites, methods and paths, and how the key is sent (`inject`: a header, with an optional prefix, or a query parameter; headers sites log as metadata, such as `User-Agent`, are refused). A service that needs more than one token (a username and password, an id plus a secret, a secret in the body) asks for a key of several `parts` (`[{name, label, secret?}]`, names only, never values; the owner pastes each on the card) with a matching `inject`: `{type: basic, username, password}`, or `{type: slots, slots: [...]}` placing parts in header templates (`Token {id}:{secret}`), query parameters or JSON/form body fields. A service that signs requests or mints tokens uses `{type: aws_sigv4, ..., service: s3}` (S3-compatible storage only: S3, R2, B2, MinIO; other AWS APIs are refused) or `{type: jwt_bearer, ...}` (Google service accounts, GitHub Apps), and a user's own sign-in (OAuth 2) uses `{type: oauth2_refresh, ...}` (below); the vault signs and the secret never reaches the app. Mark a key-file part `multiline: true`. Parts proposed as not secret are shown in the clear and not redacted, and the part that is the secret itself is always secret. The exact shapes are in the vault design (KEY_VAULT_DESIGN.md, Keys with several parts). Name exact hosts: a request for `*.example.com` is refused, because on a shared domain (`*.workers.dev`, `*.vercel.app`, `*.supabase.co`) anyone can own a subdomain. Only the owner can allow every subdomain, on the key's page. The owner sees the app's name, your reason, the sites and methods and, for a new key, how it is sent; only what they approve takes effect, and the sites they approve are for your app alone. An app may hold at most ten open requests. If the app already has the key and asks for sites it lacks, the answer stays `granted` for the sites it has, lists the missing ones in `sites_not_allowed`, and reports the owner's answer on them in `sites_request` (`pending` or `denied`); asking again is how the app checks. If the owner switched the app off on the key's page, the answer is `paused` and borrows are refused until they switch it back on; tell the owner rather than asking again.
+
+   **Ask in your own page.** By default the owner answers in a dialog over your app. When your page has a natural place for the question (a setup step that says "add your token"), mark it with an empty block element and `const unmark = window.mobius.keys.showRequestIn(element, 'my-key')` (call `unmark()` when the element goes away). Möbius then draws the same request card, paste field included, in that spot instead of the dialog: it is painted by the shell over your frame, so your app still never sees what the owner types, and the element is given the card's height so your page flows around it (zero while nothing for that key waits). The card is cut to the part of your page the element shows in, so it scrolls out of its scroll container, up or sideways, like the rest of its content; it never runs past the bottom of that part of your page, and a longer form scrolls inside the card (the element still gets the card's whole height, so your layout does not change). An area too short to answer in, even fully in view (under about 200 px, like a small inset scroller), has the request asked in the dialog instead, so give the spot room. A header inside that scroll container (`position: sticky`), or fixed over a scrolling page, must be declared with `scroll-padding-top` on the container (or on `html`) for the card to stay clear of it and its taps; a header outside the scroll container needs nothing. When keyboard focus moves into the card Möbius scrolls your page to it, as for any focused control, respecting the same `scroll-padding`. A spot only places a request you already asked for; a request whose key never had a spot still shows in the dialog. Once you have marked a spot for a key, unmarking it (the owner moved to another page) keeps that key's waiting request out of the dialog until your page marks a spot for it again, so ask only where the owner will come back to answer.
+
 2. **Borrow.** Send the ordinary HTTPS request to `/api/keys/use/<key>/<host>/<path>?<query>` with the app's token. Möbius identifies the app from that token, the vault checks the owner's grant and the sites approved for your app, adds the key, and returns the site's answer. HTTPS on port 443 only. Redirects come back unfollowed: the status is the site's 3xx and its target is in the `X-Vault-Location` header (there is no `Location`, so `fetch` never follows it). An echoed key is redacted. Answers stream back as they arrive, so server events and streamed model output work, though the last few hundred bytes of each piece wait for the next one (that hold-back is what keeps redaction safe), so an event can arrive slightly late. Of the site's answer headers only these reach the app: `Content-Type`, `Content-Language`, `Content-Disposition`, `ETag`, `Last-Modified`, `Expires`, `Vary`, `Retry-After` and the `RateLimit*` and `X-RateLimit-*` families. A service or job reads them all. The app's frame is a separate origin, so its `fetch` reads all but `Vary`, and of the rate-limit families only `RateLimit`, `RateLimit-Policy`, `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; any other (such as `X-RateLimit-Used`) reads as `null` there. Both read `X-Vault-Location` and `X-Vault-Denied`. A broken-off answer ends as a failed read, never as a short complete one. A borrow ends after 300 seconds. A busy vault answers 429, and so does a borrow while the same app already has 8 running: retry later.
 
 ```jsx

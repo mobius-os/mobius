@@ -21,11 +21,14 @@ const appAsk = (app, key, extra = {}) => ({
   ticket: `t-${key}`, sites: [TILES], inject: null, chat_id: null, key_exists: true, granted: false, ...extra,
 })
 
+// Rendered as an app already in view for a while (no grace left), unless a
+// test passes dialogGraceMs itself.
 function render(props, requests) {
   const client = new QueryClient()
   client.setQueryData(appQueries.list.key, [{ id: 7, name: 'Weather' }, { id: 8, name: 'Notes' }])
   client.setQueryData(KEYS_QUERY, { available: true, keys: [], requests })
-  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AppKeyRequestCard, props)))
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(AppKeyRequestCard, { dialogGraceMs: 0, ...props })))
 }
 
 const waiting = [appAsk(7, 'maps'), appAsk(7, 'tiles'), appAsk(8, 'notes_api')]
@@ -120,4 +123,31 @@ test('every app frame version sits in the one branch the dialog holds inert', as
   const { readFile } = await import('node:fs/promises')
   const canvas = await readFile(new URL('../../AppCanvas/AppCanvas.jsx', import.meta.url), 'utf8')
   assert.match(canvas, /<div className="canvas-frames">\s*\{frameVersions\.map\(\(v\) => \{[^]*?<iframe\b[^]*?\}\)\}\s*<\/div>/)
+})
+
+test('a request whose key the app marked a spot for leaves the dialog for that spot, in the page', () => {
+  const spot = { id: 'spot-1', key: 'maps', rect: { top: 120, left: 24, width: 480 } }
+  const html = render({ appId: 7, spots: [spot] }, [appAsk(7, 'maps')])
+  // No dimmed dialog over the app; the spot layer lets every other tap through.
+  assert.doesNotMatch(html, /aria-modal|role="dialog"/)
+  assert.match(html, /class="app-key-request app-key-request--spots"/)
+  // A spot for another key changes nothing.
+  assert.match(render({ appId: 7, spots: [{ ...spot, key: 'tiles' }] }, [appAsk(7, 'maps')]), /role="dialog" aria-modal="false"/)
+  // A withdrawn one (the owner moved to another page) keeps its key's
+  // request out of the dialog until the page marks a spot again.
+  const away = render({ appId: 7, spots: [{ ...spot, rect: null }] }, [appAsk(7, 'maps')])
+  assert.doesNotMatch(away, /role="dialog"|app-key-request__card/)
+  // A spot in an area too short to answer in (an 85 px inset scroller): the dialog instead.
+  const short = { ...spot, clip: { top: 100, left: 0, bottom: 185, right: 390, room: 85 } }
+  assert.match(render({ appId: 7, spots: [short] }, [appAsk(7, 'maps')]), /role="dialog" aria-modal="false"/)
+})
+
+test('an app just come into view gets time to mark its spots before a request opens the dialog', () => {
+  const spot = { id: 'spot-1', key: 'maps', rect: { top: 120, left: 24, width: 480 } }
+  // No spot yet: nothing flashes up over the loading app.
+  assert.doesNotMatch(render({ appId: 7, dialogGraceMs: 3000 }, [appAsk(7, 'maps')]), /role="dialog"/)
+  // A spotted request shows in its spot straight away; one without waits.
+  const html = render({ appId: 7, spots: [spot], dialogGraceMs: 3000 }, [appAsk(7, 'maps'), appAsk(7, 'tiles')])
+  assert.doesNotMatch(html, /aria-modal|role="dialog"/)
+  assert.match(html, /class="app-key-request app-key-request--spots"/)
 })

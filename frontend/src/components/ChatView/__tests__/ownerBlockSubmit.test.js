@@ -512,6 +512,9 @@ for (const [device, viewport, mobile] of SIZES) {
       page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
       await page.goto(`${shell.origin}/shell/?chat=asks&delay=150&several=1`)
       await page.waitForSelector('.owner-requests-row .qcard__submit', { timeout: 60000 })
+      // The shell's base stylesheet, which defines the button's touch reach,
+      // comes with main.jsx, which this page skips.
+      await page.addStyleTag({ url: '/src/index.css?direct' })
       await settled(page)
       const drawn = await page.evaluate(() => {
         const block = document.querySelector('.owner-requests-row .qcard.owner-requests')
@@ -536,7 +539,7 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.equal(drawn.hint, 'Select all that apply')
       // 36px, in the shell's whole-pixel desktop density on a desktop.
       assert.equal(drawn.minHeight, `${drawn.dense ? densityRound(36, DESKTOP_DENSITY, { even: true }) : 36}px`, 'Submit is drawn 36px tall')
-      assert.equal(drawn.afterTop, mobile ? '-4px' : null, mobile ? 'a 44px touch target on a phone' : 'no touch band for a mouse')
+      assert.equal(drawn.afterTop, mobile ? '-5px' : null, mobile ? 'a 44px touch target on a phone: 34px inside the border, and 5px each side' : 'no touch band for a mouse')
 
       await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [data-request-id="r-areas"] [role="checkbox"]')]
         .find(option => option.textContent.includes('Sync')).click())

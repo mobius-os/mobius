@@ -1,5 +1,5 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
@@ -24,6 +24,8 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
+import ListRow from '../ui/ListRow.jsx'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
@@ -45,8 +47,6 @@ import {
   settleDrawerSwipe,
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
-import InstallSheet from './InstallSheet.jsx'
-import AppsDirectory from './AppsDirectory.jsx'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
@@ -65,7 +65,6 @@ import {
   useLocalDayStart,
   withRecentsDateHeadings,
 } from './recentsByDate.js'
-import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
@@ -91,6 +90,13 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
 import { drawerRowUnread } from './appBadge.js'
 import './Drawer.css'
+
+// The Apps pane and the install and share sheets open on request, so their code
+// downloads then rather than with the drawer every launch needs. Each sits in
+// its own LazySurface: a failed download stays inside that pane or sheet.
+const AppsDirectory = lazy(() => import('./AppsDirectory.jsx'))
+const InstallSheet = lazy(() => import('./InstallSheet.jsx'))
+const ShareAppSheet = lazy(() => import('./ShareAppSheet.jsx'))
 
 const LIST_TABS = ['recents', 'archived']
 const LIST_TAB_KEY = 'mobius:drawer:list-tab'
@@ -1303,7 +1309,7 @@ export default function Drawer({
                         <span className="drawer__date-toggle-text">
                           {item.label}
                           <ChevronDown
-                            className={`drawer__apps-card-chevron${item.collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+                            className="drawer__date-chevron"
                             width={14}
                             height={14}
                             aria-hidden="true"
@@ -1409,6 +1415,7 @@ export default function Drawer({
         // Portaled from the drawer, so the Apps pane's own host is provided
         // here rather than inherited from the workspace tree.
         <PaneHostProvider hostRef={appsHostRef}>
+        <LazySurface label="apps-directory">
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1436,6 +1443,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </LazySurface>
         </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
@@ -1446,20 +1454,24 @@ export default function Drawer({
         restoreFocusRef={menuRestoreFocusRef}
       />
       {installingApp && (
-        <InstallSheet
-          app={installingApp}
-          onClose={() => setInstallingApp(null)}
-        />
+        <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
+          <InstallSheet
+            app={installingApp}
+            onClose={() => setInstallingApp(null)}
+          />
+        </LazySurface>
       )}
       {sharingApp && (
-        <ShareAppSheet
-          app={sharingApp}
-          apps={apps}
-          onOpenApp={onApp}
-          onPublish={publishHostedApp}
-          onStop={stopHostedApp}
-          onClose={() => setSharingApp(null)}
-        />
+        <LazySurface label="share-app-sheet" onDismiss={() => setSharingApp(null)}>
+          <ShareAppSheet
+            app={sharingApp}
+            apps={apps}
+            onOpenApp={onApp}
+            onPublish={publishHostedApp}
+            onStop={stopHostedApp}
+            onClose={() => setSharingApp(null)}
+          />
+        </LazySurface>
       )}
     </>
   )
@@ -1878,11 +1890,27 @@ const DrawerRow = memo(function DrawerRow({
 
   return (
     <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
-      <button
+      <ListRow
         ref={itemButtonRef}
-        type="button"
-        className={`drawer__item ${active ? 'drawer__item--active' : ''}`}
-        aria-current={active ? 'page' : undefined}
+        active={active}
+        label={label}
+        labelClassName={badgeLabel ? 'drawer__item-text--unread' : ''}
+        leading={kind === 'app' && (
+          <AppIcon item={item} label={label} className="drawer__app-icon" />
+        )}
+        trailing={badgeLabel && (
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+            {badgeLabel}
+          </span>
+        )}
+        // The status column trails the title at a fixed width, so every title
+        // starts at the same edge and markers line up in one column.
+        // aria-label on the marker exposes the state.
+        status={(
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        )}
         // One shared controller resolves a held row only after intent is clear:
         // staying still opens actions, vertical movement reorders a pin, and
         // outward movement places it in the workspace.
@@ -1906,25 +1934,7 @@ const DrawerRow = memo(function DrawerRow({
           suppressRowClickRef.current = false
           openMenuFromKey(event)
         }}
-      >
-        {kind === 'app' && (
-          <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
-        {badgeLabel && (
-          // The app's own count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
-            {badgeLabel}
-          </span>
-        )}
-        {/* Status marker trails the title in a fixed-width slot, so every
-            title starts at the same edge and markers line up in one column.
-            aria-label on the marker exposes the state. */}
-        <span className="drawer__status-slot">
-          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
-        </span>
-      </button>
+      />
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
         // invalid). Opens the chat's owning project.

@@ -68,14 +68,17 @@ test('chat tables wrap prose, retain alignment and widen for unbroken code', asy
   expect(wide.width).toBeGreaterThan(wide.available)
 })
 
-test('line counts stay aligned across saved, live and confirmation rows', async ({ page }) => {
+test('values stay aligned across saved, live and confirmation rows', async ({ page }) => {
   const project = 'owner/repo'
+  const shots = '2 screenshots'
   const lines = { added: 321, removed: 204 }
   const item = { title: 'Review contribution', badges: [], href: '/shell/?app=contribute' }
-  const facts = [{ label: 'Project', value: project }, { label: 'Change', value: '+321 −204', lines }]
+  const facts = [{ label: 'Project', value: project }, { label: 'Screenshots', value: shots },
+    { label: 'Change', value: '+321 −204', lines }]
   const rows = [
     { ...item, facts },
-    { ...item, facts: [], meta: project, lines, appRow: true },
+    // A live row's meta is the app's values joined with ' · ' (Contribute's rowMeta).
+    { ...item, facts: [], meta: `${project} · ${shots}`, lines, appRow: true },
     { ...item, facts, confirmation: true },
   ].map(item => renderToStaticMarkup(createElement(BlockItems, { items: [item], actionFor: () => null })))
 
@@ -88,5 +91,22 @@ test('line counts stay aligned across saved, live and confirmation rows', async 
       nodes.map(node => node.getBoundingClientRect().left))
     expect(live, `live x=${live}; saved x=${saved} at ${width}px`).toBeCloseTo(saved, 0)
     expect(confirming).toBeCloseTo(saved, 0)
+    // A value between two others starts at the same x too: every separator,
+    // not only the one before the change size, has the same width.
+    const [savedShots, liveShots, confirmingShots] = await page.locator('li').evaluateAll((items, text) =>
+      items.map(item => {
+        const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT)
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const at = node.textContent.indexOf(text)
+          if (at < 0 || node.parentElement.closest('dt')) continue
+          const range = document.createRange()
+          range.setStart(node, at)
+          range.setEnd(node, at + text.length)
+          return range.getBoundingClientRect().left
+        }
+        return NaN
+      }), shots)
+    expect(liveShots, `live x=${liveShots}; saved x=${savedShots} at ${width}px`).toBeCloseTo(savedShots, 0)
+    expect(confirmingShots).toBeCloseTo(savedShots, 0)
   }
 })

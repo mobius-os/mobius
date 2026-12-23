@@ -5,9 +5,10 @@ Each saved transcript item is a ``chat_messages`` row keyed by
 lookup hints, never keys. Every write goes through a ``chat_writer`` domain
 command, which calls the mutation functions below inside its transaction and
 leaves commit/rollback to that command. The one sanctioned direct append is
-``owner_input_requests._stage_unanswered_record``: it runs in the caller's
+``owner_input_requests._stage_unanswered_record`` (and its sibling
+``stage_owner_message_record``): it runs in the caller's
 request-closure/claim-release transaction, so the closed status and its
-unanswered history row commit or roll back together. Sending that append to
+history row commit or roll back together. Sending that append to
 the separate writer actor after commit could leave either half missing.
 A ``before_commit`` hook keeps each changed chat's ``has_messages`` and
 ``updated_at`` in the same transaction.
@@ -323,6 +324,17 @@ def iterate(db, chat) -> Iterator:
 
 def reverse_iter(db, chat) -> Iterator[tuple[int, object]]:
   return _stream(db, _flushed(db, chat), descending=True)
+
+
+def last_assistant(db, chat):
+  """The chat's newest assistant body, or None, reading only that one row.
+
+  Walking `reverse_iter` for this decodes the whole transcript first (the ORM
+  buffers every row), which a list that asks it of many chats cannot afford.
+  """
+  return db.execute(select(_M.body).where(
+    _M.chat_id == _flushed(db, chat), _M.role == "assistant",
+  ).order_by(_M.seq.desc()).limit(1)).scalar()
 
 
 def read_all(db, chat) -> list:

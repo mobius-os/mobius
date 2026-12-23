@@ -1,0 +1,146 @@
+/* The first tray import can be delayed or fail; neither fallback displays notices. */
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createServer } from 'vite'
+import { findChromium } from '../../../lib/__tests__/chromium.mjs'
+
+const root = resolve(import.meta.dirname, '../../../..')
+const fixture = '/src/components/NotificationsView/__tests__/notificationTray.fixture.jsx'
+const { skip, launch } = await findChromium('the lazy notification tray test')
+let vite, browser, cacheDir, origin
+
+before(async () => {
+  if (skip) return
+  cacheDir = await mkdtemp(join(tmpdir(), 'notification-tray-vite-'))
+  vite = await createServer({
+    root, cacheDir, configLoader: 'runner', appType: 'custom', logLevel: 'error',
+    server: { host: '127.0.0.1', port: 0, hmr: false, ws: false, watch: { ignored: () => true } },
+    plugins: [{
+      name: 'notification-tray-fixture',
+      configureServer(server) {
+        server.middlewares.use(async (req, res, next) => {
+          if (req.url !== '/tray-test') return next()
+          res.setHeader('content-type', 'text/html')
+          res.end(await server.transformIndexHtml(req.url,
+            `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${fixture}"></script></body></html>`))
+        })
+      },
+    }],
+  })
+  await vite.listen()
+  origin = `http://127.0.0.1:${vite.httpServer.address().port}`
+  browser = await launch()
+})
+
+after(async () => {
+  await browser?.close()
+  await vite?.close()
+  if (cacheDir) await rm(cacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+})
+
+async function visit(t, mode) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 797 } })
+  const page = await context.newPage()
+  page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
+  const release = Promise.withResolvers()
+  t.after(async () => { release.resolve(); await context.close() })
+  let seen = 0
+  await page.route(url => url.pathname.startsWith('/api/'), route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/notifications/seen-all') seen += 1
+    const json = path === '/api/notifications' ? [] : { count: seen ? 0 : 1 }
+    return route.fulfill({ json })
+  })
+  await page.route('**/NotificationsView.jsx*', async route => {
+    const current = mode
+    if (current === 'hold') await release.promise
+    if (current === 'fail') await route.abort()
+    else await route.continue()
+  })
+  await page.goto(`${origin}/tray-test`)
+  await page.getByRole('button', { name: 'Notifications, 2 new', exact: true }).waitFor({ timeout: 15_000 })
+  const bell = page.locator('.notification-bell')
+  const panel = page.getByRole('region', { name: 'Notifications' })
+  const unseen = () => page.evaluate(() => window.trayTest.unseen())
+  return { page, bell, panel, unseen, release: release.resolve, seen: () => seen,
+    allow: () => { mode = 'allow' } }
+}
+
+for (const mode of ['hold', 'fail']) {
+  test(`an ${mode === 'hold' ? 'interrupted' : 'unsuccessful'} first download cannot dismiss What's New`, { skip }, async t => {
+    const { page, bell, panel, unseen, release, allow, seen } = await visit(t, mode)
+    await bell.click()
+    if (mode === 'hold') {
+      await page.getByText('Opening…', { exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.getByText('Opening…', { exact: true }).waitFor({ state: 'hidden' })
+      assert.equal(await bell.getAttribute('aria-expanded'), 'false')
+      release()
+    } else {
+      await page.getByRole('alert').getByText("Couldn't open this panel.").waitFor()
+    }
+    assert.equal(await panel.count(), 0)
+    allow()
+    await page.reload()
+    await bell.waitFor()
+    await page.waitForFunction(() => window.trayTest)
+    assert.equal(await unseen(), 1, 'notice must remain eligible after reload')
+    assert.equal(seen(), 0, 'server arrivals must not be acknowledged by a fallback')
+    await bell.click()
+    await panel.getByRole('button', { name: 'Open Customization' }).waitFor()
+  })
+}
+
+test('mounting the tray acknowledges notices already present or arriving during the download', { skip }, async t => {
+  const { page, bell, panel, unseen, release, seen } = await visit(t, 'hold')
+  await bell.click()
+  await page.getByText('Opening…', { exact: true }).waitFor()
+  await page.evaluate(() => window.trayTest.arrival())
+  assert.equal(await unseen(), 1)
+  assert.equal(await page.evaluate(() => window.trayTest.arrivalSeen), false)
+  assert.equal(seen(), 0)
+  const acknowledged = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notifications/seen-all')
+  release()
+  await panel.getByRole('button', { name: 'Open Customization' }).waitFor()
+  await acknowledged
+  await panel.getByText('Arrived during loading').waitFor()
+  await page.waitForFunction(() => window.trayTest.unseen() === 0 && window.trayTest.arrivalSeen)
+  await bell.locator('.notification-bell__badge').waitFor({ state: 'hidden' })
+  assert.equal(seen(), 1)
+})
+
+// Search and the shortcut list download when first opened. A download that
+// fails then stays in that dialog's own closable notice; the header lives on.
+for (const [open, module, name] of [
+  ['openSearch', 'GlobalSearch', 'Search'],
+  ['toggleShortcuts', 'KeyboardShortcutsDialog', 'Keyboard shortcuts'],
+]) {
+  test(`${name} downloads on first open, and a failed download stays in its own notice`, { skip }, async t => {
+    const { page, bell, panel } = await visit(t, 'allow')
+    let blocked = true
+    let requests = 0
+    await page.route(`**/${module}.jsx*`, route => {
+      requests += 1
+      return blocked ? route.abort() : route.continue()
+    })
+    await page.waitForFunction(() => window.trayTest)
+    assert.equal(requests, 0)
+    await page.evaluate(action => window.trayTest.openDialog(action), open)
+    const notice = page.getByRole('alert').filter({ hasText: "Couldn't open this panel." })
+    await notice.waitFor()
+    assert.equal(requests, 1)
+    await notice.getByRole('button', { name: 'Close' }).click()
+    await notice.waitFor({ state: 'detached' })
+    await bell.click()
+    await panel.waitFor()
+
+    blocked = false
+    await page.reload()
+    await page.waitForFunction(() => window.trayTest)
+    await page.evaluate(action => window.trayTest.openDialog(action), open)
+    await page.getByRole('dialog', { name }).waitFor()
+  })
+}

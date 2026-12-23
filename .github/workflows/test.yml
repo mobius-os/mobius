@@ -677,12 +677,45 @@ jobs:
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
 
   e2e:
+    # The required browser check. The browser jobs run in the merge queue and on
+    # manual dispatch; an ordinary pull request skips them, which passes here.
+    # Anywhere else a skipped or cancelled job must not read as success.
+    # Require this job, not the shards: a skipped matrix never reports its
+    # per-shard names, so a pull request would wait on them forever.
+    if: always()
+    needs: [e2e-boot, e2e-tests]
     runs-on: ubuntu-latest
-    # Keep the browser suite available for manual dispatches and any future
-    # merge-group runs, but do not block ordinary pull requests while the
-    # merge queue is disabled. Backend, frontend-unit, privacy, and
-    # upgrade-path remain required. Sharding reduces elapsed browser-suite time for the runs that
-    # do execute.
+    timeout-minutes: 5
+    permissions:
+      actions: read  # read each shard's own conclusion
+    steps:
+      - name: Require every browser job
+        # needs.e2e-tests.result can read "success" when a shard was cancelled
+        # because no runner picked it up (github.com/orgs/community/discussions/211624),
+        # so each shard's own conclusion is checked too, and that none is missing.
+        env:
+          BOOT: ${{ needs.e2e-boot.result }}
+          TESTS: ${{ needs.e2e-tests.result }}
+          SHARDS: '3'  # the size of the e2e-tests matrix
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "e2e-boot: $BOOT, e2e-tests: $TESTS ($GITHUB_EVENT_NAME)"
+          case "$GITHUB_EVENT_NAME $BOOT $TESTS" in
+            "pull_request skipped skipped") exit 0 ;;
+            *" success success") ;;
+            *) exit 1 ;;
+          esac
+          conclusions=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("e2e-tests (")) | .conclusion')
+          echo "$conclusions"
+          [ "$conclusions" = "$(yes success | head -n "$SHARDS")" ]
+
+  e2e-tests:
+    runs-on: ubuntu-latest
+    # Browser tests gate the merge queue, not each pull request push: they need
+    # a full image build. Contribute can dispatch this workflow on a branch to
+    # run them earlier.
     if: github.event_name != 'pull_request'
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
     # before Playwright starts. Leave enough room for one shard's third of the

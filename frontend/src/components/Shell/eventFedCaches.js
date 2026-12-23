@@ -3,6 +3,7 @@ import {
   authQueries,
   chatAppArtifactQueries,
   modelQueries,
+  notificationQueries,
   settingsQueries,
   themeQueries,
 } from '../../hooks/queries.js'
@@ -19,6 +20,7 @@ export function invalidateEventFedCachesAfterReconnect(queryClient) {
     queryClient.invalidateQueries({ queryKey: settingsQueries.owner.key, exact: true }),
     appSourceQueries.invalidate(queryClient),
     chatAppArtifactQueries.invalidateAll(queryClient),
+    notificationQueries.approvals.invalidate(queryClient),
     invalidateAllChatActivity(queryClient),
     queryClient.invalidateQueries({ queryKey: ['projects', 'files'] }),
     queryClient.invalidateQueries({ queryKey: ['projects', 'git'] }),

@@ -40,3 +40,29 @@ export async function disconnectDelivery(page, { alsoAbort = () => false } = {})
     },
   }
 }
+
+/**
+ * Lets a test wait until the page itself may deliver. Until the shell has
+ * applied a ready verdict, a send or answer is queued on the device and an
+ * attachment is kept locally until Send, each by design. Call before the
+ * navigation and await the returned function before the action. The flag is set
+ * a task after the page read the verdict, so the shell has already applied it;
+ * the network response alone arrives earlier than that.
+ */
+export async function watchDeliveryReady(page) {
+  await page.addInitScript(() => {
+    const nativeFetch = window.fetch.bind(window)
+    window.fetch = async (...args) => {
+      const response = await nativeFetch(...args)
+      if (new URL(response.url, location.href).pathname !== '/api/ready') return response
+      const read = response.json.bind(response)
+      response.json = async () => {
+        const verdict = await read()
+        if (response.ok && verdict?.ready === true) setTimeout(() => { window.__testDeliveryReady = true })
+        return verdict
+      }
+      return response
+    }
+  })
+  return () => page.waitForFunction(() => window.__testDeliveryReady === true, undefined, { timeout: 10000 })
+}
