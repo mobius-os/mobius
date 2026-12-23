@@ -3,6 +3,7 @@ import { test, expect } from '@playwright/test'
 import { attachCleanup, createTaggedChat } from './_chatTracker.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
 import { waitForComposerSendable } from './_chatSession.mjs'
+import { watchDeliveryReady } from './_connectivity.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -19,18 +20,26 @@ test('an uploaded attachment survives a chat switch and remains sendable', async
   const draftChat = await createTaggedChat(page, 'attachment-draft')
   const otherChat = await createTaggedChat(page, 'attachment-draft-other')
 
+  // A file attached before delivery is ready stays on the device until Send
+  // and never reaches the session draft. This case covers the uploaded path.
+  const deliveryReady = await watchDeliveryReady(page)
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(draftChat.id)}`, {
     waitUntil: 'domcontentloaded',
   })
   const paintedChat = page.locator('[data-chat-surface="painted"]')
   const composer = paintedChat.getByRole('textbox', { name: 'Message Möbius…' })
   await expect(composer).toBeVisible({ timeout: 8000 })
+  await deliveryReady()
   await composer.fill('Keep this file with my unfinished message')
+  const uploaded = page.waitForResponse(response =>
+    response.request().method() === 'POST'
+    && new URL(response.url()).pathname === `/api/chats/${draftChat.id}/uploads`)
   await paintedChat.locator('input[data-attach="composer"]').setInputFiles({
     name: 'draft-note.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('draft attachment'),
   })
+  expect((await uploaded).ok()).toBe(true)
   await expect(paintedChat.getByRole('button', { name: 'Remove draft-note.txt' }))
     .toBeVisible({ timeout: 8000 })
   await expect.poll(() => page.evaluate((chatId) => {

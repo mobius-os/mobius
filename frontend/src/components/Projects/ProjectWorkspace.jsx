@@ -149,6 +149,8 @@ export default function ProjectWorkspace({
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const unsavedRef = useRef(unsavedFiles)
   unsavedRef.current = unsavedFiles
+  // Lets go of a file's unsaved typing (ProjectFinder).
+  const discardTypingRef = useRef(null)
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
   // Tabs that have been in front. A reload restores the others as tabs only,
@@ -205,6 +207,7 @@ export default function ProjectWorkspace({
     filesKey: nextPath => ['projects', 'files', project.id, nextPath],
     files: (nextPath, options) => api.projects.files(project.id, nextPath, options),
     readFile: (nextPath, options) => api.projects.readFile(project.id, nextPath, options),
+    search: (query, cursor, options) => api.projects.search(project.id, query, cursor, options),
   }, [fileSource, project.id])
   // Ctrl+P (⌘P) opens the finder of the project in front: of two projects
   // side by side, only the focused one's (each keeps its Search button).
@@ -352,11 +355,14 @@ export default function ProjectWorkspace({
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
         await new Promise(resolve => setTimeout(resolve, 150))
       }
-      if (unsavedRef.current.has(path) && !(await confirmDialog({
-        title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
-        message: 'Close it anyway? That last edit will be lost.',
-        confirmLabel: 'Close without saving', tone: 'danger',
-      }))) return
+      if (unsavedRef.current.has(path)) {
+        if (!(await confirmDialog({
+          title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
+          message: 'Close it anyway? That last edit will be lost.',
+          confirmLabel: 'Close without saving', tone: 'danger',
+        }))) return
+        discardTypingRef.current?.(path)
+      }
     }
     removeTab(id)
   }
@@ -759,6 +765,7 @@ export default function ProjectWorkspace({
                     onRequestedFileHandled={() => setRequestedFile(null)}
                     onOpenGit={member ? undefined : () => openSettings('version-control')}
                     file={activeFile}
+                    discardTypingRef={discardTypingRef}
                     openFiles={filePaths}
                     onOpenFile={path => { setDrawerOpen(false); openTab(`file:${path}`) }}
                     explorerNode={filesNode}

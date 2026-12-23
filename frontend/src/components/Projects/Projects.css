@@ -578,6 +578,12 @@
   cursor: pointer;
 }
 .project-finder__conflict button:first-child { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
+/* Typing an earlier visit left unsaved (KeptTyping). */
+.project-finder__kept { flex-wrap: wrap; border-bottom-color: var(--border-light); background: var(--surface); }
+.project-finder__kept > div:first-child { flex: 1 1 240px; }
+.project-finder__kept strong { overflow-wrap: anywhere; }
+.project-finder__kept summary { min-height: 24px; align-content: center; color: var(--muted); font-size: 10px; cursor: pointer; }
+.project-finder__kept pre { max-height: 180px; margin: 4px 0 0; overflow: auto; color: var(--text); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ── Finder ─────────────────────────────────────────────────────────────────── */
 .project-finder {

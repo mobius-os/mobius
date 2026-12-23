@@ -6,6 +6,7 @@
 import { test, expect } from '@playwright/test'
 import { emptyChatPage } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
+import { WHATS_NEW } from '../frontend/src/lib/whatsNew.js'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const CHAT_ID = '20000000-0000-4000-8000-000000000001'
@@ -108,6 +109,11 @@ async function mockNotifications(page, { rows = notifRows(), unreadCount, newCou
 async function setup(page, viewport = { width: 412, height: 915 }) {
   await page.setViewportSize(viewport)
   await page.addInitScript(chatId => localStorage.setItem('moebius_active_chat', chatId), CHAT_ID)
+  // The shell adds a device-local "What's new" row 1.5 s after it mounts.
+  // Mark it seen so the preview holds only the mocked rows.
+  await page.addInitScript(ids => (
+    localStorage.setItem('mobius:whats-new-seen:v1', JSON.stringify(ids))
+  ), WHATS_NEW.map(entry => entry.id))
   await page.route(/\/api\/chats(?:\?.*)?$/, route => {
     if (route.request().method() !== 'GET') return route.fallback()
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(CHATS) })

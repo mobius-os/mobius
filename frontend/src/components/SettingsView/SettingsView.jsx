@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ColorTheme, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -32,8 +32,8 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
-import SettingsSubhead from './SettingsSubhead.jsx'
 import SidebarSettings from './SidebarSettings.jsx'
+import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -1039,8 +1039,6 @@ export default function SettingsView({
   let subhead = null
   let detailBody = null
   if (mobiusAccountOpen) {
-    // The page's own Photo row shows the avatar, so the header carries the
-    // Möbius mark and the account's state rather than a second copy of it.
     const accountState = mobiusAccount.status === 'linked'
       ? 'Linked to mobius.you'
       : mobiusAccount.status === 'managed'
@@ -1051,8 +1049,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Möbius"
-        mark={MobiusLogo && <MobiusLogo />}
-        subtitle={<span>{accountState}</span>}
+        logo={MobiusLogo && <MobiusLogo />}
+        status={<span>{accountState}</span>}
         onBack={closeDetailPage}
       />
     )
@@ -1069,15 +1067,13 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Credits"
-        mark={<Credits width={20} height={20} />}
-        subtitle={<span>Balance and activity</span>}
-        backLabel="Back to Möbius"
+        parent="Möbius"
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
     detailBody = <AccountCredits wallet={wallet} />
   } else if (keysOpen) {
-    subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (
       <KeysGate>
         <KeysPage
@@ -1088,7 +1084,7 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (keyPage !== null) {
-    subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    subhead = <SettingsSubhead title={keyPage || 'New key'} status={<KeyPageSubtitle name={keyPage} />} parent="Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
     detailBody = (
       <KeysGate>
         <KeyPage
@@ -1099,10 +1095,10 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (customizationOpen) {
-    subhead = <SettingsSubhead title="Customization" mark={<ColorTheme width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Customization" onBack={closeDetailPage} />
     detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
-    subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
   } else if (selectedProvider) {
     const row = effectiveBackgroundDraft.find(candidate => candidate.provider === selectedProvider)
@@ -1113,8 +1109,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title={info?.label || selectedProvider}
-        mark={Logo ? <Logo /> : (selectedProvider[0] || '?').toUpperCase()}
-        subtitle={configured
+        logo={Logo && <Logo />}
+        status={configured
           ? (planName ? <span>{planName}</span> : null)
           : <span className="settings-badge">{providerOffLabel(selectedProvider, providerStatusQuery.data?.[selectedProvider])}</span>}
         onBack={closeDetailPage}

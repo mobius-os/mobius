@@ -28,13 +28,14 @@ import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
 import './ProjectSettings.css'
 
-// The pages Settings opens, and the line each shows under its name.
+// The pages Settings opens: each one's icon, on its row and beside its title,
+// and the line under its name.
 const PAGES = {
-  instructions: { title: 'Instructions', copy: 'Agents always follow these.' },
-  memory: { title: 'Memory', copy: 'Shared notes agents add to.' },
-  skills: { title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
-  people: { title: 'People', copy: COLLABORATOR_INTRO },
-  'version-control': { title: 'History and GitHub', copy: 'Nothing is committed or pushed on its own.' },
+  instructions: { Icon: FileText, title: 'Instructions', copy: 'Agents always follow these.' },
+  memory: { Icon: BookOpen, title: 'Memory', copy: 'Shared notes agents add to.' },
+  skills: { Icon: Sparkles, title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
+  people: { Icon: Users, title: 'People', copy: COLLABORATOR_INTRO },
+  'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is committed or pushed on its own.' },
 }
 const KNOWLEDGE_PAGES = ['instructions', 'memory', 'skills']
 
@@ -227,6 +228,7 @@ export default function ProjectSettings({
   const member = membership != null
   const pages = [...KNOWLEDGE_PAGES, ...(member ? ['people'] : canShare ? ['people', 'version-control'] : [])]
   const page = pages.includes(section) ? section : ''
+  const PageIcon = PAGES[page]?.Icon
   const copy = page === 'people' && member ? `The owner decides who is in ${project.name}.` : PAGES[page]?.copy
   const knowledge = useQuery(knowledgeQuery(project.id)).data
   // Editors holding unsaved text, by file, with the name the question uses.
@@ -256,13 +258,13 @@ export default function ProjectSettings({
     const root = scrollRef.current
     if (!root) return
     root.scrollTop = page ? 0 : listTopRef.current
-    root.querySelector(page ? '.settings-subhead__back' : `[data-page="${before}"]`)?.focus({ preventScroll: true })
+    root.querySelector(page ? '.settings-back__link' : `[data-page="${before}"]`)?.focus({ preventScroll: true })
     // On a phone the project's bar holds Back, so the page itself takes focus.
     if (!root.contains(document.activeElement)) root.focus({ preventScroll: true })
   }, [page])
   const openPage = id => { listTopRef.current = scrollRef.current?.scrollTop || 0; onSection(id) }
   const [actionsNode, setActionsNode] = useState(null)
-  const row = (id, Icon, sub) => <Row data-page={id} Icon={Icon} title={PAGES[id].title} sub={isUnsaved[id] ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
+  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={isUnsaved[id] ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
 
   return (
     <div className="project-settings">
@@ -271,7 +273,8 @@ export default function ProjectSettings({
           {page ? (
             <SettingsSubhead
               title={PAGES[page].title}
-              subtitle={copy}
+              logo={<PageIcon strokeWidth={1.75} />}
+              status={copy}
               onBack={() => onSection('')}
               actions={<div ref={setActionsNode} className="project-settings__actions" />}
             />
@@ -279,13 +282,13 @@ export default function ProjectSettings({
             <header className="settings__header"><h1 className="settings__title">Settings</h1></header>
             {!member && <Group title="Project"><NameRow key={project.id} project={project} onRename={onRename} /></Group>}
             <Group title="What agents know">
-              {row('instructions', FileText, 'What agents always follow')}
-              {row('memory', BookOpen, 'Shared notes agents add to')}
-              {row('skills', Sparkles, skillsLine(knowledge?.skills))}
+              {row('instructions', 'What agents always follow')}
+              {row('memory', 'Shared notes agents add to')}
+              {row('skills', skillsLine(knowledge?.skills))}
             </Group>
             {pages.includes('people') && <Group title={member ? 'People' : 'Sharing'}>
-              {row('people', Users, 'Who works on this project')}
-              {pages.includes('version-control') && row('version-control', GitBranch, 'Versions, and sending work to GitHub')}
+              {row('people', 'Who works on this project')}
+              {pages.includes('version-control') && row('version-control', 'Versions, and sending work to GitHub')}
             </Group>}
             {!member && onDelete && <Group title="Danger zone">
               {/* The shell closes the project once it is gone, and throws the

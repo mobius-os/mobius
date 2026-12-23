@@ -132,7 +132,8 @@ test('People offers a link member Leave, by name, and no one else', () => {
 
 test('the instructions are edited like any other file: no lock', () => {
   const markup = render(page({ section: 'instructions' }), FILES)
-  assert.match(markup, /settings-subhead__title">Instructions</)
+  // The page's own icon stands beside its name.
+  assert.match(markup, /settings-subhead__title"><span class="settings-subhead__logo"[^]*?<\/svg><\/span>Instructions</)
   assert.match(markup, /Be kind\./)
   assert.doesNotMatch(markup, /Lock instructions|approv/i)
 })
@@ -151,8 +152,8 @@ function openSettings(props = {}) {
     mounted, rowOf,
     line: title => rowOf(title).querySelector('.settings-item__sub').textContent,
     open: title => click(rowOf(title)),
-    headerButtons: () => container.querySelector('.settings-subhead').querySelectorAll('button').map(node => node.getAttribute('aria-label') || node.textContent),
-    back: () => click(container.querySelector('.settings-subhead__back')),
+    headerButtons: () => container.querySelector('.settings-back').querySelectorAll('button').map(node => node.getAttribute('aria-label') || node.textContent),
+    back: () => click(container.querySelector('.settings-back__link')),
     text: label => container.querySelectorAll('textarea').find(box => box.getAttribute('aria-label') === label),
     type: (label, value) => act(() => projectDraftStore(PROJECT.id).update(label === 'Memory' ? '.mobius/memory.md' : 'AGENTS.md', { text: value, revision: 'r1', base: '' })),
   }

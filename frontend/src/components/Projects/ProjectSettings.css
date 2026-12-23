@@ -16,30 +16,31 @@
   .settings-actions > .project-settings__name { flex: none; width: 100%; min-height: 44px; font-size: 16px; }
 }
 
-/* Instructions and Memory are one document each: the header, with Save, stays
-   in view while a long one scrolls. */
-.project-settings__actions { flex: none; }
+/* Instructions and Memory are one document each: Save sits at the end of the
+   link back's line, which stays in view while a long one scrolls. */
+.project-settings__actions { display: flex; align-items: center; margin-left: auto; }
 .project-settings__actions:empty { display: none; }
-.settings-subhead:has(.knowledge__actions) {
-  position: sticky; top: 0; z-index: 2;
-  margin-bottom: 12px; padding: 28px 0 14px;
-  background: var(--bg);
-}
-/* One line, so the header keeps its height when Discard joins Save. */
-.settings-subhead:has(.knowledge__actions) .settings-subhead__sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The header brings the page's top space with it, so nothing scrolls above it. */
-.settings:has(.settings-subhead .knowledge__actions) { padding-top: 0; }
-@container settings (max-width: 400px) { .settings-subhead:has(.knowledge__actions) { padding-top: 18px; } }
 .project-settings__actions .knowledge__actions { flex-wrap: nowrap; }
 .project-settings__actions .knowledge__status { white-space: nowrap; }
-/* A phone's header has room for the buttons only: Save and Discard already say
+/* A narrow line has room for the buttons only: Save and Discard already say
    there is something unsaved. */
 @container settings (max-width: 480px) {
-  .settings-subhead__copy:has(+ .project-settings__actions .knowledge__actions button:nth-of-type(2)) + .project-settings__actions .knowledge__status {
+  .project-settings__actions .knowledge__actions:has(button:nth-of-type(2)) .knowledge__status {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
   }
 }
 
-/* On a phone the project's bar above holds the one way back. */
-.project-workspace--compact .settings-subhead__back { display: none; }
+/* On a phone the project's bar above holds the one way back, so this line is
+   there only for Save, and shares the title's line where both fit. */
+.project-workspace--compact .settings-back__link,
+.project-workspace--compact .settings-back:not(:has(.knowledge__actions)) { display: none; }
+.project-workspace--compact .settings-back { min-height: 45px; }
+@container settings (min-width: 370px) {
+  .project-workspace--compact .settings-back {
+    width: fit-content;
+    margin: -3px 0 -42px auto;
+    /* Only a corner of the page: no line under it. */
+    animation: none;
+  }
+}
 .project-settings > .settings:focus { outline: none; }

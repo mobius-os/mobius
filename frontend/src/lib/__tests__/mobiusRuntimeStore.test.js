@@ -147,6 +147,46 @@ test('an opaque frame delegates offline durability and subscriptions to the shel
   }
 })
 
+test('a delete the server refuses rejects through the shell storage bridge', async () => {
+  const { server } = freshEnv()
+  const { createAppStorageHost } = await import('../appStorageHost.js')
+  const token = appToken('1')
+  const host = createAppStorageHost({
+    appId: '1',
+    getCurrentToken: () => token,
+    getToken: async () => token,
+    tokenIdentity: () => ({ appId: '1', appInstanceId: null }),
+    createStorage: (options) => newStorage(options.appId, options),
+    send: () => true,
+  })
+  server.seed('approval.json', { approved: true })
+  server.forceWrite('approval.json', 403)
+
+  await assert.rejects(
+    host.handleRpc({}, 'remove', ['approval.json']),
+    (err) => err.code === 'dead_letter' && err.status === 403 && err.path === 'approval.json',
+  )
+  assert.deepEqual(server.serverValue('approval.json'), { approved: true })
+  host.destroy()
+})
+
+test('a frame write replaced by a newer one on its path reads not yet accepted, neither synced nor refused', async () => {
+  freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  globalThis.window.__mobiusStorageBridgeCall = async (method, [path]) => {
+    assert.equal(method, 'durableWrite')
+    throw Object.assign(new Error(`${path} was superseded`), { code: 'superseded' })
+  }
+  try {
+    const s = await newStorage()
+    assert.deepEqual(await s.set('note.json', { n: 1 }), { queued: true })
+  } finally {
+    delete globalThis.window.__mobiusStorageBridgeCall
+  }
+})
+
 test('a new frame runtime falls back safely when an older shell lacks listWithStatus', async () => {
   freshEnv()
   globalThis.indexedDB = {
@@ -1140,10 +1180,7 @@ test('a 4xx-poison write is dropped AND the mirror reconciles to the server valu
   assert.deepEqual(seen, [{ server: 'truth' }])
 
   server.forceWrite('p.json', 422)          // the next PUT is poison (fatal 4xx)
-  const r = await s.set('p.json', { client: 'bad' })
-  // settle() reports {synced} because the op was dead-lettered (removed) — the
-  // dead-letter reconcile is what actually re-syncs the mirror, below.
-  assert.deepEqual(r, { synced: true })
+  await assert.rejects(s.set('p.json', { client: 'bad' }), { code: 'dead_letter', status: 422 })
   // Wait on the reconcile END-STATE: the dead-letter must drop the pending op
   // AND the subscriber must observe the optimistic value then the reconcile
   // back to the server value (3 notifies total). Polling both conditions is
@@ -1258,15 +1295,96 @@ test('deleting the mobius-outbox DB (logout) purges the cache mirror too', async
 })
 
 
-test('legacy set() keeps an exact {synced}/{queued} shape over a dead-lettered write', async () => {
+// Holds the drain on an earlier write so a second set() on note.json replaces
+// the first before either is sent; `release(offline)` lets the drain go on.
+async function supersededWhileDraining(s, server) {
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  let gateSent = false
+  const serverFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'PUT' && String(url).endsWith('/gate.json')) {
+      gateSent = true
+      await held
+    }
+    return serverFetch(url, init)
+  }
+  const gate = s.set('gate.json', { gate: true }).catch(() => {})
+  await waitFor(() => gateSent)
+  const first = s.set('note.json', { n: 1 })
+  const second = s.set('note.json', { n: 2 })
+  await s.get('note.json')            // ordered after both local writes
+  return {
+    first,
+    second,
+    async release(offline) {
+      if (offline) server.setOnline(false)
+      release()
+      await gate
+    },
+  }
+}
+
+test('a replaced write that is still queued is not reported as synced', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
+  const run = await supersededWhileDraining(s, server)
+  await run.release(true)
+  assert.deepEqual(await run.first, { queued: true })
+  assert.deepEqual(await run.second, { queued: true })
+})
 
-  server.forceWrite('legacy.json', 413)
-  const r = await s.set('legacy.json', { too: 'large' })
-  assert.deepEqual(Object.keys(r), ['synced'])
-  assert.deepEqual(r, { synced: true })
+test('a replaced write whose replacement is refused is not reported as synced', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.forceWrite('note.json', 403)
+  const run = await supersededWhileDraining(s, server)
+  await run.release(false)
+  assert.deepEqual(await run.first, { queued: true })
+  await assert.rejects(run.second, { code: 'dead_letter', status: 403 })
+  assert.equal(server.serverHas('note.json'), false)
+})
+
+function denyIndexedDb() {
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+}
+
+test('without IndexedDB or a bridge, a refused write carries the refusal code and status', async () => {
+  const { server } = freshEnv()
+  denyIndexedDb()
+  const s = await newStorage()
+  server.seed('kept.json', { kept: true })
+  server.forceWrite('kept.json', 403)
+  await assert.rejects(s.remove('kept.json'), { code: 'dead_letter', status: 403 })
+  server.forceWrite('large.json', 413)
+  await assert.rejects(s.set('large.json', { too: 'large' }), { code: 'dead_letter', status: 413 })
+  assert.deepEqual(server.serverValue('kept.json'), { kept: true })
+})
+
+test('without IndexedDB or a bridge, a network failure is not reported as a refusal', async () => {
+  freshEnv()
+  denyIndexedDb()
+  const s = await newStorage()
+  globalThis.fetch = async () => { throw new TypeError('Failed to fetch') }
+  await assert.rejects(s.remove('note.json'), (err) => err instanceof TypeError && err.code === undefined)
+})
+
+test('set() and remove() reject when the server refuses the write', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const { DurableWriteError } = await runtimeExports()
+  server.seed('kept.json', { kept: true })
+
+  server.forceWrite('large.json', 413)
+  await assert.rejects(s.set('large.json', { too: 'large' }), (err) =>
+    err instanceof DurableWriteError && err.code === 'dead_letter' && err.status === 413)
+  server.forceWrite('kept.json', 403)
+  await assert.rejects(s.remove('kept.json'), (err) =>
+    err instanceof DurableWriteError && err.code === 'dead_letter' && err.status === 403)
   assert.equal(await s.pendingCount(), 0)
+  assert.deepEqual(server.serverValue('kept.json'), { kept: true })
 })
 
 test('a cancelled save waiting behind another edit cannot supersede the queued value', async () => {
