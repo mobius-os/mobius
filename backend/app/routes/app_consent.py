@@ -1,7 +1,6 @@
 """First-open consent: what an app asks for, and the owner's one-time answer."""
 
 import logging
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -12,7 +11,7 @@ from app import (
   models, owner_grants, settled,
 )
 from app.app_skills import deactivate_app_skills, restore_app_skills
-from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
+from app.app_jobs import stop_jobs_with_revoked_credentials
 from app.broadcast import get_system_broadcast
 from app.database import get_db
 from app.deps import (
@@ -46,18 +45,6 @@ def _locked_app(db: Session, app_id: int) -> models.App:
   if app is None:
     raise HTTPException(status_code=404, detail="App not found.")
   return app
-
-
-def _start_first_run(app: models.App) -> None:
-  """Run the job an install could not start while the app was dormant."""
-  background = (app.capability_contract or {}).get("background") or {}
-  if not (background.get("initialize_on_install") and background.get("job") and app.source_dir):
-    return
-  source_dir = Path(app.source_dir)
-  try:
-    launch_app_job(app.id, source_dir / background["job"], source_dir)
-  except Exception:
-    log.exception("consent: first run failed to start for app %s", app.id)
 
 
 @router.get("/{app_id}/consent")
@@ -106,20 +93,19 @@ async def accept_consent(
   except credits_client.CreditsUnavailable as error:
     raise credits_client.as_http(error) from error
 
-  def record() -> tuple[models.App, bool]:
+  def record() -> models.App:
     app = _locked_app(db, app_id)
     if not app_consent.gated(app):
       raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
-    first_time = app_consent.never_accepted(app)
     if not app_consent.accept_review(app, body.digest, creator_labels=labels):
       raise HTTPException(status_code=409, detail={
         "code": "consent_changed",
         "message": "The app's request changed after it was shown. Review it again.",
       })
     db.commit()
-    return app, first_time
+    return app
 
-  app, first_time = await settled.run_settled(record)
+  app = await settled.run_settled(record)
   # Credentials issued before this answer are now refused; a job still
   # holding one would block the run that gets a valid credential.
   await stop_jobs_with_revoked_credentials(app.id)
@@ -128,9 +114,12 @@ async def accept_consent(
     "app_consent", app_id=app.id, slug=app.slug, action="accepted",
     rows=[r["id"] for r in app.accepted_consent["rows"]],
   )
-  app_setup.request_run()  # Setup passes skip an app until its request is accepted.
-  if first_time:
-    _start_first_run(app)
+  # Setup passes skip an app until its request is accepted. The pass this queues
+  # starts the app's first run after its setup; without setup it starts now.
+  app_setup.request_run()
+  if not (app.capability_contract or {}).get("setup"):
+    await settled.run_settled(
+      app_setup.start_first_run, app.id, app_consent.session_id(app))
   get_system_broadcast().publish({"type": "app_updated", "appId": str(app.id)})
   return {"status": "accepted", "app_id": app.id}
 

@@ -928,6 +928,7 @@ def contract_from_app_state(
   tools: list[dict[str, Any]] | None = None,
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  setup: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
@@ -1030,6 +1031,11 @@ def contract_from_app_state(
     )
   if isinstance(agent_access, dict):
     manifest["agent"] = agent_access
+  if setup is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    setup = accepted.get("setup") if isinstance(accepted, dict) else None
+  if isinstance(setup, dict):
+    manifest["setup"] = setup
   contract = contract_from_manifest(manifest)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:

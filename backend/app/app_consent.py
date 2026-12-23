@@ -816,10 +816,43 @@ def accept(app: models.App, digest: str, *, via: str = "owner",
     for name in granted_connections(app) if name not in answers
   }
   record = _record(rows, via)
+  if install_time_job(app) and (never_accepted(app) or first_run_due(app)):
+    record["first_run_due"] = True
   required = next((set(r.get("scope") or ()) for r in rows if r["id"] == "agent_connections"), set())
   kept = {name: answer for name, answer in {**inherited, **answers}.items() if name not in required}
   app.accepted_consent = {**record, "connection_answers": kept} if kept else record
   return True
+
+
+def install_time_job(app: models.App) -> str | None:
+  """The job an install starts by itself. A dormant app's waits for the answer."""
+  background = (app.capability_contract or {}).get("background") or {}
+  if not (background.get("initialize_on_install") and app.source_dir):
+    return None
+  return background.get("job")
+
+
+def first_run_due(app: models.App) -> bool:
+  """Whether the owner allowed the app but its install-time job has not started.
+
+  It is kept on the acceptance, so a restart while the app's setup still runs
+  does not lose it, and taking the access back forgets it."""
+  record = app.accepted_consent
+  return isinstance(record, dict) and record.get("first_run_due") is True
+
+
+def take_first_run(db: Session, app_id: int, acceptance: str | None) -> models.App | None:
+  """The app if its first run is due under ``acceptance``, claimed so that it
+  starts once. A later acceptance needs a setup pass of its own."""
+  app = locked_app(db, app_id)
+  if app is None or dormant(app) or not first_run_due(app) or session_id(app) != acceptance:
+    db.rollback()
+    return None
+  app.accepted_consent = {
+    key: value for key, value in app.accepted_consent.items() if key != "first_run_due"
+  }
+  db.commit()
+  return app
 
 
 def locked_app(db: Session, app_id: int) -> models.App | None:

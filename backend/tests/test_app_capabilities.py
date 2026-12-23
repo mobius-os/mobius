@@ -915,7 +915,7 @@ def test_matching_digest_is_persisted_with_explicit_system_identity(
   assert response.json()["capability_contract"] == contract
   # A Store app is dormant until accepted, so its first run waits for that.
   launch.assert_not_called()
-  with patch("app.routes.app_consent.launch_app_job") as first_run:
+  with patch("app.app_jobs.launch_app_job") as first_run:
     accept_app_consent(client, auth, app.id)
   first_run.assert_called_once_with(
     app.id, Path(app.source_dir) / "memory-job.sh", Path(app.source_dir),

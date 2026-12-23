@@ -427,6 +427,35 @@ def test_notes_never_name_an_app_that_was_not_accepted(db):
   assert "Silent" not in row["note"] and "No installed app holds this yet" in row["note"]
 
 
+def test_a_local_app_that_runs_setup_scripts_counts_as_holding_them(client, auth, db):
+  from tests.test_app_apply import _apply, _source
+
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest.update(setup={"steps": ["restore.sh"]}, source_files=["restore.sh"])
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  (source / "restore.sh").write_text("#!/bin/sh\nexit 0\n")
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  local = db.query(models.App).filter_by(id=created.json()["app"]["id"]).one()
+  newcomer = _app(db, "asker", contract={**_contract(), "setup": {"steps": ["own.sh"]}})
+
+  def note():
+    db.expire_all()
+    (row,) = app_consent.build_request(db, newcomer)["rows"]
+    return row["note"]
+
+  assert note() == f"Also held by {local.name}."
+  # Another change to the app keeps it, and a manifest without setup drops it.
+  assert client.patch(
+    f"/api/apps/{local.id}", json={"pinned": True}, headers=auth).status_code == 200
+  assert note() == f"Also held by {local.name}."
+  del manifest["setup"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  assert _apply(client, auth, source).status_code == 200
+  assert note() == "No installed app holds this yet."
+
+
 def test_widening_from_app_only_to_public_asks_again(db):
   def contract(**exposure):
     c = _contract()
@@ -462,10 +491,8 @@ def test_revoke_and_reaccept_keep_the_apps_identity(client, owner_token, db):
 
 
 def test_first_acceptance_starts_the_install_time_run(client, owner_token, db, monkeypatch):
-  from app.routes import app_consent as route
-
   launched = []
-  monkeypatch.setattr(route, "launch_app_job", lambda *a, **k: launched.append(a))
+  monkeypatch.setattr(app_jobs, "launch_app_job", lambda *a, **k: launched.append(a))
   headers = _owner_headers(client, owner_token)
   contract = _contract()
   contract["background"] = {"job": "job.sh", "mode": "on_demand", "cron": None,
@@ -516,6 +543,34 @@ def test_accepting_an_app_starts_its_waiting_setup(client, owner_token, db, monk
   accepted = client.post(
     f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=headers)
   assert accepted.status_code == 200 and passes == [True]
+
+
+def test_the_first_run_of_an_app_with_setup_is_left_to_the_setup_pass(
+  client, owner_token, db, monkeypatch,
+):
+  launched = []
+  monkeypatch.setattr(app_jobs, "launch_app_job", lambda *a, **k: launched.append(a))
+  headers = _owner_headers(client, owner_token)
+  contract = {**_contract(), "setup": {"steps": ["restore.sh"]}, "background": {
+    "job": "job.sh", "mode": "on_demand", "cron": None, "initialize_on_install": True}}
+  app = _app(db, "setupfirst", contract=contract)
+
+  def answer():
+    digest = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()["digest"]
+    return client.post(f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=headers)
+
+  assert answer().status_code == 200
+  db.refresh(app)
+  assert launched == [] and app_consent.first_run_due(app)
+  # An update that asks for more before the pass ran keeps it due.
+  app.capability_contract = {**contract, "setup": {"steps": ["restore.sh", "more.sh"]}}
+  db.commit()
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is None
+  assert answer().status_code == 200
+  db.refresh(app)
+  assert launched == [] and app_consent.first_run_due(app)
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is not None
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is None
 
 
 def test_an_update_that_widens_exposure_blocks_service_calls_until_accepted(db):

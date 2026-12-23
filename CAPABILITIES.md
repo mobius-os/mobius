@@ -625,7 +625,9 @@ Scripts ship through `source_files`, need a shebang, and support `check` (exit
 runner uses accepted source as cwd, runs as `mobius` after readiness/update
 settlement, and combines all APT requirements. It does not gate app launches.
 A Store app's scripts and packages are named on its access request, and a pass
-skips the app until the owner accepts it.
+skips the app until the owner accepts it. The permission is read again before
+each of the app's steps, so taking access back during a pass stops the rest of
+them; a step already running finishes.
 Instance declarations use `/data/customizations/mobius.json`. Owner-authenticated
 `GET /api/setup` shows status/running steps; `POST /api/setup/rerun` cancels
 the running step and starts a fresh pass. Instance scripts need no `source_files`. See the
@@ -911,7 +913,10 @@ stages the app. Source: `backend/app/app_consent.py`.
   `initialize_on_install` run that install could not; that job should be
   idempotent, because a revoke followed by a new acceptance starts it again.
   Setup passes skip a dormant app too, so its scripts, system packages and
-  Python environment are restored by the pass that every acceptance queues.
+  Python environment are restored by the pass that every acceptance queues. The
+  first run of an app that declares `setup` starts at the end of that pass,
+  whether or not its setup succeeded; the acceptance records that it is still
+  due (`first_run_due`), so a restart in between does not lose it.
   Install stages the rest the same way: a dormant app's shared skills are set
   aside (inside `_sync_app_skills` and `restore_app_skills`, so install, update, apply and
   recover all follow it; the tombstone is the one uninstall uses) and come
