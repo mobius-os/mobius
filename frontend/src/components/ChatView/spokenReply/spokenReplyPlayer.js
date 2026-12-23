@@ -6,7 +6,6 @@ import { normalizeSpeechInput } from '../../../lib/speech/speechDocument.js'
 import { chooseVoice } from './voiceChoice.js'
 
 const IDLE = Object.freeze({ key: '', phase: 'idle' })
-const SPEAKING = new Set(['loading', 'playing', 'paused'])
 const MAX_SPOKEN_CHARS = 5_000
 
 async function loadSpeechModules() {
@@ -25,8 +24,8 @@ function setAudioSession(type) {
 }
 
 /** Phases: idle, checking (which voices are here), setup (none fits: `offers`,
- *  `fallback`), downloading (`percent`), loading (`percent`), playing, paused
- *  and error. `key` names the reply the phase belongs to. */
+ *  `fallback`), downloading (`percent`), loading, playing, paused and error.
+ *  `key` names the reply the phase belongs to. */
 export function createSpokenReplyPlayer({
   loadModules = loadSpeechModules,
   createContext = () => new (globalThis.AudioContext || globalThis.webkitAudioContext)(),
@@ -35,7 +34,7 @@ export function createSpokenReplyPlayer({
   let run = null
   let download = null
   const listeners = new Set()
-  const mounted = new Map()
+  const onScreen = new Map()
 
   const publish = next => {
     state = next
@@ -50,6 +49,7 @@ export function createSpokenReplyPlayer({
     run = next
     try {
       next.context = createContext()
+      next.context.onstatechange = () => followSound(next)
       setAudioSession('playback')
       Promise.resolve(next.context.resume()).catch(() => {})
     } catch {
@@ -71,6 +71,14 @@ export function createSpokenReplyPlayer({
     setAudioSession('auto')
   }
 
+  // The browser has the last word on whether sound runs: a phone call can
+  // silence it, and a quick second tap can overtake the first.
+  function followSound(current) {
+    if (run !== current || !['playing', 'paused'].includes(state.phase)) return
+    const phase = current.context.state === 'running' ? 'playing' : 'paused'
+    if (phase !== state.phase) publish({ ...state, phase })
+  }
+
   const failRun = (current, error, fallback) => {
     if (run !== current) return
     const { key } = current
@@ -80,7 +88,7 @@ export function createSpokenReplyPlayer({
 
   async function speak(current, voice, { synthesizeSpeech }) {
     const { key, context } = current
-    publish({ key, phase: 'loading', voice, percent: 0 })
+    publish({ key, phase: 'loading', voice })
     const finishWhenHeard = () => {
       if (run === current && current.spoken && !current.sources.size) {
         endRun()
@@ -93,11 +101,6 @@ export function createSpokenReplyPlayer({
         modelId: voice.id,
         maxTextChars: MAX_SPOKEN_CHARS,
         signal: current.abort.signal,
-        onLoading({ stage, percent = 0 } = {}) {
-          if (run === current && state.phase === 'loading' && stage !== 'generating') {
-            publish({ ...state, percent: Math.round(percent) })
-          }
-        },
         onAudio(samples) {
           if (run !== current || !samples?.length) return
           const buffer = context.createBuffer(1, samples.length, voice.sampleRate || 24_000)
@@ -111,8 +114,8 @@ export function createSpokenReplyPlayer({
           current.nextAt = startAt + buffer.duration
           source.start(startAt)
           if (state.phase === 'loading') {
-            // Audio that never got to start (an interrupted phone, or a tap
-            // too long ago) waits for the owner's next tap.
+            // Sound the browser is still holding back waits for the owner's
+            // next tap, as paused.
             publish({ key, phase: context.state === 'running' ? 'playing' : 'paused', voice })
           }
         },
@@ -135,8 +138,9 @@ export function createSpokenReplyPlayer({
 
   const documentVoice = async (modules, document) => chooseVoice(await modules.speechModelCatalog(), document.locale)
 
-  /** Read a reply, or open its setup when this device has no fitting voice. */
-  async function listen({ key, document }) {
+  /** Read a reply, or open its setup when this device has no fitting voice.
+   *  Setup's `fallback` may be passed as the `voice` to read with anyway. */
+  async function listen({ key, document, voice = null }) {
     if (download) {
       // One voice downloads at a time; it now reads this reply instead.
       download.key = key
@@ -150,7 +154,7 @@ export function createSpokenReplyPlayer({
     try {
       normalizeSpeechInput({ document }, MAX_SPOKEN_CHARS)
       const modules = await loadModules()
-      const choice = await documentVoice(modules, document)
+      const choice = voice ? { voice } : await documentVoice(modules, document)
       if (run !== current) return
       if (choice.voice) {
         await speak(current, choice.voice, modules)
@@ -160,19 +164,6 @@ export function createSpokenReplyPlayer({
       }
     } catch (error) {
       failRun(current, error, 'The voices on this device could not be checked.')
-    }
-  }
-
-  /** Read with a voice that is already here (setup's `fallback`). */
-  async function readWith({ key, document, voice }) {
-    const current = startRun(key, document)
-    if (!current) return
-    publish({ key, phase: 'loading', voice, percent: 0 })
-    try {
-      const modules = await loadModules()
-      if (run === current) await speak(current, voice, modules)
-    } catch (error) {
-      failRun(current, error, 'This reply could not be read aloud.')
     }
   }
 
@@ -205,7 +196,7 @@ export function createSpokenReplyPlayer({
     }
     download = null
     if (run !== current) return
-    if (!failure && !mounted.get(job.key)) {
+    if (!failure && !onScreen.has(job.key)) {
       // The owner has left that chat: the voice is ready for next time.
       endRun()
       publish(IDLE)
@@ -234,14 +225,15 @@ export function createSpokenReplyPlayer({
 
   async function togglePause() {
     const current = run
-    if (!current || !SPEAKING.has(state.phase)) return
+    if (!current) return
+    const { context } = current
     if (state.phase === 'playing') {
-      await current.context.suspend()
-      if (run === current) publish({ ...state, phase: 'paused' })
+      publish({ ...state, phase: 'paused' })
+      await context.suspend().catch(() => {})
     } else if (state.phase === 'paused') {
-      await current.context.resume()
-      if (run === current) publish({ ...state, phase: 'playing' })
+      await context.resume().catch(() => {})
     }
+    followSound(current)
   }
 
   /** Stop reading, or close setup. A download keeps going (cancelDownload). */
@@ -251,21 +243,21 @@ export function createSpokenReplyPlayer({
     publish(IDLE)
   }
 
-  /** A block showing `key` is on the page. Speech stops once none is, because
+  /** A block for `key` is on screen. Speech stops once none is, because
    *  nothing would be left to stop it with; a re-render that swaps the block
    *  in place does not count. */
   function attach(key) {
-    mounted.set(key, (mounted.get(key) || 0) + 1)
+    onScreen.set(key, (onScreen.get(key) || 0) + 1)
     return () => {
-      const left = mounted.get(key) - 1
-      if (left) mounted.set(key, left)
-      else mounted.delete(key)
-      setTimeout(() => { if (!mounted.has(key) && state.key === key) stop() })
+      const left = onScreen.get(key) - 1
+      if (left) onScreen.set(key, left)
+      else onScreen.delete(key)
+      setTimeout(() => { if (!onScreen.has(key) && state.key === key) stop() })
     }
   }
 
   return {
-    attach, cancelDownload, downloadAndListen, listen, readWith, stop, togglePause,
+    attach, cancelDownload, downloadAndListen, listen, stop, togglePause,
     snapshot: () => state,
     subscribe(listener) {
       listeners.add(listener)

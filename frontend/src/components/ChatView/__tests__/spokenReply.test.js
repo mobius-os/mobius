@@ -201,6 +201,38 @@ test('listening to another reply takes over the reading, or the waiting download
   assert.equal(readings[0].options.document.segments[0].text, 'The second one.')
 })
 
+test('the last tap wins between pause and resume, and the control follows what the browser does', async () => {
+  const { player, contexts, readings, phase } = device([model('alba', 'English', 'ready')])
+  player.attach('a')
+  player.listen(reply('a'))
+  await settle()
+  readings[0].options.onAudio(new Float32Array(10))
+  const [context] = contexts
+  player.togglePause()
+  assert.equal(phase(), 'paused', 'shown with the tap')
+  player.togglePause()
+  await settle()
+  assert.equal(phase(), 'playing')
+
+  context.state = 'interrupted'
+  context.onstatechange()
+  assert.equal(phase(), 'paused', 'a phone call silenced it')
+  context.resume = async () => { throw new Error('still on the call') }
+  await player.togglePause()
+  assert.equal(phase(), 'paused')
+})
+
+test('a fallback voice reads a reply its language has no downloaded voice for', async () => {
+  const { player, readings, phase } = device([model('alba', 'English', 'ready'), model('lola', 'Spanish')])
+  player.attach('a')
+  const spanish = { key: 'a', document: speech('Hola.', 'es') }
+  await player.listen(spanish)
+  assert.equal(phase(), 'setup')
+  player.listen({ ...spanish, voice: player.snapshot().fallback })
+  await settle()
+  assert.equal(readings[0].options.modelId, 'alba')
+})
+
 test('leaving the chat stops the voice; re-rendering its block does not', async () => {
   const { player, readings, phase } = device([model('alba', 'English', 'ready')])
   const leave = player.attach('a')

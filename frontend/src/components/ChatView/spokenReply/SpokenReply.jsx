@@ -1,12 +1,15 @@
 /* The Listen control an agent adds to a reply it was asked to read aloud, and
    the voice setup it opens on a device that has no voice yet. */
-import { useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { PauseSm, PlaySm, StopSm, X } from '@openai/apps-sdk-ui/components/Icon'
 import { appQueries } from '../../../hooks/queries.js'
 import Button from '../../ui/Button.jsx'
 import Spinner from '../../ui/Spinner.jsx'
-import { RevealInChatContext } from '../revealInChat.js'
+import { findAppStoreApp } from '../../../lib/appRecovery.js'
+import { ChatSurfaceHiddenContext } from '../chatSurfaceHiddenContext.js'
 import { AppLink, installedApp } from '../markdown/AppBlockParts.jsx'
+import { useKeptFocus } from '../markdown/blockFocus.js'
+import { SpokenReplyContext } from './spokenReplyContext.js'
 import { spokenReplyPlayer as player } from './spokenReplyPlayer.js'
 import { remainingBytes, unspokenLanguage, voiceLanguage } from './voiceChoice.js'
 import './SpokenReply.css'
@@ -46,19 +49,13 @@ function useVoiceSample(appId) {
   return { playing, toggle, stop }
 }
 
-/** Setup is taller than the control it replaces, so it opens in full view
- *  rather than behind the composer. */
-function useOpenInView() {
-  const ref = useRef(null)
-  const reveal = useContext(RevealInChatContext)
-  useEffect(() => { if (ref.current) reveal?.(ref.current) }, [reveal])
-  return ref
-}
-
-function VoiceSetup({ speech, spoken, onInternalNav }) {
-  const setupRef = useOpenInView()
+function VoiceSetup({ speech, spoken, onReady, onInternalNav }) {
   const apps = appQueries.list.useQuery()
   const voiceApp = installedApp(apps.data, 'voice')
+  const store = findAppStoreApp(apps.data)
+  // Setup reaches its full height once the installed apps are known.
+  const ready = Boolean(apps.data)
+  useEffect(() => { if (ready) onReady() }, [ready, onReady])
   const titleId = useId()
   const [chosenId, setChosenId] = useState(speech.picked)
   const sample = useVoiceSample(voiceApp?.id)
@@ -68,20 +65,19 @@ function VoiceSetup({ speech, spoken, onInternalNav }) {
   const language = voiceLanguage(spoken.document.locale)
 
   if (!voiceApp) {
-    return <div ref={setupRef} className="spoken-setup" role="group" aria-labelledby={titleId}>
-      <p className="spoken-setup__title" id={titleId}>{apps.data ? 'Add Voice to listen' : 'Checking for voices…'}</p>
-      {apps.data ? <>
-        <p className="spoken-setup__note">Replies are read by the Voice app. Get it from the App Store, then tap Listen again.</p>
-        <div className="spoken-setup__actions">
-          <Button variant="ghost" onClick={player.stop}>Not now</Button>
-          <AppLink className="m-btn" href="/shell/?app=store" onInternalNav={onInternalNav}>Open App Store</AppLink>
-        </div>
-      </> : null}
+    const title = ready ? 'Add Voice to listen' : apps.isError ? 'Voices could not be checked' : 'Checking for voices…'
+    return <div className="spoken-setup" role="group" aria-labelledby={titleId}>
+      <p className="spoken-setup__title" id={titleId}>{title}</p>
+      {ready ? <p className="spoken-setup__note">Replies are read by the Voice app. Get it from the App Store, then tap Listen again.</p> : null}
+      <div className="spoken-setup__actions">
+        <Button variant="ghost" onClick={player.stop}>Not now</Button>
+        {store ? <AppLink className="m-btn" href={`/shell/?app=${store.id}`} onInternalNav={onInternalNav}>Open App Store</AppLink> : null}
+      </div>
     </div>
   }
 
   const resuming = chosen?.cachedBytes > 0
-  return <div ref={setupRef} className="spoken-setup" role="group" aria-labelledby={titleId}>
+  return <div className="spoken-setup" role="group" aria-labelledby={titleId}>
     <p className="spoken-setup__title" id={titleId}>{fallback && language ? `Choose a ${language} voice` : 'Choose a voice'}</p>
     <p className="spoken-setup__note">
       {missing ? `There is no ${missing} voice yet, so an English one will read this. ` : ''}
@@ -104,7 +100,7 @@ function VoiceSetup({ speech, spoken, onInternalNav }) {
     <div className="spoken-setup__actions">
       <AppLink className="spoken-setup__more" href="/shell/?app=voice" onInternalNav={onInternalNav}>More in Voice</AppLink>
       {fallback
-        ? <Button variant="ghost" onClick={() => { sample.stop(); player.readWith({ ...spoken, voice: fallback }) }}>Use {fallback.name}</Button>
+        ? <Button variant="ghost" onClick={() => { sample.stop(); player.listen({ ...spoken, voice: fallback }) }}>Use {fallback.name}</Button>
         : <Button variant="ghost" onClick={player.stop}>Not now</Button>}
       <Button disabled={!chosen} onClick={() => {
         sample.stop()
@@ -127,19 +123,9 @@ function VoiceDownload({ speech }) {
 
 const Bars = () => <span className="spoken-reply__bars" aria-hidden="true"><i /><i /><i /></span>
 
-export default function SpokenReply({ document, onInternalNav }) {
-  // The words are the reply's identity: the same reply in two panes shows one
-  // state, and a re-rendered block keeps its own.
-  const key = JSON.stringify(document)
-  const current = useSyncExternalStore(player.subscribe, player.snapshot, player.snapshot)
-  useEffect(() => player.attach(key), [key])
-  const speech = current.key === key ? current : { phase: 'idle' }
+/** The control's own row: Listen, and while it reads, Pause and Stop. */
+function ListenControl({ speech, spoken, onListen }) {
   const { phase } = speech
-  const spoken = { key, document }
-
-  if (phase === 'setup') return <VoiceSetup speech={speech} spoken={spoken} onInternalNav={onInternalNav} />
-  if (phase === 'downloading') return <VoiceDownload speech={speech} />
-
   const speaking = phase === 'playing' || phase === 'paused'
   const waiting = phase === 'checking' || phase === 'loading'
   const label = { playing: 'Pause', paused: 'Resume', checking: 'Stop', loading: 'Stop', error: 'Try again' }[phase] || 'Listen'
@@ -147,11 +133,11 @@ export default function SpokenReply({ document, onInternalNav }) {
     : phase === 'paused' ? 'Paused'
       : phase === 'loading' ? `Getting ${speech.voice.name} ready…`
         : phase === 'checking' ? 'Getting ready…'
-          : phase === 'error' ? '' : spokenLength(document)
+          : phase === 'error' ? '' : spokenLength(spoken.document)
   return <div className="spoken-reply">
     <div className="spoken-reply__row">
       <button type="button" className="spoken-reply__main"
-        onClick={() => speaking ? player.togglePause() : waiting ? player.stop() : player.listen(spoken)}>
+        onClick={speaking ? player.togglePause : waiting ? player.stop : onListen}>
         <span className="spoken-reply__icon" aria-hidden="true">
           {phase === 'playing' ? <PauseSm width={20} height={20} /> : waiting ? <Spinner size={16} /> : <PlaySm width={20} height={20} />}
         </span>
@@ -163,5 +149,41 @@ export default function SpokenReply({ document, onInternalNav }) {
         <X width={16} height={16} /></button> : null}
     </div>
     {phase === 'error' ? <p className="spoken-reply__error" role="alert">{speech.error}</p> : null}
+  </div>
+}
+
+export default function SpokenReply({ document, onInternalNav }) {
+  const reveal = useContext(SpokenReplyContext)
+  const hidden = useContext(ChatSurfaceHiddenContext)
+  // The words are the reply's identity: the same reply in two panes shows one
+  // state, and a re-rendered block keeps its own.
+  const key = JSON.stringify(document)
+  const current = useSyncExternalStore(player.subscribe, player.snapshot, player.snapshot)
+  // A chat stays mounted behind another project tab or a full-screen app.
+  useEffect(() => hidden ? undefined : player.attach(key), [key, hidden])
+  // Focus outlives a control that is replaced under it.
+  const [root, setRoot] = useState(null)
+  useKeptFocus(root)
+  const speech = current.key === key ? current : { phase: 'idle' }
+  const { phase } = speech
+  const spoken = { key, document }
+
+  // Setup is taller than the control, so it opens in full view rather than
+  // behind the composer; but only for the tap that asked for it.
+  const opening = useRef(false)
+  useEffect(() => { if (phase !== 'checking' && phase !== 'setup') opening.current = false }, [phase])
+  const showSetup = useCallback(() => {
+    if (opening.current && root) reveal?.(root)
+    opening.current = false
+  }, [reveal, root])
+
+  if (!reveal) return null
+  return <div className="spoken" ref={setRoot}>
+    {phase === 'setup' ? <VoiceSetup speech={speech} spoken={spoken} onReady={showSetup} onInternalNav={onInternalNav} />
+      : phase === 'downloading' ? <VoiceDownload speech={speech} />
+        : <ListenControl speech={speech} spoken={spoken} onListen={() => {
+          opening.current = true
+          player.listen(spoken)
+        }} />}
   </div>
 }

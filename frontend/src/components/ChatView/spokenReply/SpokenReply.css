@@ -1,4 +1,7 @@
 /* The Listen control under a spoken reply, and its voice setup. */
+/* Holds focus when a control is replaced under it (useKeptFocus). */
+.spoken:focus { outline:none; }
+.spoken:focus-visible { border-radius:14px; outline:2px solid var(--accent); outline-offset:2px; }
 /* In line with the prose, which insets itself 8px. */
 .spoken-reply { margin:2px 0 4px 8px; }
 .spoken-reply__row { display:inline-flex; align-items:center; max-width:100%; min-height:44px; box-sizing:border-box; border-radius:22px;

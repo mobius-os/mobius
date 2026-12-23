@@ -119,7 +119,7 @@ export function StandardMarkdown({
         const speech = nativeScenes ? speechFromToken(token) : null
         if (speech) {
           return (
-            <Suspense key={i} fallback={<div style={{ height: 56 }} />}>
+            <Suspense key={i} fallback={<div style={{ height: 50 }} />}>
               <SpokenReply document={speech} onInternalNav={onInternalNav} />
             </Suspense>
           )
