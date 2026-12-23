@@ -973,6 +973,8 @@ def _chat_detail_response(
       binding=resolve_recall_binding(db, include_uninstalled=True),
       live_message=compact_exempt_live_message,
     )
+  from app.owner_input_activity import with_resolution_prompts
+  page = with_resolution_prompts(page, db=db, chat_id=chat.id)
   from app.chat_media_dimensions import project_message_image_dimensions
   page = project_message_image_dimensions(
     page,
@@ -2709,7 +2711,9 @@ def get_chat_activity_detail(
     [detail_message],
     chat_id=chat.id,
     fetchable_tool_output_ids=fetchable_tool_ids,
-  )[0]["blocks"]
+  )
+  from app.owner_input_activity import with_resolution_prompts
+  projected = with_resolution_prompts(projected, db=db, chat_id=chat.id)[0]["blocks"]
   return {
     "entries": [
       {"item": block, "idx": raw_index}

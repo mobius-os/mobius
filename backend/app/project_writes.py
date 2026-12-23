@@ -69,7 +69,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, TypeVar
 
-from app import models, project_versions, storage_io, workspace_files
+from app import models, project_names, project_versions, storage_io, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
@@ -249,7 +249,9 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
     return read()
 
 
-def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = True) -> list[Landed | None]:
+def land_many(
+  landing: Landing, txn_id: str | None = None, *, builds: bool = True, check_names: bool = False,
+) -> list[Landed | None]:
   """One planned changeset of writes (and removals and moves) to one
   project's files (see the module docstring). All writes share one project
   and root. Returns what each write landed as, in order; None for one left
@@ -258,7 +260,9 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
   that cannot be kept as planned raises ``NoRoomToKeep`` instead and
   nothing changes. ``builds=False``: an agent's step mid-turn, which refreshes
   screens but leaves rebuilding results to the turn's end
-  (``append_project_change``)."""
+  (``append_project_change``). ``check_names``: the new names must be ones a
+  project may be given (``project_names``), judged by the writes that go
+  ahead: a removal left out frees no name."""
   writes, replaced = list(landing.writes), list(landing.replaced)
   txn_id = txn_id or str(uuid.uuid4())
   slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
@@ -287,6 +291,8 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
         raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
       if not write.deletes:
         project_versions.keep(write.project_id, write.content)
+    if check_names:
+      _require_new_names([writes[index] for index in slots])
   except BaseException:
     _discard_originals([writes[index] for index in slots], kept)
     raise
@@ -295,6 +301,14 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
   for index, done in zip(slots, landed):
     result[index] = done
   return result
+
+
+def _require_new_names(writes: list[Write]) -> None:
+  if writes:
+    project_names.require_new_names(
+      writes[0].root, [(write.path, write.moves_from) for write in writes if not write.deletes],
+      frees=[write.moves_from or write.path for write in writes if _takes_away(write)],
+    )
 
 
 def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,

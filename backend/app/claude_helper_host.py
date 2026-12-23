@@ -1125,9 +1125,10 @@ def _host_options(
   from app.claude_sdk_runner import (
     _CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
     _CLAUDE_NATIVE_SCHEDULING_TOOLS,
-    _CLAUDE_UNUSED_BUILTINS,
+    CLAUDE_BUILTIN_TOOLS,
     _claude_cli_path,
     _system_prompt_with_register,
+    claude_setting_sources,
   )
   from app.connectors import claude_mcp_config_handle
   from app.platform_tools import CONTROL_SERVER_NAME, claude_control_servers
@@ -1142,7 +1143,7 @@ def _host_options(
     *BUILTIN_HELPER_TOOLS,
     *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
     *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-    *_CLAUDE_UNUSED_BUILTINS,
+    "SendMessage",
   ]
 
   # The Agent tool accepts only model aliases, so the exact model lives on
@@ -1176,7 +1177,7 @@ def _host_options(
       env=host_env,
       resume=resume,
       strict_mcp_config=True,
-      setting_sources=["user", "project"] if skills_enabled else None,
+      setting_sources=claude_setting_sources(skills_enabled),
       include_partial_messages=True,
       # Without this the SDK forwards helper tools, but not the text that
       # owns its visible answer.
@@ -1184,10 +1185,13 @@ def _host_options(
       # Pinned like the chat runner: an unset mode is auto mode on newer CLIs.
       permission_mode="default",
       can_use_tool=allow_all,
+      # The pool every helper draws from, plus the two the dispatcher uses.
+      # Never `Skill`: the SDK's skill filter covers only the dispatcher, so
+      # helpers would be sent every bundled skill.
+      tools=[*CLAUDE_BUILTIN_TOOLS, "Agent", "SendMessage"],
       disallowed_tools=[
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
         *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-        *_CLAUDE_UNUSED_BUILTINS,
         "Workflow",
       ],
       agents=agents,
@@ -1214,8 +1218,6 @@ def _host_options(
       extra_args={"settings": json.dumps({"disableWorkflows": True}),
                   "replay-user-messages": None},
     )
-    if skills_enabled:
-      options["skills"] = "all"
     # tools/list precedes any child call, so it cannot use a child's bearer.
     # Share reviewed metadata only, for this host's lifetime. Execution still
     # fetches the live catalogue with the hook-stamped exact child identity.
