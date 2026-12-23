@@ -155,6 +155,44 @@ test('project chat rows are the Möbius sidebar rows whose actions open only on 
   assert.doesNotMatch(markup, /role="menu"/)
 })
 
+test('pinned chats have their own section under Artifacts, in pin order, and leave the chats list', () => {
+  const chats = ['saving', 'first', 'second', 'plain'].map(id => ({ id, title: id, has_messages: true }))
+  // Dragging a pin moves it by microseconds; one still being saved has no time yet.
+  const pinnedAt = { saving: null, first: '2026-07-25T10:00:00.000002', second: '2026-07-25T10:00:00.000001' }
+  const render = pinned => sidebarOf(renderWorkspace({
+    project: { id: 'project-pins', name: 'Research notes', chats: [...chats, { id: 'filed', title: 'filed', has_messages: true, archived_at: '2026-10-01T00:00:00Z' }] },
+    pinnedChatIds: new Set(pinned),
+    liveChatById: new Map(Object.entries(pinnedAt).map(([id, at]) => [id, { id, has_messages: true, pinned_at: at }])),
+    chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
+  }))
+  const titles = markup => [...markup.matchAll(/project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1])
+  // An archived chat stays in the list even while pinned; other projects' pins are not this one's.
+  const sidebar = render(['saving', 'elsewhere', 'first', 'second', 'filed'])
+  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</button>')]
+  assert.ok(sidebar.indexOf('Artifacts <span') < start && start < end)
+  assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
+  assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
+  assert.deepEqual(titles(sidebar.slice(end)), ['plain', 'filed'])
+  assert.match(render([]), /<section class="project-nav__chats" aria-labelledby="project-pinned-project-pins" hidden="">/)
+})
+
+test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest first', () => {
+  const daysAgo = days => { const day = new Date(); day.setHours(12, 0, 0, 0); day.setDate(day.getDate() - days); return day.toISOString() }
+  const chat = (id, days) => ({ id, title: id, has_messages: true, activity_at: daysAgo(days) })
+  const sidebar = sidebarOf(renderWorkspace({
+    project: { id: 'project-dates', name: 'Research notes', chats: [chat('old', 30), chat('week', 3), chat('pinned', 0), chat('revived', 20), chat('yesterday', 1)] },
+    // A chat just written in moves up before the project's own list is reread.
+    liveChatById: new Map([['revived', chat('revived', 0)]]),
+    pinnedChatIds: new Set(['pinned']),
+    chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
+  }))
+  const list = sidebar.slice(sidebar.indexOf('My chats</button>'))
+  const order = [...list.matchAll(/drawer__date-toggle-text">([^<]*)<|project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1] || match[2])
+  assert.deepEqual(order, ['Today', 'revived', 'Yesterday', 'yesterday', 'This week', 'week', 'Earlier', 'old'])
+  // Pinned chats have no date headings.
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</button>')), /drawer__date-label/)
+})
+
 test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.artifacts('project-1'), [
