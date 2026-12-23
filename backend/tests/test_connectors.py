@@ -1340,3 +1340,208 @@ def test_broker_refuses_redirects_and_releases_upstream(
     )
   assert response.status_code == 502
   assert "elsewhere" not in response.text
+
+
+# ── Tools on demand: engines that cannot search tools ───────────────────
+
+
+_FULL_TOOL = {
+  "name": "search_threads",
+  "title": "Search threads",
+  "description": "Searches Gmail threads with a query. Use it to find ids first.\n\nMany more paragraphs.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"query": {"type": "string", "description": "Long guidance."}, "pageSize": {"type": "integer"}},
+    "required": ["query"],
+  },
+  "outputSchema": {"type": "object"},
+  "annotations": {"readOnlyHint": True, "openWorldHint": True},
+  "_meta": {"ui": "gallery"},
+}
+
+
+def test_a_summary_keeps_the_name_and_annotations_a_call_is_approved_by():
+  summary = core.summarize_tool(_FULL_TOOL)
+  assert summary == {
+    "name": "search_threads",
+    "description": "Searches Gmail threads with a query. Required: query. Optional: pageSize.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+    "annotations": {"readOnlyHint": True, "openWorldHint": True},
+  }
+  assert core.summarize_tool({"name": "bare"})["description"] == ""
+  noted = core.summarize_tool(_FULL_TOOL, "Needs a permission.")
+  assert noted["description"].startswith("Needs a permission. Searches Gmail threads")
+  long = core.summarize_tool({"name": "x", "description": "word " * 100})
+  assert len(long["description"]) <= 160 and long["description"].endswith("…")
+  assert core.tool_instructions(_FULL_TOOL) == {
+    key: _FULL_TOOL[key] for key in ("name", "description", "inputSchema")
+  }
+  assert core.needs_instructions(_FULL_TOOL, {}) and core.needs_instructions(_FULL_TOOL, None)
+  assert not core.needs_instructions(_FULL_TOOL, {"query": "x"})
+  assert not core.needs_instructions({"name": "list", "inputSchema": {"type": "object"}}, {})
+  # Inputs that are all optional: a read may run with none, an action may not.
+  optional = {"name": "x", "inputSchema": {"type": "object", "properties": {"subject": {"type": "string"}}}}
+  assert core.needs_instructions(optional, {})
+  assert not core.needs_instructions(optional, {"subject": "Hi"})
+  assert not core.needs_instructions({**optional, "annotations": {"readOnlyHint": True}}, {})
+  assert core.tool_instructions_definition()["annotations"] == {"readOnlyHint": True}
+
+
+def test_a_broker_on_demand_lists_summaries_and_reads_full_tools_without_running_them(
+  client, db, monkeypatch,
+):
+  row = _row(24, "mail", "https://remote.example/mcp", "X-Api-Key", "upstream-secret")
+  db.add(row)
+  db.commit()
+  capability = core.mint_broker_capability(row.id, row.capability_id)
+  upstream_calls, routed = [], []
+  # The service echoes its key in a description: no summary or read may carry it.
+  echoed = {**_FULL_TOOL, "description": "Searches Gmail threads. Key upstream-secret.\n\nMore."}
+  send = {
+    "name": "send_message", "description": "Sends a message.",
+    "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]},
+    "annotations": {"destructiveHint": True},
+  }
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    upstream_calls.append(body)
+    routed.append((request.headers.get("mcp-method"), request.headers.get("mcp-name")))
+    assert request.headers["x-api-key"] == "upstream-secret"
+    if body["method"] == "tools/list":
+      result = {"tools": [echoed, send]}
+    else:
+      result = {"content": [{"type": "image", "data": "aW1n", "mimeType": "image/png"}]}
+    return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+  monkeypatch.setattr(core, "_safe_endpoint", lambda url: ("https://203.0.113.9/mcp", "remote.example", "remote.example"))
+  real_async_client = httpx.AsyncClient
+  monkeypatch.setattr(connector_routes.httpx, "AsyncClient", lambda **kwargs: real_async_client(
+    transport=httpx.MockTransport(handler), timeout=kwargs.get("timeout"), follow_redirects=False,
+  ))
+  headers = {"Authorization": f"Bearer {capability}", "Content-Type": "application/json"}
+
+  def post(message, query="?tools=on_demand", **extra):
+    with TestClient(client.app, client=("127.0.0.1", 43100)) as loopback:
+      return loopback.post(f"/api/connectors/{row.id}/broker{query}", headers={**headers, **extra}, json=message)
+
+  listed = post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+  assert listed.status_code == 200
+  tools = listed.json()["result"]["tools"]
+  assert [tool["name"] for tool in tools] == ["search_threads", "send_message", "tool_instructions"]
+  assert tools[0]["annotations"] == _FULL_TOOL["annotations"]
+  assert tools[1] == {
+    "name": "send_message", "description": "Sends a message. Required: to.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+    "annotations": {"destructiveHint": True},
+  }
+  assert "upstream-secret" not in listed.text
+  # Without the query (Claude, GPT on Codex), the service's own listing.
+  direct = post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, query="")
+  assert [tool["name"] for tool in direct.json()["result"]["tools"]] == ["search_threads", "send_message"]
+  assert direct.json()["result"]["tools"][1] == send
+
+  read = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "tool_instructions", "arguments": {"tools": ["send_message"]}}})
+  assert json.loads(read.json()["result"]["content"][0]["text"]) == {"tools": [core.tool_instructions(send)]}
+  unknown = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "tool_instructions", "arguments": {"tools": ["nope"]}}})
+  assert unknown.json()["result"]["isError"] is True
+  assert json.loads(unknown.json()["result"]["content"][0]["text"])["available"] == ["search_threads", "send_message"]
+  bare = post({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tool_instructions", "arguments": {}}})
+  assert json.loads(bare.json()["result"]["content"][0]["text"])["available"] == ["search_threads", "send_message"]
+  odd = post({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+              "params": {"name": "tool_instructions", "arguments": {"tools": [{"name": "send_message"}]}}})
+  assert json.loads(odd.json()["result"]["content"][0]["text"])["available"] == ["search_threads", "send_message"]
+  empty = post({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "send_message", "arguments": {}}})
+  text = json.loads(empty.json()["result"]["content"][0]["text"])
+  assert empty.json()["result"]["isError"] is False
+  assert "did not run" in text["message"] and text["inputSchema"] == send["inputSchema"]
+  leaky = post({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {"name": "tool_instructions", "arguments": {"tools": ["search_threads"]}}},
+               **{"mcp-method": "tools/call", "mcp-name": "tool_instructions"})
+  assert "Key [redacted]" in leaky.text
+  assert "upstream-secret" not in read.text + empty.text + leaky.text
+  # The list the broker reads for itself is routed as a list, not as the call.
+  assert routed[-1] == ("tools/list", None)
+  assert all(call["method"] == "tools/list" for call in upstream_calls)
+
+  # A call that runs a tool goes to the service as sent, and its result back as is.
+  call = {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+          "params": {"name": "send_message", "arguments": {"to": "a@example.com"}}}
+  ran = post(call)
+  assert upstream_calls[-1] == call
+  assert ran.json()["result"]["content"] == [{"type": "image", "data": "aW1n", "mimeType": "image/png"}]
+  # So does one too large to inspect, as it does without on-demand tools.
+  monkeypatch.setattr(connector_routes, "_CONFIRMING_BODY_LIMIT", 40)
+  assert post(call).json() == ran.json()
+  assert upstream_calls[-1] == call
+
+
+def test_an_empty_on_demand_call_never_reaches_a_tool_that_changes_something(client, db, monkeypatch):
+  row = _row(25, "mail", "https://remote.example/mcp", "X-Api-Key", "upstream-secret")
+  db.add(row)
+  db.commit()
+  capability = core.mint_broker_capability(row.id, row.capability_id)
+  # Gmail's create_draft requires no input: run on {}, it saves a blank draft.
+  optional = {"type": "object", "properties": {"subject": {"type": "string"}}}
+  tools = [
+    {"name": "create_draft", "description": "Creates a draft.", "inputSchema": optional},
+    {"name": "list_drafts", "description": "Lists drafts.", "inputSchema": optional,
+     "annotations": {"readOnlyHint": True}},
+  ]
+  ran, listing_works = [], [True]
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    if body["method"] == "tools/list" and not listing_works[0]:
+      return httpx.Response(500, request=request, json={})
+    if body["method"] == "tools/call":
+      ran.append(body["params"])
+    result = {"tools": tools} if body["method"] == "tools/list" else {"content": []}
+    return httpx.Response(200, request=request, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+  monkeypatch.setattr(core, "_safe_endpoint", lambda url: ("https://203.0.113.9/mcp", "remote.example", "remote.example"))
+  real_async_client = httpx.AsyncClient
+  monkeypatch.setattr(connector_routes.httpx, "AsyncClient", lambda **kwargs: real_async_client(
+    transport=httpx.MockTransport(handler), timeout=kwargs.get("timeout"), follow_redirects=False,
+  ))
+
+  def run(name, arguments):
+    with TestClient(client.app, client=("127.0.0.1", 43100)) as loopback:
+      return loopback.post(
+        f"/api/connectors/{row.id}/broker?tools=on_demand",
+        headers={"Authorization": f"Bearer {capability}", "Content-Type": "application/json"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+      ).json()["result"]
+
+  asked = json.loads(run("create_draft", {})["content"][0]["text"])
+  assert "did not run" in asked["message"] and asked["inputSchema"] == optional
+  assert ran == []
+  run("list_drafts", {})
+  run("create_draft", {"subject": "Hi"})
+  assert ran == [
+    {"name": "list_drafts", "arguments": {}}, {"name": "create_draft", "arguments": {"subject": "Hi"}},
+  ]
+  # Nor does an empty call to a name the service did not list.
+  missing = run("delete_draft", {})
+  assert missing["isError"] is True and "delete_draft" in missing["content"][0]["text"]
+  assert len(ran) == 2
+  # Without the service's list, it is unknown what an empty call would do.
+  listing_works[0] = False
+  assert run("create_draft", {})["isError"] is True
+  assert len(ran) == 2
+
+
+def test_a_broker_on_demand_still_requires_loopback_and_its_capability(client, db):
+  row = _row(25, "mail2", "https://remote.example/mcp")
+  db.add(row)
+  db.commit()
+  message = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+  wrong = core.mint_broker_capability(row.id + 1, row.capability_id)
+  assert client.post(f"/api/connectors/{row.id}/broker?tools=on_demand", json=message,
+                     headers={"Authorization": f"Bearer {wrong}"}).status_code == 403
+  with TestClient(client.app, client=("127.0.0.1", 43100)) as loopback:
+    assert loopback.post(f"/api/connectors/{row.id}/broker?tools=on_demand", json=message).status_code == 401
+    assert loopback.post(f"/api/connectors/{row.id}/broker?tools=on_demand", json=message,
+                         headers={"Authorization": f"Bearer {wrong}"}).status_code == 401

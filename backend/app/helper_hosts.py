@@ -573,6 +573,7 @@ def codex_turn_thread_config(
       if not is_per_turn_env(name)
     ]
     control["env"] = {
+      **control.get("env", {}),
       CALLER_ENV_FILE_ENV: str(env_file.path),
       "MOBIUS_RUN_MARKER": turn_env.get("MOBIUS_RUN_MARKER", ""),
     }

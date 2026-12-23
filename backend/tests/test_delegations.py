@@ -1380,6 +1380,8 @@ def test_delegated_codex_config_routes_questions_up_and_delegates_through_mobius
   # Helpers delegate with Möbius spawn_agent, never Codex's own helper tools.
   assert "features.multi_agent=false" in overrides
   assert "features.multi_agent_v2.enabled=false" in overrides
+  # Without this Codex lists skills by bare name, which cannot route to them.
+  assert "features.omit_skill_descriptions=false" in overrides
   assert "features.goals=false" in overrides
 
 
