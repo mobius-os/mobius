@@ -1,5 +1,5 @@
-/* The Knowledge editors keep a draft tied to the file it was typed on: a
-   collaborator's newer save is a conflict, not silently overwritten; typing
+/* The Knowledge editors keep a draft tied to the file it was typed on: a save
+   is combined with what a collaborator saved meanwhile; typing
    during a save stays unsaved; a closed skill keeps its draft; and a viewer
    reads the knowledge without being offered edits it can never save. */
 import test, { after, beforeEach } from 'node:test'
@@ -15,14 +15,23 @@ const hooks = shimHooksFor({
   '/components/Projects/ProjectInstructions.jsx?hooks': {
     '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
       export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
-    '../../api/projectFiles.js': 'export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }',
+    '../../api/projectFiles.js': `export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }
+      export function keepProjectVersion(...args) { return globalThis.__knowledge.keep(...args) }`,
+    // The real save, with this file's stand-ins for server answers.
+    '../../lib/projectTextSave.js': `import { saveTypedText as save } from '/src/lib/projectTextSave.js'
+      const answer = async pending => {
+        const { status, body, error } = await pending
+        if (error && error.status == null) throw error
+        return Response.json(error ? { detail: error.detail ?? error.message } : body, { status: error?.status ?? status ?? 200 })
+      }
+      export const saveTypedText = (source, save_) => save({ ...source, writeFile: (...args) => answer(source.writeFile(...args)), readFile: path => answer(source.readFile(path)) }, save_)`,
     // The owner's settings are read only for a pending review, which these hook tests never show.
     '../../hooks/queries.js': 'export const settingsQueries = { owner: { useQuery: () => ({ data: undefined }) } }',
   },
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -48,12 +57,17 @@ beforeEach(() => {
   server = { file: { content: 'v1', revision: 'r1' }, writes: [], write: null }
   globalThis.__knowledge = {
     read: async () => ({ status: 200, body: { ...server.file } }),
-    write: (projectId, path, content, expectedRevision) => {
+    // As PUT /projects/<id>/file: refused unless it names the current version.
+    write: async (projectId, path, content, expectedRevision, { openedRevision } = {}) => {
       server.writes.push({ content, expectedRevision })
-      return server.write ? server.write(content, expectedRevision) : Promise.resolve({ body: accept(content) })
+      server.opened = openedRevision
+      if (server.write) return server.write(content, expectedRevision)
+      return expectedRevision === server.file.revision ? { body: accept(content) } : conflict()
     },
   }
 })
+
+const conflict = () => ({ error: Object.assign(new Error('Conflict'), { status: 409, detail: { code: 'file_revision_conflict' } }) })
 
 function accept(content) {
   const revision = `r${Number(server.file.revision.slice(1)) + 1}`
@@ -74,23 +88,56 @@ function editor(props = {}) {
   }
 }
 
-test('a draft keeps the revision it was typed on, so a collaborator’s newer save is a conflict', async () => {
+// Someone else (`theirs`) saves while `mine` is typed on `base`; then Save.
+async function saveOver({ base, mine, theirs }) {
+  server.file = { content: base, revision: base ? 'r1' : null }
   const view = editor()
   try {
-    view.type('my text')
-    // A collaborator saves; the refetch brings their newer revision.
-    server.file = { content: 'their text', revision: 'r2' }
+    view.type(mine)
+    server.file = { content: theirs, revision: 'r2' }
     client.setQueryData(fileKey(PATH), { ...server.file })
     await settle()
-    assert.equal(view.textarea().props.value, 'my text')
-    assert.match(view.status(), /Someone else saved this since you started/)
-    server.write = async () => ({ error: Object.assign(new Error('conflict'), { status: 412 }) })
+    // Nothing to read or choose: the text is still just unsaved.
+    assert.equal(view.status(), 'Unsaved changes')
+    assert.equal(view.textarea().props.value, mine)
     view.save().props.onClick()
-    await settle()
-    assert.deepEqual(server.writes, [{ content: 'my text', expectedRevision: 'r1' }])
-    assert.match(view.status(), /Someone else changed this meanwhile/)
-    assert.equal(view.textarea().props.value, 'my text')
-    assert.equal(server.file.content, 'their text')
+    await settle(); await settle()
+    assert.equal(view.status(), 'Saved')
+    assert.equal(view.textarea().props.value, server.file.content)
+    return server.file.content
+  } finally { view.view.unmount() }
+}
+
+test('a save is combined with what someone else changed meanwhile', async () => {
+  assert.equal(await saveOver({ base: 'one\ntwo\nthree', mine: 'ONE\ntwo\nthree', theirs: 'one\ntwo\nTHREE' }), 'ONE\ntwo\nTHREE')
+})
+
+test('lines both sides added at the same place are both kept', async () => {
+  assert.equal(await saveOver({ base: 'one', mine: 'one\nmine', theirs: 'one\ntheirs' }), 'one\ntheirs\nmine')
+  assert.equal(await saveOver({ base: '', mine: 'my rules', theirs: 'their rules\n' }), 'their rules\nmy rules')
+})
+
+test('on the same line the newer save stands, and names the version it was typed on so the other person is told', async () => {
+  assert.equal(await saveOver({ base: 'one\ntwo\n', mine: 'one\nmine\n', theirs: 'one\ntheirs\n' }), 'one\nmine\n')
+  assert.equal(server.opened, 'r1')
+})
+
+test('typing during a combined save goes on top of the combined text', async () => {
+  server.file = { content: 'one\r\ntwo\r\nthree\r\n', revision: 'r1' }
+  const view = editor()
+  try {
+    view.type('ONE\ntwo\nthree\n')
+    server.file = { content: 'one\r\ntwo\r\nTHREE\r\n', revision: 'r2' }
+    let finish
+    server.write = (content, revision) => (revision === 'r1' ? conflict() : new Promise(resolve => { finish = () => resolve({ body: accept(content) }) }))
+    view.save().props.onClick()
+    await settle(); await settle()
+    view.type('ONE\ntwo!\nthree\n')
+    finish()
+    await settle(); await settle()
+    assert.equal(server.file.content, 'ONE\r\ntwo\r\nTHREE\r\n', 'the file keeps its line breaks')
+    assert.equal(view.textarea().props.value, 'ONE\ntwo!\nTHREE\n')
+    assert.equal(view.status(), 'Unsaved changes')
   } finally { view.view.unmount() }
 })
 
@@ -217,16 +264,16 @@ test('a sent save that is refused keeps the draft protected and says why', async
   try {
     view.type('edited')
     let refuse
-    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
+    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('The disk is full.'), { status: 507 }) }) })
     view.save().props.onClick()
     await settle()
     assert.equal(reported.get(PATH), 'Instructions')
-    // A collaborator saved first; no edit since the save was sent.
+    // No edit since the save was sent.
     refuse()
     await settle()
     assert.equal(reported.get(PATH), 'Instructions')
     assert.equal(view.textarea().props.value, 'edited')
-    assert.match(String(view.status()), /Someone else changed this meanwhile/)
+    assert.match(String(view.status()), /The disk is full\./)
     assert.equal(view.save().props.disabled, false)
   } finally { view.view.unmount() }
 })
@@ -408,7 +455,7 @@ test('a save refused after the text went back to where it began keeps that text 
     all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited' } })
     view.rerender()
     let refuse
-    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
+    server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('The disk is full.'), { status: 507 }) }) })
     all().find(element => element.props.className === 'knowledge__primary').props.onClick()
     await settle(); view.rerender()
     // Back to where it began while the save is still being sent.
@@ -416,7 +463,7 @@ test('a save refused after the text went back to where it began keeps that text 
     refuse()
     await settle(); view.rerender()
     assert.equal(kept.text, 'v1')
-    assert.equal(kept.error, CONFLICT_MESSAGE)
+    assert.match(kept.error, /The disk is full\./)
     kept2(kept)
     assert.equal(reported.get(PATH), 'Instructions')
   } finally { view.unmount() }
@@ -445,33 +492,24 @@ test('a save whose answer never came keeps the later text and says it couldn’t
   } finally { view.unmount() }
 })
 
-test('a refused save fetches their version, says how to merge, and keeps the reason with the draft', async () => {
-  let kept = null
-  let reads = 0
-  globalThis.__knowledge.read = async () => { reads += 1; return { status: 200, body: { ...server.file } } }
-  const view = editor({ draft: null, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+test('a skill closed after a save failed says why when opened again', () => {
+  const kept = { text: 'mine', revision: 'r1', base: 'v1', tried: true, error: 'The disk is full.' }
+  const view = editor({ draft: kept, onDraft() {} })
+  try { assert.equal(view.status(), 'The disk is full.') } finally { view.view.unmount() }
+})
+
+test('a save that finds its file removed offers saving it as a new one, without a second message', async () => {
+  const view = editor({ actionsNode: null })
   try {
-    elementsOf(view.view.result.current).find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
-    view.view.rerender()
-    const before = reads
-    server.write = async () => ({ error: Object.assign(new Error('Conflict'), { status: 409 }) })
-    const editorWithDraft = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } }))
-    try {
-      elementsOf(editorWithDraft.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary').props.onClick()
-      await settle(); await settle()
-      assert.equal(kept.text, 'mine')
-      assert.equal(kept.error, CONFLICT_MESSAGE)
-      assert.match(conflictAdvice({ behind: true, removed: false }), /Save mine over theirs/)
-      assert.doesNotMatch(conflictAdvice({ behind: false, removed: false }), /Save mine over theirs/)
-      assert.match(conflictAdvice({ behind: false, removed: true }), /removed or renamed/)
-      assert.ok(reads > before, 'their version is fetched after the refusal')
-    } finally { editorWithDraft.unmount() }
-    // A skill closed meanwhile shows the reason when opened again.
-    const reopened = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft() {} }))
-    try {
-      const status = elementsOf(reopened.result.current).find(element => element.props.className === 'knowledge__status')
-      assert.ok(String(status.props.children).startsWith(CONFLICT_MESSAGE))
-    } finally { reopened.unmount() }
+    view.type('my rules')
+    globalThis.__knowledge.read = async () => ({ status: 404, body: { detail: 'Not found' } })
+    server.write = async () => conflict()
+    elementsOf(view.view.result.current).find(element => element.type === 'textarea').props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
+    await settle(); await settle()
+    const notes = elementsOf(view.view.result.current).filter(element => element.props.className === 'knowledge__file-note')
+    assert.equal(notes.length, 1)
+    assert.match(JSON.stringify(notes[0].props.children), /removed or renamed/)
+    assert.equal(view.textarea().props.value, 'my rules')
   } finally { view.view.unmount() }
 })
 
@@ -487,10 +525,12 @@ test('a draft whose file was removed can only be saved as a new file, never over
     assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, true)
     all().find(element => element.type === 'button' && element.props.children === 'Save as a new file here').props.onClick()
     view.rerender()
-    server.write = content => Promise.resolve({ body: accept(content) })
+    // Someone put a file there again meanwhile: theirs is kept too.
+    server.file = { content: 'their rules', revision: 'r5' }
     all().find(element => element.props.className === 'knowledge__primary').props.onClick()
-    await settle()
-    assert.deepEqual(server.writes.at(-1), { content: 'my rules', expectedRevision: null })
+    await settle(); await settle()
+    assert.deepEqual(server.writes[0], { content: 'my rules', expectedRevision: null })
+    assert.equal(server.file.content, 'their rules\nmy rules')
   } finally { view.unmount() }
 })
 
@@ -553,25 +593,6 @@ test('Ctrl+S on a removed file’s draft sends nothing, like the disabled Save',
   } finally { view.unmount() }
 })
 
-test('after someone else saves, Save mine over theirs saves the draft over their version on its own file', async () => {
-  // Their save (r2) is loaded; the draft began on r1.
-  client.setQueryData(fileKey(PATH), { content: 'their rules', revision: 'r2' })
-  server.file = { content: 'their rules', revision: 'r2' }
-  let kept = { text: 'my rules', revision: 'r1', base: 'v1' }
-  const props = () => ({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
-  const view = renderHook(() => FileEditor(props()))
-  try {
-    const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'button' && element.props.children === 'Save mine over theirs').props.onClick()
-    await settle()
-    // One click saves, on purpose over their version (r2), to the same file.
-    assert.deepEqual(server.writes, [{ content: 'my rules', expectedRevision: 'r2' }])
-    assert.equal(kept, null)
-    // Rebasing never ends a draft by itself: only the acknowledged save does.
-    assert.deepEqual(draftOverCurrent({ text: 'same', revision: 'r1', base: 'v1' }, { content: 'same', revision: 'r2' }), { text: 'same', revision: 'r2', base: 'same', error: null })
-  } finally { view.unmount() }
-})
-
 test('a new skill may not take the name an unsaved draft still belongs to', async () => {
   // A draft for a skill someone removed: its row is an orphan now.
   const view = renderHook(() => {
@@ -621,10 +642,11 @@ test('a refresh never clears a draft, even one showing its exact text', async ()
     client.setQueryData(fileKey(PATH), { content: 'edited', revision: 'r2' })
     await settle(); view.rerender(); await settle()
     assert.equal(kept?.text, 'edited')
-    // Saving it over that version is acknowledged, and only then does it go.
+    // Saving again finds its own text there and adds nothing twice; only that
+    // acknowledged save ends the draft.
     server.file = { content: 'edited', revision: 'r2' }
-    elementsOf(view.result.current).find(element => element.type === 'button' && element.props.children === 'Save mine over theirs').props.onClick()
-    await settle()
+    elementsOf(view.result.current).find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); await settle()
     assert.deepEqual(server.writes.at(-1), { content: 'edited', expectedRevision: 'r2' })
     assert.equal(kept, null)
   } finally { view.unmount() }
@@ -663,56 +685,30 @@ test('typing back to the original during a save survives a refetch that returns 
   } finally { view.unmount() }
 })
 
-async function conflictWhileCacheMatches({ refreshAfterConflict }) {
+test('a save that failed keeps the draft, even when the text matches a version loaded since', async () => {
   // The file is A (rA). A save of 'mine' starts from it and is held.
   client.setQueryData(fileKey(PATH), { content: 'A', revision: 'rA' })
   let kept = null
   const store = update => { kept = typeof update === 'function' ? update(kept) : update }
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
   const all = () => elementsOf(view.result.current)
-  all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
-  view.rerender()
-  let refuse
-  server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('Conflict'), { status: 409 }) }) })
-  globalThis.__knowledge.read = refreshAfterConflict
-  all().find(element => element.props.className === 'knowledge__primary').props.onClick()
-  await settle(); view.rerender()
-  // A collaborator's B arrives by refresh; the person types B while saving.
-  client.setQueryData(fileKey(PATH), { content: 'B', revision: 'rB' })
-  view.rerender()
-  all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'B' } })
-  view.rerender()
-  // Meanwhile the collaborator saved C; the held write is refused.
-  refuse()
-  await settle(); view.rerender(); await settle(); view.rerender()
-  return { view, all, kept: () => kept }
-}
-
-test('after a conflict, the read held before it never clears the draft, while the fresh read is delayed', async () => {
-  let deliver
-  const { view, all, kept } = await conflictWhileCacheMatches({
-    refreshAfterConflict: () => new Promise(resolve => { deliver = resolve }),
-  })
   try {
-    // The cached B predates the conflict: the draft (B) stays, protected.
-    assert.equal(kept()?.text, 'B')
-    // The fresh read shows C: B is still unsaved, and can be saved over C.
-    deliver({ status: 200, body: { content: 'C', revision: 'rC' } })
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
+    view.rerender()
+    let refuse
+    server.write = () => new Promise(resolve => { refuse = () => resolve(unavailable()) })
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); view.rerender()
+    // A collaborator's B arrives by refresh; the person types B while saving.
+    client.setQueryData(fileKey(PATH), { content: 'B', revision: 'rB' })
+    view.rerender()
+    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'B' } })
+    view.rerender()
+    refuse()
     await settle(); view.rerender(); await settle(); view.rerender()
-    assert.equal(kept()?.text, 'B')
-    assert.equal(all().find(element => element.type === 'textarea').props.value, 'B')
-    assert.ok(all().some(element => element.type === 'button' && element.props.children === 'Save mine over theirs'))
+    assert.equal(kept?.text, 'B')
+    assert.match(kept.error, /Service unavailable\./)
     assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, false)
-  } finally { view.unmount() }
-})
-
-test('after a conflict whose fresh read fails, the draft stays', async () => {
-  const { view, kept } = await conflictWhileCacheMatches({
-    refreshAfterConflict: async () => ({ error: Object.assign(new Error('Service unavailable.'), { status: 503 }) }),
-  })
-  try {
-    assert.equal(kept()?.text, 'B')
-    assert.equal(kept().error, CONFLICT_MESSAGE)
   } finally { view.unmount() }
 })
 

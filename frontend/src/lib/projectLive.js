@@ -50,8 +50,8 @@ export function refreshProjectTopics(queryClient, projectId, topics) {
 }
 
 // Knowledge files and their manifest are project files too: after anyone's
-// change, an open Knowledge editor learns of it before its own Save would be
-// refused (a draft stays on the revision it was typed on). The owner's
+// change, an open Knowledge editor shows it (a draft stays on the revision it
+// was typed on, and its Save combines the two). The owner's
 // change events (Shell) and a member's change stream both call this.
 export function refreshProjectKnowledge(queryClient, projectId) {
   const id = String(projectId)

@@ -107,4 +107,8 @@
 /* What needs reading before the text: edits kept for another file, a refused save. */
 .knowledge__file-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; line-height: 1.45; }
 .knowledge__file-note code { font-size: 12.5px; }
+/* On a page, Save stays in view as the text scrolls, and so does what it says:
+   right under that line (.settings-back, a 44px link and its border). */
+.knowledge__notes:empty { display: none; }
+.knowledge__editor--page > .knowledge__notes { position: sticky; top: calc(46px - var(--settings-top)); z-index: 4; background: var(--bg); }
 .knowledge__skill--orphan small:first-of-type { font-style: italic; }

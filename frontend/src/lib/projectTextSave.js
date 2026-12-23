@@ -27,7 +27,8 @@ export function serverChecksCombinedSaves(source) {
  * Takes someone else's newer text (`theirs`) into typing not saved yet,
  * typed on `base`. Resolves to { text, clashed }, or null when the typing
  * must stop for a choice: both sides changed the same lines on a source
- * whose server would not notice the typing replaced the other edit.
+ * whose server would not notice the typing replaced the other edit. A source
+ * of prose says `keepBothAdditions` (textMerge.js).
  *
  * Edits on different lines combine, and the typing continues from `theirs`.
  * On the same lines the newest typing wins (`clashed`): its save must keep
@@ -38,7 +39,7 @@ export function serverChecksCombinedSaves(source) {
  * happen.
  */
 export function takeInNewerText(source, { text, base }, theirs) {
-  const merged = mergeText(base, text, theirs)
+  const merged = mergeText(base, text, theirs, { keepBothAdditions: source.keepBothAdditions })
   const clashed = merged.clashes.length > 0
   if (clashed && !serverChecksCombinedSaves(source)) return null
   return { text: merged.text, clashed }
