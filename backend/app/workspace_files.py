@@ -214,33 +214,92 @@ def list_entries(
   return {"path": path, "entries": entries, "truncated": truncated}
 
 
+# Told by this much of its start, a binary file is not read whole.
+_SNIFF_BYTES = 8192
+
+
+def _known_text(name: str, media_type: str) -> bool:
+  return (
+    media_type.startswith("text/")
+    or media_type in TEXT_MEDIA_TYPES
+    or os.path.splitext(name)[1].lower() in TEXT_SUFFIXES
+    or name.lower() in TEXT_NAMES
+  )
+
+
+def _opens_as_text(name: str, media_type: str, content: bytes) -> bool:
+  """Whether a file called ``name`` opens as text, by its name or by what it
+  holds: one of no known kind with a NUL byte anywhere is binary. The one rule
+  for opening a file and for searching inside it, so text that is found can
+  be read: a ``Makefile`` and a notebook are text, and what has a viewer of
+  its own (an image, a PDF) opens there."""
+  return _known_text(name, media_type) or not (
+    media_type.startswith(("image/", "audio/", "video/", "font/"))
+    or media_type == "application/pdf" or b"\0" in content
+  )
+
+
+def _media_type(name: str) -> str:
+  return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def _text_bytes(handle, name: str) -> bytes | None:
+  """What ``handle`` holds, or ``None`` when it does not open as text: a
+  binary file is told by its start, not read whole."""
+  start = handle.read(_SNIFF_BYTES)
+  media_type = _media_type(name)
+  if not _opens_as_text(name, media_type, start):
+    return None
+  raw = start + handle.read(READ_MAX + 1 - len(start))
+  if len(raw) > READ_MAX:
+    raise OverflowError("File is too large to open in this workspace.")
+  if not _opens_as_text(name, media_type, raw):
+    return None
+  try:
+    raw.decode("utf-8")
+  except UnicodeDecodeError:
+    return None
+  return raw
+
+
+def read_text(name: str, folder: int) -> str | None:
+  """The text of the plain file ``name`` in the open folder ``folder``, or
+  ``None`` for anything that does not open as text here (``read_file``), or
+  not at all."""
+  try:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+  except OSError:
+    return None
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > READ_MAX:
+      return None
+    with os.fdopen(fd, "rb", closefd=False) as handle:
+      raw = _text_bytes(handle, name)
+  except (OSError, OverflowError):
+    return None
+  finally:
+    os.close(fd)
+  return None if raw is None else raw.decode("utf-8")
+
+
 def read_file(target: Path, path: str) -> tuple[dict | None, str]:
-  """Return a UTF-8 payload when possible, otherwise its media type."""
+  """Return a UTF-8 payload when it opens as text, otherwise its media type."""
   if not target.is_file():
     raise FileNotFoundError(path)
   if target.stat().st_size > READ_MAX:
     raise OverflowError("File is too large to open in this workspace.")
-  media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-  if (
-    media_type.startswith("text/")
-    or media_type in TEXT_MEDIA_TYPES
-    or target.suffix.lower() in TEXT_SUFFIXES
-    or target.name.lower() in TEXT_NAMES
-  ):
-    try:
-      with target.open("rb") as handle:
-        raw = handle.read(READ_MAX + 1)
-      if len(raw) > READ_MAX:
-        raise OverflowError("File is too large to open in this workspace.")
-      return {
-        "path": path,
-        "content": raw.decode("utf-8"),
-        "mime_type": media_type,
-        "revision": hashlib.sha256(raw).hexdigest(),
-      }, media_type
-    except UnicodeDecodeError:
-      pass
-  return None, media_type
+  media_type = _media_type(target.name)
+  with target.open("rb") as handle:
+    raw = _text_bytes(handle, target.name)
+  if raw is None:
+    return None, media_type
+  return {
+    "path": path,
+    "content": raw.decode("utf-8"),
+    "mime_type": media_type,
+    "revision": hashlib.sha256(raw).hexdigest(),
+  }, media_type
 
 
 # What an open of the final name may fail with when there is no plain file

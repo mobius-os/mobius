@@ -34,7 +34,7 @@ from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
-  project_drawer, project_git, providers, questions, settled, workspace_files,
+  project_drawer, project_git, project_search, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
 from app.recovery_notifications import (
@@ -2913,20 +2913,39 @@ def list_project_files(
   project = _project_for(db, project_id, principal, "viewer")
   root, directory = _resolve_project_path(project, path)
   if not directory.exists():
-    return {"path": path, "entries": []}
+    return {"path": path, "entries": [], "searchable": True}
   if not directory.is_dir():
     raise HTTPException(400, "Path is not a directory.")
 
   # `artifacts/` at the root is managed build output surfaced above the source
   # tree, not a second editable copy of the same result. Git review hides the
   # same folder, so the tree and the change list agree on what is source.
-  return workspace_files.list_entries(
+  # ``searchable``: this server also searches the project's text (``/search``
+  # below), which a member's newer Möbius asks before relying on it.
+  return {**workspace_files.list_entries(
     root, directory,
     path=path,
     recursive=recursive,
     hidden_dirs=workspace_files.GIT_METADATA_NAMES,
     hidden_root_dirs=project_git.PROJECT_VISIBILITY.hidden_root_dirs,
-  )
+  ), "searchable": True}
+
+
+@router.get("/{project_id}/search")
+def search_project(
+  project_id: str,
+  q: str = Query(min_length=1, max_length=project_search.MAX_QUERY),
+  cursor: str | None = Query(default=None, max_length=4200),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """One page of file names and lines of text matching ``q`` across every
+  file the project shares (``project_search``); ``next`` asks for the rest."""
+  project = _project_for(db, project_id, principal, "viewer")
+  try:
+    return project_search.search(_project_root(project), q, cursor)
+  except project_search.BadCursor as exc:
+    raise HTTPException(400, "That search can’t continue. Search again.") from exc
 
 
 @router.get("/{project_id}/changes")
