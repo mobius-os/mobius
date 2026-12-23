@@ -2621,7 +2621,14 @@
   padding: var(--activity-row-gap, 4px) 0;
 }
 
+/* The width from a quiet notice's edge to its text, so a resumed, summarized
+   or finished-wait line starts its text where the activity rows here do. Read-only
+   previews draw the same rows without a .chat around them, so the default sits
+   on :root. */
+:root { --notice-lane: 26px; }
+
 @media (min-width: 1024px) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) { --notice-lane: 30px; }
   /* The prose gutter, not a wider transcript, sets command-row alignment. */
   .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__tools { padding-left: 8px; }
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
@@ -2654,21 +2661,14 @@
 /* ── Marker card (compaction + future system markers) ── */
 
 /* A marker is a product/system moment ("the chat was summarized", "the turn
-   was interrupted"), not a tool call — so it gets a labeled card instead of
-   the generic tool block or a chat bubble. A plain card with a neutral edge
-   and the small purple lifecycle icon marks it as Möbius-authored without
-   shouting; it uses the regular text font rather than --mono so it reads as
-   prose, not output. Shared shell in MarkerCard.jsx; renamed 1:1
-   from the old `.chat__compaction*` selectors (compaction is the first
-   marker, so its look is the default). */
+   resumed"), not a tool call and not agent prose. It is history, so it reads
+   as one quiet line shaped like a finished wait: what happened, muted; its
+   subject; then when. The small purple lifecycle icon marks it as
+   Möbius-authored. Shared shell in MarkerCard.jsx. */
 .chat__marker {
   width: 100%;
   min-width: 0;
   align-self: stretch;
-  border-radius: 12px;
-  border: 1px solid var(--border); /* CONTRACT: neutral edge framing the marker card */
-  background: var(--surface); /* CONTRACT: opaque card fill; the lifecycle icon carries the accent */
-  overflow: hidden;
 }
 
 /* A marker that follows earlier content in an answer takes the same separation
@@ -2676,26 +2676,25 @@
    cards (nested in .chat__tools) keep their existing spacing; the answer cause
    already owns the gap below it. */
 .chat__markdown-copy-surface > :not(.chat__answer-cause) + .chat__marker { margin-top: 10px; }
-.chat__recovery-events { list-style: none; margin: 8px 0 0; padding: 0; }
+.chat__recovery-events { list-style: none; margin: 0; padding: 0; }
 .chat__recovery-events li {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 4px 12px;
-  padding: 4px 0;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 3px 0;
 }
 .chat__recovery-events time { color: var(--muted); font-size: 12px; }
 
 .chat__marker-header {
   display: flex;
-  /* Icon and chevron are centred on the whole title + context block, like
-     the icon of the error and limit cards. */
-  align-items: center;
-  gap: 10px;
+  /* The icon keeps the first line when a long line wraps. */
+  align-items: flex-start;
   width: 100%;
-  padding: 10px 12px;
+  padding: 2px 0;
   background: none;
   border: 0;
+  border-radius: 6px;
   text-align: left;
   cursor: pointer;
   user-select: none;
@@ -2707,57 +2706,84 @@
    toggle, so it should not read as interactive. */
 .chat__marker-header--static { cursor: default; }
 
-/* The keyboard ring is drawn on the card, not the header: the card clips its
-   content, so a ring on the header was cut at the rounded corners. A press
-   with the mouse (data-pointer, set by MarkerCard) keeps it off until Tab. */
-/* !important and the doubled class: the theme draws one !important ring on
-   every :focus-visible, which would otherwise stay on the clipped header. */
-.chat__marker > .chat__marker-header.chat__marker-header:focus-visible { outline: none !important; }
-.chat__marker:has(> .chat__marker-header:focus-visible:not([data-pointer])) {
+.chat__marker-header:focus-visible {
   outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
-  outline-offset: 2px;
+  outline-offset: 0;
 }
-/* Room for the chevron and icon: the theme's lane padding left 5px (nested)
-   and 0 on the right, so the chevron touched the edge. */
-.chat__marker > .chat__marker-header { padding-inline: 10px !important; }
 
-/* The context line sits beside the title when both fit on one line and wraps
-   under it when they do not, so a short event stays one row tall. */
+/* A press with the mouse (data-pointer, set by MarkerCard) keeps the keyboard
+   ring off until Tab. !important and the doubled class: the theme draws one
+   !important ring on every :focus-visible. */
+.chat__marker > .chat__marker-header.chat__marker-header[data-pointer]:focus-visible { outline: none !important; }
+
+/* The theme's lane padding must not move the line off its neighbours. */
+.chat__marker > .chat__marker-header { padding-inline: 0 !important; }
+
+.chat__marker-header > .chat__lifecycle-icon svg { width: 14px; height: 14px; }
+
+/* The subject sits beside the event when both fit on one line and wraps under
+   it when they do not, so a short event stays one row tall. */
 .chat__marker-label {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 1px 8px;
+  gap: 1px 6px;
   min-width: 0;
-  flex: 1;
+  padding-top: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
 }
 
-.chat__marker-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text); /* CONTRACT: high-contrast title on opaque fill */
-  line-height: 1.3;
-}
+.chat__marker-title { color: var(--muted); }
 
 .chat__marker-sub {
-  font-size: var(--chat-status-font-size);
-  color: var(--muted); /* CONTRACT: low-contrast context line on opaque fill */
-  line-height: 1.3;
-  overflow: hidden;
+  color: var(--text);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
+/* The dot closes the text it follows, so a wrapped line never starts with one. */
+.chat__marker-label > :has(+ .chat__marker-meta)::after {
+  content: ' ·';
+  color: var(--muted);
+}
+
+.chat__marker-meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.chat__marker-header > .chat__panel-chevron {
+  width: 12px;
+  height: 12px;
+  margin: 8px 0 0 6px;
+  color: var(--muted);
+}
+
+.chat__marker-header:not(.chat__marker-header--static):is(:hover, :active) .chat__marker-title {
+  color: var(--text);
+}
+
+/* The body opens under the text, not the icon, behind one hairline. */
 .chat__marker-body {
-  padding: 2px 12px 12px;
+  margin: 4px 0 6px 13px;
+  padding: 2px 0 2px calc(var(--notice-lane) - 14px);
+  border-left: 1px solid var(--border-light);
   font-size: 13px;
-  color: var(--text); /* CONTRACT: high-contrast briefing prose on opaque fill */
+  color: var(--text);
   line-height: 1.5;
-  border-top: 1px solid var(--border-light); /* CONTRACT: hairline divider between header and expanded body */
-  margin-top: 2px;
   max-height: 360px;
   overflow-y: auto;
   overscroll-behavior-y: auto;
 }
+
+/* The line and its body own their insets: the activity column's indent and
+   the reply's prose gutters would move a summary off the other notices. */
+.chat__tools:has(> .chat__marker),
+.chat .chat__tools:has(> .chat__marker) { padding-left: 0; }
+.chat__marker-body :is(.md-paragraph, .md-heading) { padding-inline: 0; }
 
 /* ── Input footer ──────────────────────────────────── */
 
@@ -6068,11 +6094,16 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
    paints card surfaces still leaves this line quiet. */
 :root .chat__wait-history:has(> .chat__goal-history-copy) {
   align-items: start;
-  gap: 4px;
+  grid-template-columns: var(--notice-lane) minmax(0, 1fr);
+  gap: 0;
   padding: 2px 0;
+  border-width: 0;
   border-color: transparent;
   background-color: transparent;
 }
+
+.chat__marker-header > .chat__lifecycle-icon,
+.chat__wait-history > .chat__lifecycle-icon { flex-basis: var(--notice-lane); width: var(--notice-lane); }
 .chat__wait-history > .chat__goal-history-copy {
   flex-direction: row;
   flex-wrap: wrap;
