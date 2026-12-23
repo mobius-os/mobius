@@ -136,8 +136,6 @@
   padding: 5px;
 }
 
-.project-menu__popover--end { right: 0; left: auto; }
-
 .project-menu__popover button {
   min-height: 36px;
   display: flex;
@@ -518,22 +516,6 @@
 }
 .project-build-button:hover { filter: brightness(1.08); }
 .project-build-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.project-use-together-button {
-  min-height: 38px;
-  padding: 0 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 750;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.project-use-together-button:hover { background: color-mix(in srgb, var(--accent) 20%, var(--surface)); }
-.project-use-together-button:disabled { opacity: .6; cursor: wait; }
-.project-use-together-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-actions--context-only { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; }
 .project-preview { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
@@ -1169,7 +1151,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .project-artifacts__copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .project-artifacts__copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
-.project-artifacts__chevron { flex: 0 0 auto; color: var(--muted); opacity: .5; }
 .project-artifacts .projects-empty { min-height: 0; }
 .project-artifacts__empty { font-size: 12px; line-height: 1.4; }
 /* A result card: its live thumbnail, its name and status, its actions, and
@@ -1269,27 +1250,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   color: var(--text);
   background: var(--bg);
 }
-.artifact-workspace__edit,
-.artifact-workspace__open-project {
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 11px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--surface);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-}
-.artifact-workspace__edit:hover,
-.artifact-workspace__open-project:hover { background: var(--surface-hover, var(--surface)); }
-.artifact-workspace__edit:focus-visible,
-.artifact-workspace__open-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .artifact-workspace__surface { flex: 1; min-height: 0; display: flex; }
 .artifact-preview { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .artifact-preview__frame { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
@@ -1335,8 +1295,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > button { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .artifact-workspace__edit span { display: none; }
-  .artifact-workspace__edit { width: 38px; padding: 0; }
   .project-build-button span { display: none; }
   .project-build-button { width: 38px; padding: 0; justify-content: center; }
 }

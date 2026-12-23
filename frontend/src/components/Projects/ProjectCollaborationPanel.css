@@ -186,11 +186,4 @@
 /* Once private again, the owner trusts a project that has been shared. */
 .share-trust { display: grid; gap: 8px; justify-items: start; }
 .share-trust p { margin: 0; }
-/* A member's role: the owner picks it here; it reads as plain text otherwise. */
-.share-people__role-picker {
-  min-height: 32px; padding: 0 8px; border: 1px solid var(--border-light); border-radius: 8px;
-  color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer;
-}
-.share-people__role-picker:hover:not(:disabled) { background: var(--surface-2); }
-.share-people__role-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .share-people__who small.is-online { color: var(--green-text); }
