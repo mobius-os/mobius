@@ -14,11 +14,12 @@ const EMPTY_PREVIEW = {
   height: 0,
 }
 
-async function sourceForReference(reference) {
+async function sourceForReference(reference, signal) {
   if (reference.kind === 'inline') return reference.src
   if (reference.kind === 'stored') {
     const { text } = await fetchLazyText(
       `${chatPath(reference.chatId)}/tool-output/${encodeURIComponent(reference.filename)}`,
+      { signal },
     )
     return inlineImageReference(text)?.src || ''
   }
@@ -104,7 +105,8 @@ export function useToolImagePreview(reference, {
       && (preview.status === 'ready' || preview.status === 'failed')
     ) return undefined
 
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
     let image = null
     setPreview({
       reference,
@@ -115,15 +117,15 @@ export function useToolImagePreview(reference, {
       fallback,
     })
 
-    const load = source => sourceForReference(source)
+    const load = source => sourceForReference(source, signal)
       .then(src => decodeImage(src, value => { image = value }))
     load(reference)
       .catch(error => {
-        if (cancelled || !fallback) throw error
+        if (signal.aborted || !fallback) throw error
         return load(fallback)
       })
       .then(({ src, width, height }) => {
-        if (cancelled) return
+        if (signal.aborted) return
         onSettledRef.current?.()
         setPreview({
           reference,
@@ -135,7 +137,7 @@ export function useToolImagePreview(reference, {
         })
       })
       .catch(() => {
-        if (cancelled) return
+        if (signal.aborted) return
         onSettledRef.current?.()
         setPreview({
           reference,
@@ -148,7 +150,7 @@ export function useToolImagePreview(reference, {
       })
 
     return () => {
-      cancelled = true
+      controller.abort()
       if (image && !image.complete) image.src = ''
     }
   }, [enabled, reference, fallback])

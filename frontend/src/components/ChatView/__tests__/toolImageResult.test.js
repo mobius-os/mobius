@@ -280,7 +280,7 @@ test('a screenshot step renders its recorded chat-media file without its stored 
     filename: 'shot-1791457803253833437.png',
   }
   const step = { savedImage: 'shot-1791457803253833437.png' }
-  // Served means ToolBlock skips the stored-result download entirely.
+  // Served means ToolBlock loads the stored result only when this file fails.
   assert.deepEqual(servedImageReference('app_id=9', 'chat-123', step), saved)
   assert.deepEqual(toolImageReference('route=/shell/?app=9', undefined, 'chat-123', step), saved)
 })
