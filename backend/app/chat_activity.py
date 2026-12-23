@@ -17,6 +17,7 @@ from app.agent_coordination import (
   chat_message_history_query,
   serialize_messages,
 )
+from app.run_end_times import restart_parked_at
 from app.delegations import (
   AWAITING_INPUT_DELEGATION_STATUSES,
   TERMINAL_DELEGATION_STATUSES,
@@ -150,6 +151,12 @@ def _helper_row_events(
       run is not None and status == "interrupted" and run.ended_at is not None
       and run.end_reason in ("server_restart", "restart_drain")
     )
+    # When the restart parked the helper, not when a later sweep resolved that
+    # park and filled its end; a run running at startup has no park.
+    restart_at = (
+      restart_parked_at(db, run.chat_id, {run.id}).get(run.id) or run.ended_at
+      if restart_ended else None
+    )
     events.append((ActivityCursor(row.created_at, stable_id), {
       "id": stable_id,
       "type": "helper_result",
@@ -161,7 +168,7 @@ def _helper_row_events(
       "model": row.model,
       "started_at": started.isoformat() if started else None,
       "duration_ms": _run_duration_ms(run) if settled else None,
-      **({"restart_interrupted_at": run.ended_at.isoformat()} if restart_ended else {}),
+      **({"restart_interrupted_at": restart_at.isoformat()} if restart_at else {}),
       "activity": None if settled else helper_current_activity(row.child_chat_id),
       "status": status,
       "child_chat_id": row.child_chat_id,

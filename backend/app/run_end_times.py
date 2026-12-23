@@ -52,8 +52,10 @@ def run_ended_ts(db: Session, chat_id: str, run_ids) -> dict[str, int]:
   }
 
 
-def restart_paused_ts(db: Session, chat_id: str, run_ids: set[str]) -> dict[str, int]:
-  """The original park time, before continuation updates ChatRun.ended_at.
+def restart_parked_at(db: Session, chat_id: str, run_ids: set[str]) -> dict:
+  """When each run among `run_ids` in `chat_id` (or a chat it was branched
+  from) originally parked for a restart, as a stored datetime. Later steps
+  move ChatRun.ended_at: continuation, or the sweep that resolves the park.
 
   A park found at startup records no end, so its update's write time stands in.
   A run is assumed to park once: a run parked for another reason first, or for
@@ -71,7 +73,12 @@ def restart_paused_ts(db: Session, chat_id: str, run_ids: set[str]) -> dict[str,
     update.status == "parked",
     run.park_reason == "restart",
   ).group_by(update.chat_run_id).all()
+  return dict(rows)
+
+
+def restart_paused_ts(db: Session, chat_id: str, run_ids: set[str]) -> dict[str, int]:
+  """`restart_parked_at` as the epoch milliseconds a transcript row's `ts` uses."""
   return {
     run_id: round((stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp() * 1000)
-    for run_id, stamp in rows
+    for run_id, stamp in restart_parked_at(db, chat_id, run_ids).items()
   }

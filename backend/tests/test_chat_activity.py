@@ -353,6 +353,47 @@ def test_only_restart_interruptions_carry_the_restart_timestamp(db):
   assert "restart_interrupted_at" not in events["helper-host_lost"]
 
 
+def test_a_helper_parked_at_startup_reports_its_park_not_the_later_sweep(db):
+  """The drain parks the parent cleanly, but the child falls back to startup,
+  which parks it with no end. The sweep later refuses to resume it and marks
+  it interrupted, filling the end then; the card needs the original park."""
+  import time
+
+  from app.chat_activity import chat_activity_page
+  from app.chat_writer import ReconcileStartupChat, ResolvePark, get_writer
+  from app.database import SessionLocal
+  from app.timeutil import now_naive_utc
+
+  parent_id = "startup-park-parent"
+  launched = datetime(2026, 12, 9, 17, 0)
+  db.add(create_chat(id=parent_id, messages=[]))
+  db.add(models.ChatRun(
+    id="parent-drained", root_run_id="parent-drained", chat_id=parent_id, status="parked",
+    park_reason="restart", provider="claude", started_at=launched, ended_at=launched,
+  ))
+  _helper(db, suffix="startup", parent_chat_id=parent_id, child_status="running", created_at=launched)
+  db.commit()
+  child_run = "child-run-startup"
+  get_writer().submit(ReconcileStartupChat(
+    chat_id="child-startup", messages=transcript_rows.read_all(db, db.get(models.Chat, "child-startup")),
+    running_run_ids=(child_run,), restart_run_id=child_run, recovered_at=now_naive_utc(),
+  )).result(timeout=5)
+  with SessionLocal() as session:
+    parked = session.get(models.ChatRun, child_run)
+    assert (parked.status, parked.park_reason, parked.ended_at) == ("parked", "restart", None)
+    observed = session.query(models.ChatRunUpdate.observed_at).filter_by(
+      chat_run_id=child_run, status="parked",
+    ).scalar()
+  time.sleep(0.02)
+  assert get_writer().submit(ResolvePark(chat_id="child-startup", run_token=child_run)).result(timeout=5)
+  db.expire_all()
+  swept = db.get(models.ChatRun, child_run)
+  assert (swept.status, swept.end_reason) == ("interrupted", "restart_drain")
+  assert swept.ended_at.replace(tzinfo=None) > observed, "the sweep filled a later end"
+  [event] = chat_activity_page(db, parent_id)["events"]
+  assert event["restart_interrupted_at"] == observed.isoformat()
+
+
 def test_a_helper_settled_before_launch_rows_keeps_its_recorded_place(db):
   from app.chat_activity import chat_activity_page
 
