@@ -25,8 +25,8 @@ DEPENDENCY_IDS = 16
 # block and its send receipt (and the transcript card), a claim tool result, a
 # transfer notice and a dependency notice. Each equals the input cap that text
 # once had, so anything that fit then is shown exactly as before; a longer text
-# becomes a marked excerpt naming its paged full read (read_agent_message or
-# read_work_claim) and stays whole in storage.
+# becomes a marked excerpt naming its paged full read (read_more with
+# message_id, or with work_key, field and digest) and stays whole in storage.
 PEER_NOTE_CHARS = 4_000
 CLAIM_SUMMARY_CHARS = 500
 CLAIM_TEXT_CHARS = 1_000  # a takeover reason or an outcome

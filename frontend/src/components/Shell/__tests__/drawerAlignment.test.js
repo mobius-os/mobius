@@ -47,7 +47,7 @@ test('the expanded desktop drawer edge continues through its header', () => {
 
   assert.match(
     desktopDrawerHeader,
-    /border-right:\s*1px solid var\(--border-light\);/,
+    /border-right:\s*1px solid var\(--sidebar-edge\);/,
   )
 })
 

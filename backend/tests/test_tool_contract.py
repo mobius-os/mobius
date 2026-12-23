@@ -55,6 +55,18 @@ def test_retired_tool_names_are_never_offered_and_point_at_live_replacements():
     assert retired["replaced_by"] is None or retired["replaced_by"] in tool_contract.TOOL_DEFINITIONS
 
 
+def test_rules_only_a_tool_description_states_stay_in_it():
+  """core.md leaves these to the description, so no other text says them."""
+  for name, rule in {
+    "request_key": "ends this turn",
+    "request_deletion_confirmation": "ends the turn",
+    "screenshot": "embed line into your reply before describing",
+    "send_agent_message": "logs by absolute path",
+    "finish_agent_work": "finished_claims completes",
+  }.items():
+    assert rule in tool_contract.TOOL_DEFINITIONS[name]["description"], name
+
+
 # --- The error contract: every failure is {"error": {"code", "message", ...}} ---
 
 def _error(result):
@@ -335,3 +347,112 @@ def test_only_a_tools_own_value_rejection_reads_as_invalid_args(monkeypatch):
 
   monkeypatch.setitem(control._TOOL_HANDLERS, "list_agents", decode_fails)
   assert _error(control._call_tool({"name": "list_agents", "arguments": {}}))["code"] == "failed"
+
+
+# --- Revision 6: merged tools keep every ability, and retired names say where it went ---
+
+def test_a_retired_name_answers_with_its_replacement_in_the_exact_new_shape(monkeypatch):
+  control = _owner_control(monkeypatch)
+  monkeypatch.setattr(control, "_agent_api_call", lambda *_args, **_kwargs: {"tools": []})
+  claim = {"work_key": "pr:1", "field": "outcome", "digest": "abc123def456"}
+  examples = {
+    "list_agent_peers": ({}, {"name": "list_agents", "arguments": {"peers": True}}),
+    "update_goal_tasks": ({"tasks": [{"id": "a"}]}, {"name": "update_goal", "arguments": {"tasks": [{"id": "a"}]}}),
+    "wait_for_decision": ({"chat_id": "c", "question_id": "q"},
+                          {"name": "declare_wait", "arguments": {"decision": {"chat_id": "c", "question_id": "q"}}}),
+    "cancel_wait": ({"wait_id": "w"}, {"name": "declare_wait", "arguments": {"cancel": "w"}}),
+    "read_agent_message": ({"message_id": "n"}, {"name": "read_more", "arguments": {"message_id": "n"}}),
+    "read_work_claim": (claim, {"name": "read_more", "arguments": claim}),
+  }
+  assert set(examples) <= set(tool_contract.RETIRED_TOOLS)
+  for name, (old, new) in examples.items():
+    error = _error(control._call_tool({"name": name, "arguments": old}))
+    assert error["code"] == "unknown_tool", name
+    assert (error["retired"], error["replaced_by"], error["call"]) == (name, new["name"], new)
+    assert f"call {tool_contract.RETIRED_TOOLS[name]['shape']} instead" in error["message"]
+    assert tool_contract.replacement_call(name, old) == new
+    # The rewritten call is one the live tool accepts.
+    control._check_arguments(new["name"], new["arguments"])
+    if new["name"] == "read_more":
+      control._read_more_form(new["arguments"])
+  # A replacement this run is not offered says so.
+  monkeypatch.delenv("MOBIUS_RUN_TOKEN")
+  assert "not offered declare_wait either" in _error(control._call_tool(
+    {"name": "wait_for_decision", "arguments": {"chat_id": "c", "question_id": "q"}}))["message"]
+
+
+def test_a_retired_name_still_explains_itself_when_the_app_catalogue_is_down(monkeypatch):
+  control = _owner_control(monkeypatch)
+  monkeypatch.setattr(control, "_agent_api_call", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+    control.ToolRefusal("upstream_error", "Down.", status=503)))
+  error = _error(control._call_tool({"name": "cancel_wait", "arguments": {"wait_id": "w"}}))
+  assert error["replaced_by"] == "declare_wait"
+
+
+def test_list_agents_lists_helpers_or_peers_never_both(monkeypatch):
+  control = _owner_control(monkeypatch)
+  paths = []
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path, *_a, **_k: paths.append(path) or {
+    "peers": [], "items": []})
+  assert control._call_tool({"name": "list_agents", "arguments": {}})["isError"] is False
+  assert control._call_tool({"name": "list_agents", "arguments": {"peers": False}})["isError"] is False
+  assert control._call_tool({"name": "list_agents", "arguments": {"peers": True}})["isError"] is False
+  assert paths[-1] == "/api/agent-coordination/room" and paths[0].startswith("/api/delegations?")
+  error = _error(control._call_tool({"name": "list_agents", "arguments": {"peers": True, "helper": "x"}}))
+  assert error["code"] == "invalid_args" and error["invalid"] == ["helper cannot be combined with peers"]
+  error = _error(control._call_tool({"name": "list_agents", "arguments": {"peers": "yes"}}))
+  assert error["invalid"] == ["peers must be boolean, not string"]
+  assert len(paths) == 3
+
+
+def test_request_key_names_what_an_inject_lacks_or_does_not_take(monkeypatch):
+  control = _owner_control(monkeypatch)
+  sent = []
+  monkeypatch.setattr(control, "_agent_api_json", lambda *args, **_kwargs: sent.append(args) or {
+    "state": "answered_without_card", "answer": {"status": "granted"}})
+
+  def ask(inject):
+    return control._call_tool({"name": "request_key", "arguments": {
+      "key": "store", "reason": "Upload the build.", "inject": inject}})
+
+  refused = {
+    "aws_sigv4": ({"type": "aws_sigv4", "access_key_id": "id", "secret_access_key": "secret"},
+                  ["inject (aws_sigv4).region is missing", "inject (aws_sigv4).service is missing"]),
+    "header": ({"type": "header", "name": "X-Key", "prefx": "Token "},
+               ["inject (header).prefx is not accepted"]),
+    "slots": ({"type": "slots", "slots": [{"type": "header", "name": "X"}, {"type": "cookie"}]},
+              ["inject.slots[0] (header).template is missing",
+               'inject.slots[1].type must be one of "header", "query", "body"']),
+    "jwt": ({"type": "jwt_bearer", "private_key": "pem", "claims": {"iss": "a", "iat": 1},
+             "exchange": {"installation_id": "1"}},
+            ["inject.claims.iat is not accepted", "inject.exchange.kind is missing"]),
+  }
+  for label, (inject, problems) in refused.items():
+    error = _error(ask(inject))
+    assert error["code"] == "invalid_args", label
+    assert error["invalid"] == problems, label
+    assert "secure-input" in error["message"] and "Nothing was asked" in error["message"]
+  # An unknown type is refused by the listed enum, before anything runs.
+  assert _error(ask({"type": "cookie"}))["invalid"][0].startswith("inject.type must be one of")
+  assert sent == []
+  for inject in ({"type": "header", "name": "X-Key", "prefix": "Token "},
+                 {"type": "query", "name": "api_key"},
+                 {"type": "oauth2_refresh", "client_id": "client_id", "client_secret": "client_secret",
+                  "refresh_token": "refresh_token", "token_endpoint": "https://oauth2.example.com/token"},
+                 {"type": "slots", "slots": [{"type": "body", "format": "json", "field": "k", "part": "secret"}]}):
+    assert ask(inject)["isError"] is False, inject
+  assert len(sent) == 4
+
+
+def test_request_key_definition_stays_short_and_points_to_secure_input():
+  definition = tool_contract.TOOL_DEFINITIONS["request_key"]
+  assert len(json.dumps(definition, ensure_ascii=False)) < 2500
+  assert "secure-input" in definition["description"]
+  assert "secure-input" in definition["inputSchema"]["properties"]["inject"]["description"]
+  skill = (BACKEND / "scripts" / "seed-skills" / "secure-input.md").read_text(encoding="utf-8")
+  for shape in ("aws_sigv4", "jwt_bearer", "oauth2_refresh", "{type: slots", "{type: basic",
+                "multiline", "secret: false", "refused with exactly what is missing"):
+    assert shape in skill, shape
+  # Every type the listed enum offers has its fields checked.
+  assert set(definition["inputSchema"]["properties"]["inject"]["properties"]["type"]["enum"]) == set(
+    tool_contract.KEY_INJECT_FIELDS)

@@ -379,8 +379,13 @@ test('the provider page lists the sign-in notice first in its Connection section
 test('a models request lands on the provider page\'s Chat models section', () => {
   const chatModelsRef = () => {}
   // The section the focus request scrolls to and focuses carries its anchor.
-  const tree = ProviderPage({ provider: 'claude', info: { label: 'Claude' }, models: [], configured: true, chatModelsRef, chatModelsAttention: true })
-  const chatModels = tree.props.children.find(child => child?.props?.['aria-labelledby'] === 'settings-claude-chat-models')
+  // Read from inside a render, where the page's own state works.
+  let tree
+  renderToStaticMarkup(createElement(function Probe() {
+    tree = ProviderPage({ provider: 'claude', info: { label: 'Claude' }, models: [], configured: true, chatModelsRef, chatModelsAttention: true })
+    return null
+  }))
+  const chatModels = tree.props.children.flat().find(child => child?.props?.['aria-labelledby'] === 'settings-claude-chat-models')
   assert.equal(chatModels.props.ref, chatModelsRef)
   assert.equal(chatModels.props.tabIndex, -1)
   assert.match(chatModels.props.className, /settings-setup-target/)
