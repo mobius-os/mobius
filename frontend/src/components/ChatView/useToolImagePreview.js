@@ -1,11 +1,13 @@
 /* Resolve and decode a viewed image before its disclosure changes layout. */
 import { useEffect, useRef, useState } from 'react'
-import { apiUrl } from '../../api/client.js'
+import { apiUrl, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
-import { sameImageReference } from './toolImageResult.js'
+import { fetchLazyText } from './lazySidecar.js'
+import { inlineImageReference, sameImageReference } from './toolImageResult.js'
 
 const EMPTY_PREVIEW = {
   reference: null,
+  fallback: null,
   status: 'idle',
   src: '',
   width: 0,
@@ -14,6 +16,12 @@ const EMPTY_PREVIEW = {
 
 async function sourceForReference(reference) {
   if (reference.kind === 'inline') return reference.src
+  if (reference.kind === 'stored') {
+    const { text } = await fetchLazyText(
+      `${chatPath(reference.chatId)}/tool-output/${encodeURIComponent(reference.filename)}`,
+    )
+    return inlineImageReference(text)?.src || ''
+  }
 
   const tokenParam = await mediaTokenParam(reference.chatId)
   if (!tokenParam) return ''
@@ -72,11 +80,14 @@ export function useStableImageReference(reference) {
   return stableRef.current
 }
 
-/** Prepare only the image the owner is interacting with. */
+/** Prepare one picture for display. `fallback` names a second source of the
+ * same picture, loaded only when the first cannot be shown. */
 export function useToolImagePreview(reference, {
   enabled = false,
+  fallback: fallbackSource = null,
   onSettled,
 } = {}) {
+  const fallback = useStableImageReference(fallbackSource)
   const [preview, setPreview] = useState(EMPTY_PREVIEW)
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
@@ -89,6 +100,7 @@ export function useToolImagePreview(reference, {
     if (!enabled) return undefined
     if (
       preview.reference === reference
+      && (preview.status === 'ready' || preview.fallback === fallback)
       && (preview.status === 'ready' || preview.status === 'failed')
     ) return undefined
 
@@ -100,10 +112,16 @@ export function useToolImagePreview(reference, {
       src: '',
       width: 0,
       height: 0,
+      fallback,
     })
 
-    sourceForReference(reference)
+    const load = source => sourceForReference(source)
       .then(src => decodeImage(src, value => { image = value }))
+    load(reference)
+      .catch(error => {
+        if (cancelled || !fallback) throw error
+        return load(fallback)
+      })
       .then(({ src, width, height }) => {
         if (cancelled) return
         onSettledRef.current?.()
@@ -113,6 +131,7 @@ export function useToolImagePreview(reference, {
           src,
           width,
           height,
+          fallback,
         })
       })
       .catch(() => {
@@ -124,6 +143,7 @@ export function useToolImagePreview(reference, {
           src: '',
           width: 0,
           height: 0,
+          fallback,
         })
       })
 
@@ -131,7 +151,7 @@ export function useToolImagePreview(reference, {
       cancelled = true
       if (image && !image.complete) image.src = ''
     }
-  }, [enabled, reference])
+  }, [enabled, reference, fallback])
 
   return preview.reference === reference
     ? preview

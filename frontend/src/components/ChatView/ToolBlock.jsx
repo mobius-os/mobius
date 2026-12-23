@@ -26,6 +26,7 @@ import {
   generatedInboxImageName,
   savedStepImageReference,
   servedImageReference,
+  storedImageReference,
   toolImageReference,
 } from './toolImageResult.js'
 import {
@@ -302,6 +303,7 @@ function GenericToolBlock({
   const previewReady = !waitsForPreview
   const imagePreview = useToolImagePreview(imageReference, {
     enabled: isImageTool && wantsPreparation && previewReady,
+    fallback: servedImage ? storedImageReference(t, chatId) : null,
     onSettled: revealBeforeReady,
   })
   const imageReady = !isImageTool || (

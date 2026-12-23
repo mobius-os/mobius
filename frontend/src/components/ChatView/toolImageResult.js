@@ -122,9 +122,22 @@ export function servedImageReference(input, chatId, step = {}) {
     || generatedImageReference(input, chatId, step)
 }
 
-/** Fallback for image tools that viewed a path outside chat media. This work
- * happens only after the owner expands that activity and the full sidecar has
- * loaded; ordinary transcript rendering never parses the image payload. */
+/** The picture a provider kept in the step's own stored result (Claude's
+ * Read), for a viewed file this chat cannot serve or that has since been
+ * deleted. A large result is loaded only when it is this step's last source;
+ * it expires with the chat's other full tool outputs. */
+export function storedImageReference(step, chatId) {
+  if (step?.status !== 'done') return null
+  if (!step.output_truncated) return inlineImageReference(step.output)
+  if (!chatId || !step.tool_use_id) return null
+  // A saved chat loads without the inline excerpt; one that is present must
+  // open as an image result.
+  if (step.output && !/^\{"type": ?"image"/.test(step.output)) return null
+  return { kind: 'stored', chatId, filename: step.tool_use_id }
+}
+
+/** The picture inside an image tool's complete result. Callers load that
+ * result only for a step whose picture has no smaller served file. */
 export function inlineImageReference(output) {
   if (
     typeof output !== 'string'

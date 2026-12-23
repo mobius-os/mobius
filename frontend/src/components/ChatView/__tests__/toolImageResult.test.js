@@ -10,6 +10,7 @@ import {
   sameImageReference,
   savedStepImageReference,
   servedImageReference,
+  storedImageReference,
   toolImageReference,
   viewedSnapshotReference,
 } from '../toolImageResult.js'
@@ -178,6 +179,22 @@ test('a base64 image result is an explicit fallback for non-chat paths', () => {
     toolImageReference('/data/apps/example-app/icon.png', output),
     { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' },
   )
+})
+
+test('a finished view keeps its own stored picture as a source after its file is gone', () => {
+  const excerpt = '{"type": "image", "source": {"type": "base64", "data": "iVBORw0…'
+  const step = { status: 'done', tool_use_id: 'tu_1', output_truncated: true, output: excerpt }
+  assert.deepEqual(storedImageReference(step, 'chat-123'), { kind: 'stored', chatId: 'chat-123', filename: 'tu_1' })
+  assert.deepEqual(storedImageReference({ ...step, output: undefined }, 'chat-123')?.filename, 'tu_1',
+    'a saved chat loads its steps without the excerpt')
+  assert.equal(storedImageReference({ ...step, status: 'running' }, 'chat-123'), null, 'the full result is not saved yet')
+  assert.equal(storedImageReference({ ...step, output: 'File not found' }, 'chat-123'), null, 'a failed read has no picture')
+  assert.equal(storedImageReference(step, ''), null)
+  // A small result is already complete in the transcript.
+  assert.deepEqual(storedImageReference({
+    status: 'done',
+    output: '{"type":"image","source":{"type":"base64","data":"aGVsbG8=","media_type":"image/png"}}',
+  }, 'chat-123'), { kind: 'inline', src: 'data:image/png;base64,aGVsbG8=' })
 })
 
 test('chat files win over duplicated base64 and unsafe result types are rejected', () => {
