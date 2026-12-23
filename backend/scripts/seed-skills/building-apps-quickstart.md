@@ -265,7 +265,9 @@ envelope. Writing a JSON object to any other extension is rejected with a 400
 a wrong extension silently loses nothing only because the server refuses it:
 name the key `.json` from the start.
 
-Handle storage failure visibly and keep a usable in-memory fallback. Subscribe
+Handle storage failure visibly and keep a usable in-memory fallback. A `set`
+or `remove` the server refuses rejects (`code: 'dead_letter'`); only `{
+synced: true }` means the server has it. Subscribe
 so the open app repaints after its own writes from other views:
 
 ```js
