@@ -21,7 +21,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 26px;
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--border);
 }
 
 .settings__header .settings__title {
@@ -29,9 +31,9 @@
   margin: 0;
 }
 .settings__title {
-  font-size: 25px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: 0;
+  letter-spacing: -0.015em;
   margin-bottom: 18px;
 }
 
@@ -58,19 +60,28 @@
 }
 
 .settings__appearance-toggle {
+  position: relative;
   flex-shrink: 0;
   box-sizing: border-box;
   display: inline-grid;
   grid-template-columns: repeat(2, 34px);
   align-items: center;
-  height: 44px;
+  height: 36px;
   padding: var(--m-seg-pad, 3px);
   border: 1px solid var(--m-seg-line, var(--border));
-  border-radius: var(--m-radius-seg, 8px);
-  background: var(--m-seg-fill, var(--bg));
+  border-radius: var(--m-radius-seg, 10px);
+  background: var(--m-seg-fill, var(--surface));
   color: var(--muted);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* 44px touch target around the 36px visual toggle, measured from inside its
+   1px border: 34px plus 5px on each side. */
+.settings__appearance-toggle::before {
+  content: '';
+  position: absolute;
+  inset: -5px;
 }
 
 .settings__appearance-toggle:focus-visible {
@@ -82,10 +93,9 @@
   display: grid;
   place-items: center;
   width: 34px;
-  height: 36px;
-  border-radius: var(--m-radius-seg-thumb, 5px);
+  height: 28px;
+  border-radius: var(--m-radius-seg-thumb, 7px);
   color: var(--muted);
-  opacity: 0.68;
 }
 
 .settings__appearance-option svg {
@@ -160,7 +170,7 @@
 
 .settings-bg-row--dragging {
   border-radius: 11px;
-  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 10px 24px rgb(0 0 0 / 22%);
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 35%, var(--border))), 0 6px 16px color-mix(in srgb, var(--bg) 45%, transparent);
 }
 
 .settings-bg-row--drop-target {

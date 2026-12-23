@@ -48,6 +48,18 @@ test('appearance keeps one icon switch in the header without making the section 
   assert.match(css, /\.settings__appearance-toggle\s*\{[^}]*grid-template-columns:\s*repeat\(2, 34px\);/s)
 })
 
+test('the slimmer theme toggle keeps a 44 px touch target around its 36 px box', () => {
+  const box = css.match(/\.settings__appearance-toggle\s*\{([^}]*)\}/)[1]
+  assert.match(box, /position:\s*relative;/)
+  assert.match(box, /height:\s*36px;/)
+  assert.match(box, /border:\s*1px solid/)
+  // The inset starts inside the border: 34 px plus 5 px on each side is 44 px.
+  const target = css.match(/\.settings__appearance-toggle::before\s*\{([^}]*)\}/)?.[1] || ''
+  assert.match(target, /content:\s*'';/)
+  assert.match(target, /position:\s*absolute;/)
+  assert.match(target, /inset:\s*-5px;/)
+})
+
 test('provider priority copy is short and does not override the last-picked new-chat model', () => {
   assert.match(view, /Drag to set background-task priority\./)
   assert.doesNotMatch(view, /Disconnected providers stay below|New chats still use your last-picked chat model/)

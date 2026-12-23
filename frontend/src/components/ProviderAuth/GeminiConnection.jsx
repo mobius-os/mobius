@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
+import { ChevronDown, ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
@@ -88,7 +88,7 @@ export function GoogleLink({ href, className = 'pa__external-link', children }) 
   return (
     <a className={className} href={href} target="_blank" rel="noopener noreferrer">
       {children}
-      <ExternalLink width={12} height={12} aria-hidden="true" focusable="false" />
+      <ExternalLink width={13} height={13} aria-hidden="true" focusable="false" />
     </a>
   )
 }
@@ -125,14 +125,20 @@ export function BillingSteps() {
           <span className="pa__muted"><GoogleLink href={AI_STUDIO.projects}>Open AI Studio projects</GoogleLink></span>
         </Step>
         <Step state="plan" number={2} title="Press “Set up billing” next to your project">
-          <span className="pa__muted">It’s in the Billing tier column. Add your country, contact details and a card.</span>
+          <span className="pa__muted">
+            It’s in the Billing tier column. Select your key’s project and add your billing details — adding a card
+            alone may not be enough.
+          </span>
         </Step>
         <Step state="plan" number={3} title="Prepay at least $5">
-          <span className="pa__muted">Keys in that project then use the paid tier. You can set a spend cap there too.</span>
+          <span className="pa__muted">
+            On Prepay, every key on that billing account stops working when the balance reaches $0. You can set a
+            spend cap there too.
+          </span>
         </Step>
       </ol>
       <p className="pa__muted gemini-billing__note">
-        Have Google AI Pro or Ultra? Claim your monthly credits in AI Studio. They’re spent first, while your
+        Have Google AI Pro or Ultra? Claim your monthly credits in AI Studio — they’re spent first, while your
         prepaid balance stays above $0.
       </p>
     </div>
@@ -144,6 +150,7 @@ function KeyForm({ replacing, onConnected, onCancel }) {
   const [value, setValue] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const inputId = useId()
 
   async function submit(event) {
     event.preventDefault()
@@ -166,8 +173,10 @@ function KeyForm({ replacing, onConnected, onCancel }) {
 
   return (
     <form className="pa__form gemini-connection__form" onSubmit={submit}>
+      <label className="gemini-connection__field-label" htmlFor={inputId}>AI Studio API key</label>
       <input
-        className="pa__input" type="password" aria-label="AI Studio API key" placeholder="AI Studio API key"
+        id={inputId}
+        className="gemini-connection__input" type="password" placeholder="Paste API key"
         autoComplete="off" spellCheck={false} enterKeyHint="go"
         value={value} onChange={(event) => setValue(event.target.value)} disabled={saving}
       />
@@ -183,14 +192,6 @@ function KeyForm({ replacing, onConnected, onCancel }) {
   )
 }
 
-function Chevron() {
-  return (
-    <svg className="gemini-connection__chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-      <path d="M4.5 2.5 8 6l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  )
-}
-
 /** An expandable row: a title and detail that open its content in place. */
 function Disclosure({ title, detail, children }) {
   const [open, setOpen] = useState(false)
@@ -201,7 +202,7 @@ function Disclosure({ title, detail, children }) {
           <span className="gemini-connection__label">{title}</span>
           {detail && <span className="pa__muted gemini-connection__detail">{detail}</span>}
         </span>
-        <Chevron />
+        <ChevronDown className="gemini-disclosure__chevron" width={16} height={16} aria-hidden="true" focusable="false" />
       </button>
       {open && <div className="gemini-disclosure__body">{children}</div>}
     </div>
@@ -243,7 +244,10 @@ function Connected({ onConnected, onDisconnected }) {
         <button type="button" className={OUTLINE} onClick={() => setView('replace')}>Replace key</button>
         <button type="button" className={DANGER} onClick={() => setView('disconnect')}>Disconnect…</button>
       </div>
-      <Disclosure title="How to turn on billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
+      <p className="pa__muted gemini-connection__balance-note">
+        On Prepay, Gemini stops working when your balance reaches $0.
+      </p>
+      <Disclosure title="How to set up billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
     </div>
   )
 }
@@ -252,15 +256,24 @@ function NotConnected({ onConnected }) {
   return (
     <div className="gemini-connection">
       <ol className="gemini-steps">
-        <Step state="now" number={1} title="Get your key in Google AI Studio">
-          <span className="pa__muted">Free, no card. Google makes a key for you the first time; copy it.</span>
+        <Step state="now" number={1} title="Create or copy an API key in Google AI Studio">
+          <span className="pa__muted">Some models are free to use. Copy the key Google makes for you.</span>
           <span><GoogleLink href={AI_STUDIO.keys} className={`${OUTLINE} gemini-connection__open`}>Open AI Studio</GoogleLink></span>
         </Step>
+      </ol>
+      <div className="gemini-prepay-note">
+        <p className="pa__muted">
+          Using a prepaid account? Add at least $5 in AI Studio to get started, and keep your balance above $0 to use
+          Gemini.{' '}
+          <GoogleLink href={AI_STUDIO.billing} className="gemini-prepay-note__link">Add funds</GoogleLink>
+        </p>
+      </div>
+      <ol className="gemini-steps" start={2}>
         <Step state="now" number={2} title="Paste it here">
           <KeyForm onConnected={onConnected} />
         </Step>
       </ol>
-      <Disclosure title="Optional: turn on billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
+      <Disclosure title="How to set up billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
     </div>
   )
 }
@@ -269,8 +282,9 @@ function NotConnected({ onConnected }) {
  * Gemini's Connection box. Google allows no subscription sign-in for
  * third-party agents, and its Google-account sign-in for AI Studio needs an
  * OAuth app of the owner's own, so Gemini connects with an AI Studio key:
- * free to start, with billing turned on in AI Studio when the owner wants the
- * paid models. Once connected, the box shows Replace key and Disconnect….
+ * some models are free to start, while paid models and prepaid accounts need
+ * funds added in AI Studio. Once connected, the box shows Replace key and
+ * Disconnect….
  */
 export default function GeminiConnection({ connected, onConnected, onDisconnected }) {
   if (!connected) return <NotConnected onConnected={onConnected} />
