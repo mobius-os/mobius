@@ -20,6 +20,16 @@ export function chooseOwnerEnvelope(current, incoming) {
   return current
 }
 
+/** The envelope a view applies on receiving `incoming` while it holds
+ * `current`: `incoming` when it is newer or a replay of the same data, null
+ * when it is older or disagrees at the same version. Every server path is
+ * versioned, so a request missing from an applied envelope is closed. */
+export function acceptedOwnerEnvelope(current, incoming) {
+  if (!incoming) return null
+  if (!current || chooseOwnerEnvelope(current, incoming) === incoming) return incoming
+  return JSON.stringify(incoming) === JSON.stringify(current) ? incoming : null
+}
+
 export function cacheOwnerEnvelope(base, envelope) {
   if (!envelope) return base
   return { ...base, owner_requests: envelope.requests,

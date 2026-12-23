@@ -5,6 +5,15 @@ import { consumeSharedBrowserEntry, watchSharedBrowserEntries } from '../sharedB
 import { isSharedBrowserRoute, sharedBrowserShellHref, sharedBrowserStorageForGrant, sharedBrowserWorkspaceStorage, setActiveSharedBrowserGrantId } from '../sharedBrowserWorkspace.js'
 import { readAppFrameStorage, setAppFrameStorage } from '../appFrameStorage.js'
 import { isOwnerWorkspace, localStore, ownerStore, sessionStore } from '../workspaceStorage.js'
+import {
+  readCollapsedRecentsGroups,
+  readGroupRecentsByDate,
+  setGroupRecentsByDate,
+  setRecentsGroupCollapsed,
+  useCollapsedRecentsGroups,
+  useGroupRecentsByDate,
+} from '../../components/Drawer/recentsByDate.js'
+import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { persistActiveNavigation, readStoredChatId } from '../navigationPersistence.js'
 import { resolveInitialNav } from '../resolveInitialNav.js'
 
@@ -200,6 +209,49 @@ test('workspace storage is owner origin storage, or one grant store for a guest'
     assert.equal(localStore(), null)
     assert.equal(sessionStore(), null)
   } finally {
+    setActiveSharedBrowserGrantId(null)
+    globalThis.location = oldLocation
+  }
+})
+
+test('a guest’s Recents choices stay in their grant and never reach the owner’s', () => {
+  const oldLocation = globalThis.location
+  const values = new Map()
+  globalThis.localStorage = {
+    getItem: () => assert.fail('owner preference read'),
+    setItem: () => assert.fail('owner preference write'),
+  }
+  globalThis.sessionStorage = {
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  }
+  globalThis.location = { pathname: '/shell/shared' }
+  // The page's change events, which Node's global object doesn't have.
+  const page = new EventTarget()
+  const events = ['addEventListener', 'removeEventListener', 'dispatchEvent']
+  for (const name of events) globalThis[name] = page[name].bind(page)
+  let view
+  try {
+    setActiveSharedBrowserGrantId('grant-A')
+    view = renderHook(() => ({ grouped: useGroupRecentsByDate(), collapsed: [...useCollapsedRecentsGroups()] }))
+    assert.deepEqual(view.result.current, { grouped: true, collapsed: [] })
+
+    // What the date heading and the Sidebar switch call, and what they then show.
+    setRecentsGroupCollapsed('today', true)
+    assert.deepEqual(view.result.current.collapsed, ['today'])
+    setGroupRecentsByDate(false)
+    assert.equal(view.result.current.grouped, false)
+    assert.ok([...values.keys()].every(key => key.startsWith('mobius:shared-browser:grant-A:')))
+
+    setActiveSharedBrowserGrantId('grant-B')
+    assert.equal(readGroupRecentsByDate(), true)
+    assert.deepEqual([...readCollapsedRecentsGroups()], [])
+  } finally {
+    view?.unmount()
+    for (const name of events) delete globalThis[name]
     setActiveSharedBrowserGrantId(null)
     globalThis.location = oldLocation
   }

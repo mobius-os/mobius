@@ -6,12 +6,13 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
-import ActivityWindow, {
-  ACTIVITY_KEY, RecentActivity, activityHistory, restartHistory,
-} from '../../components/SettingsView/ActivityWindow.jsx'
+import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { creditsMoney } from '../creditsMoney.js'
+import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
-  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  openStripeWindow, settleTopup, showsCreditsRow, termsFor, walletGlance,
+  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
+  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsCreditsRow, termsFor,
+  walletGlance,
 } from '../creditsWallet.js'
 
 const SUMMARY = {
@@ -133,6 +134,33 @@ test('a changed balance reads the history again from its newest page, however fa
   assert.equal(observer.getCurrentResult().data.pages.length, 1)
   assert.equal(observer.getCurrentResult().hasNextPage, true)
   close()
+})
+
+test('scrolling to older activity cannot cancel the post-payout refresh', async t => {
+  const service = stubHistory(t)
+  const client = quietClient()
+  const { observer, close } = await openHistory(client)
+  t.after(close)
+  const { fetchNextPage } = observer.getCurrentResult()
+  const read = globalThis.fetch
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  globalThis.fetch = async (...args) => {
+    started.resolve()
+    await release.promise
+    return read(...args)
+  }
+  service.name = 'updated'
+  const refresh = restartHistory(client, 'p1')
+  await started.promise
+  // An intersection callback queued before the refresh can arrive during it.
+  const scroll = loadOlderActivity(fetchNextPage)
+  release.resolve()
+  await Promise.all([refresh, scroll])
+  assert.equal(observer.getCurrentResult().data.pages[0].transactions[0].description, 'Bought updated 0')
+  assert.deepEqual(service.reads, [0, 0])
+  await loadOlderActivity(fetchNextPage)
+  assert.deepEqual(service.reads, [0, 0, 1])
 })
 
 test('closing the Credits page drops the history, so reopening reads only the newest page', async t => {
@@ -371,6 +399,168 @@ test('settlement cancellation stops before the next read', async () => {
   }, { signal: controller.signal, sleep: async () => { controller.abort() } })
   assert.equal(status, 'pending')
   assert.equal(reads, 1)
+})
+
+const EARNINGS = {
+  recipient: null, stripe_unavailable: false, destination: null,
+  earned: '12.50', withdrawable: '8.00', keepable_micro: 8_004_000, hold_days: 120,
+  withdraw_available: false, withdraw_unavailable_reason: 'set up your payout details first',
+  withdrawal_unresolved: false, convert_available: true,
+}
+const BANK = { country: 'DE', currency: 'eur', ready: true }
+const withEarnings = (earnings, props) => render({
+  summary: { ...SUMMARY, balance: { ...SUMMARY.balance, currency: 'usd' }, earnings }, ...props,
+})
+
+const PAYOUTS = 'https://www.mobius.you/account/payouts'
+
+test('earnings show what was earned and how to start withdrawing', () => {
+  const html = withEarnings(EARNINGS, { earnings: { payoutsUrl: PAYOUTS } })
+  assert.match(html, /Earnings/)
+  assert.match(html, /\$12\.50/)
+  assert.match(html, /\$8</)
+  assert.match(html, /held for 120 days/)
+  // Payout details are set up on mobius.you, signed in, never from here.
+  assert.match(html,
+    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Set up payouts<\/a>/)
+  assert.match(html, /Withdrawing: Set up your payout details first\./)
+})
+
+test('a paired service that is not mobius.you is named by its host, with no sign-in link', () => {
+  // Only the earnings panel: the wallet above names its own host.
+  const panel = markup => markup.slice(markup.indexOf('credits-earnings-title'))
+  const html = panel(withEarnings(EARNINGS, { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.match(html, /Set up your payout details with the credits service at credits\.example\.net\./)
+  assert.doesNotMatch(html, /mobius\.you|signed in|<a /)
+  assert.doesNotMatch(html, /Set up payouts/)
+
+  const linked = panel(withEarnings({ ...EARNINGS, recipient: BANK },
+    { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.doesNotMatch(linked, /mobius\.you|<a /)
+})
+
+test('payout details that are ready take a withdrawal and are managed on mobius.you', () => {
+  const html = withEarnings({
+    ...EARNINGS, recipient: BANK, withdraw_available: true, withdrawable_micro: 8_000_000,
+    withdraw_unavailable_reason: null, destination_ref: 'account-a',
+  }, { earnings: { pairing: 'p-old' } })
+  assert.match(html, /Withdrawals go to your bank account in Germany \(EUR\)\./)
+  // Managing them sits under the Payouts row, opened like Railway's.
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-payouts"/)
+  assert.match(html, /settings-badge--success[^>]*>Ready/)
+  assert.match(html, /<button(?![^>]*disabled)[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw</)
+})
+
+for (const [status, reason] of [
+  ['pending', 'a withdrawal is still being sent'],
+  ['pending', 'credits are owing; the debt must be paid before this withdrawal can be sent'],
+  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
+]) {
+  test(`an open withdrawal says where it stands and offers only a check (${reason})`, () => {
+    const html = withEarnings({
+      ...EARNINGS, recipient: BANK, withdrawal_status: status, withdrawable_micro: 8_000_000,
+      withdraw_available: false, withdrawal_unresolved: true, withdraw_unavailable_reason: reason,
+    })
+    assert.ok(html.includes(`Withdrawing: ${reason[0].toUpperCase()}${reason.slice(1)}.`))
+    assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
+    assert.doesNotMatch(html, />Withdraw</)
+  })
+}
+
+test('with nothing cleared there is nothing to withdraw or keep', () => {
+  const html = withEarnings({ ...EARNINGS, withdrawable: '0.00', convert_available: false })
+  assert.match(html, /Nothing has cleared the hold yet/)
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Keep as credits/)
+})
+
+test('a wallet without earnings or payout access shows neither an earnings panel nor a retry', () => {
+  assert.doesNotMatch(render(), /Earnings|Check again/)
+  const chargeOnly = render({ summary: { ...SUMMARY, earnings: null, error: null } })
+  assert.doesNotMatch(chargeOnly, /Earnings|Check again/)
+})
+
+test('payout outcomes say where the money went or that it is safe', () => {
+  const answer = { receive_amount_minor: 34_123, receive_currency: 'bam', quote: null }
+  assert.deepEqual(payoutOutcome('confirm', { ...answer, status: 'sent' }, 'gbp'),
+    { provisional: false, text: '341.23 BAM is on its way to your bank.' })
+  const pending = payoutOutcome('confirm', { ...answer, status: 'pending' }, 'gbp')
+  assert.equal(pending.provisional, true)
+  assert.match(pending.text, /money is safe/)
+  const review = payoutOutcome('confirm', { ...answer, status: 'needs_review' }, 'gbp')
+  assert.equal(review.provisional, true)
+  assert.match(review.text, /person at Möbius/)
+  assert.deepEqual(payoutOutcome('cancel', { ...answer, status: 'canceled' }, 'gbp'),
+    { provisional: false, text: 'Withdrawal cancelled. The money is back in your earnings.' })
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'canceled' }, 'gbp').text, /was not sent/)
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'returned' }, 'gbp').text, /bank returned.*less Stripe’s fee/)
+})
+
+test('a quote sends nothing: a first one shows itself, and a replacement asks again', () => {
+  assert.deepEqual(payoutOutcome('quote', { payout_id: 'w-1' }, 'gbp'), { provisional: true, text: null })
+  const replaced = payoutOutcome('confirm', { status: 'quoted', quote: { payout_id: 'w-1', quote_version: 2 } }, 'gbp')
+  assert.equal(replaced.provisional, false)
+  assert.match(replaced.text, /nothing was sent.*confirm again/)
+})
+
+test('a receipt without a readable amount never states one', () => {
+  for (const amount of [undefined, null, '', 'NaN', 'abc', '-8.00', '8.00.1', {}, '1e3']) {
+    const sent = payoutOutcome('confirm', { status: 'sent', receive_amount_minor: amount, receive_currency: 'bam' }, 'usd').text
+    assert.equal(sent, 'Your withdrawal is on its way to your bank.', String(amount))
+    const kept = payoutOutcome('convert', { status: 'done', amount }, 'usd').text
+    assert.equal(kept, 'Your earnings became credits, after paying off any credits you owed.')
+  }
+})
+
+test('any answer that does not say what happened is unknown, not a failure', () => {
+  for (const result of [{}, null, undefined, { status: '' }, { status: 'processing', amount: '8.00' }]) {
+    for (const action of ['confirm', 'cancel', 'convert']) {
+      const outcome = payoutOutcome(action, result, 'gbp')
+      assert.equal(outcome.provisional, true)
+      assert.doesNotMatch(outcome.text, /unchanged|did not go through|on its way|of earnings became credits/)
+      assert.match(outcome.text, /could not confirm/)
+    }
+  }
+  assert.match(payoutOutcome('confirm', {}, 'gbp').text, /checking never starts another/)
+})
+
+test('received amounts use the bank currency’s own minor unit', () => {
+  for (const [amount, currency, text] of [
+    [34_123, 'bam', '341.23 BAM'], [12_000, 'gbp', '£120.00'], [12_345, 'jpy', '12345 JPY'],
+    [500, 'mga', '500 MGA'], [12_345, 'kwd', '12.345 KWD'], [null, 'bam', ''], [1.5, 'bam', ''], [100, null, ''],
+  ]) assert.equal(receivedMoney(amount, currency), text)
+})
+
+test('a payout request lost on the way is uncertain; a refusal is definite', () => {
+  const error = (status, code) => Object.assign(new Error('x'), { status, code })
+  for (const lost of [new TypeError('Failed to fetch'), Object.assign(new Error('t'), { name: 'TimeoutError' }),
+    error(502), error(503), error(504), error(500, 'internal')]) {
+    assert.equal(payoutErrorUncertain(lost), true, String(lost?.status))
+  }
+  for (const refused of [error(409, 'pairing_changed'), error(409), error(422), error(400), error(403),
+    error(502, 'payouts_unsupported'), error(503, 'withdrawal_refused')]) {
+    assert.equal(payoutErrorUncertain(refused), false, `${refused.status} ${refused.code}`)
+  }
+})
+
+test('a conversion never promises its whole amount as spendable while credits may be owed', () => {
+  // The service pays debt out of a conversion first; its receipt names the gross amount.
+  const { text } = payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd')
+  assert.equal(text, '$8 of earnings became credits, after paying off any credits you owed.')
+  assert.doesNotMatch(text, /you can spend/)
+})
+
+test('credit amounts read in the service currency and reasons read as sentences', () => {
+  assert.equal(earningsMoney('12.50', 'usd'), '$12.50')
+  assert.equal(earningsMoney('3', 'gbp'), '£3')
+  assert.equal(earningsMoney('8.004', 'usd'), '$8')
+  // Half cents round up from the digits as written, never through a float.
+  assert.equal(earningsMoney('1.005', 'usd'), '$1.01')
+  assert.equal(earningsMoney('1.015', 'usd'), '$1.02')
+  assert.equal(earningsMoney('1.0049', 'usd'), '$1')
+  assert.equal(earningsMoney(1_005_000 / 1_000_000, 'usd'), '$1.01')
+  assert.equal(sentence('stripe is still checking your account'), 'Stripe is still checking your account.')
+  assert.equal(sentence('the smallest withdrawal is $1.00'), 'The smallest withdrawal is $1.00.')
+  assert.equal(sentence(''), '')
 })
 
 test('a credits figure carries the ledger currency, and no figure shows nothing', () => {

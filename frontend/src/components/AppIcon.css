@@ -5,9 +5,9 @@
   display: grid;
   place-items: center;
   overflow: hidden;
-  background: var(--app-color, var(--accent));
+  background: var(--app-color, var(--accent-fill, var(--accent)));
   color: var(--accent-fg);
-  font-weight: 750;
+  font-weight: 700;
 }
 
 .app-icon img {

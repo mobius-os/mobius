@@ -89,6 +89,7 @@ def _pause_note(
   resets_at: str | None = None,
   check_at: str | None = None,
   provider: str | None = None,
+  parked_at: str | None = None,
   resumable: bool = True,
 ) -> dict:
   """Build the ONE error-block/event shape every pause producer emits.
@@ -119,6 +120,10 @@ def _pause_note(
       pause["check_at"] = check_at
     if provider is not None:
       pause["provider"] = provider
+    # When the run was parked: where the card's retry bar starts. The
+    # reply's own timestamp is its admission, often long before the park.
+    if parked_at is not None:
+      pause["parked_at"] = parked_at
     note["pause"] = pause
   return note
 
@@ -1753,7 +1758,6 @@ class ChatEventSink:
     event: ChatEvent,
     *,
     secure_request: dict | None = None,
-    activation_wait: dict | None = None,
   ) -> None:
     """Save-before-broadcast for an AskUserQuestion card.
 
@@ -1810,7 +1814,6 @@ class ChatEventSink:
         chat_id=self.chat_id, run_token=self.run_token or "", snapshot=snapshot,
         thinking_stashes=stashes,
         **({"secure_request": secure_request} if secure_request is not None else {}),
-        **({"activation_wait": activation_wait} if activation_wait is not None else {}),
       )
     )
     try:

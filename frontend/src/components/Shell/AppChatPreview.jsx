@@ -42,10 +42,9 @@ export function keepVisibleAppChatPreviews(previews, visibleAppIds) {
   return hidden.reduce(closeAppChatPreview, previews)
 }
 
-/** The workspace's app previews, and the pane element each one opens in. */
+/** The workspace's app previews; each opens in its app's pane host (PaneHost.jsx). */
 export function useAppChatPreviews(visibleAppIds) {
   const [previews, setPreviews] = useState({})
-  const hosts = useRef(new Map())
   const visibleAppIdsRef = useRef(visibleAppIds)
   useEffect(() => {
     visibleAppIdsRef.current = visibleAppIds
@@ -62,18 +61,7 @@ export function useAppChatPreviews(visibleAppIds) {
   const close = useCallback(appId => {
     setPreviews(current => closeAppChatPreview(current, appId))
   }, [])
-  // One stable ref per app pane: `attach` is the pane's callback ref.
-  const hostRef = useCallback(appId => {
-    const key = String(appId)
-    let ref = hosts.current.get(key)
-    if (!ref) {
-      ref = { current: null }
-      ref.attach = node => { ref.current = node }
-      hosts.current.set(key, ref)
-    }
-    return ref
-  }, [])
-  return useMemo(() => ({ previews, show, close, hostRef }), [previews, show, close, hostRef])
+  return useMemo(() => ({ previews, show, close }), [previews, show, close])
 }
 
 export default function AppChatPreview({ appId, chatId, hostRef, onOpenChat, onClose }) {

@@ -32,7 +32,6 @@ import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { ORPHANED_FILE_GROUP, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, unansweredQuestions } from './questionSubmission.js'
 import {
   isRestartCardAction,
-  restartCardSelectedOptions,
   restartCardStatusDetail,
   restartCardStatusLabel,
 } from './restartCard.js'
@@ -43,10 +42,8 @@ import KeyRequestDetails from './KeyRequestDetails.jsx'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
-import { dpx } from '../../lib/desktopDensity.js'
 
 
-const CUSTOM_ANSWER_MAX_HEIGHT = 180
 // The server's bound on one answer's files; checked here so the owner hears
 // it when attaching rather than as a failed submit.
 const MAX_ANSWER_FILES = 20
@@ -82,8 +79,8 @@ function answerDraft(draftKey, seed) {
 
 
 function resizeCustomAnswer(textarea) {
-  // Mirrors the CSS max-height, so read it as rendered.
-  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
+  // The stylesheet owns the cap (whole lines of the card's text).
+  autoGrowTextarea(textarea)
 }
 
 
@@ -385,9 +382,7 @@ export default function QuestionCard({
   ))
   const actionStatusLabel = restartCardStatusLabel(platformAction)
   const actionStatusDetail = restartCardStatusDetail(platformAction)
-  // A ready-boot receipt is independent of the offered action. Keep an
-  // unanswered button and written reply available without manufacturing an
-  // owner answer or bypassing the server's continuation hold.
+  // A legacy Restart card reads back how it ended; it never takes an answer.
   const completedAction = questionActionCompleted(platformAction)
   const answered = Boolean(committedSubmit) || !!answeredMap || completedAction
   const locallyQueued = !answered && Boolean(localAnswer)
@@ -444,12 +439,7 @@ export default function QuestionCard({
 
   const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
   const allAnswered = unanswered.length === 0
-  const selectedOptions = restartCardSelectedOptions(
-    platformAction,
-    questions,
-    answers,
-  )
-  const canSubmit = allAnswered && !pendingFiles && (!restartAction || selectedOptions !== null)
+  const canSubmit = allAnswered && !pendingFiles && !restartAction
     && (!keyCard || ['pending', 'denied', 'allowed', 'gone'].includes(keyCard.state) && keyCard.ready(chosenKeyOption))
   // Incomplete cards stay tappable to reveal the first missing answer. Pending
   // uploads alone still disable submission until their durable IDs arrive.
@@ -650,7 +640,7 @@ export default function QuestionCard({
     const value = displayAnswers[q.question]
     return value && !(q.options || []).some(option => option.label === value)
   })
-  let submitLabel = writtenRestartAction ? 'Continue' : 'Submit'
+  let submitLabel = 'Submit'
   if (answered) submitLabel = 'Submitted'
   if (closedWithoutChoice) submitLabel = 'Closed'
   if (submitting) submitLabel = 'Submitting…'
@@ -776,11 +766,7 @@ export default function QuestionCard({
                 (□ checkbox for multi, ○ radio for single). */}
             {!completedAction && showsAnswerControls && hasOptions && showsChoiceHint && (
               <div className="qcard__hint">
-                {writtenRestartAction
-                  ? platformAction.observation?.observed_at
-                    ? 'Restart again, or reply below'
-                    : 'Restart now, or reply below'
-                  : isMulti
+                {isMulti
                   ? `Select all that apply${selectionCount ? ` · ${selectionCount} selected` : ''}`
                   : 'Choose one'}
               </div>
@@ -816,6 +802,10 @@ export default function QuestionCard({
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
                   number: ownerOnly ? oi + 1 : undefined,
+                  // An owner-only card reads as an owner-requests entry, so its
+                  // choices are that block's rows: in the block's stacked list a
+                  // chip's 220 px flex basis becomes each row's height.
+                  rowClass: ownerOnly ? 'owner-requests__opt' : undefined,
                 })
               })}
             </div>}
@@ -829,9 +819,9 @@ export default function QuestionCard({
                 ? <KeyUnlockField card={keyCard} disabled={inactive} />
                 : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
-            {(!completedAction || respondedRestartAction)
-              && !keyCard && !ownerOnly
-              && (!restartAction || writtenRestartAction) && (
+            {/* A legacy Restart card keeps only a written response to read back. */}
+            {(restartAction ? respondedRestartAction : !completedAction)
+              && !keyCard && !ownerOnly && (
               <div className="qcard__answer-row">
                 {/* Each answer has its own paperclip on the left of its box.
                     It stays while the action row does, so Submit, queueing
@@ -855,9 +845,7 @@ export default function QuestionCard({
                     answered={selectionLocked}
                     canSubmit={canSubmit}
                     disabled={inactive}
-                    placeholder={writtenRestartAction
-                      ? 'Or tell me what you’d like to do instead…'
-                      : hasOptions ? undefined : 'Type your answer…'}
+                    placeholder={hasOptions ? undefined : 'Type your answer…'}
                     onChange={text => setOtherText(q.question, text)}
                     onPasteFiles={platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question)}
                     onSubmitShortcut={(questionCard) => {

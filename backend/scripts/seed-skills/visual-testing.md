@@ -5,6 +5,16 @@ Visual-testing extension for Möbius shell and app work. Read it alongside
 `theming.md` for shell UI changes; it owns browser interaction, screenshots,
 and visible evidence.
 
+Read `visual-testing-advanced.md` too, in full, before any of these:
+
+- pointer input inside a mini-app frame (raw `mouse`, `hover`, `get box`,
+  press-and-hold, drag, a canvas point) or scrolling with `mouse wheel` or an
+  inner scroller;
+- loading older messages of a long chat, or any `agent-browser network`
+  command or HAR (its output contains credentials);
+- a capture that stops on a hidden page, checking typography or fonts, or full
+  Chrome (extensions, its built-in PDF viewer).
+
 ## Drive the rendered page with agent-browser
 
 `agent-browser` is a CLI wrapping a headless Chromium with a persistent session — your visual testing tool. Seeing the app as it renders beats trusting the code for anything visual.
@@ -69,19 +79,25 @@ or prepare the page again afterwards. To interact at the other width, the
 helper prints the `AGENT_BROWSER_EXECUTABLE_PATH` value it launched with; give
 your own `agent-browser` commands that value until you return to the owner's
 width. That is the one exception to keeping `AGENT_BROWSER_*` unchanged above:
-the printed value matches the browser the helper left running.
+the printed value matches the browser the helper left running. Use the
+separate session below if you do not need to interact.
 
-A hidden page (a background tab or minimized window) cannot paint, so a
-capture never waits on one: a normal capture relaunches the browser once, and
-`--current-page` stops and tells you to close the other tabs and select the
-page with `agent-browser tab <id>`.
+To capture another device width without touching the shared session, run the
+helper in a throwaway session of its own; it signs that session in, and this
+chat's page, scroll position and launch settings stay as they were:
 
-Font fidelity: if the container's fontconfig lacks a sans-serif alias (a fresh
-container before setup restores it), generic `sans-serif`/`system-ui` stacks
-resolve to a monospace face in captures even though the owner's devices render
-them correctly. When verifying typography, put a concrete proportional family
-(for example `'Liberation Sans', Arial`) ahead of the generics, or check
-`fc-match sans-serif` before trusting the rendered face.
+```bash
+OTHER_SESSION="${AGENT_BROWSER_SESSION:?}-phone"
+OTHER_PROFILE="${TMPDIR:?}/agent-browser-$OTHER_SESSION"
+AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" \
+  VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 \
+  bash "$SCRIPTS_DIR/agent-screenshot.sh" <route> <out.png>
+AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" agent-browser close
+python3 "$SCRIPTS_DIR/agent_browser_session_reset.py" "$OTHER_PROFILE" \
+  && rm -rf "$OTHER_PROFILE" "$OTHER_PROFILE.capture.lock"
+```
+
+It opens the route fresh, so it captures a page state you can reach by URL.
 
 Core moves once a page is open: `set viewport "$VIEWPORT_WIDTH" "$VIEWPORT_HEIGHT" "$VIEWPORT_PIXEL_RATIO"` (the helper sets the complete geometry for you; needed when driving raw non-Möbius pages), `snapshot` (a11y tree with `@eN` refs), `click/fill/type @eN`, `wait` (on a signal — `wait @eN` / `--text` / `--fn` / `--url` — not a guessed duration), `batch "cmd1" "cmd2"` (ordered, fewer round-trips), `diff snapshot` / `diff screenshot --baseline <before>.png`.
 
@@ -142,73 +158,9 @@ when their browser frame and accessibility subtree are healthy. Do not weaken
 the iframe sandbox. Re-snapshot after state changes and return to `frame main`
 before checking shell state.
 
-The frame context scopes refs and snapshots, not everything:
-
-- `eval` always runs in the shell document, even after `frame @eN`. Read app
-  state from a frame-scoped `snapshot` instead.
-- Raw `mouse` commands use page coordinates and do reach the app, but
-  `get box` inside the frame reports frame-relative coordinates. Passing those
-  to `mouse move` misses the target.
-- Ref-based `click`/`hover @eN` inside an app iframe can also miss: the
-  computed point is shifted by the iframe's own page offset at wide viewports,
-  so the click is refused as "covered by" another element (including a
-  frame-internal overlay such as a modal sheet's scrim) or lands on the wrong
-  element — even after a `✓ Done`. Prefer `focus @eN` + `press Enter`/`Space`
-  for buttons and `fill`/`select` for inputs when interacting inside an app
-  iframe; use pointer clicks there only when a keyboard path genuinely cannot
-  trigger the behavior. When a real pointer is needed (press-and-hold, drag,
-  hover menu), run the helper once on `/apps/<slug>/` (it signs this chat's
-  browser in) and drive that page with raw `agent-browser`: the app frame fills
-  the page there, and pointer clicks have landed on it. Check the result with a
-  snapshot.
-- To scroll, use `scroll <dir>` or `scrollintoview <sel>`; `mouse wheel`
-  dispatches at (0,0) regardless of any prior `mouse move`, so it scrolls the
-  page, not the element under the pointer. For an inner scroller that neither
-  command reaches, dispatch a CDP `Input.dispatchMouseEvent` wheel at the
-  element's coordinates via `get cdp-url`.
-- A long chat opens on its newest messages (one page of about 20). Older pages
-  load only after a real wheel, scroll-key, touch or pointer event on the
-  transcript (`.chat__scroll`); `scrollTop = 0`, `scroll up` and
-  `scrollintoview` move the view without one, so nothing older ever appears.
-  To see an older card rendered, send a CDP `Input.dispatchMouseEvent` wheel
-  (via `get cdp-url`) at a point inside the transcript, whose box is
-  `get box .chat__scroll`. Start from a scroll position below the top so the
-  view actually moves (a wheel at the very top moves nothing and loads
-  nothing), and wait for the page; each burst loads one older page. To read
-  older messages as data, use `mapi "/api/chats/$CHAT_ID?limit=500"`.
-- **Network output contains credentials.** A HAR, `network request <id>` and
-  raw `network requests` output can include `Authorization` and `Cookie`
-  header values, tokens in URLs, and request and response bodies (the shell's
-  `/api/auth/app-token` reply is a bearer token), and anything printed lands in
-  the transcript. For timings and statuses, record without bodies
-  (`agent-browser network har start --content none`, then `network har stop
-  "$TMPDIR/app.har"`); keep a HAR in `$TMPDIR` and never share or commit it.
-  Never print it whole or `cat`/`grep` it; summarize it instead, keeping each
-  URL's path and only the names of headers sent:
-
-```bash
-python3 -I - "$TMPDIR/app.har" <<'EOF'
-import json, sys, urllib.parse
-for e in json.load(open(sys.argv[1]))["log"]["entries"]:
-  r = e["request"]
-  names = ",".join(sorted({h["name"].lower() for h in r["headers"]}))
-  print(r["method"], e["response"]["status"], round(e["time"]), "ms",
-        urllib.parse.urlsplit(r["url"]).path, "headers:", names)
-EOF
-```
-
-For press-and-hold or drag, let a ref place the pointer, then press (on the
-standalone page; in a shell frame the hover shares the offset shift above):
-
-```bash
-agent-browser hover @eN    # an app ref from the frame snapshot
-agent-browser mouse down
-agent-browser wait 800
-agent-browser mouse up
-```
-
-For a canvas point with no ref, add the in-frame offset to the iframe's own
-page box, read with `get box` on the iframe ref from `frame main`.
+Frame quirks (`eval` scope, coordinates, ref clicks that miss, scrolling,
+request timing and network credentials, press-and-hold and drag) are in
+`visual-testing-advanced.md`.
 
 `agent-browser wait --text` and `wait --fn` can observe the top-level document
 rather than the opaque app iframe. For initial load, `preview_app.sh`'s
@@ -249,12 +201,25 @@ Loading a PNG into your vision (`Read` on Claude, `view_image` on Codex) lets YO
 1. Capture with the `screenshot` tool: the file lands in the chat's served media dir and the result carries the image itself **plus a ready-to-paste `![screenshot](/api/chats/…)` embed line**, so steps 2–3 are already done for it. For an already-open Möbius state, mint the unique final media path first and run `agent-screenshot.sh --current-page` with it; reserve raw `agent-browser screenshot "$OUT"` for non-Möbius pages. For an upload or unavoidable pre-existing tool output, publish the exact file with `publish_chat_image.py`. Only files under `media/` embed in replies; `/tmp` images preview only inside their protected tool activity.
 2. `Bash`: verify the final media file and authenticated response as above.
 3. `Read` / `view_image`: inspect that final media file.
-4. **Text** (same message, BEFORE interpreting): paste the verified embed. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown. Then add the one-line description.
+4. **Text** (same message, BEFORE interpreting): paste the verified embed with a meaningful caption, `![Meaningful caption](/api/chats/<resolved-chat-id>/media/<name>.png)`, then add a short explanation. Use the authenticated, relative `/api/` path, not a raw clickable protected URL; never put access tokens or signed query strings in links. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown.
 5. Continue.
 
 **If you've seen the app working, the partner should too.** Embed first renders (even broken ones — they let the partner redirect early), major visual changes, working interactions, and especially error/unexpected-state screenshots. Near-identical verification frames can be skipped (judgment call). For structural questions ("does button X exist?"), `snapshot` is enough.
 
 **When the partner reported the bug, reproduce THEIR exact conditions — a proxy that passes is not "fixed."** A headless screenshot settles the DOM but can't exercise a device/PWA-only failure (mobile keyboard, OS gesture bar, scroll-pin, a stale service-worker bundle across a rebuild); `agent-browser` scrolls programmatically, not like a thumb. A happy-path render also doesn't prove a data-driven app is fine — the defect usually lives on the empty/partial/error path (an all-or-nothing fetch that blanks the view). Most *data*-state failures you CAN reproduce headlessly, by seeding that empty/partial/error state first and then screenshotting; only the genuinely device-only classes need their device. When it is one of those, say what you verified and what still needs their device — and don't write "fixed" (a local "tests green" is not "validated").
+
+### Phone-screen acceptance
+
+Before calling a phone-layout change done, check:
+
+- **Focused fields:** focus each changed input at the phone width; it stays
+  visible and the page does not jump. Headless capture opens no on-screen
+  keyboard, so keyboard behaviour itself needs a physical device.
+- **Measure movement, not looks:** read the moving element's position before
+  and after the interaction (`agent-browser get box <sel>`) and report both
+  numbers; a screenshot that "looks right" can hide a shift.
+- **Label the evidence:** say whether each result came from an emulated phone
+  width (the separate session above) or a physical device.
 
 ## Light and dark
 
@@ -282,56 +247,7 @@ Take fewer, purposeful captures rather than many near-identical ones.
 A timed-out `--current-page` capture cleans up its poisoned browser but cannot
 restore injected CSS or unsaved page state; prepare that state again explicitly.
 
-## Which browser runs
-
-On amd64 images agent-browser uses Chrome for Testing's **headless shell** by
-default: Chrome's rendering engine without the full browser, light enough for
-a 1 GB server. It covers the screenshot tool, app frames, snapshots, clicks,
-scripts, PDF output, offline mode, and tabs. arm64 images use Debian's
-Chromium instead.
-
-Full Chrome stays installed for what only it does: browser extensions and
-full-browser features such as its built-in PDF viewer. It needs roughly
-500 MB on top of the server and agents, so check the container limit first
-with `cat /sys/fs/cgroup/memory.max` (`max` means unlimited). **Below 2 GiB
-(2147483648), do not start it:** it thrashes memory, times out, and slows
-every other chat. Tell the owner plainly that the task needs full Chrome,
-how much memory their server has, that full Chrome needs about 500 MB of it,
-and that raising the server's memory to 2 GB would make it possible. Keep
-using the default browser for everything else. If the owner still asks you
-to try, warn once, then proceed.
-
-This recipe is for amd64 only: arm64 images have no separate full Chrome,
-and their default Chromium already is the full browser. Use full Chrome
-in its own session with a throwaway profile named after that session, so the
-default session keeps its identity and no other session shares the profile.
-Shell state does not carry between commands, so start every command that uses
-full Chrome, including the cleanup, with these definitions. They always
-resolve to the same session and profile, and stop with an error if a value is
-missing:
-
-```bash
-FULL_CHROME="$(ls -d /opt/agent-browser/browsers/chrome-*/chrome | head -n 1)"
-FULL_SESSION="${AGENT_BROWSER_SESSION:?}-full"
-FULL_PROFILE="${TMPDIR:?}/agent-browser-$FULL_SESSION"
-full() {
-  AGENT_BROWSER_SESSION="$FULL_SESSION" \
-  AGENT_BROWSER_PROFILE="$FULL_PROFILE" \
-  AGENT_BROWSER_EXECUTABLE_PATH="${FULL_CHROME:?}" agent-browser "$@"
-}
-```
-
-Then use it, for example `full open <url>`. When done, close it, confirm
-nothing still uses the profile, then delete the profile (after the same
-definitions):
-
-```bash
-full close
-python3 "$SCRIPTS_DIR/agent_browser_session_reset.py" "${FULL_PROFILE:?}" && rm -rf "$FULL_PROFILE"
-```
-
-If `full close` hangs, stop it and run only the reset line. If the reset
-fails, leave the profile in place and name its path for the next agent.
+Which browser runs, and the full-Chrome recipe: `visual-testing-advanced.md`.
 
 ## Close the browser session when you are done
 

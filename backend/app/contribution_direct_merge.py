@@ -182,10 +182,12 @@ def _settle(db, owner_id: int, target: dict, result) -> None:
   db.commit()
 
 
-async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity) -> dict:
+async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity, guard) -> dict:
   authorize()
   async with _github_connection_transaction():
     target, repo, pull, checks, facts = await asyncio.to_thread(_read_mergeable_pull, gh, cwd, body)  # unsettled: read-only (GitHub pull request, reviews, checks and base tip)
+    if guard is not None:
+      guard(target, pull, checks)
     method = _method_to_send(body.method, repo, checks)
     if expected_identity is not None:
       identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target, method)  # unsettled: read-only (connected GitHub account)
@@ -214,7 +216,8 @@ def _refusal_summary(exc: HTTPException) -> str:
   return f"HTTP {exc.status_code}, {detail}"
 
 
-async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_job, expected_identity=None) -> dict:
+async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_job, expected_identity=None,
+                           guard=None) -> dict:
   """Merge or enqueue the exact head the owner named, once, and report what GitHub confirmed.
 
   `body` carries repo, number, head_sha and an optional method. `authorize`
@@ -224,13 +227,15 @@ async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_jo
   merge guard (the PR machine's job fact), holding review admission until the
   merge is sent. An approval spent on a later turn passes the
   `expected_identity` (merge_identity) it was shown and is refused when GitHub
-  now names another. Raises HTTPException: 404 when GitHub cannot be read, 409
+  now names another. `guard(target, pull, checks)`, when given, runs on the
+  facts read for the write and raises to refuse (an approval with conditions
+  of its own, such as a cited owner message). Raises HTTPException: 404 when GitHub cannot be read, 409
   for a refusal that changed nothing and 502 when the write's outcome is
   unconfirmed. Logs one line per attempt.
   """
   outcome = "ended without an answer; GitHub may or may not have applied it"
   try:
-    answer = await _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity)
+    answer = await _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity, guard)
     outcome = answer["state"]
     return answer
   except HTTPException as exc:

@@ -19,19 +19,26 @@ const directRow = extra => ({
 test('a direct handover row says which provider the chat switched to', () => {
   const html = render(directRow({ to_provider: 'codex' }))
   assert.match(html, />Switched to OpenAI Codex</)
-  assert.match(html, /continuing from this chat’s digest and recent messages/)
+  assert.match(html, /continuing from this chat’s recent messages and journal/)
   assert.doesNotMatch(html, /Conversation summarized/)
 })
 
 test('a direct handover row with an unknown provider still reads as a switch', () => {
   const html = render(directRow())
   assert.match(html, />Provider switched</)
-  assert.match(html, /continuing from this chat’s digest and recent messages/)
+  assert.match(html, /continuing from this chat’s recent messages and journal/)
 })
 
 test('a direct handover row with saved text is expandable and one without is a plain divider', () => {
   assert.match(render(directRow({ to_provider: 'claude' })), /<button[^>]*aria-expanded="false"/)
   assert.doesNotMatch(render(directRow({ content: '' })), /<button/)
+})
+
+test('an oversized-session recovery row reads as a refreshed session, not a summary', () => {
+  const html = render(directRow({ handover: 'recovery', from_provider: 'claude' }))
+  assert.match(html, />Session refreshed</)
+  assert.match(html, /continuing from this chat’s recent messages and journal/)
+  assert.doesNotMatch(html, /Conversation summarized|Switched to/)
 })
 
 test('a row without a handover marker keeps the summary wording', () => {

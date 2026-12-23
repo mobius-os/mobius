@@ -79,7 +79,9 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
-from app.storage_io import ParentIsFile, atomic_write
+from app.project_names import NameRefused
+from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -258,6 +260,19 @@ def _install_pm_commit_launcher(source: Path, target: Path) -> bool:
   return True
 
 
+def _record_app_tool_surfaces() -> None:
+  """Record app tool surfaces written outside the ORM or before the check
+  existed (app_tool_revisions.py). Never blocks boot."""
+  from app.app_tool_revisions import reconcile_all
+  from app.database import SessionLocal
+
+  try:
+    with SessionLocal() as db:
+      reconcile_all(db)
+  except Exception as exc:  # noqa: BLE001 - a record is never a boot dependency
+    print(f"WARNING: could not record app tool surfaces: {exc}")
+
+
 def _init_db():
   """Create missing tables, then migrate existing ones, with retries.
 
@@ -274,6 +289,7 @@ def _init_db():
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
+      _record_app_tool_surfaces()
       gaps = mapped_schema_gaps(engine)
       if gaps:
         # A mapped column with no migration fails at first query, not at
@@ -430,6 +446,13 @@ async def lifespan(app):
       await helper_hosts.MANAGER.close_all()
     except Exception as exc:
       _log.error("helper host shutdown failed: %s", exc, exc_info=True)
+    try:
+      from app import claude_warm
+      kept = claude_warm.POOL.evict_all("shutdown")
+      if kept:
+        await asyncio.wait(kept, timeout=10)
+    except Exception as exc:
+      _log.error("kept Claude process shutdown failed: %s", exc, exc_info=True)
     # Supervisors stop before the persistence actor they monitor.
     await supervisors.stop()
     # Do not leave a stopped owner published after lifespan exits. Re-entering
@@ -489,6 +512,66 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(NameRefused)
+async def _name_refused_handler(_request: Request, exc: NameRefused):
+  return JSONResponse(
+    status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}},
+  )
+
+
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset that could not be wholly undone: every file not put
+  # back is named, and its earlier version is kept. Something new in a
+  # file's place stays; a full disk still says so.
+  from app.routes.projects import DISK_FULL, is_disk_full
+  kept = "The earlier version is kept on the server for 7 days."
+  if is_disk_full(exc.cause):
+    return JSONResponse(status_code=507, content={"detail": {
+      "code": "disk_full",
+      "message": f"{DISK_FULL} {', '.join(exc.paths)} could not be put back as it was. {kept}",
+      "paths": exc.paths,
+    }})
+  changed = [path for path in exc.paths if path in exc.taken_over]
+  lost = [path for path in exc.paths if path not in exc.taken_over]
+  parts = ([f"{', '.join(changed)} changed meanwhile"] if changed else []) + (
+    [f"{', '.join(lost)} could not be put back"] if lost else [])
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {'; '.join(parts)}. {kept}",
+      "paths": exc.paths,
+    }},
+  )
+
+
+@app.exception_handler(ParentFolderMissing)
+async def _parent_folder_missing_handler(_request: Request, exc: ParentFolderMissing):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "parent_folder_missing", "message": str(exc), "source": exc.source}},
+  )
+
+
+@app.exception_handler(SourceChanged)
+async def _source_changed_handler(_request: Request, exc: SourceChanged):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "source_changed", "message": str(exc)}},
   )
 
 
@@ -576,9 +659,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -690,25 +770,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
-_ARTIFACT_OUTPUT_CSP = (
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -755,7 +816,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -776,8 +836,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {

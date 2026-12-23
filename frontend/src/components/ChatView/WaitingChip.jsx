@@ -105,13 +105,12 @@ export function WaitCard({
 // One row per helper, the same row the transcript shows at its launch, so a
 // tap opens that helper's conversation. Status only: the live step and clock
 // are not in this projection yet.
-function HelperListRows({ helpers, chatId, label = 'Helpers', unlistedHelpers = 0, automatic = false }) {
+function HelperListRows({ helpers, chatId, label }) {
   return (
     <section className="chat__wait-card chat__helper-list" aria-label={label}>
       {helpers.map(helper => (
         <HelperRowLine key={helper.delegation_id} event={helper} chatId={chatId} />
       ))}
-      <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic} />
     </section>
   )
 }
@@ -127,8 +126,6 @@ const sameHelperRows = (before, after) => before.length === after.length && befo
 const HelperList = memo(HelperListRows, (before, after) => (
   before.chatId === after.chatId
   && before.label === after.label
-  && before.unlistedHelpers === after.unlistedHelpers
-  && before.automatic === after.automatic
   && sameHelperRows(before.helpers, after.helpers)
 ))
 
@@ -209,6 +206,9 @@ export default function WaitingChip({
   helpers = [],
   unlistedHelpers = 0,
   resourcePause,
+  // A saved card in the transcript holds the chat (a provider limit): the
+  // waits it blocks fold into one summary line as soon as there are two.
+  foldWaits = false,
   handoff = null,
   chatId,
   onCancel,
@@ -224,6 +224,12 @@ export default function WaitingChip({
   const [stops, stopWait] = useWaitStops(onCancel)
   const [listOpen, setListOpen] = useDisclosureState(chatId, HANDOFF_LIST_DISCLOSURE)
   const hasHelpers = helpers.length > 0 || unlistedHelpers > 0
+  const summarized = shouldSummarizeHandoffs({ helpers, waits, unlistedHelpers })
+    || (foldWaits && waits.length > 1)
+  // Preserve an open list as helpers come and go, not across separate batches.
+  useEffect(() => {
+    if (!summarized && listOpen) setListOpen(false)
+  }, [summarized, listOpen, setListOpen])
   if (hidden || (!waits.length && !hasHelpers && !resourcePause)) return null
 
   const toggle = key => setExpanded(current => ({ key: current.key === key ? null : key, command: false }))
@@ -241,7 +247,6 @@ export default function WaitingChip({
       onRevealRecovery={onRevealRecovery}
     />
   )
-  const summarized = shouldSummarizeHandoffs({ helpers, waits, unlistedHelpers })
   const groups = summarized ? handoffGroups({ helpers, waits }) : []
   return <>
     <section className={`chat__waits chat__handoffs${summarized && listOpen ? ' chat__handoffs--open' : ''}`} aria-label="Handoffs">
@@ -256,7 +261,7 @@ export default function WaitingChip({
       )}
       {summarized ? <>
         <HandoffSummary
-          label={handoffSummaryLabel({ helpers, waits, unlistedHelpers })}
+          label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
           open={listOpen}
           onToggle={() => setListOpen(value => !value)}
         />
@@ -269,18 +274,14 @@ export default function WaitingChip({
             {group.waits.map(waitCard)}
           </div>
         ))}
-        {listOpen && (unlistedHelpers > 0 || automatic) && (
+        {/* Under a provider-limit card the chat resumes at its retry, not when
+            these finish, so that note would mislead there. */}
+        {listOpen && (unlistedHelpers > 0 || (automatic && !foldWaits)) && (
           <section className="chat__wait-card chat__handoff-notes">
-            <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic} />
+            <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic && !foldWaits} />
           </section>
         )}
-      </> : <>
-        {hasHelpers && (
-          <HelperList helpers={helpers} chatId={chatId}
-            unlistedHelpers={unlistedHelpers} automatic={automatic} />
-        )}
-        {waits.map(waitCard)}
-      </>}
+      </> : waits.map(waitCard)}
     </section>
   </>
 }

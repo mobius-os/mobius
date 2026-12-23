@@ -74,16 +74,13 @@
 .projects-directory__actions .projects-add-menu { margin-left: 6px; }
 .projects-sort { position: relative; }
 .projects-sort__menu {
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .28);
   position: absolute;
   z-index: 30;
   top: calc(100% + 6px);
   right: 0;
   width: 200px;
   padding: 5px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .28);
 }
 .projects-sort__heading { padding: 7px 10px 5px; color: var(--muted); font-size: 12px; }
 .projects-sort__menu button {
@@ -95,7 +92,6 @@
   gap: 8px;
   padding: 0 10px;
   border: 0;
-  border-radius: 8px;
   color: var(--text);
   background: transparent;
   font-size: 14px;
@@ -128,6 +124,8 @@
 .project-menu > .project-icon-button[aria-expanded="true"] { background: var(--surface-2); }
 
 .project-menu__popover {
+  --own-menu-radius: 11px;
+  --own-menu-shadow: 0 10px 28px rgba(0, 0, 0, .2);
   position: absolute;
   z-index: 20;
   top: calc(100% + 7px);
@@ -136,10 +134,6 @@
   display: grid;
   gap: 2px;
   padding: 5px;
-  border: 1px solid var(--border-light);
-  border-radius: 11px;
-  background: var(--surface);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .2);
 }
 
 .project-menu__popover--end { right: 0; left: auto; }
@@ -151,7 +145,6 @@
   gap: 9px;
   padding: 0 9px;
   border: 0;
-  border-radius: 8px;
   color: var(--text);
   background: transparent;
   text-align: left;
@@ -280,10 +273,10 @@
 .projects-collection__copy .projects-collection__live--working { color: var(--text); }
 /* A few pixels of inset so the dot's ring and pulse clear the left edge of the
    overflow-clipped live label. */
-.projects-collection__dot { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
+.projects-collection__dot { width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; flex: 0 0 auto; color: var(--m-dot-warning, var(--warning-fill, var(--warning))); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent); }
 .projects-collection__live--working .projects-collection__dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   animation: projects-live-pulse 1.6s ease-in-out infinite;
 }
 @keyframes projects-live-pulse { 50% { box-shadow: 0 0 0 6px transparent; } }
@@ -469,6 +462,9 @@
 .project-workspace--compact .project-workspace__bar { min-height: 56px; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; padding: 0 6px; }
 .project-workspace--compact .project-workspace__identity { justify-content: center; }
 .project-workspace--compact .project-workspace__title { display: flex; align-items: center; justify-content: center; max-width: 100%; font-size: 15px; font-weight: 600; }
+/* The phone's top bar already names the open file: its header keeps only
+   the folder path (ProjectFinder shows one for a file in a folder). */
+.project-workspace--compact .project-finder__pane-head strong { display: none; }
 /* The project's own tabs: the Möbius tab strip's look (.shell__tabstrip and
    .shell__tab), above the tab in front. Chats and results stay mounted while
    another tab is in front. */
@@ -772,6 +768,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-finder__add { position: relative; flex: 0 0 auto; }
 .project-finder__add-menu {
+  --own-menu-row-radius: 6px;
+  --own-menu-line: var(--border);
+  --own-menu-radius: 9px;
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: absolute;
   z-index: 30;
   top: calc(100% + 4px);
@@ -780,10 +780,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   display: flex;
   flex-direction: column;
   padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .35);
 }
 .project-finder__add-menu button {
   display: flex;
@@ -792,7 +788,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   min-height: 32px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
   color: var(--text);
   background: transparent;
   font: inherit;
@@ -886,6 +881,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__chevron--open { transform: rotate(90deg); }
 .project-tree__icon { width: 16px; flex: 0 0 16px; display: grid; place-items: center; color: var(--muted); }
 .project-tree__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.project-tree__main--path { padding-top: 6px; padding-bottom: 6px; white-space: normal; }
+.project-tree__main--path .project-tree__name { overflow-wrap: anywhere; }
 .project-tree__name--modified { color: var(--warning); }
 .project-tree__name--added, .project-tree__name--untracked { color: var(--green); }
 .project-tree__name--deleted { color: var(--danger); text-decoration: line-through; }
@@ -956,14 +953,14 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder-side .project-name-row { font-size: 14px; }
 
 .project-tree__menu {
+  --own-menu-row-radius: 6px;
+  --own-menu-line: var(--border);
+  --own-menu-radius: 9px;
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: fixed;
   z-index: 400;
   min-width: 200px;
   padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .35);
 }
 .project-tree__menu button {
   width: 100%;
@@ -973,7 +970,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   gap: 8px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
   color: var(--text);
   background: transparent;
   font: inherit;
@@ -1312,8 +1308,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .artifact-pill--idle { color: var(--muted); background: var(--surface); }
 .artifact-pill--building { color: var(--text); background: var(--accent-dim); }
 .artifact-pill--ok { color: var(--green-text); background: color-mix(in srgb, var(--green) 16%, transparent); }
-.artifact-pill--ready { color: var(--accent-fg); background: var(--green-fill); }
-.artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning) 18%, transparent); }
+.artifact-pill--ready { color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
+.artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 18%, transparent); }
 .artifact-pill--error { color: var(--danger-text); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 
 /* ── Artifact workspace (its own tab) ───────────────────────────────────────── */
@@ -1439,6 +1435,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-finder__conflict { align-items: stretch; flex-direction: column; gap: 8px; }
   .project-finder__conflict > div:last-child { width: 100%; }
   .project-finder__conflict button { flex: 1; min-height: 44px; }
+}
+
+/* No hover to reveal it on a touch screen: every row shows its ⋯, at a
+   finger's size. After the narrow-pane sizes above, so it wins over them. */
+@media (hover: none) {
+  .project-tree__row { min-height: 44px; }
+  .project-tree__menu-button { width: 44px; flex-basis: 44px; opacity: .72; }
 }
 
 @container project-finder (max-width: 780px) {
@@ -1576,6 +1579,16 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 /* Side by side or inline, at the end of the file's views. */
 .project-finder__diff-layout { display: flex; gap: 2px; margin-left: auto; padding: 2px; border: 1px solid var(--border-light); border-radius: 8px; }
 .project-finder__view-switch .project-finder__diff-layout button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 9px; }
+/* On a phone, Edit and Done and the view switch are a finger's size; a
+   narrow pane under a mouse keeps the compact desktop sizes. After
+   their base rules, so it wins over them. */
+@media (hover: none) {
+  @container project-finder (max-width: 679px) {
+    .project-finder__pane-actions button,
+    .project-finder__view-switch button,
+    .project-finder__view-switch .project-finder__diff-layout button { min-height: 44px; }
+  }
+}
 
 /* Side-by-side diff: the last commit on the left, the file now on the right. */
 .project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); }

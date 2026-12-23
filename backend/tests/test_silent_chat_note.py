@@ -13,7 +13,9 @@ from app.chat_event_sink import ChatEventSink
 from app.chat_notes import extract_full_digest, extract_section
 from app.chat_writer import StartTurn, get_writer
 from app.config import get_settings
-from app.silent_chat_note import END, INSTRUCTION, START, split_notes, turn_context
+from app.silent_chat_note import (
+  BLOCK_RULE, END, FIELD_RULES, INSTRUCTION, START, split_notes, turn_context,
+)
 
 
 def _block(body: str) -> str:
@@ -140,10 +142,19 @@ def test_the_instruction_shows_one_block_whose_example_is_never_saved():
   [block] = split_notes(INSTRUCTION, final=True).blocks
   assert block.fields is None and "placeholder" in block.error
   assert "tool" in INSTRUCTION and "checkpoint_chat" not in INSTRUCTION
-  assert INSTRUCTION.startswith("To save this chat's note, write this block")
+  assert INSTRUCTION.startswith("Save this chat's note by writing this block in your reply text")
+  assert INSTRUCTION.endswith(BLOCK_RULE)
   assert "costs no tool call" in INSTRUCTION and "hides it from the owner" in INSTRUCTION
   assert "is shown as written and not saved" in INSTRUCTION
-  assert "It may go in any reply text" in INSTRUCTION
+  assert "include only the fields that changed" in INSTRUCTION
+  assert "write it in the text before that step" in INSTRUCTION
+
+
+def test_the_field_rules_keep_the_journal_sparse_and_never_a_recovery_copy():
+  assert "only when something worth keeping happens" in FIELD_RULES
+  assert "Most turns need none" in FIELD_RULES
+  assert "never a recovery copy" in FIELD_RULES
+  assert "any standing instructions the owner gave for this chat" in FIELD_RULES
 
 
 def test_a_turn_is_told_how_only_when_its_prompt_does_not_say(tmp_path):
@@ -152,8 +163,9 @@ def test_a_turn_is_told_how_only_when_its_prompt_does_not_say(tmp_path):
   assert turn_context(data_dir, "c", "r", system_prompt=f"core\n{INSTRUCTION}") == ""
   # One whose prompt snapshot predates it, or a custom prompt, gets it per turn.
   old = "Keep this chat's note current with `checkpoint_chat`."
-  assert turn_context(data_dir, "c", "r", system_prompt=old) == INSTRUCTION
-  assert turn_context(data_dir, "c", "r", system_prompt="Be terse.") == INSTRUCTION
+  told = f"{INSTRUCTION} {FIELD_RULES}"
+  assert turn_context(data_dir, "c", "r", system_prompt=old) == told
+  assert turn_context(data_dir, "c", "r", system_prompt="Be terse.") == told
 
 
 # --- sink and turn -------------------------------------------------------------
@@ -529,7 +541,7 @@ async def test_every_provider_turn_saves_and_hides_the_block(
   )
 
   chat = db.get(models.Chat, chat_id)
-  assert (INSTRUCTION in seen["system"]) is (prompt == "current")
+  assert (BLOCK_RULE in seen["system"]) is (prompt == "current")
   assert (INSTRUCTION in seen["prompt"]) is (prompt == "predates")
   assert START not in _saved_text(db, chat)
   assert "Fixed the cursor." in _note(chat)

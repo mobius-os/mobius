@@ -533,12 +533,13 @@ _OBJECT_QUARANTINE: ContextVar[tuple[str, str, str] | None] = ContextVar(
 
 
 @contextmanager
-def quarantined_objects(source_dir: str | Path) -> Iterator[None]:
+def quarantined_objects(source_dir: str | Path) -> Iterator[Path]:
   """Let a read-only caller run planners that write trees and commits.
 
   Git calls on ``source_dir`` inside the block still read every object of the
   repository, but the objects they create go to a temporary store deleted on
   exit, so nothing is added to the repository. Refs must not move inside it.
+  It yields that store, for another writer to add objects the planners read.
   """
   repo = Path(source_dir).resolve()
   common = _run(repo, "rev-parse", "--git-common-dir").stdout.strip()
@@ -546,7 +547,7 @@ def quarantined_objects(source_dir: str | Path) -> Iterator[None]:
   with tempfile.TemporaryDirectory(prefix="mobius-quarantine-") as tmp:
     token = _OBJECT_QUARANTINE.set((str(repo), tmp, str(objects)))
     try:
-      yield
+      yield Path(tmp)
     finally:
       _OBJECT_QUARANTINE.reset(token)
 
@@ -1217,6 +1218,31 @@ def endpoint_diff_paths(
   if proc.returncode != 0:
     return None
   return {path for path in proc.stdout.split("\0") if path}
+
+
+def empty_tree(source_dir: str | Path) -> str:
+  """The repository's empty tree, the base of source with no accepted revision."""
+  return _run(Path(source_dir), "hash-object", "-t", "tree", "--stdin", input="", read_only=True).stdout.strip()
+
+
+def readable_diff(
+  source_dir: str | Path, left: str, right: str, *, limit: int,
+) -> tuple[str, bool] | None:
+  """A person's view of ``left..right``, cut to ``limit`` bytes, and whether
+  it was cut. ``None`` when Git cannot answer.
+
+  Attributes are read from the empty tree, so a ``.gitattributes`` in the
+  source (``-diff``, ``binary``) cannot show a text file as binary."""
+  repo = Path(source_dir)
+  proc = _run(
+    repo, "-c", "core.quotePath=false", f"--attr-source={empty_tree(repo)}",
+    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+    "--ignore-submodules=none", left, right,
+    check=False, read_only=True, text=False,
+  )
+  if proc.returncode != 0:
+    return None
+  return proc.stdout[:limit].decode("utf-8", "replace"), len(proc.stdout) > limit
 
 
 def commit_range_touches_paths(

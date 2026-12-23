@@ -14,16 +14,18 @@ import { useQueryClient } from '@tanstack/react-query'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
-import NotificationsView from '../NotificationsView/NotificationsView.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 // The search dialog is not needed to paint the shell, so it loads on first
 // open. Its LazySurface renders in the body, as the dialog does, so the
 // loading line and a failed-download notice sit at the top of the view rather
 // than inside this small header box.
 const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
+// Only an open bell tray needs its history UI; the bell and counts stay eager.
+const NotificationsView = lazy(() => import('../NotificationsView/NotificationsView.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -35,15 +37,17 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   },
   eventActionsRef,
 ) {
+  // Search and its loading or failure notice span the whole workspace (PaneHost.jsx).
+  const windowHost = useOverlayHost('window').host
   const queryClient = useQueryClient()
   const searchButtonRef = useRef(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [updateNoticeSeen, setUpdateNoticeSeen] = useState(false)
   const {
-    state: { open, unreadCount, newCount, sessionNotices, announcement },
+    state: { open, displayed, unreadCount, newCount, sessionNotices, announcement },
     actions: { toggle, close, clearAll, dismiss, markRead, markAllRead, reconcile, onCreated, addNotice, runNoticeAction },
-    meta: { rootRef, bellRef },
+    meta: { rootRef, bellRef, trayRef },
   } = useNotificationCenter(queryClient)
   const updateNoticeActive = updateAvailable && typeof onUpdateNow === 'function'
   const visibleNewCount = newCount + (
@@ -53,10 +57,10 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   useEffect(() => {
     if (!updateNoticeActive) {
       setUpdateNoticeSeen(false)
-    } else if (open) {
+    } else if (displayed) {
       setUpdateNoticeSeen(true)
     }
-  }, [open, updateNoticeActive])
+  }, [displayed, updateNoticeActive])
 
   const openTarget = useCallback((target) => {
     close()
@@ -85,7 +89,8 @@ const NotificationCenter = forwardRef(function NotificationCenter(
     openSearch,
     toggleShortcuts,
     addNotice,
-  }), [addNotice, onCreated, openSearch, reconcile, toggleShortcuts])
+    close,
+  }), [addNotice, close, onCreated, openSearch, reconcile, toggleShortcuts])
 
   const toggleSearch = useCallback(() => {
     close()
@@ -96,9 +101,8 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   const toggleNotifications = useCallback(() => {
     setSearchOpen(false)
     setShortcutsOpen(false)
-    if (updateNoticeActive) setUpdateNoticeSeen(true)
     toggle()
-  }, [toggle, updateNoticeActive])
+  }, [toggle])
 
   const applyUpdate = useCallback(() => {
     setUpdateNoticeSeen(true)
@@ -147,21 +151,24 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         onClick={toggleNotifications}
       />
       {open && (
-        <NotificationsView
-          active
-          onOpenTarget={openTarget}
-          onClearAll={clearAll}
-          onDismiss={dismiss}
-          onMarkRead={markRead}
-          onMarkAllRead={markAllRead}
-          unreadCount={unreadCount}
-          onRecoveryAction={onRecoveryAction}
-          updateAvailable={updateNoticeActive}
-          onUpdateNow={applyUpdate}
-          onUpdateLater={deferUpdate}
-          sessionNotices={sessionNotices}
-          onNoticeAction={runNoticeAction}
-        />
+        <LazySurface label="notification-preview" onDismiss={close}>
+          <NotificationsView
+            trayRef={trayRef}
+            active
+            onOpenTarget={openTarget}
+            onClearAll={clearAll}
+            onDismiss={dismiss}
+            onMarkRead={markRead}
+            onMarkAllRead={markAllRead}
+            unreadCount={unreadCount}
+            onRecoveryAction={onRecoveryAction}
+            updateAvailable={updateNoticeActive}
+            onUpdateNow={applyUpdate}
+            onUpdateLater={deferUpdate}
+            sessionNotices={sessionNotices}
+            onNoticeAction={runNoticeAction}
+          />
+        </LazySurface>
       )}
       {searchOpen && (
         createPortal(
@@ -171,7 +178,7 @@ const NotificationCenter = forwardRef(function NotificationCenter(
               onOpenTarget={openTarget}
             />
           </LazySurface>,
-          document.body,
+          windowHost,
         )
       )}
       {shortcutsOpen && (

@@ -40,11 +40,29 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
+- **The served clone stays on `main`.** `/data/platform` is the running
+  source, and updates start only from `main`: they refuse while another branch
+  is checked out. Do branch work (contribution branches, reviews,
+  experiments) in a separate worktree (`git -C /data/platform worktree add
+  <dir> <branch>`) or the checkouts `scripts/upstream-prep.sh` and Contribute
+  create, and remove it when done. Never `git checkout` or `git switch`
+  another branch in the served clone itself, and never check `main` out in
+  another worktree: the updater can then no longer put the served clone back
+  on it. If an update refuses because `main` is open elsewhere, free it in
+  that worktree without discarding its changes and leave a detached served
+  clone as it is; the updater reattaches it and keeps its commits.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner
   settles an approval, restart or secret. Do not add a second answer role or
   token hierarchy.
+- **Owner-typed provenance.** A message counts as the owner's own words
+  (citable as their approval of a guarded GitHub action) only through the
+  `_owner_typed` stamp the chat writer puts on the stored row when the send
+  passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
+  owner and the exact words (`owner_typed_messages.py`). Only the writer
+  stamps; it strips any stamp a caller supplies, and a whole-transcript
+  replacement keeps only stamps already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the
@@ -64,6 +82,15 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   `backend/app/schema_migrations.py`; never edit a migration already in the
   ledger. Test both a fresh database and the frozen previous-release upgrade
   fixture.
+- **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
+  workspace pane belongs to that pane: it mounts in the pane host
+  (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
+  centres in that pane and inerts only it, so a split workspace keeps its other
+  panes usable. Window scope is explicit (`useOverlayHost('window')`) and only
+  for surfaces that belong to the whole workspace. Never portal into
+  `document.body` or use `position: fixed` in a component; `npm run
+  test:overlays` fails on both unless `frontend/pane-overlay-allowlist.json`
+  names the rule and says why it is window-scoped.
 - **Bootstrap and privileged runtime.** `platform_activation.py` is the source of
   truth for the image-owned bootstrap allowlist. `backend/runtime/identity_broker.py`
   is served privileged source: the frozen `/app/runtime/served_runtime_launcher.py`
@@ -110,7 +137,9 @@ reason to hide or skip validation. Inside Möbius:
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
-  plans run only focused tests, never a full suite or coverage;
+  plans run only focused tests, never a full suite or coverage. When the
+  browser test dependencies are installed, `wt-npm.sh` uses the image's
+  managed Chromium unless you set `CHROME_BIN` yourself;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -143,6 +172,16 @@ hosted pull-request checks give full-suite evidence for the exact reviewed
 commit without merging it, and the merge queue remains the unconditional
 authoritative gate. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+## Preparing a change for upstream
+
+To check whether one local platform change stands alone upstream, run
+`scripts/upstream-prep.sh <commit>...` (or `--paths <path>...` for
+repository-relative working-tree files). It refuses when free space is low,
+creates a detached checkout at the upstream tip carrying only that change,
+lists open upstream PRs touching the same files, runs the privacy checks and
+prints a summary. It never pushes or opens a PR; publishing stays with
+`contributing`. Remove the checkout when done (the summary prints the command).
 
 ## Platform internals behind the app skills
 

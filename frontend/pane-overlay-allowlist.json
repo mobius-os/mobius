@@ -1,0 +1,91 @@
+{
+  "//": "Window-scoped position: fixed rules (scripts/check-pane-overlays.mjs). An overlay opened inside a workspace pane uses the pane host instead (src/components/ui/PaneHost.jsx); add an entry only for a surface that genuinely belongs to the whole window, and say why.",
+  "fixed": {
+    "src/components/ui/overlayLayer.css": {
+      ".overlay-layer--window": "The one explicit window scope overlays share: useOverlayHost('window'), and a page with no panes."
+    },
+    "src/index.css": {
+      "html, body, #root": "The document root is pinned to the viewport.",
+      ".app-route-loading": "Covers the whole page while the app route loads, before any pane exists."
+    },
+    "src/components/Shell/Shell.css": {
+      ".shell": "The workspace root fills the viewport.",
+      ".shell::before": "Paints the shell background behind every pane.",
+      ".shell::after": "Paints the shell background behind every pane.",
+      ".shell__skip-link": "Keyboard skip link for the whole page.",
+      ".screen-control-button": "Session-wide stop for agent screen control and shared folders, shown whichever pane is in front.",
+      ".shell__immersive-exit": "Exit control over an immersive full-screen app, which already owns the window.",
+      ".shell__composer-focus-lease": "Offscreen focus target that holds the phone keyboard across a view switch; never visible."
+    },
+    "src/components/Shell/workspace.css": {
+      ".workspace__menu-layer": "Pane tab menus sit at their trigger's on-screen position and may extend past the pane.",
+      ".workspace__menu": "Pane tab menus sit at their trigger's on-screen position and may extend past the pane.",
+      ".workspace__drop-preview": "Shows where a dragged tab lands across every pane.",
+      ".workspace__drag-shield": "Captures the pointer over every pane while a tab is dragged.",
+      ".workspace__drag-chip": "Follows the pointer across panes while a tab is dragged."
+    },
+    "src/components/Drawer/Drawer.css": {
+      ".drawer-overlay": "The navigation drawer overlays the workspace; it is not a pane.",
+      ".drawer-close-shield, .drawer": "The navigation drawer overlays the workspace; it is not a pane.",
+      ".drawer__item-action-layer": "Row menus open at their row's on-screen position, in the drawer or the Apps directory.",
+      ".drawer__item-action-menu": "Row menus open at their row's on-screen position, in the drawer or the Apps directory."
+    },
+    "src/components/Drawer/InstallSheet.css": {
+      ".is__overlay": "Opened from a drawer row's menu, which belongs to no pane."
+    },
+    "src/components/Drawer/ShareAppSheet.css": {
+      ".sas__overlay": "Opened from a drawer row's menu, which belongs to no pane."
+    },
+    "src/components/Drawer/UninstalledApps.css": {
+      ".uninstalled-popover-layer": "Popover placed beside its drawer tile by on-screen coordinates.",
+      ".uninstalled-popover": "Popover placed beside its drawer tile by on-screen coordinates."
+    },
+    "src/components/ErrorBoundary/ErrorBoundary.css": {
+      ".errbound": "A whole-app crash replaces the page; a pane crash uses the inline (absolute) variant."
+    },
+    "src/components/GlobalSearch/GlobalSearch.css": {
+      ".global-search__overlay": "Search spans the whole workspace."
+    },
+    "src/components/KeyboardShortcuts/KeyboardShortcutsDialog.css": {
+      ".keyboard-shortcuts__overlay": "The shortcut reference is for the whole workspace."
+    },
+    "src/components/NotificationsView/NotificationsView.css": {
+      ".notifications": "The notification center opens from the top bar, not from a pane."
+    },
+    "src/components/Projects/ProjectCopy.css": {
+      ".project-copy-overlay": "A shared-copy link opens the import before any project pane exists."
+    },
+    "src/components/Projects/Projects.css": {
+      ".project-actions__popover": "Project menus open at their trigger's on-screen position.",
+      ".project-menu__scrim": "Phone-only tap-away scrim behind a project menu, which is the whole screen there.",
+      ".project-tree__menu": "The Finder row action menu is placed by on-screen coordinates (useOverlayHost('window')) and may extend past the pane.",
+      ".member-project__refresh-error": "A member's project note sits above everything, settings included, when the owner's Möbius briefly can't be reached."
+    },
+    "src/components/Projects/ProjectSearch.css": {
+      ".project-quick-open": "The project finder (Ctrl+P) is a window-scoped full-viewport modal (useOverlayHost('window')), like the project's other windows."
+    },
+    "src/components/ui/ConfirmDialog.css": {
+      ".confirm-dialog__overlay": "Möbius's confirmation mounts its own root on the body (lib/confirmDialog.js) so it works on every page that draws Projects, not only the shell's panes."
+    },
+    "src/components/SharedBrowserAccess/SharedBrowserAccess.css": {
+      ".shell__shared-access": "Shared-browser access badge for the whole session."
+    },
+    "src/components/StandaloneApp/StandaloneApp.css": {
+      ".standalone-app": "The standalone app page is its own window with no panes.",
+      ".standalone-app__update": "The standalone app page is its own window with no panes.",
+      ".standalone-app__crash-layer": "The standalone app page is its own window with no panes.",
+      ".standalone-app--message > section": "The standalone app page is its own window with no panes.",
+      ".standalone-install__backdrop": "The standalone app page is its own window with no panes."
+    },
+    "src/components/Walkthrough/WalkthroughOverlay.css": {
+      ".wt__backdrop": "The first-run walkthrough tours the whole workspace.",
+      ".wt__card": "The first-run walkthrough tours the whole workspace."
+    },
+    "src/components/Projects/ProjectNewDialog.css": {
+      ".project-new__overlay": "The New project dialog is a window-scoped modal (useOverlayHost('window')), opened from the drawer's and Projects' create buttons, not from one pane."
+    },
+    "src/components/Projects/ProjectSettings.css": {
+      ".project-settings__overlay": "The project settings window is a window-scoped modal (useOverlayHost('window')) spanning the whole workspace."
+    }
+  }
+}

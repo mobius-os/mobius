@@ -58,7 +58,7 @@ def _goal_id(db: Session, chat_id: str, run_id: str) -> str | None:
 
 # A claim's texts are stored whole. Where Möbius repeats them (claim tool
 # results, transfer and dependency notices) a longer text is a marked excerpt
-# naming read_work_claim with the digest of that exact text. A claim's texts
+# naming read_more(work_key, field, digest) with the digest of that exact text. A claim's texts
 # change as it is refreshed, transferred, released and re-acquired, so the
 # read returns the text with that digest or refuses; it never substitutes
 # another holder's text.
@@ -74,11 +74,15 @@ def claim_text(value: str | None, work_key: str | None, field: str) -> str | Non
     return value
   limit = CLAIM_SUMMARY_CHARS if field == "summary" else CLAIM_TEXT_CHARS
   read_full = (
-    f"read_work_claim(work_key={work_key}, field={field}, "
+    f"read_more(work_key={work_key}, field={field}, "
     f"digest={claim_text_digest(value)}) pages the full text"
     if work_key else "the work claim keeps the full text"
   )
   return excerpt(value, limit, read_full)
+
+
+class ClaimTextGone(LookupError):
+  """The exact text an excerpt's digest named was replaced since it was shown."""
 
 
 def read_claim_text(
@@ -116,7 +120,7 @@ def read_claim_text(
       if (isinstance(text, str) and outcome.get("work_key") == key
           and claim_text_digest(text) == digest):
         return text
-  raise LookupError(
+  raise ClaimTextGone(
     f"The {field} that excerpt named is no longer stored: the claim was "
     "updated, transferred or re-acquired since. The excerpt is what remains."
   )

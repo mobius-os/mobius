@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from app import platform_channel
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "stable-release.py"
 SPEC = importlib.util.spec_from_file_location("stable_release", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
@@ -181,17 +183,90 @@ def test_a_resumed_release_takes_its_image_from_the_draft_not_from_a_new_build(m
   assert release.record("o/r", "v1.0.0", SHA, "", "resume") == DIGEST
 
 
-def test_a_new_release_states_its_intent_in_the_request_that_creates_the_draft(monkeypatch):
-  calls = []
+def _created_drafts(monkeypatch) -> list[tuple[tuple, str]]:
+  """Each gh release create the record step makes, with the notes file it was given.
+
+  Git still runs, so the predecessor is placed in the test's clone.
+  """
+  git, creates = release.run, []
+
+  def run(*args, **kwargs):
+    if args[0] == "git":
+      return git(*args, **kwargs)
+    assert args[:3] == ("gh", "release", "create")
+    creates.append((args, Path(args[args.index("--notes-file") + 1]).read_text(encoding="utf-8")))
+
   monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
-  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  monkeypatch.setattr(release, "run", run)
+  return creates
+
+
+def test_a_new_release_states_its_intent_in_the_request_that_creates_the_draft(monkeypatch):
+  creates = _created_drafts(monkeypatch)
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: None)
   assert release.record("o/r", "v1.0.0", SHA, DIGEST, "new") == DIGEST
-  (create,) = calls
+  ((create, notes),) = creates
   assert create[:4] == ("gh", "release", "create", "v1.0.0")
-  assert {"--draft", "--verify-tag", "--generate-notes"} <= set(create)
-  # gh puts these notes before the generated ones, in the creating request.
-  notes = create[create.index("--notes") + 1]
-  assert release.read_intent({"body": f"{notes}\n## What's Changed\n"}) == RECORD
+  assert {"--draft", "--verify-tag"} <= set(create)
+  # GitHub's own range is never used: with no earlier GitHub release it lists
+  # the whole history, which passed the body limit once.
+  assert "--generate-notes" not in create and "--notes" not in create
+  assert release.read_intent({"body": notes}) == RECORD
+
+
+def test_the_first_stable_release_names_its_commit_instead_of_listing_all_history(monkeypatch):
+  creates = _created_drafts(monkeypatch)
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: None)
+  monkeypatch.setattr(release, "gh_api", lambda *args: pytest.fail("asked GitHub to list changes"))
+  release.record("o/r", "v1.0.0", SHA, DIGEST, "new")
+  ((_, notes),) = creates
+  assert notes == (
+    f"{release.intent_note(RECORD)}\n\n"
+    f"The first Stable release of Möbius, built from https://github.com/o/r/commit/{SHA}."
+  )
+
+
+def test_a_later_release_lists_the_changes_since_the_last_published_stable_release(three_merges, monkeypatch):
+  # v1.1.0 is a tag whose release never finished, as v0.0.1 was: GitHub's own
+  # previous release would be wrong, the last published Stable release is not.
+  origin, (first, middle, tip) = three_merges
+  _tagged(origin, {"v1.0.0": first, "v1.1.0": middle})
+  listed = [
+    _published("v1.0.0", _record_of("v1.0.0", first, "1")),
+    {"tag_name": "v1.1.0", "draft": True, "assets": []},
+  ]
+  monkeypatch.setattr(release, "releases", lambda repo: listed)
+  monkeypatch.setattr(release, "read_record", lambda found: found.get("attached"))
+  asked = []
+  monkeypatch.setattr(release, "gh_api", lambda path, *args: asked.append((path, args)) or json.dumps({
+    "name": "v1.2.0", "body": "## What's Changed\n* A change\n",
+  }))
+  creates = _created_drafts(monkeypatch)
+  wanted = {**RECORD, "version": "v1.2.0", "commit": tip}
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: tip)
+  release.record("o/r", "v1.2.0", tip, DIGEST, "new")
+  ((path, args),) = asked
+  assert path == "repos/o/r/releases/generate-notes"
+  fields = {args[i + 1] for i, arg in enumerate(args) if arg == "-f"}
+  assert fields == {"tag_name=v1.2.0", f"target_commitish={tip}", "previous_tag_name=v1.0.0"}
+  ((_, notes),) = creates
+  assert notes == f"{release.intent_note(wanted)}\n\n## What's Changed\n* A change\n"
+
+
+def test_overlong_generated_notes_are_cut_at_a_line_and_keep_the_intent_whole(monkeypatch):
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: _record_of("v0.9.0", OTHER, "1"))
+  # Multibyte lines: the limit holds in bytes, never fewer than characters.
+  lines = [f"* Änderung {number} in https://github.com/o/r/pull/{number}\n" for number in range(5000)]
+  monkeypatch.setattr(release, "generated_notes", lambda *args: "## What's Changed\n" + "".join(lines))
+  notes = release.release_notes("o/r", "v1.0.0", SHA, RECORD)
+  assert len(notes.encode("utf-8")) <= release.NOTES_LIMIT < 125000
+  assert notes.startswith(f"{release.intent_note(RECORD)}\n\n## What's Changed\n")
+  assert release.read_intent({"body": notes}) == RECORD
+  kept, more = notes.rsplit("\n\n", 1)
+  assert more == "The list is cut to fit GitHub's limit. All changes: https://github.com/o/r/compare/v0.9.0...v1.0.0"
+  listed = kept.split("\n\n", 1)[1].splitlines(keepends=True)[1:]
+  assert 0 < len(listed) < len(lines)
+  assert "".join(listed).rstrip("\n") == "".join(lines[:len(listed)]).rstrip("\n")
 
 
 def test_a_new_release_without_a_proven_digest_writes_nothing(monkeypatch):
@@ -369,6 +444,131 @@ def test_only_image_publications_for_stable_prove_a_release(monkeypatch):
   assert paths == [f"repos/o/r/actions/workflows/main-image.yml/runs?head_sha={SHA}&branch=stable"]
 
 
+STABLE_RULES = [
+  {"type": "pull_request", "parameters": {}},
+  {"type": "required_status_checks", "parameters": {"required_status_checks": [
+    {"context": name, "integration_id": 15368}
+    for name in ("backend", "frontend-unit", "privacy", "upgrade-path")
+  ]}},
+]
+REQUIRED_PASSED = [
+  {"name": name, "conclusion": "success"}
+  for name in ("backend", "frontend-unit", "privacy", "upgrade-path")
+]
+
+
+def _queue_api(monkeypatch, runs: list[dict], jobs: dict[int, list[dict]], rules=STABLE_RULES) -> list[str]:
+  """Answer the rules, runs and jobs requests of the tested step; return the paths asked."""
+  paths = []
+
+  def gh_api(path, *args):
+    paths.append(path)
+    if path == "repos/o/r/rules/branches/stable":
+      return json.dumps([rules])
+    if path.startswith("repos/o/r/actions/workflows/test.yml/runs?"):
+      return json.dumps({"workflow_runs": runs})
+    run_id = int(path.split("/runs/", 1)[1].split("/", 1)[0])
+    return json.dumps([{"jobs": jobs[run_id]}])
+
+  monkeypatch.setattr(release, "gh_api", gh_api)
+  return paths
+
+
+def _queue_run(
+  run_id: int, sha: str = SHA, event: str = "merge_group",
+  branch: str = "gh-readonly-queue/stable/pr-1-" + "0" * 40, **fields,
+) -> dict:
+  return {
+    "id": run_id, "event": event, "head_sha": sha, "head_branch": branch,
+    "status": "completed", "conclusion": "success", **fields,
+  }
+
+
+@pytest.mark.parametrize("e2e", [None, "failure"])
+def test_a_merge_whose_required_checks_passed_is_published_while_e2e_runs_or_after_it_failed(monkeypatch, e2e):
+  # The queue merges once the required checks pass; its browser shards keep
+  # running and may fail without holding the merge back.
+  unfinished = _queue_run(7, status="in_progress" if e2e is None else "completed", conclusion=e2e)
+  shards = [{"name": f"e2e ({shard})", "conclusion": e2e} for shard in (1, 2, 3)]
+  paths = _queue_api(monkeypatch, [unfinished], {7: REQUIRED_PASSED + shards})
+  release.require_queue_tested("o/r", SHA)
+  assert f"repos/o/r/actions/workflows/test.yml/runs?head_sha={SHA}&event=merge_group" in paths
+
+
+@pytest.mark.parametrize("required, refusal", [
+  ([job for job in REQUIRED_PASSED if job["name"] != "upgrade-path"], "passed upgrade-path"),
+  ([*REQUIRED_PASSED[:3], {"name": "upgrade-path", "conclusion": "failure"}], "passed upgrade-path"),
+  ([{**job, "conclusion": "skipped"} for job in REQUIRED_PASSED], "passed backend, frontend-unit, privacy, upgrade-path"),
+])
+def test_a_commit_with_a_required_check_missing_or_failed_is_not_published(monkeypatch, required, refusal):
+  _queue_api(monkeypatch, [_queue_run(7)], {7: required})
+  with pytest.raises(release.Refused, match=f"Nothing was published: no merge queue test run of {SHA} {refusal}"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_a_commit_the_merge_queue_never_tested_is_not_published(monkeypatch):
+  _queue_api(monkeypatch, [], {})
+  with pytest.raises(release.Refused, match="Stable must merge through its merge queue"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_pull_request_runs_and_runs_of_other_commits_do_not_count(monkeypatch):
+  # A green pull request tested its head on an older base, not the merge
+  # commit stable received; a queue run of another commit tested another tree.
+  runs = [_queue_run(1, event="pull_request"), _queue_run(2, sha=OTHER)]
+  _queue_api(monkeypatch, runs, {1: REQUIRED_PASSED, 2: REQUIRED_PASSED})
+  with pytest.raises(release.Refused, match="passed backend, frontend-unit, privacy, upgrade-path"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_a_commit_only_mains_merge_queue_tested_does_not_count(monkeypatch):
+  # Main's queue tested the commit as merged into main; stable's tip is a merge
+  # commit its own queue made, so only that queue's run proves it.
+  runs = [_queue_run(1, branch="gh-readonly-queue/main/pr-1-" + "0" * 40)]
+  _queue_api(monkeypatch, runs, {1: REQUIRED_PASSED})
+  with pytest.raises(release.Refused, match="passed backend, frontend-unit, privacy, upgrade-path"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_required_checks_may_pass_across_queue_runs_of_the_same_commit(monkeypatch):
+  _queue_api(monkeypatch, [_queue_run(1), _queue_run(2)], {1: REQUIRED_PASSED[:2], 2: REQUIRED_PASSED[2:]})
+  release.require_queue_tested("o/r", SHA)
+
+
+def test_without_required_checks_on_stable_nothing_proves_a_tested_merge(monkeypatch):
+  # Rules that require no check would let any merge through; publish nothing.
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=STABLE_RULES[:1])
+  with pytest.raises(release.Refused, match="stable requires no checks"):
+    release.require_queue_tested("o/r", SHA)
+
+
+@pytest.mark.parametrize("integration_id", [None, 15368])
+def test_a_required_check_from_github_actions_or_any_source_is_met_by_the_queue_job(monkeypatch, integration_id):
+  checks = [{"context": name, "integration_id": integration_id} for name in ("backend", "frontend-unit", "privacy", "upgrade-path")]
+  rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": checks}}]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  release.require_queue_tested("o/r", SHA)
+
+
+def test_a_required_check_another_app_must_report_is_not_met_by_a_job_of_the_same_name(monkeypatch):
+  # The rule names the app as part of the requirement; a GitHub Actions job
+  # called "privacy" is not the check another app was asked to report.
+  rules = [dict(STABLE_RULES[1], parameters={"required_status_checks": [
+    dict(check, integration_id=99999) if check["context"] == "privacy" else check
+    for check in STABLE_RULES[1]["parameters"]["required_status_checks"]
+  ]})]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  with pytest.raises(release.Refused, match="requires privacy from an app other than GitHub Actions"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_the_required_checks_are_the_ones_stables_rules_name(monkeypatch):
+  rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  with pytest.raises(release.Refused, match="passed lint"):
+    release.require_queue_tested("o/r", SHA)
+
+
 def _published(tag: str, record: dict) -> dict:
   asset = {"name": "release.json", "state": "uploaded", "url": f"assets/{tag}"}
   return {"tag_name": tag, "draft": False, "assets": [asset], "attached": record}
@@ -458,3 +658,35 @@ def test_a_proof_of_another_commit_is_refused(monkeypatch):
   monkeypatch.setattr(release, "download_proof", lambda repo, run_id: {"commit": OTHER, "digest": DIGEST})
   with pytest.raises(release.Refused, match=f"is for {OTHER}"):
     release.proven_digest("o/r", 7, SHA)
+
+
+@pytest.mark.parametrize("tag, followable", [
+  ("v1.0.0", True),
+  ("v2", True),
+  ("v1.2.3-rc1", True),
+  ("v1.2.3_hotfix", False),  # a valid Git and container tag that followers cannot read
+  ("v1.2.3+build", False),
+  ("v", False),
+  ("vNext", False),
+  ("1.2.3", False),
+])
+def test_the_workflow_publishes_only_versions_that_followers_can_read(tag, followable):
+  # Producer to consumer: the release file the workflow writes for a tag the
+  # gate lets through must be one the instance reader accepts, and a tag the
+  # reader rejects must never get that far.
+  if followable:
+    release.require_version_tag(tag)
+    record = json.dumps(release.release_record(tag, SHA, DIGEST)).encode()
+    assert platform_channel._parse_release_file(record) == platform_channel.FinishedRelease(tag, SHA, DIGEST)
+  else:
+    with pytest.raises(release.Refused):
+      release.require_version_tag(tag)
+    record = json.dumps(release.release_record(tag, SHA, DIGEST)).encode()
+    assert platform_channel._parse_release_file(record) is None
+
+
+def test_the_gate_refuses_a_tag_followers_cannot_read_before_asking_github(monkeypatch):
+  monkeypatch.setattr(release, "require_on_stable", lambda *args: pytest.fail("looked past the tag name"))
+
+  with pytest.raises(release.Refused, match="not a version Stable instances can follow"):
+    release.gate("o/r", "v1.2.3_hotfix", SHA)

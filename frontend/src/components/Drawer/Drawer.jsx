@@ -1,10 +1,12 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
+  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -22,6 +24,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
+import ListRow from '../ui/ListRow.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
@@ -53,7 +56,16 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
+  recentAt,
 } from './drawerInformationArchitecture.js'
+import {
+  recentsDateGroupContaining,
+  setRecentsGroupCollapsed,
+  useCollapsedRecentsGroups,
+  useGroupRecentsByDate,
+  useLocalDayStart,
+  withRecentsDateHeadings,
+} from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
@@ -62,6 +74,7 @@ import {
   drawerListMinHeight,
   drawerRowSpacerHeights,
   drawerRowWindow,
+  onDrawerRowHeightChange,
   drawerRowWindowForIndex,
   drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
@@ -185,6 +198,7 @@ export default function Drawer({
   // clear, then calls the matching row for menu/reorder work.
   drawerRowGesturesRef,
 }) {
+  const appsHostRef = useMemo(() => ({ current: appsHost }), [appsHost])
   const streamingSet = streamingChatIds || EMPTY_SET
   const ownerInputSet = ownerInputChatIds || EMPTY_SET
   const keyWaitingSet = keyWaitingAppIds || EMPTY_SET
@@ -235,7 +249,37 @@ export default function Drawer({
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
-  const listItems = showingArchived ? archivedItems : allRecents
+  // Recents may be grouped by date (a Settings choice, on by default). The
+  // headings are list entries of one row height, so windowing stays exact; a
+  // collapsed group's rows are left out of the list, not hidden in place.
+  // The local day is an input too, so the groups roll over at midnight even
+  // when no chat changes and the list keeps the same array.
+  const groupRecentsByDate = useGroupRecentsByDate()
+  const collapsedRecentsGroups = useCollapsedRecentsGroups()
+  const localDay = useLocalDayStart()
+  const groupedRecents = useMemo(() => (
+    groupRecentsByDate
+      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
+      : allRecents
+  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+
+  // Arriving at a chat opens its date group if that group was collapsed, so the
+  // active row is never hidden. It runs once per chat and group: collapsing the
+  // group again afterwards is the owner's choice and is kept.
+  const openedActiveGroupRef = useRef(null)
+  useEffect(() => {
+    if (!groupRecentsByDate || activeChatId == null) return
+    const chatId = String(activeChatId)
+    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
+      kind === 'chat' && String(item.id) === chatId
+    ), localDay)
+    if (!group) return
+    const arrival = `${chatId}:${group}`
+    if (openedActiveGroupRef.current === arrival) return
+    openedActiveGroupRef.current = arrival
+    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
+  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+  const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -320,6 +364,14 @@ export default function Drawer({
       sameDrawerRowWindow(current, next) ? current : next
     ))
   }, [listItems.length])
+
+  // A change of pointer type changes the row height: re-measure so the window
+  // and spacers follow it at once.
+  const [, setRowHeightTick] = useState(0)
+  useEffect(() => onDrawerRowHeightChange(() => {
+    setRowHeightTick(tick => tick + 1)
+    measureListWindow()
+  }), [measureListWindow])
 
   // Measure once before an opened drawer paints, then update the small row
   // window at most once per animation frame while it scrolls. The scroll path
@@ -1114,7 +1166,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label">
+                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1241,7 +1293,26 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => (
+                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
+                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
+                      <button
+                        type="button"
+                        className="drawer__date-toggle"
+                        aria-expanded={!item.collapsed}
+                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
+                      >
+                        <span className="drawer__date-toggle-text">
+                          {item.label}
+                          <ChevronDown
+                            className="drawer__date-chevron"
+                            width={14}
+                            height={14}
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </button>
+                    </h3>
+                  ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}
@@ -1336,6 +1407,9 @@ export default function Drawer({
         </div>
       </nav>
       {appsActive && appsHost && createPortal((
+        // Portaled from the drawer, so the Apps pane's own host is provided
+        // here rather than inherited from the workspace tree.
+        <PaneHostProvider hostRef={appsHostRef}>
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1363,6 +1437,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
         menu={openMenu}
@@ -1473,7 +1548,7 @@ const DrawerRow = memo(function DrawerRow({
   const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
-  const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
+  const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
   const waiting = kind === 'chat' && item.handoff?.kind === 'automatic'
   const recovery = kind === 'chat' && item.handoff?.kind === 'recovery'
   const onHold = kind === 'chat' && item.handoff?.kind === 'on_hold'
@@ -1804,11 +1879,27 @@ const DrawerRow = memo(function DrawerRow({
 
   return (
     <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
-      <button
+      <ListRow
         ref={itemButtonRef}
-        type="button"
-        className={`drawer__item ${active ? 'drawer__item--active' : ''}`}
-        aria-current={active ? 'page' : undefined}
+        active={active}
+        label={label}
+        labelClassName={badgeLabel ? 'drawer__item-text--unread' : ''}
+        leading={kind === 'app' && (
+          <AppIcon item={item} label={label} className="drawer__app-icon" />
+        )}
+        trailing={badgeLabel && (
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+            {badgeLabel}
+          </span>
+        )}
+        // The status column trails the title at a fixed width, so every title
+        // starts at the same edge and markers line up in one column.
+        // aria-label on the marker exposes the state.
+        status={(
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        )}
         // One shared controller resolves a held row only after intent is clear:
         // staying still opens actions, vertical movement reorders a pin, and
         // outward movement places it in the workspace.
@@ -1832,25 +1923,7 @@ const DrawerRow = memo(function DrawerRow({
           suppressRowClickRef.current = false
           openMenuFromKey(event)
         }}
-      >
-        {kind === 'app' && (
-          <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
-        {badgeLabel && (
-          // The app's own unread count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={`${badgeLabel} unread`}>
-            {badgeLabel}
-          </span>
-        )}
-        {/* Status marker trails the title in a fixed-width slot, so every
-            title starts at the same edge and markers line up in one column.
-            aria-label on the marker exposes the state. */}
-        <span className="drawer__status-slot">
-          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
-        </span>
-      </button>
+      />
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
         // invalid). Opens the chat's owning project.

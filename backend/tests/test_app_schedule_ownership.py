@@ -363,6 +363,38 @@ def test_pause_preserves_the_wall_time_and_does_not_block_manual_runs(
   assert spool.read_text().startswith(unrelated)
 
 
+def test_a_paused_daily_schedule_is_not_active_and_resuming_starts_a_new_interval(
+  client, auth, scheduled_app, tmp_path, monkeypatch,
+):
+  """Resuming never catches up a daily run whose time fell inside the pause."""
+  from datetime import datetime, timezone
+
+  from app import cron_activation, install
+
+  app = scheduled_app
+  source = Path(app.source_dir)
+  _fake_crontab(tmp_path, monkeypatch)
+  monkeypatch.setenv("MOBIUS_APP_BASE", str(source.parent))
+  install._sync_manifest_cron(
+    app, {"schedule": {"default": "0 6 * * *", "job": "fetch.sh"}},
+    False, True, [], "Europe/London",
+  )
+  state = app_cron.schedule_state_dir(app.id)
+
+  def active_since():
+    return cron_activation.activation(state, "fetch.sh", "Europe/London", "0 6 * * *")
+
+  assert active_since() is not None
+  url = f"/api/apps/{app.id}/schedule"
+
+  assert client.post(url, headers=auth, json={"paused": True}).status_code == 200
+  assert active_since() is None
+
+  before_resume = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+  assert client.post(url, headers=auth, json={"paused": False}).status_code == 200
+  assert active_since() >= before_resume
+
+
 def test_pausing_an_unrecorded_manifest_default_keeps_it_a_manifest_default(
   client, auth, db, scheduled_app, tmp_path, monkeypatch,
 ):

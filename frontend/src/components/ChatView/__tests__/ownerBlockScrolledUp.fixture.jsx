@@ -1,15 +1,14 @@
 // The real App over an in-page fake backend, opened on a long chat whose
 // latest turn is still writing its reply. The page drives the turn through
 // `window.turn`: more text, the chat's open requests changing on the stream,
-// the turn's end (`done`), or the stream dropping so the view reconnects and
-// reads the chat again. `?carried=1` opens the chat with one request already
+// and the turn's end, in the server's recorded order (ownerFakeServer.js).
+// `?carried=1` opens the chat with one request already
 // open from an earlier reply, which the owner's message that started the
 // running turn folded aside. `window.blockFrames` records, every frame, where
 // each block of open requests (live, answered record, folded line) is drawn.
 // All content is invented.
-const json = (value, status = 200) => new Response(JSON.stringify(value), {
-  status, headers: { 'Content-Type': 'application/json' },
-})
+import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
+
 const params = new URLSearchParams(location.search)
 const carried = params.get('carried') === '1'
 const CHAT = 'long'
@@ -40,13 +39,15 @@ const publish = { asking_run_id: 'a-run', id: 'r-publish', key: 'publish', kind:
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
 let open = carried ? [tone] : []
 let pendingOpen = null
-let blockRunId = carried ? 'a11' : null
+// The server's block site: the latest finished reply.
+let blockRunId = 'a11'
 let requestsVersion = carried ? 1 : 0
-const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false, block_run_id: blockRunId, requests_version: requestsVersion })
+const projection = () => ({ requests: open, hidden: false, block_run_id: blockRunId, requests_version: requestsVersion })
 // `?idle=1`: the chat opens at rest, and the owner's answer on the block
 // (`?carried=1`) starts the turn; otherwise it opens with the turn that the
 // owner's message started already running.
 const idle = params.get('idle') === '1'
+if (idle) chats[0].agent_settings_json = { model: 'test-model' }
 if (!idle) messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 120000, content: 'Now write the summary section.' })
 let running = !idle
 chats[0].running = running
@@ -64,61 +65,62 @@ const runtime = () => {
 }
 
 const nativeFetch = window.fetch.bind(window)
-const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
+const system = systemStream()
 let live = null
 const send = event => live?.enqueue(encode({ assistant_message_id: 'a-run', ...event }))
-const runningStream = () => new Response(new ReadableStream({ start(controller) {
+const runningStream = () => eventStream(controller => {
   live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [{ type: 'text', content: reply, text_item_id: 't1' }], assistant_message_id: 'a-run' }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
-} }), { headers: { 'Content-Type': 'text/event-stream' } })
+})
 
 // The turn, as the page drives it.
 window.turn = {
   text(content) { reply += content; send({ type: 'text', content, text_item_id: 't1' }) },
-  // The agent records a request (or the list otherwise changes): the server
-  // list changes and the stream says so.
-  ask(which = 'publish', { event = true } = {}) {
+  // The agent records a request: it is not shown, so nothing is published
+  // until the turn ends.
+  ask(which = 'publish') {
     const request = which === 'tone' ? tone : publish
     if (!(pendingOpen || open).some(entry => entry.id === request.id)) pendingOpen = [...(pendingOpen || open), request]
-    if (event) changed()
   },
-  // The run ends: its reply is saved, then the stream says done (and closes).
-  // `gap`: how long after the requests event the run's reply is saved and
-  // done follows, as the server shows the requests before it finalizes.
-  async end({ requestsEvent = 'none', gap = 0 } = {}) {
-    if (requestsEvent === 'before') changed()
-    if (gap) await new Promise(resolve => setTimeout(resolve, gap))
-    messages.push({ role: 'assistant', id: 'a-run', ts: now - 110000, run_ended_ts: Date.now(), blocks: [{ type: 'text', content: reply }] })
-    if (pendingOpen) { open = pendingOpen; pendingOpen = null; blockRunId = 'a-run'; requestsVersion += 1; changed() }
-    running = false
-    chats[0].running = false
-    chats[0].updated_at = new Date().toISOString()
+  // The run ends, in the server's order; the stream's last text comes first.
+  end() {
+    const endedAt = Date.now()
     send({ type: 'text_final', content: reply, text_item_id: 't1' })
-    send({ type: 'done', run_ended_ts: Date.now() })
-    if (requestsEvent === 'after') changed()
-    live?.close()
+    const stream = live
     live = null
-  },
-  // The run ends while the stream is down: the stream closes without done,
-  // and the view reconnects (204, nothing running) and reads the chat again.
-  endUnseen() {
-    messages.push({ role: 'assistant', id: 'a-run', ts: now - 110000, run_ended_ts: Date.now(), blocks: [{ type: 'text', content: reply }] })
-    if (pendingOpen) { open = pendingOpen; pendingOpen = null; blockRunId = 'a-run'; requestsVersion += 1; changed() }
-    running = false
-    chats[0].running = false
-    chats[0].updated_at = new Date().toISOString()
-    live?.close()
-    live = null
+    return replayTurnEnd({
+      chatId: CHAT, runId: 'a-run', endedAt, shows: !!pendingOpen,
+      show() { open = pendingOpen; pendingOpen = null; requestsVersion += 1 },
+      finish() {
+        messages.push({ role: 'assistant', id: 'a-run', ts: now - 110000, run_ended_ts: endedAt, blocks: [{ type: 'text', content: reply }] })
+        blockRunId = 'a-run'
+        requestsVersion += 1
+        running = false
+        chats[0].running = false
+        chats[0].updated_at = new Date().toISOString()
+      },
+      projection,
+      chat: event => stream?.enqueue(encode({ assistant_message_id: 'a-run', ...event })),
+      system: system.send,
+      closeStream: () => stream?.close(),
+    })
   },
 }
 
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
-  const path = parsed.pathname
   // Every response takes a little time, as it does over a real network.
-  await new Promise(resolve => setTimeout(resolve, 20))
+  return respond(() => serve(parsed.pathname, options))
+}
+
+async function serve(path, options) {
+  if (path === `/api/chats/${CHAT}/messages` && options.method === 'POST') {
+    running = true
+    chats[0].running = true
+    return json({}, 202)
+  }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)
@@ -142,28 +144,15 @@ window.fetch = async (input, options = {}) => {
     running = true
     chats[0].running = true
     chats[0].updated_at = new Date().toISOString()
+    await replayAnswerCommit({ chatId: CHAT, runId: 'a-run', projection, system: system.send })
     return json({ status: 'started', answer_turn: 'new', message: row, requests: open, block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
-  if (path === '/api/events/system') {
-    return new Response(new ReadableStream({ start(controller) {
-      controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
-    } }), { headers: { 'Content-Type': 'text/event-stream' } })
-  }
+  if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat })))
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
   if (path === `/api/chats/${CHAT}/stream`) return running ? runningStream() : new Response(null, { status: 204 })
-  if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
-  if (/\/compact-progress$/.test(path)) return json({ progress: null })
-  if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
-  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
-  if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
-  if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
-  if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
-  if (path === '/api/owner/walkthrough') return json({ completed: true })
-  if (path === '/api/auth/providers/status') return json({ providers: [] })
-  if (path === '/api/models') return json({ providers: [], models: [] })
-  return json({})
+  return shellRead(path) || json({})
 }
 
 localStorage.setItem('token', 'fixture-token')

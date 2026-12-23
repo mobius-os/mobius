@@ -1,6 +1,7 @@
-import { useRef, useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
-import ChatPanePortal from './ChatPanePortal.jsx'
+import PanePortal from '../ui/PanePortal.jsx'
+import { usePaneViewerTurn } from '../ui/PaneHost.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { apiUrl, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
@@ -32,7 +33,6 @@ function classifyFile(name) {
  *  same cards without it: files already sent, kept at the size they
  *  took while attached. */
 export default function FileChips({ files, onRemove, chatId, disabled = false, readOnly = false }) {
-  const trayRef = useRef(null)
   const [tokenState, setTokenState] = useState({
     chatId: null,
     param: '',
@@ -41,6 +41,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
   // Index into the attached-image gallery currently shown full-screen.
   const [lightboxIndex, setLightboxIndex] = useState(null)
   const historyDismiss = useHistoryDismiss(() => setLightboxIndex(null))
+  const claimViewer = usePaneViewerTurn()
   const hasRestoredImage = files?.some(file => (
     file.mime_type?.startsWith('image/') && !file.objectUrl
   ))
@@ -99,7 +100,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
     : null
 
   return (
-    <div ref={trayRef} className="chat__attach-tray">
+    <div className="chat__attach-tray">
       {cards.map(({ chip, isImage, previewSrc, previewFailed, galleryIndex }) => {
         const cls = classifyFile(chip.name || '')
         const errorMark = chip.status === 'error' ? ' chat__attach-card--error' : ''
@@ -124,6 +125,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
                 // restores this button/text-entry context when it closes.
                 onPointerDown={(e) => e.preventDefault()}
                 onClick={() => {
+                  claimViewer()
                   historyDismiss.open()
                   setLightboxIndex(galleryIndex)
                 }}
@@ -169,7 +171,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
           </div>
         )
       })}
-      {openIndex !== null && <ChatPanePortal anchorRef={trayRef}>
+      {openIndex !== null && <PanePortal>
         <ImageLightbox
           src={gallery[openIndex].src}
           alt={gallery[openIndex].alt}
@@ -178,7 +180,7 @@ export default function FileChips({ files, onRemove, chatId, disabled = false, r
           onNavigate={setLightboxIndex}
           onClose={historyDismiss.close}
         />
-      </ChatPanePortal>}
+      </PanePortal>}
     </div>
   )
 }

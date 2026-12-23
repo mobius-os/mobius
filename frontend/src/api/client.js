@@ -7,6 +7,7 @@ import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
+import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
 import { clearOwnerDraftStorage } from '../lib/ownerDraftStorage.js'
 import { clearReadingPositions } from '../components/ChatView/scroll/readingPositions.js'
 import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft.js'
@@ -294,8 +295,10 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   // harmless shell preferences, they must not survive logout/token expiry and
   // appear in a later owner's session on the same browser.
   clearOwnerDraftStorage()
-  // Where each app was (a search query, an open item) is owner app data too.
+  // Where each app was (a search query, an open item) is owner app data too,
+  // and so are the files and chats each project had open.
   clearAppNavLocations()
+  clearProjectOpenTabs()
   // Media token cache is per-owner (tokens carry the owner's epoch). Clear
   // on logout so a new session doesn't inherit stale media tokens.
   try {
@@ -593,6 +596,9 @@ export async function apiFetch(requestPath, options = {}) {
   // confirmed and cleared against THAT credential, not whatever is stored by the
   // time the response lands.
   const ownerTokenAtSend = ephemeralAuthEnabled ? null : getToken()
+  // Likewise the scoped session: a refusal of a pass this document has since
+  // replaced (a renewed project pass) says nothing about the current one.
+  const ephemeralGenerationAtSend = ephemeralSessionGeneration
 
   // Opt-in timeout: callers that must not hang forever (e.g. the background
   // reconcile poll and message fetches — see ChatView) pass `timeoutMs`.
@@ -645,8 +651,13 @@ export async function apiFetch(requestPath, options = {}) {
     removeCallerAbort?.()
   }
 
-  if (res.status === 401 && sentCredential && !setupSession.isInProgress()) {
+  // The setup wizard's grace covers only the owner's own sign-in: a scoped
+  // session's refusal always ends it, even in a tab that once ran setup.
+  if (res.status === 401 && sentCredential && (ephemeralAuthEnabled || !setupSession.isInProgress())) {
     if (ephemeralAuthEnabled) {
+      // Handed back like any other error status: it neither ends the live
+      // session nor is replayed with it.
+      if (ephemeralGenerationAtSend !== ephemeralSessionGeneration) return res
       clearEphemeralAuthSession()
       window.dispatchEvent(new CustomEvent('mobius:ephemeral-auth-expired'))
       window.dispatchEvent(new CustomEvent('mobius:chat-embed-auth-expired'))
@@ -1007,6 +1018,18 @@ export const api = {
         apiFetch('/auth/shell-install-pass/revoke', { method: 'POST', signal, timeoutMs })
       ),
     },
+    // One-use sign-in the desktop app carries into a locally hosted
+    // workspace's fresh window. The native window can't copy a cookie into the
+    // webview the way iOS can, so the opaque pass travels in the body. The
+    // caller owns the deadline: its signal also bounds the body read, which
+    // apiFetch's own timeoutMs would not.
+    desktopSignIn: {
+      redeem: (pass, { signal } = {}) => apiFetch('/auth/desktop-sign-in/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ pass }),
+        signal,
+      }),
+    },
     setup: {
       status: () => apiFetch('/auth/setup/status'),
       create: (payload) => apiFetch('/auth/setup', {
@@ -1103,10 +1126,11 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-    // Restart now on one restart request, at the revision shown.
-    ownerRestart: (chatId, requestId, revision) => apiFetch(
+    // Restart now on one restart request, at the revision shown; while the
+    // block is pinned, at the reply it is pinned at (`answerSiteRunId`).
+    ownerRestart: (chatId, requestId, revision, { answerSiteRunId } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
-      { method: 'POST', body: JSON.stringify({ revision }) },
+      { method: 'POST', body: JSON.stringify({ revision, ...(answerSiteRunId ? { answer_site_run_id: answerSiteRunId } : {}) }) },
     ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
@@ -1341,9 +1365,9 @@ export const api = {
       `/apps/${encodeURIComponent(appId)}/source/file?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
-    moveSourcePath: (appId, { from_path, to_path }) => apiFetch(
+    moveSourcePath: (appId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/apps/${encodeURIComponent(appId)}/source/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     applySource: payload => apiFetch('/apps/apply', {
       method: 'POST', body: JSON.stringify(payload),
@@ -1457,6 +1481,17 @@ export const api = {
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
+    // A member's own pass (routes/project_member_access). The shared page
+    // waits for a renewal before it opens, so an unanswered one gives up:
+    // the deadline covers reading the new pass too, not only the headers.
+    renewMemberAccess: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/renew`,
+      { method: 'POST', signal: AbortSignal.timeout(10_000) },
+    ),
+    leaveProject: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/leave`,
+      { method: 'POST', timeoutMs: 15_000 },
+    ),
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
@@ -1542,8 +1577,8 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ shared }) },
     ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
-    // Every agent on the project and the notes between them: the owner and
-    // every member see the same.
+    // Every agent on the project and the notes between them; another
+    // person's unshared chat appears only as theirs.
     agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
@@ -1674,9 +1709,13 @@ export const api = {
     // Rename or move a file/dir within the project tree. The backend confines
     // both paths, rejects symlink escape / dst-exists / into-descendant, and
     // maps an os.replace failure to a 4xx rather than a 500 (see the build spec).
-    move: (projectId, { from_path, to_path }) => apiFetch(
+    // create_parents: false refuses a missing destination folder
+    // (409 parent_folder_missing, naming the item as `source`) instead of
+    // creating it; a confirmed retry sends that back as expect_source, so only
+    // the same item moves (409 source_changed otherwise).
+    move: (projectId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     // ── Artifacts (buildable outputs: website / latex) ───────────────────────
     artifacts: (projectId, { signal } = {}) => apiFetch(
@@ -1705,9 +1744,7 @@ export const api = {
     // sandboxed srcDoc). The owner token is NEVER placed in a URL a sandboxed
     // artifact could read from window.location.
     // `no-cache` revalidates every read: a rebuild rewrites the same output
-    // path, and the response carries no Cache-Control, so the browser's
-    // heuristic cache otherwise keeps showing the previous build after reload.
-    // An unchanged file still costs only a 304.
+    // path (the server also sends `private, no-cache`).
     artifactOutput: (projectId, artifactId, path, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/output/${path.split('/').map(encodeURIComponent).join('/')}`,
       { signal, cache: 'no-cache' },
@@ -1796,9 +1833,6 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
     emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
-    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
-      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
-    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1887,6 +1921,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
+    // Settings → Customization (backend theme_custom.py): accent and corners
+    // over any theme. `previewCustomization` saves nothing.
+    customization: () => apiFetch('/theme/customization'),
+    previewCustomization: (values) => apiFetch('/theme/customization/preview', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    }),
+    saveCustomization: (values) => apiFetch('/theme/customization', {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    }),
+    resetCustomization: () => apiFetch('/theme/customization', { method: 'DELETE' }),
   },
   notify: {
     send: (payload) => apiFetch('/notify', {
@@ -2053,6 +2099,25 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
+    // The release channel, the running version and its local changes.
+    version: () => apiFetch('/platform/version'),
+    versionDiff: ({ head, comparison, tree }) => apiFetch(
+      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
+    ),
+    chooseChannel: (channel) => apiFetch('/platform/channel', {
+      method: 'PUT',
+      body: JSON.stringify({ channel }),
+    }),
+    // Save the local changes summarised as head/comparison/tree, then run the
+    // official version they were made on; and the saved sets that keeps.
+    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
+      method: 'POST',
+      body: JSON.stringify({ head, comparison, tree }),
+    }),
+    savedChanges: () => apiFetch('/platform/version/saved'),
+    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
+    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
+    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

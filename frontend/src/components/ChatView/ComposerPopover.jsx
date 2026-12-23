@@ -35,7 +35,7 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Code,
@@ -46,8 +46,7 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
-import ChatSettingsPanel from './ChatSettingsPanel.jsx'
-import { providerSetupHandlers } from './ModelPickerRow.jsx'
+import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
@@ -74,8 +73,13 @@ import { formatUsageMenuText } from './chatUsageFormat.js'
 import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
 
+// The picker is not part of the chat's first paint; opening the Brain menu
+// is the first point at which its model catalogue and controls are needed.
+const ChatSettingsPanel = lazy(() => import('./ChatSettingsPanel.jsx'))
+
 export default function ComposerPopover({
   chatInfo,
+  showPicker = true,
   chatId,
   chatReady = true,
   onAttachClick,
@@ -90,6 +94,7 @@ export default function ComposerPopover({
   // flag with a `messages.some(m => m.role === 'assistant')`
   // check and passes the result down.
   hasAssistantTurns,
+  canHandoff,
   autoResumeEnabled,
   autoResumeSaving,
   autoResumeError,
@@ -130,10 +135,17 @@ export default function ComposerPopover({
   // AFTER React commits — on iOS Safari the focus state can shift
   // between the click handler and the post-commit effect, leaving
   // the ref stale. Sync capture in onClick is reliable.
-  const { open, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
+  const { open, selectingModel, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
     modelSelectionRequest,
     composerInputRef,
   )
+  // After a reply, changing providers requires a handoff, not just a settings save.
+  let recoveryScope = null
+  if (selectingModel && (embedded || !showPicker)) {
+    const currentOnly = !showPicker || chatInfo?.provider_switch_locked
+      || (hasAssistantTurns && !canHandoff)
+    recoveryScope = currentOnly ? 'current' : 'all'
+  }
   // Each context row is offered by the chat's owner (ChatView), which leaves
   // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
@@ -343,7 +355,7 @@ export default function ComposerPopover({
       setIconDropQueue([])
       acknowledgeUnseenAppUpdates(appTouches)
     }
-    setOpen(current => !current)
+    setOpen(!open)
     if (!wasFocused && el) {
       requestAnimationFrame(() => {
         if (document.activeElement === el) el.blur()
@@ -460,29 +472,37 @@ export default function ComposerPopover({
               onOpenArtifact={handleOpenArtifactItem}
             />
           )}
-          {chatReady && chatInfo && chatId && (
+          {chatReady && chatInfo && chatId && (showPicker || selectingModel) && (
             <div className="composer-popover__section composer-popover__section--picker">
-              <ChatSettingsPanel
-                chatId={chatId}
-                chat={chatInfo}
-                provider={chatInfo.provider}
-                effective={resolvedChatSettings(chatInfo)}
-                hasAssistantTurns={hasAssistantTurns}
-                autoResumeEnabled={autoResumeEnabled}
-                autoResumeSaving={autoResumeSaving}
-                autoResumeError={autoResumeError}
-                onAutoResumeChange={onAutoResumeChange}
-                onChange={onChangeChatInfo}
-                {...providerSetupHandlers({
-                  embedded,
-                  onOpenProviderSettings,
-                  onOpenApp: onOpenAppArtifact,
-                  close: () => setOpen(false),
-                })}
-                providerSwitchState={providerSwitchState}
-                settingsSaveTailRef={settingsSaveTailRef}
-                providerUsage={providerUsage}
-              />
+              <Suspense fallback={
+                <div className="composer-popover__row" role="status">Loading chat settings…</div>
+              }>
+                <ChatSettingsPanel
+                  chatId={chatId}
+                  chat={chatInfo}
+                  provider={chatInfo.provider}
+                  effective={resolvedChatSettings(chatInfo)}
+                  hasAssistantTurns={hasAssistantTurns}
+                  autoResumeEnabled={autoResumeEnabled}
+                  autoResumeSaving={autoResumeSaving}
+                  autoResumeError={autoResumeError}
+                  onAutoResumeChange={onAutoResumeChange}
+                  recoveryScope={recoveryScope}
+                  onChange={recoveryScope ? change => {
+                    onChangeChatInfo(change)
+                    if (change.effective?.model) setOpen(false)
+                  } : onChangeChatInfo}
+                  {...providerSetupHandlers({
+                    embedded,
+                    onOpenProviderSettings,
+                    onOpenApp: onOpenAppArtifact,
+                    close: () => setOpen(false),
+                  })}
+                  providerSwitchState={providerSwitchState}
+                  settingsSaveTailRef={settingsSaveTailRef}
+                  providerUsage={providerUsage}
+                />
+              </Suspense>
             </div>
           )}
           {!embedded && onOpenChanges && (
@@ -542,7 +562,7 @@ export default function ComposerPopover({
                 <span className="composer-popover__row-main">
                   <span className="composer-popover__row-title">Chat summary</span>
                   <span className="composer-popover__row-sub">
-                    Name, summary, full digest
+                    Name, summary, journal
                   </span>
                 </span>
               </button>

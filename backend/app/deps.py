@@ -107,6 +107,9 @@ class Principal:
   # checked against; None for any other caller and for a token that names no
   # nonce. The key vault matches app callers by it (routes/keys.py).
   app_install_id: str | None = None
+  # The acceptance (``app_consent.session_id``) an app token was admitted
+  # under, for a write that re-checks it on a locked row; None otherwise.
+  app_consent: str | None = None
   scope: str = "owner"
   chat_id: str | None = None
   run_id: str | None = None
@@ -857,6 +860,7 @@ def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Princ
     app_instance_id=payload.get("app_nonce") if app_id is not None else None,
     # Only a token bound to its installation's nonce names the installation.
     app_install_id=app.install_id if app is not None and payload.get("app_nonce") is not None else None,
+    app_consent=payload.get("consent") if app_id is not None else None,
     scope="app" if app_id is not None else "owner",
     # App tokens retain the initiating helper's restrictions, never its agent
     # identity. Consumers of chat_id/run_id must not mistake an app for it.
@@ -1041,6 +1045,19 @@ def is_owner_input_principal(principal: Principal) -> bool:
     or principal.run_id is not None
     or principal.delegation_id is not None
   )
+
+
+def is_owner_typed_principal(principal: Principal) -> bool:
+  """Whether a message this principal sends is the owner typing in their own session.
+
+  Narrower than ``is_owner_input_principal``: an embedded chat session and a
+  shared-browser guest are excluded too, so only the owner's own signed-in
+  shell qualifies. The chat writer stamps such messages
+  (``owner_typed_messages``); a guarded action may cite one as the owner's
+  approval.
+  """
+  return (principal.scope == "owner" and is_owner_input_principal(principal)
+          and not acts_for_guest(principal))
 
 
 def require_owner_input_principal(principal: Principal) -> None:
@@ -1823,6 +1840,18 @@ def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
   return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
 
 
+def stable_creator_can_be_paid(app: models.App, creator: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay a durable ``seller:`` creator.
+
+  The creator id names one account at one credits service, so a rename never
+  changes who the grant pays. ``"*/<app>"`` covers it as it covers a handle.
+  """
+  if app_consent.dormant(app):
+    return False
+  targets = spend_credits_targets(app)
+  return f"{creator}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
 def get_credits_spender(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
@@ -1915,7 +1944,7 @@ def get_credits_receipt_reader(
 def get_credits_price_reader(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
-) -> models.Owner:
+) -> models.Owner | models.App:
   """Owner JWT, or a consented Store app's credits-management/spending grant.
 
   A paying app reads the seller's published price to show the owner before it
@@ -1932,7 +1961,7 @@ def get_credits_price_reader(
   if app_consent.gated(app):
     _require_credits_app_consent(app)
   if app_manages_credits(app) or spend_credits_targets(app):
-    return owner
+    return app
   raise HTTPException(
     status_code=403,
     detail="This app needs permissions.spend_credits in its manifest to read credit prices.",

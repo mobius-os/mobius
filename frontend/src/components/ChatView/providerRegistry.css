@@ -1,0 +1,33 @@
+/* Provider marks rendered by providerRegistry.jsx. Kept with the registry,
+   not a picker stylesheet, so every surface that shows a mark (Settings, the
+   model sheets, the chat picker) has it without loading the picker first. */
+
+/* Möbius shows its own colour logo wherever provider marks appear, as Claude
+   shows its brand orange; only OpenAI's mark is monochrome by brand. */
+.csp__mobius-logo {
+  display: block;
+  width: 23px;
+  height: 23px;
+  background: url('/moebius.png') center / contain no-repeat;
+}
+/* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
+   the same size there instead of overflowing them. */
+.model-sheet__group-icon .csp__mobius-logo {
+  width: 15px;
+  height: 15px;
+}
+
+/* An app provider shows its app's icon at the Möbius logo's size, with the
+   app's initials on its colour until the artwork loads. */
+.csp__app-logo {
+  width: 23px;
+  height: 23px;
+  border-radius: 6px;
+  font-size: 9px;
+}
+.model-sheet__group-icon .csp__app-logo {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 7px;
+}

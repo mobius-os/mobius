@@ -62,6 +62,34 @@ test('account change clears only that provider reading before refetch', async ()
   assert.match(shellSource, /model_providers_changed[\s\S]*modelQueries\.providersChanged\(queryClient, ev\.provider\)/)
 })
 
+test('a changed model list refreshes a warm picker and Settings but keeps every allowance', async t => {
+  let picked = 'removed'
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(String(url), /\/api\/models$/)
+    return Response.json({ providers: { 'app-1': [{ id: picked }] }, defaults: { 'app-1': picked } })
+  })
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  // The picker was read once, so opening it again fetches nothing by itself.
+  const picker = new QueryObserver(client, modelQueries.registry.options())
+  t.after(picker.subscribe(() => {}))
+  await client.fetchQuery(modelQueries.registry.options())
+  client.setQueryData(settingsQueries.owner.key, { background_agents: {} })
+  const usageKeys = ['codex', 'claude'].map(settingsQueries.providerUsage.keyFor)
+  for (const key of usageKeys) client.setQueryData(key, { state: 'ready', windows: [{ used_percent: 80 }] })
+
+  picked = 'picked'
+  // The shell's call for an event that names no provider.
+  await modelQueries.providersChanged(client, undefined)
+  assert.equal(picker.getCurrentResult().data.defaults['app-1'], 'picked')
+  assert.deepEqual(picker.getCurrentResult().data.providers['app-1'], [{ id: 'picked' }])
+  assert.equal(client.getQueryState(settingsQueries.owner.key).isInvalidated, true)
+  for (const key of usageKeys) {
+    assert.equal(client.getQueryData(key).windows[0].used_percent, 80)
+    assert.equal(client.getQueryState(key).isInvalidated, false)
+  }
+})
+
 test('a connection turned back on reloads the settings its background rows come from', async () => {
   // Settings lists background rows only for selectable providers. A draft
   // built while a connection was off holds a placeholder for it; saving that
@@ -204,7 +232,11 @@ test('usage windows are labelled progress bars on the shared Settings meter', ()
   assert.match(usageView, /className="settings-meter__track"\s*role="progressbar"/)
   assert.match(usageView, /className="settings-meter__fill"/)
   assert.match(pageCss, /\.provider-usage__window \.settings-meter__track\s*\{\s*height:\s*8px;/)
-  assert.match(pageCss, /\.settings-meter--compact\s*\{\s*width:\s*92px;/)
+  // The figure shares the Background line, right-aligned to the bar's end; the bar sits under the text.
+  assert.match(pageCss, /\.settings-meter--compact\s*\{\s*display:\s*contents;/)
+  assert.match(pageCss, /\.settings-meter--compact \.settings-meter__label\s*\{[^}]*grid-column:\s*3;[^}]*grid-row:\s*2;[^}]*justify-self:\s*end;/)
+  assert.match(pageCss, /\.settings-meter--compact \.settings-meter__track\s*\{[^}]*grid-column:\s*2 \/ 4;/)
+  assert.match(pageCss, /\.settings-meter--danger\.settings-meter--compact \.settings-meter__value\s*\{\s*color:\s*var\(--danger-text, var\(--danger\)\);/)
 })
 
 test('Claude extra usage is a deliberate reversible account action', () => {

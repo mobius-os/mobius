@@ -116,6 +116,9 @@ function conflictContextItems(context) {
 	if (context && context.kind === CONFLICT_CONTEXT_BATCH_KIND && context.version === 1 && Array.isArray(context.items)) return context.items.flatMap((item) => conflictContextItems(item));
 	return context == null ? [] : [context];
 }
+function fitsConflictContext(encoded) {
+	return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES && new Blob([encoded]).size <= MAX_CONFLICT_CONTEXT_BYTES;
+}
 function combineConflictContexts(ops, next) {
 	if (next == null) return next;
 	const previous = ops.flatMap((op) => conflictContextItems(op.conflictContext));
@@ -126,7 +129,7 @@ function combineConflictContexts(ops, next) {
 		version: 1,
 		items
 	};
-	return JSON.stringify(combined).length <= MAX_CONFLICT_CONTEXT_BYTES ? combined : null;
+	return fitsConflictContext(JSON.stringify(combined)) ? combined : null;
 }
 var DurableWriteError = class extends Error {
 	constructor(message, fields = {}) {
@@ -638,6 +641,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				if (!cursor) return;
 				if (belongsToInstance(cursor.value)) box.value.push(cursor.value);
 				cursor.continue();
+			};
+		});
+	}
+	function hasPendingWrite(path) {
+		return withStore(STORE, "readonly", (store, box) => {
+			box.value = false;
+			store.openCursor().onsuccess = (e) => {
+				const cursor = e.target.result;
+				if (!cursor) return;
+				const op = cursor.value;
+				if (op.path === path && belongsToInstance(op)) box.value = true;
+				else cursor.continue();
 			};
 		});
 	}
@@ -1259,17 +1274,24 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function listServer(prefix, options = {}) {
 		try {
 			const entries = [];
+			const cursors = /* @__PURE__ */ new Set();
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
 				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
-				for (const e of body.entries || []) entries.push(e);
+				if (!Array.isArray(body?.entries)) return null;
+				for (const entry of body.entries) {
+					if (typeof entry?.name !== "string" || !entry.name || typeof entry.path !== "string" || !entry.path || entry.type !== "file" && entry.type !== "directory") return null;
+					entries.push(entry);
+				}
 				cursor = body.next_cursor;
-				if (!cursor) break;
+				if (cursor === null) return entries;
+				if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) return null;
+				cursors.add(cursor);
 			}
-			return entries;
+			return null;
 		} catch (e) {
 			return null;
 		}
@@ -1418,7 +1440,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	function scheduleRevalidate(path, kind = "json") {
 		withPathLock(path, async () => {
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			let refreshed;
 			try {
 				refreshed = await fetchValueWithVersion(path, kind, true);
@@ -1426,7 +1448,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			const { value: data, version } = refreshed;
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
 				await cacheConfirmVersion(path, prev.ver, version);
@@ -1438,7 +1460,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	async function getInner(path, kind = "json") {
 		const cached = await cacheGet(path);
-		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow();
+		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow() && !await hasPendingWrite(path);
 		if (cached && !staleBlobTombstone) {
 			if (cached.present !== false) assertReadKind(path, cached.kind, kind);
 			if (kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
@@ -1509,10 +1531,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			} catch {
 				throw new TypeError("mobius.storage: conflictContext must be JSON-serializable");
 			}
-			if (encoded === void 0 || encoded.length > MAX_CONFLICT_CONTEXT_BYTES) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
+			if (encoded === void 0 || !fitsConflictContext(encoded)) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
 			conflictContext = JSON.parse(encoded);
 		}
 		const prev = await cacheGet(path);
+		throwIfAborted(opts.signal);
 		const ver = nextVer();
 		await cachePut(path, data, kind, contentType, ver);
 		let queued;
@@ -1625,7 +1648,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			contentType = opts.contentType || value.type || "application/octet-stream";
 		}
 		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return {
+			const hasIdb = await hasIndexedDb();
+			throwIfAborted(opts.signal);
+			if (!hasIdb) return {
 				direct: true,
 				sent: await writeDirect(path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
@@ -1634,6 +1659,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				})
 			};
 			return writeLocal(path, value, kind, contentType, {
+				signal: opts.signal,
 				ifMatch: opts.ifMatch,
 				ifNoneMatch: opts.ifNoneMatch,
 				conflictContext: opts.conflictContext
@@ -1693,8 +1719,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					offline: true
 				};
 			}
+			const pending = hasIdb && await hasPendingWrite(path);
 			const { value, version } = await fetchValueWithVersion(path, kind, true);
-			if (!hasIdb) return {
+			if (!hasIdb || pending) return {
 				value: finalizeRead(value, kind, null, path),
 				version
 			};
@@ -1904,6 +1931,18 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
 	}
 	return reconcileIdentity(mine, merged, identity);
 }
+function reportDocumentError(onError, error, info) {
+	if (typeof onError !== "function") return;
+	const logObserverFailure = (failure) => {
+		console.error("mobius: useDocument onError callback failed", failure);
+	};
+	try {
+		const result = onError(error, info);
+		if (result && typeof result.then === "function") Promise.resolve(result).catch(logObserverFailure);
+	} catch (failure) {
+		logObserverFailure(failure);
+	}
+}
 function createUseDocument(storage, reactProvider = null) {
 	return function useDocument(path, opts = {}) {
 		const React = reactProvider || (typeof window !== "undefined" ? window.React : null);
@@ -1964,7 +2003,7 @@ function createUseDocument(storage, reactProvider = null) {
 					status: "error",
 					lastError: e
 				} : previous);
-				if (typeof onError === "function") onError(e, {
+				reportDocumentError(onError, e, {
 					path,
 					phase: "refresh"
 				});
@@ -2051,21 +2090,23 @@ function createUseDocument(storage, reactProvider = null) {
 							attempt += 1;
 							continue;
 						}
-						setState((previous) => previous.controller === controller ? {
-							controller,
-							value: controller.value,
-							status: "error",
-							lastError: e
-						} : previous);
-						if (typeof onError === "function") onError(e, {
-							path,
-							phase: "update"
-						});
 						throw e;
 					}
 				}
 			};
-			const next = controller.chain.then(run, run);
+			const next = controller.chain.then(run, run).catch((e) => {
+				setState((previous) => previous.controller === controller ? {
+					controller,
+					value: controller.value,
+					status: "error",
+					lastError: e
+				} : previous);
+				reportDocumentError(onError, e, {
+					path,
+					phase: "update"
+				});
+				throw e;
+			});
 			controller.chain = next.then(() => {}, () => {});
 			return next;
 		}, [
@@ -2110,8 +2151,12 @@ const SIGNAL_EVENT_BYTES_MAX = 4e3;
 function _signalServerBytes(value) {
 	const json = JSON.stringify(value);
 	let bytes = 0;
-	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) <= 127 ? 1 : 6;
+	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) < 127 ? 1 : 6;
 	return bytes;
+}
+function signalText(text, limit) {
+	const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(limit - 1, limit + 1));
+	return text.slice(0, splitsPair ? limit - 1 : limit).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
 }
 function makeSignal(appId, storage, appInstanceId = null) {
 	if (!storage || !appId || typeof storage._queueSignals !== "function") return () => {};
@@ -2131,15 +2176,15 @@ function makeSignal(appId, storage, appInstanceId = null) {
 		const entry = {
 			id: _signalId(),
 			occurred_at: (/* @__PURE__ */ new Date()).toISOString(),
-			name: name.trim().slice(0, SIGNAL_NAME_MAX),
+			name: signalText(name.trim(), SIGNAL_NAME_MAX),
 			payload: {}
 		};
 		if (typeof appInstanceId === "string" && appInstanceId) entry.app_instance_id = appInstanceId.slice(0, 64);
 		if (payload && typeof payload === "object" && !Array.isArray(payload)) for (const [rawKey, rawValue] of Object.entries(payload).slice(0, SIGNAL_PAYLOAD_KEYS_MAX)) {
-			const key = String(rawKey).slice(0, SIGNAL_PAYLOAD_KEY_MAX);
-			if (!key) continue;
+			const key = signalText(rawKey, SIGNAL_PAYLOAD_KEY_MAX);
+			if (!key || Object.prototype.hasOwnProperty.call(entry.payload, key)) continue;
 			let value = rawValue;
-			if (typeof value === "string") value = value.slice(0, SIGNAL_PAYLOAD_STRING_MAX);
+			if (typeof value === "string") value = signalText(value, SIGNAL_PAYLOAD_STRING_MAX);
 			const t = typeof value;
 			if (t === "string" || t === "boolean" || t === "number" && Number.isFinite(value)) {
 				entry.payload[key] = value;
@@ -4889,6 +4934,228 @@ function makeOwnerGrant() {
 	};
 }
 
+// src/runtime/keySpots.js
+const KEY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+function makeKeys() {
+	const spots = /* @__PURE__ */ new Map();
+	let next = 0;
+	let loop = 0;
+	const hasParent = typeof window !== "undefined" && window.parent && window.parent !== window;
+	function post(message) {
+		if (!hasParent) return;
+		try {
+			window.parent.postMessage(message, "*");
+		} catch (e) {}
+	}
+	function placeOf(element) {
+		if (!element.isConnected) return null;
+		const box = element.getBoundingClientRect();
+		if (box.width <= 0) return null;
+		return {
+			top: Math.round(box.top),
+			left: Math.round(box.left),
+			width: Math.round(box.width)
+		};
+	}
+	function clipOf(element) {
+		const root = document.documentElement;
+		let top = 0;
+		let left = 0;
+		const viewportHeight = root.clientHeight || window.innerHeight;
+		const viewportWidth = root.clientWidth || window.innerWidth;
+		let bottom = viewportHeight;
+		let right = viewportWidth;
+		let room = Infinity;
+		const rootStyle = getComputedStyle(root);
+		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
+		let inViewport = true;
+		for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+			const style = getComputedStyle(node);
+			if (!(node === document.body && bodyIsViewport)) {
+				const clipsX = style.overflowX !== "visible";
+				const clipsY = style.overflowY !== "visible";
+				if (clipsX || clipsY) {
+					const box = node.getBoundingClientRect();
+					const innerTop = box.top + node.clientTop;
+					const innerLeft = box.left + node.clientLeft;
+					const pad = scrollPadding(style, node.clientWidth, node.clientHeight);
+					if (clipsY) {
+						top = Math.max(top, innerTop + pad.top);
+						bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom);
+						room = Math.min(room, node.clientHeight - pad.top - pad.bottom);
+					}
+					if (clipsX) {
+						left = Math.max(left, innerLeft + pad.left);
+						right = Math.min(right, innerLeft + node.clientWidth - pad.right);
+					}
+				}
+			}
+			if (style.position === "fixed") {
+				inViewport = false;
+				break;
+			}
+		}
+		if (inViewport) {
+			const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true);
+			top = Math.max(top, pad.top);
+			bottom = Math.min(bottom, viewportHeight - pad.bottom);
+			room = Math.min(room, viewportHeight - pad.top - pad.bottom);
+			left = Math.max(left, pad.left);
+			right = Math.min(right, viewportWidth - pad.right);
+		}
+		top = Math.round(top);
+		left = Math.round(left);
+		room = Math.max(0, Math.round(Number.isFinite(room) ? room : viewportHeight));
+		return {
+			top,
+			left,
+			bottom: Math.max(top, Math.round(bottom)),
+			right: Math.max(left, Math.round(right)),
+			room
+		};
+	}
+	function scrollPadding(style, width, height, viewport = false) {
+		const scrolls = viewport || [style.overflowX, style.overflowY].some((value) => value === "auto" || value === "scroll" || value === "hidden");
+		const side = (value, size) => {
+			if (!scrolls || typeof value !== "string") return 0;
+			const length = lengthOf(value.trim(), size);
+			return Number.isFinite(length) && length > 0 ? length : 0;
+		};
+		return {
+			top: side(style.scrollPaddingTop, height),
+			bottom: side(style.scrollPaddingBottom, height),
+			left: side(style.scrollPaddingLeft, width),
+			right: side(style.scrollPaddingRight, width)
+		};
+	}
+	const resolved = /* @__PURE__ */ new Map();
+	function lengthOf(value, size) {
+		if (/^-?[\d.]+(e[+-]?\d+)?px$/i.test(value)) return parseFloat(value);
+		if (/^-?[\d.]+(e[+-]?\d+)?%$/i.test(value)) return parseFloat(value) / 100 * size;
+		if (!/^(calc|min|max|clamp)\(/i.test(value)) return 0;
+		const id = `${value}|${size}`;
+		if (!resolved.has(id)) {
+			if (resolved.size >= 64) resolved.clear();
+			resolved.set(id, probe(value, size));
+		}
+		return resolved.get(id);
+	}
+	function probe(value, size) {
+		const root = document.documentElement;
+		if (typeof document.createElement !== "function" || !root?.appendChild) return 0;
+		const box = document.createElement("div");
+		const inner = document.createElement("div");
+		box.style.cssText = `position:absolute;top:0;left:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;width:${size}px`;
+		inner.style.width = value;
+		if (!inner.style.width) return 0;
+		box.appendChild(inner);
+		root.appendChild(box);
+		try {
+			return inner.getBoundingClientRect().width;
+		} finally {
+			box.remove();
+		}
+	}
+	function sameBox(a, b, fields) {
+		return a === b || Boolean(a && b && fields.every((field) => a[field] === b[field]));
+	}
+	function check() {
+		loop = 0;
+		for (const [id, spot] of spots) {
+			const rect = placeOf(spot.element);
+			const clip = rect ? clipOf(spot.element) : null;
+			if (!sameBox(rect, spot.rect, [
+				"top",
+				"left",
+				"width"
+			]) || !sameBox(clip, spot.clip, [
+				"top",
+				"left",
+				"bottom",
+				"right",
+				"room"
+			])) {
+				spot.rect = rect;
+				spot.clip = clip;
+				post({
+					type: "moebius:key-spot",
+					id,
+					key: spot.key,
+					rect,
+					clip
+				});
+			}
+		}
+		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
+	}
+	function pixels(value, maximum = Infinity) {
+		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
+	}
+	function reveal(element, height, from, to) {
+		const { scrollMarginTop, scrollMarginBottom } = element.style;
+		element.style.scrollMarginTop = `${-from}px`;
+		element.style.scrollMarginBottom = `${-(height - to)}px`;
+		try {
+			element.scrollIntoView({
+				block: "nearest",
+				inline: "nearest"
+			});
+		} finally {
+			element.style.scrollMarginTop = scrollMarginTop;
+			element.style.scrollMarginBottom = scrollMarginBottom;
+		}
+	}
+	function onMessage(event) {
+		if (event.source !== window.parent) return;
+		const message = event.data;
+		if (message?.type !== "moebius:key-spot-size" && message?.type !== "moebius:key-spot-reveal") return;
+		const spot = spots.get(message.id);
+		if (!spot) return;
+		const height = pixels(message.height);
+		spot.element.style.height = `${height}px`;
+		if (message.type !== "moebius:key-spot-reveal" || typeof spot.element.scrollIntoView !== "function") return;
+		const from = pixels(message.from, height);
+		reveal(spot.element, height, from, Math.max(from, pixels(message.to, height)));
+	}
+	if (hasParent) window.addEventListener("message", onMessage);
+	function remove(id) {
+		const spot = spots.get(id);
+		if (!spot) return;
+		spots.delete(id);
+		spot.element.style.height = spot.height;
+		post({
+			type: "moebius:key-spot",
+			id,
+			key: spot.key,
+			rect: null,
+			clip: null
+		});
+	}
+	return {
+		showRequestIn(element, key) {
+			if (!element || typeof element.getBoundingClientRect !== "function") throw new TypeError("showRequestIn needs an element.");
+			if (typeof key !== "string" || !KEY_NAME_RE.test(key)) throw new TypeError("showRequestIn needs the name of the key the app asked for.");
+			const id = `spot-${++next}`;
+			spots.set(id, {
+				element,
+				key,
+				rect: void 0,
+				clip: void 0,
+				height: element.style.height
+			});
+			element.style.height = "0px";
+			if (!loop) check();
+			return () => remove(id);
+		},
+		_destroy() {
+			for (const id of [...spots.keys()]) remove(id);
+			if (loop && typeof cancelAnimationFrame === "function") cancelAnimationFrame(loop);
+			loop = 0;
+			if (hasParent) window.removeEventListener("message", onMessage);
+		}
+	};
+}
+
 // src/runtime/projects.js
 const REQUEST_TIMEOUT_MS = 15e3;
 function cleanText(value, maximum = 256) {
@@ -5289,6 +5556,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		_runtimeContext.chat?._destroy?.();
 		_runtimeContext.fileExport?._destroy?.();
 		_runtimeContext.ownerGrant?._destroy?.();
+		_runtimeContext.keys?._destroy?.();
 		_runtimeContext.live?._destroy?.();
 	}
 	const tokenRef = { current: getToken };
@@ -5323,6 +5591,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 	});
 	const fileExport = makeFileExport();
 	const ownerGrant = makeOwnerGrant();
+	const keys = makeKeys();
 	const api = {
 		appId,
 		get online() {
@@ -5362,6 +5631,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		clipboard: makeClipboard(),
 		fileExport,
 		ownerGrant,
+		keys,
 		projects,
 		live
 	};
@@ -5376,6 +5646,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		chat,
 		fileExport,
 		ownerGrant,
+		keys,
 		live,
 		api
 	};

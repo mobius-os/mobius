@@ -60,6 +60,7 @@ const ACTIVITY_LABELS = new Map([
   ['AppControl', 'Updating apps'],
   ['NoteControl', 'Saving notes'],
   ['ScreenControl', 'Taking screenshots'],
+  ['ReadMore', 'Reading the rest of a result'],
   ['RestartControl', 'Asking to restart Möbius'],
   ['AppTool', 'Using app tools'],
 ])
@@ -107,6 +108,7 @@ const PAST_LABELS = new Map([
   ['AppControl', 'Updated apps'],
   ['NoteControl', 'Saved notes'],
   ['ScreenControl', 'Took screenshots'],
+  ['ReadMore', 'Read the rest of a result'],
   ['RestartControl', 'Asked to restart Möbius'],
   ['AppTool', 'Used app tools'],
 ])
@@ -179,6 +181,7 @@ const ACTIVITY_ICONS = new Map([
   ['AppControl', 'sparkle'],
   ['NoteControl', 'plan'],
   ['ScreenControl', 'image'],
+  ['ReadMore', 'files'],
   ['RestartControl', 'dot'],
   ['AppTool', 'sparkle'],
 ])
@@ -195,7 +198,9 @@ const CONTROL_TOOLS = new Map([
   ['list_agents', 'HelperList'],
   ['promote_goal', 'GoalControl'],
   ['update_goal', 'GoalControl'],
+  ['update_goal_tasks', 'GoalControl'],
   ['declare_wait', 'WaitControl'],
+  ['wait_for_decision', 'WaitControl'],
   ['cancel_wait', 'WaitControl'],
   ['owner_input', 'AskControl'],
   ['request_question', 'AskControl'],
@@ -215,11 +220,12 @@ const CONTROL_TOOLS = new Map([
   ['checkpoint_chat', 'NoteControl'],
   ['screenshot', 'ScreenControl'],
   ['request_restart', 'RestartControl'],
+  ['read_more', 'ReadMore'],
 ])
 // Controls whose row reads as the activity alone (their input is not a name).
 const CATEGORY_ONLY = new Set([
   'HelperList', 'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'PeerControl',
-  'NotifyControl', 'OpenControl', 'AppControl', 'NoteControl', 'ScreenControl',
+  'NotifyControl', 'OpenControl', 'AppControl', 'NoteControl', 'ScreenControl', 'ReadMore',
   // The input is the image prompt; the step reads as the activity alone.
   'ImageGen', 'ImageGenFailed',
 ])
@@ -245,6 +251,7 @@ export function controlToolName(name) {
 const CONTROL_CALLS = new Map([
   ['promote_goal', ['Starting a Goal:', 'Started a Goal:', 'objective']],
   ['declare_wait', ['Setting a wait:', 'Set a wait:', 'description']],
+  ['wait_for_decision', ['Setting a wait on another chat’s decision', 'Set a wait on another chat’s decision']],
   ['cancel_wait', ['Cancelling a wait', 'Cancelled a wait']],
   ['request_question', ['Asking you', 'Asked you']],
   ['request_approval', ['Asking for approval:', 'Asked for approval:', 'question']],
@@ -279,23 +286,76 @@ function controlInputValue(input, key) {
   return match ? match[1].trim() : undefined
 }
 
-/**
- * What an `owner_input` call asked, read from its input for the row's
- * detail: `{ op, key, kind, prompt, context, options: [{ label,
- * description }] }`, or null for any other tool.
- */
-export function ownerInputAsked(tool) {
-  if (bareControlName(tool?.tool) !== 'owner_input') return null
-  const text = key => {
-    const value = controlInputValue(tool.input, key)
-    return typeof value === 'string' ? value.trim() : ''
+// `app_tool` runs an installed app's tool for a model that is not offered it
+// directly; its row reads as the app's tool, not as the way it was reached.
+function unwrapAppTool(tool) {
+  if (bareControlName(tool?.tool) !== 'app_tool') return tool
+  const name = controlInputValue(tool.input, 'tool')
+  if (typeof name !== 'string' || !name) return tool
+  const args = controlInputValue(tool.input, 'arguments')
+  return {
+    ...tool,
+    tool: `${CONTROL_PREFIXES[0]}${name}`,
+    input: args && typeof args === 'object' ? JSON.stringify(args) : args,
   }
+}
+
+// Tools merged in contract revision 2 keep the wording of the tool each form
+// replaced, so a new call and a saved historical one read the same.
+function controlForm(tool) {
+  const bare = bareControlName(tool?.tool)
+  const has = key => {
+    const value = controlInputValue(tool?.input, key)
+    return value != null && value !== '' && value !== false && value !== 'false'
+  }
+  let legacy = null
+  if (bare === 'list_agents' && has('peers')) legacy = 'list_agent_peers'
+  else if (bare === 'declare_wait' && has('decision')) legacy = 'wait_for_decision'
+  else if (bare === 'declare_wait' && has('cancel')) legacy = 'cancel_wait'
+  else if (bare === 'read_more' && has('message_id')) legacy = 'read_agent_message'
+  else if (bare === 'read_more' && has('work_key')) legacy = 'read_work_claim'
+  return legacy ? { ...tool, tool: `${CONTROL_PREFIXES[0]}${legacy}` } : tool
+}
+
+// A refused call can arrive as a successful transport with a nested error.
+function requestError(output) {
+  if (typeof output !== 'string' || output.length > 32768) return ''
+  let fallback = ''
+  try {
+    const value = JSON.parse(output)
+    if (value?.isError === true) fallback = 'Request refused.'
+    const text = value?.content?.[0]?.text
+    const error = value?.error || (text && JSON.parse(text)?.error)
+    if (error?.message === 'reason must be a non-empty string') return 'The agent didn’t include a required reason.'
+    if (typeof error?.message === 'string' && error.message.trim()) return error.message
+    return error ? 'Request refused.' : fallback
+  } catch { return fallback }
+}
+
+// Only the action and outcome belong on the folded line. Older compact reads
+// lack even the operation: don't invent a new question in that case.
+export function ownerInputAction(tool) {
+  if (bareControlName(tool?.tool) !== 'owner_input') return null
+  if (tool.request_summary) return tool.request_summary
+  const op = summaryValue(tool.input, 'op') || 'unknown'
+  const kind = summaryValue(tool.input, 'kind')
+  const error = requestError(tool.output)
+  const failed = !!error || tool.status === 'failed' || tool.observation?.outcome === 'failed'
+    || toolBlockFailed(tool)
+  return { op, kind, failed, error, count: 1 }
+}
+
+export function ownerInputAsked(tool) {
+  const action = ownerInputAction(tool)
+  if (!action) return null
+  const text = key => summaryValue(tool.input, key)
   let options = controlInputValue(tool.input, 'options')
   if (typeof options === 'string') {
     try { options = JSON.parse(options) } catch { options = [{ label: options }] }
   }
   return {
-    op: text('op'), key: text('key'), kind: text('kind'), prompt: text('prompt'), context: text('context'),
+    ...action, key: text('key'), prompt: tool.resolution_prompt || text('prompt'), context: text('context'),
+    answer: action.op === 'resolve' ? text('answer') : '', source: text('source'), reason: text('reason'),
     options: (Array.isArray(options) ? options : [])
       .map(option => (typeof option === 'string' ? { label: option } : option))
       .filter(option => typeof option?.label === 'string')
@@ -320,26 +380,31 @@ const OWNER_NOUNS = {
   secret: ['a secure input request', 'secure input requests'],
 }
 const OWNER_EDITS = {
-  update: ['Updating', 'Updated', ''],
-  withdraw: ['Withdrawing', 'Withdrew', ''],
-  resolve: ['Marking', 'Marked', ' answered'],
+  update: ['Updating', 'Updated'],
+  withdraw: ['Withdrawing', 'Withdrew'],
 }
 
-function ownerInputPhrase(op, kind, count, running) {
+function ownerInputPhrase(op, kind, count, running, failed = false) {
+  if (op === 'resolve') {
+    const verb = failed ? 'Could not record' : running ? 'Recording' : 'Recorded'
+    if (failed && count > 1) return `${count} failed attempts to record an answer`
+    return verb + (count > 1 ? ` ${count} answers` : ' an answer')
+  }
+  if (failed) return 'Request failed'
+  if (op === 'unknown') return 'Question activity'
   const k = OWNER_INPUT_KINDS.includes(kind) ? kind : 'question'
   const tense = running ? 0 : 1
   if (op === 'list') return running ? 'Checking open questions' : 'Checked open questions'
-  const edit = OWNER_EDITS[op]
-  if (!edit) return OWNER_ASKS[k][count > 1 ? 1 : 0][tense].replace('{n}', count)
+  if (!Object.hasOwn(OWNER_EDITS, op)) return OWNER_ASKS[k][count > 1 ? 1 : 0][tense].replace('{n}', count)
   const noun = count > 1 ? `${count} ${OWNER_NOUNS[k][1]}` : OWNER_NOUNS[k][0]
-  return `${edit[tense]} ${noun}${edit[2]}`
+  return `${OWNER_EDITS[op][tense]} ${noun}`
 }
 
 /** One owner_input call's row label: "Asked a question", "Asked for approval",
- * "Withdrew a question", "Marked a question answered". */
+ * "Withdrew a question", "Recorded an answer". */
 export function ownerInputLabel(tool) {
-  const asked = ownerInputAsked(tool)
-  return asked && ownerInputPhrase(asked.op, asked.kind, 1, tool?.status === 'running')
+  const asked = ownerInputAction(tool)
+  return asked && ownerInputPhrase(asked.op, asked.kind, asked.count, tool?.status === 'running', asked.failed)
 }
 
 /** The labels a stretch's owner_input calls add to its summary, counted per
@@ -347,16 +412,16 @@ export function ownerInputLabel(tool) {
 export function ownerInputGroupLabels(tools, running) {
   const groups = new Map()
   for (const tool of tools) {
-    const asked = ownerInputAsked(tool)
+    const asked = ownerInputAction(tool)
     if (!asked) continue
     const kind = OWNER_INPUT_KINDS.includes(asked.kind) ? asked.kind : 'question'
-    const op = OWNER_EDITS[asked.op] || asked.op === 'list' ? asked.op : 'add'
-    const key = op === 'list' ? 'list' : `${op}:${kind}`
-    const group = groups.get(key) || { op, kind, count: 0 }
-    group.count += 1
+    const { op, failed } = asked
+    const key = `${op}:${kind}:${failed}`
+    const group = groups.get(key) || { op, kind, failed, count: 0 }
+    group.count += asked.count
     groups.set(key, group)
   }
-  return [...groups.values()].map(({ op, kind, count }) => ownerInputPhrase(op, kind, count, running))
+  return [...groups.values()].map(({ op, kind, count, failed }) => ownerInputPhrase(op, kind, count, running, failed))
 }
 
 function summaryValue(input, key) {
@@ -391,12 +456,13 @@ function appToolCallLabel(bare, input) {
 }
 
 // The expanded row's title for a Möbius control call, or null for any other tool.
-function controlCallLabel(tool) {
+function controlCallLabel(block) {
+  const tool = controlForm(unwrapAppTool(block))
   const bare = bareControlName(tool?.tool)
   if (!bare) return null
   const running = tool?.status === 'running'
   const input = tool?.input
-  if (bare === 'update_goal') return goalCallLabel(tool)
+  if (bare === 'update_goal' || bare === 'update_goal_tasks') return goalCallLabel(tool)
   const call = CONTROL_CALLS.get(bare)
   if (call) {
     let detail = summaryValue(input, call[2])
@@ -543,7 +609,7 @@ export function effectiveToolName(tool) {
   // toolBlockFailed); a failed generation must not read "Generated".
   if (name === 'ImageGen' && Number.isInteger(tool?.output_exit_code)
       && tool.output_exit_code !== 0) return 'ImageGenFailed'
-  const control = controlToolName(name)
+  const control = controlToolName(controlForm(unwrapAppTool(tool))?.tool)
   if (control) return control
   if (name === 'Read') {
     // On the wire tool.input is the STRING summary the backend builds

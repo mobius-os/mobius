@@ -405,6 +405,17 @@ test('a new turn leaves the old answer’s line to its own reply', () => {
   assert.deepEqual([...footers.byGroup.values()].map(footer => [footer.group.start, footer.state]), [[3, 'working']])
 })
 
+test('a page that stops short of the latest message gives its cut-off last reply no footer', () => {
+  const messages = [ownerRow, row('a'), ownerRow, row('b')]
+  const replyGroups = assistantReplyGroups(messages)
+  // Detached windows report no last visible row (ChatView's tail-only rule).
+  const detached = replyFooters({ messages, replyGroups, lastVisibleIndex: -1, endsBeforeLatest: true })
+  assert.deepEqual([...detached.byGroup.values()].map(footer => [footer.group.start, footer.state]), [[1, 'settled']],
+    'the reply an owner row closes keeps its footer; the one at the page end waits for the next page')
+  const attached = replyFooters({ messages, replyGroups, lastVisibleIndex: 3 })
+  assert.deepEqual([...attached.byGroup.values()].map(footer => footer.group.start), [1, 3])
+})
+
 test('a visible owner send leaves the earlier answer complete, even under a stale live selection', () => {
   const messages = [ownerRow, row('a'), ownerRow]
   const replyGroups = assistantReplyGroups(messages)
@@ -448,7 +459,10 @@ test('a visible steer closes the preceding section without settling the continui
   assert.deepEqual(states(replyFooters({ ...options, runningRoot: 'other-run' })),
     [['run', 'settled'], ['run:assistant:1', 'working']], 'another run leaves a complete answer complete')
   const [closed, working] = replyFooters({ ...options, runningRoot: 'run' }).byGroup.values()
-  assert.equal(closed.branchReady, false, 'Branch waits for the run that wrote it to settle')
+  assert.equal(closed.branchReady, false, 'a visible but unconfirmed steer is not yet a durable fork point')
+  const persisted = messages.map(msg => msg === steer ? { ...msg, steered: true, kind: undefined } : msg)
+  const durable = replyFooters({ ...options, messages: persisted, runningRoot: 'run' })
+  assert.equal([...durable.byGroup.values()][0].branchReady, true)
   const [otherRun] = replyFooters({ ...options, runningRoot: 'other-run' }).byGroup.values()
   assert.equal(otherRun.branchReady, true)
   assert.ok(footerCopyParts(closed, { messages })?.length)
@@ -466,6 +480,9 @@ test('a steer committed before the stream’s cut keeps the live reply working a
   const [live] = replyFooters(options).byGroup.values()
   assert.equal(live.state, 'working')
   assert.equal(footerHasCopy(live, { messages }), false)
+  const persisted = messages.map(msg => msg === steer ? { ...msg, steered: true, kind: undefined } : msg)
+  const [held] = replyFooters({ ...options, messages: persisted }).byGroup.values()
+  assert.equal(held.branchReady, false, 'a reply still held live is not a fork point even after its steer persists')
   const [settled] = replyFooters({ ...options, liveIndex: -1 }).byGroup.values()
   assert.equal(settled.state, 'settled', 'once the cut lands the steer closes it')
 })

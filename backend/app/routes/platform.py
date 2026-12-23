@@ -10,8 +10,14 @@ and merge it with local edits, or record a conflict),
 ``POST /overlay-finish`` (the backend-owned finish of a staged resolution),
 ``POST /conflict-resolver-chat`` (owner-clicked resolver chat), and
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
-supervisor-handled path as the normal Settings restart), and
-``GET``/``PUT /auto-update`` (the owner's automatic update schedule). Read failures are
+supervisor-handled path as the normal Settings restart),
+``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
+``GET``/``PUT /channel`` (the release channel this instance follows), and
+``GET /version`` with ``GET /version/diff`` (what the instance follows, the
+code it runs and its local changes, for Settings' Version row), and
+``POST /version/return`` with the ``/version/saved`` routes (save the local
+changes and run clean Main or Stable, then list, view, restore or delete the
+saved sets). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -24,7 +30,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path as PathParam, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -32,7 +38,7 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update,
+  platform_auto_update, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
@@ -66,6 +72,7 @@ _PLAN_ERROR_MESSAGES = {
   "finish_update_first": (
     "Another update is not finished yet. Finish it in Settings before starting a new one."
   ),
+  **platform_update.SOURCE_REFUSAL_MESSAGES,
   "update_plan_stale": (
     "Möbius changed since this preview. Refresh and review the update again."
   ),
@@ -99,6 +106,94 @@ _PLAN_ERROR_MESSAGES = {
   ),
   "platform_update_in_progress": (
     "Möbius is finishing another update task. Wait a moment, then review again."
+  ),
+  "channel_switch_update_in_progress": (
+    "An update is in progress. Finish or cancel it before changing the release channel."
+  ),
+  "channel_switch_replacement_in_progress": (
+    "A container replacement is queued or running. Wait for it to end before "
+    "changing the release channel."
+  ),
+  "release_record_failed": (
+    "The release this check found could not be recorded. Try the check again."
+  ),
+  "channel_switch_busy": (
+    "Möbius is busy with an update task. Wait a moment, then choose the channel again."
+  ),
+  "stable_channel_not_hosted": (
+    "Stable releases are not available on hosted Möbius yet."
+  ),
+  # Return, Restore and Delete of saved changes; each refusal changed nothing.
+  "local_changes_busy": (
+    "Möbius is busy with an update task. Wait a moment, then try again; nothing was changed."
+  ),
+  "local_changes_update_in_progress": (
+    "An update is in progress. Finish or cancel it first; nothing was changed."
+  ),
+  "local_changes_replacement_in_progress": (
+    "A container replacement is queued or running. Wait for it to end; nothing was changed."
+  ),
+  "local_changes_unfinished_merge": (
+    "Möbius's source has an unfinished merge. Ask an agent to finish it first; nothing was changed."
+  ),
+  "local_changes_recovery_owed": (
+    "An earlier change to Möbius's code did not finish. Restart Möbius so it "
+    "can put the previous code back first; nothing was changed."
+  ),
+  "local_changes_staged_version": (
+    "A file has a staged version that differs from the file itself, which "
+    "saved changes can't keep. Ask an agent to commit or unstage it, then "
+    "try again; nothing was changed."
+  ),
+  "local_changes_nested_checkout": (
+    "A Git folder inside Möbius has no commits yet, so it can't be saved. "
+    "Commit or remove it, then try again; nothing was changed."
+  ),
+  "resolver_nested_checkout": (
+    "A Git folder was made inside the copy where the conflict is resolved, "
+    "and finishing or cancelling would delete that copy. Move the folder out, "
+    "then try again; nothing was changed."
+  ),
+  "local_changes_unreadable": (
+    "Möbius could not read its local changes. Try again; nothing was changed."
+  ),
+  "local_changes_checkout_refused": (
+    "Möbius stopped before it changed anything, so your changes are as they were. "
+    "A file may have changed while it worked; try again."
+  ),
+  "version_changed": (
+    "Your changes moved since you opened this. Review them again; nothing was changed."
+  ),
+  "saved_changes_full": (
+    "You already have 10 saved sets. Delete one first; nothing was changed."
+  ),
+  "return_stable_newer": (
+    "Stable takes over when a release includes this version. Going back to an "
+    "older Stable would need a database downgrade, which Möbius never does."
+  ),
+  "return_unavailable": (
+    "The version this Möbius runs is not known yet. Check for updates, then try again."
+  ),
+  "return_nothing_to_save": "There are no local changes to save.",
+  "return_rolled_back": (
+    "The clean version did not pass its startup check, so Möbius put your "
+    "changes back as they were. Nothing was lost."
+  ),
+  "return_incomplete": (
+    "Returning could not finish. Your changes are kept in Saved changes; "
+    "restart Möbius so it can recover."
+  ),
+  "saved_changes_missing": "These saved changes no longer exist. Refresh Settings.",
+  "saved_changes_in_use": (
+    "These saved changes are being restored. Finish or cancel the restore first."
+  ),
+  "restore_rolled_back": (
+    "The restored changes did not pass the startup check, so nothing changed. "
+    "Your saved changes are kept."
+  ),
+  "restore_incomplete": (
+    "Restoring could not finish. Your saved changes are kept; restart Möbius "
+    "so it can recover."
   ),
 }
 
@@ -528,6 +623,171 @@ async def save_automatic_updates(
   it needs the same access as Apply."""
   await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
   return await asyncio.to_thread(platform_auto_update.view)
+
+
+class ReleaseChannelChoice(BaseModel):
+  channel: Literal["main", "stable"]
+
+
+class ReleaseChannelOut(BaseModel):
+  # None: the saved choice cannot be read. Nothing is offered until the owner
+  # chooses again, which rewrites it.
+  channel: Literal["main", "stable"] | None
+
+
+@router.get("/channel")
+async def get_release_channel(
+  _: models.Owner = Depends(get_current_owner),
+) -> ReleaseChannelOut:
+  """The release channel this instance follows; Main unless the owner chose."""
+  return ReleaseChannelOut(
+    channel=await asyncio.to_thread(platform_update.followed_channel),
+  )
+
+
+@router.put("/channel", dependencies=[Depends(reject_cross_site)])
+async def choose_release_channel(
+  choice: ReleaseChannelChoice,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> ReleaseChannelChoice:
+  """Record the channel. It decides which releases Möbius may install, so it
+  needs the same access as Apply. Nothing is installed or checked here: the
+  owner's next check, or the next scheduled run, follows the new channel."""
+  try:
+    await asyncio.to_thread(platform_update.set_release_channel, choice.channel)
+  except PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  return choice
+
+
+@router.get("/version")
+async def get_platform_version(
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionView:
+  """The channel, the running version and the size of the local changes.
+  Fetch-free: it compares with the release the last check recorded."""
+  try:
+    return await asyncio.to_thread(platform_version.version_view)
+  except Exception as exc:
+    log.warning("platform version failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not read the running version. Try again.",
+    }) from exc
+
+
+@router.get("/version/diff")
+async def get_platform_version_diff(
+  head: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  comparison: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  tree: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionDiff:
+  """The local changes ``GET /version`` summarized, as a file list and one
+  bounded unified diff. Refused when the code moved since that summary,
+  uncommitted files included."""
+  try:
+    return await asyncio.to_thread(
+      platform_version.version_diff, head=head, comparison=comparison, tree=tree,
+    )
+  except platform_version.VersionSnapshotChanged as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "version_changed",
+      "message": "Möbius changed since these changes were read.",
+    }) from exc
+  except Exception as exc:
+    log.warning("platform version diff failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not show the local changes. Try again.",
+    }) from exc
+
+
+class ReturnIn(BaseModel):
+  """The local changes summary the owner read (``GET /version``)."""
+
+  head: str = Field(pattern=r"^[0-9a-f]{40}$")
+  comparison: str = Field(pattern=r"^[0-9a-f]{40}$")
+  tree: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+_SAVED_NAME = r"^saved-[0-9]{8}T[0-9]{12}Z-(main|stable)-[0-9a-f]{8}$"
+
+
+def _saved_changes_error(exc: PlatformUpdateError) -> HTTPException:
+  status = 404 if str(exc) == "saved_changes_missing" else 409
+  return HTTPException(status_code=status, detail=_plan_error_detail(exc))
+
+
+@router.post("/version/return", dependencies=[Depends(reject_cross_site)])
+async def return_to_release(
+  request: ReturnIn,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> platform_update.ReturnResult:
+  """Save the local changes the owner read as one saved set, then run the
+  official version they were made on. It changes the running source like
+  Apply, so it needs the same access."""
+  try:
+    return await asyncio.to_thread(
+      platform_update.return_to_release,
+      head=request.head, comparison=request.comparison, tree=request.tree,
+    )
+  except PlatformUpdateError as exc:
+    raise _saved_changes_error(exc) from exc
+
+
+@router.get("/version/saved")
+async def list_saved_changes(
+  _: models.Owner = Depends(get_current_owner),
+) -> list[platform_update.SavedChangeSet]:
+  """The saved sets, newest first, with what restoring each would do now."""
+  try:
+    return await asyncio.to_thread(platform_update.saved_change_sets)
+  except Exception as exc:
+    log.warning("saved changes failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "saved_changes_unavailable",
+      "message": "Could not read the saved changes. Try again.",
+    }) from exc
+
+
+@router.get("/version/saved/{name}/diff")
+async def saved_changes_diff(
+  name: str = PathParam(pattern=_SAVED_NAME),
+  _: models.Owner = Depends(get_current_owner),
+) -> dict:
+  """One saved set as a file list and one bounded diff from where it was made."""
+  try:
+    return await asyncio.to_thread(platform_update.saved_change_diff, name)
+  except PlatformUpdateError as exc:
+    raise _saved_changes_error(exc) from exc
+
+
+@router.post("/version/saved/{name}/restore", dependencies=[Depends(reject_cross_site)])
+async def restore_saved_changes(
+  name: str = PathParam(pattern=_SAVED_NAME),
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> platform_update.RestoreResult:
+  """Put a saved set back on top of the running code. A conflict parks for
+  the update resolver; the saved set is kept either way."""
+  try:
+    return await asyncio.to_thread(platform_update.restore_saved_changes, name)
+  except PlatformUpdateError as exc:
+    raise _saved_changes_error(exc) from exc
+
+
+@router.delete(
+  "/version/saved/{name}", dependencies=[Depends(reject_cross_site)], status_code=204,
+)
+async def delete_saved_changes(
+  name: str = PathParam(pattern=_SAVED_NAME),
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> None:
+  """Delete one saved set for good."""
+  try:
+    await asyncio.to_thread(platform_update.delete_saved_changes, name)
+  except PlatformUpdateError as exc:
+    raise _saved_changes_error(exc) from exc
 
 
 class LauncherSideOut(BaseModel):

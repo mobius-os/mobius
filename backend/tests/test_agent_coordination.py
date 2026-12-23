@@ -207,9 +207,14 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
       "root", "scout", "builder", "nested", "outsider", "outside_helper",
     )
   }
-  assert set(snapshot["scope_peer_ids"]) == {
+  assert {row["id"] for row in snapshot["peers"] if row.get("scope_member")} == {
     chats[key].id for key in ("root", "scout", "builder", "nested")
   }
+  # A flag appears only where it is true, and the finished-helper line only
+  # beside a finished helper.
+  assert "is_current" not in by_id[chats["root"].id]
+  assert "scope_member" not in by_id[chats["outsider"].id]
+  assert "finished_helpers" not in snapshot
   assert by_id[chats["nested"].id]["parent_chat_id"] == chats["scout"].id
   assert by_id[chats["outside_helper"].id]["parent_chat_id"] == (
     chats["outsider"].id
@@ -223,7 +228,7 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
   assert "goal" not in by_id[chats["outsider"].id]
   assert "started_at" not in by_id[chats["scout"].id]
   assert snapshot["peer_total"] == 6
-  assert snapshot["peers_truncated"] is False
+  assert "next_peer_cursor" not in snapshot
   assert "messages" not in snapshot
 
   first_page = client.get(
@@ -232,7 +237,6 @@ def test_global_roster_unifies_top_level_and_arbitrarily_nested_peers(
     params={"peer_limit": 2},
   ).json()
   assert len(first_page["peers"]) == 2
-  assert first_page["peers_truncated"] is True
   assert first_page["next_peer_cursor"] == first_page["peers"][-1]["id"]
   second_page = client.get(
     "/api/agent-coordination/room",
@@ -267,10 +271,10 @@ def test_roster_lists_the_idle_parent_of_a_running_helper(client, auth, db):
   by_id = {row["id"]: row for row in snapshot["peers"]}
 
   outsider = by_id[chats["outsider"].id]
-  assert (outsider["status"], outsider["online"]) == ("idle", False)
+  assert outsider["status"] == "idle" and "online" not in outsider
   assert by_id[chats["outside_helper"].id]["parent_chat_id"] == chats["outsider"].id
   # Running chats still come first.
-  online = [row["online"] for row in snapshot["peers"]]
+  online = [row.get("online", False) for row in snapshot["peers"]]
   assert online == sorted(online, reverse=True)
 
 
@@ -302,6 +306,27 @@ def test_roster_lists_a_finished_helpers_parent_and_a_note_to_it_names_that_pare
   assert reason.startswith("finished helper")
   assert chats["outsider"].id in reason
   assert "message_agent(helper='outside-builder')" in reason
+
+
+def test_roster_says_once_how_to_reach_this_scopes_finished_helpers(
+  client, auth, db,
+):
+  chats, runs = _network_fixture(db)
+  for key in ("builder", "nested"):
+    runs[key].status = "completed"
+    registry.discard_starting(chats[key].id)
+  db.commit()
+
+  snapshot = client.get(
+    "/api/agent-coordination/room",
+    headers=_delegated_auth(db, chats["scout"].id, "scout-run"),
+  ).json()
+  finished = {row["id"]: row for row in snapshot["peers"] if row["status"] == "completed"}
+
+  assert set(finished) == {chats["builder"].id, chats["nested"].id}
+  assert all(row["parent_chat_id"] and "reach" not in row for row in finished.values())
+  assert "parent_chat_id" in snapshot["finished_helpers"]
+  assert "message_agent" in snapshot["finished_helpers"]
 
 
 def test_roster_omits_idle_chats_that_last_ran_beyond_the_recent_window(
@@ -2386,7 +2411,7 @@ def test_notes_stored_beyond_the_send_cap_arrive_bounded_and_read_whole(
   for index, body in enumerate(bodies[:3]):
     assert len(body) <= PEER_NOTE_CHARS
     assert body.endswith(
-      f"of {len(huge)} characters; read_agent_message(message_id=stored-{index}) "
+      f"of {len(huge)} characters; read_more(message_id=stored-{index}) "
       "pages the full note]"
     )
   # The cursor still reaches the last note, so the next turn moves on.
@@ -2438,7 +2463,7 @@ def test_interrupt_carrier_excerpts_a_note_stored_beyond_the_send_cap(
   assert urgent.status_code == 200, urgent.text
   content = carriers[0]["content"]
   assert "act-now" in content
-  assert "read_agent_message(message_id=stored-0) pages the full note" in content
+  assert "read_more(message_id=stored-0) pages the full note" in content
   assert "x" * PEER_NOTE_CHARS not in content
   assert len(content) < 2 * PEER_NOTE_CHARS + 2_000
 
@@ -2517,7 +2542,7 @@ def test_long_note_to_many_recipients_is_stored_bounded_and_read_whole(
   receipt = data["messages"][0]
   # The receipt follows the same excerpt rule as turn context.
   assert len(receipt["body"]) <= PEER_NOTE_CHARS
-  assert f"read_agent_message(message_id={receipt['id']}) pages the full note" in receipt["body"]
+  assert f"read_more(message_id={receipt['id']}) pages the full note" in receipt["body"]
   card = peer_message.settle_peer_message(
     {"direction": "send", "status": "sending"}, json.dumps(data),
   )
@@ -2534,7 +2559,7 @@ def test_long_note_to_many_recipients_is_stored_bounded_and_read_whole(
   db.commit()
   context = _next_turn_context(db, chats["builder"], "builder-after-huge")
   assert huge not in context
-  assert f"read_agent_message(message_id={builder_row.id}) pages the full note" in context
+  assert f"read_more(message_id={builder_row.id}) pages the full note" in context
   assert _read_note(client, _delegated_auth(db, chats["builder"].id, "builder-run"),
                     builder_row.id) == huge
 
@@ -2560,19 +2585,25 @@ def test_send_receipt_within_the_display_limit_is_unchanged(client, auth, db):
   assert "pages the full note" in longer.json()["messages"][0]["body"]
 
 
-def test_read_work_claim_route_returns_one_text_whole(client, auth, db):
+def test_claim_text_route_returns_one_text_whole(client, auth, db):
   chats, _ = _network_fixture(db)
   scout = _delegated_auth(db, chats["scout"].id, "scout-run")
   summary = "Ship" + " the change" * 300
   claimed = client.post("/api/agent-coordination/work-claims", headers=scout,
                         json={"work_key": "pr:2004:merge", "summary": summary})
   assert claimed.status_code == 200, claimed.text
-  assert "read_work_claim(work_key=pr:2004:merge, field=summary, digest=" in claimed.json()["summary"]
+  assert "read_more(work_key=pr:2004:merge, field=summary, digest=" in claimed.json()["summary"]
   read = client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:merge", "field": "summary"})
   assert read.status_code == 200 and read.json()["text"] == summary
   assert client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:none", "field": "summary"}).status_code == 404
+  # A text replaced since its excerpt was shown is stale, not a missing claim.
+  replaced = client.get("/api/agent-coordination/work-claims/text", headers=scout,
+                        params={"work_key": "pr:2004:merge", "field": "summary", "digest": "0" * 16})
+  assert replaced.status_code == 404
+  assert replaced.json()["detail"]["code"] == "stale"
+  assert "The excerpt is what remains" in replaced.json()["detail"]["message"]
   assert client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:merge", "field": "owner_run_id"}).status_code == 422
   short = client.post("/api/agent-coordination/work-claims", headers=scout,
@@ -2595,17 +2626,18 @@ def test_owner_card_labels_a_long_note_without_the_agent_marker(client, auth, db
   receipt = sent.json()["messages"][0]
   # The receipt marks its excerpt as owner views do and names its send.
   assert (receipt["truncated"], receipt["body_chars"]) == (True, len(huge.strip()))
-  assert "read_agent_message(" in receipt["body"]  # the sender's own excerpt
+  assert "read_more(" in receipt["body"]  # the sender's own excerpt
   stored = db.query(models.AgentCoordinationMessage).filter(
     models.AgentCoordinationMessage.id == receipt["id"],
   ).one()
-  assert receipt["send_id"] == stored.send_id
+  assert (receipt["send_id"], receipt["sender_run_id"]) == (stored.send_id, "scout-run")
   card = peer_message.settle_peer_message(
     {"direction": "send", "status": "sending"}, json.dumps(sent.json()),
   )
-  assert card["body_truncated"] is True and card["send_id"] == stored.send_id
-  assert peer_message.bounded_peer_message(card)["send_id"] == stored.send_id
-  assert "read_agent_message" not in card["body"] and card["body"].endswith("…")
+  assert card["body_truncated"] is True
+  assert (card["send_id"], card["run_id"]) == (stored.send_id, "scout-run")
+  assert peer_message.bounded_peer_message(card)["run_id"] == "scout-run"
+  assert "read_more(" not in card["body"] and card["body"].endswith("…")
   assert huge.startswith(card["body"][:-1]) and len(card["body"]) <= PEER_NOTE_CHARS
 
 
@@ -2651,7 +2683,7 @@ def test_owner_and_embed_snapshots_carry_only_long_note_heads(client, auth, db):
   db.get(models.ChatRun, "root-run").provider_execution_admitted = True
   db.commit()
   context = _next_turn_context(db, chats["root"], "root-after-huge")
-  assert context.count(f"of {len(huge)} characters; read_agent_message(") == 3
+  assert context.count(f"of {len(huge)} characters; read_more(") == 3
   assert len(context) < 3 * PEER_NOTE_CHARS + 10_000
 
 
@@ -2713,7 +2745,7 @@ def test_a_shared_body_is_the_text_of_every_row_that_references_it(client, auth,
 
   context = _next_turn_context(db, chats["scout"], "scout-after-shared")
   assert short in context
-  assert f"of {len(huge)} characters; read_agent_message(message_id=huge-scout)" in context
+  assert f"of {len(huge)} characters; read_more(message_id=huge-scout)" in context
 
   assert client.get(f"/api/agent-coordination/chats/{chats['scout'].id}/messages/huge-scout",
                     headers=auth).json()["body"] == huge
@@ -2942,7 +2974,7 @@ def test_one_failing_recipient_does_not_stop_the_others(monkeypatch):
   assert attempted == ["first", "broken", "last"]
 
 
-def test_read_agent_message_reads_only_the_requested_page(client, auth, db):
+def test_peer_note_route_reads_only_the_requested_page(client, auth, db):
   from app.routes.agent_coordination import NOTE_PAGE_BYTES
 
   chats, runs = _network_fixture(db)
@@ -3108,7 +3140,7 @@ def test_in_a_project_every_persons_agents_know_each_other_and_whose_they_are(cl
 def test_an_interrupt_never_reaches_another_persons_agent(monkeypatch):
   from app.routes import agent_coordination as route
   monkeypatch.setattr(
-    route, "_person_of",
+    route, "person_of",
     lambda _db, chat_id: {"mine": "owner", "my-helper": "owner"}.get(chat_id, "member:sam"),
   )
   assert route._others_people("mine", ["my-helper", "sams-chat"]) == ["sams-chat"]
@@ -3119,7 +3151,8 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
   as theirs, and the notes among them; never an unrelated chat or a note to
   or from one, even while that chat's agent is running."""
   from urllib.parse import urlsplit
-  from app.agent_coordination import project_activity_snapshot
+  from app import project_guest_chats
+  from app.agent_coordination import person_of, project_activity_snapshot
   project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
   sam = client.post("/api/projects/invites/redeem", json={
@@ -3131,6 +3164,7 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
   outsider = create_chat(id="private-errand", title="Private errand", messages=[])
   db.add_all([owner_chat, outsider])
   db.flush()
+  project_guest_chats.set_owner_shared(db, owner_chat.id, True)
   db.add_all([
     make_goal_run(db, id="sam-run", root_run_id="sam-run", chat_id=guest_chat,
                   status="running", provider="claude"),
@@ -3152,7 +3186,7 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
       kind="note", body=body,
     )
 
-  snapshot = project_activity_snapshot(db, project)
+  snapshot = project_activity_snapshot(db, project, viewer=person_of(db, guest_chat))
   peers = {peer["id"]: peer for peer in snapshot["peers"]}
   assert set(peers) == {guest_chat, owner_chat.id}
   assert peers[guest_chat]["status"] == "running"
@@ -3194,7 +3228,7 @@ def test_shared_activity_never_shows_direct_notes_from_before_chats_joined_the_p
     owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
     recipients=[second.id], broadcast=False, kind="note", body="sent within the project",
   )
-  bodies = json.dumps(project_activity_snapshot(db, project)["messages"])
+  bodies = json.dumps(project_activity_snapshot(db, project, viewer="owner")["messages"])
   assert "sent within the project" in bodies
   assert "private before filing" not in bodies
 
@@ -3231,3 +3265,226 @@ def test_the_project_only_roster_pages_its_agents_past_chats_that_never_ran(clie
       break
     after = page.next_cursor
   assert len(seen) == MAX_PEERS + 1 and worker.id in seen
+
+
+def _private_chats_project(client, auth, db):
+  """A project with an unshared and a shared chat of the owner and one
+  unshared chat each of members Alice and Bob, every one with a Goal run,
+  and a note between the owner's two chats."""
+  from urllib.parse import urlsplit
+  from app import project_guest_chats
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  members = {}
+  for name in ("Alice", "Bob"):
+    invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name}).json()
+    token = client.post("/api/projects/invites/redeem", json={
+      "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
+    }).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    chat_id = client.post(f"/api/projects/{project}/guest-chats", headers=headers).json()["id"]
+    db.get(models.Chat, chat_id).title = f"{name.upper()}-PRIVATE title"
+    members[name] = SimpleNamespace(headers=headers, chat_id=chat_id)
+  owner_private = create_chat(id="owner-private", title="OWNER-PRIVATE title", messages=[], project_id=project)
+  owner_shared = create_chat(id="owner-shared", title="Owner shared plan", messages=[], project_id=project)
+  db.add_all([owner_private, owner_shared])
+  db.flush()
+  project_guest_chats.set_owner_shared(db, owner_shared.id, True)
+  for chat_id, goal in (
+    (owner_private.id, "OWNER-GOAL"), (owner_shared.id, "Shared goal"),
+    (members["Alice"].chat_id, "ALICE-GOAL"), (members["Bob"].chat_id, "BOB-GOAL"),
+  ):
+    db.add(make_goal_run(db, id=f"run-{chat_id}", root_run_id=f"run-{chat_id}", chat_id=chat_id,
+                         status="running", provider="claude", goal_objective=goal))
+  db.commit()
+  agent_coordination.send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id=owner_private.id,
+    sender_run_id=f"run-{owner_private.id}", recipients=[owner_shared.id], broadcast=False,
+    kind="note", body="OWNER-NOTE between her chats",
+  )
+  return project, members
+
+
+def test_project_agent_network_hides_others_unshared_chats_from_each_member(client, auth, db):
+  """A chat nobody shared does not exist to anyone but its author: on the
+  shared agent screen another person sees at most "an agent of" its author,
+  never its title, Goal or the notes it sent or received."""
+  project, members = _private_chats_project(client, auth, db)
+  bob = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+  assert bob.status_code == 200, bob.text
+  for secret in ("OWNER-PRIVATE", "OWNER-GOAL", "OWNER-NOTE", "ALICE-PRIVATE", "ALICE-GOAL"):
+    assert secret not in bob.text
+  peers = {peer["id"]: peer for peer in bob.json()["peers"]}
+  assert peers["owner-private"]["name"] == "an agent of the owner"
+  assert peers[members["Alice"].chat_id]["name"] == "an agent of member Alice"
+  assert peers["owner-shared"]["goal"] == "Shared goal"
+  assert peers[members["Bob"].chat_id]["goal"] == "BOB-GOAL"
+
+  from app import project_guest_chats
+  project_guest_chats.set_shared(db, members["Alice"].chat_id, True)
+  db.commit()
+  shared = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers).text
+  assert "ALICE-PRIVATE" in shared and "ALICE-GOAL" in shared
+
+  owner = client.get(f"/api/projects/{project}/agent-network", headers=auth).text
+  assert "OWNER-PRIVATE" in owner and "OWNER-GOAL" in owner and "OWNER-NOTE" in owner
+  assert "BOB-PRIVATE" not in owner and "BOB-GOAL" not in owner
+
+
+def test_deleting_an_unshared_chat_never_reveals_its_retained_notes(client, auth, db):
+  """Deleting a chat is not sharing it: its retained notes, and its title,
+  stay hidden from everyone else on the project agent screen."""
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  agent_coordination.send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id=alice,
+    sender_run_id=f"run-{alice}", recipients=["owner-shared"], broadcast=False,
+    kind="note", body="ALICE-NOTE to the shared chat",
+  )
+
+  def bob_sees():
+    response = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+    assert response.status_code == 200, response.text
+    return response.text
+
+  before = bob_sees()
+  assert client.delete(
+    f"/api/projects/{project}/guest-chats/{alice}", headers=members["Alice"].headers,
+  ).status_code == 204
+  assert client.delete("/api/chats/owner-private", headers=auth).status_code == 204
+  after = bob_sees()
+  for view in (before, after):
+    for secret in ("ALICE-NOTE", "ALICE-PRIVATE", "OWNER-NOTE", "OWNER-PRIVATE"):
+      assert secret not in view
+  assert "OWNER-NOTE" in client.get(f"/api/projects/{project}/agent-network", headers=auth).text
+
+
+def test_a_note_committed_during_the_visibility_check_never_brings_in_an_unchecked_chat(
+  client, auth, db, monkeypatch,
+):
+  """The project agent screen's reads need not share a snapshot: a note
+  stored between them, from a private chat that had sent nothing yet, must
+  still be checked before it is returned."""
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  check = agent_coordination._hidden_from
+
+  def note_arrives_during_the_notes_check(db_, viewer, chat_ids, *rest):
+    # The check of the existing notes' ends: only the owner's two chats have
+    # exchanged a note so far.
+    if set(chat_ids) == {"owner-private", "owner-shared"}:
+      monkeypatch.setattr(agent_coordination, "_hidden_from", check)
+      agent_coordination.send_agent_message(
+        owner_id=db.query(models.Owner).first().id, sender_chat_id=alice,
+        sender_run_id=f"run-{alice}", recipients=["owner-shared"], broadcast=False,
+        kind="note", body="ALICE-RACE note",
+      )
+    return check(db_, viewer, chat_ids, *rest)
+
+  monkeypatch.setattr(agent_coordination, "_hidden_from", note_arrives_during_the_notes_check)
+  response = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+  assert response.status_code == 200, response.text
+  assert "ALICE-RACE" not in response.text and "ALICE-PRIVATE" not in response.text
+  monkeypatch.undo()
+  from app import project_guest_chats
+  project_guest_chats.set_shared(db, alice, True)
+  db.commit()
+  assert "ALICE-RACE" in client.get(
+    f"/api/projects/{project}/agent-network", headers=members["Bob"].headers,
+  ).text
+
+
+def test_a_project_agents_roster_hides_other_peoples_unshared_chats(client, auth, db):
+  """A member's agent, in its peer list and its turn context, sees another
+  person's unshared chat only as theirs, so it can still leave a note."""
+  from app.agent_coordination import agent_context_snapshot, agent_network_snapshot
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  roster = agent_network_snapshot(db, alice, f"run-{alice}", scope_only=True)
+  context = agent_context_snapshot(db, alice, f"run-{alice}")
+  for view in (roster, context):
+    text = json.dumps(view)
+    for secret in ("OWNER-PRIVATE", "OWNER-GOAL", "BOB-PRIVATE", "BOB-GOAL"):
+      assert secret not in text
+    assert "Shared goal" in text
+  assert {peer["id"]: peer["name"] for peer in roster["peers"]}["owner-private"] == "an agent of the owner"
+
+
+def test_a_note_never_names_a_chat_hidden_from_its_reader(client, auth, db):
+  """A hidden chat is addressable by id, so sending to it, reading the
+  note back, receiving one from it, or learning why it will not read soon
+  never reveals its title or a helper's name: only whose agent it is."""
+  from app.agent_coordination import (
+    classify_undelivered, peer_message_for_chat, send_agent_message,
+    visible_peer_messages, scope_for_chat,
+  )
+  project, members = _private_chats_project(client, auth, db)
+  alice, bob = members["Alice"].chat_id, members["Bob"].chat_id
+  owner_id = db.query(models.Owner).first().id
+  # A finished grandchild helper of Bob's private chat.
+  for parent, child, key in ((bob, "bob-helper", "bob-SECRET-helper"),
+                             ("bob-helper", "bob-grandhelper", "bob-SECRET-grandhelper")):
+    db.add(create_chat(id=child, title=f"{key} title", messages=[], project_id=project))
+    db.flush()
+    db.add(models.Delegation(
+      id=f"{child}-delegation", app_id=1, parent_chat_id=parent,
+      parent_root_run_id=f"run-{bob}", task_key=key, child_chat_id=child,
+      provider="claude", model="claude-opus-4-8", effort="high", scope="write",
+      cwd="/data", prompt_sha256=f"{child}-sha",
+    ))
+    db.add(make_goal_run(db, id=f"run-{child}", root_run_id=f"run-{child}", chat_id=child,
+                         status="completed", provider="claude"))
+  db.commit()
+
+  sent = send_agent_message(
+    owner_id=owner_id, sender_chat_id=alice, sender_run_id=f"run-{alice}",
+    recipients=["owner-private", bob, "bob-grandhelper", "owner-shared"],
+    broadcast=False, kind="note", body="probe",
+  )
+  names = {row["recipient_chat_id"]: row["recipient_name"] for row in sent}
+  assert names == {
+    "owner-private": "an agent of the owner", bob: "an agent of member Bob",
+    "bob-grandhelper": "an agent of member Bob", "owner-shared": "Owner shared plan",
+  }
+  read_back = peer_message_for_chat(db, alice, sent[0]["id"])
+  assert read_back["recipient_name"] == "an agent of the owner"
+  _, reasons = classify_undelivered(["bob-grandhelper"], sender_chat_id=alice)
+  assert "SECRET" not in reasons["bob-grandhelper"]
+  assert reasons["bob-grandhelper"].startswith("finished helper")
+
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id="owner-private", sender_run_id="run-owner-private",
+    recipients=[alice], broadcast=False, kind="note", body="hello Alice",
+  )
+  inbox = visible_peer_messages(
+    db, scope_for_chat(db, alice, f"run-{alice}"), chat_id=alice, inbox_only=True,
+  )
+  assert [row["sender_name"] for row in inbox] == ["an agent of the owner"]
+  # The owner's own chat keeps its name to her, and Alice's to Alice.
+  own = peer_message_for_chat(db, "owner-private", inbox[0]["id"])
+  assert own["sender_name"] == "OWNER-PRIVATE title"
+  assert own["recipient_name"] == "an agent of member Alice"
+
+
+def test_a_chats_note_history_names_hidden_peers_as_its_activity_does(client, auth, db):
+  """A member's own chat history names another person's unshared chat only
+  as theirs, as the chat's activity and its agent do."""
+  from app.agent_coordination import chat_message_history, send_agent_message
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  owner_id = db.query(models.Owner).first().id
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id=alice, sender_run_id=f"run-{alice}",
+    recipients=["owner-private"], broadcast=False, kind="note", body="to the owner",
+  )
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id="owner-private", sender_run_id="run-owner-private",
+    recipients=[alice], broadcast=False, kind="note", body="to Alice",
+  )
+  history = chat_message_history(db, alice)["messages"]
+  assert "OWNER-PRIVATE" not in json.dumps(history)
+  assert {row["body"]: (row["sender_name"], row["recipient_name"]) for row in history} == {
+    "to the owner": ("ALICE-PRIVATE title", "an agent of the owner"),
+    "to Alice": ("an agent of the owner", "ALICE-PRIVATE title"),
+  }
+  owner_view = json.dumps(chat_message_history(db, "owner-private")["messages"])
+  assert "OWNER-PRIVATE" in owner_view and "ALICE-PRIVATE" not in owner_view

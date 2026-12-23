@@ -11,6 +11,7 @@ from pydantic import (
   field_validator, model_validator,
 )
 
+from app.app_badge import BadgeKind
 from app.manifest_contract import (
   MAX_STORE_SCREENSHOTS,
   STORE_CATEGORY,
@@ -90,6 +91,13 @@ class InstallPassRedeemRequest(BaseModel):
   slug: str = Field(min_length=1, max_length=128)
 
 
+class DesktopSignInRedeemRequest(BaseModel):
+  # The opaque one-use pass the desktop app carries into the workspace window.
+  # ``pass`` is a Python keyword, so the field is ``pass_`` behind that alias.
+  model_config = ConfigDict(populate_by_name=True)
+  pass_: str = Field(min_length=1, max_length=512, alias="pass")
+
+
 # Declared storage-access level. Used on two sides of the same coin:
 #   cross_app_access  — what THIS app's token can do against others
 #   share_with_apps   — what others can do against THIS app
@@ -108,6 +116,9 @@ class AppApply(BaseModel):
   # accepting local UI source. This explicit opt-in accepts the local manifest
   # as the package authority for this revision without discarding provenance.
   accept_local_package: bool = False
+  # The exact source tree the owner saw and confirmed, when a shared project
+  # works on this source (``source_review_required``).
+  reviewed_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 class StoreListingImageIn(BaseModel):
@@ -265,8 +276,9 @@ class AppOut(BaseModel):
   # opened. The shell renders the same quiet activity dot used for chats.
   has_unseen_activity: bool = False
   unseen_activity_version: int | None = None
-  # Unread count the app itself reports for its sidebar row; 0 shows nothing.
+  # Count the app itself reports for its sidebar row; 0 shows nothing.
   badge_count: int = 0
+  badge_kind: BadgeKind = "unread"
   cross_app_access: ShareLevel = "none"
   share_with_apps: ShareLevel = "none"
   offline_capable: bool = False
@@ -857,6 +869,9 @@ class ChatPatch(BaseModel):
 
   agent_settings_json: AgentSettingsOverride | None = None
   clear_agent_settings: bool = False
+  # Optional for older clients. A picker or copy can require the exact
+  # installation it saw; the server always supplies the persisted value.
+  expected_model_installation: str | None = None
   provider: str | None = None
   # Drawer rename uses this. Empty string is rejected so a misfired
   # blur on an empty input can't blank the title in the sidebar.
@@ -915,6 +930,7 @@ class ChatProviderSwitch(BaseModel):
     return value
 
   agent_settings_json: AgentSettingsOverride
+  expected_model_installation: str | None = None
   # Stable across a network retry so the writer can return the already-stored
   # switch instead of appending a duplicate compaction marker.
   switch_id: str = Field(min_length=1, max_length=128)
@@ -959,6 +975,9 @@ class OwnerRequestAnswers(BaseModel):
 class RestartRequestPress(BaseModel):
   model_config = ConfigDict(extra="forbid")
   revision: int
+  # The reply the block is pinned at, sent only while pinned; validated like
+  # an answer's (`validated_answer_site`).
+  answer_site_run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class OwnerRequestShown(BaseModel):
@@ -1290,6 +1309,7 @@ class ModelEntry(BaseModel):
   id: str
   label: str
   provider: str
+  model_installation: str | None = Field(default=None, exclude_if=lambda value: value is None)
   # True for rows returned by a successful live fetch or by the
   # fallback registry. Kept in the response shape for compatibility
   # with older clients that already read this field.

@@ -58,13 +58,18 @@ import { waitWokeItsAnswer } from './waitHistory.js'
 import HelperResultCard from './HelperResultCard.jsx'
 
 
-// Answerability is a function of the block + its position + live hint, except
-// for a durable Restart offer: once shown, that exact button stays actionable
-// until it is pressed even if the chat later moves on.
+// Answerability is a function of the block + its position + live hint; a
+// legacy Restart card is history and never answerable (questionCardOpen).
 // Computing it here (rather than passing an arrow from ChatView's render loop)
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>
 // itself, not the static history above it.
+// When a provider wait began (epoch ms), from the pause note's `parked_at`.
+function parkedAtMs(block) {
+  const at = Date.parse(block?.pause?.parked_at || '')
+  return Number.isFinite(at) ? at : null
+}
+
 function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnswer }) {
   // Ordinary questions are answerable iff this block IS the chat's durable open question
   // (liveQuestionId = pending_question_id) and still unanswered — matched by id,
@@ -678,6 +683,14 @@ function MsgContentInner({
         // A provider limit or credits pause can be answered by moving the chat
         // to a provider that still has allowance. Model-busy and resource waits
         // are not about the provider's allowance, so they never offer it.
+        // One policy object for both places it can sit: beside the next retry
+        // time of a queued card, or as the quiet choice in the action bar.
+        const autoResumeControl = autoResumeToggleAvailable ? {
+          enabled: !!autoResumeEnabled,
+          saving: !!autoResumeSaving,
+          error: autoResumeError,
+          onToggle: () => onAutoResumeChange(!autoResumeEnabled),
+        } : null
         const switchProviderAvailable = recoveryOwner && !!onChooseModel
           && ((parked && !modelCapacity && !resourceWait) || credits)
         // A memory wait names what is using memory so the owner can stop it.
@@ -693,6 +706,11 @@ function MsgContentInner({
             autoResume={automaticContinuation}
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
+            autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
+            // The bar starts when the provider wait began: the note's own
+            // park time. The reply's timestamp is its admission, often long
+            // before the park, so without a park time only the countdown shows.
+            waitStartedAt={parkedAtMs(block)}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,
@@ -745,12 +763,7 @@ function MsgContentInner({
                 onClick: () => onResume({ allowLowStorage: continueAnywayAvailable }),
               } : null}
               onSwitchProvider={switchProviderAvailable ? onChooseModel : null}
-              autoResume={autoResumeToggleAvailable ? {
-                enabled: !!autoResumeEnabled,
-                saving: !!autoResumeSaving,
-                error: autoResumeError,
-                onToggle: () => onAutoResumeChange(!autoResumeEnabled),
-              } : null}
+              autoResume={autoResumeToggleAvailable && !automaticContinuation ? autoResumeControl : null}
               resumeState={resumeState}
               submissionBlocked={submissionBlocked}
             />

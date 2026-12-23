@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, ColorTheme, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -32,15 +32,18 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
+import CustomizationPage from './CustomizationPage.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, PROVIDER_ORDER, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
+import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
 import '../ui/ModelSheet.css'
 import './settingsButtons.css'
@@ -50,6 +53,7 @@ import './SettingsPage.css'
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
+const CUSTOMIZATION_PAGE = 'customization'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
@@ -239,7 +243,7 @@ function BackgroundProviderRow({
           </span>
           {configured
             ? <UsageMeter usage={usage} />
-            : status?.available !== false && connectPrompt && <span className="settings-badge settings-badge--accent settings-badge--plain">{connectPrompt}</span>}
+            : status?.available !== false && connectPrompt && <Button as="span" variant="outline" size="sm" className="settings-item__cta">{connectPrompt}</Button>}
         </button>
       </div>
     </div>
@@ -264,7 +268,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
-  previewHostRef,
+  onStartChat,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -307,13 +311,14 @@ export default function SettingsView({
   const [detailPage, setDetailPage] = useState(null)
   const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
+  const customizationOpen = detailPage === CUSTOMIZATION_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
   const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
   // One wallet for the account page's Credits row and the Credits page: read
   // once per visit, and a checkout keeps being watched across the two pages.
-  const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)
@@ -989,6 +994,26 @@ export default function SettingsView({
       ? 'Not signed in'
       : mobiusAccount.status === 'loading' ? 'Checking…' : 'Account and deployments'
 
+  const appearanceToggle = (
+    <button
+      type="button"
+      className="settings__appearance-toggle"
+      role="switch"
+      aria-label="Dark mode"
+      aria-checked={themeMode === 'dark'}
+      aria-busy={themeSwitching}
+      disabled={themeSwitching}
+      onClick={toggleTheme}
+    >
+      <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Sun width={17} height={17} />
+      </span>
+      <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Moon width={17} height={17} />
+      </span>
+    </button>
+  )
+
   let subhead = null
   let detailBody = null
   if (mobiusAccountOpen) {
@@ -1051,6 +1076,9 @@ export default function SettingsView({
         />
       </KeysGate>
     )
+  } else if (customizationOpen) {
+    subhead = <SettingsSubhead title="Customization" mark={<ColorTheme width={20} height={20} />} onBack={closeDetailPage} />
+    detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -1159,23 +1187,7 @@ export default function SettingsView({
       <div className="settings__content">
         {subhead || <header className="settings__header">
           <h1 className="settings__title">Settings</h1>
-          <button
-            type="button"
-            className="settings__appearance-toggle"
-            role="switch"
-            aria-label="Dark mode"
-            aria-checked={themeMode === 'dark'}
-            aria-busy={themeSwitching}
-            disabled={themeSwitching}
-            onClick={toggleTheme}
-          >
-            <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Sun width={17} height={17} />
-            </span>
-            <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Moon width={17} height={17} />
-            </span>
-          </button>
+          {appearanceToggle}
         </header>}
         {themeError && <Alert color="danger" variant="soft" description={themeError} />}
 
@@ -1196,7 +1208,7 @@ export default function SettingsView({
                 <span className="settings-item__sub">{mobiusAccountLine}</span>
               </span>
               {mobiusAccount.status === 'unavailable' && <span className="settings-badge settings-badge--warning">Unavailable</span>}
-              {mobiusAccount.status === 'signed_out' && <span className="settings-badge settings-badge--accent settings-badge--plain">Sign in</span>}
+              {mobiusAccount.status === 'signed_out' && <Button as="span" variant="outline" size="sm" className="settings-item__cta">Sign in</Button>}
             </button>
             <GithubConnection
               active={active}
@@ -1212,6 +1224,7 @@ export default function SettingsView({
               onToggle={toggleGoogle}
               onExpand={expandGoogle}
               onOpenKey={name => openDetailPage(`key:${name}`)}
+              onStartChat={onStartChat}
               focusRef={(node) => setSetupFocusRef('google', node)}
               attention={attentionSection === 'google'}
             />
@@ -1280,12 +1293,33 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
+        <section className="settings-group" aria-labelledby="settings-customization-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
+              <p className="settings-group__desc">Colors, text size and layout for all of Möbius.</p>
+            </div>
+          </div>
+          <div className="settings-list">
+            {/* Opens its own page, so no arrow: arrows in Settings mean "expands here". */}
+            <button type="button" className="settings-item" onClick={() => openDetailPage(CUSTOMIZATION_PAGE)} aria-label="Customization: colors, text size and layout">
+              <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
+              <span className="settings-item__body">
+                <span className="settings-item__title">Colors and layout</span>
+                <span className="settings-item__sub">Accent, corners, text, chat width, sidebar</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
+        <SidebarSettings />
+
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
-          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
+          inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">
@@ -1294,7 +1328,8 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
-            <div className="settings-item">
+            <div className="settings-item settings-item--icon-row">
+              <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">{onLeaveSharedAccess ? 'Shared access' : 'This device'}</span>
                 {signOutConfirm && !signingOut && (
