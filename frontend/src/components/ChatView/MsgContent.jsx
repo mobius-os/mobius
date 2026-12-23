@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo } from 'react'
+import { Fragment, memo, useContext, useMemo } from 'react'
 import { useGeneratedFiles } from './hooks/useGeneratedFiles.js'
 import { usePositionedPeerNotes } from './peerTimelineContext.js'
 import {
@@ -17,7 +17,9 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, joinRoutineToActivity } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } from './activityGrouping.js'
+import { ReplyFoldContext } from './replyFoldContext.js'
+import ActivityLineHeader from './ActivityLineHeader.jsx'
 import QuestionCard from './QuestionCard.jsx'
 import KeyQuestionCard from './KeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
@@ -298,6 +300,7 @@ function MsgContentInner({
   activitySourceBlocks,
 }) {
   const positionedNotes = usePositionedPeerNotes(activityMessageId || msg.id)
+  const fold = useContext(ReplyFoldContext)
   // One identity per message while its files are unchanged: open image
   // previews and document cards derive from this list. It holds every
   // published file; the layout below decides where each one shows.
@@ -816,13 +819,81 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
+    // A finished reply's folded work (AssistantReply's ReplyFoldContext). Each
+    // folded node keeps its slot and key, empty while the line is closed, so
+    // the reader's place holds when the line replaces the live work; opened,
+    // its steps show there, in order. Moments in a folded stretch stay drawn.
+    const folds = node => {
+      if (!fold || msg.role !== 'assistant') return 0
+      const items = node.group ? node.group.map(entry => entry.item) : [node.single.item]
+      return items.filter(item => item.reply_folded || foldsIntoReplyLine(item)).length
+    }
+    const foldedNodes = nodes.map(folds)
+    const headRow = !!fold && msg.role === 'assistant' && messageKey === fold.headKey
+    const headAt = headRow ? foldedNodes.findIndex(Boolean) : -1
+    const foldLine = headRow && (
+      <div key="reply-fold" className="chat__tools chat__reply-fold">
+        <div className="chat__activity chat__activity--done">
+          <ActivityLineHeader
+            text={fold.label}
+            displayState="done"
+            iconKind="work"
+            interactive
+            open={fold.open}
+            ariaLabel={fold.label}
+            onToggle={event => fold.toggle(event.currentTarget)}
+          />
+        </div>
+      </div>
+    )
+    const foldBody = (key, content) => (
+      <div key={key} className="chat__reply-fold-body" hidden={!fold.open}>{fold.open && content}</div>
+    )
+    const renderFolded = (node, nodeIdx) => {
+      const first = node.group ? node.group[0] : node.single
+      const parts = []
+      if (node.single) parts.push(foldBody('body', renderBlock(node.single.item, node.single.idx)))
+      else {
+        let run = []
+        const flush = () => {
+          if (!run.length) return
+          parts.push(foldBody(`body-${parts.length}`, (
+            <ActivityStretch entries={run} chatId={chatId} generatedFiles={generatedFiles}
+              surfaceKey={messageKey} onInternalNav={onInternalNav} flat />
+          )))
+          run = []
+        }
+        for (const entry of node.group) {
+          if (entry.item.reply_folded || foldsIntoReplyLine(entry.item)) {
+            run.push(entry)
+            continue
+          }
+          flush()
+          parts.push(
+            <div key={assistantBlockKey(entry.item, entry.idx)} className="chat__tools">
+              <ActivityStretch entries={[entry]} chatId={chatId} generatedFiles={generatedFiles}
+                surfaceKey={messageKey} onInternalNav={onInternalNav} />
+            </div>,
+          )
+        }
+        flush()
+      }
+      return (
+        <div key={assistantBlockKey(first.item, first.idx)} className="chat__reply-fold-part">
+          {nodeIdx === headAt && foldLine}
+          {parts}
+        </div>
+      )
+    }
 
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
         <AnswerCause msg={msg} onInternalNav={onInternalNav} />
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
+        {headRow && headAt < 0 && foldLine}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
+          if (foldedNodes[nodeIdx]) return [...before, renderFolded(node, nodeIdx), ...stepAttachments(node)]
           if (node.group) {
             // A stretch is LIVE only when it's the trailing node of the
             // active answer while the TURN is running — the agent is working
