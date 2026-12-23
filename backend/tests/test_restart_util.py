@@ -246,6 +246,26 @@ def test_a_restart_that_installs_a_prepared_update_refuses_a_work_branch(
   ru.validate_restart_source()
 
 
+def test_a_restart_that_installs_a_prepared_update_refuses_a_locked_source(
+  monkeypatch, tmp_path,
+):
+  from app import platform_update
+
+  monkeypatch.setenv("MOBIUS_PLATFORM_DIR", str(tmp_path / "platform"))
+  _write_probe_fixture(tmp_path / "platform", broken=False)
+  monkeypatch.setattr(platform_update, "restart_swaps_prepared_update", lambda: True)
+
+  def locked(*_a, **_kw):
+    raise platform_update.PlatformUpdateError("platform_source_locked")
+
+  monkeypatch.setattr(platform_update, "require_swappable_source", locked)
+
+  with pytest.raises(ru.RestartSourceInvalid) as refused:
+    ru.validate_restart_source()
+  assert refused.value.detail == {"reason": "platform_source_locked"}
+  assert platform_update.SOURCE_LOCKED_MESSAGE in str(refused.value)
+
+
 def test_last_chance_restart_preflight_does_not_drain_invalid_source(
   monkeypatch,
 ):

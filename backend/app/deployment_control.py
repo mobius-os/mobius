@@ -848,10 +848,10 @@ async def _bind_operation(
     ) from exc
 
 
-def _require_update_branch() -> None:
-  """Refuse a replacement whose swap could not put the served checkout on main."""
+def _require_swappable_source() -> None:
+  """Refuse a replacement whose swap could not run on the served checkout."""
   try:
-    platform_update.require_update_branch()
+    platform_update.require_swappable_source()
   except platform_update.PlatformUpdateError as exc:
     raise DeploymentControlError(
       str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
@@ -1247,9 +1247,9 @@ async def _request_reviewed_rebuild_transaction(
   final_check: Callable[[], None]
   if resolver_prepared:
     # A resolver already prepared and checked this exact release. Only the
-    # checkout can have moved since: its swap still needs main.
+    # checkout can have changed since: its swap still has to run there.
     started.set()
-    final_check = _require_update_branch
+    final_check = _require_swappable_source
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())

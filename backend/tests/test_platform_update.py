@@ -11975,6 +11975,97 @@ def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone
   assert pu.platform_update_preview(platform)["actionable"] is True
 
 
+# A Git command that was cut off leaves its index lock behind. The swap takes
+# that lock, for an image update in the new container's boot, so every boot of
+# that image failed until the host rolled the container back.
+
+
+def _leave_index_lock(platform: Path) -> Path:
+  lock = platform / ".git" / "index.lock"
+  lock.touch()
+  return lock
+
+
+def test_starting_an_update_with_a_leftover_git_lock_refuses_with_nothing_changed(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  lock = _leave_index_lock(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.platform_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _served_sha(platform) == current
+  assert lock.exists()
+
+
+def test_a_prepared_image_update_is_not_dispatched_with_a_leftover_git_lock(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepared_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+  assert lock.exists()
+
+  lock.unlink()
+  assert pu.prepared_update_preview(platform)["operation"] == "finish"
+
+
+def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
+  clone_env, monkeypatch,
+):
+  """Agents run Git in the served checkout all the time: its lock is there
+  for a moment, and must not cost a scheduled update its night."""
+  _origin, platform = clone_env
+  lock = _leave_index_lock(platform)
+  monkeypatch.setattr(pu.time, "sleep", lambda _seconds: lock.unlink())
+
+  pu.require_swappable_source(platform)
+
+  assert not lock.exists()
+
+
+def test_a_git_lock_does_not_block_review_when_nothing_is_offered(clone_env):
+  _origin, platform = clone_env
+  _git(platform, "fetch", "origin")
+  _leave_index_lock(platform)
+
+  assert pu.platform_update_preview(platform)["actionable"] is False
+
+
+def test_the_locked_source_refusal_tells_the_owner_how_to_recover():
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_source_locked"))
+
+  assert detail["code"] == "platform_source_locked"
+  assert detail["message"] == pu.SOURCE_LOCKED_MESSAGE
+  assert "index.lock" in detail["message"]
+
+
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
   from app.routes.platform import _plan_error_detail
 

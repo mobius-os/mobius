@@ -885,7 +885,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
-  require_update_branch(repo)
+  require_swappable_source(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -992,10 +992,42 @@ MAIN_HELD_ELSEWHERE_MESSAGE = (
   "changes, then review the update again. Leave Möbius's own source as it "
   "is: the update moves it back to main and keeps its work."
 )
+SOURCE_LOCKED_MESSAGE = (
+  "Git has Möbius's own source locked, so this update can't install yet. "
+  "Nothing was changed. Try again in a minute. If you see this again, a Git "
+  "command was probably cut off and left its lock behind: ask an agent in "
+  "chat to check that no Git command is still using Möbius's source and move "
+  "the leftover index.lock aside, then review the update again."
+)
 SOURCE_REFUSAL_MESSAGES = {
   "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
   "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+  "platform_source_locked": SOURCE_LOCKED_MESSAGE,
 }
+
+# Every Git command that writes the index, ``git status`` included, holds its
+# lock for a moment. One still there after this long belongs to a command that
+# is stuck or was cut off.
+_INDEX_LOCK_GRACE_SECONDS = 5.0
+
+
+def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse to start an update whose swap could not run on the live checkout.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
+  lock, which it takes to carry working edits. For an image update it runs in
+  the new container's boot, so a lock left by a Git command that was cut off
+  fails every boot of that image until the host rolls the container back.
+  Nothing here can prove such a lock dead, so it is reported, never removed.
+  """
+  require_update_branch(repo)
+  index = _index_path(repo)
+  lock = index.with_name(f"{index.name}.lock")
+  deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
+  while lock.exists():
+    if time.monotonic() >= deadline:
+      raise PlatformUpdateError("platform_source_locked")
+    time.sleep(0.1)
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -4726,9 +4758,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    # The swap this replacement leads to needs main; a work branch checked
-    # out since the update was prepared would refuse it on every boot.
-    require_update_branch(repo)
+    # A work branch checked out, or a Git lock left behind, since the update
+    # was prepared would refuse this replacement's swap on every boot.
+    require_swappable_source(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -8153,8 +8185,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
-  # Finish leads to the swap, which needs main: say so before the owner confirms.
-  require_update_branch(repo)
+  # Finish leads to the swap: say what would stop it before the owner confirms.
+  require_swappable_source(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -8305,7 +8337,7 @@ def platform_update_preview(
     # Say so at review rather than letting Apply refuse a plan the owner
     # already approved. Nothing to do leaves a work branch alone.
     if preview["actionable"]:
-      require_update_branch(repo)
+      require_swappable_source(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(

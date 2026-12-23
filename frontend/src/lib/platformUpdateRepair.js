@@ -3,6 +3,9 @@ import { redactDiagnosticText } from './diagnosticRedaction.js'
 import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
+// Refusals whose message is a fixed sentence saying what to do, shown as is.
+const SAYS_ITS_OWN_FIX = new Set(['platform_source_off_main', 'platform_source_locked'])
+
 const REVIEW_AGAIN = new Set([
   'update_plan_stale', 'update_plan_invalid', 'activation_changed',
 ])
@@ -34,9 +37,8 @@ export function platformUpdateRepairReason({ preview, platform, rebuild, error =
     && ['failed', 'rolled_back'].includes(rebuild.state)) {
     return 'The last attempt to finish this update needs attention.'
   }
-  // A restart refused for the branch says what to do in a fixed sentence;
-  // other refusals can carry raw startup output, so they keep the generic line.
-  if (errorCode === 'platform_source_off_main' && error) return error
+  // Other refusals can carry raw startup output, so they keep the generic line.
+  if (SAYS_ITS_OWN_FIX.has(errorCode) && error) return error
   if (error || platform?.state === 'rolled_back') {
     return 'The update needs attention before you try again.'
   }

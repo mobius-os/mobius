@@ -150,10 +150,11 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
   for what the check covers. A missing editable backend is valid for a
   baked-only installation; first-boot seeding remains owned by the entrypoint.
   For the live source (no ``platform_root``), a restart that installs a
-  prepared update also needs main (``_refuse_a_prepared_swap_off_main``).
+  prepared update also needs main and an unlocked index
+  (``_refuse_an_impossible_swap``).
   """
   if platform_root is None:
-    _refuse_a_prepared_swap_off_main()
+    _refuse_an_impossible_swap()
   platform_root = platform_root or Path(
     os.environ.get("MOBIUS_PLATFORM_DIR", "/data/platform")
   )
@@ -174,23 +175,29 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
   )
 
 
-def _refuse_a_prepared_swap_off_main() -> None:
-  """A restart that installs a prepared update needs the live source on main.
+def _refuse_an_impossible_swap() -> None:
+  """A restart that installs a prepared update needs a source it can swap.
 
   The swap carries working edits through ``app_git.commit_local``, which
-  refuses any other branch, so the restart would leave the update behind
+  refuses any branch but main, so the restart would leave the update behind
   without saying why: at shutdown the swap fails, and the update image's own
-  boot leaves it prepared (``_work_branch_holds_the_swap``). Refusing here
-  says why while nothing has stopped. A plain restart installs nothing and is
-  not affected by the branch.
+  boot leaves it prepared (``_work_branch_holds_the_swap``). A Git lock left
+  on the index fails the swap too, and in that image's boot it fails the
+  boot. Refusing here says why while nothing has stopped. A plain restart
+  installs nothing and is affected by neither.
   """
   from app import platform_update
 
   if not platform_update.restart_swaps_prepared_update():
     return
   try:
-    platform_update.require_update_branch()
+    platform_update.require_swappable_source()
   except platform_update.PlatformUpdateError as exc:
+    if str(exc) == "platform_source_locked":
+      raise RestartSourceInvalid(
+        f"Restart stopped: {platform_update.SOURCE_LOCKED_MESSAGE}",
+        {"reason": "platform_source_locked"},
+      ) from exc
     raise RestartSourceInvalid(
       "Restart stopped: Möbius's own source is on a work branch instead of "
       "main, so the prepared update can't be installed at this restart. Ask "

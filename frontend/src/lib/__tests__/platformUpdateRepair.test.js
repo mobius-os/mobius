@@ -328,9 +328,11 @@ for (const state of ['failed', 'rolled_back']) {
   })
 }
 
-test('a restart refused for a work branch shows its own fix; other refusals stay generic', () => {
+test('a restart refused for a work branch or a Git lock shows its own fix; other refusals stay generic', () => {
   const offMain = 'Restart stopped: Möbius\'s own source is on a work branch instead of main, so the prepared update can\'t be installed at this restart. Ask an agent in chat to switch it back to main (your work on that branch is kept), then restart again.'
   assert.equal(platformUpdateRepairReason({ error: offMain, errorCode: 'platform_source_off_main' }), offMain)
+  const locked = 'Restart stopped: Git has Möbius\'s own source locked, so this update can\'t install yet.'
+  assert.equal(platformUpdateRepairReason({ error: locked, errorCode: 'platform_source_locked' }), locked)
   assert.equal(
     platformUpdateRepairReason({ error: 'Restart stopped: Details: Traceback …', errorCode: 'platform_source_invalid' }),
     'The update needs attention before you try again.',
