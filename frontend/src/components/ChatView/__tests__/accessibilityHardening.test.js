@@ -61,7 +61,7 @@ test('workspace-wide dialogs share one focus, inerting, and Escape contract', ()
   assert.match(imageViewer, /aria-modal="false"/)
 
   const updateReview = read('../../SettingsView/UpdateReviewModal.jsx')
-  assert.match(updateReview, /const inFlight = applying \|\| rebuilding \|\| resolving/)
+  assert.match(updateReview, /const inFlight = resolving \|\| parking/)
   assert.match(updateReview, /closeOnEscape: !inFlight/)
   assert.match(updateReview, /modal: false, lockScroll: false/)
   assert.match(updateReview, /aria-modal="false"/)

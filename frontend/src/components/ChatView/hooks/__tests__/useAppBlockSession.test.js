@@ -254,6 +254,44 @@ test('two quick clicks on the action deliver no confirm: Confirm arms only after
   } finally { mock.timers.reset() }
 })
 
+test('a confirm names the exact list that was on screen, even when the app reports a newer one right after', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { h, capability, report } = mounted()
+    capability(true, 1)
+    report(confirmList('Shown'))
+    mock.timers.tick(CONFIRM_ARM_MS)
+    assert.equal(h.result.current.dispatch('send-batch:sel-1', 'confirm'), true)
+    report(confirmList('Newer'))
+    assert.deepEqual(h.result.current.event.confirmation, [{ title: 'Shown', facts: [] }])
+    assert.equal('label' in h.result.current.event, false, 'the plain Confirm button shows no app label')
+  } finally { mock.timers.reset() }
+})
+
+test('a one-tap action re-arms when its label or its form changes, and its confirm names the label', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { h, capability, report } = mounted()
+    const oneTap = (label, direct = true) => ({ actions: [{ ...confirmList('Same').actions[0], label, direct }] })
+    capability(true, 1)
+    report(oneTap('Send 2'))
+    mock.timers.tick(CONFIRM_ARM_MS)
+    assert.equal(h.result.current.confirmArmed, true)
+    report(oneTap('Close 2'))
+    assert.equal(h.result.current.confirmArmed, false)
+    assert.equal(h.result.current.dispatch('send-batch:sel-1', 'confirm'), false, 'the new effect was not on screen long enough')
+    mock.timers.tick(CONFIRM_ARM_MS)
+    assert.equal(h.result.current.confirmArmed, true)
+    report(oneTap('Close 2', false))
+    assert.equal(h.result.current.confirmArmed, false)
+    report(oneTap('Close 2'))
+    mock.timers.tick(CONFIRM_ARM_MS)
+    assert.equal(h.result.current.dispatch('send-batch:sel-1', 'confirm'), true)
+    assert.equal(h.result.current.event.label, 'Close 2')
+    assert.deepEqual(h.result.current.event.confirmation, [{ title: 'Same', facts: [] }])
+  } finally { mock.timers.reset() }
+})
+
 test('replacing the confirmation contents re-arms Confirm', () => {
   mock.timers.enable({ apis: ['setTimeout'] })
   try {
