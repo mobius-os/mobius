@@ -191,6 +191,7 @@ function GroupedActivityStretch({
   summaryToolCount = null,
   suppressLatestRestart = false,
   onInternalNav,
+  flat = false,
 }) {
   const stretchKey = assistantBlockKey(entries[0]?.item, entries[0]?.idx)
   const [userOpen, setUserOpen] = useDisclosureState(
@@ -316,7 +317,8 @@ function GroupedActivityStretch({
   // its first complete timeline is ready, so the disclosure never paints a
   // one-line placeholder and then changes height again.
   const detailReady = !needsDetail || detailEntries !== null || detailError
-  const open = userOpen && detailReady
+  // Inside an opened reply line (flat) the steps show directly, unheaded.
+  const open = flat ? true : userOpen && detailReady
   const opening = userOpen && !open
   userOpenRef.current = userOpen
   visibleOpenRef.current = open
@@ -356,7 +358,7 @@ function GroupedActivityStretch({
       `chat__activity chat__activity--${displayState}`
       + (open ? ' chat__activity--open' : '')
     }>
-      <ActivityLineHeader
+      {!flat && <ActivityLineHeader
         ref={headerRef}
         text={text}
         displayState={displayState}
@@ -391,11 +393,11 @@ function GroupedActivityStretch({
         // A delegating turn's helper rollup ("2 running · 1 done"); the header
         // owns it so it reads without expanding the line.
         count={subagentCount}
-      />
+      />}
       <div
         ref={timelineRef}
         id={timelineId}
-        className="chat__activity-timeline"
+        className={`chat__activity-timeline${flat ? ' chat__activity-timeline--flat' : ''}`}
         hidden={!open}
       >
         {open && detailError && (
@@ -494,7 +496,21 @@ export default function ActivityStretch({
   summaryToolCount = null,
   suppressLatestRestart = false,
   onInternalNav,
+  flat = false,
 }) {
+  if (flat) {
+    return (
+      <GroupedActivityStretch
+        entries={entries}
+        chatId={chatId}
+        generatedFiles={generatedFiles}
+        generatedCapturePending={generatedCapturePending}
+        surfaceKey={surfaceKey}
+        onInternalNav={onInternalNav}
+        flat
+      />
+    )
+  }
   if (entries.length && !detailRef && !detailSegments && entries.every(entry => isViewedImageTool(entry?.item))) {
     return (
       <ViewedImages

@@ -1,4 +1,6 @@
-import { isDistinctiveActivityTool, isRoutineTool, isViewedImageTool } from './toolActivityLabel.js'
+import {
+  bareControlName, effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
+} from './toolActivityLabel.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -113,6 +115,116 @@ export function foldAppActivityOperations(entries) {
     }
   }
   return folded
+}
+
+// A FINISHED reply folds everything the agent did into one quiet line above
+// its answer (owner choice, 2026-12-23): progress messages, thinking, reads,
+// edits and commands, harmless failures included. What the owner must see
+// still stands on its own: Memory lookups, pictures, messages to and from
+// other agents, notifications and helper results, plus every card, error and
+// file (those are never agent work). Live work is never folded.
+const MESSAGE_CONTROLS = new Set(['send_agent_message', 'read_agent_message', 'memory_search', 'memory_read'])
+
+export function staysOutsideReplyFold(item) {
+  if (item?.type === 'helper_result') return true
+  if (item?.type !== 'tool' || isRoutineTool(item)) return false
+  const name = effectiveToolName(item)
+  return isDistinctiveActivityTool(item) || (name === 'PeerMessage' && !!item.peer_message) || name === 'NotifyControl'
+    || MESSAGE_CONTROLS.has(bareControlName(item.tool))
+}
+
+export function foldsIntoReplyLine(item) {
+  if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
+  // A compact run holding one of those moments stays as it is.
+  return item.type !== 'activity' || ![...(item.entries || []), ...(item.positioned_entries || [])]
+    .some(entry => staysOutsideReplyFold(entry?.item))
+}
+
+const hasText = block => block?.type === 'text' && typeof block.content === 'string' && !!block.content.trim()
+// Prose that shows a picture or an app keeps its place.
+const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-app/
+
+function foldSteps(item) {
+  if (item.type !== 'activity') return 1
+  const entries = item.entries || []
+  const tools = Number.isInteger(item.tool_count) ? item.tool_count
+    : entries.filter(entry => entry?.item?.type === 'tool').length
+  return tools + entries.filter(entry => entry?.item?.type === 'thinking').length
+}
+
+const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.length ? message.blocks
+  : message.content ? [{ type: 'text', content: message.content, markdown_range: message.markdown_range }] : []
+
+/** The one line a finished reply's rows fold into, or null when nothing
+ *  folds. Prose folds only when folded work and then more prose follow it:
+ *  the last prose (the answer) and prose leading into a card, an error or a
+ *  Goal/Wait/continuation card stay. Folded prose is marked `reply_folded`;
+ *  work is classified where it is drawn (foldsIntoReplyLine). `headKey` is
+ *  the row that draws the line, at its first folded block. Pure. */
+export function foldFinishedReply(rows) {
+  const seq = []
+  rows.forEach((row, at) => {
+    const message = row.message
+    if (message.hidden) return
+    if (message.continuation_reason || message.wait_summaries?.length) seq.push({ boundary: true })
+    rowBlocks(message).forEach((block, index) => seq.push({ at, index, block }))
+    if (message.goal_summaries?.length || message.wait_summaries?.length) seq.push({ boundary: true })
+  })
+  const folded = new Set()
+  let steps = 0
+  let head = -1
+  seq.forEach(({ block, boundary }, i) => {
+    if (boundary) return
+    if (foldsIntoReplyLine(block)) {
+      steps += foldSteps(block)
+      if (head < 0) head = i
+      return
+    }
+    if (!hasText(block) || SHOWS_SOMETHING.test(block.content)) return
+    let work = false
+    for (let j = i + 1; j < seq.length && !seq[j].boundary; j += 1) {
+      const next = seq[j].block
+      if (foldsIntoReplyLine(next)) work = true
+      else if (hasText(next)) {
+        if (work) folded.add(i)
+        break
+      } else if (!isAgentWorkBlock(next) && next?.type !== 'text') break
+    }
+    if (folded.has(i) && head < 0) head = i
+  })
+  if (head < 0) return null
+  const marked = new Map()
+  for (const i of folded) {
+    const { at, index } = seq[i]
+    const blocks = marked.get(at) || [...rowBlocks(rows[at].message)]
+    blocks[index] = { ...blocks[index], reply_folded: true }
+    marked.set(at, blocks)
+  }
+  const visible = rows.filter(row => !row.message.hidden)
+  return {
+    rows: rows.map((row, at) => marked.has(at)
+      ? { ...row, message: { ...row.message, blocks: marked.get(at) } } : row),
+    headKey: rows[seq[head].at].key,
+    steps,
+    startedAt: visible[0]?.message.ts,
+    endedAt: rows.at(-1).message.run_ended_ts,
+  }
+}
+
+function workedFor(ms) {
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${Math.max(1, seconds)}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} min`
+  const rest = minutes % 60
+  return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ''}`
+}
+
+/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps". */
+export function replyFoldLabel({ steps, startedAt, endedAt }) {
+  const count = `${steps} ${steps === 1 ? 'step' : 'steps'}`
+  const timed = Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt > startedAt
+  return timed ? `Worked for ${workedFor(endedAt - startedAt)} · ${count}` : `Worked · ${count}`
 }
 
 // Fold adjacent thinking/tool entries into the exact activity stretches shared

@@ -2402,6 +2402,53 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
+/* A finished reply's one line (activityGrouping.foldFinishedReply). Closed,
+   each folded step keeps its slot at zero height, so the reader's place holds;
+   opened, the steps sit on the timeline rail where they happened, and what
+   stayed on screen (Memory, pictures, agent messages) keeps its place. */
+.chat__reply-fold-part {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  min-width: 0;
+}
+.chat__reply-fold-part:has(> .chat__tools):not(:first-child),
+.chat__reply-fold-part ~ .chat__tools {
+  margin-top: var(--activity-row-gap, 4px);
+}
+.chat__reply-fold-part ~ .chat__text--assistant {
+  margin-top: var(--activity-block-gap, 8px);
+}
+.chat__reply-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--activity-row-gap, 4px);
+  margin-inline-start: 26px;
+  padding: 2px 0 2px 11px;
+  border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+.chat__reply-fold-body[hidden] { display: none; }
+.chat__reply-fold-body > .chat__tools { padding-left: 0; }
+/* What the agent said on the way reads as a quiet note, not as the answer:
+   the size of the step rows around it. */
+.chat .chat__reply-fold-body > .chat__text.chat__text--assistant {
+  padding: var(--activity-row-gap, 4px) 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+@media (min-width: 1024px) {
+  .chat .chat__reply-fold-body > .chat__text.chat__text--assistant { font-size: 14px; }
+}
+.chat__activity-timeline--flat {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+@media (pointer: coarse) {
+  .chat__reply-fold .chat__activity-header { min-height: 44px; }
+}
+
 /* Shared screen-reader status utility for transcript-local interactions such
    as clipboard confirmation. Keep it in ChatView rather than borrowing the
    Shell brand's scoped helper. */
