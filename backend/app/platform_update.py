@@ -9155,7 +9155,7 @@ async def create_platform_conflict_resolver_chat(
     flag = _read_conflict_flag() or {}
     if not (
       CONFLICT_FLAG.exists()
-      or await asyncio.to_thread(_reconcile_in_progress, repo)
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
     ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
@@ -9165,11 +9165,11 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or await asyncio.to_thread(
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
       _unmerged_paths, repo,
     )
     target_sha = flag.get("upstream") or (
-      await asyncio.to_thread(_followed_release, repo)
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
     ).sha
     parked = flag.get("overlay")
     if not target_sha:
