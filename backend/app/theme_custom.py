@@ -75,9 +75,11 @@ BACKGROUNDS = {
 }
 
 # High contrast: letters at full strength, helper text close to them and
-# edges that read as lines. Written after a background, over its values.
+# edges that read as lines. Written after a background, over its values, and
+# worked out for the surfaces it lands on (see _high_contrast). Each share is
+# how much of the letters' colour a token starts with, over the page.
 CONTRAST = ("default", "high")
-_HIGH_TEXT = {"dark": "#ffffff", "light": "#000000"}
+_HIGH_MUTED, _HIGH_BORDER, _HIGH_BORDER_LIGHT = 0.84, 0.46, 0.34
 
 
 def background_vars(key: str | None, mode: str) -> dict[str, str]:
@@ -106,6 +108,7 @@ _CHOICE_KEYS = {
 }
 
 _HEX_RE = re.compile(r"#[0-9a-f]{6}")
+_SURFACES = ("--bg", "--surface", "--surface-2")
 _ACCENT_ROLES = ("--accent-text", "--accent-fill", "--accent-fill-hover", "--accent-fg")
 # The text roles read on the page itself, worked out again for a new background.
 _TEXT_ROLES = ("--accent-text", "--danger-text", "--green-text", "--warning-text")
@@ -234,22 +237,163 @@ def _root_values(owner_css: str, mode: str) -> tuple[dict[str, str], set[str]]:
   return {name: value for name, (_key, value) in ranked.items()}, theme._custom_names(nodes)
 
 
-def _switch_track(accent: str, page: str, mode: str) -> str | None:
+_ALIAS_RE = re.compile(r"var\(\s*(--[\w-]+)\s*(?:,(.*))?\)", re.S)
+
+
+def _resolved(values: dict[str, str]) -> dict[str, str]:
+  """`values` with each plain alias (`var(--x)`, `var(--x, fallback)`) followed
+  to the value it stands for. An alias that leads nowhere, or round in a
+  circle, stays as written and so never parses as a colour."""
+  out = {}
+  for name, value in values.items():
+    seen = {name}
+    while m := _ALIAS_RE.fullmatch(value):
+      target = m.group(1)
+      if target in seen:
+        break
+      seen.add(target)
+      if target in values:
+        value = values[target].strip()
+      elif m.group(2):
+        value = m.group(2).strip()
+      else:
+        break
+    out[name] = value
+  return out
+
+
+def _unsettled(owner_css: str) -> set[str]:
+  """The custom properties the theme also sets where their value on the page
+  cannot be known here: under a condition or layer, or on another selector."""
+  from app import theme
+
+  nodes, exact = theme._parse_css(theme._GENERATED_BLOCK_RE.sub(" ", owner_css or ""))
+  if not exact:
+    return {*_BG_KEYS, *_TEXT_ROLES, "--accent", "--danger", "--green", "--warning"}
+  return theme._custom_names([
+    node for node in nodes if node.body is None or not all(
+      _ROOT_PART_RE.fullmatch(part.strip(theme._CSS_WS)) for part in node.head.split(","))
+  ])
+
+
+def _painted(owner_css: str, mode: str, laid: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+  """(what each token resolves to on the page once `laid` goes over the theme,
+  the tokens that cannot be told). A token the theme leaves out has the
+  default the server fills in for it, which follows the theme's own page
+  colour and not the saved mode: a white theme can be labelled dark."""
+  from app import theme
+
+  own, declared_anywhere = _root_values(owner_css, mode)
+  defaults = (theme.theme_defaults_for_css(owner_css) if (owner_css or "").strip()
+              else theme._shipped_palette(mode))
+  values = {name: value for name, value in defaults.items() if name not in declared_anywhere}
+  values.update(own)
+  values.update(laid)
+  return _resolved(values), _unsettled(owner_css) - set(laid)
+
+
+_CHANNELS_RE = re.compile(r"rgba?\(([^)]*)\)")
+
+
+def _over(value: str, backdrop: tuple[int, int, int]) -> tuple[int, int, int] | None:
+  """The opaque colour `value` paints on `backdrop`; a see-through hex or
+  rgb() is composited. None for a colour this module cannot read."""
+  from app import theme
+
+  text = (value or "").strip().lower()
+  if m := re.fullmatch(r"#([0-9a-f]{4}|[0-9a-f]{8})", text):
+    digits = m.group(1) if len(m.group(1)) == 8 else "".join(c * 2 for c in m.group(1))
+    solid, alpha = f"#{digits[:6]}", int(digits[6:], 16) / 255
+  elif (m := _CHANNELS_RE.fullmatch(text)) and len(parts := re.split(r"[\s,/]+", m.group(1).strip())) == 4:
+    if not theme._CSS_NUMBER_RE.fullmatch(parts[3]):
+      return None
+    solid = f"rgb({' '.join(parts[:3])})"
+    alpha = float(parts[3][:-1]) / 100 if parts[3].endswith("%") else float(parts[3])
+  else:
+    solid, alpha = text, 1.0
+  rgb = theme._parse_css_rgb(solid)
+  return theme._mix_toward(backdrop, rgb, max(0.0, min(1.0, alpha))) if rgb else None
+
+
+def _surfaces_of(painted: dict[str, str], unsettled: set[str]) -> list[tuple[int, int, int]] | None:
+  """The page, card and raised panel as painted, or None when one of them
+  cannot be told, so nothing can be promised about a colour on it."""
+  from app import theme
+
+  page = theme._parse_css_rgb(painted.get("--bg", ""))
+  if page is None or unsettled & set(_SURFACES):
+    return None
+  surfaces = [page, *(_over(painted.get(name, ""), page) for name in _SURFACES[1:])]
+  return surfaces if all(surfaces) else None
+
+
+def _switch_track(accent: str, surfaces: list[tuple[int, int, int]]) -> str | None:
   """The "on" track for a white switch knob: the accent, deepened (or
   lightened) just enough that the knob reads on it (3:1) and the track still
-  stands out from the page (3:1). None when no mix does both; the switch then
-  keeps the accent's own label colour for its knob."""
+  stands out from every one of `surfaces`, the page and the card a switch
+  sits on (3:1). None when no mix does all of it; the switch then keeps the
+  accent's own label colour for its knob."""
   from app import theme
 
   rgb = theme._parse_css_rgb(accent)
-  page_rgb = theme._parse_css_rgb(page) or (theme._WHITE if mode == "light" else theme._BLACK)
   if not rgb:
     return None
 
   def meets(c):
-    return theme._rgb_contrast(c, theme._WHITE) >= 3 and theme._rgb_contrast(c, page_rgb) >= 3
+    return all(theme._rgb_contrast(c, other) >= 3 for other in (theme._WHITE, *surfaces))
 
   return theme._nearest_passing_mix(rgb, theme._BLACK, meets)
+
+
+def _high_contrast(painted: dict[str, str], unsettled: set[str]) -> dict[str, str]:
+  """The letters, helper text and edges of high contrast, for the surfaces
+  they are painted on. A token is written only when it is known to read at
+  least as well as the one it replaces on every surface; where that cannot be
+  told, the theme keeps its own."""
+  from app import theme
+
+  surfaces = _surfaces_of(painted, unsettled)
+  if surfaces is None:
+    return {}
+  page = surfaces[0]
+
+  def reads(name_or_rgb) -> list[float] | None:
+    """The contrast on each surface, or None when the colour is not known."""
+    if isinstance(name_or_rgb, str):
+      if name_or_rgb in unsettled:
+        return None
+      colours = [_over(painted.get(name_or_rgb, ""), s) for s in surfaces]
+      if not all(colours):
+        return None
+    else:
+      colours = [name_or_rgb] * len(surfaces)
+    return [theme._rgb_contrast(c, s) for c, s in zip(colours, surfaces)]
+
+  out = {}
+  text = max((theme._WHITE, theme._BLACK), key=lambda c: min(reads(c)))
+  own = reads("--text")
+  if min(reads(text)) < theme._MIN_TEXT_CONTRAST or (own and min(own) >= min(reads(text))):
+    # Light and dark surfaces in one theme, or letters already at full strength.
+    text = _over(painted.get("--text", ""), page) if own else None
+    if text is None:
+      return {}
+  else:
+    out["--text"] = theme._to_hex(text)
+
+  for name, share, least in (
+    ("--muted", _HIGH_MUTED, theme._MIN_TEXT_CONTRAST),
+    ("--border", _HIGH_BORDER, 3),
+    ("--border-light", _HIGH_BORDER_LIGHT, 0),
+  ):
+    own = reads(name)
+    if own is None:
+      continue
+    for percent in range(round(share * 100), 101):
+      mixed = theme._mix_toward(page, text, percent / 100)
+      if all(new >= max(least, old) for new, old in zip(reads(mixed), own)):
+        out[name] = theme._to_hex(mixed)
+        break
+  return out
 
 
 def css_for(values: dict, owner_css: str, mode: str) -> str:
@@ -258,29 +402,34 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
 
   lines = []
   accent = values.get("accent")
-  surfaces = background_vars(values.get("background"), mode)
-  if surfaces:
-    lines += [f"{name}: {value}" for name, value in surfaces.items()]
+  laid = background_vars(values.get("background"), mode)
+  high = values.get("contrast") == "high"
+  if accent or laid or high:
+    painted, unsettled = _painted(owner_css, mode, laid)
+    surfaces = _surfaces_of(painted, unsettled)
+  if laid:
+    lines += [f"{name}: {value}" for name, value in laid.items()]
   if accent:
     own, declared_anywhere = _root_values(owner_css, mode)
-    declared = {k: v for k, v in own.items() if not k.startswith("--accent")}
-    declared.update(surfaces)
     # The label the theme's own status fills are painted with, before the
     # owner's accent changes --accent-fg: the theme's effective --accent-fg,
     # else the default worked out for it. A theme that names its own status
     # label keeps it (nothing is written). Written as hex only: the owner's
     # own text never enters this rule.
-    own_fg = theme._parse_css_rgb(own.get("--accent-fg", ""))
+    own_fg = theme._parse_css_rgb(_resolved(own).get("--accent-fg", ""))
     status_fg = theme._to_hex(own_fg) if own_fg else theme.theme_role_vars(own, mode)["--accent-fg"]
+    declared = {k: v for k, v in painted.items() if not k.startswith("--accent")}
     declared["--accent"] = accent
-    roles = theme.theme_role_vars(declared, mode)
+    roles = theme.theme_role_vars(declared, mode, unsettled - {"--accent"})
     lines += [
       f"--accent: {accent}",
       f"--accent-hover: color-mix(in srgb, {accent} 86%, #000)",
       f"--accent-dim: color-mix(in srgb, {accent} 14%, transparent)",
     ]
     lines += [f"{name}: {roles[name]}" for name in _ACCENT_ROLES if name in roles]
-    switch_on = _switch_track(accent, declared.get("--bg", ""), mode)
+    # Surfaces that cannot be told get the track for the mode's own page.
+    switch_on = _switch_track(accent, surfaces[:2] if surfaces else [
+      theme._WHITE if mode == "light" else theme._BLACK])
     if switch_on:
       lines += [f"--m-switch-on: {switch_on}", "--m-switch-thumb: #ffffff"]
     # The status label's own role, apart from the accent: every status
@@ -293,22 +442,27 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
     # --accent-fg, the label is written outright too.
     lines += [f"{name}: {status_fg}" for name in _STATUS_FG
               if name not in declared_anywhere or "--accent-fg" in own.get(name, "")]
-  elif surfaces:
+  elif laid:
     # The theme's own accent and status colours, with their text roles worked
     # out again for the new page so links and labels stay readable on it.
-    own, _declared_anywhere = _root_values(owner_css, mode)
-    declared = {**own, **surfaces}
-    roles = theme.theme_role_vars(declared, mode)
-  if surfaces:
+    roles = theme.theme_role_vars(painted, mode, unsettled)
+    # The theme's own switch can sink into a new page or card; it then gets
+    # the same track a picked accent would.
+    fill = theme._parse_css_rgb(painted.get("--accent-fill", ""))
+    if surfaces and fill and "--m-switch-on" not in painted and any(
+        theme._rgb_contrast(fill, s) < 3 for s in surfaces[:2]):
+      switch_on = _switch_track(painted.get("--accent", ""), surfaces[:2])
+      if switch_on:
+        lines += [f"--m-switch-on: {switch_on}", "--m-switch-thumb: #ffffff"]
+  if laid:
     written = {line.split(":", 1)[0] for line in lines}
-    lines += [f"{name}: {roles[name]}" for name in _TEXT_ROLES if name in roles and name not in written]
-  if values.get("contrast") == "high":
-    lines += [
-      f"--text: {_HIGH_TEXT.get(mode, _HIGH_TEXT['dark'])}",
-      "--muted: color-mix(in srgb, var(--text) 84%, var(--bg))",
-      "--border: color-mix(in srgb, var(--text) 46%, var(--bg))",
-      "--border-light: color-mix(in srgb, var(--text) 34%, var(--bg))",
-    ]
+    # A role is replaced only by a colour worked out to read here. When the
+    # base cannot be read the answer is a bare var(<base>), which promises
+    # nothing, so the theme's own role stays.
+    lines += [f"{name}: {roles[name]}" for name in _TEXT_ROLES
+              if name not in written and theme._parse_css_rgb(roles.get(name, ""))]
+  if high:
+    lines += [f"{name}: {value}" for name, value in _high_contrast(painted, unsettled).items()]
   lines += [f"{name}: {value}" for name, value in CORNERS.get(values.get("corners"), {}).items()]
   if values.get("text") in TEXT_SCALE:
     lines.append(f"--m-chat-text-scale: {TEXT_SCALE[values['text']]}")

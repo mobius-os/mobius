@@ -8,8 +8,10 @@
    because the theme's neutral step 110 overrides --switch-track-color-checked
    (it made the on track grey). The keyboard ring stays the accent. An accent
    picked in Customization brings --m-switch-on and a white knob: the accent
-   just deep enough to carry white (backend theme_custom._switch_track), so a
-   light accent no longer turns the knob black. */
+   just deep enough to carry white and to stand out from the page and the card
+   (backend theme_custom._switch_track), so a light accent no longer turns the
+   knob black. A background brings them too when the theme's own switch would
+   sink into it. */
 :root .settings-switch {
   --switch-track-color: var(--border);
   --switch-track-color-hover: var(--surface-2);
