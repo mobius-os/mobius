@@ -1093,10 +1093,12 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # Additions name uploads in this chat; metadata and existing attachments
-  # are taken from the server. Identity and ordering belong to the queue.
+  # Additions name uploads in this chat and removals name files already on the
+  # message; metadata and every other existing attachment are taken from the
+  # server. Identity and ordering belong to the queue.
   content: str
   add_attachments: list[str] = Field(default_factory=list)
+  remove_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):

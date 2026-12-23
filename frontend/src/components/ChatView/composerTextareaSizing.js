@@ -9,8 +9,8 @@ let nativeSizingSupport
  * How much of the chat the reader can actually SEE, in CSS pixels.
  *
  * ChatView publishes this as `--composer-room` and `.chat__input` caps its
- * growth against half of it, so the composer can never swallow the
- * conversation it belongs to.
+ * growth against a share of it (`--composer-budget`), so the composer can
+ * never swallow the conversation it belongs to.
  *
  * The pane's own height is not that number on a phone. The shell is a fixed
  * layer on an unscrollable document, so `.chat` keeps reporting its full

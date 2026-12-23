@@ -101,9 +101,9 @@ import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
-import useFileUpload from './useFileUpload.js'
+import useQueuedEditFiles from './hooks/useQueuedEditFiles.js'
 import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
-import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
+import { attachmentKeyName, blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
 import { uploadStagedFiles } from './chatOutboxTransport.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
@@ -820,23 +820,6 @@ export default function ChatView({
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
   const [queuedInComposer, setQueuedInComposer] = useState(null)
-  const {
-    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
-    forgetFiles: forgetQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
-  } = useFileUpload({ chatId, deferUnavailable: isOwnerWorkspace() })
-  const addChatFiles = useCallback((files) => (
-    queuedInComposer?.cid
-      ? addQueuedEditFiles(files, queuedInComposer.cid)
-      : handleComposerAddFiles(files)
-  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
-  // Big uploads wait here until the owner chooses to share the folder instead.
-  const uploadGate = useSharedFolderUploadGate({
-    chatId, addFiles: addChatFiles, appendToComposer,
-  })
-  // The question block's file chooser lives with the chat, not the block: a
-  // file chosen while the block moved or was drawn again still lands, on its
-  // entry or, when that entry can no longer take it, in the message box.
-  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -1084,6 +1067,26 @@ export default function ChatView({
     initialRevision: cached?.pending_revision,
   })
   const { acknowledgeLocalAnswers, localAnswerIntents } = pendingQueue
+  const {
+    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
+    removedKeysFor: removedQueuedFileKeys, discardEdit: discardQueuedEditFiles,
+    settleEdit: settleQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
+  } = useQueuedEditFiles({
+    chatId, queuedMessages: pendingQueue.pendingMessages, deferUnavailable: isOwnerWorkspace(),
+  })
+  const addChatFiles = useCallback((files) => (
+    queuedInComposer?.cid
+      ? addQueuedEditFiles(files, queuedInComposer.cid)
+      : handleComposerAddFiles(files)
+  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
+  // Big uploads wait here until the owner chooses to share the folder instead.
+  const uploadGate = useSharedFolderUploadGate({
+    chatId, addFiles: addChatFiles, appendToComposer,
+  })
+  // The question block's file chooser lives with the chat, not the block: a
+  // file chosen while the block moved or was drawn again still lands, on its
+  // entry or, when that entry can no longer take it, in the message box.
+  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   useEffect(() => {
     // The POST error and the server's durable transcript can settle in either
     // order. If a later SSE/reconcile render proves this exact cid is already
@@ -5461,9 +5464,13 @@ export default function ChatView({
   }, [chatId, setSendFailure])
 
   const updateQueuedContent = useCallback(async (cid, content, chips) => {
-    const { attachments, files } = chatAttachmentPayload(chips)
+    // The message's own files stay unless taken off; only added ones are sent.
+    const added = chips.filter(chip => !chip.saved)
+    const queuedRow = () => pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const removed = removedQueuedFileKeys(cid, queuedRow()?.attachments)
+    const { attachments, files } = chatAttachmentPayload(added)
     const local = await editLocalIntent(cid, {
-      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files,
+      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files, removed,
     })
     if (local.status === 'saved') return 'saved'
     if (local.status === 'unsupported') return 'context_pending'
@@ -5473,25 +5480,33 @@ export default function ChatView({
     // the server already knows about rather than racing its POST.
     const queueWrite = queuedSendRequestsRef.current.get(cid)
     if (getDeliveryReadySnapshot() && queueWrite) await Promise.allSettled([queueWrite])
-    const currentRow = pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const currentRow = queuedRow()
     if ((local.status === 'uncertain' || currentRow?.localOnly) && currentRow?.serverTs !== true) return 'confirming'
     if (!getDeliveryReadySnapshot()) return 'waiting'
+    // Its upload renamed files while this save waited: a removal could now name
+    // another one, so the owner sees the new list before anything is removed.
+    if (removed.length && !removedQueuedFileKeys(cid, currentRow?.attachments).length) return 'attachment_error'
     try {
       if (files.length) {
         const uploaded = await uploadStagedFiles(chatId, files)
         if (!uploaded.attachments) return 'attachment_error'
-        const localChips = chips.filter(chip => chip.status === 'deferred')
+        const localChips = added.filter(chip => chip.status === 'deferred')
         markQueuedEditFilesUploaded(new Map(localChips.map((chip, index) => [chip.id, uploaded.attachments[index]])))
         attachments.push(...uploaded.attachments)
         if (!getDeliveryReadySnapshot()) return 'waiting'
       }
       const addAttachments = attachments.map(attachment => attachment.name)
+      const removeAttachments = removed.map(attachmentKeyName)
       const res = await apiFetch(
         `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content, ...(addAttachments.length ? { add_attachments: addAttachments } : {}) }),
+          body: JSON.stringify({
+            content,
+            ...(addAttachments.length ? { add_attachments: addAttachments } : {}),
+            ...(removeAttachments.length ? { remove_attachments: removeAttachments } : {}),
+          }),
           timeoutMs: CHAT_FETCH_TIMEOUT_MS,
         },
       )
@@ -5500,7 +5515,9 @@ export default function ChatView({
         // This edit confirms only its own row, not the pre-cut snapshot of
         // siblings. A concurrent steer must not be undone by that old list.
         const serverMsg = data.pending_messages.find(row => cidOf(row) === cid)
-        if (addAttachments.some(name => !serverMsg?.attachments?.some(file => file.name === name))) {
+        const has = name => !!serverMsg?.attachments?.some(file => file.name === name)
+        if (!addAttachments.every(has)
+            || removeAttachments.some(name => has(name) && !addAttachments.includes(name))) {
           return 'attachment_error'
         }
         if (serverMsg) {
@@ -5516,18 +5533,15 @@ export default function ChatView({
     } catch {
       return 'error'
     }
-  }, [chatId, pendingQueue, markQueuedEditFilesUploaded])
+  }, [chatId, pendingQueue, markQueuedEditFilesUploaded, removedQueuedFileKeys])
 
   const handleUpdatePending = useCallback((cid, content, chips = []) => (
     queuedEditOrder.run(cid, async () => {
       const result = await updateQueuedContent(cid, content, chips)
-      if (result === 'saved' && chips.length) {
-        const remaining = forgetQueuedEditFiles(new Set(chips.map(chip => chip.id)))
-        if (remaining.some(chip => chip.group === cid)) return 'saved_more'
-      }
+      if (result === 'saved' && settleQueuedEditFiles(cid, chips)) return 'saved_more'
       return result
     })
-  ), [queuedEditOrder, updateQueuedContent, forgetQueuedEditFiles])
+  ), [queuedEditOrder, updateQueuedContent, settleQueuedEditFiles])
 
   async function handleStop() {
     // Stop interrupts the running turn and nothing else. The server holds
@@ -7894,6 +7908,7 @@ export default function ChatView({
           onSaveQueued={handleUpdatePending}
           queuedEditFiles={queuedEditFiles}
           onRemoveQueuedEditFile={removeQueuedEditFile}
+          onDiscardQueuedEditFiles={discardQueuedEditFiles}
           draftAside={composerDraftAside}
           queuedComposerRef={queuedComposerRef}
           onQueuedInComposerChange={setQueuedInComposer}
