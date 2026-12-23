@@ -136,7 +136,7 @@ test('the Brain shows the active Claude 5-hour reset in local time next to its u
     { kind: 'five_hour', used_percent: 25, resets_at: resetsAt },
     { kind: 'weekly', used_percent: 10, resets_at: weeklyResetsAt },
   ])
-  assert.ok(html.includes('25% 5-hour usage · resets <time'))
+  assert.match(html, /25% 5-hour usage<span class="csp__usage-key-reset">resets <time/)
   const reset = html.match(/<time datetime="([^"]+)">(?:today|tomorrow) at (\d{2}:\d{2})<\/time>/i)
   assert.deepEqual(reset?.slice(1), [resetsAt, formatTime(resetsAt)])
   assert.ok(html.includes('10% weekly usage'))
@@ -147,14 +147,14 @@ test('the Brain omits reset copy for Codex and for missing, invalid, or passed C
   const future = new Date(Date.now() + 60 * 60_000).toISOString()
   const past = new Date(Date.now() - 60 * 60_000).toISOString()
   const window = (kind, resets_at) => ({ kind, used_percent: 25, resets_at })
-  assert.doesNotMatch(renderBrainUsage('codex', [window('five_hour', future)]), / · resets /)
+  assert.doesNotMatch(renderBrainUsage('codex', [window('five_hour', future)]), /resets <time/)
   for (const windows of [
     [window('weekly', future)],
     [window('five_hour', null)],
     [window('five_hour', 'unknown')],
     [window('five_hour', past)],
   ]) {
-    assert.doesNotMatch(renderBrainUsage('claude', windows), / · resets /)
+    assert.doesNotMatch(renderBrainUsage('claude', windows), /resets <time/)
   }
 })
 

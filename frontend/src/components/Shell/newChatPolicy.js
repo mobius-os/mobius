@@ -302,6 +302,31 @@ export function createdChatDetailCache(created) {
   }
 }
 
+/**
+ * Save the agent picked while the chat was still being created, and return the
+ * create response as it now stands. `choiceNow()` is read again after each
+ * save, so a pick made meanwhile is saved too. Throws when a save fails; the
+ * error carries the response's `status` when the server answered.
+ */
+export async function withNewChatChoice(created, choiceNow, save) {
+  let chat = created
+  let saved = null
+  for (let choice = choiceNow(); choice && choice !== saved; choice = choiceNow()) {
+    const response = await save(choice)
+    if (!response.ok) {
+      throw Object.assign(new Error('New chat choice was not saved'), { status: response.status })
+    }
+    const { provider, agent_settings_json, effective } = await response.json()
+    chat = {
+      ...chat,
+      provider,
+      detail: { ...chat.detail, provider, agent_settings_json, effective_agent_settings: effective },
+    }
+    saved = choice
+  }
+  return chat
+}
+
 /** Publish the narrow POST /chats response into the list cache immediately.
  * The authoritative list still revalidates in the background; this row exists
  * so navigation and cross-tab guards do not wait for a second request. */

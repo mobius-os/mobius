@@ -25,17 +25,23 @@
   padding: 4px 10px 8px;
 }
 
+/* One reading per line: side by side, they rewrapped whenever a fresh reading
+   changed their length, which moved every model below. */
 .csp__usage-key {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px 14px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
   margin-top: 6px;
   color: var(--muted);
   font-size: 11px;
   font-weight: 400;
   line-height: 1.3;
 }
+
+/* Claude's readings on their way: room for the 5-hour line and its reset, the
+   weekly line and the context line (four lines, two gaps). */
+.csp__usage-key--loading { min-height: calc(4 * 1.3em + 10px); }
 
 .csp__usage-key-item {
   display: inline-flex;
@@ -44,9 +50,9 @@
   white-space: nowrap;
 }
 
-.csp__usage-key-item--provider {
-  white-space: normal;
-}
+/* Its own line: beside the usage text it wrapped or not depending on whether
+   the reading was fresh, which moved every row below. */
+.csp__usage-key-reset { display: block; }
 
 .csp__usage-key-line {
   width: 18px;

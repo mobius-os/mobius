@@ -28,7 +28,7 @@ import {
 } from './newChatCommand.js'
 import NotificationCenter from '../NotificationBell/NotificationCenter.jsx'
 import {
-  api, apiFetch, jsonOrThrow, probeDeletion, clearAppRuntimeData,
+  api, apiFetch, chatPath, jsonOrThrow, probeDeletion, clearAppRuntimeData,
   invalidateShellListCache, remoteProjectId, remoteProjectInvite,
 } from '../../api/client.js'
 import usePushSubscription from '../../hooks/usePushSubscription.js'
@@ -148,6 +148,7 @@ import {
   shouldRetryNewChatAllocation,
   stageVerifiedNewChatHandoff,
   startingChatReusesBlank,
+  withNewChatChoice,
   writeNewChatIntent,
 } from './newChatPolicy.js'
 import { saveDrawerRename } from '../Drawer/drawerRename.js'
@@ -4231,8 +4232,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         status: response.status,
         detail: chat.detail,
       })
-      if (verdict === 'empty') publishCreatedChat(chat)
-      return { verdict, chat }
+      if (verdict !== 'empty') return { verdict, chat }
+      const saved = await saveNewChatChoice(chat)
+      if (!saved) return { verdict: 'uncertain', chat: null }
+      publishCreatedChat(saved)
+      return { verdict, chat: saved }
     })()
     newChatAllocationPromisesRef.current.set(id, promise)
     try {
@@ -4241,6 +4245,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (newChatAllocationPromisesRef.current.get(id) === promise) {
         newChatAllocationPromisesRef.current.delete(id)
       }
+    }
+  }
+
+  // Null when the pick could not be saved: the creation then fails visibly and
+  // its retry saves the pick again, rather than opening on another model. A
+  // pick the server refuses is dropped, so a retry cannot fail on it forever.
+  async function saveNewChatChoice(chat) {
+    const session = () => {
+      const current = newChatPresentationRef.current
+      return String(current?.chatId ?? '') === String(chat.id) ? current : null
+    }
+    try {
+      return await withNewChatChoice(chat, () => session()?.choice, choice => (
+        apiFetch(chatPath(chat.id), { method: 'PATCH', body: JSON.stringify(choice) })
+      ))
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500) chooseNewChatAgent(null)
+      return null
     }
   }
 
@@ -4496,6 +4518,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     void settleDraftFirstNewChatRef.current?.(retrying)
   }, [rememberOpenNewChatIntent])
 
+  // A model or effort picked in a New Chat before its row exists. It stays with
+  // the creation, so it survives navigation and an id rotation.
+  const chooseNewChatAgent = useCallback((choice) => {
+    const presentation = newChatPresentationRef.current
+    if (!presentation || presentation.materialized) return
+    const chosen = { ...presentation, choice }
+    newChatPresentationRef.current = chosen
+    setNewChatPresentation(chosen)
+  }, [])
+
   const queueDraftFirstNewChat = useCallback((input) => {
     const presentation = newChatPresentationRef.current
     if (!presentation) return
@@ -4636,6 +4668,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId,
       materialized: false,
       chatInfo: null,
+      // Reopening the same unfinished chat keeps the model picked in it.
+      choice: currentPresentation?.chatId === chatId ? currentPresentation.choice : null,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(chatId).autoSendDraft != null,
@@ -5884,6 +5918,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 paneId={paneId}
                 newChatSession={newChatSession}
                 onNewChatSubmit={queueDraftFirstNewChat}
+                onNewChatChoice={chooseNewChatAgent}
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}

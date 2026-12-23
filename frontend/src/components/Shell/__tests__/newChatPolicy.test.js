@@ -26,6 +26,7 @@ import {
   reusableProjectEmptyChat,
   startingChatReusesBlank,
   validNewChatIntentId,
+  withNewChatChoice,
   writeNewChatIntent,
 } from '../newChatPolicy.js'
 import { chatQueries } from '../../../hooks/queries.js'
@@ -976,4 +977,34 @@ test('the restore deletion probe defers to New Chat before probing and before cl
   const close = effect.indexOf("type: 'CLOSE_TAB'")
   assert.ok(guardBeforeProbe >= 0 && guardBeforeProbe < probe)
   assert.ok(probe < guardAfterProbe && guardAfterProbe < close)
+})
+
+const pickOf = model => ({ provider: 'codex', agent_settings_json: { model } })
+const savedPick = pick => Response.json({
+  provider: pick.provider, agent_settings_json: pick.agent_settings_json, effective: pick.agent_settings_json,
+})
+
+test('a model picked before the chat row exists becomes the created chat, last pick winning', async () => {
+  const created = { ...empty('early-pick'), detail: { provider: 'claude', messages: [] } }
+  let choice = pickOf('first')
+  const saves = []
+  const chat = await withNewChatChoice(created, () => choice, async pick => {
+    saves.push(pick.agent_settings_json.model)
+    // Another tap lands while the first pick is being saved.
+    if (saves.length === 1) choice = pickOf('second')
+    return savedPick(pick)
+  })
+  assert.deepEqual(saves, ['first', 'second'])
+  assert.equal(chat.provider, 'codex')
+  assert.deepEqual(chat.detail.effective_agent_settings, { model: 'second' })
+  assert.deepEqual(chat.detail.messages, [])
+})
+
+test('creating a chat without a pick saves nothing, and a refused pick reports its status', async () => {
+  const created = empty('no-pick')
+  assert.equal(await withNewChatChoice(created, () => null, () => assert.fail('saved')), created)
+  await assert.rejects(
+    withNewChatChoice(created, () => pickOf('gone'), async () => new Response('', { status: 409 })),
+    { status: 409 },
+  )
 })

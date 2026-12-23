@@ -54,7 +54,7 @@ async function settle() {
   })
 }
 
-function setup(patchStatuses, { hasTurns = true } = {}) {
+function setup(patchStatuses, { hasTurns = true, onNewChatChoice = null } = {}) {
   const chatId = `settings-render-${++nextChat}`
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(modelQueries.registry.key, registry)
@@ -99,7 +99,7 @@ function setup(patchStatuses, { hasTurns = true } = {}) {
       open && createElement(ChatSettingsPanel, {
         chatId, chat: {}, provider: accepted.provider, effective: accepted.effective,
         hasAssistantTurns: turns, settingsSaveTailRef: tail,
-        providerSwitchState: switchState,
+        providerSwitchState: switchState, onNewChatChoice,
         onChange: change => setAccepted(previous => ({ ...previous, ...change })),
       }),
     )
@@ -268,5 +268,36 @@ test('cancelling a staged switch keeps a held failed choice and its error', asyn
     assert.match(selectedModel(f.view.container), /Claude New/)
     assert.match(f.view.container.querySelector('[role="alert"]').textContent, /Could not save/)
     assert.deepEqual(f.requests.map(request => request.kind), ['PATCH'])
+  } finally { f.finish() }
+})
+
+function rowOrder({ view }) {
+  return view.container.querySelectorAll('.model-option__title').map(node => node.textContent)
+}
+
+test('rows keep the order they opened in when a newer order arrives, until the next opening', async () => {
+  const f = setup([])
+  try {
+    const opened = rowOrder(f)
+    await act(async () => f.client.setQueryData(modelQueries.prefs.key, { hidden_ids: [], recent_ids: ['claude-new'] }))
+    assert.notEqual(opened[0], 'Claude New')
+    assert.deepEqual(rowOrder(f), opened)
+    f.close()
+    f.open()
+    assert.equal(rowOrder(f)[0], 'Claude New')
+  } finally { f.finish() }
+})
+
+test('a pick in a chat with no row yet goes to its creation, not to the server', async () => {
+  const choices = []
+  const f = setup([], { hasTurns: false, onNewChatChoice: choice => choices.push(choice) })
+  try {
+    f.pick('Codex New')
+    await settle()
+    assert.deepEqual(f.requests, [])
+    assert.equal(choices.length, 1)
+    assert.equal(choices[0].provider, 'codex')
+    assert.equal(choices[0].agent_settings_json.model, 'codex-new')
+    assert.match(selectedModel(f.view.container), /Codex New/)
   } finally { f.finish() }
 })

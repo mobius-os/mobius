@@ -113,6 +113,9 @@ export default function ChatSettingsPanel({
   autoResumeError = '',
   onAutoResumeChange,
   onChange,
+  // Set while a New Chat has no row to save to: takes each pick instead, and
+  // the shell saves the last one as part of creating the chat.
+  onNewChatChoice = null,
   // Provider logo links (absent where the host cannot navigate, as in an
   // embedded chat): a built-in's Settings page, or an app provider's app.
   onOpenProviderSettings,
@@ -246,6 +249,10 @@ export default function ChatSettingsPanel({
 
   const patchChat = useCallback((body) => {
     if (!chatId) return Promise.resolve()
+    if (onNewChatChoice) {
+      onNewChatChoice(body)
+      return Promise.resolve()
+    }
     setSaving(true)
     setLocalError('')
     const operation = queueSettingsSave(settingsSaveTailRef, async () => {
@@ -269,7 +276,7 @@ export default function ChatSettingsPanel({
       setSaving(false)
     })
     return operation
-  }, [chatId, onChange, settingsSaveTailRef])
+  }, [chatId, onChange, onNewChatChoice, settingsSaveTailRef])
 
   const switchProviderWithHandoff = useCallback(async (request, effort, effortByProvider) => {
     if (!chatId) return false
@@ -558,14 +565,16 @@ export default function ChatSettingsPanel({
       <div className="csp__heading">
         <div className="csp__label">Model</div>
         <div
-          className="csp__usage-key"
+          className={`csp__usage-key${providerUsage?.loading && selectedProvider === 'claude' ? ' csp__usage-key--loading' : ''}`}
           aria-label="Brain fill shows provider allowance and context tokens consumed"
         >
           <span className="csp__usage-key-item csp__usage-key-item--provider">
             <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
             <span>
               {allowanceUsageLabel}
-              {allowanceResetLabel && <> · resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></>}
+              {allowanceResetLabel && (
+                <span className="csp__usage-key-reset">resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></span>
+              )}
             </span>
           </span>
           {weeklyUsageLabel && (

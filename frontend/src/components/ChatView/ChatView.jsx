@@ -294,6 +294,7 @@ import {
 } from './composerTextareaSizing.js'
 import {
   needsModelSelection,
+  newChatInfo,
   resolvedChatSettings,
   selectedChatModel,
 } from './modelSelectionPolicy.js'
@@ -447,6 +448,7 @@ export default function ChatView({
   chatId,
   newChatSession = null,
   onNewChatSubmit,
+  onNewChatChoice,
   onNewChatRetry,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
@@ -2161,6 +2163,15 @@ export default function ChatView({
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
     setChatInfo(newChatSession.chatInfo)
   }, [newChatSession?.chatInfo, newChatSession?.materialized, setChatInfo])
+
+  // Until its row exists, a New Chat shows the agent it will be created with.
+  const modelPrefs = modelQueries.prefs.useQuery({ enabled: provisionalNewChat }).data
+  const agentInfo = chatInfo
+    ?? (newChatSession ? newChatInfo(modelPrefs?.selected_agent, newChatSession.choice) : null)
+
+  // Still true once the row exists, so an empty chat's context keeps reading 0.
+  const neverStarted = provisionalNewChat
+    || (!!chatInfo && !chatInfo.has_assistant_turns && messages.length === 0)
 
   // The running turn's latest context reading. The pane is keyed by chat, so
   // it never outlives this chat's stream.
@@ -7329,7 +7340,7 @@ export default function ChatView({
         <LazySurface key={chatId} label="context-panel" onDismiss={() => setShowContextPanel(false)}>
           <ContextPanel
             chatId={chatId}
-            started={!provisionalNewChat}
+            started={!neverStarted}
             provider={chatInfo?.provider}
             providerSessionId={chatInfo?.session_id}
             model={selectedChatModel(chatInfo)}
@@ -7878,18 +7889,18 @@ export default function ChatView({
               // does); it reads usage when it is shown again.
               usageEnabled={!embedded && (!hidden || keepTranscriptPainted)}
               chatId={chatId}
-              provider={chatInfo?.provider}
-              providerSessionId={chatInfo?.session_id}
-              model={selectedChatModel(chatInfo)}
+              provider={agentInfo?.provider}
+              providerSessionId={agentInfo?.session_id}
+              model={selectedChatModel(agentInfo)}
               liveContext={liveContext}
-              started={!provisionalNewChat}
+              started={!neverStarted}
             >
               {({ icon, ariaLabel, providerUsage }) => (
               <ComposerPopover
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? agentInfo : null}
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
@@ -7916,6 +7927,7 @@ export default function ChatView({
                   embedded ? undefined : handleAutoResumeSettingsChange
                 }
                 onChangeChatInfo={mergeChatInfo}
+                onNewChatChoice={provisionalNewChat ? onNewChatChoice : null}
                 onOpenProviderSettings={onOpenProviderSettings}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
