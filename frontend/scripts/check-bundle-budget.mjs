@@ -25,7 +25,7 @@ export const FIRST_PAINT_JS_GZIP_BUDGET = 583 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze([
   'codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt',
-  'hostRuntime',
+  'hostRuntime', 'ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet',
 ])
 
 const STATIC_IMPORT = /(?:^|[;\s}])(?:import|export)\s*(?:[\w$*{}\s,]*?from\s*)?["'](\.\/[^"']+\.js)["']/g
