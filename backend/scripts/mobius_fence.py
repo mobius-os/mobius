@@ -19,7 +19,9 @@ inherits it and can only narrow it further:
   folder also takes symlinks (package managers need them); only a caller
   whose own readers never follow a link there passes one. The
   program cannot signal or inspect processes outside the room, nor set their
-  limits, and ``no_new_privs`` stops ``sudo``.
+  limits, and ``no_new_privs`` stops ``sudo``. It may change CPU and I/O
+  priority, CPUs and scheduling only of the calling thread (id 0 or its own
+  thread id); naming any other thread, process, group or user is refused.
 - Doors (Landlock ports + seccomp user notification): a connect() succeeds
   only to an exact ``--door`` address. Landlock alone matches ports, not
   hosts, so a supervisor *outside* the room checks each connect() and performs
@@ -133,6 +135,15 @@ CONNECT_QUEUE = 256
 _PR_SET_CHILD_SUBREAPER = 36
 _SECCOMP_USER_NOTIF_FLAG_CONTINUE = 1
 _TASK_SYSCALLS = ("clone", "clone3", "fork", "vfork")
+# Calls that change CPU or I/O priority, CPUs or scheduling, with the position
+# of the id they act on. The room shares the server's user, so the kernel lets
+# it name any of the server's processes; only the caller itself is allowed,
+# since any other id could pass to another process between check and call.
+_SCHEDULING_SYSCALLS = {
+  "setpriority": 1, "ioprio_set": 1,
+  "sched_setaffinity": 0, "sched_setscheduler": 0, "sched_setparam": 0, "sched_setattr": 0,
+}
+_PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1
 
 
 class RoomUnavailable(RuntimeError):
@@ -413,16 +424,22 @@ def _apply_seccomp(*, count_tasks: bool = False) -> int:
   # Setting another process's limits: it shares the server's user, so it could
   # leave the server unable to start a process at all.
   rule("prlimit64", _ArgCmp(0, ne, 0, 0), _ArgCmp(2, ne, 0, 0))
+  # Process-group and per-user priority: they reach processes outside the room.
+  rule("setpriority", _ArgCmp(0, gt, _PRIO_PROCESS, 0))
+  rule("ioprio_set", _ArgCmp(0, gt, _IOPRIO_WHO_PROCESS, 0))
   for name, arg in (("sendto", 3), ("sendmsg", 2), ("sendmmsg", 3)):
     rule(name, _ArgCmp(arg, masked_eq, _MSG_FASTOPEN, _MSG_FASTOPEN))
   if lib.seccomp_load(ctx) != 0:
     raise RoomUnavailable("seccomp_load failed")
-  # A task has one notification listener, so both share it.
+  # A task has one notification listener, so every request shares it. A
+  # scheduling call asks only when it names an id: 0 is the caller itself.
   notify = lib.seccomp_init(0x7FFF0000)
-  names = ("connect", *(_TASK_SYSCALLS if count_tasks else ()))
+  asks = [(n, ()) for n in ("connect", *(_TASK_SYSCALLS if count_tasks else ()))]
+  asks += [(n, (_ArgCmp(at, ne, 0, 0),)) for n, at in _SCHEDULING_SYSCALLS.items()]
   if (
-    any(lib.seccomp_rule_add_array(notify, 0x7FC00000, resolve(n), 0, None) != 0
-        for n in names)
+    any(lib.seccomp_rule_add_array(
+          notify, 0x7FC00000, resolve(n), len(c), (_ArgCmp * len(c))(*c) if c else None,
+        ) != 0 for n, c in asks)
     or lib.seccomp_load(notify) != 0
   ):
     raise RoomUnavailable("seccomp notify filter failed")
@@ -608,20 +625,28 @@ def _answer_connects(
     _reply(listener, notif_id, error)
 
 
+def _own_thread(target: int, caller: int) -> bool:
+  """Whether a scheduling call's id, read as the kernel reads it (a 32-bit
+  int), is the caller itself: blocked in the call, it is the one target that
+  cannot pass to another process before the call goes on."""
+  return ctypes.c_int32(target).value in (0, caller)
+
+
 def _guard(listener: int, doors: set[tuple[str, int]], tasks: GuestTasks | None) -> None:
   """Receive every request from the room. A connect() waits as long as the
   program's own socket would, so a few workers make them; a new process or
-  thread (with ``tasks``) is answered here at once: continue, or EAGAIN."""
+  thread (with ``tasks``) is answered here at once: continue, or EAGAIN; so is
+  a scheduling call, which may name only the calling thread."""
   pending: queue.Queue = queue.Queue(CONNECT_QUEUE)
   for _ in range(CONNECT_WORKERS):
     threading.Thread(
       target=_answer_connects, args=(listener, doors, pending), daemon=True
     ).start()
   notif = _Notif()
-  task_calls = set()
-  if tasks is not None:
-    lib = _seccomp_library()
-    task_calls = {lib.seccomp_syscall_resolve_name(n.encode()) for n in _TASK_SYSCALLS}
+  lib = _seccomp_library()
+  number = lambda name: lib.seccomp_syscall_resolve_name(name.encode())  # noqa: E731
+  task_calls = {number(n) for n in _TASK_SYSCALLS} if tasks is not None else set()
+  scheduling = {number(n): at for n, at in _SCHEDULING_SYSCALLS.items()}
   while True:
     ctypes.memset(ctypes.byref(notif), 0, ctypes.sizeof(notif))
     if _libc.ioctl(listener, _NOTIF_RECV, ctypes.byref(notif)) != 0:
@@ -629,6 +654,13 @@ def _guard(listener: int, doors: set[tuple[str, int]], tasks: GuestTasks | None)
       if ctypes.get_errno() in (errno.EINTR, errno.ENOENT):
         continue
       return
+    if notif.data.nr in scheduling:
+      _reply(listener, notif.id, *(
+        (0, _SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+        if _own_thread(notif.data.args[scheduling[notif.data.nr]], notif.pid)
+        else (-errno.EPERM,)
+      ))
+      continue
     if notif.data.nr not in task_calls:
       try:
         pending.put_nowait(
