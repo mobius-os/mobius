@@ -35,9 +35,6 @@ import usePushSubscription from '../../hooks/usePushSubscription.js'
 import useNativePush from '../../hooks/useNativePush.js'
 import useNavigation, { deepLink, recoveringFromCrash } from '../../hooks/useNavigation.js'
 import useLatch from '../../hooks/useLatch.js'
-import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
-import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
-import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
 import { handleAppProjectsRequest } from '../../lib/appProjectControl.js'
 import { subscribeShellLaunchTargets } from '../../lib/shellLaunchTargets.js'
@@ -86,7 +83,6 @@ import {
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../../lib/appSourceProject.js'
-import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { immersiveReducer, isImmersiveActive } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
 import {
@@ -227,6 +223,9 @@ import {
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
 import useProjectTarget from './useProjectTarget.js'
+import useRecencyMarks from './useRecencyMarks.js'
+import useTabMenu from './useTabMenu.js'
+import WorkspaceTabMenu from './WorkspaceTabMenu.jsx'
 import { watchSidebarPeek } from './sidebarPeek.js'
 import { useCustomizationPref } from '../../lib/customizationPrefs.js'
 import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
@@ -755,115 +754,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Before the list queries below mount: the system stream's open barrier is
   // their live read (see reconcileSystemStateOnOpen).
   useState(() => letSystemStreamOwnListRefresh(queryClient, [appQueries, chatQueries]))
-  const recencyMarkedAppRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'canvas' || activeAppId == null) {
-      recencyMarkedAppRef.current = null
-      return
-    }
-    const appId = Number(activeAppId)
-    if (!Number.isSafeInteger(appId) || appId <= 0) return
-    const key = String(appId)
-    if (recencyMarkedAppRef.current === key) return
-    recencyMarkedAppRef.current = key
-
-    // The navigation is already authoritative locally, so move the app in
-    // Recents immediately while the durable cross-session marker catches up.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedApp = () => {
-      queryClient.setQueryData(appQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(app => (
-            Number(app.id) === appId
-              ? { ...app, last_opened_at: lastOpenedAt }
-              : app
-          ))
-          : rows
-      ))
-    }
-    promoteCachedApp()
-    void api.apps.markOpened(appId)
-      .then(response => {
-        if (response.ok) {
-          promoteCachedApp()
-          void chatAppArtifactQueries.invalidateAll(queryClient)
-        } else {
-          appQueries.list.invalidate(queryClient)
-        }
-      })
-      // Offline navigation remains useful and keeps the optimistic order for
-      // this session; the next live list fetch restores server truth.
-      .catch(() => {})
-  }, [activeAppId, activeView, queryClient])
-  const recencyMarkedProjectRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'project' || activeProjectId == null) {
-      recencyMarkedProjectRef.current = null
-      return
-    }
-    const projectId = String(activeProjectId)
-    if (!projectId || recencyMarkedProjectRef.current === projectId) return
-    recencyMarkedProjectRef.current = projectId
-    // Recents are this Möbius's own projects: a remote project's opening is
-    // not recorded on its owner's Möbius.
-    if (parseAppSourceProjectId(projectId) || remoteProjectInvite(projectId)) return
-
-    // Projects join the exact same Recents contract as apps: focused opening
-    // promotes locally first, then a tiny navigation-state write makes it
-    // durable without changing the project's content updated_at timestamp.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedProject = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(project => (
-            String(project.id) === projectId
-              ? { ...project, last_opened_at: lastOpenedAt }
-              : project
-          ))
-          : rows
-      ))
-    }
-    promoteCachedProject()
-    void api.projects.markOpened(projectId)
-      .then(response => {
-        if (response.ok) promoteCachedProject()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeProjectId, activeView, queryClient])
-  const recencyMarkedArtifactRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'artifact' || !activeArtifactRef) {
-      recencyMarkedArtifactRef.current = null
-      return
-    }
-    const parsed = tabModel.parseArtifactTabId(activeArtifactRef)
-    if (!parsed || recencyMarkedArtifactRef.current === activeArtifactRef) return
-    recencyMarkedArtifactRef.current = activeArtifactRef
-    if (remoteProjectInvite(parsed.projectId)) return
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedArtifact = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows) ? rows.map(project => (
-          String(project.id) !== parsed.projectId ? project : {
-            ...project,
-            artifacts: (project.artifacts || []).map(artifact => (
-              String(artifact.id) === parsed.artifactId
-                ? { ...artifact, last_opened_at: lastOpenedAt }
-                : artifact
-            )),
-          }
-        )) : rows
-      ))
-    }
-    promoteCachedArtifact()
-    void api.projects.markArtifactOpened(parsed.projectId, parsed.artifactId)
-      .then(response => {
-        if (response.ok) promoteCachedArtifact()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeArtifactRef, activeView, queryClient])
+  useRecencyMarks({ activeView, activeAppId, activeProjectId, activeArtifactRef, queryClient })
   const notificationCenterActionsRef = useRef(null)
   const reconcileNotifications = useCallback(() => {
     notificationCenterActionsRef.current?.reconcile()
@@ -2312,91 +2203,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retireOpenNewChatIntent(chatId)
   }, [retireOpenNewChatIntent])
 
-  // Tabs expose one compact browser-style close menu without adding permanent
-  // chrome: right-click or the keyboard menu key on desktop, and a stationary
-  // hold on touch. Movement after the touch hold still enters tab dragging. The
-  // same state drives both the single strip and tiled pane strips.
-  const [tabMenu, setTabMenu] = useState(null)
-  const tabMenuRef = useRef(null)
-  const tabMenuReturnFocusRef = useRef(null)
-  const openTabMenu = useCallback((event, tab, paneId) => {
-    event.preventDefault()
-    const owner = paneId || paneModel.paneOf(workspace, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    const triggerRect = event.currentTarget.getBoundingClientRect()
-    const keyboardPlacement = event.clientX === 0 && event.clientY === 0
-    tabMenuReturnFocusRef.current = event.currentTarget
-    setTabMenu({
-      x: keyboardPlacement
-        ? triggerRect.left + Math.min(triggerRect.width / 2, 28)
-        : event.clientX,
-      y: keyboardPlacement ? triggerRect.bottom : event.clientY,
-      tab,
-      tabKey: tabModel.tabKey(tab),
-      paneId: owner,
-    })
-  }, [workspace])
-  const openTabMenuAt = useCallback((x, y, tab, paneId) => {
-    if (!tab) return
-    const owner = paneId
-      || paneModel.paneOf(workspaceStateRef.current.ws, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    tabMenuReturnFocusRef.current = null
-    setTabMenu({ x, y, tab, tabKey: tabModel.tabKey(tab), paneId: owner })
-  }, [])
-  const closeTabMenu = useCallback((restoreFocus = true) => {
-    setTabMenu(null)
-    if (!restoreFocus) return
-    const returnTarget = tabMenuReturnFocusRef.current
-    queueMicrotask(() => returnTarget?.focus?.({ preventScroll: true }))
-  }, [])
-  const closeTabMenuFromOutside = useCallback(() => {
-    closeTabMenu(false)
-  }, [closeTabMenu])
-  const tabImportSources = projectQueries.importSources.useQuery(Boolean(tabMenu && ['app', 'artifact'].includes(tabMenu.tab.kind)))
-  const tabProjectAction = projectSourceAction(projects, tabImportSources.data, tabMenu?.tab?.kind, tabMenu?.tab?.id)
-
-  useContextMenuOutsideDismiss({
-    open: Boolean(tabMenu),
-    menuRef: tabMenuRef,
-    onDismiss: closeTabMenuFromOutside,
-  })
-  useLayoutEffect(() => {
-    if (!tabMenu || !tabMenuRef.current) return
-    const menu = tabMenuRef.current
-    const root = document.documentElement
-    const rootSpace = captureLayoutSpace(root)
-    const position = placeContextMenu({
-      point: clientPointToLayout({ x: tabMenu.x, y: tabMenu.y }, rootSpace),
-      viewport: { width: rootSpace.width, height: rootSpace.height },
-      menuSize: { width: menu.offsetWidth, height: menu.offsetHeight },
-    })
-    menu.style.setProperty('--workspace-menu-x', `${position.x}px`)
-    menu.style.setProperty('--workspace-menu-y', `${position.y}px`)
-    menu.dataset.positioned = 'true'
-    if (!menu.contains(document.activeElement)) menu.querySelector('[role="menuitem"]')?.focus()
-  }, [tabMenu, tabProjectAction?.label])
-  const handleTabMenuKeyDown = useCallback((event) => {
-    const items = [...(tabMenuRef.current?.querySelectorAll('[role="menuitem"]') || [])]
-    if (items.length === 0) return
-    const current = Math.max(0, items.indexOf(document.activeElement))
-    let next = null
-    if (event.key === 'ArrowDown') next = (current + 1) % items.length
-    else if (event.key === 'ArrowUp') next = (current - 1 + items.length) % items.length
-    else if (event.key === 'Home') next = 0
-    else if (event.key === 'End') next = items.length - 1
-    if (next == null) return
-    event.preventDefault()
-    items[next].focus()
-  }, [])
-  useEffect(() => {
-    if (!tabMenu) return undefined
-    const onKey = (event) => {
-      if (event.key === 'Escape') closeTabMenu()
-    }
-    document.addEventListener('keydown', onKey, true)
-    return () => document.removeEventListener('keydown', onKey, true)
-  }, [closeTabMenu, tabMenu])
+  const {
+    tabMenu, tabMenuRef, tabProjectAction, openTabMenu, openTabMenuAt, closeTabMenu, handleTabMenuKeyDown,
+  } = useTabMenu({ workspace, workspaceStateRef, projects })
 
   // ── Workspace drag controller wiring (design §3, PR3) ─────────────────────
   // One shared controller owns the shipped workspace's document-level gesture.
@@ -6392,102 +6201,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           <CollapseSm width={18} height={18} aria-hidden="true" />
         </button>
       )}
-      {tabMenu && (() => {
-        const menuPane = workspace.panes[tabMenu.paneId]
-        const menuTabIndex = menuPane?.tabs.findIndex(
-          tab => tabModel.tabKey(tab) === tabMenu.tabKey,
-        ) ?? -1
-        const hasSiblingTabs = Boolean(menuPane && menuPane.tabs.length > 1)
-        const hasTabsToLeft = Boolean(
-          menuPane && menuTabIndex > 0,
-        )
-        const hasTabsToRight = Boolean(
-          menuPane && menuTabIndex >= 0 && menuTabIndex < menuPane.tabs.length - 1,
-        )
-        return (
-          <div className="workspace__menu-layer">
-            <div
-              ref={tabMenuRef}
-              className="workspace__menu"
-              role="menu"
-              aria-label="Tab actions"
-              style={{
-                '--workspace-menu-x': `${tabMenu.x}px`,
-                '--workspace-menu-y': `${tabMenu.y}px`,
-              }}
-              onKeyDown={handleTabMenuKeyDown}
-            >
-              <div className="workspace__menu-items">
-                {tabProjectAction && <button type="button" role="menuitem" className="workspace__menu-item" onClick={() => {
-                  if (tabProjectAction.project) openProject(tabProjectAction.project)
-                  else void addSourceToProjects(tabProjectAction.source)
-                  closeTabMenu()
-                }}>{tabProjectAction.label}</button>}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="workspace__menu-item"
-                  onClick={() => {
-                    closeTab(tabMenu.tab)
-                    closeTabMenu()
-                  }}
-                >
-                  Close tab
-                </button>
-                {hasSiblingTabs && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_OTHER_TABS',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close all other tabs
-                  </button>
-                )}
-                {hasTabsToLeft && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_LEFT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the left
-                  </button>
-                )}
-                {hasTabsToRight && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_RIGHT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the right
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )
-      })()}
+      {tabMenu && (
+        <WorkspaceTabMenu
+          menu={tabMenu}
+          menuRef={tabMenuRef}
+          pane={workspace.panes[tabMenu.paneId]}
+          projectAction={tabProjectAction}
+          onKeyDown={handleTabMenuKeyDown}
+          onClose={closeTabMenu}
+          onCloseTab={closeTab}
+          dispatchWorkspace={dispatchWorkspace}
+          onOpenProject={openProject}
+          onAddSource={addSourceToProjects}
+        />
+      )}
     </div>
     </HistoryDismissProvider>
     </WaitingPaymentsPushedContext.Provider>
