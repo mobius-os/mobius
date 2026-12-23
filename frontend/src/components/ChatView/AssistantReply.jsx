@@ -10,10 +10,11 @@ import { mergeProjectedActivity } from './peerTimeline.js'
 import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
-import { foldFinishedReply, replyFoldLabel } from './activityGrouping.js'
-import { ReplyFoldContext } from './replyFoldContext.js'
+import { foldFinishedReply } from './activityGrouping.js'
+import { REVEAL_FOLDED_EVENT, ReplyFoldContext } from './replyFoldContext.js'
 import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
+import { searchTextMatches } from '../../lib/searchTermHighlight.js'
 
 // Both the component and payload stay memoized: a composer edit must not
 // recreate the expensive answer tree or its live-to-saved disclosure identities.
@@ -82,10 +83,13 @@ function AssistantReply({
   const activity = useMemo(() => presentAssistantActivity(proseRows, {
     activeIndex: liveActivityIndex, positions,
   }), [proseRows, liveActivityIndex, positions])
-  // Once the reply is finished, its work folds into one line (see
-  // foldFinishedReply); while it runs, everything streams as it is.
-  const plan = useMemo(() => (isStreaming ? null : foldFinishedReply(activity.rows)),
-    [activity.rows, isStreaming])
+  // The reply's work folds into one line (see foldFinishedReply): while it
+  // runs, each finished step; once it ends, the progress messages too.
+  // While history loads mid-run nothing marks the current step yet, so the
+  // last one is held out of the line rather than folding and coming back.
+  const holdTail = isStreaming && isLastMsg && liveActivityIndex < 0
+  const plan = useMemo(() => foldFinishedReply(activity.rows, { live: isStreaming, holdTail }),
+    [activity.rows, isStreaming, holdTail])
   const rows = plan ? plan.rows : activity.rows
   // Copy names this answer to ChatView's one handler, which builds the text
   // only when pressed.
@@ -98,10 +102,25 @@ function AssistantReply({
     preserveTogglePosition(header, header?.closest('.chat__reply')?.querySelector('.chat__reply-fold-body'))
     setFoldOpenRef.current(open => !open)
   }, [])
-  const foldLabel = plan && replyFoldLabel(plan)
-  const fold = useMemo(() => plan && {
-    open: foldOpen, toggle: toggleFold, headKey: plan.headKey, label: foldLabel,
-  }, [plan, foldOpen, toggleFold, foldLabel])
+  // A search result whose words are only in a folded note opens the line
+  // (ChatView's search reveal asks with this event, then highlights them).
+  const planRef = useRef(plan)
+  planRef.current = plan
+  const revealFolded = useCallback(node => {
+    if (!node) return undefined
+    const reveal = event => {
+      const terms = event.detail?.terms || []
+      const folded = planRef.current?.rows.some(row => (row.message.blocks || [])
+        .some(block => block.reply_folded && searchTextMatches(block.content, terms).length))
+      if (!folded) return
+      event.detail.opened = true
+      setFoldOpenRef.current(true)
+    }
+    node.addEventListener(REVEAL_FOLDED_EVENT, reveal)
+    return () => node.removeEventListener(REVEAL_FOLDED_EVENT, reveal)
+  }, [])
+  const fold = useMemo(() => ({ open: foldOpen, toggle: toggleFold, plan }),
+    [plan, foldOpen, toggleFold])
   const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
   if (!msg) return null
@@ -159,6 +178,7 @@ function AssistantReply({
     </li> : null
   }
   return <PeerTimelineContext.Provider value={displayTimeline}><li
+    ref={revealFolded}
     className={`chat__reply${footerPart === 'apart' ? ' chat__reply--split' : ''}${opening ? ' chat__reply--opening' : ''}`}
     onClick={reveal}
     // Pointing at or focusing the footer's reply readies what it copies.

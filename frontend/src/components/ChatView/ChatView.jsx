@@ -200,6 +200,7 @@ import { useChatQuestionActivation, useChatQuestionReveal } from './hooks/useCha
 import {
   highlightSearchTerms,
 } from '../../lib/searchTermHighlight.js'
+import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
 import { composerHistoryFromMessages } from './composerHistory.js'
 import { createQueuedEditOrder } from './queuedEditOrder.js'
 import { createFileDragHandlers } from './dragUpload.js'
@@ -549,6 +550,9 @@ export default function ChatView({
   const searchReveal = searchActivationRef.current.reveal
   const searchRevealConsumed = searchActivationRef.current.consumedId === searchReveal?.id
   const searchRevealCleanupRef = useRef(() => {})
+  // A reveal that first opened a reply's folded line (see the reveal effect).
+  const [foldRevealed, setFoldRevealed] = useState(0)
+  const foldRevealedRef = useRef(null)
   useEffect(() => () => searchRevealCleanupRef.current(), [])
   const questionActivation = useChatQuestionActivation({
     chatId, hidden, searchRevealId: searchReveal?.id,
@@ -6404,6 +6408,18 @@ export default function ChatView({
         highlight = highlightSearchTerms(row, searchReveal.terms)
       }
     }
+    // Words only in a folded note: its reply opens the line, and this runs
+    // again on that render to reveal them, so the reader moves once.
+    if (!highlight.firstRange && foldRevealedRef.current !== searchReveal.id) {
+      const ask = new CustomEvent(REVEAL_FOLDED_EVENT, { bubbles: true, detail: { terms: searchReveal.terms, opened: false } })
+      row.dispatchEvent(ask)
+      if (ask.detail.opened) {
+        highlight.clear()
+        foldRevealedRef.current = searchReveal.id
+        setFoldRevealed(count => count + 1)
+        return
+      }
+    }
     row.classList.add('chat__msg--search-reveal')
     row.focus({ preventScroll: true })
     if (!revealAnchor(canonicalKey, 96, highlight.firstRange)) {
@@ -6434,6 +6450,7 @@ export default function ChatView({
     revealAnchor,
     searchReveal,
     searchRevealConsumed,
+    foldRevealed,
   ])
 
   useLayoutEffect(() => {

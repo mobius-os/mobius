@@ -3,9 +3,11 @@
 // progress message, edits and commands (one harmless failure), a viewed
 // image, and the final reply (`?long=1` adds checks, so it outgrows the
 // screen). `?state=done` opens it finished; `?state=live`
-// opens it while that reply is still running, streamed up to its answer;
-// `window.answer()` streams the answer and `window.finish()` ends the run the
-// way the server does (`done`, then the saved reply). The test serves the picture. All content is invented.
+// opens it while that reply is still running, streamed up to its answer (or
+// `?upto=N` steps, `window.next()` sending each next one; `?ask=1` ends the
+// stream on a question to the owner); `window.answer()` streams the answer
+// and `window.finish()` ends the run the way the server does (`done`, then
+// the saved reply). The test serves the picture. All content is invented.
 import { json, encode, eventStream, respond, respondStream, shellRead, systemStream } from './fakeShellServer.js'
 import '../../ui/Button.css'
 import '../../../index.css'
@@ -24,12 +26,15 @@ for (let i = 0; i < 3; i += 1) {
 messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 125000, content: 'Add a dark mode switch to my Recipes app.' })
 
 export const PROGRESS = 'The app already uses theme colours, so this is mostly wiring. Adding the switch now.'
+export const LEAD = 'Looking at how the header reads its colours first.'
 export const FINAL = 'Done. A **Dark mode** switch now sits in the Recipes header and remembers your choice.\n\nIt follows your Möbius theme until you flip it. I checked both themes on a phone-width screen.'
 const SHOT = '/data/chats/quiet/media/recipes-header.png'
 
 // One reply's work, as the stream sends it and as the server saves it.
 const tool = (id, name, input, output, extra = {}) => ({ id, name, input, output, extra })
 const STEPS = [
+  // `?lead=1`: a note before the first step, which folds only when the run ends.
+  ...(params.get('lead') ? [{ text: LEAD }] : []),
   { thinking: 'The header already reads theme colours from the shell, so a local override only needs one stored value and a class on the root. Check whether anything else reads darkMode before adding it.', ms: 6000 },
   { tool: tool('t1', 'Read', 'src/App.jsx', 'export default function App() { … }') },
   { tool: tool('t2', 'Read', 'src/Header.jsx', 'export function Header() { … }') },
@@ -59,7 +64,7 @@ const savedBlocks = () => STEPS.map(step => {
   const { id, name, input, output, extra } = step.tool
   return { type: 'tool', tool: name, tool_use_id: id, input, output, status: 'done', ...extra }
 })
-const streamEvents = () => STEPS.flatMap((step, index) => {
+const stepEvents = (step, index) => {
   if (step.thinking) return [{ type: 'thinking', content: step.thinking, segment_id: `th${index}` }]
   if (step.text) return [{ type: 'text', content: step.text, text_item_id: `x${index}` }]
   const { id, name, input, output, extra } = step.tool
@@ -68,17 +73,24 @@ const streamEvents = () => STEPS.flatMap((step, index) => {
     { type: 'tool_output', tool_use_id: id, content: output },
     { type: 'tool_end', tool_use_id: id, ...(extra.output_exit_code != null ? { output_exit_code: extra.output_exit_code } : {}) },
   ]
-})
+}
+// Where the stream stands: `?upto=N` opens with the first N steps sent
+// (default: all but the answer); `window.next()` sends the next step, and
+// `window.next(true)` only its start, so a tool is still running.
+let sentSteps = Math.min(Number(params.get('upto')) || STEPS.length - 1, STEPS.length - 1)
+let sentEvents = 0
+const ASK = { type: 'question', question_id: 'q-header', questions: [{ question: 'Keep the switch in the header, or move it to Settings?', options: [{ label: 'Header' }, { label: 'Settings' }] }] }
 
 const RUN = 'run-quiet'
-const replyStart = now - 120000
+// `?started=<ms>`: how long ago the reply started (default two minutes).
+const replyStart = now - (Number(params.get('started')) || 120000)
 let phase = params.get('state') === 'live' ? 'live' : 'done'
 let endedAt = now
 let live = null
 const system = systemStream()
 
 const saved = () => phase === 'live'
-  ? [...messages, { role: 'assistant', id: RUN, ts: replyStart, blocks: savedBlocks().slice(0, -1) }]
+  ? [...messages, { role: 'assistant', id: RUN, ts: replyStart, blocks: savedBlocks().slice(0, sentSteps) }]
   : [...messages, { role: 'assistant', id: RUN, ts: replyStart, run_ended_ts: endedAt, blocks: savedBlocks() }]
 const running = () => phase === 'live'
 const detail = () => ({
@@ -92,21 +104,37 @@ const runtime = () => {
   return rest
 }
 
+window.streamOpens = 0
 const stream = () => eventStream(controller => {
   live = controller
+  window.streamOpens += 1
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: RUN }))
   // The final reply has not arrived yet: the run is still working.
-  for (const event of streamEvents().slice(0, -1)) controller.enqueue(encode(event))
+  for (const event of STEPS.slice(0, sentSteps).flatMap(stepEvents)) controller.enqueue(encode(event))
+  // `?ask=1`: the run now waits on the owner's answer.
+  if (params.get('ask')) controller.enqueue(encode(ASK))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 })
 
 // The run writes its final reply (`answer`), then ends (`finish`), as the
 // server does.
 let answered = false
+window.next = (half = false) => {
+  const events = stepEvents(STEPS[sentSteps], sentSteps)
+  const end = half ? 1 : events.length
+  for (const event of events.slice(sentEvents, end)) live?.enqueue(encode(event))
+  if (half) sentEvents = end
+  else { sentSteps += 1; sentEvents = 0 }
+}
+// The stream drops; the client reconnects and the server replays the run.
+window.drop = () => {
+  try { live?.close() } catch {}
+  live = null
+}
 window.answer = () => {
   if (answered) return
   answered = true
-  live?.enqueue(encode(streamEvents().at(-1)))
+  while (sentSteps < STEPS.length) window.next()
 }
 window.finish = async () => {
   window.answer()
@@ -144,8 +172,11 @@ function serve(path) {
 localStorage.setItem('token', 'fixture-token')
 localStorage.setItem('mobius-active-chat', CHAT)
 
-const [{ default: App }, { createRoot }] = await Promise.all([
+const [{ default: App }, { createRoot }, { requestChatSearchReveal }] = await Promise.all([
   import('../../../App.jsx'),
   import('react-dom/client'),
+  import('../../../lib/chatSearchReveal.js'),
 ])
+// A search drawer result for this reply's words.
+window.reveal = terms => requestChatSearchReveal(CHAT, { anchorKey: RUN, terms })
 createRoot(document.getElementById('root')).render(<App />)

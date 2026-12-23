@@ -2420,10 +2420,11 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
-/* A finished reply's one line (activityGrouping.foldFinishedReply). Closed,
-   each folded step keeps its slot at zero height, so the reader's place holds;
-   opened, the steps sit on the timeline rail where they happened, and what
-   stayed on screen (Memory, pictures, agent messages) keeps its place. */
+/* A reply's one line (activityGrouping.foldFinishedReply), at the top of the
+   reply. Closed, each folded step keeps its slot at zero height, so the
+   reader's place holds; opened, the steps sit on the timeline rail where they
+   happened, and what stayed on screen (Memory, pictures, agent messages, the
+   running step) keeps its place. */
 .chat__reply-fold-part {
   display: flex;
   flex-direction: column;
