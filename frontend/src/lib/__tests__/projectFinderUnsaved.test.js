@@ -99,11 +99,11 @@ function openFinder({ source, file = 'notes.txt', ...extra } = {}) {
   return {
     show: (next, more) => view.rerender({ ...props, file: next, ...more }),
     leave: () => view.unmount(),
-    editor: () => all().find(element => element.props.label === `Edit ${view.result.current && file}` || element.props.label?.startsWith?.('Edit ')),
+    editor: () => all().find(element => element.props.label?.startsWith?.('Edit ')),
     cell: label => all().find(element => element.type === 'input' && element.props['aria-label'] === label),
     kept: () => all().find(element => 'onKeep' in element.props),
     text: () => all().flatMap(element => [element.props.children].flat()).filter(child => typeof child === 'string').join('\n'),
-    button: label => all().find(element => element.type === 'button' && [element.props.children].flat().includes(label)),
+    button: label => all().find(element => element.type === 'button' && [element.props.children].flat().some(child => child === label || child?.trim?.() === label)),
   }
 }
 const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await flush() }
@@ -270,7 +270,26 @@ test('an older save still on its way never lands over the typing saved as the pr
   assert.deepEqual(copied(), [])
 })
 
-test('typing in the sheet while the session still sends what was typed in the code keeps both', async () => {
+test('the same for a file left for another, shown again and typed in on the same line', async () => {
+  const finder = openFinder()
+  let land
+  server.holds.push(new Promise(resolve => { land = resolve }))
+  await typing(finder, 'one\ntwo\nold\n')
+  finder.show('other.txt')
+  assert.ok(await until(() => server.writes.length === 1))
+  finder.show('notes.txt')
+  assert.ok(await until(() => finder.editor()?.props.value === 'one\ntwo\nold\n'))
+  finder.editor().props.onChange('one\ntwo\nnewest\n')
+  await settle()
+  finder.leave()
+  assert.ok(await until(() => server.files['notes.txt'] === 'one\ntwo\nnewest\n'))
+  land()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(server.files['notes.txt'], 'one\ntwo\nnewest\n')
+  assert.deepEqual(copied(), [])
+})
+
+test('typing in the sheet while the session still sends what was typed in the code keeps both, and someone else’s row', async () => {
   const finder = openFinder({ file: 'table.csv' })
   const base = 'a,b\n1,2\n3,4\n'
   await edit(finder)
@@ -286,13 +305,14 @@ test('typing in the sheet while the session still sends what was typed in the co
   let end = () => { end = () => {}; live.onEnd({ mounted: false, pending: true, reason: 'closed', base, text: 'a,b\n1,code\n3,4\n' }) }
   live.onDetach({ pending: true, base, text: 'a,b\n1,code\n3,4\n', stop: () => end() })
   await settle()
+  server.files['table.csv'] = `${base}5,6\n`
   finder.cell('Row 2, column 2').props.onChange({ target: { value: 'sheet' } })
   await settle()
   end()
   await settle()
   assert.equal(finder.cell('Row 2, column 2').props.value, 'sheet')
   assert.equal(finder.cell('Row 1, column 2').props.value, 'code')
-  assert.ok(await until(() => server.files['table.csv'] === 'a,b\n1,code\n3,sheet\n'))
+  assert.ok(await until(() => server.files['table.csv'] === 'a,b\n1,code\n3,sheet\n5,6\n'))
   finder.leave()
   assert.ok(await until(() => copied().length === 0))
 })
@@ -307,8 +327,7 @@ for (const coEdited of [false, true]) {
     assert.ok(await until(() => finder.button('Close file')))
     assert.match(finder.text(), /replaced elsewhere/)
     assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
-    const keep = elementsOf(finder.button('Close file') && opened[0].result.current).find(element => element.type === 'button' && [element.props.children].flat().some(child => /Keep as a new file/.test(child)))
-    keep.props.onClick()
+    finder.button('Keep as a new file').props.onClick()
     assert.ok(await until(() => Object.entries(server.files).some(([path, text]) => /-draft-/.test(path) && text === 'one\ntwo\nmine\n')))
     assert.deepEqual(copied(), [])
   })
