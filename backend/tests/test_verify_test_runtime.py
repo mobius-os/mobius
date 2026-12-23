@@ -869,7 +869,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     ROOT / ".github" / "actions" / "backend-env" / "action.yml"
   ).read_text(encoding="utf-8")
   assert backend.count("uses: ./.github/actions/backend-env") == 2
-  assert "needs: [backend-checks, backend-tests]" in backend
+  assert "needs: [scope, backend-checks, backend-tests]" in backend
   assert "openai-codex==$(sed -n 's/^ARG CODEX_SDK_VERSION=//p' Dockerfile)" in backend_env
   for job in (backend, e2e):
     assert "github.event_name == 'pull_request'" not in job
@@ -880,20 +880,17 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   # and manually dispatched runs without crowding the shared runner pool.
   assert "fail-fast: false" in e2e
   assert "shard: [1, 2, 3]" in e2e
-  # The production boot transaction runs once per run in its own job, in
-  # parallel with the shards, never on a shard.
-  e2e_boot = test_workflow.split("\n  e2e-boot:\n", 1)[1].split("\n  e2e:\n", 1)[0]
-  assert "if: github.event_name != 'pull_request'" in e2e_boot
-  assert "needs: privacy" in e2e_boot
-  assert "BUILD_SHA=${{ github.sha }}" in e2e_boot
-  assert "run: scripts/test-boot-transaction.sh mobius-test:ci" in e2e_boot
+  # The production boot transaction runs once per run, on the image the
+  # upgrade check already builds, never on a shard.
+  upgrade = test_workflow.split("\n  upgrade-path:\n", 1)[1].split("\n  e2e:\n", 1)[0]
+  assert "BUILD_SHA=${{ github.sha }}" in upgrade
+  assert "run: scripts/test-boot-transaction.sh mobius-test:ci" in upgrade
   assert "test-boot-transaction.sh" not in e2e
   # The shard denominator is derived from strategy.job-total rather than a
   # second hardcoded count, so resizing the matrix can't silently drop
   # coverage by leaving a duplicate total out of sync with it.
   assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in e2e
-  assert "needs: privacy" in e2e
-  assert "needs: backend" not in e2e
+  assert "\n    needs:" not in e2e
   assert "cache-from: type=gha" in e2e
   assert "cache-to:" not in e2e
 
@@ -1019,27 +1016,26 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
 
 
-@pytest.mark.parametrize("event, boot, tests, shards, passes", [
-  ("merge_group", "success", "success", ["success"] * 3, True),
+@pytest.mark.parametrize("event, tests, shards, passes", [
+  ("merge_group", "success", ["success"] * 3, True),
   # GitHub can call the matrix a success when a shard never got a runner.
-  ("merge_group", "success", "success", ["success", "cancelled", "success"], False),
-  ("merge_group", "success", "success", ["success"] * 2, False),
-  ("merge_group", "success", "success", [], False),
-  ("merge_group", "success", "failure", ["success", "failure", "success"], False),
-  ("merge_group", "failure", "success", ["success"] * 3, False),
-  ("merge_group", "skipped", "skipped", ["skipped"], False),
-  ("workflow_dispatch", "skipped", "skipped", ["skipped"], False),
-  ("pull_request", "skipped", "skipped", ["skipped"], True),
+  ("merge_group", "success", ["success", "cancelled", "success"], False),
+  ("merge_group", "success", ["success"] * 2, False),
+  ("merge_group", "success", [], False),
+  ("merge_group", "failure", ["success", "failure", "success"], False),
+  ("merge_group", "skipped", ["skipped"], False),
+  ("workflow_dispatch", "skipped", ["skipped"], False),
+  ("pull_request", "skipped", ["skipped"], True),
 ])
 def test_the_required_browser_check_passes_only_when_every_browser_job_did(
-  tmp_path, event, boot, tests, shards, passes,
+  tmp_path, event, tests, shards, passes,
 ):
   # Pull requests skip the browser jobs; nowhere else may a skip pass.
   jobs = yaml.safe_load(
     (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
   )["jobs"]
   job, step = jobs["e2e"], jobs["e2e"]["steps"][0]
-  assert job["if"] == "always()" and set(job["needs"]) == {"e2e-boot", "e2e-tests"}
+  assert job["if"] == "always()" and job["needs"] == "e2e-tests"
   assert int(step["env"]["SHARDS"]) == len(jobs["e2e-tests"]["strategy"]["matrix"]["shard"])
   gh = tmp_path / "gh"
   gh.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(shards) + "\n" if shards else "#!/bin/sh\n")
@@ -1048,7 +1044,7 @@ def test_the_required_browser_check_passes_only_when_every_browser_job_did(
     ["bash", "-e", "-c", step["run"]], capture_output=True,
     env={
       "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
-      "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "BOOT": boot, "TESTS": tests,
+      "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "TESTS": tests,
       "SHARDS": step["env"]["SHARDS"],
     },
   )

@@ -208,7 +208,33 @@ jobs:
       - name: Check documentation links
         run: python3 scripts/check-doc-links.py
 
+  scope:
+    # A pull request runs only the suites its files can affect; the merge queue
+    # runs all of them on the commit it merges. Everywhere else this job is
+    # skipped, so its outputs are empty and nothing waits for it. The jobs
+    # below run unless an output is exactly 'false', so a failure here runs
+    # everything rather than nothing. GitHub counts a skipped job as a pass
+    # for a required check.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.scope.outputs.backend }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      upgrade: ${{ steps.scope.outputs.upgrade }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        # HEAD is GitHub's merge of the pull request, so its first parent is
+        # the base and the difference is exactly the pull request.
+        run: |
+          git diff --no-renames --name-only HEAD^1 HEAD | scripts/ci-test-scope.sh | tee -a "$GITHUB_OUTPUT"
+
   backend-checks:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -300,6 +326,8 @@ jobs:
           caddy validate --config /etc/caddy/Caddyfile
 
   backend-tests:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     # Every job waits for one of the organization's shared hosted runners and
     # spends about a minute starting pytest and collecting the suite. Five
@@ -344,9 +372,9 @@ jobs:
   backend:
     # The required backend check. It fails unless every backend job passed (a
     # skipped or cancelled dependency must not read as success), then applies
-    # the coverage floor to the combined shards.
-    if: always()
-    needs: [backend-checks, backend-tests]
+    # the coverage floor to the combined shards. Only `scope` leaves it out.
+    if: ${{ always() && needs.scope.outputs.backend != 'false' }}
+    needs: [scope, backend-checks, backend-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -387,9 +415,9 @@ jobs:
     # with package.json's thresholds, exactly as one unsharded run would.
     # Previously these tests were documented as run-by-hand and silently
     # rotted — drift in themeService.js + DOM-stub gaps cascaded for ~5 days
-    # before anyone noticed. CI guards that gap.
-    if: always()
-    needs: [frontend-checks, frontend-lib-tests]
+    # before anyone noticed. CI guards that gap. Only `scope` leaves it out.
+    if: ${{ always() && needs.scope.outputs.frontend != 'false' }}
+    needs: [scope, frontend-checks, frontend-lib-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -423,6 +451,8 @@ jobs:
     # under the same command as test:lib:coverage, minus the thresholds that
     # only the combined coverage can meet. vite-env-loader rewrites
     # import.meta.env.* literals for these tests.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     # A cold hosted runner may spend several minutes provisioning Node and the
     # npm cache before its slice of the suite starts.
@@ -486,6 +516,8 @@ jobs:
     # Everything in the frontend check except the lib suite, in parallel with
     # its shards: dependency audit, lint, the generated-runtime and
     # structural-test checks, the ChatView hook suite, and the script tests.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -558,21 +590,31 @@ jobs:
       - name: Run browser harness unit tests
         run: npm run test:e2e-harness
 
-  e2e-boot:
+  upgrade-path:
     runs-on: ubuntu-latest
-    # The e2e shards run the disposable test runtime, which skips the image's
-    # boot transaction. Boot the production path on real restarts once per run
-    # so a broken transaction cannot reach main, in parallel with the shards.
-    if: github.event_name != 'pull_request'
+    # Existing instances update from the release they run, with that release's
+    # own updater. A change it refuses (as the previous updater refused Python
+    # package changes, #1469) strands every instance, and tests of the new
+    # code alone cannot see it. Install each candidate from the release owners
+    # run, through the same HTTP calls Settings makes, then press Restart now
+    # and require the boot to rerun inside the same container. The host helper
+    # is stood in for (its own code is not exercised here) and the Settings UI
+    # is not driven.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.upgrade != 'false' }}
     timeout-minutes: 40
-    needs: privacy
+    permissions:
+      contents: read
+      actions: read  # read the base's main-image publication
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build test image (with GHA cache)
+      - name: Build candidate image (with GHA cache)
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -583,60 +625,12 @@ jobs:
           cache-from: type=gha
 
       - name: Verify the production boot transaction
+        # The browser shards run the disposable test runtime, which skips the
+        # image's boot transaction. Boot the production path on real restarts
+        # here, where the same image is already built.
         run: scripts/test-boot-transaction.sh mobius-test:ci
 
-  upgrade-path:
-    runs-on: ubuntu-latest
-    # Existing instances update from the release they run, with that release's
-    # own updater. A change it refuses (as the previous updater refused Python
-    # package changes, #1469) strands every instance, and tests of the new
-    # code alone cannot see it. Install each candidate from the release owners
-    # run, through the same HTTP calls Settings makes, then press Restart now
-    # and require the boot to rerun inside the same container. The host helper
-    # is stood in for (its own code is not exercised here) and the Settings UI
-    # is not driven. Pull requests that cannot affect this path finish at once,
-    # so the job can be required.
-    timeout-minutes: 40
-    needs: privacy
-    permissions:
-      contents: read
-      actions: read  # read the base's main-image publication
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Decide whether this change can affect updating existing instances
-        id: scope
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          run=true
-          if [ "$EVENT" = pull_request ]; then
-            git diff --name-only "$PR_BASE" HEAD \
-              | grep -qE '^(Dockerfile|\.dockerignore|backend/requirements\.(txt|lock)|backend/runtime/|backend/scripts/(entrypoint\.sh|install_platform_release\.py|prepare-container-cutover\.py)|backend/app/(platform_update|platform_boot|platform_activation|deployment_control|restart_util|restart_ledger|main|startup|auth)\.py|backend/app/routes/(platform|admin|auth)\.py|backend/app/(transcript_rows|chat_writer|schema_migrations|models|chat_search)\.py|scripts/(mobius-rebuild-host\.py|test-upgrade-path\.sh|test-transcript-rollback\.sh|transcript_rollback_probe\.py)|deployment/|\.github/workflows/test\.yml)' \
-              || run=false
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        if: steps.scope.outputs.run == 'true'
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build candidate image (with GHA cache)
-        if: steps.scope.outputs.run == 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: mobius-test:ci
-          build-args: |
-            BUILD_SHA=${{ github.sha }}
-          cache-from: type=gha
-
       - name: Verify the previous release can install this one
-        if: steps.scope.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
@@ -673,7 +667,6 @@ jobs:
           echo "PREVIOUS_IMAGE=ghcr.io/mobius-os/mobius:sha-$previous" >> "$GITHUB_ENV"
 
       - name: Roll back to the previous release and return without losing a chat
-        if: steps.scope.outputs.run == 'true'
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
 
   e2e:
@@ -683,7 +676,7 @@ jobs:
     # Require this job, not the shards: a skipped matrix never reports its
     # per-shard names, so a pull request would wait on them forever.
     if: always()
-    needs: [e2e-boot, e2e-tests]
+    needs: e2e-tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -694,15 +687,14 @@ jobs:
         # because no runner picked it up (github.com/orgs/community/discussions/211624),
         # so each shard's own conclusion is checked too, and that none is missing.
         env:
-          BOOT: ${{ needs.e2e-boot.result }}
           TESTS: ${{ needs.e2e-tests.result }}
           SHARDS: '3'  # the size of the e2e-tests matrix
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "e2e-boot: $BOOT, e2e-tests: $TESTS ($GITHUB_EVENT_NAME)"
-          case "$GITHUB_EVENT_NAME $BOOT $TESTS" in
-            "pull_request skipped skipped") exit 0 ;;
-            *" success success") ;;
+          echo "e2e-tests: $TESTS ($GITHUB_EVENT_NAME)"
+          case "$GITHUB_EVENT_NAME $TESTS" in
+            "pull_request skipped") exit 0 ;;
+            *" success") ;;
             *) exit 1 ;;
           esac
           conclusions=$(gh api --paginate \
@@ -722,11 +714,8 @@ jobs:
     # browser suite and its diagnostic uploads instead of cancelling a healthy
     # run mid-test.
     timeout-minutes: 40
-    # The backend and browser suites are independent and each takes roughly
-    # seven minutes. Serializing them doubled every review cycle without adding
-    # coverage. Keep the short privacy job fail-closed, then run both expensive
-    # gates in parallel so a submission completes in one suite-length.
-    needs: privacy
+    # Start with the other suites. Each `needs` is another wait for one of the
+    # organization's shared runners, and the privacy check is required anyway.
     strategy:
       # A shard's own regression must not be hidden by cancelling its siblings,
       # and each shard runs an independent container — one hanging shard has no
