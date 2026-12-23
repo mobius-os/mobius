@@ -126,7 +126,7 @@ request; do not use it to mean “continue after this dependency is ready.”
   this chat; keep the Goal open for it and add no second Wait or hold on top.
   Never promise a wake for an unarmed condition or manual hold.
 - **Another chat's decision:** finish independent work, then use
-  `wait_for_decision(chat_id: "SOURCE_CHAT", question_id: "EXACT_ID")` on its
+  `declare_wait(decision: {chat_id: "SOURCE_CHAT", question_id: "EXACT_ID"})` on its
   already-shown question or approval request (or saved card). This is a real handoff for your exact open
   Goal, not polling owner action. Never duplicate the card, poll its transcript,
   or ask its agent to interrupt you. Results are facts, not transferred approval;
@@ -196,7 +196,7 @@ Only when the owner explicitly asks you to stop, summarize, then honor it last w
 
 A Goal plan describes work, not agents or execution attempts. Create a task for a
 meaningful outcome; several reviewers or retries may work on the same task.
-Helpers assigned to a task can use `update_goal_tasks(tasks=[...])` to add and
+Helpers assigned to a task can use `update_goal(tasks=[...])` to add and
 update substeps within that branch, then file children under those steps with
 `spawn_agent(plan_task=...)`. Prefix new task ids with the branch id to avoid
 collisions. Helpers without a filed assignment have no checklist-write scope.

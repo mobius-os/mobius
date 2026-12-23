@@ -75,7 +75,11 @@ def test_helpers_are_builtin_without_subagents_app(monkeypatch, top_level, coord
   assert set(platform_tools.HELPER_TOOL_NAMES) <= set(names)
   assert "Delegate to helper agents with spawn_agent" in control._initialize_result({})["instructions"]
   assert "claim_agent_work" in names and "checkpoint_chat" not in names
-  assert ("list_agent_peers" in names) is (not top_level or coordination)
+  assert ("send_agent_message" in names) is (not top_level or coordination)
+  peers = next(tool for tool in listed if tool["name"] == "list_agents")["inputSchema"]["properties"]["peers"]
+  assert peers["type"] == "boolean"
+  assert not {"list_agent_peers", "read_agent_message", "read_work_claim", "update_goal_tasks",
+              "wait_for_decision", "cancel_wait"} & set(names)
 
 
 def test_spawn_defaults_to_actual_calling_turn_and_no_app_owner(monkeypatch):
@@ -345,7 +349,9 @@ def test_promote_goal_result_names_the_real_plan_tool():
   next_action = control._GOALS.PLAN_NEXT_ACTION
   assert "update_goal" in next_action
   assert control.UPDATE_GOAL_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
-  assert control.UPDATE_GOAL_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
+  # A helper holds update_goal only in its tasks-only view.
+  assert control.UPDATE_GOAL_TOOL in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
+  assert list(control._CONTRACT.ROLE_DEFINITIONS["helper"]["update_goal"]["inputSchema"]["properties"]) == ["tasks"]
 
 
 def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
@@ -353,7 +359,8 @@ def test_helper_adoption_field_is_only_on_coordinator_task_schemas():
   tools = control._TOOL_DEFINITIONS
   for name in ("promote_goal", "update_goal"):
     assert tools[name]["inputSchema"]["properties"]["tasks"]["items"]["properties"]["helper"]["type"] == "string"
-  assert "helper" not in tools["update_goal_tasks"]["inputSchema"]["properties"]["tasks"]["items"]["properties"]
+  helper_view = control._CONTRACT.ROLE_DEFINITIONS["helper"]["update_goal"]
+  assert "helper" not in helper_view["inputSchema"]["properties"]["tasks"]["items"]["properties"]
 
 
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
@@ -386,6 +393,7 @@ def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch
 
 def test_update_goal_reports_compactly_and_rejects_unknown_arguments(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setattr(control, "_agent_api_call", lambda method, path, body: {
     "goal": {"id": "g", "status": "open", "revision": 4, "objective": "Ship"},
@@ -496,6 +504,7 @@ def test_only_a_compile_refusal_appends_stderr():
 
 def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   monkeypatch.setenv("CHAT_ID", "chat-1")
   goal = {"id": "g", "revision": 9, "objective": "Ship", "next_action": "Run the probe"}
   for status, shown in (("open", True), ("completed", False)):
@@ -507,6 +516,7 @@ def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
 
 def test_defer_tool_records_a_quiet_hold_not_ready_work_or_a_terminal_outcome(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   monkeypatch.setenv("CHAT_ID", "chat-1")
   sent = []
   def record(method, path, body):
@@ -597,7 +607,9 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   assert "never to you" in properties["kind"]["description"]
   assert "Only question requests can be resolved" in properties["source"]["description"]
   wait_schema = tools[platform_tools.WAIT_TOOL_NAME]["inputSchema"]
-  assert wait_schema["required"] == ["description"]
+  # Each form names its own requirements (the handler refuses a wrong
+  # combination by name), so the schema itself requires nothing.
+  assert "required" not in wait_schema
   assert set(wait_schema["properties"]) == {
     "description",
     "condition_owner",
@@ -606,6 +618,8 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
     "interval_secs",
     "deadline_secs",
     "github_checks",
+    "decision",
+    "cancel",
   }
   assert "owner_input request" in (
     wait_schema["properties"]["condition_owner"]["description"]
@@ -635,9 +649,10 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   wait_description = tools[platform_tools.WAIT_TOOL_NAME]["description"]
   assert "Prefer a command when readiness is observable" in wait_description
   assert "no safe read-only check is available" in wait_description
-  cancel_schema = tools[platform_tools.CANCEL_WAIT_TOOL_NAME]["inputSchema"]
-  assert cancel_schema["required"] == ["wait_id"]
-  assert set(cancel_schema["properties"]) == {"wait_id"}
+  cancel = wait_schema["properties"]["cancel"]
+  assert cancel["type"] == "string" and cancel["maxLength"] == 64
+  assert "active_waits" in cancel["description"]
+  assert wait_schema["properties"]["decision"]["required"] == ["chat_id", "question_id"]
   assert set(platform_tools.PEER_TOOL_NAMES) <= set(tools)
   assert set(platform_tools.WORK_OWNERSHIP_TOOL_NAMES) <= set(tools)
   assert "read_agent_messages" not in tools
@@ -679,14 +694,25 @@ def test_peer_tool_refusal_names_the_gate_and_the_alternative(monkeypatch):
   """An agent without peer tools (a confined room) learns why and what to use instead."""
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "confined-run")
   monkeypatch.setenv("MOBIUS_COORDINATION_ENABLED", "0")
+  # A confined app agent whose role grants helpers but no peer network.
+  monkeypatch.setenv("MOBIUS_AGENT_TOOLS", ",".join(platform_tools.HELPER_TOOL_NAMES))
   control = _control_module()
 
-  refused = control._call_tool_as_caller("list_agent_peers", {})
-  assert refused["isError"] is True
-  text = refused["content"][0]["text"]
-  assert "confined agent" in text
-  assert "another agent is live" not in text
-  assert "message_agent" in text
+  for name, arguments in (("list_agents", {"peers": True}), ("send_agent_message", {"body": "x"})):
+    refused = control._call_tool_as_caller(name, arguments)
+    assert refused["isError"] is True
+    error = json.loads(refused["content"][0]["text"])["error"]
+    assert error["code"] == "not_available_in_role"
+    assert "confined agent" in error["message"]
+    assert "another agent is live" not in error["message"]
+    assert "message_agent" in error["message"]
+
+  # An owner turn with coordination off is told plainly, not called confined.
+  monkeypatch.delenv("MOBIUS_AGENT_TOOLS")
+  refused = control._call_tool_as_caller("list_agents", {"peers": True})
+  error = json.loads(refused["content"][0]["text"])["error"]
+  assert error["code"] == "not_available_in_role"
+  assert "Peer coordination is off" in error["message"]
 
   other = control._call_tool_as_caller("unknown_tool", {})
   assert "peer" not in other["content"][0]["text"].lower()
@@ -712,7 +738,7 @@ def test_peer_tool_descriptions_cut_coordination_calls():
   for name in (
     control.SEND_AGENT_MESSAGE_TOOL,
     control.CLAIM_AGENT_WORK_TOOL, control.FINISH_AGENT_WORK_TOOL,
-    control.LIST_AGENT_PEERS_TOOL, *platform_tools.HELPER_TOOL_NAMES,
+    control.READ_MORE_TOOL, *platform_tools.HELPER_TOOL_NAMES,
   ):
     assert len(tools[name]["description"]) <= 1000, name
 
@@ -730,11 +756,11 @@ def test_constitution_routes_each_agent_network_to_its_owner():
   assert "do not substitute a provider CLI" in core
   assert "built-in helper tools" in " ".join(core.split()) and "switched off" in core
   assert "other Möbius chats" in core
-  assert core.index("`list_agent_peers`") < core.index("`send_agent_message`")
+  assert core.index("`list_agents` with `peers: true`") < core.index("`send_agent_message`")
   # Owner chats always have the peer tools (chat._coordination_tools_enabled);
   # an empty peer list, not a missing tool, means nobody is reachable.
   flat = " ".join(core.split())
-  assert "They are always offered; when `list_agent_peers` returns no peers" in flat
+  assert "They are always offered; when that list returns no peers" in flat
   assert "offered only while another agent is live" not in flat
   assert "ordinary chat-message API" in core
 
@@ -768,9 +794,8 @@ def test_delegated_control_server_advertises_only_peer_and_ownership_tools(monke
   assert platform_tools.WAIT_TOOL_NAME not in {
     tool["name"] for tool in listed["result"]["tools"]
   }
-  assert platform_tools.CANCEL_WAIT_TOOL_NAME not in {
-    tool["name"] for tool in listed["result"]["tools"]
-  }
+  helper_goal = next(tool for tool in listed["result"]["tools"] if tool["name"] == "update_goal")
+  assert list(helper_goal["inputSchema"]["properties"]) == ["tasks"]
   assert platform_tools.OWNER_INPUT_TOOL_NAME not in {
     tool["name"] for tool in listed["result"]["tools"]
   }
@@ -788,11 +813,16 @@ def test_delegated_control_server_advertises_only_peer_and_ownership_tools(monke
   assert denied_wait["isError"] is True
   assert "unavailable" in denied_wait["content"][0]["text"]
   denied_cancel = control._call_tool({
-    "name": platform_tools.CANCEL_WAIT_TOOL_NAME,
-    "arguments": {"wait_id": "wait-1"},
+    "name": platform_tools.WAIT_TOOL_NAME, "arguments": {"cancel": "wait-1"},
   })
   assert denied_cancel["isError"] is True
   assert "unavailable" in denied_cancel["content"][0]["text"]
+  # The retired name names its replacement, and that the helper lacks it too.
+  retired = json.loads(control._call_tool({
+    "name": "cancel_wait", "arguments": {"wait_id": "wait-1"},
+  })["content"][0]["text"])["error"]
+  assert retired["code"] == "unknown_tool" and retired["replaced_by"] == "declare_wait"
+  assert "This run is not offered declare_wait either" in retired["message"]
 
 
 def test_owner_input_offers_no_restart_identity_and_passes_requests_through(monkeypatch):
@@ -948,8 +978,8 @@ def test_top_level_control_cancels_exact_wait_through_the_canonical_client(
     "id": 5,
     "method": "tools/call",
     "params": {
-      "name": platform_tools.CANCEL_WAIT_TOOL_NAME,
-      "arguments": {"wait_id": "  wait-1  "},
+      "name": platform_tools.WAIT_TOOL_NAME,
+      "arguments": {"cancel": "  wait-1  "},
     },
   })
 
@@ -961,11 +991,11 @@ def test_top_level_control_cancels_exact_wait_through_the_canonical_client(
   assert calls == [("POST", "/api/chat-waits/wait-1/cancel", None)]
 
   invalid = control._call_tool({
-    "name": platform_tools.CANCEL_WAIT_TOOL_NAME,
-    "arguments": {"wait_id": ""},
+    "name": platform_tools.WAIT_TOOL_NAME,
+    "arguments": {"cancel": "   "},
   })
   assert invalid["isError"] is True
-  assert "non-empty" in invalid["content"][0]["text"]
+  assert "exact wait_id" in invalid["content"][0]["text"]
 
 
 def test_coordination_tools_validate_discovery_and_send(monkeypatch):
@@ -988,11 +1018,12 @@ def test_coordination_tools_validate_discovery_and_send(monkeypatch):
     raise AssertionError(f"unexpected coordination request: {method} {path}")
 
   monkeypatch.setattr(control, "_agent_api_call", fake_api)
-  assert control._TOOL_DEFINITIONS[
-    platform_tools.LIST_PEERS_TOOL_NAME
-  ]["inputSchema"]["properties"] == {}
+  assert set(control._TOOL_DEFINITIONS[
+    platform_tools.LIST_AGENTS_TOOL_NAME
+  ]["inputSchema"]["properties"]) == {"helper", "peers"}
   assert "read_agent_messages" not in control._TOOL_DEFINITIONS
-  listed = control._call_list_agent_peers({})
+  listed = json.loads(control._call_tool({
+    "name": "list_agents", "arguments": {"peers": True}})["content"][0]["text"])
   assert listed["scope"]["id"] == "goal-1"
   assert listed["peers"] == [{"id": "peer-1", "name": "Peer", "online": True}]
   assert "messages" not in listed
@@ -1122,8 +1153,8 @@ def test_control_stdio_process_survives_tool_errors_and_keeps_serving():
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-      "name": platform_tools.LIST_PEERS_TOOL_NAME,
-      "arguments": {},
+      "name": platform_tools.LIST_AGENTS_TOOL_NAME,
+      "arguments": {"peers": True},
     }},
     {"jsonrpc": "2.0", "id": 3, "method": "ping"},
   ]
@@ -1698,6 +1729,7 @@ def test_a_refusal_reason_is_shown_whole():
 
 def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   monkeypatch.setenv("CHAT_ID", "chat-1")
   goal = {"id": "g", "revision": 9, "objective": "Ship", "next_action": "Run the probe"}
   for status, shown in (("open", True), ("completed", False)):
@@ -1790,6 +1822,7 @@ def test_builtin_delegation_guidance_is_available_without_an_app():
 
 def test_completion_tool_sends_a_flag_and_returns_only_a_receipt(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   monkeypatch.setenv("CHAT_ID", "chat-1")
   sent = []
   def record(method, path, body):
@@ -1813,12 +1846,17 @@ def test_legacy_success_text_is_readable_but_not_repeated_in_write_receipts():
 
 
 def test_helper_checklist_tool_is_task_only_and_returns_a_compact_receipt(monkeypatch):
+  """A helper's update_goal is its task-only view: the outcome stays the coordinator's."""
+  monkeypatch.delenv('MOBIUS_RUN_TOKEN', raising=False)
   control = _control_module()
-  assert 'update_goal_tasks' in platform_tools.expected_control_tool_names(top_level=False)
-  assert 'update_goal_tasks' not in platform_tools.expected_control_tool_names(top_level=True)
-  schema = control._TOOL_DEFINITIONS['update_goal_tasks']['inputSchema']
-  assert set(schema['properties']) == {'tasks'}
+  monkeypatch.setattr(control, '_app_tool_listings', lambda: [])
+  assert 'update_goal' in platform_tools.expected_control_tool_names(top_level=False)
+  listed = {tool['name']: tool for tool in control._tools_list_result()['tools']}
+  schema = listed['update_goal']['inputSchema']
+  assert set(schema['properties']) == {'tasks'} and schema['required'] == ['tasks']
   assert schema['additionalProperties'] is False
+  assert 'helper' not in schema['properties']['tasks']['items']['properties']
+  assert 'parent accepts' in listed['update_goal']['description']
   monkeypatch.setenv('CHAT_ID', 'helper-chat')
   calls = []
   receipt = {'goal_id': 'g', 'revision': 4, 'tasks': [{'id': 'branch-check', 'status': 'running'}]}
@@ -1827,10 +1865,22 @@ def test_helper_checklist_tool_is_task_only_and_returns_a_compact_receipt(monkey
     return receipt
   monkeypatch.setattr(control, '_agent_api_call', request)
   patch = {'tasks': [{'id': 'branch-check', 'status': 'running'}]}
-  assert control._call_update_goal_tasks(patch) == receipt
+  result = control._call_tool({'name': 'update_goal', 'arguments': patch})
+  assert json.loads(result['content'][0]['text']) == receipt
   assert calls == [('POST', '/api/chats/helper-chat/goal/tasks', patch)]
-  with pytest.raises(ValueError, match='only tasks'):
-    control._call_update_goal_tasks({**patch, 'complete': True})
+  # Outcome fields, a plain plan read and helper adoption stay the coordinator's.
+  for arguments, fact in (
+    ({**patch, 'complete': True}, ('unknown', ['complete'])),
+    ({}, ('missing', ['tasks'])),
+    ({'tasks': [{'id': 'branch-check', 'helper': 'review'}]}, ('invalid', ['tasks[0].helper is not accepted'])),
+  ):
+    error = json.loads(control._call_tool({'name': 'update_goal', 'arguments': arguments})['content'][0]['text'])['error']
+    assert error['code'] == 'invalid_args' and error[fact[0]] == fact[1], error
+  assert len(calls) == 1
+  # The retired name still reaches no one, and names its replacement.
+  error = json.loads(control._call_tool({'name': 'update_goal_tasks', 'arguments': patch})['content'][0]['text'])['error']
+  assert error['replaced_by'] == 'update_goal' and error['call'] == {'name': 'update_goal', 'arguments': patch}
+  assert [call for call in calls if call[1].endswith('/goal/tasks')] == calls[:1]
 
 
 def test_helper_checklist_edits_use_the_calling_turn_identity_on_a_shared_host(
@@ -1863,7 +1913,7 @@ def test_helper_checklist_edits_use_the_calling_turn_identity_on_a_shared_host(
 
   monkeypatch.setattr(control, 'urlopen', urlopen)
   patch = {'tasks': [{'id': 'branch-check', 'status': 'running'}]}
-  result = control._call_tool({'name': 'update_goal_tasks', 'arguments': {
+  result = control._call_tool({'name': 'update_goal', 'arguments': {
     **patch, control.CALLER_ENV_ARGUMENT: str(turn_env),
   }})
 
@@ -1873,7 +1923,7 @@ def test_helper_checklist_edits_use_the_calling_turn_identity_on_a_shared_host(
 
 
 
-def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatch):
+def test_read_more_returns_a_peer_note_plain_and_pages_a_long_one(monkeypatch):
   """The backend serves one byte page at a time; the tool names the next one."""
   from urllib.parse import parse_qs, urlparse
 
@@ -1891,7 +1941,7 @@ def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatc
             "total_bytes": len(note), "next_offset": end if end < len(note) else None}
 
   monkeypatch.setattr(control, "_agent_api_call", backend)
-  pieces, name, arguments = [], "read_agent_message", {"message_id": "note/1"}
+  pieces, name, arguments = [], "read_more", {"message_id": "note/1"}
   while True:
     text = control._call_tool({"name": name, "arguments": arguments})["content"][0]["text"]
     body, footer = text.rsplit("\n", 1)
@@ -1907,12 +1957,32 @@ def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatc
 
   monkeypatch.setattr(control, "_agent_api_call", lambda *_args: {
     "id": "n", "body": "Short", "offset": 0, "total_bytes": 5, "next_offset": None})
-  assert control._call_tool({"name": "read_agent_message",
+  assert control._call_tool({"name": "read_more",
                              "arguments": {"message_id": "n"}})["content"][0]["text"] == "Short"
-  refused = control._call_tool({"name": "read_agent_message", "arguments": {"id": "n"}})
+  refused = control._call_tool({"name": "read_more", "arguments": {"id": "n"}})
   assert refused["isError"]
-  assert json.loads(refused["content"][0]["text"])["error"]["missing"] == ["message_id"]
-  assert platform_tools.READ_MESSAGE_TOOL_NAME in platform_tools.PEER_TOOL_NAMES
+  assert json.loads(refused["content"][0]["text"])["error"]["unknown"] == ["id"]
+  # A weaker model's empty call names every form; two forms at once are refused.
+  for arguments, fact in (({}, ("missing", ["cursor", "message_id", "work_key"])),
+                          ({"message_id": "n", "work_key": "pr:1", "field": "outcome"},
+                           ("invalid", ["message_id cannot be combined with work_key",
+                                        "work_key cannot be combined with message_id"])),
+                          ({"message_id": "n", "field": "outcome"},
+                           ("invalid", ["field is not accepted with message_id"]))):
+    error = json.loads(control._call_tool({"name": "read_more", "arguments": arguments})["content"][0]["text"])["error"]
+    assert error["code"] == "invalid_args" and error[fact[0]] == fact[1], error
+  assert platform_tools.READ_MORE_TOOL_NAME in platform_tools.PEER_TOOL_NAMES
+  # A note sent before revision 2 named read_agent_message: its call still
+  # explains the new shape, and a cursor it issued still reads the next page.
+  error = json.loads(control._call_tool({"name": "read_agent_message", "arguments": {
+    "message_id": "n"}})["content"][0]["text"])["error"]
+  assert error["call"] == {"name": "read_more", "arguments": {"message_id": "n"}}
+  import base64
+  legacy = base64.urlsafe_b64encode(json.dumps({
+    "tool": "read_agent_message", "args": {"message_id": "n"}, "offset": 3}).encode()).decode().rstrip("=")
+  monkeypatch.setattr(control, "_agent_api_call", lambda *_args: {
+    "id": "n", "body": "rt", "offset": 3, "total_bytes": 5, "next_offset": None})
+  assert control._call_tool({"name": "read_more", "arguments": {"cursor": legacy}})["content"][0]["text"].startswith("rt\n")
 
 
 def test_a_send_keeps_one_send_id_and_bounds_what_it_returns(monkeypatch):
@@ -2028,7 +2098,7 @@ def test_peer_and_claim_tools_carry_no_size_or_count_caps(monkeypatch):
   assert sent[0]["recipients"] == recipients and len(sent[0]["body"]) == 50_000
 
 
-def test_read_work_claim_pages_one_claim_text(monkeypatch):
+def test_read_more_pages_one_claim_text(monkeypatch):
   control = _control_module()
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
@@ -2037,21 +2107,25 @@ def test_read_work_claim_pages_one_claim_text(monkeypatch):
   monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
     paths.append(path) or {"text": outcome}))
   arguments = {"work_key": "pr:1#merge", "field": "outcome"}
-  assert "".join(_read_all_pages(control, "read_work_claim", arguments)) == outcome
+  assert "".join(_read_all_pages(control, "read_more", arguments)) == outcome
   assert set(paths) == {"/api/agent-coordination/work-claims/text?work_key=pr%3A1%23merge&field=outcome"}
-  refused = control._call_tool({"name": "read_work_claim", "arguments": {"work_key": "pr:1"}})
+  refused = control._call_tool({"name": "read_more", "arguments": {"work_key": "pr:1"}})
   assert refused["isError"]
   assert json.loads(refused["content"][0]["text"])["error"]["missing"] == ["field"]
   digested = {**arguments, "digest": "abc123def456"}
   paths.clear()
-  control._call_tool({"name": "read_work_claim", "arguments": digested})
+  control._call_tool({"name": "read_more", "arguments": digested})
   assert paths[0].endswith("&field=outcome&digest=abc123def456")
   paths.clear()
   for bad in ({**arguments, "field": 3}, {**arguments, "digest": ""}):
-    refused = control._call_tool({"name": "read_work_claim", "arguments": bad})
+    refused = control._call_tool({"name": "read_more", "arguments": bad})
     assert json.loads(refused["content"][0]["text"])["error"]["code"] == "invalid_args"
   assert paths == []
-  assert platform_tools.READ_CLAIM_TOOL_NAME in platform_tools.WORK_OWNERSHIP_TOOL_NAMES
+  # A claim text is read only by a run that holds work claims.
+  monkeypatch.setenv("MOBIUS_AGENT_TOOLS", "read_more")
+  refused = control._call_tool({"name": "read_more", "arguments": arguments})
+  assert json.loads(refused["content"][0]["text"])["error"]["code"] in {"not_available_in_role", "unknown_tool"}
+  assert paths == []
 
 
 def test_helper_uses_service_retirement_mapping_only_for_its_provider(monkeypatch):
@@ -2087,6 +2161,7 @@ def test_work_report_tool_keeps_reader_summary_separate_from_uncapped_evidence(m
 
 def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch):
   control = _control_module()
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
   properties = control._TOOL_DEFINITIONS['update_goal']['inputSchema']['properties']
   report_schema = properties['claim_reports']['additionalProperties']
   assert report_schema == control._TOOL_DEFINITIONS['finish_agent_work']['inputSchema']['properties']['work_report']
@@ -2102,11 +2177,28 @@ def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch
     GoalUpdateRequest.model_validate({**payload, 'finished_claims': []})
 
 
+@pytest.mark.parametrize("marked", ["1", None])
+def test_a_warm_owner_process_lists_the_owner_form_before_any_caller(monkeypatch, marked):
+  """A kept Claude process lists its tools with no run token; only a process
+  its launcher marks top-level may show update_goal's coordinator fields."""
+  control = _control_module()
+  monkeypatch.setattr(control, "_app_tool_listings", lambda: [])
+  monkeypatch.delenv("MOBIUS_RUN_TOKEN", raising=False)
+  monkeypatch.setenv(control.HELPER_HOST_ENV, "1")
+  if marked:
+    monkeypatch.setenv(control.TOP_LEVEL_HOST_ENV, marked)
+  else:
+    monkeypatch.delenv(control.TOP_LEVEL_HOST_ENV, raising=False)
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  offered = set(listed["update_goal"]["inputSchema"]["properties"])
+  assert ("complete" in offered) is (marked == "1")
+
+
 @pytest.mark.parametrize("name", [
   "request_question", "request_approval", "request_restart", "request_secret",
 ])
 def test_a_retired_card_tool_call_is_refused_and_saves_nothing(monkeypatch, name):
-  """The card tools are retired; a call is an unavailable tool."""
+  """The card tools are retired; a call saves nothing and names owner_input."""
   control = _control_module()
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
@@ -2116,6 +2208,32 @@ def test_a_retired_card_tool_call_is_refused_and_saves_nothing(monkeypatch, name
   result = control._call_tool_as_caller(name, {})
 
   assert result["isError"] is True
-  assert json.loads(result["content"][0]["text"])["error"] == {
-    "code": "unknown_tool", "message": "Tool is unavailable for this agent run."}
+  error = json.loads(result["content"][0]["text"])["error"]
+  assert error["code"] == "unknown_tool" and error["replaced_by"] == "owner_input"
+  kind = name.removeprefix("request_")
+  assert error["call"] == {"name": "owner_input", "arguments": {"kind": kind}}
+  assert f'call owner_input(kind="{kind}")' in error["message"]
   assert calls == []
+
+
+def test_engines_without_tool_search_reach_connections_for_tools_on_demand():
+  """Only the broker URL changes: the same servers, capability names and
+  limits, so the same connections reach the engine (connectors.summarize_tool)."""
+  plan = SimpleNamespace(codex_config={"mcp_servers": {
+    "mobius_connector_4_gmail": {
+      "url": "http://127.0.0.1:8000/api/connectors/4/broker",
+      "bearer_token_env_var": "MOBIUS_CONNECTOR_CAPABILITY_4_GMAIL",
+      "startup_timeout_sec": 30, "tool_timeout_sec": 840,
+    },
+  }})
+  searching = platform_tools.codex_turn_mcp_config(plan, control_enabled=False)
+  assert searching == {"mcp_servers": plan.codex_config["mcp_servers"]}
+  on_demand = platform_tools.codex_turn_mcp_config(
+    plan, control_enabled=False, app_tools_on_demand=True,
+  )["mcp_servers"]
+  assert on_demand == {"mobius_connector_4_gmail": {
+    **plan.codex_config["mcp_servers"]["mobius_connector_4_gmail"],
+    "url": "http://127.0.0.1:8000/api/connectors/4/broker?tools=on_demand",
+  }}
+  # The plan itself is untouched: a Claude turn or another thread reads it unchanged.
+  assert "?" not in plan.codex_config["mcp_servers"]["mobius_connector_4_gmail"]["url"]

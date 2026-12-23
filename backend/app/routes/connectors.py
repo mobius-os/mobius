@@ -27,6 +27,7 @@ from app import connector_oauth as connector_oauth_mod
 from app import key_vault
 from app import models
 from app.database import SessionLocal, get_db
+from app.platform_tools import CONNECTOR_TOOLS_ON_DEMAND_PARAM
 from app.deps import (
   get_owner_or_app_with_connections_manage,
   require_nondelegated_owner_or_app_control,
@@ -423,6 +424,7 @@ async def _open_broker_upstream(
   body: bytes | None = None,
   *,
   stateless_headers: dict[str, str] | None = None,
+  rpc_method: str | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
   try:
     pinned_url, host_header, sni_host = await asyncio.wait_for(
@@ -463,6 +465,12 @@ async def _open_broker_upstream(
       headers.pop("mcp-session-id", None)
       headers.pop("mcp-name", None)
       headers.update(stateless_headers)
+    elif rpc_method is not None:
+      # The broker's own request, not the agent's: a service that routes by
+      # these headers must not see the method and tool of the agent's call.
+      headers.pop("mcp-name", None)
+      if "mcp-method" in headers:
+        headers["mcp-method"] = rpc_method
     upstream_request = client.build_request(
       request.method,
       pinned_url,
@@ -576,6 +584,8 @@ async def broker_connector(
     raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
   echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
   manager = connection_managers.manager_for(snapshot.url)
+  if _tools_on_demand(request):
+    return await _broker_on_demand_exchange(request, connector_id, snapshot, echoes, manager)
   if request.method == "POST" and manager is not None:
     return await _broker_managed_exchange(request, connector_id, snapshot, echoes, manager)
   client, upstream = await _open_broker_upstream(request, snapshot)
@@ -739,25 +749,219 @@ async def _granted_tool_list(
   rpc = confirmations.rpc_from_response(body, upstream.headers.get("content-type", ""), message.get("id"))
   result = rpc.get("result") if rpc else None
   if isinstance(result, dict) and isinstance(result.get("tools"), list):
-    service = manager.service(snapshot.url)
-    tools = []
-    for tool in result["tools"]:
-      if not isinstance(tool, dict):
-        continue
-      name = str(tool.get("name"))
-      if service.allows_tool(name, snapshot.granted_scopes):
-        tools.append(tool)
-      elif (permission := service.permission_for(name)) is not None:
-        note = (
-          f"Needs the owner's {service.name} permission “{permission.label}”, not granted yet. "
-          f"Calling it asks the owner to grant it on {manager.connection}'s consent screen, then runs."
-        )
-        description = str(tool.get("description") or "").strip()
-        tools.append({**tool, "description": f"{note}\n\n{description}" if description else note})
-    result["tools"] = tools
+    result["tools"] = [
+      _with_note(tool, note)
+      for tool, note in _granted_tool_views(result["tools"], snapshot, manager)
+    ]
     body = json.dumps(rpc).encode()
     headers = {**headers, "content-type": "application/json"}
   return Response(content=_redacted_body(body, echoes), status_code=upstream.status_code, headers=headers)
+
+
+def _granted_tool_views(
+  tools: list, snapshot: _BrokerSnapshot, manager: connection_managers.Manager,
+) -> list[tuple[dict, str | None]]:
+  """Each tool a managed service may list, with a note when its permission is
+  not granted yet; a tool no offered permission allows is left out."""
+  service = manager.service(snapshot.url)
+  views: list[tuple[dict, str | None]] = []
+  for tool in tools:
+    if not isinstance(tool, dict):
+      continue
+    name = str(tool.get("name"))
+    if service.allows_tool(name, snapshot.granted_scopes):
+      views.append((tool, None))
+    elif (permission := service.permission_for(name)) is not None:
+      views.append((tool, (
+        f"Needs the owner's {service.name} permission “{permission.label}”, not granted yet. "
+        f"Calling it asks the owner to grant it on {manager.connection}'s consent screen, then runs."
+      )))
+  return views
+
+
+def _with_note(tool: dict, note: str | None) -> dict:
+  if note is None:
+    return tool
+  description = str(tool.get("description") or "").strip()
+  return {**tool, "description": f"{note}\n\n{description}" if description else note}
+
+
+# ── Tools on demand (connectors.summarize_tool) ──────────────────────────
+
+
+def _tools_on_demand(request: Request) -> bool:
+  name, value = CONNECTOR_TOOLS_ON_DEMAND_PARAM
+  return request.method == "POST" and request.query_params.get(name) == value
+
+
+async def _tool_list_page(
+  request: Request, connector_id: int, snapshot: _BrokerSnapshot, echoes,
+  manager: connection_managers.Manager | None, message: dict,
+) -> tuple[dict | None, list[tuple[dict, str | None]] | None, bytes, int, dict[str, str]]:
+  """One upstream ``tools/list`` page, read whole and redacted.
+
+  Returns the JSON-RPC reply, its tools with any permission note (None when
+  the reply holds no tool list), and the raw body, status and headers to
+  relay when it does not. It travels the same path as a direct listing:
+  the same pinning, credential, lineage checks and capability declaration.
+  """
+  message = json.loads(json.dumps(message))
+  if manager is not None:
+    client, upstream = await _open_managed_tool_upstream(request, snapshot, message, manager)
+  else:
+    client, upstream = await _open_broker_upstream(
+      request, snapshot, body=json.dumps(message).encode(), rpc_method="tools/list",
+    )
+  try:
+    body = await _read_managed_response(connector_id, snapshot, client, upstream)
+  except _ResponseTooLarge:
+    raise HTTPException(status_code=502, detail="The MCP response is too large.") from None
+  body = _redacted_body(body, echoes)
+  headers = _broker_response_headers(upstream, echoes)
+  rpc = confirmations.rpc_from_response(body, upstream.headers.get("content-type", ""), message.get("id"))
+  result = rpc.get("result") if rpc else None
+  if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+    return rpc, None, body, upstream.status_code, headers
+  if manager is not None and snapshot.granted_scopes is not None:
+    views = _granted_tool_views(result["tools"], snapshot, manager)
+  else:
+    views = [(tool, None) for tool in result["tools"] if isinstance(tool, dict)]
+  return rpc, views, body, upstream.status_code, headers
+
+
+async def _all_tool_views(
+  request: Request, connector_id: int, snapshot: _BrokerSnapshot, echoes,
+  manager: connection_managers.Manager | None,
+) -> list[tuple[dict, str | None]] | None:
+  """Every tool the service lists, following its pages; None if unreadable."""
+  views: list[tuple[dict, str | None]] = []
+  cursor = None
+  for page in range(core._MAX_TOOL_PAGES):
+    message = {
+      "jsonrpc": "2.0", "id": f"mobius-tools-{page}", "method": "tools/list",
+      "params": {"cursor": cursor} if cursor else {},
+    }
+    rpc, listed, *_ = await _tool_list_page(
+      request, connector_id, snapshot, echoes, manager, message,
+    )
+    if listed is None:
+      return None
+    views.extend(listed)
+    cursor = rpc["result"].get("nextCursor")
+    if not cursor:
+      return views
+  return views
+
+
+def _json_reply(payload: dict, headers: dict[str, str] | None = None):
+  from fastapi.responses import Response
+
+  return Response(
+    content=json.dumps(payload).encode(),
+    status_code=200,
+    headers={**(headers or {}), "content-type": "application/json"},
+  )
+
+
+def _tool_result(rpc_id: object, value: object, *, is_error: bool = False):
+  return _json_reply({
+    "jsonrpc": "2.0", "id": rpc_id,
+    "result": {
+      "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+      "isError": is_error,
+    },
+  })
+
+
+async def _broker_on_demand_exchange(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager | None,
+):
+  """One exchange for an engine that reads tools on demand.
+
+  ``tools/list`` answers each tool as a summary plus ``tool_instructions``;
+  ``tool_instructions`` and a ``{}`` call to a tool that needs inputs are
+  answered with full definitions read from the service. Everything else,
+  including every call that runs a tool, goes the direct way unchanged.
+  """
+  from fastapi.responses import Response
+
+  declared = request.headers.get("content-length", "")
+  if manager is None and declared.isdigit() and int(declared) > _CONFIRMING_BODY_LIMIT:
+    # Only a call that runs a tool is this large, and that goes on unchanged.
+    client, upstream = await _open_broker_upstream(request, snapshot)
+    return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
+  raw = await _read_broker_body(request)
+  try:
+    message = json.loads(raw) if raw else None
+  except ValueError:
+    message = None
+  method = message.get("method") if isinstance(message, dict) else None
+  params = message.get("params") if isinstance(message, dict) else None
+  params = params if isinstance(params, dict) else {}
+
+  if method == "tools/list":
+    rpc, views, body, status, headers = await _tool_list_page(
+      request, connector_id, snapshot, echoes, manager, message,
+    )
+    if views is None:
+      return Response(content=body, status_code=status, headers=headers)
+    tools = [core.summarize_tool(tool, note) for tool, note in views]
+    names = {tool.get("name") for tool, _ in views}
+    if not params.get("cursor") and core.TOOL_INSTRUCTIONS_TOOL not in names:
+      tools.append(core.tool_instructions_definition())
+    rpc["result"]["tools"] = tools
+    return _json_reply(rpc, headers)
+
+  if method == "tools/call":
+    name = str(params.get("name"))
+    arguments = params.get("arguments")
+    # Only these two kinds of call need the service's full list; reading it
+    # runs nothing, and a call that runs a tool is forwarded below as is.
+    if name == core.TOOL_INSTRUCTIONS_TOOL or arguments in (None, {}):
+      views = await _all_tool_views(request, connector_id, snapshot, echoes, manager)
+      if views is None:
+        # Unread, an empty call could be one that would change something.
+        return _tool_error(message.get("id"), f"{snapshot.name or 'The service'} did not list its tools; try again.")
+      listed = {tool.get("name"): _with_note(tool, note) for tool, note in views}
+      if name == core.TOOL_INSTRUCTIONS_TOOL and name not in listed:
+        wanted = arguments.get("tools") if isinstance(arguments, dict) else None
+        if isinstance(wanted, str):
+          wanted = [wanted]
+        if not isinstance(wanted, list) or not wanted or not all(isinstance(item, str) for item in wanted):
+          return _tool_result(message.get("id"), {
+            "message": 'Pass tools: the names to read, e.g. {"tools": ["name"]}.',
+            "available": sorted(str(key) for key in listed),
+          })
+        unknown = [item for item in wanted if item not in listed]
+        if unknown:
+          return _tool_result(message.get("id"), {
+            "error": f"No tool named {', '.join(unknown)} on this connection.",
+            "available": sorted(str(key) for key in listed),
+          }, is_error=True)
+        return _tool_result(message.get("id"), {
+          "tools": [core.tool_instructions(listed[item]) for item in wanted],
+        })
+      tool = listed.get(name)
+      if tool is None:
+        # Without its definition, nothing says an empty call is harmless.
+        return _tool_result(message.get("id"), {
+          "error": f"No tool named {name} on this connection.",
+          "available": sorted(str(key) for key in listed),
+        }, is_error=True)
+      if core.needs_instructions(tool, arguments):
+        return _tool_result(message.get("id"), {
+          "message": f"{name} was called without inputs, so it did not run. Call it again with at least one input. Its instructions:",
+          **core.tool_instructions(tool),
+        })
+
+  if manager is not None:
+    return await _broker_managed_exchange(request, connector_id, snapshot, echoes, manager, raw=raw)
+  client, upstream = await _open_broker_upstream(request, snapshot, body=raw)
+  return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
 
 
 # A permission sign-in: the owner's answer, then Google's consent screen.
@@ -856,6 +1060,8 @@ async def _broker_managed_exchange(
   snapshot: _BrokerSnapshot,
   echoes,
   manager: connection_managers.Manager,
+  *,
+  raw: bytes | None = None,
 ):
   """Relay one exchange with a managed connection (``connection_managers``).
 
@@ -866,8 +1072,10 @@ async def _broker_managed_exchange(
   with ``input_required`` is asked of the owner (``connector_confirmations``),
   then replayed with the service's state and the owner's answer; the provider
   only ever sees the final reply. Anything else is forwarded unchanged.
+  ``raw`` is the request body when a caller has already read it.
   """
-  raw = await _read_broker_body(request)
+  if raw is None:
+    raw = await _read_broker_body(request)
   try:
     message = json.loads(raw) if raw else None
   except ValueError:

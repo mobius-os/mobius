@@ -425,7 +425,7 @@ continuation. Cancel names the revision too. A running consumer cannot be
 withdrawn; Stop settles one already claimed as outcome unknown.
 
 **Following from another chat.** A shown question or approval is followable
-with `wait_for_decision` under its request id: a saved decision is
+with `declare_wait(decision=…)` under its request id: a saved decision is
 registered when first shown and stamped when the request closes.
 
 **Legacy and platform-authored cards.** Platform-authored key-request, vault Unlock and shared-project deletion-confirmation cards, and native AskUserQuestion, still use the saved-card mechanism (`pending_question_id`, `AppendPending`'s `answers`, `selected_options`, `question_id` and `require_answer_match`, and `apply_answers_to_last_question`) and end their turn; only an exact card tap authorizes their server-owned action. Moving those cards onto the request list is a possible follow-up. The proposal adds `owner_input_requests` and two `chats` columns; migration 0115 upgrades existing chats.
