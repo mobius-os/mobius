@@ -2874,6 +2874,7 @@
 .chat__foot .side-question,
 .chat__foot .upload-folder-prompt,
 .chat__foot .chat__history-strip,
+.chat__foot .chat__photo-offer,
 .chat__foot .connection-status,
 .chat__foot .chat__attach-tray,
 .chat__foot .chat__question-nudge,
@@ -2988,6 +2989,50 @@
   animation: chat-foot-rise 0.16s var(--ease-out-soft, ease-out);
 }
 
+/* The offer to paste a photo just copied: a small raised pill over the message
+   box’s own left edge (past the 48px Brain button and its 8px gap). */
+.chat__photo-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: calc(100% - 56px);
+  margin: 0 0 6px 56px;
+  border: 1px solid var(--border-light);
+  border-radius: 20px;
+  background: var(--surface); /* CONTRACT: opaque card fill, like the queue tray */
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.35;
+  animation: chat-foot-rise 0.16s var(--ease-out-soft, ease-out);
+}
+.chat__photo-offer button {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.chat__photo-offer-paste { gap: 8px; min-width: 0; padding: 4px 4px 4px 12px; border-radius: 20px 0 0 20px; }
+.chat__photo-offer-paste[aria-disabled] { opacity: 0.6; }
+.chat__photo-offer-paste svg { flex: none; }
+.chat__photo-offer button.chat__photo-offer-dismiss {
+  flex: none;
+  justify-content: center;
+  width: 40px;
+  margin-inline-start: auto;
+  padding: 0;
+  border-radius: 0 20px 20px 0;
+  color: var(--muted);
+}
+.chat__photo-offer-problem { flex-basis: 100%; margin: 0; padding: 0 12px 10px; color: var(--muted); }
+.chat__photo-offer button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 .chat__history-strip--warn {
   border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, var(--border-light));
 }
@@ -3072,7 +3117,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat__history-strip { animation: none; }
+  .chat__history-strip, .chat__photo-offer { animation: none; }
 }
 
 /* While history holds the box, the attached files stay with the set-aside

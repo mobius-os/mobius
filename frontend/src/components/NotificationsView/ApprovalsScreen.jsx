@@ -168,10 +168,10 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
         <h2 id="notification-preview-title" className="notifications__title">Approvals</h2>
         <span className="approvals__sent" role="status">{sentNote}</span>
       </div>
-      <div className="notifications__content">
-        {!entries.length && (
+      <div className="notifications__content" aria-busy={isLoading || undefined}>
+        {!entries.length && !isLoading && (
           <p className="notifications__hint" role={isError ? 'alert' : 'status'}>
-            {isLoading ? 'Loading…' : isError ? 'Couldn’t load your approvals. Close this and try again.' : 'Nothing is waiting for your approval.'}
+            {isError ? 'Couldn’t load your approvals. Close this and try again.' : 'Nothing is waiting for your approval.'}
           </p>
         )}
         {entries.length > 0 && (
