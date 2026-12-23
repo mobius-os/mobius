@@ -36,16 +36,8 @@ def status_harness(monkeypatch, client, chat, db):
 
   async def describe(ask, name, *, chat_approval=False):
     body = ask.body
-    facts = [{"label": "Pull request", "value": f"{body.repo}#{body.number}"},
-             {"label": "Version", "value": body.head_sha},
-             {"label": "Action", "value": name}]
-    if hasattr(body, "reviewers"):
-      facts.append({"label": "Asking", "value": ", ".join(body.reviewers)})
-    if hasattr(body, "people"):
-      facts += [{"label": "Asking", "value": ", ".join(body.people)},
-                {"label": "Note, exactly as posted", "value": body.note}]
-    return {"headline": f"{name} {body.repo}#{body.number}", "facts": facts,
-            "verb": name, "tone": "caution",
+    return {"headline": f"{name} {body.repo}#{body.number}", "facts": [],
+            "verb": name, "tone": "caution", "context": f"What {name} shows", "changes": None,
             "identity": {"actor_id": 42, "pr_id": "PR_test", "repo": body.repo}}
 
   async def effect(_gh, _cwd, name, body, authorize, pr_job, *, expected_identity=None):
@@ -89,13 +81,7 @@ def test_exact_owner_yes_spends_once_for_each_status_action(status_harness, acti
   approval_id = ask(client, auth, body)
   row = db.get(models.OwnerInputRequest, approval_id)
   assert row.status == "open" and row.spec_json["platform_status"]
-  shown = row.spec_json["context"]
-  assert action in shown and SHA in shown
-  for field in ("reviewers", "people"):
-    if field in extra:
-      assert all(person in shown for person in extra[field])
-  if "note" in extra:
-    assert extra["note"] in shown
+  assert row.spec_json["context"] == f"What {action} shows"
   assert apply(client, auth, approval_id, body).status_code == 403  # pending
   owner_answer(db, approval_id)
   first = apply(client, auth, approval_id, body)
@@ -295,7 +281,7 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
   approval_id = ask(client, auth, body)
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
-  assert "Squash and merge" in card["context"] and "cannot be undone" in card["context"]
+  assert card["prompt"] == f"Squash and merge {NAME}#{NUMBER}"
   assert card["github_identity"] == {"repo": NAME, "pr_id": TARGET["pr_id"], "method": "squash", "actor_id": 42}
   assert apply(client, auth, approval_id, body).status_code == 403
   assert github.merges == []
@@ -307,6 +293,46 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   assert response.json()["state"] == "merged"
   assert apply(client, auth, approval_id, body).status_code == 409
   assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+NOTE = "@alice please approve this exact version."
+
+
+def test_a_card_asked_in_the_older_long_wording_still_shows_what_it_sends():
+  asked = {"platform_status": "b", "context": f"Pull request: {NAME}#1: A\nAsking: alice\nNote, exactly as posted: {NOTE}\nGitHub account: owner"}
+  assert requests.shown_whole(asked)
+  assert not requests.shown_whole({**asked, "context": f"Pull request: {NAME}#1: A\nVersion: abc\nGitHub account: owner"})
+  assert not requests.shown_whole({"context": asked["context"]}), "an agent's own words are never the platform's"
+
+
+@pytest.mark.parametrize("action, payload, prompt, own", [
+  ("close", {}, "Close pull request: {pr}", []),
+  ("draft", {}, None, []),
+  ("ready", {"draft": True}, None, []),
+  ("request-review", {"reviewers": ["alice"]}, None, ["Asking: alice"]),
+  ("request-reviewers", {"reviewers": ["alice"]}, None, ["Asking: alice"]),
+  ("ask-approval", {"people": ["alice", "bob"], "note": NOTE}, None,
+   ["Asking: alice, bob", f"Note, exactly as posted: {NOTE}"]),
+  ("merge", {"method": "squash"}, "Squash and merge {pr}", []),
+  ("merge", {"queue": True}, "Add {pr} to the merge queue", []),
+])
+def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
+  client, chat, db, monkeypatch, action, payload, prompt, own,
+):
+  auth = inputs.start_run(db, chat.id, f"words-{chat.id}")
+  github = StatusGitHub(draft=bool(payload.pop("draft", False)))
+  github.pull |= {"title": "Trim silence", "changed_files": 3, "additions": 40, "deletions": 15}
+  github.checks["isMergeQueueEnabled"] = bool(payload.pop("queue", False))
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, **payload}}
+
+  card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
+
+  assert card["context"].split("\n") == ["Trim silence", *own]
+  assert card["changes"] == {"files": 3, "added": 40, "removed": 15}
+  assert requests.shown_whole(card) is bool(own)
+  if prompt:
+    assert card["prompt"] == prompt.format(pr=f"{NAME}#{NUMBER}")
 
 
 def test_merge_card_refuses_a_changed_account_or_version_without_writing(client, chat, db, monkeypatch):
@@ -341,7 +367,7 @@ def test_merge_card_refuses_a_method_other_than_the_one_shown(client, chat, db, 
   monkeypatch.setattr(routes, "_gh", github)
   body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
   approval_id = ask(client, auth, body)
-  assert "Squash and merge" in db.get(models.OwnerInputRequest, approval_id).spec_json["context"]
+  assert db.get(models.OwnerInputRequest, approval_id).spec_json["prompt"].startswith("Squash and merge ")
   owner_answer(db, approval_id)
   if change == "default-method":
     github.repo["allow_squash_merge"] = False
