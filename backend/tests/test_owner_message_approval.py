@@ -210,11 +210,22 @@ def records(db, chat_id):
           if isinstance(m, dict) and m.get("continuation_reason") == "owner_message_approval"]
 
 
-def test_the_quoted_approval_leaves_out_the_file_list_the_send_path_adds(proposed):
-  db, row, principal, attempt, _pushes = proposed
-  content = (f"{YES}\n\n[Files in this session:\n"
+FILE_LIST = ("\n\n[Files in this session:\n"
              "- shot [1].png \u2192 /data/chats/c/uploads/shot [1].png (image/png, 19 KB)"
              " \u2014 attached to this message]")
+
+
+def test_a_message_of_only_files_approves_nothing(proposed):
+  db, row, principal, attempt, _pushes = proposed
+  say(db, row.chat_id, principal.owner.id, FILE_LIST)
+  code, detail = status(lambda: ask(db, principal, with_citation(push_intent(row, attempt))))
+  assert code == 403 and detail == owner_typed_messages.NO_WORDS
+  assert records(db, row.chat_id) == []
+
+
+def test_the_quoted_approval_leaves_out_the_file_list_the_send_path_adds(proposed):
+  db, row, principal, attempt, _pushes = proposed
+  content = YES + FILE_LIST
   say(db, row.chat_id, principal.owner.id, content)
   asked = ask(db, principal, with_citation(push_intent(row, attempt)))
   assert asked["owner_message"]["excerpt"] == YES
