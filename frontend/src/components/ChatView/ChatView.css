@@ -2421,9 +2421,13 @@
 
 .chat__viewed-thumb--placeholder {
   width: 56px;
+  flex-direction: column;
+  gap: 3px;
   align-items: center;
   justify-content: center;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
 }
 
 .chat__viewed-thumb--loading {
@@ -2432,6 +2436,7 @@
 
 .chat__viewed-thumb-button {
   display: block;
+  flex: 1 0 auto;
   height: 100%;
   padding: 0;
   border: 0;
@@ -2448,9 +2453,20 @@
 .chat__viewed-thumb-image {
   display: block;
   width: auto;
+  /* A tall phone capture is narrower than its tile: fill it, from the top. */
+  min-width: 100%;
   height: 100%;
   max-width: 160px;
   object-fit: cover;
+  object-position: top;
+}
+
+.chat__viewed-path {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .chat__activity-timeline {

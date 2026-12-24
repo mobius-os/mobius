@@ -142,7 +142,7 @@ test('cold tool and image detail reveal only after their final layout is ready',
   )
   assert.match(
     toolBlock,
-    /if \(!isImageTool\) revealBeforeReady\(\)\s*setPreviewOutput\(text\)/,
+    /revealBeforeReady\(\)\s*setPreviewOutput\(text\)/,
     'bounded text output preserves position immediately before it becomes revealable',
   )
   assert.match(toolImagePreview, /const image = new window\.Image\(\)/,

@@ -551,10 +551,8 @@ export default function ActivityStretch({
         entries={entries}
         chatId={chatId}
         generatedFiles={generatedFiles}
-        generatedCapturePending={generatedCapturePending}
         live={live}
         surfaceKey={surfaceKey}
-        onInternalNav={onInternalNav}
       />
     )
   }
