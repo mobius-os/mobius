@@ -73,8 +73,13 @@ const savedRun = () => {
   const start = blocks.findIndex(block => block.tool_use_id === 't4')
   return { start, entries: blocks.slice(start, start + 4).map((item, at) => ({ item, idx: start + at })) }
 }
+// `?picture=1`: the build step also made a picture, shown right after it.
+const madePicture = { type: 'generated_files', files: [{
+  name: 'header.png', size: 900, mime_type: 'image/png', previewable: true, source_tool_use_id: 't7', width: 1536, height: 1024,
+}] }
 const savedBlocks = () => {
   const blocks = plainBlocks()
+  if (params.get('picture')) blocks.push(madePicture)
   if (!params.get('compact')) return blocks
   const { start, entries } = savedRun()
   return [...blocks.slice(0, start), {

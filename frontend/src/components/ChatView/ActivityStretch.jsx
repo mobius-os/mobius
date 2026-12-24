@@ -158,7 +158,7 @@ export function stepsLeftOpen(entries, chatId, surfaceKey) {
     const stretchRow = `${surfaceKey}:activity:${assistantBlockKey(item, idx)}`
     if (!stretch && disclosureIsOpen(chatId, stretchRow)) stretch = stretchRow
     const stepRow = standingStepKey(surfaceKey, item, idx)
-    if (stretch || (saved.length < 2 && disclosureIsOpen(chatId, stepRow))) left.set(entry, stretch || stepRow)
+    if (stretch || (!saved.length && disclosureIsOpen(chatId, stepRow))) left.set(entry, stretch || stepRow)
   }
   return left
 }

@@ -278,6 +278,20 @@ test('a saved run opened inside the line closes with the line', { skip }, async 
   }
 })
 
+test('a picture an ordinary step made keeps the row gap above it', { skip }, async () => {
+  const page = await shell.browser.newPage({ viewport: SIZES[0] })
+  try {
+    await page.goto(`${shell.origin}/shell/?chat=quiet&state=done&picture=1`)
+    const files = page.locator('.chat__reply .chat__attachments:has(.chat__generated-image):visible')
+    await files.waitFor({ timeout: 60000 })
+    await settled(page)
+    const gap = await files.evaluate(node => node.getBoundingClientRect().top - node.previousElementSibling.getBoundingClientRect().bottom)
+    assert.ok(near(gap, 4), `gap ${gap}`)
+  } finally {
+    await page.close()
+  }
+})
+
 test('when an earlier note folds at the end, the same opened line moves up to it', { skip }, async () => {
   const { page, errors } = await open({ width: 1280, height: 900 }, 'lead=1')
   try {
