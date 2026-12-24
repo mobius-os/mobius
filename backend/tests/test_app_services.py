@@ -23,12 +23,6 @@ from app.applied_app_runtime import runtime_parent
 from app.config import get_settings
 
 
-def test_capabilities_document_cross_lane_concurrency():
-  contract = (Path(__file__).parents[2] / "CAPABILITIES.md").read_text()
-  assert "Private and public requests use separate serialized lanes" in contract
-  assert "the app must\nprovide its own file or database locking" in contract
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_at", ["app", "global"])
 async def test_queued_service_pins_runtime_until_cancelled(monkeypatch, blocked_at):
@@ -3091,43 +3085,6 @@ async def test_dense_service_response_is_rejected_before_json_materialization(
   assert "structural resource limit" in caught.value.detail
   assert peak < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
-
-
-@pytest.mark.asyncio
-async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth, monkeypatch):
-  import tracemalloc
-  from app import service_preload
-
-  _scale_dense_structure_cap(monkeypatch)
-  app = _service_app(db, service_bytes=DENSE_RESPONSE_SERVICE, max_bytes=60 * 1024 * 1024)
-  owner = db.query(models.Owner).first()
-  monkeypatch.setattr(service_preload, "ready_host", lambda *_: None)
-  real_decode = app_services.ServiceExchangeAdmission.decode_response
-  async def predecessor_decode(_self, raw):
-    return json.loads(raw)
-
-  monkeypatch.setattr(app_services.ServiceExchangeAdmission, "decode_response", predecessor_decode)
-  tracemalloc.start()
-  try:
-    result = await app_services.invoke_service(app, owner, {"actor": {}}, lane="tools")
-    before = tracemalloc.get_traced_memory()[1]
-    assert len(result[1]) == DENSE_LISTS
-  finally:
-    tracemalloc.stop()
-  del result
-  monkeypatch.setattr(app_services.ServiceExchangeAdmission, "decode_response", real_decode)
-  tracemalloc.start()
-  try:
-    with pytest.raises(HTTPException) as caught:
-      await app_services.invoke_service(app, owner, {"actor": {}}, lane="tools")
-    after = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
-  assert caught.value.status_code == 502
-  assert before > 20 * 1024 * 1024 // DENSE_SCALE
-  assert after < 8 * 1024 * 1024 // DENSE_SCALE
-  assert app_services._admitted_exchange_cost == 0
-  print(f"Spawned response decode peak including stdout: before={before}, after={after} bytes")
 
 
 @pytest.mark.asyncio

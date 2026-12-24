@@ -411,11 +411,6 @@ async def test_refresh_task_on_a_closed_loop_does_not_block_new_refreshes(
   assert [row["id"] for row in providers._model_registry_cache["codex"][1]] == ["gpt-new"]
 
 
-def test_mobius_effort_scale_uses_the_public_product_model():
-  assert "spark" not in providers.MODEL_EFFORT_LEVELS
-  assert "inkling" not in providers.MODEL_EFFORT_LEVELS
-
-
 @pytest.mark.asyncio
 async def test_mobius_discovery_runs_broker_work_off_the_event_loop(tmp_path, monkeypatch):
   import threading

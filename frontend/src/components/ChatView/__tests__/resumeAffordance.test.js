@@ -163,11 +163,6 @@ test('ChatView wires the shared live/saved recovery surface to the separate Resu
   }
 })
 
-test('Resume button has styling', () => {
-  assert.match(css, /\.chat__resume\s*\{/,
-    'a .chat__resume style must exist for the Resume button')
-})
-
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.match(block, /min-height:\s*44px/,

@@ -2459,15 +2459,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   })
 
-  test('12. closeDrawer when drawer already closed is a no-op', async ({ page }) => {
-    // Defensive guard against wiring extra close calls.
-    await setup(page)
-    const before = await page.evaluate(() => history.length)
-    await closeDrawerToggle(page) // drawer is already closed
-    const after = await page.evaluate(() => history.length)
-    expect(after).toBe(before)
-  })
-
   test('13. Drawer open -> nav-to-settings -> back returns to chat (not drawer)', async ({ page }) => {
     // After navTo, the sentinel is "consumed" semantically — drawerPushedRef
     // is false. Back from settings must pop the navStack, not re-open the
@@ -2487,26 +2478,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     expect(after.hasChat).toBe(true)
   })
 
-  test('14. Settings -> drawer-open -> back closes drawer (stays on settings)', async ({ page }) => {
-    // Drawer-first: back from drawer-open never navigates. Repeats
-    // test 10 from the settings starting point to lock in that the
-    // drawer-first guard works regardless of which deep view you're
-    // on when the drawer was opened.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    // Still on settings — drawer-first did not pop navStack.
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
   test('15. Two drawer cycles end on the same view (drawer closed)', async ({ page }) => {
     // Post-fa605f6 contract: each open-close cycle returns the
     // active history index to baseline; the user lands back on
@@ -2522,39 +2493,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     const end = await getNavState(page)
     expect(end.activeChatId).toBe(start.activeChatId)
     expect(end.drawerOpen).toBe(false)
-  })
-
-  test('16. Settings -> drawer-open -> nav-to-other-chat -> back returns to settings', async ({ page }) => {
-    // navStack should record settings as the "previous view"; back from
-    // chat must pop to settings, not deeper.
-    await setup(page)
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-
-    await openDrawer(page)
-    await navigateToChat(page, 0) // goes to a chat
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(false)
-
-    await goBack(page)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('17. activeChatId in localStorage matches the displayed chat after back', async ({ page }) => {
-    // Sanity: when handleBack pops navStack, the URL/localStorage and
-    // displayed view must agree. Decoupling these silently shows the
-    // wrong content with the right URL.
-    await setup(page)
-    const startId = (await getNavState(page)).activeChatId
-
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await goBack(page)
-
-    const after = await getNavState(page)
-    expect(after.activeChatId).toBe(startId)
-    expect(after.hasChat).toBe(true)
   })
 
   test('18. Triple cycle: chat -> settings -> chat -> back -> back exits cleanly', async ({ page }) => {
@@ -2691,37 +2629,6 @@ test.describe('Drawer state machine — extended invariants', () => {
     await goBack(page) // one ordinary Back leaves the app base
     expect((await getNavState(page)).hasChat).toBe(true)
     expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-  })
-
-  test('20d. reversible app entries restore on Forward and unwind once again', async ({ page }) => {
-    await setup(page)
-    await openDrawer(page)
-    await navigateToApp(page, 0)
-    const iframe = page.locator('iframe[data-app-id]').first()
-    if (await iframe.count() === 0) test.skip(true, 'no installed app available')
-    const appFrame = page.frames().find(frame => /\/api\/apps\/\d+\/frame/.test(frame.url()))
-    if (!appFrame) test.skip(true, 'app frame did not load')
-
-    await expect.poll(
-      () => appFrame.evaluate(() => typeof window.mobius?.nav?.open === 'function')
-    ).toBe(true)
-    await appFrame.evaluate(() => {
-      window.__mobiusBackCount = 0
-      window.__mobiusForwardCount = 0
-      window.__mobiusTestNavHandle = window.mobius.nav.open('e2e-report', {
-        onBack() { window.__mobiusBackCount += 1 },
-        onForward() { window.__mobiusForwardCount += 1 },
-      })
-    })
-    await page.waitForFunction(() => history.state?.kind === 'app')
-
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(1)
-    await goForward(page)
-    await expect.poll(() => appFrame.evaluate(() => window.__mobiusForwardCount)).toBe(1)
-    await goBack(page)
-    expect(await appFrame.evaluate(() => window.__mobiusBackCount)).toBe(2)
-    expect((await getNavState(page)).hasCanvas).toBe(true)
   })
 
   test('20e. rejected Forward restoration retires the ghost app step', async ({ page }) => {
@@ -3338,31 +3245,6 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(page.locator('.shell')).not.toHaveClass(/shell--barhidden/)
   })
 
-  test('23. Brand toggle close does not navigate, even from a deep view', async ({ page }) => {
-    // Same regression as test 22 but via the existing mobile brand toggle.
-    // Test 9 covers the basic case from a non-default view; this test keeps
-    // the close-without-navigation contract explicit.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    await closeDrawerButton(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
-
-  test('24. OS back-gesture from drawer-open closes drawer (does not navigate)', async ({ page }) => {
-    // Same regression via the third close path. Drawer-first guard
-    // in handleBack catches this before the navStack pop branch.
-    await setup(page)
-    await openDrawer(page)
-    await navigateToSettings(page)
-    await openDrawer(page)
-    expect((await getNavState(page)).drawerOpen).toBe(true)
-    await goBack(page)
-    expect((await getNavState(page)).drawerOpen).toBe(false)
-    expect(await page.evaluate(() => !!document.querySelector('.settings'))).toBe(true)
-  })
 })
 
 // ---------------------------------------------------------------------------

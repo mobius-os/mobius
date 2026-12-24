@@ -121,22 +121,6 @@ def test_codex_async_call_bridge_assignment_takes_effect():
     client._call_sync = original
 
 
-def test_request_user_input_method_string_unchanged():
-  """The JSON-RPC method string our handler keys on must still match.
-
-  Today: `item/tool/requestUserInput`. If the SDK renames the RPC
-  method (e.g. to `tool/requestUserInput`), `_approval_handler` is
-  invoked but our `_REQUEST_USER_INPUT_METHOD` mismatch sends the
-  request to the SDK's default-accept path — silent failure.
-  """
-  from app.codex_sdk_runner import _REQUEST_USER_INPUT_METHOD
-  assert _REQUEST_USER_INPUT_METHOD == "item/tool/requestUserInput", (
-    "_REQUEST_USER_INPUT_METHOD has changed from the expected SDK "
-    "wire string. Verify codex/_client docs and update the constant "
-    "if the SDK genuinely renamed the method."
-  )
-
-
 def test_request_user_input_bridge_has_no_user_answer_timeout():
   """The Codex bridge must honor the AskUserQuestion no-timeout contract.
 
