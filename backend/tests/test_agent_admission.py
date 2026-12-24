@@ -527,3 +527,26 @@ async def test_a_copy_is_admitted_when_storage_cannot_be_measured():
     "/data", copy_bytes=300 * MIB, status_reader=lambda _path: status,
     scratch_sweeper=_sweep_is_not_for_copies,
   )
+
+
+@pytest.mark.asyncio
+async def test_copies_that_start_together_are_measured_together():
+  """The free space measured shows a copy only once it is made."""
+  holds, admitted = TurnStartHolds(), []
+
+  async def start():
+    admitted.append(await require_agent_turn_admission(
+      "/data", copy_bytes=100 * MIB, status_reader=lambda _path: _measured(742),
+      scratch_sweeper=_sweep_is_not_for_copies, holds=holds,
+    ))
+
+  await start()
+  await start()
+  with pytest.raises(AgentTurnDeferred, match="other chats' copies being made now need about 200 MiB"):
+    await start()
+  # An ordinary turn copies nothing, so it never waits for others' copies.
+  await require_agent_turn_admission(
+    "/data", status_reader=lambda _path: _measured(742), scratch_sweeper=_no_sweep, holds=holds,
+  )
+  admitted[0].copied()
+  await start()

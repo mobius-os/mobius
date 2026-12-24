@@ -5093,6 +5093,7 @@ def _park_event(
   *,
   provider_id: str | None = None,
   resets_at: datetime | None = None,
+  can_continue: bool = True,
 ) -> dict:
   """The enriched error event a limit kill publishes through the sink.
 
@@ -5109,6 +5110,7 @@ def _park_event(
     resets_at=resets_at.replace(tzinfo=UTC).isoformat() if resets_at is not None else None,
     provider=provider_id,
     parked_at=datetime.now(UTC).isoformat(),
+    can_continue=can_continue,
   )
 
 
@@ -5966,6 +5968,8 @@ async def run_chat(
     # the project modules import this one.)
     from app import agent_workspaces
     async with agent_workspaces.session(chat_id):
+      if start_hold is not None:
+        start_hold.copied()  # its copy of a shared project, if any
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6008,6 +6012,7 @@ async def run_chat(
       park_reason = exc.resource
       pause = _park_event(
         f"{exc} Your message is saved.", parked_until, park_reason,
+        can_continue=exc.can_continue,
       )
       recovered = False
       if chat_id:

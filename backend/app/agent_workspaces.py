@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import time
 import logging
@@ -84,6 +85,9 @@ BACKGROUND_PUBLISH_SECS = 3.0
 # ``workspace.json``: 1 (none recorded) left saved data, uploads, build output
 # and databases private to the copy; 2 shares them as the project does.
 SHARING_RULE = 2
+# What a new copy adds besides the project's own files, at most: its two outer
+# folders, the four files in ``meta``, and what Git writes in a fresh clone.
+_RECORD_FILES = 12
 
 
 def workspaces_root() -> Path:
@@ -472,11 +476,11 @@ def move_file(folder: Path, old: str, new: str) -> bool:
 
 # -- seeding ----------------------------------------------------------------------
 
-def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str], int]:
+def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> dict[str, int]:
   """The project files a workspace starts with (exactly what publishes, so
-  no dependencies, credentials or links) and their size in bytes."""
+  no dependencies, credentials or links), each with its size in bytes."""
   import stat
-  paths, size = [], 0
+  sizes: dict[str, int] = {}
   for current, dirs, files in os.walk(root, followlinks=False):
     relative = Path(current).relative_to(root).as_posix()
 
@@ -493,17 +497,18 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
       except OSError:
         continue
       if stat.S_ISREG(info.st_mode):
-        paths.append(path)
-        size += info.st_size
-  return paths, size
+        sizes[path] = info.st_size
+  return sizes
 
 
 def _tree_bytes(folder: Path) -> int:
+  """The room a folder and everything in it takes on the volume."""
   total = 0
   for current, _dirs, files in os.walk(folder, followlinks=False):
+    total += storage_io.BLOCK_BYTES
     for name in files:
       with contextlib.suppress(OSError):
-        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_size
+        total += storage_io.on_volume(os.stat(os.path.join(current, name), follow_symlinks=False).st_size)
   return total
 
 
@@ -513,7 +518,7 @@ def _seed(ws: Workspace) -> None:
   Dependencies are not copied; the agent installs them in its copy when it
   needs them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
-  paths, _size = _seed_files(ws.root, rules)
+  paths = _seed_files(ws.root, rules)
   has_git = (ws.root / ".git").is_dir()
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
@@ -717,16 +722,37 @@ def _needs_seeding(ws: Workspace) -> bool:
   return not ws.folder.exists() or _recorded_project(ws) != ws.project_id
 
 
+@functools.lru_cache(maxsize=8)
+def _counted(project_id: str) -> project_scan.RevisionCache:
+  """What ``bytes_to_copy`` last read of a project: a run that waits for room
+  asks again and again."""
+  return project_scan.RevisionCache()
+
+
 def bytes_to_copy(chat_id: str) -> int:
-  """What the chat's next run writes to make its own copy before its agent
-  starts: 0 when it has its copy already or needs none. Turn admission holds
-  it to the same free-space line as every other turn (``agent_admission``),
-  so starting, retrying and Continue anyway all get one answer."""
+  """At most what the chat's next run puts on the volume to make its own copy
+  before its agent starts (``_seed``): the files and Git history copied, the
+  versions of them this project does not keep yet, and what the copy records
+  about them. 0 when it has its copy already or needs none. Turn admission
+  holds it to the same free-space line as every other turn
+  (``agent_admission``), so starting, retrying and Continue anyway all get
+  one answer."""
   ws = _workspace_for(chat_id)
   if ws is None or not _needs_seeding(ws):
     return 0
-  _paths, size = _seed_files(ws.root, project_scan.IgnoreRules.for_root(ws.root))
-  return size + _tree_bytes(ws.root / ".git")
+  rules = project_scan.IgnoreRules.for_root(ws.root)
+  sizes = _seed_files(ws.root, rules)
+  kept = _scan_published(ws.root, rules, _counted(ws.project_id)).files
+  folders = {parent for path in sizes for parent in Path(path).parents}
+  records = 2 * sum(len(json.dumps(path)) + 80 for path in sizes)
+  return (
+    sum(storage_io.on_volume(size) for size in sizes.values())
+    + len(folders) * storage_io.BLOCK_BYTES
+    + _tree_bytes(ws.root / ".git")
+    + project_versions.keeping_bytes(
+      ws.project_id, {revision: sizes[path] for path, revision in kept.items() if path in sizes})
+    + storage_io.on_volume(records) + _RECORD_FILES * storage_io.BLOCK_BYTES
+  )
 
 
 async def prepare(chat_id: str) -> Workspace | None:
@@ -736,9 +762,7 @@ async def prepare(chat_id: str) -> Workspace | None:
   if ws is None:
     return None
   if _needs_seeding(ws):
-    # New, or left from something else under this id: start it afresh.
-    await asyncio.to_thread(_reset, ws)
-    await asyncio.to_thread(_seed, ws)
+    await asyncio.to_thread(_start_afresh, ws)
   return ws
 
 
@@ -827,6 +851,18 @@ def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
   if still != held:
     _write_meta_json(ws, "kept-private.json", still)
   return still
+
+
+def _start_afresh(ws: Workspace) -> None:
+  """Seed a new workspace, or one left from something else under this id. A
+  copy cut short (no space left) is removed: nothing else would reclaim it,
+  and the next try needs its room."""
+  _reset(ws)
+  try:
+    _seed(ws)
+  except BaseException:
+    _reset(ws)
+    raise
 
 
 def _reset(ws: Workspace) -> None:

@@ -867,6 +867,14 @@ test('only the installation owner is offered Continue anyway; guests and embeds 
     ...props, canContinueAnyway: canContinuePastResourceFloor({ embedded: false, ownerWorkspace: true }),
   }))
   assert.match(owner, />Continue anyway<\/button>/)
+
+  // Nor is the owner, when continuing could not start the turn either.
+  const hopeless = renderToStaticMarkup(createElement(MsgContent, {
+    ...props, canContinueAnyway: true,
+    msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage', can_continue: false } }] },
+  }))
+  assert.doesNotMatch(hopeless, /Continue anyway|If the disk fills completely/)
+  assert.match(hopeless, />(Resume|Try now)<\/button>/)
 })
 
 for (const state of [{ pending: true }, { unavailable: true }]) {
