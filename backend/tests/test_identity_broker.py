@@ -2172,8 +2172,11 @@ def test_broker_keeps_reads_and_reviewed_deployment_writes(method, path):
   assert broker_module._managed_upstream_path(method, "/managed" + path) == path
 
 
-@pytest.mark.parametrize("sort", ["updated", "trending", "installs"])
-def test_broker_admits_every_listing_query_the_community_route_sends(sort):
+@pytest.mark.parametrize("sort, category", [
+  ("updated", ""), ("trending", ""), ("installs", ""),
+  ("updated", "productivity"), ("trending", "productivity"),
+])
+def test_broker_admits_every_listing_query_the_community_route_sends(sort, category):
   """The App Store's listing reaches the registry only through the broker's
   query allowlist, so drive the real route and broker client encoding into it."""
   import asyncio
@@ -2192,7 +2195,7 @@ def test_broker_admits_every_listing_query_the_community_route_sends(sort):
   community.community_broker = client
   try:
     response = asyncio.run(community.list_community_apps(
-      q="latex", limit=25, offset=0, sort=sort, _=None,
+      q="latex", limit=25, offset=0, sort=sort, category=category, _=None,
     ))
   finally:
     community.community_broker = original
@@ -2203,7 +2206,8 @@ def test_broker_admits_every_listing_query_the_community_route_sends(sort):
   assert broker_module._community_scope("GET", route_path, query) == "community:read"
   # The default listing stays the request every broker version accepts.
   assert ("sort=" in query) == (sort != "updated")
-  assert broker_module.BROKER_ROUTE_EPOCH >= 10
+  assert ("category=productivity" in query) == bool(category)
+  assert broker_module.BROKER_ROUTE_EPOCH >= 15
 
 
 def test_broker_forwards_the_question_whether_the_owners_apps_may_take_payments():

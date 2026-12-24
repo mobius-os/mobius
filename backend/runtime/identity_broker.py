@@ -263,8 +263,9 @@ MANAGED_UPSTREAM_TIMEOUT = 30.0
 # 10 = community listing sort; 11 = Railway display-only cost read option;
 # 12 = managed credits key for one-tap credits pairing;
 # 13 = vault email reset share upload and removal;
-# 14 = whether the owner's apps may take payments.
-BROKER_ROUTE_EPOCH = 14
+# 14 = whether the owner's apps may take payments;
+# 15 = community listing category.
+BROKER_ROUTE_EPOCH = 15
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are
@@ -380,7 +381,7 @@ def _community_scope(method: str, route_path: str, query: str) -> str | None:
   }:
     return None
   allowed = (
-    {"q", "limit", "offset", "sort"}
+    {"q", "limit", "offset", "sort", "category"}
     if route_path == "/v1/community/apps"
     else {"limit", "offset"}
   )
