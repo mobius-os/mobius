@@ -1348,7 +1348,7 @@ def _update_package_paths(
 
 
 def _local_package_accepted(
-  app: models.App, source_dir: Path, previous_upstream: str | None,
+  app: models.App, source_dir: Path, merge_base: str | None,
 ) -> bool:
   """Whether the owner made the local mobius.json this app's live package.
 
@@ -1358,6 +1358,8 @@ def _local_package_accepted(
   runtime manifest that equals the local one yet differs from the last
   installed upstream one records that acceptance, and also proves the local
   manifest has not changed since, which an update must not adopt unreviewed.
+  The last installed release is where local source and upstream meet: a parked
+  conflict has already moved ``app.upstream_commit`` past it.
   """
   def canonical(raw: bytes | None) -> str | None:
     if raw is None:
@@ -1367,17 +1369,21 @@ def _local_package_accepted(
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
       return None
 
-  if not previous_upstream:
-    return False
   try:
+    installed = merge_base or app_git._run(
+      source_dir, "merge-base", app_git.LOCAL_BRANCH, app_git.UPSTREAM_BRANCH,
+      check=False,
+    ).stdout.strip()
+    if not installed:
+      return False
     runtime = (applied_app_runtime.runtime_root(app) / "mobius.json").read_bytes()
     local = app_git.read_blob(source_dir, app_git.LOCAL_BRANCH, "mobius.json")
-    upstream = app_git.read_blob(source_dir, previous_upstream, "mobius.json")
+    upstream = app_git.read_blob(source_dir, installed, "mobius.json")
   except (OSError, subprocess.SubprocessError, applied_app_runtime.AppliedRuntimeUnavailable):
     return False
   local_package = canonical(local)
   return (
-    local_package is not None
+    None not in (local_package, upstream)
     and local_package == canonical(runtime)
     and local_package != canonical(upstream)
   )
@@ -1396,7 +1402,8 @@ def _merged_package(tree: Mapping[str, bytes]) -> _GitPackageInputs:
       "code": "merged_package_invalid",
       "message": (
         "The update and the app's local mobius.json do not fit together, so "
-        f"the installed version was left unchanged: {reason}"
+        f"the installed version was left unchanged: {reason}. Correct "
+        "mobius.json, accept the app's local version again, then update."
       ),
     }) from exc
   return package
@@ -5107,7 +5114,7 @@ async def _install_candidate(
           and divergence == "clean_merge"
           and cloned_update
           and await asyncio.to_thread(
-            _local_package_accepted, app, git_source_dir, prev_upstream_commit,
+            _local_package_accepted, app, git_source_dir, git_merge_base_override,
           )
         ):
           # The owner made the local package the live one, so the merged files

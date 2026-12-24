@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app import app_consent, app_git, applied_app_runtime, models
+from app import app_consent, app_git, applied_app_runtime, models, pending_update
 from app.app_capabilities import contract_from_manifest
 from app.config import get_settings
 from test_app_fixtures import accept_app_consent
@@ -26,6 +26,8 @@ from tests.test_apps_install import (  # noqa: F401 - fixture
   _png_bytes,
   _press_reviewed_update,
   _publish_clone_files,
+  _resolve_in,
+  _stub_resolver_run_chat,
   bypass_url_validation,
 )
 
@@ -160,7 +162,7 @@ def test_store_update_onto_an_accepted_local_package_asks_only_for_new_access(
   assert [r["id"] for r in app_consent.needed_rows(row)] == ["chat_log_access"]
 
 
-def test_conflicting_manifest_edits_park_the_update_for_the_resolver(
+def test_conflicting_manifest_edits_wait_for_the_resolver_and_keep_its_answer(
   client, auth, db, tmp_path, bypass_url_validation,
 ):
   app_id = "local-package-conflict"
@@ -182,6 +184,25 @@ def test_conflicting_manifest_edits_park_the_update_for_the_resolver(
   row = _row(db, store_id)
   assert row.github_access is True
   assert row.version == "1.1.0"
+
+  opened = client.post(f"/api/apps/{store_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  resolved = _manifest(app_id, version="2.0.0", permissions={
+    "cross_app_access": "none", "share_with_apps": "none",
+    "github_access": True,
+  })
+  _resolve_in(pending_update.pending_update_worktree(source_dir), {
+    "mobius.json": _text(resolved),
+  })
+  finished = client.post(
+    "/api/apps/resolve-update", headers=auth, json={"source_dir": str(source_dir)},
+  )
+
+  assert finished.status_code == 200, finished.text
+  row = _row(db, store_id)
+  assert row.version == "2.0.0"
+  assert row.github_access is True
+  assert app_consent.status(row) == "accepted"
 
 
 def test_store_update_keeps_the_accepted_icon_static_files_and_job(
@@ -277,6 +298,44 @@ def test_unaccepted_local_manifest_edit_never_widens_access_through_an_update(
   row = _row(db, store_id)
   assert row.github_access is False
   assert row.capability_contract == contract_from_manifest(upstream)
+  runtime = applied_app_runtime.runtime_root(row) / "mobius.json"
+  assert json.loads(runtime.read_text()) == upstream
+
+
+def test_a_resolved_conflict_does_not_count_as_an_accepted_local_package(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """A parked update already moved the recorded release, not the live package."""
+  app_id = "local-package-resolved"
+  base, work, bare, store_id, source_dir = _installed_store_app(
+    client, auth, tmp_path, app_id,
+  )
+  (source_dir / "index.jsx").write_text(
+    CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_LOCAL"),
+  )
+  upstream = _manifest(app_id, version="2.0.0")
+  _publish_clone_files(work, bare, {
+    "mobius.json": _text(upstream),
+    "index.jsx": CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_V2"),
+  })
+  parked = _press_reviewed_update(client, auth, store_id, bare, base + "mobius.json")
+  assert parked.json()["mode"] == "conflict", parked.text
+  opened = client.post(f"/api/apps/{store_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  _resolve_in(pending_update.pending_update_worktree(source_dir), {
+    "index.jsx": CLONE_INDEX_V1.replace("TITLE_V1", "TITLE_BOTH"),
+    "mobius.json": _text({**upstream, "name": "Renamed by the resolver"}),
+  })
+
+  finished = client.post(
+    "/api/apps/resolve-update", headers=auth, json={"source_dir": str(source_dir)},
+  )
+
+  assert finished.status_code == 200, finished.text
+  assert "TITLE_BOTH" in (source_dir / "index.jsx").read_text()
+  row = _row(db, store_id)
+  assert row.version == "2.0.0"
+  assert row.name == "Local Package"
   runtime = applied_app_runtime.runtime_root(row) / "mobius.json"
   assert json.loads(runtime.read_text()) == upstream
 
