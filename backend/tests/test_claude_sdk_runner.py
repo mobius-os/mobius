@@ -3761,6 +3761,72 @@ async def test_native_receipt_requires_matching_root_uuid_and_commits_once(monke
   assert handle._steers == {}
 
 
+async def _replayed_steers(monkeypatch, chat_id, rows):
+  """A handle with one admitted steer per row, its replays, and seen cuts."""
+  from app import chat_event_sink
+  cuts = []
+  async def commit(_chat, cut_rows, cids, sink):
+    cuts.append(([row["cid"] for row in cut_rows], cids))
+  monkeypatch.setattr(chat_event_sink, "commit_steer_cut", commit)
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id=chat_id)
+  handle.mark_ready()
+  for row in rows:
+    assert await handle.steer(row["content"], [row], [row["cid"]])
+  await _flush_native(handle)
+  replays = [
+    UserMessage(content=native["message"]["content"], uuid=native["uuid"])
+    for native in _native_inputs(client)
+  ]
+  return handle, replays, cuts
+
+
+@pytest.mark.asyncio
+async def test_inputs_replayed_together_commit_as_one_cut(monkeypatch):
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "one-cut", rows)
+  await handle.consume_steer(replays[0], object())
+  assert cuts == []
+  await handle.consume_steer(replays[1], object())
+  assert cuts == [(["a", "b"], ["a", "b"])]
+  assert await handle.settle_response() is False
+
+
+@pytest.mark.asyncio
+async def test_input_still_queued_does_not_hold_a_replayed_one(monkeypatch):
+  """The next root frame ends the group before its content is dispatched."""
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "two-cuts", rows)
+  await handle.consume_steer(replays[0], object())
+  await handle.consume_steer(_assistant_text("Answering a"), object())
+  assert cuts == [(["a"], ["a"])]
+  await handle.consume_steer(replays[1], object())
+  assert cuts == [(["a"], ["a"]), (["b"], ["b"])]
+
+
+@pytest.mark.asyncio
+async def test_stop_rejects_a_held_replay(monkeypatch):
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "held-stop", rows)
+  await handle.consume_steer(replays[0], object())
+  registry.bump_generation("held-stop")
+  await handle.consume_steer(_success_result(), object())
+  assert cuts == []
+  assert [a.user_msgs[0]["cid"] for a in handle._steers.values()] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_guest_and_owner_inputs_replayed_together_stay_apart(monkeypatch):
+  rows = [
+    {"role": "user", "cid": "a", "content": "a"},
+    {"role": "user", "cid": "g", "content": "g", "_browser_grant_id": "guest"},
+  ]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "guest-cut", rows)
+  for replay in replays:
+    await handle.consume_steer(replay, object())
+  assert cuts == [(["a"], ["a"]), (["g"], ["g"])]
+
+
 @pytest.mark.asyncio
 async def test_native_dedup_by_cid_not_text():
   client = _NativeClient(None)

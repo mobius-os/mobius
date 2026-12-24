@@ -616,6 +616,28 @@ def test_a_runtime_limit_change_changes_the_row_text():
   assert rows(2 * 1024 ** 3)["device.asset-cache"].endswith("up to 2 GiB.")
 
 
+def test_asset_download_sites_are_shown_whether_named_or_read_from_network_sites():
+  from app.app_capabilities import contract_and_digest
+
+  def row(**capabilities):
+    manifest = {"id": "assets", "name": "Assets", "version": "1.0.0", "entry": "index.jsx",
+                "capabilities": capabilities}
+    rows = app_consent.rows_from_contract(contract_and_digest(manifest)[0])
+    return next(r for r in rows if r["id"] == "device.asset-cache")
+
+  cache = {"version": 1}
+  direct = {"version": 1, "origins": ["https://cdn.example.com"]}
+  named = row(**{"device.asset-cache": {**cache, "origins": ["https://models.example.com"]}})
+  inherited = row(**{"device.asset-cache": cache, "network.direct": direct})
+  neither = row(**{"device.asset-cache": cache})
+
+  assert named["scope"] == ["https://models.example.com"]
+  assert " Sites: models.example.com. " in named["text"]
+  assert inherited["scope"] == ["https://cdn.example.com"]
+  assert " Sites: cdn.example.com. " in inherited["text"]
+  assert neither["scope"] is None and "Sites:" not in neither["text"]
+
+
 def _runtime_contract(**limits):
   contract = _contract()
   contract["runtime"] = {"media.camera.capture": {
