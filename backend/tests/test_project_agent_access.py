@@ -157,6 +157,31 @@ def _pkey(role, *tools):
   return AgentKey(0, role, frozenset(tools), "claude", "c", "r", "p1")
 
 
+@pytest.mark.asyncio
+async def test_a_link_guest_is_told_when_the_owners_ai_is_not_connected(client, auth, db, monkeypatch):
+  """Their chat runs on the owner's sign-in, so "open Settings" would be wrong."""
+  from app import chat as chat_module
+  from app.chat_transcript import materialized_messages
+  from tests.test_retired_provider_sessions import _Provider
+  project = _project(client, auth)
+  invite = client.post(
+    f"/api/projects/{project['id']}/invites", headers=auth, json={"invitee_name": "Sam"},
+  ).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  chat_id = client.post(
+    f"/api/projects/{project['id']}/guest-chats",
+    headers={"Authorization": f"Bearer {joined['access_token']}"},
+  ).json()["id"]
+  monkeypatch.setattr(_Provider, "check_auth", lambda *_args: "Not signed in. Open Settings.", raising=False)
+  with pytest.raises(ValueError):  # no agent was started
+    await _run_turn(chat_id, monkeypatch)
+  db.expire_all()
+  last = list(materialized_messages(db.get(models.Chat, chat_id)))[-1]
+  assert last["blocks"][-1]["message"] == chat_module.OWNER_AI_NOT_CONNECTED_MESSAGE
+
+
 @pytest.mark.parametrize(
   "key, method, path, allowed",
   [

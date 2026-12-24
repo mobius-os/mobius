@@ -176,6 +176,12 @@ NO_AGENT_CONNECTED_MESSAGE = (
   "change how M\u00f6bius looks."
 )
 
+# For a member whose chat runs on the owner's sign-in: they have no Settings here.
+OWNER_AI_NOT_CONNECTED_MESSAGE = (
+  "The project owner's AI is not connected right now, so this chat cannot "
+  "answer. Ask them to reconnect it in their Möbius, then send your message again."
+)
+
 _NO_AGENT_USAGE_METRICS = {
   "input_tokens": 0,
   "output_tokens": 0,
@@ -5050,6 +5056,9 @@ def turn_failure_block(error_text: str) -> dict:
   text = error_text.strip()
   if text == "Execution interrupted.":
     return {"type": "error", "message": TURN_STOPPED_MESSAGE, "resumable": True}
+  from app import agent_gateway
+  if (refusal := agent_gateway.plain_refusal(text)) is not None:
+    return {"type": "error", "message": refusal}
   if _PROCESS_DIED_RE.search(text):
     _get_logger().warning("agent process ended unexpectedly: %s", text[-2000:])
     return {"type": "error", "message": PROCESS_DIED_MESSAGE, "resumable": True}
@@ -7699,6 +7708,10 @@ async def _run_chat_impl_with_db(
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
+  if auth_error and room_member is not None:
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db, error_message=OWNER_AI_NOT_CONNECTED_MESSAGE,
+    )
   if auth_error:
     # A fresh install may intentionally finish setup without connecting an
     # agent; a returning owner's sole credential can also expire. When no

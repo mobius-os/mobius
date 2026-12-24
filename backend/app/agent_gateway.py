@@ -72,6 +72,32 @@ class GatewayError(Exception):
     self.status, self.message = status, message
 
 
+# How a person gets each provider's sign-in going again on the Möbius it is on.
+_RECONNECT = {
+  "claude": ("Claude", "Reconnect it in Settings there"),
+  # Running Codex also renews a sign-in that only ran out.
+  "codex": ("Codex", "Start any Codex chat there, or reconnect it in Settings"),
+}
+
+
+def _login_ended(provider: str, *, relayed: bool) -> str:
+  name, reconnect = _RECONNECT[provider]
+  whose = f"Your {name} sign-in on your own Möbius" if relayed else f"The {name} sign-in on the Möbius this chat runs on"
+  return f"{whose} has ended. {reconnect}, then send your message again."
+
+
+class LoginEnded(GatewayError):
+  """The sign-in a request would use is missing or no longer works.
+
+  A 403, which a provider's CLI reports at once: it retries a 5xx, and Claude
+  Code a 401, for minutes before it says anything. ``relayed`` is what the
+  guest whose Möbius this is reads in their chat on the host."""
+
+  def __init__(self, provider: str):
+    super().__init__(403, _login_ended(provider, relayed=False))
+    self.relayed = _login_ended(provider, relayed=True)
+
+
 @dataclass(frozen=True)
 class Upstream:
   url: str
@@ -256,14 +282,16 @@ async def provider_upstream(
   out = _forwarded(headers)
   suffix = f"?{query}" if query else ""
   if provider == "claude":
-    from app.providers import claude_access_token
+    from app.providers import claude_access_token, get_provider
 
     try:
       token = await claude_access_token(data_dir)
     except Exception as exc:  # noqa: BLE001 - reported to the agent as a clean error
-      raise GatewayError(
-        503, "Claude is not connected or its login has expired."
-      ) from exc
+      refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (400, 401, 403)
+      if refused or get_provider("claude").check_auth(data_dir):
+        raise LoginEnded("claude") from exc
+      # Only the refresh failed: the CLI's own retries may get through.
+      raise GatewayError(503, "Claude's sign-in could not be refreshed just now.") from exc
     out["Authorization"] = f"Bearer {token}"
     beta = out.get("anthropic-beta", "")
     if "oauth-2025-04-20" not in beta:
@@ -280,15 +308,11 @@ async def provider_upstream(
   try:
     auth = json.loads((Path(data_dir) / "cli-auth" / "codex" / "auth.json").read_text())
   except (OSError, ValueError) as exc:
-    raise GatewayError(503, "Codex is not connected.") from exc
+    raise LoginEnded("codex") from exc
   tokens = auth.get("tokens") if isinstance(auth, dict) else None
   if isinstance(tokens, dict) and tokens.get("access_token"):
     if _jwt_expired(tokens["access_token"]):
-      raise GatewayError(
-        401,
-        "The Codex login has expired. Run any Codex chat to refresh it, "
-        "or sign in again.",
-      )
+      raise LoginEnded("codex")
     out["Authorization"] = f"Bearer {tokens['access_token']}"
     if tokens.get("account_id"):
       out["chatgpt-account-id"] = tokens["account_id"]
@@ -301,7 +325,12 @@ async def provider_upstream(
   ):
     out["Authorization"] = f"Bearer {auth['OPENAI_API_KEY']}"
     return Upstream(f"https://api.openai.com/{path}{suffix}", out)
-  raise GatewayError(503, "Codex is not connected.")
+  raise LoginEnded("codex")
+
+
+def login_refused(provider: str, status: int) -> LoginEnded | None:
+  """The provider itself refused the sign-in added to a request."""
+  return LoginEnded(provider) if status == 401 and provider in _RECONNECT else None
 
 
 # One relay ticket per run, asked of the guest's Möbius once and reused for
@@ -344,6 +373,15 @@ RELAY_REFUSED = (
   "Your own Möbius did not let this run use your AI login: it no longer "
   "has current access to this project."
 )
+
+
+def plain_refusal(text: str) -> str | None:
+  """The sentence of this module that a provider CLI's error text carries, for
+  the chat to show without the CLI's codes and addresses around it."""
+  sentences = [RELAY_IDLE, RELAY_REFUSED, *(
+    _login_ended(provider, relayed=relayed) for provider in _RECONNECT for relayed in (True, False)
+  )]
+  return next((sentence for sentence in sentences if sentence in text), None)
 
 
 def _refused_as_idle(response: httpx.Response) -> bool:

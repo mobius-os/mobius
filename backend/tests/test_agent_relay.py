@@ -5,7 +5,9 @@ host's Agent Gateway forwards each model request to the guest's Möbius, which
 checks a per-run ticket and adds the guest's own login (``agent_relay``)."""
 
 import uuid
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import agent_gateway, agent_relay, models, project_guest_chats
@@ -84,7 +86,7 @@ def _relay_reaches_the_provider(monkeypatch):
   async def provider_upstream(provider, target, query, headers, *, data_dir):
     return agent_gateway.Upstream("https://provider.example/" + target, {})
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, provider):
     return JSONResponse({"relayed": upstream.url})
 
   monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
@@ -196,7 +198,7 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
   _relay_reaches_the_provider(monkeypatch)
   sent = []
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, provider):
     sent.append(json.loads(body))
     return JSONResponse({"relayed": upstream.url})
 
@@ -339,6 +341,62 @@ def test_an_unreachable_host_does_not_end_access(db, monkeypatch):
   asyncio.run(remote_project_access.renew_due())
   db.expire_all()
   assert db.get(models.ReceivedProjectInvite, invite.id).access_expires_at == before
+
+
+def _relayed(client, db, provider="claude"):
+  """One model request, as a guest's host sends it to the guest's Möbius."""
+  grant, _secret = _grant(db)
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider=provider, chat="chat-1")
+  db.commit()
+  path = "v1/messages" if provider == "claude" else "v1/responses"
+  return client.post(f"/api/agent-relay/{row.id}/{path}", json={"messages": [], "input": []})
+
+
+def _sentence(answer):
+  # Not a 5xx or 401: Claude Code retries those for minutes first.
+  assert answer.status_code == 403, answer.text
+  return answer.json()["error"]["message"]
+
+
+def test_a_guest_whose_sign_in_ended_is_told_at_once_and_where_to_fix_it(client, db, monkeypatch):
+  from app import chat, providers
+  refresh = httpx.Request("POST", "https://login.example/token")
+
+  def failing(error):
+    async def token(_data_dir):
+      raise error
+    monkeypatch.setattr(providers, "claude_access_token", token)
+  failing(RuntimeError("claude credentials missing"))
+  told = _sentence(_relayed(client, db))
+  assert told.startswith("Your Claude sign-in on your own Möbius has ended. Reconnect it in Settings there")
+  assert _sentence(_relayed(client, db, "codex")).startswith("Your Codex sign-in on your own Möbius has ended.")
+  # A sign-in that looks fine here but the provider no longer takes.
+  monkeypatch.setattr(providers.ClaudeProvider, "check_auth", lambda *_args: None)
+  failing(httpx.HTTPStatusError("no", request=refresh, response=httpx.Response(400, request=refresh)))
+  assert _sentence(_relayed(client, db)) == told
+  # Only the network failed: a retry may get through.
+  failing(httpx.ConnectError("offline"))
+  assert _relayed(client, db).status_code == 503
+  # The chat shows the sentence, not the CLI's codes and addresses.
+  for text in (f"API Error: 403 {told}", f"unexpected status 403 Forbidden: {told}, url: http://127.0.0.1:1/v1"):
+    assert chat.turn_failure_block(text) == {"type": "error", "message": told}
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_the_provider_refuses_is_reported_as_ended(monkeypatch):
+  from app.routes import agent_gateway as gateway_routes, agent_relay as relay_routes
+
+  real = httpx.AsyncClient
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: real(
+    transport=httpx.MockTransport(lambda _request: httpx.Response(401, json={"error": "revoked"})),
+  ))
+  target = agent_gateway.Upstream("https://provider.example/v1/messages", {})
+  relayed = await relay_routes._relay(target, b"{}", "claude")
+  assert relayed.status_code == 403 and "on your own Möbius" in relayed.body.decode()
+  own = await gateway_routes._relay(
+    target, b"{}", key=SimpleNamespace(app_id=0, provider="claude"), path="v1/messages", removed=[],
+  )
+  assert own.status_code == 403 and "the Möbius this chat runs on" in own.body.decode()
 
 
 def test_relay_route_refuses_an_unknown_ticket(client):
