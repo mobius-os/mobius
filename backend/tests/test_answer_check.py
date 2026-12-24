@@ -409,3 +409,36 @@ def test_answer_check_after_a_step_flags_only_words_written_as_extra_thinking():
   assert answer_check.after_step_reason([
     progress, _answer_as_second_thinking_part(), {"type": "text", "content": _DRAFT}, step,
   ]) is None
+
+
+def _owner_input(op: str, **extra) -> dict:
+  return {"type": "tool", "tool": "mcp__mobius_control__owner_input",
+          "input": f"op={op}, key=theme, prompt=Which theme?", "status": "done", **extra}
+
+
+def test_answer_check_asks_for_a_closing_message_when_a_new_request_would_show_alone():
+  # Reasoning too short for the length rule and no draft paragraph: without
+  # this rule the owner would see the request with nothing saying why.
+  silent = [{"type": "thinking", "content": "The owner must choose a theme first."}, _owner_input("add")]
+  reason = _reason(silent)
+  assert reason is not None and reason.startswith("Möbius end-of-turn check.")
+  assert "what each open request decides" in reason
+  assert "owner must choose a theme" not in reason
+  # Either provider's tool name counts, and a revised request shows again.
+  assert _reason([{**_owner_input("update"), "tool": "mobius_control:owner_input"}]) is not None
+  # Text the stream reader has not dispatched yet is the closing message.
+  assert _reason(silent, last="Pick a theme on the request below.") is None
+  # Any visible text is the closing message's to judge: this is not a length rule.
+  assert _reason([{"type": "text", "content": "Pick one."}, *silent]) is None
+  # Reading, resolving or withdrawing shows the owner nothing new, and a
+  # refused call records nothing.
+  for quiet in ("list", "resolve", "withdraw"):
+    assert _reason([_owner_input(quiet)]) is None
+  assert _reason([_owner_input("add", status="failed")]) is None
+  assert _reason(silent[:1]) is None
+
+
+def test_the_closing_message_reminder_speaks_once_for_the_same_request():
+  blocks = [{"type": "thinking", "content": "Ask first."}, _owner_input("add")]
+  assert _reason(blocks) is not None
+  assert _reason(answer_check.unreviewed_evidence(blocks, len(blocks))) is None

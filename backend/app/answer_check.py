@@ -15,14 +15,19 @@ folded away. Three shapes leave the owner without what the turn was for:
 - a link the agent fetched into tool output and then pointed to ("pay on the
   page linked above") without ever writing it in visible text.
 
+A fourth shape is narrower: a reply that added or revised an owner-input
+request and has no visible text at all. The request is shown below the
+closing message, so the owner would see what is asked with nothing about what
+was done or why it is asked, however short the reasoning was.
+
 `reason` checks these where a turn hands control back. When the agent ends its
-turn, all three count; owner-input requests are shown to the owner only after
-that check. Just before the key vault saves its `request_key` card, the one
-card saved mid-turn, only images and links count: a later check could never
-reopen a saved card. A key request may carry a closing message but is never
-declined for lacking one: it often answers at once without saving a card,
-and then drops the message (and the turn goes on, so its caller forgets a
-hold once the request returns).
+turn, all of them count; owner-input requests are shown to the owner only
+after that check. Just before the key vault saves its `request_key` card, the
+one card saved mid-turn, only images and links count: a later check could
+never reopen a saved card. A key request may carry a closing message but is
+never declined for lacking one: it often answers at once without saving a
+card, and then drops the message (and the turn goes on, so its caller forgets
+a hold once the request returns).
 `after_step_reason` is the narrower check run after each work step,
 for words written as an extra thinking part. Both return text for the agent,
 or None. They never quote thinking back: asking the model to reproduce even
@@ -40,6 +45,7 @@ import re
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
+from app.owner_input_activity import request_action
 from app.screenshot_steps import SAVED_IMAGE_FIELD, SCREENSHOT_TOOLS
 
 # A model that writes its answer into thinking often does it again after the
@@ -95,6 +101,13 @@ _MISSING_ANSWER = (
 _SEEN = "Everything the owner sees from this reply, verbatim: «{visible}»."
 _SEEN_EXCERPT = "The end of the owner's visible reply, verbatim: «…{visible}»."
 _SEEN_NOTHING = "The owner sees no text at all from this reply."
+_REQUEST_WITHOUT_CLOSING = (
+  "You recorded an owner_input request, which is shown to the owner below "
+  "your closing message, but the owner sees no text at all from this reply. "
+  "Write the closing message now as visible text: what you did, where things "
+  "stand, and what each open request decides, with any link or image the "
+  "owner needs to decide."
+)
 _IMAGES = (
   "You viewed {images} this turn, but your visible reply never shows {them}. "
   "If the owner should see {them} (you described {them}, promised to show "
@@ -153,7 +166,9 @@ def reason(
   dispatched = _dispatched_text(blocks)
   visible = _with_undispatched_tail(dispatched, last_assistant_message)
   parts: list[str] = []
-  if not key_request and (
+  if not key_request and not visible.strip() and _shows_a_new_owner_request(blocks):
+    parts.append(_REQUEST_WITHOUT_CLOSING)
+  elif not key_request and (
     # Final text the stream reader has not dispatched yet comes after every
     # thinking block here, so nothing in thinking closes the reply.
     (visible == dispatched and _has_unsaid_draft(
@@ -327,6 +342,15 @@ def _extra_thinking_part(block: dict) -> list[str]:
   if isinstance(last, (list, tuple)) and len(last) == 2 and isinstance(last[1], str):
     return [" ".join(last[1].split())]
   return []
+
+
+def _shows_a_new_owner_request(blocks: list) -> bool:
+  """Whether this reply added or revised a request shown after it ends."""
+  for block in blocks:
+    action = request_action(block) if isinstance(block, dict) else None
+    if action is not None and action[0] in ("add", "update") and not action[2]:
+      return True
+  return False
 
 
 def _answer_may_be_only_in_thinking(blocks: list, visible: str) -> bool:
