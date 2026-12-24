@@ -588,6 +588,11 @@ def get_model_prefs(
   # Apps can seed a job picker without reading unrelated owner settings.
   selected = ({"provider": provider, "model": settings["model"],
                "effort": settings["effort"]} if settings.get("model") else None)
+  # A New Chat shows this agent before its row exists, and a pick made there
+  # writes the whole effort memory back, so it needs the saved one.
+  for key in ("effort_by_provider", "model_installation"):
+    if selected and settings.get(key):
+      selected[key] = settings[key]
   return {
     "hidden_ids": providers.hidden_model_ids(owner.model_prefs_json),
     "recent_ids": providers.recent_model_ids(owner.model_prefs_json),

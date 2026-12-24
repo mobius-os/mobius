@@ -22,6 +22,24 @@ export function selectedChatModel(chatInfo) {
   return resolvedChatSettings(chatInfo).model
 }
 
+/**
+ * What a New Chat will start with, in chatInfo's shape, before its row exists:
+ * the pick made in it so far, else the owner's current agent, which the server
+ * gives every new chat. Null while neither is known.
+ */
+export function newChatInfo(selectedAgent, choice) {
+  const provider = (choice ?? selectedAgent)?.provider
+  if (!provider) return null
+  return {
+    provider,
+    effective: {
+      ...selectedAgent,
+      ...(choice && { model_installation: choice.expected_model_installation }),
+      ...choice?.agent_settings_json,
+    },
+  }
+}
+
 export function needsModelSelection({ showPicker, chatInfo }) {
   if (!showPicker) return false
   // A cold activation has not loaded the chat's runtime settings yet. Let the
