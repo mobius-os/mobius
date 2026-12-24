@@ -122,6 +122,7 @@ rev.textContent = 'three ' + THREE.REVISION</script>`),
   ].join('\n\n'))
   const blocks = chat.locator('.md-live')
   await expect(blocks.nth(0).frameLocator('iframe').locator('#rev')).toHaveText(/^three \d+/)
+  await expect(blocks.nth(0).frameLocator('iframe').locator('#view')).toHaveCSS('touch-action', 'pan-y')
   await expect(blocks.nth(1)).toContainText('Broken stopped: Uncaught ReferenceError: nothing is not defined')
   await expect(blocks.nth(2).locator('iframe')).toBeVisible()
   await page.waitForTimeout(500)

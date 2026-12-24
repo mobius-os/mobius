@@ -420,17 +420,20 @@ years.oninput = show; show()
 
 - **Reach for one unasked when seeing or trying beats reading:** how
   something works, moves or fits together; numbers to compare; an answer that
-  depends on what the partner picks; a sequence, structure or map; a shape,
-  layout or animation; something playful when they ask for fun. Do it in the
+  depends on what the partner picks; a sequence or structure; a shape, layout
+  or animation; something playful when they ask for fun. Do it in the
   same answer, never as an offer, beside a sentence or two that carry the
   answer on their own.
-- Not for a plain fact, a short list, progress updates, approvals, or anything
-  to keep or share (that is a page or an app).
+- Only in a reply the partner reads in chat, never in a message to another
+  agent or a background run. Not for a plain fact, a short list, progress
+  updates, approvals, or anything to keep or share (that is a page or an app).
+  Keep it short: its code stays in the conversation.
 - Write one self-contained HTML fragment. `var(--text)`, `--muted`, `--accent`,
   `--surface`, `--surface-2` and `--border` are the theme; buttons, inputs and
   tables are styled already. Set no page background, outer card or fixed width:
   phones are 360px wide, and height follows the content: size a canvas by its
-  width, never by the window's height. For 3D, `THREE` (with
+  width, never by the window's height. A swipe up or down must still scroll the
+  chat, so give anything dragged `touch-action: pan-y`. For 3D, `THREE` (with
   `THREE.OrbitControls`) is there.
 - It loads nothing (no URLs, fetch, packages or storage) and starts over when
   reopened. `mobius.draft('text')`, called from a tap, puts text in the message

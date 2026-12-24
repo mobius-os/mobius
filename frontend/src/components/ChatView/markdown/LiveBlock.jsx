@@ -8,6 +8,10 @@ import { useNearViewport } from './blockViewport.js'
 import { usePassiveSlot } from './passiveSlots.js'
 import { LIVE_HEIGHT, THEME_TOKENS, liveDocument, liveReport, usesThree } from './liveBlock.js'
 
+// The last height of each block, so one drawn again (a chat reopened, a
+// transcript scrolled back) does not move what is around it.
+const heights = new Map()
+
 function currentTheme() {
   const style = getComputedStyle(document.documentElement)
   const theme = Object.fromEntries(THEME_TOKENS.map(name => [name, style.getPropertyValue(name).trim()]).filter(([, value]) => value))
@@ -30,11 +34,12 @@ function Frame({ block, onReport }) {
     const listen = event => {
       if (!frame.current || event.source !== frame.current.contentWindow) return
       const report = liveReport(event.data, key)
+      if (report?.height) heights.set(block.html, report.height)
       if (report) onReport(report)
     }
     window.addEventListener('message', listen)
     return () => window.removeEventListener('message', listen)
-  }, [key, onReport])
+  }, [block.html, key, onReport])
   useEffect(() => {
     // A theme arrives as new text in the page's one theme style (applyTheme.js).
     const style = document.getElementById('mobius-theme')
@@ -52,7 +57,7 @@ export default function LiveBlock({ block, open, fallback }) {
   const hidden = useContext(ChatSurfaceHiddenContext)
   const addToDraft = useContext(DraftContext)
   const [ref, { near, distance }] = useNearViewport()
-  const [height, setHeight] = useState(LIVE_HEIGHT.start)
+  const [height, setHeight] = useState(() => heights.get(block.html) ?? LIVE_HEIGHT.start)
   const [used, setUsed] = useState(false)
   const [showCode, setShowCode] = useState(false)
   const [error, setError] = useState('')
