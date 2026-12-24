@@ -11,8 +11,8 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 // A project file on a server that checks the revision a save replaces, as
 // PUT /projects/<id>/file does, and keeps the versions it was handed. Like
 // project_mutations, it compares a save with the file through the version the
-// typing started from (`opened_revision`) and records a clash where the save
-// replaced lines the file changed since.
+// typing started from (`opened_revision`): where the save replaced lines the
+// file changed since it records a clash, elsewhere it stores the two combined.
 // `older`: one that does not recognize a save sent again. Either names each
 // save in its changes (`changes`), like every host a project is shared from.
 function fakeServer(path, text, { older = false } = {}) {
@@ -41,14 +41,17 @@ function fakeServer(path, text, { older = false } = {}) {
       if (revisionOf(files[target]) !== expected) return json(conflict, 409)
       if (openedRevision && !versions.has(openedRevision)) return json({ detail: { code: 'opened_revision_unavailable' } }, 409)
       const current = files[target]
+      let stored = content
       if (openedRevision && openedRevision !== revisionOf(current) && content !== current) {
-        if (mergeText(versions.get(openedRevision), content, current).clashes.length) clashes.push(target)
+        const merged = mergeText(versions.get(openedRevision), content, current)
+        if (merged.clashes.length) clashes.push(target)
+        else stored = merged.text
       }
-      files[target] = content
+      files[target] = stored
       landed.set(saveId, `${expected} ${content}`)
       record({ path: target, txn_id: saveId })
-      versions.set(revisionOf(content), content)
-      return json({ ok: true, path: target, revision: revisionOf(content) })
+      versions.set(revisionOf(stored), stored)
+      return json({ ok: true, path: target, revision: revisionOf(stored), ...(stored === content ? {} : { content: stored }) })
     },
     async readFile(target) {
       if (!(target in files)) return json({ detail: 'Not found' }, 404)
@@ -279,6 +282,28 @@ for (const arrives of [true, false]) {
     assert.deepEqual(server.clashes, ['a.txt'], 'the person whose line it was is told')
   })
 }
+
+test('typing on after a save that never landed keeps every line typed, also when the other edit was undone', async () => {
+  const base = 'one\ntwo\nthree\n'
+  const server = fakeServer('a.txt', base)
+  const saves = openSaves()
+  const source = { ...server.source }
+  const save = text => saveTypedText(source, {
+    path: 'a.txt', text, base, baseRevision: revisionOf(base), typedFrom: { revision: revisionOf(base), text: base }, since: 0, saves,
+  })
+  edit(server, 'one\nTHEIRS\nthree\n')
+  // The save that combines both is lost on its way.
+  source.readFile = path => {
+    source.writeFile = async () => { throw new TypeError('Failed to fetch') }
+    return server.source.readFile(path)
+  }
+  await assert.rejects(save('ONE\ntwo\nthree\nmy new line\n'), TypeError)
+  Object.assign(source, server.source)
+  edit(server, base)
+  const { saved } = await save('ONE\nmine\nthree\nmy new line\n')
+  assert.equal(saved, 'ONE\nmine\nthree\nmy new line\n')
+  assert.equal(server.files['a.txt'], saved)
+})
 
 test('a save that landed without an answer never replaces a newer edit of its lines', async () => {
   const server = fakeServer('a.txt', 'one\n')

@@ -302,19 +302,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       handedOver = false
       continue
     }
-    if (again) {
-      // It never landed: go on from where it stood, which can hold others'
-      // edits this editor never showed.
-      const combined = takeInNewerText(source, { text, base: save.typed }, save.text)
-      if (!combined) throw needsChoice(await readText(source, path).finally(stillLast))
-      mine = combined.text;
-      ({ from, expected, opened } = save)
-      if (combined.clashed) {
-        opened = { revision: await textRevision(save.typed), text: save.typed }
-        handedOver = false
-      }
-      again = null
-    }
+    // It never landed: this typing starts over, on what it was typed on.
+    if (again) handedOver = false
+    again = null
     const latest = await readText(source, path).finally(stillLast)
     const combined = takeInNewerText(source, { text: mine, base: from }, latest.content)
     if (!combined) throw needsChoice(latest)

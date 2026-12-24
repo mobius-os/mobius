@@ -183,12 +183,22 @@ test('text saved without an answer is not added again once it is edited', async 
 
 // Random typing, other people's edits, lost answers and saves that run into
 // each other, against a server that keeps revisions as the real one does.
-test('random sessions double no text, and replace no unseen line without the server being able to tell', async () => {
+test('random sessions double or lose no text, and replace no unseen line without the server being able to tell', async () => {
   const { mergeText } = await vite.ssrLoadModule('/src/lib/textMerge.js')
   let seed = 1
   const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647 }
   const pick = list => list[Math.floor(random() * list.length)]
   const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
+  // What the server stores of a save typed on `base` when the file moved on:
+  // both combined, or null for a clash (then the save stands, and whose lines
+  // it replaced is told). A line both sides added may not end up there twice
+  // (backend line_merge.merge3).
+  const combined = (base, text, current) => {
+    const merged = mergeText(base, text, current)
+    const count = (all, line) => all.split('\n').filter(other => other === line).length
+    const twice = text.split('\n').some(line => count(merged.text, line) > Math.max(count(text, line), count(current, line)))
+    return merged.clashes.length || twice ? null : merged.text
+  }
   for (let run = 0; run < 150; run += 1) {
     let next = 0
     const change = (text, who) => {
@@ -201,8 +211,10 @@ test('random sessions double no text, and replace no unseen line without the ser
     const log = []
     const versions = new Map()
     const seen = new Set()
+    const removed = new Set() // the person's lines someone else took out
     const problems = []
     let content
+    let undo = null
     const become = (text, by) => {
       content = text
       versions.set(revisionOf(text), text)
@@ -210,21 +222,27 @@ test('random sessions double no text, and replace no unseen line without the ser
     }
     become('L1.\nL2.\nL3.', null)
     const file = () => ({ content, revision: revisionOf(content) })
-    const othersEdit = () => { if (random() < 0.5) become(change(content, 'theirs'), null) }
+    // Someone else types, or takes back what they just typed.
+    const othersEdit = () => {
+      if (random() < 0.5) return
+      const before = content
+      become(undo?.after === content && random() < 0.8 ? undo.before : change(content, 'theirs'), null)
+      undo = { before, after: content }
+      for (const line of before.split('\n')) if (!content.includes(line)) removed.add(line)
+    }
     const lost = () => ({ error: new TypeError('Failed to fetch') })
     globalThis.__knowledge.read = async () => { const now = file(); othersEdit(); return { status: 200, body: now } }
     globalThis.__knowledge.changes = async (projectId, after) => ({ status: 200, body: { cursor: log.length, truncated: false, changes: after == null ? [] : log.slice(after) } })
     globalThis.__knowledge.keep = async (projectId, revision, text) => { versions.set(revision, text); return new Response(null, { status: 204 }) }
     globalThis.__knowledge.write = async (projectId, path, text, expected, { openedRevision, saveId } = {}) => {
-      if (random() < 0.2) return lost()
+      if (random() < 0.35) return lost()
       if (!log.some(row => row.txn_id === saveId)) {
         if (expected !== file().revision) return conflict()
         if (openedRevision && !versions.has(openedRevision)) return { error: Object.assign(new Error('Unavailable'), { status: 409, detail: { code: 'opened_revision_unavailable' } }) }
-        const gone = content.split('\n').filter(line => line.startsWith('theirs') && !seen.has(line) && !text.includes(line))
-        // The server finds a clash from the version the save says it was typed on.
-        const told = openedRevision !== expected && mergeText(versions.get(openedRevision), text, content).clashes.length > 0
-        if (gone.length && !told) problems.push(`replaced unseen ${gone}`)
-        become(text, saveId)
+        const stored = openedRevision && openedRevision !== expected ? combined(versions.get(openedRevision), text, content) : text
+        const gone = content.split('\n').filter(line => line.startsWith('theirs') && !seen.has(line) && !(stored ?? text).includes(line))
+        if (gone.length && stored !== null) problems.push(`replaced unseen ${gone}`)
+        become(stored ?? text, saveId)
       }
       return random() < 0.3 ? lost() : { status: 200, body: { ok: true, ...file() } }
     }
@@ -238,6 +256,7 @@ test('random sessions double no text, and replace no unseen line without the ser
         look()
         textarea().props.onChange({ target: { value: change(textarea().props.value, 'mine') } })
         othersEdit()
+        const pressed = textarea().props.value.split('\n')
         find(element => element.props.className === 'knowledge__primary').props.onClick()
         // Now and then typing goes on while the save is on its way.
         if (random() < 0.4) {
@@ -249,6 +268,10 @@ test('random sessions double no text, and replace no unseen line without the ser
         const lines = content.split('\n')
         const doubled = lines.filter((line, index) => lines.indexOf(line) !== index)
         if (doubled.length) problems.push(`doubled ${doubled}`)
+        if (find(element => element.props.className === 'knowledge__status').props.children === 'Saved') {
+          const missing = pressed.filter(line => line.startsWith('mine') && !lines.includes(line) && !removed.has(line))
+          if (missing.length) problems.push(`lost ${missing}`)
+        }
         assert.deepEqual(problems, [], `run ${run}, step ${step}: ${JSON.stringify(content)}`)
       }
     } finally { view.unmount() }
