@@ -41,5 +41,6 @@ export function projectIdentityTone(value) {
   return {
     kind: projectTypeKind(value),
     accent: custom || 'var(--text)',
+    tinted: custom != null,
   }
 }

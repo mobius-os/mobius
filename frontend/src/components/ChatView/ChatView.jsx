@@ -1451,6 +1451,7 @@ export default function ChatView({
     freezeForegroundReturn,
     freezeQuestionSubmission,
     freezeQueuedSubmission,
+    holdForResume,
     resumeQuestionSubmissionOnResponse,
     revealConversationTail,
     revealPendingQuestion,
@@ -5231,6 +5232,8 @@ export default function ChatView({
     // tail, so a window detached from the latest message installs it first.
     const latestFailure = await installLatestBeforeSend()
     if (latestFailure) throw new Error(latestFailure)
+    // The accepted Resume collapses its card; keep the reader's text still.
+    holdForResume()
     const request = { chatId: String(chatId) }
     resumeRequestRef.current = request
     try {
@@ -5242,7 +5245,7 @@ export default function ChatView({
     }
   }, [
     chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved,
-    installLatestBeforeSend,
+    installLatestBeforeSend, holdForResume,
   ])
   const { resume: handleResume, state: resumeState } = useResume({
     chatId,

@@ -631,14 +631,6 @@ textarea:focus-visible {
   -webkit-user-select: none;
 }
 
-/* Legacy tool-block chrome stays non-selectable. Current chat tool
-   disclosures own their selection behavior in ChatView.css so the visible
-   call text can participate in an ordinary transcript selection. */
-.tool-block__header {
-  user-select: none;
-  -webkit-user-select: none;
-}
-
 /* Drawer header label rows, section labels, and action buttons. */
 .drawer__label,
 .drawer__new-label {
