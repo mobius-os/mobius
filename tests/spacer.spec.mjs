@@ -579,6 +579,21 @@ test.describe('Chat switching (the bug)', () => {
         && saved?.kind === 'ANCHOR_AT'
         && scroll.scrollTop > scroll.clientHeight
     }, chatId)
+    // That scroll lands near the top of the first 20-row page, so it also
+    // loads the 16 older rows, in one page. Measure the position this visit
+    // leaves only once they are in and compensated (the saved coordinate is
+    // where the anchor actually is). Read earlier, the coordinate still moved
+    // while the page was open (prepend compensation rounds to whole pixels),
+    // and the comparison below charged that drift to the cold return.
+    await page.waitForFunction((id) => {
+      const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
+      const saved = JSON.parse(localStorage.getItem('chat-reading-position') || '{}')[id]
+      const anchor = saved?.kind === 'ANCHOR_AT'
+        && scroll?.querySelector(`[data-key="${CSS.escape(saved.key)}"]`)
+      if (!anchor || !scroll.querySelector('[data-key="return-position-0"]')) return false
+      const anchorTop = anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top
+      return Math.abs(anchorTop - saved.offset) <= 0.5
+    }, chatId)
 
     const readPosition = () => page.evaluate((id) => {
       const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
