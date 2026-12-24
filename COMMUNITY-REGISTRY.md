@@ -10,8 +10,10 @@ Store browsing must never enumerate or search GitHub repositories on the
 request path. The Host serves a denormalized registry projection that includes
 both official and community apps. GitHub events update that projection.
 
-The baked `catalog.json` remains only an offline/bootstrap snapshot. It is not
-a second live catalog and must not accumulate Host-only state.
+The App Store, the welcome guide and the agent's `list_apps` tool all read this
+projection. Clients may keep their last answer for offline use, but there is no
+second list of apps: `catalog.json` in the App Store's repository only serves
+versions released before official apps were in the registry.
 
 ## Why the split exists
 

@@ -8,14 +8,18 @@ import { CheckIcon } from './WalkthroughIcons.jsx'
 import { useLoopingTimeline } from './WalkthroughMotion.jsx'
 import { Touch, fingerPath } from './WalkthroughTouch.jsx'
 
-const CATALOG_URL = 'https://raw.githubusercontent.com/mobius-os/app-store/main/catalog.json'
+// Möbius's own apps are listed with everyone else's; a search for the publisher finds them all.
+const OFFICIAL_APPS_PATH = '/community/apps?q=mobius-os&limit=100'
 
-function catalogItems(body) {
-  if (body?.schema !== 1 || !Array.isArray(body.apps)) throw new Error('App Store listings are unavailable.')
+// Our apps by manifest id. The Store's server verified each repository, and they install from main.
+function officialApps(body) {
   const items = new Map()
-  for (const item of body.apps) {
-    if (item && typeof item.id === 'string' && !items.has(item.id)) items.set(item.id, item)
+  for (const { repository, manifest } of body?.items || []) {
+    if (!/^mobius-os\/[\w.-]+$/i.test(repository || '') || typeof manifest?.id !== 'string') continue
+    const root = `https://raw.githubusercontent.com/${repository}/main/`
+    items.set(manifest.id, { id: manifest.id, manifest_url: `${root}mobius.json`, icon_url: manifest.icon ? root + manifest.icon : '' })
   }
+  if (!items.size) throw new Error('App Store listings are unavailable.')
   return items
 }
 
@@ -32,8 +36,8 @@ function installedApp(apps, id) {
   return apps.find(app => app.slug === id || app.source_manifest?.id === id) || null
 }
 
-/* Loads the Store catalog once (local copy first, then the published one) and
-   fetches listing artwork only for the app ids the visible screen asks about. */
+/* Loads the Store's list of our apps once and fetches icons only for the app ids
+   the visible screen asks about. */
 export function useStoreCatalog(apps, wantedIds) {
   const storeApp = findAppStoreApp(apps)
   const [catalog, setCatalog] = useState(null)
@@ -44,30 +48,18 @@ export function useStoreCatalog(apps, wantedIds) {
     let active = true
     const controller = new AbortController()
     async function load() {
-      let hasLocal = false
-      if (storeApp?.id) {
-        try {
-          const response = await apiFetch(`/apps/${storeApp.id}/source/file?path=catalog.json`, { signal: controller.signal, timeoutMs: 5000 })
-          if (!response.ok) throw new Error('Local App Store catalog unavailable')
-          const file = await response.json()
-          const local = catalogItems(JSON.parse(file.content))
-          if (active) { setCatalog(local); hasLocal = true }
-        } catch (error) {
-          if (error.name === 'AbortError') return
-        }
-      }
       try {
-        const response = await apiFetch(`/proxy?url=${encodeURIComponent(CATALOG_URL)}`, { signal: controller.signal, timeoutMs: 8000 })
-        if (!response.ok) throw new Error('Published App Store catalog unavailable')
-        const remote = catalogItems(await response.json())
-        if (active) { setCatalog(remote); setCatalogError('') }
-      } catch (error) {
-        if (active && !hasLocal) setCatalogError('App Store listings are not loading right now. You can explore the full collection in the App Store later.')
+        const response = await apiFetch(OFFICIAL_APPS_PATH, { signal: controller.signal, timeoutMs: 15_000 })
+        if (!response.ok) throw new Error('App Store listings are unavailable.')
+        const listed = officialApps(await response.json())
+        if (active) setCatalog(listed)
+      } catch (_) {
+        if (active) setCatalogError('App Store listings are not loading right now. You can explore the full collection in the App Store later.')
       }
     }
     void load()
     return () => { active = false; controller.abort() }
-  }, [storeApp?.id])
+  }, [])
 
   const wantedKey = wantedIds.join(',')
   useEffect(() => {
@@ -76,18 +68,11 @@ export function useStoreCatalog(apps, wantedIds) {
     const controller = new AbortController()
     for (const id of wantedKey ? wantedKey.split(',') : []) {
       const item = catalog.get(id)
-      if (!item?.manifest_url || !item?.raw_base || installedApp(apps, id)) continue
+      if (!item?.icon_url || installedApp(apps, id)) continue
       void (async () => {
         try {
-          const response = await apiFetch(`/proxy?url=${encodeURIComponent(item.manifest_url)}`, { signal: controller.signal, timeoutMs: 8000 })
-          if (!response.ok) return
-          const manifest = await response.json()
-          // A renamed app keeps its old listing id in previous_id (Workout was listed as gym).
-          if ((manifest.id !== item.id && manifest.previous_id !== item.id) || typeof manifest.icon !== 'string') return
-          const icon = new URL(manifest.icon, item.raw_base)
-          if (icon.origin !== new URL(item.raw_base).origin || !icon.pathname.startsWith(new URL(item.raw_base).pathname)) return
           // Icons render at most 44 CSS px; w asks the proxy for a small WebP instead of the full-size original.
-          const iconResponse = await apiFetch(`/proxy?url=${encodeURIComponent(icon.href)}&w=96`, { signal: controller.signal, timeoutMs: 10_000 })
+          const iconResponse = await apiFetch(`/proxy?url=${encodeURIComponent(item.icon_url)}&w=96`, { signal: controller.signal, timeoutMs: 10_000 })
           if (!iconResponse.ok) return
           const image = await iconResponse.blob()
           if (!image.type.startsWith('image/')) return
@@ -133,12 +118,12 @@ const STORE_POINTS = [
 ]
 
 // The listings the App Store window below shows, worded like the real Store. Workout is the one that
-// gets installed and opened (its Store listing id is `gym`).
+// gets installed and opened.
 export const STORE_WINDOW_APPS = [
   { id: 'habits', name: 'Habits', blurb: 'Build lasting routines with streaks and reminders.', owned: true },
   { id: 'notes', name: 'Notes', blurb: 'Markdown notes with checklists, images, and search.', owned: true },
   { id: 'social', name: 'Social', blurb: 'Message other Möbius people and join the community board.', owned: true },
-  { id: 'gym', name: 'Workout', blurb: 'Plan routines, log every set, explore exercises, and follow your progress.', owned: false },
+  { id: 'workout', name: 'Workout', blurb: 'Plan routines, log every set, explore exercises, and follow your progress.', owned: false },
 ]
 // idle · finger glides in and taps Install · installing (finger fades) · installed · finger fades in on Open and taps · app open (ms each)
 const MOCK_PHASES = [1400, 1550, 1700, 350, 700, 4200]

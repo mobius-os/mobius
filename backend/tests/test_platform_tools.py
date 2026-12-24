@@ -1484,31 +1484,31 @@ def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installe
   raw = "https://raw.githubusercontent.com/mobius-os"
   apps = [
     {"id": 7, "slug": "store", "manifest_url": f"{raw}/app-store/main#manifest-id=store"},
-    # The Store lists Workout as "gym".
     {"id": 8, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
     # Built here: it shares its name with the official app, not its source.
     {"id": 9, "slug": "habits", "manifest_url": None},
     # Installed before the app moved to its present repository.
-    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/someone/app-social/main"},
+    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/hamzamerzic/app-social/main"},
     # The Store's and Habits' paths on another host are neither of them.
     {"id": 11, "slug": "store-2", "manifest_url": "https://apps.example/mobius-os/app-store/main"},
     {"id": 12, "slug": "habits-2", "manifest_url": "https://apps.example/mobius-os/app-habits/main"},
   ]
-  catalog = {"apps": [
-    {"id": "gym", "name": "Workout", "description": "Log every set.", "repo": "mobius-os/app-workout"},
-    {"id": "habits", "name": "Habits", "description": "Track habits.", "repo": "mobius-os/app-habits"},
-    {"id": "social", "name": "Social", "description": "Your people.", "repo": "mobius-os/app-social",
-     "previous_repositories": ["Someone/app-social"]},
-  ]}
-  replies = {
-    "/api/apps/": apps,
-    "/api/apps/7/source/file?path=catalog.json": {"content": json.dumps(catalog)},
-  }
+  def listing(repository, app_id, name, description):
+    return {"repository": repository, "manifest": {"id": app_id, "name": name, "description": description}}
+
+  listed = [
+    listing("mobius-os/app-workout", "workout", "Workout", "Log every set."),
+    listing("mobius-os/app-habits", "habits", "Habits", "Track habits."),
+    # Found by the same search, but not ours.
+    listing("someone/mobius-os-notes", "os-notes", "OS Notes", "Notes for mobius-os fans."),
+    listing("mobius-os/app-social", "social", "Social", "Your people."),
+  ]
+  replies = {"/api/apps/": apps, "/api/community/apps?q=mobius-os&limit=100": {"items": listed}}
   monkeypatch.setattr(control, "_agent_api_json", lambda method, path, **_: replies[path])
 
   assert control._call_list_apps({"official": True}) == [
     {"name": "Workout", "description": "Log every set.", "installed": True,
-     "store_page": "/shell/?app=7&intent=app:gym"},
+     "store_page": "/shell/?app=7&intent=app:workout"},
     {"name": "Habits", "description": "Track habits.", "installed": False,
      "store_page": "/shell/?app=7&intent=app:habits"},
     {"name": "Social", "description": "Your people.", "installed": True,
@@ -1516,6 +1516,9 @@ def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installe
   ]
   with pytest.raises(ValueError, match="takes no filter"):
     control._call_list_apps({"official": True, "slug": "habits"})
+  listed.clear()
+  with pytest.raises(RuntimeError, match="no official apps"):
+    control._call_list_apps({"official": True})
   del apps[0]
   with pytest.raises(RuntimeError, match="App Store is not installed"):
     control._call_list_apps({"official": True})

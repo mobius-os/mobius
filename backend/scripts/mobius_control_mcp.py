@@ -1626,23 +1626,32 @@ def _app_repository(app: dict[str, Any]) -> str:
   return "/".join(root.repository) if root else ""
 
 
+# Social was installed from here before it moved; its manifest does not say so.
+_MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+
+
 def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  """The official apps the installed App Store lists, from its own catalog."""
+  """Möbius's own apps, as the Store's server lists them.
+
+  A search for the publisher finds them all; the verified repository says which are ours.
+  """
   installed = {_app_repository(app): app["id"] for app in apps}
   store = installed.get("mobius-os/app-store")
   if store is None:
     raise RuntimeError("the App Store is not installed")
-  catalog = _agent_api_json("GET", f"/api/apps/{store}/source/file?path=catalog.json", timeout=30)
-  return [
-    {
-      "name": app["name"], "description": app["description"],
-      "installed": any(
-        repo.lower() in installed for repo in (app["repo"], *app.get("previous_repositories", []))
-      ),
-      "store_page": f"/shell/?app={store}&intent=app:{app['id']}",
-    }
-    for app in json.loads(catalog["content"])["apps"]
-  ]
+  listed = _agent_api_json("GET", "/api/community/apps?q=mobius-os&limit=100", timeout=60)
+  official = []
+  for app in listed["items"]:
+    repo, manifest = app["repository"].lower(), app["manifest"]
+    if repo.startswith("mobius-os/"):
+      official.append({
+        "name": manifest["name"], "description": manifest["description"],
+        "installed": repo in installed or _MOVED_APPS.get(repo) in installed,
+        "store_page": f"/shell/?app={store}&intent=app:{manifest['id']}",
+      })
+  if not official:
+    raise RuntimeError("the App Store lists no official apps right now")
+  return official
 
 
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
