@@ -1471,7 +1471,10 @@ def test_community_mutations_are_narrow_and_require_idempotency(
   assert capabilities[5]["scope"] == "community:editorial"
   assert capabilities[5]["path"] == editorial_feed_path
   revision = "rev_" + "a" * 64
-  for path in (f"/v1/community/submissions/{revision}/decision", "/v1/community/submissions/next"):
+  for path in (
+    f"/v1/community/submissions/{revision}/decision", "/v1/community/submissions/next",
+    "/v1/community/official-apps",
+  ):
     broker.proxy(
       method="POST", path=path, body=b'{}',
       headers={"idempotency-key": "reviewer:1234567890abcdef"},
@@ -1479,7 +1482,7 @@ def test_community_mutations_are_narrow_and_require_idempotency(
     ).close()
     assert capabilities[-1]["scope"] == "community:moderate"
     assert capabilities[-1]["path"] == path
-  assert broker_module.BROKER_ROUTE_EPOCH >= 16
+  assert broker_module.BROKER_ROUTE_EPOCH >= 17
   assert seen[0][2]["Idempotency-Key"] == "publish:1234567890abcdef"
 
   with pytest.raises(FileNotFoundError):

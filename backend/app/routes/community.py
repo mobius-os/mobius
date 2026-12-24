@@ -162,6 +162,10 @@ class SubmissionDecisionIn(BaseModel):
   note: str = Field(default="", max_length=4000)
 
 
+class OfficialAppIn(BaseModel):
+  repository: str = Field(pattern=r"^mobius-os/[A-Za-z0-9_.-]{1,100}$")
+
+
 class EditorialAssetIn(BaseModel):
   mime_type: Literal["image/png", "image/jpeg", "image/webp", "image/avif"]
   data_base64: str = Field(min_length=4, max_length=1_850_000)
@@ -1483,6 +1487,22 @@ async def decide_community_submission(
   return await _request(
     "POST",
     f"{COMMUNITY_PREFIX}/submissions/{_safe_public_id(revision_id, 'Version id')}/decision",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/official-apps", dependencies=[Depends(reject_cross_site)])
+async def list_official_app(
+  body: OfficialAppIn,
+  _: models.Owner = Depends(_store_owner_control),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """List what is on ``main`` of one official app in the Store.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/official-apps",
     body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
   )
 
