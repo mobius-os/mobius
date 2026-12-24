@@ -3213,6 +3213,7 @@ async def get_project_history(
   reader = await _history_reader(db, project_id, principal)
   if reader is None:
     return {"recorded": False, "paused": False, "versions": [], "more": False}
+  await project_history.catch_up(reader.project)
   page = 50
   try:
     found = await asyncio.to_thread(

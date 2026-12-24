@@ -785,3 +785,222 @@ def test_what_the_owner_saves_during_an_agents_turn_is_her_own_version(client, a
   ]
   assert _undo(client, auth, pid, _listed(client, auth, pid)[1]["id"]).status_code == 200
   assert (root / "mine.txt").read_text() == "mine 2\n" and not (root / "order.html").exists()
+
+
+def _during_a_turn(chat, title, *steps):
+  """Each of ``steps`` in order, while the agent of ``chat`` works."""
+  async def run():
+    async with project_history.turn(chat):
+      for step in steps:
+        await asyncio.to_thread(step)
+      project_history.name_turn(chat, title)
+  asyncio.run(run())
+
+
+def _move(client, auth, pid, old, new):
+  moved = client.post(f"/api/projects/{pid}/move", headers=auth, json={"from_path": old, "to_path": new})
+  assert moved.status_code == 200, moved.text
+
+
+def test_an_agents_first_turn_in_a_blank_project_is_its_own_and_can_be_undone(client, auth, db, project):
+  pid, root = project
+  chat = _chat(db, pid)
+  _during_a_turn(chat, "Built the bakery site", lambda: (root / "index.html").write_text("bread\n"))
+  built, = _listed(client, auth, pid)
+  assert _summary([built]) == [("Built the bakery site", ["you's agent"], ["index.html"])]
+  assert built["first"] is False
+  # The empty start before it is no version anyone can open.
+  empty = subprocess.run(
+    ["git", "--git-dir", str(project_history.repository(pid)), "rev-parse", f"{built['id']}^"],
+    capture_output=True, check=True, text=True,
+  ).stdout.strip()
+  assert client.get(f"/api/projects/{pid}/history/{empty}", headers=auth).status_code == 404
+  assert client.get(f"/api/projects/{pid}/history?before={built['id']}", headers=auth).json()["versions"] == []
+  assert _undo(client, auth, pid, built["id"]).status_code == 200
+  assert not (root / "index.html").exists()
+  assert [version["title"] for version in _listed(client, auth, pid)] == [
+    "Undid: Built the bakery site", "Built the bakery site",
+  ]
+
+
+def test_the_first_file_in_an_empty_shared_project_is_the_one_who_added_it(client, auth, db, project):
+  pid, _root_folder = project
+  mia = _join(client, auth, pid)
+  _save(client, mia, pid, "menu.html", "menu\n")
+  _quiet(pid)
+  assert _summary(_listed(client, auth, pid)) == [("Added menu.html", ["Mia"], ["menu.html"])]
+  own, = _listed(client, _bearer(mia), pid)
+  assert (_by(own), own["first"]) == (["you"], False)
+
+
+def test_what_an_agent_put_in_a_folder_the_owner_renames_stays_its_work(client, auth, db, project):
+  pid, root = project
+  (root / "docs").mkdir()
+  (root / "docs" / "old.html").write_text("old\n")
+  _record(pid, root)
+  chat = _chat(db, pid)
+  _during_a_turn(
+    chat, "Wrote two pages",
+    lambda: (root / "docs" / "new.html").write_text("new\n"),
+    lambda: _move(client, auth, pid, "docs", "pages"),
+    lambda: (root / "pages" / "later.html").write_text("later\n"),
+  )
+  renamed, pages, _first = _listed(client, auth, pid)
+  assert _summary([renamed, pages]) == [
+    ("Renamed docs/old.html to pages/old.html", ["you"], ["docs/old.html", "pages/old.html"]),
+    ("Wrote two pages", ["you's agent", "you"], ["pages/later.html", "pages/new.html"]),
+  ]
+  assert _undo(client, auth, pid, renamed["id"]).status_code == 200
+  assert (root / "pages" / "new.html").exists() and (root / "pages" / "later.html").exists()
+
+
+@pytest.mark.parametrize("edit", ["before", "after", "both"])
+def test_a_file_the_agent_edits_and_the_owner_renames_is_one_version_by_both(client, auth, db, project, edit):
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  _record(pid, root)
+  steps = [lambda: _move(client, auth, pid, "index.html", "home.html")]
+  if edit != "after":
+    steps.insert(0, lambda: (root / "index.html").write_text("one\nagent\n"))
+  if edit != "before":
+    steps.append(lambda: (root / "home.html").write_text("one\nagent\nmore\n"))
+  _during_a_turn(_chat(db, pid), "Added a line", *steps)
+  both, _first = _listed(client, auth, pid)
+  assert _summary([both]) == [("Added a line", ["you's agent", "you"], ["home.html", "index.html"])]
+  assert _undo(client, auth, pid, both["id"]).status_code == 200
+  assert (root / "index.html").read_text() == "one\n" and not (root / "home.html").exists()
+
+
+def test_what_the_owner_only_moves_or_deletes_during_a_turn_is_hers_alone(client, auth, db, project):
+  pid, root = project
+  for name in ("again.txt", "gone.txt", "index.html", "kept.txt", "taken.txt"):
+    (root / name).write_text(f"{name}\n")
+  _record(pid, root)
+  def delete(path):
+    assert client.delete(f"/api/projects/{pid}/file?path={path}", headers=auth).status_code in (200, 204)
+  _during_a_turn(
+    _chat(db, pid), "Wrote it again",
+    lambda: _move(client, auth, pid, "index.html", "home.html"),
+    lambda: _move(client, auth, pid, "home.html", "start.html"),
+    lambda: _save(client, auth, pid, "start.html", "hers\n"),
+    lambda: _move(client, auth, pid, "kept.txt", ".env"),  # its new name is never kept
+    lambda: (delete("gone.txt"), delete("again.txt")),
+    lambda: (root / "again.txt").write_text("the agent's\n"),
+    # Something the agent deleted made room for what she moved there.
+    lambda: (root / "taken.txt").unlink(),
+    lambda: _save(client, auth, pid, "new.txt", "new\n"),
+    lambda: _move(client, auth, pid, "new.txt", "taken.txt"),
+  )
+  hers, agents, _first = _listed(client, auth, pid)
+  assert (_by(hers), sorted(_files(hers))) == (["you"], ["gone.txt", "index.html", "kept.txt", "start.html"])
+  assert _summary([agents]) == [("Wrote it again", ["you's agent", "you"], ["again.txt", "taken.txt"])]
+
+
+def test_a_file_moved_in_a_shared_project_keeps_who_wrote_it(client, auth, db, project):
+  pid, root = project
+  (root / "menu.html").write_text("one\n")
+  mia, zoe = _join(client, auth, pid), _join(client, auth, pid, "Zoe")
+  _save(client, mia, pid, "menu.html", "two\n")
+  _move(client, _bearer(zoe), pid, "menu.html", "food.html")
+  _quiet(pid)
+  listed = _listed(client, auth, pid)
+  assert (_by(listed[0]), sorted(_files(listed[0]))) == (["Mia", "Zoe"], ["food.html", "menu.html"])
+  assert len(listed) == 2
+
+
+# -- files undo cannot simply put back ------------------------------------------------------
+
+def test_a_member_removed_while_their_undo_waits_changes_nothing(client, auth, db, project):
+  import httpx
+  from app import fs_locks
+  pid, root = project
+  (root / "a.txt").write_text("one\n")
+  mia = _join(client, auth, pid)
+  _save(client, mia, pid, "a.txt", "two\n")
+  _quiet(pid)
+  version = _listed(client, _bearer(mia), pid)[0]["id"]
+
+  async def run():
+    lock = fs_locks.source_dir_lock(str(root))
+    # One event loop for everything, as the server has.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(client.app), base_url="http://testserver") as asked:
+      async with lock:
+        waiting = asyncio.create_task(asked.post(f"/api/projects/{pid}/history/{version}/undo", headers=_bearer(mia)))
+        while not lock._waiters and not waiting.done():
+          await asyncio.sleep(0.01)
+        removed = await asked.delete(f"/api/projects/{pid}/members/{mia['id']}", headers=auth)
+        assert removed.status_code == 204
+      return await waiting
+  refused = asyncio.run(run())
+  assert refused.status_code == 403, refused.text
+  assert (root / "a.txt").read_text() == "two\n"
+
+
+def test_a_file_name_that_is_not_text_does_not_stop_the_history(client, auth, project):
+  pid, root = project
+  (root / "photos").mkdir()
+  (root / "a.txt").write_text("one\n")
+  _record(pid, root)
+  odd = os.path.join(os.fsencode(root), b"photos", b"caf\xe9.jpg")
+  Path(os.fsdecode(odd)).write_bytes(b"photo")
+  (root / "a.txt").write_text("two\n")
+  version = _record(pid, root)
+  assert version and _files(_version(client, auth, pid, version)) == {"a.txt": "modified"}
+  assert _undo(client, auth, pid, version).status_code == 200
+  assert (root / "a.txt").read_text() == "one\n" and os.path.exists(odd)
+
+
+def test_undo_says_what_is_in_the_way_when_a_file_became_a_folder(client, auth, project):
+  pid, root = project
+  (root / "docs").write_text("notes\n")
+  _record(pid, root)
+  (root / "docs").unlink()
+  (root / "docs").mkdir()
+  (root / "docs" / "a.txt").write_text("a\n")
+  into_folder = _record(pid, root)
+  refused = _undo(client, auth, pid, into_folder)
+  assert (refused.status_code, refused.json()["detail"]["taken"]) == (409, {"docs": "docs"})
+  (root / "docs").rename(root / "docs-old")
+  assert _undo(client, auth, pid, into_folder).status_code == 200
+  assert (root / "docs").read_text() == "notes\n"
+
+
+def test_undo_says_what_is_in_the_way_when_a_folder_became_a_file_or_a_link(client, auth, project, tmp_path):
+  pid, root = project
+  (root / "docs").mkdir()
+  (root / "docs" / "a.txt").write_text("a\n")
+  _record(pid, root)
+  (root / "docs" / "a.txt").write_text("b\n")
+  edited = _record(pid, root)
+  (root / "docs" / "a.txt").unlink()
+  (root / "docs").rmdir()
+  (root / "docs").write_text("a file now\n")
+  into_file = _record(pid, root)
+  assert _undo(client, auth, pid, edited).status_code == 409
+  (root / "docs").unlink()
+  (tmp_path / "a.txt").write_text("b\n")
+  (root / "docs").symlink_to(tmp_path)
+  for version in (edited, into_file):
+    refused = _undo(client, auth, pid, version)
+    assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["taken"]["docs/a.txt"] == "docs"
+  assert (tmp_path / "a.txt").read_text() == "b\n"
+  (root / "docs").unlink()
+  assert _undo(client, auth, pid, into_file).status_code == 200
+  assert (root / "docs" / "a.txt").read_text() == "b\n"
+
+
+def test_changes_that_waited_for_room_are_kept_once_there_is_some(client, auth, project, monkeypatch):
+  from app import project_versions
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  _record(pid, root)
+  room = -1
+  monkeypatch.setattr(project_versions, "room_to_copy", lambda size: size <= room)
+  (root / "a.txt").write_text("b\n")
+  _quiet(pid)
+  page = client.get(f"/api/projects/{pid}/history", headers=auth).json()
+  assert (page["paused"], len(page["versions"])) == (True, 1)
+  room = 100_000  # nothing else happens to the project
+  page = client.get(f"/api/projects/{pid}/history", headers=auth).json()
+  assert (page["paused"], page["versions"][0]["title"]) == (False, "Edited a.txt")

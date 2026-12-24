@@ -164,7 +164,7 @@ def _is_member(actor_key: str) -> bool:
   return actor_key.startswith("member:")
 
 
-def _may_still_write(project_id: str, actor_key: str) -> bool:
+def may_still_write(project_id: str, actor_key: str) -> bool:
   """Whether the changeset's author may edit the project now. The owner and
   her agents always may; a member only while they still may write, read
   fresh, since a role can change while their edits are on the way."""
@@ -585,12 +585,12 @@ def _would_lose(root: Path, path: str) -> bool:
 
 
 def in_the_way(root: Path, path: str) -> str | None:
-  """What stands where a file at ``path`` goes: a file in place of one of its
-  folders, or a folder at the path itself."""
+  """What stands where a file at ``path`` goes: a file or a link in place of
+  one of its folders, or a folder at the path itself."""
   folder, parts = root.resolve(), path.split("/")
   for depth, name in enumerate(parts[:-1], 1):
     folder = folder / name
-    if os.path.lexists(folder) and not folder.is_dir():
+    if folder.is_symlink() or (os.path.lexists(folder) and not folder.is_dir()):
       return "/".join(parts[:depth])
   return path if (folder / parts[-1]).is_dir() else None
 
@@ -650,7 +650,7 @@ async def apply_changeset(
   session checks each person's access as they type (``text_sessions``), so
   its checkpoints pass ``check_author=False``."""
   async with fs_locks.source_dir_lock(str(root)):
-    if check_author and not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+    if check_author and not await asyncio.to_thread(may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
