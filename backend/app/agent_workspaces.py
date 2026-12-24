@@ -75,8 +75,8 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from app import (
-  line_merge, member_agent_storage, project_autobuild, project_member_storage, project_scan, project_versions,
-  project_writes, settled, storage_io,
+  agent_folders, line_merge, member_agent_storage, project_autobuild, project_member_storage, project_scan,
+  project_versions, project_writes, settled, storage_io,
 )
 from app.config import get_settings
 
@@ -536,16 +536,6 @@ def _tree_bytes(folder: Path) -> int:
   return total
 
 
-def disk_bytes(folder: Path) -> int:
-  """What a folder takes on the volume (a sparse file only what it holds)."""
-  total = 0
-  for current, _dirs, files in os.walk(folder, followlinks=False):
-    for name in files:
-      with contextlib.suppress(OSError):
-        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_blocks * 512
-  return total
-
-
 def starting_bytes(ws: Workspace) -> int:
   """What a copy made now would start with on the volume: the project's files
   that publish, and the Git this one was given (``_clone``)."""
@@ -618,7 +608,9 @@ def _clone(ws: Workspace, folder: Path) -> None:
   """The copy's own Git in ``folder``, nothing checked out. A member's agent
   gets the current branch's commits since the member joined (at least the
   latest one, which holds the files as they stand): older commits and other
-  branches can hold what was taken out before anyone was invited."""
+  branches can hold what was taken out before anyone was invited. Git ends the
+  history at a merge that brings in an older commit, so commits made since then
+  but before such a merge are left out too."""
   if ws.joined_at is None:
     # A local clone copies the objects and writes a fresh config, so nothing a
     # confined project's own settings name (hooks, filters, the file-system
@@ -635,7 +627,7 @@ def _clone(ws: Workspace, folder: Path) -> None:
   if _git(*recent, since, str(source), str(folder), check=False):  # no commit since
     _git(*recent, "--depth=1", str(source), str(folder))
   shutil.rmtree(source, ignore_errors=True)
-  _write_meta_json(ws, "git.json", {"bytes": disk_bytes(folder)})
+  _write_meta_json(ws, "git.json", {"bytes": agent_folders.disk_bytes(folder)})
 
 
 def _match_index(ws: Workspace) -> None:
@@ -651,7 +643,7 @@ def _forget_older_history(ws: Workspace) -> None:
     _clone(ws, fresh)
   held = ws.folder / ".git"
   if held.is_dir() and not held.is_symlink():
-    shutil.rmtree(held)
+    agent_folders.remove(held)
   elif os.path.lexists(held):
     held.unlink()
   if fresh.exists():
@@ -926,7 +918,7 @@ def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
 
 
 def _reset(ws: Workspace) -> None:
-  shutil.rmtree(ws.folder.parent, ignore_errors=True)
+  agent_folders.remove(ws.folder.parent)
 
 
 # -- one step: publish, then take in ------------------------------------------------
@@ -1600,11 +1592,7 @@ def _set_aside(folder: Path) -> Path | None:
 
 
 def _remove(folders: list[Path]) -> int:
-  freed = 0
-  for folder in folders:
-    freed += _tree_bytes(folder)
-    shutil.rmtree(folder, ignore_errors=True)
-  return freed
+  return sum(map(agent_folders.try_remove, folders))
 
 
 async def reclaim_idle(idle_seconds: float, *, only: Collection[str] | None = None) -> int:

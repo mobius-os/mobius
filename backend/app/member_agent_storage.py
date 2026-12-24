@@ -14,8 +14,10 @@ Past a limit, idle copies that hold nothing unpublished go first. Then a
 command that keeps adding is stopped, while one that frees room runs on, so
 the agent can delete what it no longer needs; its notes say so after every
 tool call (``agent_workspaces.StepReport.over_room``). A chat that grows again
-before it is back within its room has its turn ended. A chat without a copy (a
-shared project on an app's source folder) is held to the same.
+before it is back within its room has its turn ended. A chat whose size cannot
+be told (``agent_folders.disk_bytes``) counts as past the limit and growing. A
+chat without a copy (a shared project on an app's source folder) is held to
+the same.
 """
 
 from __future__ import annotations
@@ -23,14 +25,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import shutil
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from pathlib import Path
 
-from app import project_member_storage
+from app import agent_folders, project_member_storage
 from app.config import agent_scratch_root, get_settings
 from app.resource_pressure import GIB, MIB
+from app.timeutil import SOFT_DELETE_TTL
 
 log = logging.getLogger(__name__)
 
@@ -44,8 +46,9 @@ GROWTH_TOLERANCE_BYTES = 1 * MIB
 
 # What each chat held when it was last measured, so one chat's check does not
 # walk every other. Forgotten when a run ends or its files go (``forget``); a
-# chat that is not here is measured, never taken as empty.
-_held: dict[str, int] = {}
+# chat that is not here is measured, never taken as empty. None: its size could
+# not be told.
+_held: dict[str, int | None] = {}
 
 
 def forget(chat_id: str) -> None:
@@ -56,16 +59,17 @@ def _room_home(chat_id: str) -> Path:
   return Path(get_settings().data_dir) / "chats" / chat_id
 
 
-def chat_bytes(chat_id: str) -> int:
+def chat_bytes(chat_id: str) -> int | None:
   """Everything one chat's agent can write to: its copy of the project, its
-  room's home and deliverables, and its temporary files."""
+  room's home and deliverables, and its temporary files. None when it cannot
+  be told (``agent_folders.disk_bytes``)."""
   from app import agent_workspaces
-  return sum(map(agent_workspaces.disk_bytes, (
+  return agent_folders.disk_bytes(
     agent_workspaces.workspaces_root() / chat_id, _room_home(chat_id), agent_scratch_root() / chat_id,
-  )))
+  )
 
 
-def _measure(chat_id: str) -> int:
+def _measure(chat_id: str) -> int | None:
   size = _held[chat_id] = chat_bytes(chat_id)
   return size
 
@@ -73,9 +77,10 @@ def _measure(chat_id: str) -> int:
 async def release(chat_id: str) -> None:
   """Delete what the agent of a chat nobody can use any more kept outside its
   copy (``agent_workspaces.discard``): its room's home and its temporary
-  files. The chat's own files and deliverables stay as long as the chat."""
+  files. The chat's own files and deliverables stay, and count, as long as the
+  chat can still be recovered (``chat_retention``)."""
   from app import agent_scratch
-  await asyncio.to_thread(shutil.rmtree, _room_home(chat_id) / "agent-rooms", ignore_errors=True)
+  await asyncio.to_thread(agent_folders.try_remove, _room_home(chat_id) / "agent-rooms")
   await agent_scratch.release_if_idle(chat_id)
   forget(chat_id)
 
@@ -104,9 +109,14 @@ def _stop_commands(chat_id: str) -> int:
   return stop_room_commands(marker) if marker else 0
 
 
+_DELIVERED_FILES = (
+  f"Files an agent delivered in a chat keep counting for {SOFT_DELETE_TTL.days} days after the chat is deleted."
+)
 TURN_ENDED_MESSAGE = (
-  "The agent was stopped because it kept adding files after there was no more room for them. Ask it to delete installed "
-  "packages, downloads or build output it no longer needs, or delete a chat of yours in this project you no longer need."
+  "The agent was stopped because it kept adding files after there was no more room for them. Ask it to delete "
+  "installed packages, downloads or build output it no longer needs, or delete a chat of yours in this project you no "
+  "longer need. "
+  + _DELIVERED_FILES
 )
 
 
@@ -133,16 +143,24 @@ class RoomKeeper:
     self.stop, self.end = stop, end
     self.over_room: str | None = None
     self.starting_bytes = 0
-    self.floor: int | None = None  # the least it held since it was last within its room
+    self.looked = False
+    self.floor: int | None = None  # the least it held since it was last within its room, once that could be told
     self.stopped = False  # its commands were stopped since then
     self.ending: asyncio.Task | None = None
     self.took = 0.0
 
-  async def _others_bytes(self, others: Collection[str], *, again: Collection[str] = ()) -> int:
+  async def _beyond(self, size: int | None, others: Collection[str], *, again: Collection[str] = ()) -> int | None:
+    """How far the member's chats together are past what they may hold (below
+    zero: within it); None when one's size cannot be told."""
+    sizes = [size]
     for chat_id in others:
-      if chat_id in again or chat_id not in _held:
-        await asyncio.to_thread(_measure, chat_id)
-    return sum(_held.get(chat_id, 0) for chat_id in others)
+      held = _held.get(chat_id)
+      if chat_id in again or held is None:
+        held = await asyncio.to_thread(_measure, chat_id)
+      sizes.append(held)
+    if None in sizes:
+      return None
+    return sum(sizes) - self.starting_bytes - MEMBER_AGENTS_MAX_BYTES
 
   async def look(self) -> None:
     from app import agent_workspaces
@@ -150,22 +168,27 @@ class RoomKeeper:
     size = await asyncio.to_thread(_measure, self.chat_id)
     self.took = time.monotonic() - began
     others = await asyncio.to_thread(_other_chats, self.chat_id, self.member_id)
-    first = self.floor is None
+    first, self.looked = not self.looked, True
     if first and self.copy is not None:
       self.starting_bytes = await asyncio.to_thread(agent_workspaces.starting_bytes, self.copy)
-    allowed = self.starting_bytes + MEMBER_AGENTS_MAX_BYTES
     # Idle chats' temporary files are swept without a run: each run looks at them anew.
-    beyond = size + await self._others_bytes(others, again=others if first else ()) - allowed
-    if beyond > 0 and others:
+    beyond = await self._beyond(size, others, again=others if first else ())
+    if others and (beyond is None or beyond > 0):
       await agent_workspaces.reclaim_idle(0, only=others)
-      beyond = size + await self._others_bytes(others) - allowed
+      beyond = await self._beyond(size, others)
     room = project_member_storage.room_above_reserve()
-    if beyond > 0:
+    if beyond is None:
+      self.over_room = (
+        "One of your chats in this project has a folder that cannot be listed, or folders nested very deep, so what "
+        "your chats hold cannot be counted and commands that add more are stopped. If it is in this chat, delete it "
+        "or run `chmod u+rwx` on it. If not, ask the person you work for to delete the chat it is in."
+      )
+    elif beyond > 0:
       self.over_room = (
         f"Your chats in this project hold {beyond // MIB + 1} MB more than the {MEMBER_AGENTS_MAX_BYTES // MIB} MB "
         "a collaborator's agents may add on this Möbius, so commands that add more are stopped. Delete what you "
         "no longer need (installed packages, downloads, build output) and carry on. If that is not enough, ask "
-        "the person you work for to delete chats of theirs they no longer need."
+        f"the person you work for to delete chats of theirs they no longer need. {_DELIVERED_FILES}"
       )
     elif room is not None and room < 0:
       self.over_room = (
@@ -176,12 +199,13 @@ class RoomKeeper:
       self.over_room = None
     if self.copy is not None:
       self.copy.over_room = self.over_room
-    if self.over_room is None or first:
+    if self.over_room is None:
       self.floor, self.stopped = size, False
       return
-    self.floor = min(self.floor, size)
-    if size - self.floor <= GROWTH_TOLERANCE_BYTES:
-      return
+    if size is not None:
+      self.floor = size if self.floor is None else min(self.floor, size)
+      if size - self.floor <= GROWTH_TOLERANCE_BYTES:
+        return
     self.floor = size
     count = await asyncio.to_thread(self.stop, self.chat_id)
     log.warning("member chat %s is over its room: stopped %d command(s)", self.chat_id, count)

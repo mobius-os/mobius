@@ -1853,6 +1853,39 @@ def test_a_members_copy_from_before_this_rule_loses_the_older_history_and_keeps_
   assert _git(again.folder, "log", "-1", "--format=%s") == "mine"
 
 
+def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(client, auth, db):
+  project, _mo = _project(client, auth)
+  _history_with_a_removed_password(_root(db, project))
+  ws = _member_ws(db, project, "mo-old-read-only")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project, "sharing_rule": 2}))
+  (ws.folder / ".git/kept").mkdir()
+  (ws.folder / ".git/kept/x").write_text("x")
+  os.chmod(ws.folder / ".git/kept", 0o555)
+  again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  assert not (again.folder / ".git/kept").exists()
+  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+
+
+def test_commits_before_a_merge_of_older_work_are_left_out_of_a_members_copy(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  _git(root, "checkout", "-qb", "older")
+  (root / "older.md").write_text("older\n")
+  _git(root, "add", "-A")
+  _git(root, "commit", "-qm", "older work", when="2026-02-02T00:00:00Z")
+  _git(root, "checkout", "-q", "main")
+  for day in ("2099-01-01", "2099-01-02"):
+    if day == "2099-01-02":
+      _git(root, "merge", "-q", "--no-ff", "-m", "merge", "older", when=f"{day}T00:00:00Z")
+    (root / "app.py").write_text(day)
+    _git(root, "commit", "-qam", day, when=f"{day}T01:00:00Z")
+  ws = _member_ws(db, project, "mo-merged")
+  # Fewer commits than were made since, never older ones.
+  assert _git(ws.folder, "log", "--format=%s").splitlines() == ["2099-01-02", "merge"]
+  assert not _holds_text(ws.folder, "hunter2") and (ws.folder / "older.md").exists()
+
+
 def test_a_members_copy_from_before_both_rules_still_keeps_its_private_files_private(client, auth, db):
   project, _mo = _project(client, auth)
   root = _root(db, project)
@@ -2023,6 +2056,72 @@ def test_a_chat_that_grows_again_after_a_stop_has_its_turn_ended(client, auth, d
   asyncio.run(run())
 
 
+def test_what_an_agent_writes_into_a_folder_it_cannot_list_counts_like_any_other(client, auth, db, monkeypatch):
+  from app import member_agent_storage, project_member_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+
+  async def fill(ws, keeper):
+    hidden = ws.folder / "node_modules"
+    await keeper.look()
+    for name in ("a", "b", "c"):
+      _fill(ws, name, 8)
+      os.chmod(hidden, 0o333)
+      await keeper.look()
+      await asyncio.sleep(0)
+
+  ws, ended = _member_ws(db, project, "mo-hides"), []
+  keeper, stopped = _keeper(ws, ended)
+  asyncio.run(fill(ws, keeper))
+  assert "more than the 4 MB" in ws.over_room
+  assert stopped == [ws.chat_id] * 3 and ended == [ws.chat_id]
+
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 1024 ** 3)
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda: -1)
+  low, ended = _member_ws(db, project, "mo-hides-low"), []
+  keeper, stopped = _keeper(low, ended)
+  asyncio.run(fill(low, keeper))
+  assert "low on disk space" in low.over_room and stopped == [low.chat_id] * 3 and ended == [low.chat_id]
+
+
+def test_a_chat_whose_size_cannot_be_told_is_stopped_then_ended_until_it_can(client, auth, db, monkeypatch):
+  from app import agent_folders
+  project, _mo = _project(client, auth)
+  ws, ended = _member_ws(db, project, "mo-uncounted"), []
+  keeper, stopped = _keeper(ws, ended)
+
+  async def run():
+    await keeper.look()
+    with monkeypatch.context() as patched:
+      patched.setattr(agent_folders, "disk_bytes", lambda *_folders: None)
+      await keeper.look()
+      assert "cannot be counted" in ws.over_room and stopped == [ws.chat_id] and ended == []
+    await keeper.look()  # made countable again: nothing is held against it
+    assert ws.over_room is None and len(stopped) == 1
+    monkeypatch.setattr(agent_folders, "disk_bytes", lambda *_folders: None)
+    for _ in range(2):
+      await keeper.look()
+      await asyncio.sleep(0)
+    assert len(stopped) == 3 and ended == [ws.chat_id]
+
+  asyncio.run(run())
+
+
+def test_another_chat_whose_size_cannot_be_told_stops_only_what_adds_more_here(client, auth, db, monkeypatch):
+  from app import agent_folders
+  project, _mo = _project(client, auth)
+  other, ws = _member_ws(db, project, "mo-other-uncounted"), _member_ws(db, project, "mo-counted")
+  counted = agent_folders.disk_bytes
+  monkeypatch.setattr(agent_folders, "disk_bytes",
+                      lambda *folders: None if other.folder.parent in folders else counted(*folders))
+  keeper, stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  assert "cannot be counted" in ws.over_room and stopped == []
+  _fill(ws, "deps", 3)
+  asyncio.run(keeper.look())
+  assert stopped == [ws.chat_id]
+
+
 def test_a_members_turn_ended_for_room_says_why_in_the_chat(monkeypatch):
   from types import SimpleNamespace
   from app import chat, chat_event_sink, member_agent_storage
@@ -2190,3 +2289,30 @@ def test_a_member_deleting_their_chat_deletes_its_copy(client, auth, db):
   assert not ws.folder.parent.exists()
   # So deleting a chat makes room: what its agent kept elsewhere goes too.
   assert not home.exists() and not scratch.exists()
+
+
+def test_deleting_a_chat_deletes_read_only_folders_too(client, auth, db):
+  project, mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-read-only")
+  home = _fill_home(ws.chat_id, 1)
+  scratch = agent_scratch.scratch_for_chat(ws.chat_id)
+  (scratch / "download").write_bytes(b"0" * 4096)
+  _fill(ws, "mod", 1)
+  for folder in (ws.folder / "node_modules", home, scratch):
+    os.chmod(folder, 0o555)  # as Go leaves its module cache
+  assert client.delete(f"/api/projects/{project}/guest-chats/{ws.chat_id}", headers=mo).status_code == 204
+  assert not home.exists() and not scratch.exists()
+  for root in (agent_workspaces.workspaces_root(), scratch.parent):
+    assert [entry.name for entry in root.iterdir() if ws.chat_id in entry.name] == []
+
+
+def test_a_purged_chat_leaves_no_read_only_folder_behind(client, auth, db):
+  from app import chat_retention
+  project, _mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-purged")
+  home = _fill_home(ws.chat_id, 1)
+  _fill(ws, "mod", 1)
+  for folder in (ws.folder / "node_modules", home):
+    os.chmod(folder, 0o555)
+  chat_retention._purge_chat_storage(ws.chat_id)
+  assert not ws.folder.parent.exists() and not home.parent.parent.exists()
