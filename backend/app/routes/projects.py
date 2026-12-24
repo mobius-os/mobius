@@ -18,6 +18,7 @@ import time
 import unicodedata
 import subprocess
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -3174,15 +3175,31 @@ def get_project_git_status(
 
 
 def _member_edits(db: Session, project: models.Project) -> list[project_git.MemberEdit]:
-  """What members, and the agents in their own chats, changed (the change log)."""
-  change, member = models.ProjectChange, models.ProjectMember
-  rows = db.query(member.display_name, change.path, change.prior_path, change.created_at).join(
-    change, change.actor_key == "member:" + member.id,
-  ).filter(change.project_id == project.id, member.project_id == project.id)
-  return [
-    project_git.MemberEdit(str(name), tuple(path for path in (path, prior) if path), at)
-    for name, path, prior, at in rows
-  ]
+  """What members, and the agents in their own chats, changed (the change log),
+  wherever their files were moved since."""
+  members = {f"member:{id}": str(name) for id, name in db.query(
+    models.ProjectMember.id, models.ProjectMember.display_name,
+  ).filter(models.ProjectMember.project_id == project.id)}
+  if not members:
+    return []
+  edits: list[project_git.MemberEdit] = []
+  moves: deque[tuple[str, str]] = deque()  # those made after the change at hand, in order
+  for change in db.query(models.ProjectChange).filter(
+    models.ProjectChange.project_id == project.id, models.ProjectChange.path.isnot(None),
+    # An empty folder is nothing a commit holds; what others put in it is theirs.
+    models.ProjectChange.kind != "folder_created",
+  ).order_by(models.ProjectChange.id.desc()):
+    path = change.path
+    if change.kind != "path_deleted":
+      for old, new in moves:
+        if path == old or path.startswith(f"{old}/"):
+          path = new + path[len(old):]
+    if change.kind == "path_moved" and change.prior_path:
+      moves.appendleft((change.prior_path, change.path))
+    paths = tuple(name for name in (path, change.prior_path) if name)
+    edits.extend(project_git.MemberEdit(members[key], paths, change.created_at)
+                 for key in {change.actor_key, *(change.author_keys or ())} & members.keys())
+  return edits
 
 
 @router.post(

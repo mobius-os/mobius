@@ -231,7 +231,8 @@ def _ensure_commit_identity(root: Path) -> None:
 
 @dataclass(frozen=True)
 class MemberEdit:
-  """A change to ``paths`` a project member saved at ``at`` (naive UTC)."""
+  """A change a project member saved at ``at`` (naive UTC). ``paths``: what a
+  commit that carries it changes, under the names files have now."""
   name: str
   paths: tuple[str, ...]
   at: datetime
@@ -242,19 +243,47 @@ def _commit_staged(root: Path, message: str, member_edits: Sequence[MemberEdit])
   who: list[str] = []
   if _confined() and (account := github_auth.commit_identity()):
     # A room sees neither the owner's global settings nor a trustworthy
-    # identity in the repository's own.
-    who = ["-c", f"user.name={account[0]}", "-c", f"user.email={account[1]}"]
-  trailers = [f"--trailer=Edited-by: {name}" for name in _staged_editors(root, member_edits)]
-  _run_git_write(root, *who, "commit", "-m", message, *trailers)
+    # identity in the repository's own. Git takes a person's name from
+    # ``author`` and ``committer`` before ``user``, wherever each is set.
+    who = [arg for person in ("user", "author", "committer")
+           for arg in ("-c", f"{person}.name={account[0]}", "-c", f"{person}.email={account[1]}")]
+  _run_git_write(root, *who, "commit", "-m", _naming(message, _staged_editors(root, member_edits)))
+
+
+_TRAILER_RE = re.compile(r"[A-Za-z0-9-]+: \S")
+
+
+def _naming(message: str, editors: Sequence[str]) -> str:
+  """``message`` with an ``Edited-by`` trailer for each editor. Written here:
+  Git's own ``--trailer`` obeys ``trailer.*`` settings in the repository,
+  which can drop these lines or add others."""
+  if not editors:
+    return message
+  message = message.rstrip()
+  _, gap, last = message.rpartition("\n\n")
+  # Trailers count only in the last paragraph, so these join any already there.
+  joins = gap and all(_TRAILER_RE.match(line) for line in last.splitlines())
+  return message + ("\n" if joins else "\n\n") + "\n".join(f"Edited-by: {name}" for name in editors)
+
+
+def _last_commit_at(root: Path) -> datetime:
+  """When the last commit was made (naive UTC), or the start of time."""
+  code, output, _ = _run_git(root, "log", "-1", "--format=%ct", limit=1024)
+  if code != 0:
+    return datetime.min
+  try:
+    return datetime.fromtimestamp(int(output), UTC).replace(tzinfo=None)
+  except (OverflowError, OSError, ValueError):
+    # Git takes dates no calendar here holds. That far off, every edit is older.
+    return datetime.max
 
 
 def _staged_editors(root: Path, member_edits: Sequence[MemberEdit]) -> list[str]:
   """Who edited a staged file since the last commit."""
   if not member_edits:
     return []
-  code, output, _ = _run_git(root, "log", "-1", "--format=%ct", limit=1024)
   # Commit times are whole seconds; an edit saved within that second counts.
-  since = datetime.fromtimestamp(int(output), UTC).replace(tzinfo=None) if code == 0 else datetime.min
+  since = _last_commit_at(root)
   code, output, _ = _run_git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
   if code != 0:
     raise GitProjectError("Git could not inspect the staged changes.")
@@ -739,7 +768,8 @@ def _shallow_commits(path: Path) -> list[str]:
   is never followed as a link and only commit ids are taken from it."""
   try:
     with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as source:
-      text = source.read(1024 * 1024).decode("ascii", "replace")
+      # A pipe nothing was written to yet reads as None.
+      text = (source.read(1024 * 1024) or b"").decode("ascii", "replace")
   except OSError:
     return []
   return re.findall(r"^[0-9a-f]{40}$", text, re.MULTILINE)

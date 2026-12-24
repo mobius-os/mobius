@@ -110,11 +110,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
-  # The content also holds a project member's edits while the changeset is
-  # credited to someone else (a co-editing checkpoint credits whoever typed
-  # most): the app source it lands in waits for the owner's review all the
-  # same (``app_source_review``).
-  with_member_edits: bool = False
+  # Everyone whose edits the content holds, where the changeset is credited to
+  # one person alone (a co-editing checkpoint credits whoever typed most). A
+  # commit names the members among them (``project_git.MemberEdit``), and the
+  # app source it lands in waits for the owner's review (``app_source_review``).
+  author_keys: tuple[str, ...] = ()
 
 
 class MoveBlocked(Exception):
@@ -257,7 +257,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True, replaces=current,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-          with_member_edits=change.with_member_edits,
+          author_keys=change.author_keys,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -304,7 +304,7 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
+      executable=executable, clash=clash, moves_from=moving, author_keys=change.author_keys,
     ))
     plans.append((change, result, landed))
   reused = _reused_path(writes)

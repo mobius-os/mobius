@@ -24,6 +24,7 @@ from app import (
 from app.agent_roles import AgentKey, AgentRole, Room
 from app.platform_tools import DELETION_TOOL_NAMES
 from app.project_agent_access import PACKAGES, SHARED_ROLE, ProjectRoom
+from app.timeutil import now_naive_utc
 
 FENCE = Path(agent_roles.FENCE_SCRIPT)
 
@@ -1168,3 +1169,55 @@ def test_a_shared_projects_commit_is_the_owners_and_names_the_members_it_carries
 
   save(auth, "b.txt")
   assert committed("commit", auth, message="Add b")[1].strip() == "Add b"
+
+  # Renamed before its first commit: the text is still Sam's. A folder Mia only
+  # made says nothing about the owner's file in it.
+  save(sam, "draft.txt")
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mia,
+                      json={"from_path": "draft.txt", "to_path": "plan.txt"})
+  assert moved.status_code == 200, moved.text
+  _, message = committed("commit", auth, message="Add the plan")
+  assert message.strip() == "Add the plan\n\nEdited-by: Mia\nEdited-by: Sam Reviewed-by: Nobody"
+  made = client.post(f"/api/projects/{project_id}/folder", headers=mia, json={"path": "docs"})
+  assert made.status_code in (200, 201), made.text
+  save(auth, "docs/o.txt")
+  assert committed("commit", auth, message="Add docs")[1].strip() == "Add docs"
+
+
+@_needs_rooms
+def test_settings_in_a_shared_repository_change_neither_who_commits_nor_who_is_named(tmp_path, monkeypatch):
+  from app import github_auth
+  monkeypatch.setattr(github_auth, "read_state", lambda: {"login": "octo", "user_id": 7, "token": "t"})
+  repo = tmp_path / "p"
+  repo.mkdir()
+  with project_git.untrusted_settings(True):
+    (repo / "a.txt").write_text("first")
+    project_git.initialize_project(repo)
+    for key, value in {
+      **{f"{person}.{what}": "Mallory m@x" for person in ("user", "author", "committer") for what in ("name", "email")},
+      "trailer.x.key": "Reviewed-by", "trailer.x.command": "echo Boss", "trailer.edited-by.ifmissing": "doNothing",
+    }.items():
+      subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    (repo / "a.txt").write_text("second")
+    project_git.commit_project(repo, "Second\n\nFixes: 12", member_edits=[
+      project_git.MemberEdit("Mia", ("a.txt",), now_naive_utc()),
+    ])
+  people, message = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"],
+                                   capture_output=True, text=True, check=True).stdout.split("\n", 1)
+  owner = "octo <7+octo@users.noreply.github.com>"
+  assert people == f"{owner}, {owner}"
+  assert message.strip() == "Second\n\nFixes: 12\nEdited-by: Mia"
+
+
+@pytest.mark.parametrize("date", ["@253402300800 +0000", "@99999999999999 +0000"])
+def test_a_last_commit_dated_past_every_calendar_does_not_stop_the_next(tmp_path, date):
+  repo = tmp_path / "p"
+  repo.mkdir()
+  (repo / "a.txt").write_text("first")
+  project_git.initialize_project(repo)
+  subprocess.run(["git", "-C", str(repo), "commit", "-q", "--amend", "--no-edit"], check=True,
+                 env={**os.environ, "GIT_COMMITTER_DATE": date})
+  (repo / "a.txt").write_text("second")
+  project_git.commit_project(repo, "Second", member_edits=[project_git.MemberEdit("Mia", ("a.txt",), now_naive_utc())])
+  assert subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%s"],
+                        capture_output=True, text=True, check=True).stdout.strip() == "Second"

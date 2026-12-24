@@ -8561,6 +8561,19 @@ def _add_project_invite_kind(eng) -> None:
       conn.execute(text("ALTER TABLE project_invites ADD COLUMN kind VARCHAR(16)"))
 
 
+def _add_project_change_authors(eng) -> None:
+  """A change typed together names everyone whose edits it holds. One recorded
+  before stays credited to its actor alone (NULL)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in inspector.get_table_names():
+    return
+  if "author_keys" not in {c["name"] for c in inspector.get_columns("project_changes")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN author_keys JSON"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8730,6 +8743,7 @@ _SCHEMA_MIGRATIONS = (
   ("0141_credits_stable_installations", _record_credits_stable_installations),
   ("0142_retire_standing_pull_grants", _retire_standing_pull_grants),
   ("0142_project_invite_kind", _add_project_invite_kind),
+  ("0143_project_change_authors", _add_project_change_authors),
 )
 
 
