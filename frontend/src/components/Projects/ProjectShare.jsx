@@ -28,6 +28,10 @@ function routeProjectId() {
   }
 }
 
+function secretInAddress() {
+  return window.location.hash.replace(/^#/, '')
+}
+
 // A member's own Möbius opens their accepted project as
 // `/shared/project/<id>#access=<token>`. Keep that pass at once so it
 // leaves the address bar and history; this tab works with it whether or not
@@ -113,12 +117,14 @@ function releaseSplash() {
 }
 
 // What a link opens, asked before anything is: `{ name }`, the member it is
-// a new link for ('' for someone new), or `{ problem }` when it opens nothing.
-// No answer in time leaves the ordinary form, which asks again on joining.
+// a new link for ('' for someone new), or `{ problem }` when it opens nothing:
+// it was used or ran out (410), or its project was deleted (404). No answer in
+// time leaves the ordinary form, which asks again on joining.
 async function inviteOpens(secret) {
   if (!secret) return { name: '' }
   try {
     const response = await api.projects.checkInvite(secret)
+    if (response.status === 404) return { problem: 'The project it was for has been deleted.' }
     if (response.status === 410) return { problem: (await response.json())?.detail || 'Ask the project owner for a new one.' }
     return { name: response.ok ? (await response.json())?.member_name || '' : '' }
   } catch {
@@ -152,6 +158,8 @@ export function UnsavedTextToCopy({ drafts, onDone }) {
 export default function ProjectShare() {
   // Read once: the page rewrites its own address as it opens a project.
   const [initialProjectId] = useState(routeProjectId)
+  // The invitation this page is about, from the address.
+  const [secret, setSecret] = useState(() => (initialProjectId ? '' : secretInAddress()))
   const [phase, setPhase] = useState('boot')
   const [projectId, setProjectId] = useState(initialProjectId)
   const [projectSeed, setProjectSeed] = useState(null)
@@ -177,7 +185,6 @@ export default function ProjectShare() {
       } else {
         // The invitation works once: opened again in the browser that
         // used it, it returns to its project.
-        const secret = window.location.hash.replace(/^#/, '')
         id = secret ? projectForInvite(await inviteDigest(secret)) : ''
         if (cancelled) return
         if (!id) {
@@ -202,7 +209,23 @@ export default function ProjectShare() {
     void open()
     releaseSplash()
     return () => { cancelled = true }
-  }, [initialProjectId])
+  }, [initialProjectId, secret])
+
+  // Another link opened in this tab changes only the end of the address, so
+  // the browser doesn't load the page again: the page starts over with that
+  // one, unless it is just joining with the one it has.
+  useEffect(() => {
+    if ((phase !== 'invite' && phase !== 'unusable') || joining) return undefined
+    function follow() {
+      const opened = secretInAddress()
+      if (opened === secret) return
+      setPhase('boot')
+      setSecret(opened)
+    }
+    follow() // opened while the page was busy
+    window.addEventListener('hashchange', follow)
+    return () => window.removeEventListener('hashchange', follow)
+  }, [phase, joining, secret])
 
   useEffect(() => {
     if (phase !== 'workspace') return undefined
@@ -267,7 +290,6 @@ export default function ProjectShare() {
   async function join(event) {
     event.preventDefault()
     const name = displayName.trim()
-    const secret = window.location.hash.replace(/^#/, '')
     if ((!name && !returningAs) || !secret || joining) return
     setJoining(true); setError('')
     try {
@@ -336,7 +358,7 @@ export default function ProjectShare() {
         </form> : <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
           <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />
-          <button type="submit" disabled={joining || !displayName.trim() || !window.location.hash}>{joining ? 'Joining…' : 'Join project'}</button>
+          <button type="submit" disabled={joining || !displayName.trim() || !secret}>{joining ? 'Joining…' : 'Join project'}</button>
         </form>}
         {error && <div className="project-share__error" role="alert">{error}</div>}
       </section>

@@ -546,6 +546,16 @@ test('a link that opens nothing says so before asking for a name; no answer leav
   } finally {
     used.close()
   }
+  const deleted = openSharePage({
+    path: '/project-invite', hash: '#a-deleted-projects-invitation-0123456789',
+    session: { check: async () => ({ ok: false, status: 404, json: async () => ({ detail: 'Project not found.' }) }) },
+  })
+  try {
+    await settle(() => deleted.all().some(element => element.props.children === 'The project it was for has been deleted.'))
+    assert.equal(deleted.all().some(element => element.type === 'form'), false)
+  } finally {
+    deleted.close()
+  }
   const offline = openSharePage({
     path: '/project-invite', hash: '#an-unanswered-invitation-0123456789',
     session: { check: async () => { throw new Error('offline') } },
@@ -554,6 +564,92 @@ test('a link that opens nothing says so before asking for a name; no answer leav
     await settle(() => offline.all().some(element => element.type === 'input'))
   } finally {
     offline.close()
+  }
+})
+
+test('a Möbius that never answers about a link still lets its page open, with the form', async () => {
+  const { api } = await vite.ssrLoadModule('/src/api/client.js')
+  const saved = { fetch: globalThis.fetch, timeout: AbortSignal.timeout }
+  const limits = []
+  let expire
+  AbortSignal.timeout = ms => {
+    const control = new AbortController()
+    limits.push(ms)
+    expire = () => control.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+    return control.signal
+  }
+  globalThis.fetch = (_url, options) => new Promise((_resolve, reject) => {
+    options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  })
+  const page = openSharePage({
+    path: '/project-invite', hash: '#an-unanswered-invitation-0123456789',
+    session: { check: secret => api.projects.checkInvite(secret) },
+  })
+  try {
+    await settle(() => limits.length)
+    assert.deepEqual(limits, [10_000])
+    assert.equal(page.all().some(element => element.type === 'input'), false)
+    expire()
+    await settle(() => page.all().some(element => element.type === 'input'))
+  } finally {
+    page.close()
+    globalThis.fetch = saved.fetch
+    AbortSignal.timeout = saved.timeout
+  }
+})
+
+test('another link opened in the same tab is the one the page is about', async () => {
+  const used = 'a-used-invitation-0123456789'
+  const kims = 'kims-new-link-0123456789abcdef'
+  const slow = 'a-slow-invitation-0123456789'
+  const sent = []
+  let answerSlow, answerJoin
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${used}`,
+    session: {
+      check: async invite => {
+        if (invite === used) return { ok: false, status: 410, json: async () => ({ detail: 'It was used.' }) }
+        if (invite === slow) return new Promise(resolve => { answerSlow = () => resolve(ok({ member_name: 'Someone else' })) })
+        return ok({ member_name: 'Kim' })
+      },
+      redeem: payload => {
+        sent.push(payload)
+        return new Promise(resolve => { answerJoin = () => resolve(ok({ access_token: 'kims-pass', project: { id: 'project-9' } })) })
+      },
+    },
+  })
+  const says = text => page.all().some(element => element.props.children === text)
+  // As a browser does for an address that differs only after the #.
+  const openLink = secret => { window.location.hash = `#${secret}`; page.listeners.get('hashchange')?.() }
+  try {
+    await settle(() => says('This link doesn’t work any more'))
+    openLink(kims)
+    await settle(() => says('Welcome back, Kim'))
+
+    // From a welcome too; opened while the page is still asking, the last one counts.
+    openLink(slow)
+    await settle(() => answerSlow)
+    assert.equal(says('Welcome back, Kim'), false)
+    openLink(used)
+    answerSlow()
+    await settle(() => says('This link doesn’t work any more'))
+    assert.ok(says('It was used.'))
+
+    // While joining, the page stays with the link it is joining by.
+    openLink(kims)
+    await settle(() => says('Welcome back, Kim'))
+    const joining = page.all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    openLink(used)
+    await flush()
+    assert.ok(says('Welcome back, Kim'))
+    answerJoin()
+    await joining
+    await flush()
+    assert.deepEqual(sent, [{ invite: kims }])
+    assert.ok(page.workspace())
+    assert.equal(page.listeners.has('hashchange'), false)
+  } finally {
+    page.close()
   }
 })
 

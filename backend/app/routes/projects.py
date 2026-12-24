@@ -770,7 +770,7 @@ def _project_collaboration_view(
       "id": invite.id,
       "invitee_name": invite.invitee_name,
       # Whose new link it is, for someone already in the project.
-      "member_id": invite.accepted_member_id,
+      "member_id": invite.accepted_member_id if invite.kind == "link" else None,
       "role": invite.role,
       "created_at": invite.created_at,
       "expires_at": invite.expires_at,
@@ -2191,6 +2191,7 @@ def _revoke_member_links(db: Session, member_id: str) -> None:
   """Staged in the caller's transaction: the member's unused links stop working."""
   db.query(models.ProjectInvite).filter(
     models.ProjectInvite.accepted_member_id == member_id,
+    models.ProjectInvite.kind == "link",
     models.ProjectInvite.consumed_at.is_(None),
     models.ProjectInvite.revoked_at.is_(None),
   ).update({models.ProjectInvite.revoked_at: now_naive_utc()}, synchronize_session=False)

@@ -107,8 +107,8 @@ function MemberRow({ member, account, onRemove = null, onNewLink = null, newLink
       {newLink.join_url && <LinkToCopy key={newLink.id} url={newLink.join_url} label={`New link for ${member.display_name}`} />}
       <p className="share-note">
         <span>{newLink.join_url
-          ? `Send this only to ${member.display_name}: it opens the project as them, with their name and private chats. It works once and expires in 7 days.`
-          : `The new link you made for ${member.display_name} hasn’t been used yet.`}</span>
+          ? `Send this only to ${member.display_name}: it opens the project as them, with their name and private chats. It works once, expires in 7 days, and stops working if you make another.`
+          : `The new link you made for ${member.display_name} hasn’t been used yet. Making another one stops it from working.`}</span>
         <button type="button" className="share-icon-button" aria-label={`Cancel the new link for ${member.display_name}`} title="Cancel link" disabled={busy} onClick={onCancelLink}><X size={15} /></button>
       </p>
     </div>}

@@ -94,7 +94,7 @@ test('People offers a new link only to someone who joined by link, and shows the
   assert.deepEqual(people().match(/Make a new link for [^"]+/g), ['Make a new link for Sam'])
   assert.doesNotMatch(people(), /hasn’t been used yet/)
   const waiting = people([{ id: 'i2', invitee_name: 'Sam', member_id: 'm1', role: 'maintainer' }])
-  assert.match(waiting, /The new link you made for Sam hasn’t been used yet\.[^]*aria-label="Cancel the new link for Sam"/)
+  assert.match(waiting, /The new link you made for Sam hasn’t been used yet\. Making another one stops it from working\.[^]*aria-label="Cancel the new link for Sam"/)
   assert.doesNotMatch(waiting, /Not joined yet/) // Sam is in the project already
 })
 

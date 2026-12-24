@@ -1482,9 +1482,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
     // What a link opens, without spending it: { member_name } when it is a
-    // new link for someone already in the project.
+    // new link for someone already in the project. The page shows nothing
+    // until it hears, so an unanswered one gives up, as a renewal does below.
     checkInvite: (invite) => apiFetch('/projects/invites/check', {
-      method: 'POST', body: JSON.stringify({ invite }),
+      method: 'POST', body: JSON.stringify({ invite }), signal: AbortSignal.timeout(10_000),
     }),
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
