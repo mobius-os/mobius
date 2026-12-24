@@ -172,6 +172,32 @@ def test_every_agent_level_offers_the_helper_tools(monkeypatch):
   assert set(platform_tools.HELPER_TOOL_NAMES) <= set(control._available_tool_names())
 
 
+def test_a_shared_host_lists_no_provider_enum_but_checks_each_turns_list(monkeypatch, tmp_path):
+  """The host lists its tools once, without any turn's values; each call is
+  still checked against the calling helper's own provider list."""
+  monkeypatch.delenv("MOBIUS_HELPER_PROVIDERS", raising=False)
+  env_file = tmp_path / "turn.env"
+  env_file.write_text("export CHAT_ID=helper-chat\nexport MOBIUS_HELPER_PROVIDERS=claude,codex\n")
+  control = _control(monkeypatch, CHAT_ID="host-chat", MOBIUS_HELPER_HOST="host-digest")
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  assert "enum" not in listed[control.SPAWN_AGENT_TOOL]["inputSchema"]["properties"]["provider"]
+  ran = []
+  monkeypatch.setitem(control._TOOL_HANDLERS, control.SPAWN_AGENT_TOOL,
+                      lambda args: ran.append(args) or {})
+
+  def spawn(provider):
+    return control._call_tool({"name": control.SPAWN_AGENT_TOOL, "arguments": {
+      "name": "review", "task": "Check it.", "provider": provider,
+      control.CALLER_ENV_ARGUMENT: str(env_file),
+    }})
+
+  refused = spawn("acme")
+  assert refused["isError"] and "invalid_args" in refused["content"][0]["text"]
+  assert ran == []
+  spawn("codex")
+  assert [args["provider"] for args in ran] == ["codex"]
+
+
 def test_caller_identity_is_honoured_only_inside_a_helper_host(monkeypatch, tmp_path):
   env_file = tmp_path / "turn.env"
   env_file.write_text("export CHAT_ID=helper-chat\nexport AGENT_TOKEN=helper-token\n")

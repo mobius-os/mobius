@@ -6731,6 +6731,19 @@ def _read_turn_context(
     )
 
 
+def helper_providers_env(data_dir: str, *, confined: bool) -> str:
+  """The providers spawn_agent offers this run (``MOBIUS_HELPER_PROVIDERS``).
+
+  An app's confined agent may start helpers only on the room providers
+  (``routes/delegations.py``); a confined project room is offered no helpers.
+  """
+  from app.agent_roles import ROOM_PROVIDERS
+  return ",".join(
+    pid for pid in selectable_provider_ids(data_dir)
+    if not confined or pid in ROOM_PROVIDERS
+  )
+
+
 def _coordination_tools_enabled(room_role) -> bool:
   """Whether this turn's agent is offered the peer tools.
 
@@ -7326,7 +7339,9 @@ async def _run_chat_impl_with_db(
   base_env[RUN_MARKER_ENV] = run_marker(run_token)
   # Helpers default to the delegating agent's own provider (spawn_agent).
   base_env["MOBIUS_AGENT_PROVIDER"] = provider_id or DEFAULT_PROVIDER
-  base_env["MOBIUS_HELPER_PROVIDERS"] = ",".join(selectable_provider_ids(get_settings().data_dir))
+  base_env["MOBIUS_HELPER_PROVIDERS"] = helper_providers_env(
+    get_settings().data_dir, confined=room_role is not None,
+  )
   if run_policy is None:
     base_env["MOBIUS_RUN_TOKEN"] = run_token
   else:

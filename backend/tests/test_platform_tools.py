@@ -563,6 +563,16 @@ def test_selectable_provider_ids_follow_the_owner_switch(tmp_path):
   ]
 
 
+def test_a_confined_app_agent_is_offered_only_the_room_providers(monkeypatch, tmp_path):
+  """routes/delegations.py refuses an app agent's helper on any other provider."""
+  from app import chat, providers
+  from app.agent_roles import ROOM_PROVIDERS
+  monkeypatch.setitem(providers.PROVIDERS, "app-7", object())
+  assert "app-7" in chat.helper_providers_env(str(tmp_path), confined=False).split(",")
+  confined = chat.helper_providers_env(str(tmp_path), confined=True).split(",")
+  assert confined == [pid for pid in providers.PROVIDERS if pid in ROOM_PROVIDERS]
+
+
 def test_platform_control_tools_are_marked_always_loaded(monkeypatch):
   """Claude Code defers MCP tools behind a search round trip by default, so the
   control tools every owner turn is told to use carry the always-load meta."""
