@@ -35,6 +35,7 @@ from app import (
   chat_search,
   drawer_pins,
   models,
+  project_agent_access,
   project_guest_chats,
   providers,
   questions,
@@ -1119,6 +1120,9 @@ def _chat_detail_response(
     # project files activates only for a chat that belongs to a live project.
     "project": _project_ref_for_chat(db, chat),
     "branch_origin": _branch_origin_ref(db, chat),
+    # How many of the first messages a shared project's agent never got
+    # (0: all known); the transcript marks where they end.
+    "agent_unseen_count": project_agent_access.unseen_messages(db, chat, coordinates),
     # Retry the existing delegated attempt, never an independent owner turn;
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),

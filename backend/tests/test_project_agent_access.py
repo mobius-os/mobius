@@ -296,6 +296,67 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   assert "install packages" in call["skill_text"] and "cannot install" not in call["skill_text"]
 
 
+def _talked(db, project_id, *rows, branch_origin=None):
+  """A project chat holding ``(role, ts)`` rows."""
+  chat = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Project chat", project_id=project_id,
+    messages=[{"id": f"{role}-{ts}", "role": role, "content": "Hi.", "ts": ts} for role, ts in rows],
+  )
+  chat.branch_origin = branch_origin
+  db.add(chat)
+  db.commit()
+  return chat
+
+
+def test_a_chat_marks_which_messages_a_shared_projects_agent_never_got(client, auth, db):
+  now = int(time.time() * 1000)
+  before, after = now - 60_000, now + 60_000
+  project = _project(client, auth)
+
+  def unseen(chat):
+    detail = client.get(f"/api/chats/{chat.id}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    return detail.json()["agent_unseen_count"]
+
+  old = _talked(db, project["id"], ("user", before), ("assistant", before + 1))
+  assert unseen(old) == 0
+  member = _share(client, auth, project["id"])
+  assert unseen(old) == 2
+  went_on = _talked(
+    db, project["id"], ("user", before), ("assistant", before + 1),
+    ("user", after), ("assistant", after + 1),
+  )
+  assert unseen(went_on) == 2
+  # The reply that sharing stopped is saved after it.
+  stopped = _talked(db, project["id"], ("user", before), ("assistant", after), ("user", after + 1))
+  assert unseen(stopped) == 2
+  assert unseen(_talked(db, project["id"], ("user", after), ("assistant", after + 1))) == 0
+  # A branch in a room starts without what it copied, whenever that was said.
+  branch = _talked(
+    db, project["id"], ("user", after), ("assistant", after + 1),
+    branch_origin={"chat_id": went_on.id, "title": "x", "through_count": 2},
+  )
+  assert unseen(branch) == 2
+  # Trusted again, its agents get the whole conversation back.
+  _unshare(client, auth, project["id"], member)
+  assert unseen(old) == 2
+  _trust(client, auth, project["id"])
+  assert unseen(old) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_shared_chats_agent_is_told_of_the_messages_it_never_got(client, auth, db, monkeypatch):
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  told = "you were not given them"
+  # _run_turn's own message carries an ancient time, so it counts as earlier.
+  call = await _run_turn(_bare_chat(db, project["id"]).id, monkeypatch)
+  assert told in call["skill_text"] and "<resumed_context>" not in call["user_message"]
+  private = _project(client, auth, name="Private")
+  call = await _run_turn(_bare_chat(db, private["id"]).id, monkeypatch)
+  assert told not in call["skill_text"]
+
+
 @pytest.mark.asyncio
 async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
   client, auth, db, monkeypatch,

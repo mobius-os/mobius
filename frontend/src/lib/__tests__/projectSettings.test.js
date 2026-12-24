@@ -81,6 +81,15 @@ test('People lists everyone with access: the owner, and members with no role to 
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
 })
 
+test('People says what sharing does to agents before anyone joins, and not after', () => {
+  const people = confined => render(page({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
+    role: 'owner', confined, invites: [],
+    members: [{ id: 'owner', display_name: 'Owner', role: 'owner', online: true, you: true }],
+  }]])
+  assert.match(people(false), /no longer see earlier messages/)
+  assert.doesNotMatch(people(true), /no longer see earlier messages/)
+})
+
 test('a sent invite confirms delivery, but an unconfirmed one warns and points at Pending instead', () => {
   const confirmed = render(React.createElement(InviteResult, { sentInvite: { handle: 'sam', delivery: 'delivered' } }))
   assert.match(confirmed, /share-note--ok[^]*Invitation sent to @sam/)

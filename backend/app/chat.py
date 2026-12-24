@@ -7505,10 +7505,13 @@ async def _run_chat_impl_with_db(
     if app_room is not None and room_project is not None:
       # Derived every turn too; it carries the project's own context.
       from app import project_agent_access
+      from app.chat_transcript import materialized_metadata
       system_prompt = project_agent_access.system_prompt(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
         member=room_member.display_name if room_member is not None else None,
+        unseen=project_agent_access.unseen_messages(
+          db, chat_row, materialized_metadata(chat_row)) > 0,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
