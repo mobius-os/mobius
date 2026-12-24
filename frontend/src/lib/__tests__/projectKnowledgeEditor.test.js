@@ -4,6 +4,7 @@
    reads the knowledge without being offered edits it can never save. */
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -178,6 +179,80 @@ test('text saved without an answer is not added again once it is edited', async 
   assert.equal(await saveAfterLostAnswer({
     base: '', sent: page, edited: page.replace('One', 'First'), meanwhile: text => text.replace('Three', 'THREE'),
   }), 'First\nTwo\nTHREE')
+})
+
+// Random typing, other people's edits, lost answers and saves that run into
+// each other, against a server that keeps revisions as the real one does.
+test('random sessions double no text, and replace no unseen line without the server being able to tell', async () => {
+  const { mergeText } = await vite.ssrLoadModule('/src/lib/textMerge.js')
+  let seed = 1
+  const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647 }
+  const pick = list => list[Math.floor(random() * list.length)]
+  const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
+  for (let run = 0; run < 150; run += 1) {
+    let next = 0
+    const change = (text, who) => {
+      const lines = text.split('\n')
+      const line = `${who}${next += 1}.`
+      const at = Math.floor(random() * lines.length)
+      lines.splice(random() < 0.5 ? at : pick([at, lines.length]), random() < 0.5 ? 1 : 0, line)
+      return lines.join('\n')
+    }
+    const log = []
+    const versions = new Map()
+    const seen = new Set()
+    const problems = []
+    let content
+    const become = (text, by) => {
+      content = text
+      versions.set(revisionOf(text), text)
+      log.push({ path: PATH, kind: 'file_edited', txn_id: by })
+    }
+    become('L1.\nL2.\nL3.', null)
+    const file = () => ({ content, revision: revisionOf(content) })
+    const othersEdit = () => { if (random() < 0.5) become(change(content, 'theirs'), null) }
+    const lost = () => ({ error: new TypeError('Failed to fetch') })
+    globalThis.__knowledge.read = async () => { const now = file(); othersEdit(); return { status: 200, body: now } }
+    globalThis.__knowledge.changes = async (projectId, after) => ({ status: 200, body: { cursor: log.length, truncated: false, changes: after == null ? [] : log.slice(after) } })
+    globalThis.__knowledge.keep = async (projectId, revision, text) => { versions.set(revision, text); return new Response(null, { status: 204 }) }
+    globalThis.__knowledge.write = async (projectId, path, text, expected, { openedRevision, saveId } = {}) => {
+      if (random() < 0.2) return lost()
+      if (!log.some(row => row.txn_id === saveId)) {
+        if (expected !== file().revision) return conflict()
+        if (openedRevision && !versions.has(openedRevision)) return { error: Object.assign(new Error('Unavailable'), { status: 409, detail: { code: 'opened_revision_unavailable' } }) }
+        const gone = content.split('\n').filter(line => line.startsWith('theirs') && !seen.has(line) && !text.includes(line))
+        // The server finds a clash from the version the save says it was typed on.
+        const told = openedRevision !== expected && mergeText(versions.get(openedRevision), text, content).clashes.length > 0
+        if (gone.length && !told) problems.push(`replaced unseen ${gone}`)
+        become(text, saveId)
+      }
+      return random() < 0.3 ? lost() : { status: 200, body: { ok: true, ...file() } }
+    }
+    client.setQueryData(fileKey(PATH), file())
+    const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions' }))
+    const find = predicate => elementsOf(view.result.current).find(predicate)
+    const textarea = () => find(element => element.type === 'textarea')
+    const look = () => { for (const line of textarea().props.value.split('\n')) seen.add(line) }
+    try {
+      for (let step = 0; step < 6; step += 1) {
+        look()
+        textarea().props.onChange({ target: { value: change(textarea().props.value, 'mine') } })
+        othersEdit()
+        find(element => element.props.className === 'knowledge__primary').props.onClick()
+        // Now and then typing goes on while the save is on its way.
+        if (random() < 0.4) {
+          await new Promise(resolve => setTimeout(resolve, 0))
+          look()
+          textarea().props.onChange({ target: { value: change(textarea().props.value, 'mine') } })
+        }
+        do await settle(); while (find(element => element.props.className === 'knowledge__primary').props.children === 'Saving…')
+        const lines = content.split('\n')
+        const doubled = lines.filter((line, index) => lines.indexOf(line) !== index)
+        if (doubled.length) problems.push(`doubled ${doubled}`)
+        assert.deepEqual(problems, [], `run ${run}, step ${step}: ${JSON.stringify(content)}`)
+      }
+    } finally { view.unmount() }
+  }
 })
 
 test('when nothing can tell whether a save landed, nothing is written again', async () => {

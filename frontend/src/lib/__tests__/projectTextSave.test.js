@@ -252,6 +252,34 @@ async function loseSave(server, opened, text, lands) {
   return Object.assign(next => saveTypedText(server.source, { ...from, text: next }), { saves })
 }
 
+for (const arrives of [true, false]) {
+  test(`typing over an edit combined into a save without an answer names what was typed on (${arrives ? 'it landed' : 'it did not land'})`, async () => {
+    const server = fakeServer('a.txt', 'one\ntwo\n')
+    const saves = openSaves()
+    let lose = false
+    const source = { ...server.source, async writeFile(...args) {
+      if (!lose) return server.source.writeFile(...args)
+      if (arrives) await server.source.writeFile(...args)
+      throw new TypeError('Failed to fetch')
+    }, async readFile(path) {
+      lose = true // the save after this read, which combines both, is the one lost
+      return server.source.readFile(path)
+    } }
+    const save = text => saveTypedText(source, {
+      path: 'a.txt', text, base: 'one\ntwo\n', baseRevision: revisionOf('one\ntwo\n'),
+      typedFrom: { revision: revisionOf('one\ntwo\n'), text: 'one\ntwo\n' }, since: 0, saves,
+    })
+    edit(server, 'one\nTHEIRS\n')
+    await assert.rejects(save('ONE\ntwo\n'), TypeError)
+    assert.equal(server.files['a.txt'], arrives ? 'ONE\nTHEIRS\n' : 'one\nTHEIRS\n')
+    // The editor still shows its own text; the person goes on from there.
+    Object.assign(source, server.source)
+    await save('ONE\nmine\n')
+    assert.equal(server.files['a.txt'], 'ONE\nmine\n')
+    assert.deepEqual(server.clashes, ['a.txt'], 'the person whose line it was is told')
+  })
+}
+
 test('a save that landed without an answer never replaces a newer edit of its lines', async () => {
   const server = fakeServer('a.txt', 'one\n')
   const again = await loseSave(server, 'one\n', 'mine\n', true)

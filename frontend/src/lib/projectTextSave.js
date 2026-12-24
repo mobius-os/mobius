@@ -289,8 +289,10 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       stillLast()
       const combined = takeInNewerText(source, { text, base: typed }, landed.saved)
       if (!combined) throw needsChoice({ content: landed.saved, revision: landed.revision })
+      // On a clash, what the person was looking at: `typed`. The text that
+      // landed can hold others' edits this editor never showed.
       opened = combined.clashed
-        ? { revision: await textRevision(landed.save.text), text: landed.save.text }
+        ? { revision: await textRevision(typed), text: typed }
         : { revision: landed.revision, text: landed.saved }
       mine = combined.text
       from = landed.saved
@@ -301,9 +303,16 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       continue
     }
     if (again) {
-      // It never landed: go on from where it stood.
-      mine = mergeText(save.typed, text, save.text).text;
+      // It never landed: go on from where it stood, which can hold others'
+      // edits this editor never showed.
+      const combined = takeInNewerText(source, { text, base: save.typed }, save.text)
+      if (!combined) throw needsChoice(await readText(source, path).finally(stillLast))
+      mine = combined.text;
       ({ from, expected, opened } = save)
+      if (combined.clashed) {
+        opened = { revision: await textRevision(save.typed), text: save.typed }
+        handedOver = false
+      }
       again = null
     }
     const latest = await readText(source, path).finally(stillLast)
