@@ -493,6 +493,33 @@ def test_a_message_typed_after_the_owners_not_now_still_allows_the_chat(client, 
   assert platform_edit_mode.chat_may_change_mobius(db, chat_id)
 
 
+def test_a_later_not_now_withdraws_what_an_earlier_message_allowed(client, auth, db):
+  _off()
+  chat_id = _new_chat(client, auth, "Sidebar")
+  helper = _new_chat(client, auth, "Helper")
+  _helper_of(db, chat_id, helper)
+  agent = _typed_chat(db, chat_id, "typed-run")
+  cite = {"chat_id": chat_id, "cid": "asked"}
+  allowed = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                        reason=REASON, owner_message=cite)
+  assert allowed.status_code == 200, allowed.text
+  assert platform_edit_mode.chat_may_change_mobius(db, helper)
+
+  _declined(db, chat_id)
+
+  db.expire_all()
+  assert not platform_edit_mode.chat_may_change_mobius(db, chat_id)
+  assert not platform_edit_mode.chat_may_change_mobius(db, helper)
+  assert platform_edit_mode.turn_context(chat_id) == platform_edit_mode.TURN_CONTEXT
+  target = _platform("frontend", "src", "Sidebar.jsx")
+  assert platform_edit_mode.platform_write_refusal(chat_id, target) == platform_edit_mode.WRITE_REFUSAL
+  # Citing the same message again is not a retry any more: Not now is newer.
+  again = inputs.edit(client, chat_id, agent, op="add", key="owner-asked-again", kind="edit_mode",
+                      reason=REASON, owner_message=cite)
+  assert again.status_code == 422, again.text
+  assert "Not now" in again.text
+
+
 def test_a_retried_owner_message_call_returns_the_record_it_made(client, auth, db):
   _off()
   chat_id = _new_chat(client, auth, "Sidebar")

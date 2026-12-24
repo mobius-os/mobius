@@ -151,23 +151,18 @@ def chat_may_change_mobius(db: Session, chat_id: str) -> bool:
 
   Yes for the chat an update bound to merge its changes, and for a chat
   whose owner asked for a Möbius change in their own message there (an
-  ``edit_mode`` request settled by that message). A helper follows the chat
-  that started it.
+  ``edit_mode`` request settled by that message) and has not picked Not now
+  there since. A helper follows the chat that started it.
   """
   return _lineage_may_change(db, _chat_lineage(db, chat_id))
 
 
 def _lineage_may_change(db: Session, lineage: list[str]) -> bool:
-  from app import models, owner_input_requests as requests
+  from app import owner_input_requests as requests
 
-  if _is_update_resolver(lineage):
-    return True
-  rows = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.chat_id.in_(lineage),
-    models.OwnerInputRequest.status == "answered",
-    models.OwnerInputRequest.answered_by == requests.OWNER_MESSAGE_ANSWER,
-  ).all()
-  return any(requests.request_kind(row) == requests.EDIT_MODE for row in rows)
+  return _is_update_resolver(lineage) or any(
+    requests.owner_message_allows_edit_mode(db, chat_id) for chat_id in lineage
+  )
 
 
 def _how_chat_asks(chat_id: str) -> str | None:

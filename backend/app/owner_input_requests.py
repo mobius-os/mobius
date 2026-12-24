@@ -788,10 +788,14 @@ def record_edit_mode_by_owner_message(
   """
   require_valid_key(key)
   normalized = normalize_spec(spec)
+  if not _typed_after_last_decline(db, chat_id, cited):
+    raise RequestError(
+      "the owner chose Not now after that message, so it no longer allows "
+      "changing Möbius; only a newer message of theirs can"
+    )
   earlier = _edit_mode_by_message(db, chat_id, cited)
   if earlier is not None:
     return earlier
-  _require_typed_after_last_decline(db, chat_id, cited)
   answer = {"text": OWNER_MESSAGE_EDIT_MODE, "owner_message": cited}
   row = next((row for row in open_requests(db, chat_id) if request_kind(row) == EDIT_MODE), None)
   if row is not None:
@@ -830,17 +834,22 @@ def _edit_mode_by_message(db: Session, chat_id: str, cited: dict[str, Any]) -> m
   ), None)
 
 
-def _require_typed_after_last_decline(db: Session, chat_id: str, cited: dict[str, Any]) -> None:
+def owner_message_allows_edit_mode(db: Session, chat_id: str) -> bool:
+  """Whether a message the owner typed in this chat allows changing Möbius
+  here. Their latest answer counts, so a later Not now withdraws it."""
+  return any(
+    _typed_after_last_decline(db, chat_id, row.answer_json["owner_message"])
+    for row in _settled_edit_mode_rows(db, chat_id, OWNER_MESSAGE_ANSWER)
+  )
+
+
+def _typed_after_last_decline(db: Session, chat_id: str, cited: dict[str, Any]) -> bool:
   declined = [
     row.answered_at for row in _settled_edit_mode_rows(db, chat_id, OWNER_ANSWER)
     if (row.answer_json or {}).get("selected") == [EDIT_MODE_NOT_NOW] and row.answered_at
   ]
   typed_at = datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
-  if declined and typed_at <= max(declined):
-    raise RequestError(
-      "the owner chose Not now after that message, so it no longer allows "
-      "changing Möbius; only a newer message of theirs can"
-    )
+  return not declined or typed_at > max(declined)
 
 
 def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
