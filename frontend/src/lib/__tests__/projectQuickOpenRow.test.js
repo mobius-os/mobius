@@ -13,7 +13,7 @@ async function finder(width, run) {
   const page = await context.newPage()
   try {
     await page.goto(`${shell.origin}/shell/`)
-    await page.getByRole('textbox').fill('needle')
+    await page.getByRole('combobox').fill('needle')
     page.setDefaultTimeout(5000) // the first load compiles the page; what follows is quick
     const answer = async reply => {
       await page.waitForFunction(() => window.answer)
@@ -49,11 +49,27 @@ for (const width of [360, 390, 1200]) {
   }))
 }
 
+test('the space before the match stays before it', { skip }, () => finder(390, async (page, answer) => {
+  await answer({ names: [], lines: ['a needle', `${'before '.repeat(20)}needle`].map((text, line) => ({ path, name, line: line + 1, text })), next: null })
+  await page.locator('mark').first().waitFor()
+  const gaps = await page.locator('mark').evaluateAll(marks => marks.map(mark => {
+    const text = mark.previousElementSibling.querySelector('bdi').firstChild
+    const range = document.createRange()
+    range.setStart(text, text.length - 1)
+    range.setEnd(text, text.length)
+    const space = range.getBoundingClientRect()
+    return space.width > 1 && Math.abs(space.right - mark.getBoundingClientRect().left) < 1
+  }))
+  assert.deepEqual(gaps, [true, true])
+}))
+
 const focused = page => page.evaluate(() => document.activeElement.textContent || document.activeElement.tagName)
 test('the keyboard stays on the button while more is on its way, and goes to the first new row at the end', { skip }, () => finder(1200, async (page, answer) => {
   const more = page.getByRole('button', { name: 'Show more results' })
+  const inFiles = page.getByRole('heading', { name: 'In files' })
   await answer({ names: [], lines: hits(0, 100), next: 'two' })
   await more.focus()
+  assert.equal(await inFiles.textContent(), 'In files 100+', 'more matches are waiting')
   await page.keyboard.press('Enter')
   await page.waitForFunction(() => window.answer)
   assert.equal(await focused(page), 'Show more results')
@@ -65,6 +81,7 @@ test('the keyboard stays on the button while more is on its way, and goes to the
   await page.keyboard.press('Enter')
   await answer({ names: [], lines: hits(200, 230), next: null })
   await more.waitFor({ state: 'detached' })
+  assert.equal(await inFiles.textContent(), 'In files 230')
   assert.match(await focused(page), /needle 200/)
   await page.keyboard.press('Enter')
   await page.getByText('Opened a.md:201').waitFor()
@@ -82,7 +99,7 @@ test('the keyboard stays on Try again through a failure, and is not taken from w
   assert.equal(await focused(page), 'Try again')
   await page.keyboard.press('Enter')
   await page.waitForFunction(() => window.answer)
-  await page.getByRole('textbox').focus()
+  await page.getByRole('combobox').focus()
   await answer({ names: [], lines: hits(0, 3), next: null })
   await retry.waitFor({ state: 'detached' })
   assert.equal(await focused(page), 'INPUT')
@@ -96,7 +113,7 @@ test('with nothing new found, the keyboard goes to the last row, or to the searc
   await answer({ names: [], lines: [], next: null })
   await more.waitFor({ state: 'detached' })
   assert.match(await focused(page), /needle 99/)
-  await page.getByRole('textbox').fill('other')
+  await page.getByRole('combobox').fill('other')
   await answer('Couldn’t reach it.')
   const retry = page.getByRole('button', { name: 'Try again' })
   await retry.focus()

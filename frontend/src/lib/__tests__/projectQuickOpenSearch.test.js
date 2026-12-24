@@ -15,11 +15,11 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { HOOK_SHIM, QUERY_SHIM, elementsOf, flush, shimHooksFor, withRefs } from './componentHooksHarness.mjs'
 
 const hooks = shimHooksFor({
+  // The finder's own hooks and the search window's list cursor, which it uses.
   '/components/Projects/ProjectSearch.jsx?hooks': {
-    // The finder portals into its window host, which resolves to the page body
-    // (PaneHost.jsx); here that is the fake body the test installs below.
-    '../ui/PaneHost.jsx': 'export const useOverlayHost = () => ({ host: globalThis.document && globalThis.document.body })',
+    '../GlobalSearch/SearchWindow.jsx': "export { default, SearchRow, useSearchCursor } from '/src/components/GlobalSearch/SearchWindow.jsx?hooks'",
   },
+  '/components/GlobalSearch/SearchWindow.jsx?hooks': {},
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { ProjectQuickOpen } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx?hooks')
@@ -48,7 +48,6 @@ beforeEach(() => {
     setTimeout: fn => { timers.push(fn); return timers.length },
     clearTimeout: id => { timers[id - 1] = null },
   }
-  // The finder renders into a portal on the page's body (an element node).
   globalThis.document = { body: { nodeType: 1 } }
 })
 afterEach(() => {
@@ -111,14 +110,16 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
   setShimQueryClient(client)
   const opened = []
   let closed = 0
-  // The portal's own content is what the finder shows.
+  // The search window, with the finder's rows inside it.
   const view = renderHook(() => withRefs(
-    ProjectQuickOpen({ source, onOpen: (...args) => opened.push(args), onClose: () => { closed += 1 } }).children,
+    ProjectQuickOpen({ source, onOpen: (...args) => opened.push(args), onClose: () => { closed += 1 } }),
     () => ({ focus() {} }),
   ))
   const elements = () => elementsOf(view.result.current)
-  const input = () => elements().find(element => element.type === 'input')
-  const more = () => elements().find(element => element.props.className === 'project-quick-open__more')
+  // The search window around the rows; its field's handlers are its props.
+  const field = () => view.result.current.props
+  const named = (label, element) => element.type?.name === 'Button' && element.props.children === label
+  const more = () => elements().find(element => element.type?.name === 'Button' && element.props.block)
   return {
     client,
     source,
@@ -126,7 +127,7 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
     asked,
     cursors,
     read,
-    hints: () => elements().filter(element => element.props.className === 'project-quick-open__hint').map(element => element.props.children),
+    hints: () => elements().filter(element => element.type === 'p' && /^global-search__status/.test(element.props.className) || element.type === 'h3' && element.props.children === 'No matches').map(element => element.props.children),
     get closed() { return closed },
     answerSearch: async () => {
       for (let turn = 0; turn < 10; turn += 1) {
@@ -134,9 +135,10 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
         await flush()
       }
     },
-    type: value => input().props.onChange({ target: { value } }),
-    enter: () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }),
-    rows: () => elements().filter(element => element.props.role === 'option').map(element => element.props.title + (element.props.className.includes('hit') ? ' (text)' : '')),
+    type: value => field().onQuery(value),
+    enter: () => field().input.onKeyDown({ key: 'Enter', preventDefault() {} }),
+    // A row's key is its file, and its line for a match inside the file.
+    rows: () => elements().filter(element => 'selected' in element.props).map(element => element.key.replace(/:\d+$/, ' (text)')),
     searching: () => elements().some(element => element.props.role === 'status' && element.props.children === 'Searching inside files…'),
     more,
     showMore: async () => {
@@ -144,8 +146,8 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
       for (let turn = 0; turn < 10; turn += 1) await flush()
     },
     texts: role => elements().filter(element => element.props.role === role).map(element => [element.props.children].flat(3).filter(child => typeof child === 'string').join('')),
-    button: label => elements().find(element => element.type === 'button' && element.props.children === label),
-    buttons: label => elements().filter(element => element.type === 'button' && element.props.children === label).length,
+    button: label => elements().find(element => named(label, element)),
+    buttons: label => elements().filter(element => named(label, element)).length,
     alert: () => elements().find(element => element.props.role === 'alert')?.props.children,
   }
 }

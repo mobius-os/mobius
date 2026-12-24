@@ -4,11 +4,11 @@
    "Show more results" asks for the next, so no match is ever out of reach.
    A project on an older Möbius says it has no such search; its text files are
    then read from here, within bounds (lib/projectTextScan.js). */
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { notifyManager, useQuery, useQueryClient } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
-import { useOverlayHost } from '../ui/PaneHost.jsx'
+import SearchWindow, { SearchRow, useSearchCursor } from '../GlobalSearch/SearchWindow.jsx'
+import Button from '../ui/Button.jsx'
 import { entryIcon } from './ProjectFileTree.jsx'
 import { scanProjectText } from '../../lib/projectTextScan.js'
 import './ProjectSearch.css'
@@ -83,13 +83,13 @@ function Highlighted({ text, needle }) {
 // text around the match is cut, never the match while it fits.
 function HitText({ text, needle }) {
   const at = text.search(new RegExp(escapeRegExp(needle), 'i'))
-  if (at < 0) return <code><span className="project-quick-open__after">{text}</span></code>
+  if (at < 0) return text
   const end = at + needle.length
   return (
-    <code>
-      {at > 0 && <span className="project-quick-open__before"><bdi>{text.slice(0, at)}</bdi></span>}
+    <code className="project-search__hit">
+      {at > 0 && <span className="project-search__before"><bdi>{text.slice(0, at)}</bdi></span>}
       <mark>{text.slice(at, end)}</mark>
-      <span className="project-quick-open__after"><Highlighted text={text.slice(end)} needle={needle} /></span>
+      <span><Highlighted text={text.slice(end)} needle={needle} /></span>
     </code>
   )
 }
@@ -197,14 +197,10 @@ export function quickOpenRows(files, needle, found) {
   ]
 }
 
-// The finder (Ctrl+P): type part of a file name or some text; arrows move,
-// Enter opens the file as one of the project's tabs.
-export function ProjectQuickOpen({ source, onOpen, onClose }) {
-  // Window-scoped by design (PaneHost.jsx): the finder is a full-viewport
-  // modal like the project's other windows; its host resolves to the body.
-  const windowHost = useOverlayHost('window').host
+// The finder (Ctrl+P), in Möbius's own search window: type part of a file name
+// or some text; arrows move, Enter opens the file as one of the project's tabs.
+export function ProjectQuickOpen({ source, projectName, onOpen, onClose }) {
   const [query, setQuery] = useState('')
-  const [cursor, setCursor] = useState(0)
   const index = useProjectFileIndex(source, true)
   const partial = index.isError || !!index.data?.truncated
   const openedFiles = useOpenedFolderFiles(source, partial)
@@ -214,8 +210,7 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
     return partial ? [...listed, ...openedFiles.filter(entry => !paths.has(entry.path))] : listed
   }, [index.data, partial, openedFiles])
   const search = useProjectSearch(source, query, index)
-  const inputRef = useRef(null)
-  const listRef = useRef(null)
+  const windowRef = useRef(null)
   const needle = query.trim()
   // Only results found for what is typed now: Enter never opens a line found
   // for an earlier query while the search for this one is still running.
@@ -230,8 +225,14 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const listMatters = !allNames && !searching
   const listCut = listMatters && !index.isError && !!index.data?.truncated && (searchedHere || !!current?.error)
   const noneSoFar = needle && matches.length === 0 ? 'No matches so far. ' : ''
-  const firstLine = matches.findIndex(row => row.line != null)
+  const lineCount = matches.filter(row => row.line != null).length
   const open = row => { onOpen(row.path, true, row.line); onClose() }
+  const { active, setCursor, onKeyDown, rowRef } = useSearchCursor({ count: matches.length, resetKey: query, onPick: position => open(matches[position]) })
+  // Names first, then lines of text, each its own list as in Möbius search.
+  const groups = [
+    { id: 'names', label: 'Files', rows: matches.slice(0, matches.length - lineCount), from: 0 },
+    { id: 'lines', label: 'In files', rows: matches.slice(matches.length - lineCount), from: matches.length - lineCount },
+  ].filter(group => group.rows.length)
   // The button that asks for more stays while the rows it asked for are on
   // their way, so the keyboard stays on it.
   const canAsk = !!current && (current.busy ? !!current.asked : !!current.next || (!!current.error && needle.length <= MAX_QUERY))
@@ -255,65 +256,81 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   useLayoutEffect(() => {
     if (!lostFocus.current) return
     lostFocus.current = false
-    const rows = listRef.current?.querySelectorAll('[role="option"]') || []
+    const rows = windowRef.current?.querySelectorAll('[role="option"]') || []
     const brought = matches.findIndex(row => !rowsBefore.current.has(row.key))
-    ;(rows[brought] || rows[rows.length - 1] || inputRef.current)?.focus()
+    ;(rows[brought] || rows[rows.length - 1] || windowRef.current?.querySelector('input'))?.focus()
   })
-  useEffect(() => { inputRef.current?.focus() }, [])
-  useEffect(() => { setCursor(0) }, [query])
-  return createPortal(
-    <div className="project-quick-open" role="presentation" onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
-      <div className="project-quick-open__box" role="dialog" aria-label="Search this project">
-        <input
-          ref={inputRef}
-          value={query}
-          placeholder="Search file names and text"
-          aria-label="Search file names and text"
-          onChange={event => setQuery(event.target.value)}
-          onKeyDown={event => {
-            if (event.key === 'Escape') { event.preventDefault(); onClose() }
-            else if (event.key === 'ArrowDown') { event.preventDefault(); setCursor(current => Math.min(current + 1, Math.max(0, matches.length - 1))) }
-            else if (event.key === 'ArrowUp') { event.preventDefault(); setCursor(current => Math.max(current - 1, 0)) }
-            else if (event.key === 'Enter' && matches[cursor]) { event.preventDefault(); open(matches[cursor]) }
-          }}
-        />
-        <div ref={listRef} className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
-          {index.isLoading && !needle ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && found && !found.next && !found.error && !(listMatters && partial) ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
-            <Fragment key={row.key}>
-              {position === firstLine && <p className="project-quick-open__heading">In files</p>}
-              <button type="button" role="option" aria-selected={position === cursor} className={`${position === cursor ? 'is-active' : ''}${row.line != null ? ' project-quick-open__hit' : ''}`} onMouseEnter={() => setCursor(position)} onClick={() => open(row)} title={row.path}>
-                <span aria-hidden="true">{entryIcon(row.entry, 14)}</span>
-                {row.line != null
-                  ? <><span>{row.entry.name}</span><HitText text={row.text} needle={needle} /><small>{folderOf(row.path) ? `${folderOf(row.path)} · ` : ''}{row.line}</small></>
-                  : <><span>{row.entry.name}</span><small>{folderOf(row.path)}</small></>}
-              </button>
-            </Fragment>
-          ))}
-          {searching && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
-          {current?.error && <p className="project-quick-open__hint" role="alert">{current.error}</p>}
-          {listMatters && index.isError && (
-            <div className="project-quick-open__hint" role="alert">
-              {index.data
-                ? `${noneSoFar}Couldn’t update the list of files, so newer ones may be missing here.`
-                : `Couldn’t list the whole project. Only files in the folders you have opened are ${needle ? 'searched by name' : 'shown'}.`}
-              {asks !== 'retry' && <>{' '}<button type="button" disabled={index.isFetching} onClick={() => void index.refetch()}>{index.isFetching ? 'Trying…' : 'Try again'}</button></>}
+  return (
+    <SearchWindow
+      id="project-search"
+      title="Search files"
+      subtitle={projectName ? `File names and text in ${projectName}` : 'File names and text in this project'}
+      query={query}
+      onQuery={setQuery}
+      input={{
+        placeholder: 'Search file names and text',
+        'aria-label': 'Search file names and text',
+        role: 'combobox',
+        'aria-autocomplete': 'list',
+        'aria-controls': groups.map(group => `project-search-${group.id}-results`).join(' ') || undefined,
+        'aria-expanded': matches.length > 0,
+        'aria-activedescendant': active === -1 ? undefined : `project-search-row-${active}`,
+        onKeyDown,
+      }}
+      dialogRef={windowRef}
+      onClose={onClose}
+    >
+      <div className="global-search__groups">
+        {index.isLoading && !needle && <p className="global-search__status" role="status">Loading files…</p>}
+        {matches.length === 0 && found && !found.next && !found.error && !(listMatters && partial) && <div className="global-search__empty global-search__empty--results"><h3>No matches</h3></div>}
+        {groups.map(group => (
+          <section key={group.id} className="global-search__group" aria-labelledby={`project-search-${group.id}`}>
+            <div className="global-search__group-heading"><h3 id={`project-search-${group.id}`}>{group.label}{needle && <> <span>{group.rows.length}{found?.next && group === groups.at(-1) ? '+' : ''}</span></>}</h3></div>
+            <div id={`project-search-${group.id}-results`} className="global-search__results" role="listbox" aria-labelledby={`project-search-${group.id}`}>
+              {group.rows.map((row, offset) => {
+                const position = group.from + offset
+                return (
+                  <SearchRow
+                    key={row.key}
+                    id={`project-search-row-${position}`}
+                    ref={position === active ? rowRef : null}
+                    icon={entryIcon(row.entry, 16)}
+                    title={row.entry.name}
+                    detail={row.line != null ? <HitText text={row.text} needle={needle} /> : folderOf(row.path) || null}
+                    meta={row.line != null ? <span className="global-search__result-time project-search__place">{folderOf(row.path) ? `${folderOf(row.path)} · ` : ''}{row.line}</span> : null}
+                    tooltip={row.path}
+                    selected={position === active}
+                    onPointerMove={() => setCursor(position)}
+                    onClick={() => open(row)}
+                  />
+                )
+              })}
             </div>
-          )}
-          {listCut && (
-            <p className="project-quick-open__hint" role="status">
-              {noneSoFar}This project has more files than one search covers. Open the file’s folder in Files, then search again.
-            </p>
-          )}
-          {found?.limited && <p className="project-quick-open__hint">This project’s Möbius can’t search all its text yet, so some matches may be missing.</p>}
-          {canAsk && (
-            // Not `disabled` while busy: that would drop the focus.
-            <button ref={keepMore} type="button" className="project-quick-open__more" aria-disabled={current.busy || undefined} onClick={askForMore}>
-              {asks === 'retry' ? 'Try again' : 'Show more results'}
-            </button>
-          )}
-        </div>
+          </section>
+        ))}
+        {searching && <p className="global-search__status" role="status">Searching inside files…</p>}
+        {current?.error && <p className="global-search__status global-search__status--error" role="alert">{current.error}</p>}
+        {listMatters && index.isError && (
+          <div className="global-search__status" role="alert">
+            {index.data
+              ? `${noneSoFar}Couldn’t update the list of files, so newer ones may be missing here.`
+              : `Couldn’t list the whole project. Only files in the folders you have opened are ${needle ? 'searched by name' : 'shown'}.`}
+            {asks !== 'retry' && <>{' '}<Button size="sm" variant="outline" disabled={index.isFetching} onClick={() => void index.refetch()}>{index.isFetching ? 'Trying…' : 'Try again'}</Button></>}
+          </div>
+        )}
+        {listCut && (
+          <p className="global-search__status" role="status">
+            {noneSoFar}This project has more files than one search covers. Open the file’s folder in Files, then search again.
+          </p>
+        )}
+        {found?.limited && <p className="global-search__status">This project’s Möbius can’t search all its text yet, so some matches may be missing.</p>}
+        {canAsk && (
+          // Not `disabled` while busy: that would drop the focus.
+          <Button ref={keepMore} variant="outline" size="lg" block aria-disabled={current.busy || undefined} onClick={askForMore}>
+            {asks === 'retry' ? 'Try again' : 'Show more results'}
+          </Button>
+        )}
       </div>
-    </div>,
-    windowHost,
+    </SearchWindow>
   )
 }
