@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import functools
 import json
 import logging
 import mmap
@@ -26,7 +27,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-# Below this a file is not worth an open and a syscall per pass.
+# Below this a file is not worth an open and a syscall.
 WORTH_ADVISING_BYTES = 64 * 1024
 
 
@@ -278,13 +279,22 @@ def reclaim_file_cache(
 def reclaim_frontend_tool_cache(frontend_dir: str | Path) -> None:
   """Release what a build read, leaving out files too small to matter.
 
-  ``node_modules`` is tens of thousands of small files. Advising each one took
-  the server about two seconds of interpreter time after every rebuild, to
-  release the 8 MB or so of them that a build leaves cached.
+  ``node_modules`` is tens of thousands of small files. Walking and advising
+  them all took the server about two seconds of interpreter time after every
+  rebuild, so the few hundred worth advising are listed once per install.
   """
-  reclaim_file_cache(
-    files_at_least(frontend_tool_paths(frontend_dir), WORTH_ADVISING_BYTES)
-  )
+  roots = frontend_tool_paths(frontend_dir)
+  try:
+    installed_at = roots[0].stat().st_mtime_ns
+  except OSError:
+    return
+  reclaim_file_cache(_large_tool_files(roots, installed_at))
+
+
+@functools.lru_cache(maxsize=1)
+def _large_tool_files(roots: tuple[Path, ...], installed_at: int) -> tuple[Path, ...]:
+  """``installed_at`` only keys the cache: installing packages changes it."""
+  return tuple(files_at_least(roots, WORTH_ADVISING_BYTES))
 
 
 def frontend_tool_paths(frontend_dir: str | Path) -> tuple[Path, ...]:
