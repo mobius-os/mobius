@@ -285,15 +285,17 @@ def reclaim_frontend_tool_cache(frontend_dir: str | Path) -> None:
   """
   roots = frontend_tool_paths(frontend_dir)
   try:
-    installed_at = roots[0].stat().st_mtime_ns
+    installed_at = (roots[0] / ".package-lock.json").stat().st_mtime_ns
   except OSError:
-    return
+    installed_at = None
   reclaim_file_cache(_large_tool_files(roots, installed_at))
 
 
 @functools.lru_cache(maxsize=1)
-def _large_tool_files(roots: tuple[Path, ...], installed_at: int) -> tuple[Path, ...]:
-  """``installed_at`` only keys the cache: installing packages changes it."""
+def _large_tool_files(
+  roots: tuple[Path, ...], installed_at: int | None,
+) -> tuple[Path, ...]:
+  """``installed_at`` only keys the cache: npm rewrites that file on every install."""
   return tuple(files_at_least(roots, WORTH_ADVISING_BYTES))
 
 

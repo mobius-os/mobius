@@ -308,6 +308,6 @@ def test_frontend_tool_cleanup_lists_the_large_files_once_per_install(
   assert len(walks) == 1
 
   (baked / "added.js").write_bytes(large)
-  os.utime(baked, ns=(1, 1))
+  (baked / ".package-lock.json").write_text("{}")
   file_cache.reclaim_frontend_tool_cache(frontend)
   assert advised[-1] == {baked / "bundle.js", baked / "added.js", node}
