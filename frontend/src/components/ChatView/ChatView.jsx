@@ -6195,19 +6195,21 @@ export default function ChatView({
 
   const newChatStatusMessage = !provisionalNewChat
     ? null
-    : newChatSession.submitted
-      ? (newChatSession.failure === 'offline'
-          ? 'Queued — your message will send when Möbius reconnects.'
-          : (newChatSession.failure
-              ? 'Queued — waiting to start this chat.'
-              : 'Queued — starting this chat…'))
-      : (newChatSession.failure === 'offline'
-          ? 'You’re offline — your draft is safe.'
-          : (newChatSession.failure === 'queue'
-              ? 'Couldn’t queue this message — your draft is safe.'
-              : (newChatSession.failure
-                  ? 'Couldn’t start a new chat — your draft is safe.'
-                  : null)))
+    : newChatSession.failure === 'refused'
+      ? `${newChatSession.submitted ? 'Queued — your' : 'Your'} chosen model wasn’t accepted. Pick another, or Retry to use your default.`
+      : newChatSession.submitted
+        ? (newChatSession.failure === 'offline'
+            ? 'Queued — your message will send when Möbius reconnects.'
+            : (newChatSession.failure
+                ? 'Queued — waiting to start this chat.'
+                : 'Queued — starting this chat…'))
+        : (newChatSession.failure === 'offline'
+            ? 'You’re offline — your draft is safe.'
+            : (newChatSession.failure === 'queue'
+                ? 'Couldn’t queue this message — your draft is safe.'
+                : (newChatSession.failure
+                    ? 'Couldn’t start a new chat — your draft is safe.'
+                    : null)))
 
   // Collect the question keys currently live in streamItems so MsgContent
   // can suppress any persisted question block that is already rendered by
