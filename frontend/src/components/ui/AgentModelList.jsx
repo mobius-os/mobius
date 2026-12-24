@@ -6,14 +6,15 @@
  *
  * One flat list mixing every provider, most recently used first (catalog order
  * breaks ties), with no repeated provider headings. Each row is the provider's
- * logo tile, the model name over its provider, and a selection dot; the
- * selected row carries the shared EffortStepper beneath it. Hidden models stay
+ * logo tile, the model name over its provider, and a selection dot, with the
+ * effort stepper under the selected one (ModelOption). Hidden models stay
  * hidden unless selected, and a disconnected provider keeps only its active
  * row, shown as Not connected.
  *
  * Callers own what a pick means. The list owns how models are found, ordered
  * and shown, including the loading, failed and unverified states.
  */
+import { useState } from 'react'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
@@ -24,9 +25,8 @@ import {
   visibleProviderModels,
 } from '../../lib/providerAvailability.js'
 import { providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
-import ModelPickerRow from '../ChatView/ModelPickerRow.jsx'
-import EffortStepper from './EffortStepper.jsx'
-import Spinner from './Spinner.jsx'
+import ModelOption from './ModelOption.jsx'
+import ModelRowsSkeleton from './ModelRowsSkeleton.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './AgentModelList.css'
 
@@ -195,9 +195,14 @@ export default function AgentModelList({
 }) {
   const { registry, prefs, statuses, availability, dataReady } = catalog
   const configuredProviders = availability.configuredProviders
+  // Rows keep the order they first appeared in: a pick, or a newer list from
+  // the server, must not reorder them under the pointer.
+  const [openedOrder, setOpenedOrder] = useState(null)
+  const recentIds = openedOrder ?? prefs?.recent_ids ?? []
+  if (dataReady && !openedOrder) setOpenedOrder(recentIds)
   // A few dozen catalog rows at most: cheaper to derive than to memoize.
   const orderedRows = agentModelRows({
-    registry, prefs, configuredProviders, selection, active, onlyProvider, revealHidden,
+    registry, prefs: { ...prefs, recent_ids: recentIds }, configuredProviders, selection, active, onlyProvider, revealHidden,
   })
 
   return (
@@ -211,20 +216,7 @@ export default function AgentModelList({
                 Retry
               </button>
             </div>
-          ) : (
-            <div className="csp__loading" role="status" aria-live="polite">
-              {catalog.loading && <Spinner size={14} tone="accent" />}
-              <span>Loading models…</span>
-            </div>
-          )}
-          {!catalog.loadFailed && (
-            // Two placeholder rows mirror the typical visible count without
-            // committing to a list that preferences may mostly hide.
-            <div className="csp__skeleton" aria-hidden="true">
-              <div className="csp__skeleton-row" />
-              <div className="csp__skeleton-row" />
-            </div>
-          )}
+          ) : <ModelRowsSkeleton />}
         </>
       )}
       {dataReady && availability.phase === PROVIDER_AVAILABILITY_PHASE.ERROR && (
@@ -248,41 +240,34 @@ export default function AgentModelList({
         const footerHere = !!selectedFooter && selection?.provider === pid
           && selectedCatalogModel(registry, pid, selection?.model) === m.id
         return (
-            <div key={`${pid}-${m.id}`}>
-              <ModelPickerRow
-                Logo={info.Logo}
-                modelLabel={m.label}
-                subtitle={!providerConfigured
-                  ? `${info.label} · Not connected`
-                  : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
-                    ? `${info.label} · No credit`
-                    : info.label}
-                setup={providerSetup?.(pid, info.label) || null}
-                selected={selected}
-                disabled={disabled || locked || !providerConfigured}
-                title={title}
-                onSelect={() => {
-                  if (!locked) onPick(m, pid, rowEfforts)
-                }}
-              />
-              {selected && !selectedFooter && (
-                // Indent aligns the stepper under the model title: logo
-                // padding 10 + icon 30 + model button padding 12 = 52.
-                <div className="csp-effort-indent">
-                  <EffortStepper
-                    efforts={rowEfforts}
-                    value={effort}
-                    onChange={onEffortChange}
-                    // Routine picker writes are optimistic and serialized, so
-                    // keep the shared control visually stable and available
-                    // while a save settles. A live provider switch or
-                    // disconnected provider remains genuinely unavailable.
-                    disabled={disabled || !providerConfigured}
-                  />
-                </div>
-              )}
-              {footerHere && selectedFooter}
-            </div>
+          <ModelOption
+            key={`${pid}-${m.id}`}
+            Logo={info.Logo}
+            label={m.label}
+            subtitle={!providerConfigured
+              ? `${info.label} · Not connected`
+              : pid === 'mobius' && mobiusOutOfCredit(statuses?.mobius)
+                ? `${info.label} · No credit`
+                : info.label}
+            setup={providerSetup?.(pid, info.label) || null}
+            selected={selected}
+            disabled={disabled || locked || !providerConfigured}
+            title={title}
+            onSelect={() => {
+              if (!locked) onPick(m, pid, rowEfforts)
+            }}
+            // A footer takes the stepper's place.
+            efforts={selectedFooter ? [] : rowEfforts}
+            effort={effort}
+            onEffortChange={onEffortChange}
+            // Routine picker writes are optimistic and serialized, so keep the
+            // stepper visually stable and available while a save settles. A
+            // live provider switch or disconnected provider remains genuinely
+            // unavailable.
+            effortDisabled={disabled || !providerConfigured}
+          >
+            {footerHere && selectedFooter}
+          </ModelOption>
         )
       })}
     </>

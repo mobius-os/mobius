@@ -85,6 +85,17 @@ test('a closed-unanswered server record uses the same placement and is recognize
   assert.equal(isAnswerRecord({ hidden: false, owner_answers: [{}] }), false)
 })
 
+test('an approval given in a message stays just above the reply that used it, never above that message', () => {
+  // The server saves the last finished reply as its site: here, one that ended
+  // before the owner wrote the message that approves.
+  const approval = id => ({ ...record(id, 'rt-earlier'), continuation_reason: 'owner_message_approval' })
+  const messages = [owner('ask'), reply('rt-earlier'), owner('go-ahead'), approval('push-1'), reply('rt-work'), approval('push-2')]
+  const places = recordPlaces(messages, { rootOf })
+  assert.equal(places.size, 0)
+  assert.deepEqual(withRecordsInPlace(messages.map(msg => [msg.id]), places).flat(),
+    ['ask', 'rt-earlier', 'go-ahead', 'push-1', 'rt-work', 'push-2'])
+})
+
 test('legacy answer-during-run fallback stays before that run, without inventing an anchor', () => {
   const messages = [owner('ask'), reply('rt-ask'), owner('u2'), reply('rt-next'),
     { ...record('answer', null), answered_during_run: 'rt-next' }]

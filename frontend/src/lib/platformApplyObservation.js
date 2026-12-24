@@ -50,6 +50,17 @@ export async function waitForApplyOutcome({ planId, after = null, readProgress, 
 }
 
 /**
+ * Whether a progress record describes the Apply this page started: its plan,
+ * and newer than the record read before sending (``after``; ``null`` when that
+ * read failed, so only this plan's running record counts). An earlier run's
+ * record, of this plan or another, never labels the update now running.
+ */
+export function isCurrentApplyProgress(progress, { planId, after }) {
+  if (!progress || progress.plan_id !== planId) return false
+  return after === null ? !!progress.active : progress.updated_at > after
+}
+
+/**
  * What the review and Settings show once an observed Apply has ended and the
  * status read that follows it has been tried (``status`` is null when it
  * failed). A completed update whose status cannot be read still closes the

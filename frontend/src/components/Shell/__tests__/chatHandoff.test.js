@@ -165,7 +165,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
     'an activation error before ready must not erase the unconsumed saved coordinate')
   assert.match(
     chatView,
-    /setInitialEntryPhase\(attachesToStream \? 'stream-catchup' : 'ready'\)[\s\S]*if \(running\) \{[\s\S]*connectToStream\(false\)/,
+    /setInitialEntryPhase\(settledEntryPhase\(\{\s*attachesToStream,\s*detached: hasUnloadedNewerRef\.current,\s*\}\)\)[\s\S]*if \(running\) \{[\s\S]*if \(attachesToStream\) \{\s*connectToStream\(false\)/,
     'a running persisted frame keeps an explicit reconciliation phase while its stream attaches',
   )
   assert.match(
@@ -357,7 +357,7 @@ test('direct chat actions hand focus to the destination composer', () => {
   assert.doesNotMatch(emptySlotRepair, /newChatPresentationRef/,
     'an off-screen pending creation cannot strand an unrelated empty Standard slot')
   assert.match(startUserNewChatPresentation,
-    /const openIntent = newChatIntentRef\.current[\s\S]*const openIntentDraft = openIntent \? readComposerDraft\(openIntent\.chatId\) : null[\s\S]*const visibleSingleChatId = ws\.viewMode === 'single'[\s\S]*const savedIntentIsElsewhere = openIntent != null[\s\S]*visibleSingleChatId !== String\(openIntent\.chatId\)[\s\S]*!savedIntentIsElsewhere[\s\S]*visibleSingleChatId === String\(activeChatIdRef\.current\)/,
+    /const openIntent = resumableNewChatIntent\(newChatIntentRef\.current[\s\S]*const openIntentDraft = openIntent \? readComposerDraft\(openIntent\.chatId\) : null[\s\S]*const visibleSingleChatId = ws\.viewMode === 'single'[\s\S]*const savedIntentIsElsewhere = openIntent != null[\s\S]*visibleSingleChatId !== String\(openIntent\.chatId\)[\s\S]*!savedIntentIsElsewhere[\s\S]*visibleSingleChatId === String\(activeChatIdRef\.current\)/,
     'only the chat in the actual Standard slot can be reused, and never over a durable New Chat intent')
   assert.match(startUserNewChatPresentation,
     /const visibleBlank = !forceNew[\s\S]*resolveNewChatIntentId\([\s\S]*paneId: forceNew \? ws\.focusedPaneId : null[\s\S]*flushSync\([\s\S]*settleDraftFirstNewChat\(presentation\)/,

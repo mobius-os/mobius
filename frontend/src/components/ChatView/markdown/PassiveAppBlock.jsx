@@ -52,7 +52,8 @@ export function sessionLocked(session, admitted) {
  *  history until a document reports. An action from the app's saved display
  *  can only wake the block (useAppBlockSession requestEvent), never confirm
  *  or cancel. Confirm takes the action's own fixed-size place; "Not now"
- *  sits beside it. An `open` action is a plain
+ *  sits beside it. A `direct` confirmation is one button under the action's
+ *  own label, armed exactly like Confirm. An `open` action is a plain
  *  link to the block in its app (`openHref`) and sends no event. */
 export function SessionControls({ target, state, locked, confirmArmed = false, confirmRef = null, onEvent,
   openHref = '', onInternalNav = null }) {
@@ -61,7 +62,16 @@ export function SessionControls({ target, state, locked, confirmArmed = false, c
   if (state.hidden) return null
   // Only assistive technology hears why an otherwise ready Confirm waits.
   const waiting = state.confirming && Boolean(state.confirmation) && !confirmArmed && !locked
-  const control = state.confirming
+  const control = state.confirming && state.direct
+    ? <span className="md-app-block__controls">
+      <button ref={confirmRef} type="button" className="md-app-block__action"
+        disabled={locked || state.disabled || !state.confirmation || !confirmArmed}
+        aria-describedby={waiting ? waitingId : undefined}
+        onClick={() => onEvent(target.intent, 'confirm')}>{state.label || target.label}</button>
+      {waiting ? <span id={waitingId} className="md-app-block__sr-only">
+        {state.label || target.label} turns on once the first and last rows above have been on screen.</span> : null}
+    </span>
+    : state.confirming
     ? <span className="md-app-block__controls">
       <button type="button" className="md-app-block__cancel" disabled={locked}
         onClick={() => onEvent(target.intent, 'cancel')}>Not now</button>

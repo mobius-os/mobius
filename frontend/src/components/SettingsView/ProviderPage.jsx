@@ -1,8 +1,9 @@
-/* One AI provider's Settings page: usage, the background-task model, chat models and the connection, each as its own section. */
+/* One AI provider's Settings page: usage, access, background tasks, chat models, and the connection, each as its own section. */
 import { useState } from 'react'
 import ModelSheet from '../ui/ModelSheet.jsx'
 import ChatModelsList from './ChatModelsList.jsx'
 import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
+import { AI_STUDIO, GoogleLink } from '../ProviderAuth/GeminiConnection.jsx'
 
 export function backgroundModelEffort(providerEfforts, model, previousEffort) {
   return validEffort(modelEfforts(providerEfforts, model), previousEffort, model?.default_effort)
@@ -50,7 +51,7 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
           <span className="settings-item__title">{triggerLabel}</span>
           <span className="settings-item__sub">
             {enabled
-              ? [effortLabel && `${effortLabel} effort`, selectedModel].filter(Boolean).join(' · ')
+              ? (effortLabel ? `${effortLabel} effort` : 'Used for background tasks')
               : 'Not used for background tasks'}
           </span>
         </span>
@@ -96,8 +97,11 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
  * passes ready sections: `usage` (the Usage section), `access` (provider-
  * specific sections such as Möbius model access) and `connection` (the
  * connect/reconnect/disconnect panel). `signInNotice` (signInExpiryNotice)
- * asks for a reconnect beside it. `chatModelsRef` and `chatModelsAttention`
- * let a Settings request (the `models` section) land on Chat models.
+ * lifts Connection above model controls when the page opens with a
+ * reconnect due; the order is fixed for that visit, so a notice that appears
+ * or clears later never moves the section being used.
+ * `chatModelsRef` and `chatModelsAttention` let a Settings request (the
+ * `models` section) land on Chat models.
  */
 export default function ProviderPage({
   provider,
@@ -117,6 +121,11 @@ export default function ProviderPage({
   chatModelsRef = null,
   chatModelsAttention = false,
 }) {
+  // Decided when a provider's page opens (Settings reuses this component
+  // across providers, so a new provider decides afresh).
+  const [opened, setOpened] = useState(() => ({ provider, connectionFirst: !!signInNotice }))
+  if (opened.provider !== provider) setOpened({ provider, connectionFirst: !!signInNotice })
+  const connectionFirst = opened.provider === provider ? opened.connectionFirst : !!signInNotice
   const details = signInNotice
     ? [{
         label: 'Sign-in',
@@ -131,7 +140,7 @@ export default function ProviderPage({
       }, ...connectionDetails]
     : connectionDetails
   const connectionSection = connection && (
-    <section className="settings-group" aria-labelledby={`settings-${provider}-connection`}>
+    <section key="connection" className="settings-group" aria-labelledby={`settings-${provider}-connection`}>
       <div className="settings-group__head">
         <div className="settings-group__heading">
           <h2 className="settings-group__title" id={`settings-${provider}-connection`}>Connection</h2>
@@ -154,47 +163,66 @@ export default function ProviderPage({
   // so its page is only the way to connect it.
   if (!configured) return <>{connectionSection}{access}</>
 
+  const backgroundSection = (
+    <section key="background" className="settings-group" aria-labelledby={`settings-${provider}-background`}>
+      <div className="settings-group__head">
+        <div className="settings-group__heading">
+          <h2 className="settings-group__title" id={`settings-${provider}-background`}>Background tasks</h2>
+          <p className="settings-group__desc">The model used when background work runs on {info?.label || provider}.</p>
+        </div>
+      </div>
+      <div className="settings-list">
+        <BackgroundModel
+          provider={provider}
+          info={info}
+          models={models}
+          enabled={enabled}
+          model={model}
+          effort={effort}
+          onModelChange={onModelChange}
+          onEffortChange={onEffortChange}
+        />
+      </div>
+    </section>
+  )
+
+  const chatModelsSection = (
+    <section
+      key="chat-models"
+      className={`settings-group${chatModelsAttention ? ' settings-setup-target' : ''}`}
+      ref={chatModelsRef}
+      tabIndex={-1}
+      aria-labelledby={`settings-${provider}-chat-models`}
+    >
+      <div className="settings-group__head">
+        <div className="settings-group__heading">
+          <h2 className="settings-group__title" id={`settings-${provider}-chat-models`}>Chat models</h2>
+          <p className="settings-group__desc">Choose which models appear in chat.</p>
+        </div>
+      </div>
+      <div className="settings-list">
+        <ChatModelsList provider={provider} backgroundModel={enabled ? model : ''} />
+      </div>
+      {provider === 'gemini' && (
+        <p className="settings-group__foot">
+          Paid models need billing. On Prepay, keep a positive balance.{' '}
+          <GoogleLink href={AI_STUDIO.billing} className="settings-link gemini-foot-link">Check balance</GoogleLink>
+        </p>
+      )}
+    </section>
+  )
+
+  // Moving a focused section in the DOM drops its focus, so the order is the
+  // one chosen when the page opened (connectionFirst), never re-decided.
+  const orderedSections = connectionFirst
+    ? [connectionSection, backgroundSection, chatModelsSection]
+    : [backgroundSection, chatModelsSection, connectionSection]
+
   return (
     <>
       {usage}
       {access}
-      <section className="settings-group" aria-labelledby={`settings-${provider}-background`}>
-        <div className="settings-group__head">
-          <div className="settings-group__heading">
-            <h2 className="settings-group__title" id={`settings-${provider}-background`}>Background tasks</h2>
-            <p className="settings-group__desc">The model used when background work runs on {info?.label || provider}.</p>
-          </div>
-        </div>
-        <div className="settings-list">
-          <BackgroundModel
-            provider={provider}
-            info={info}
-            models={models}
-            enabled={enabled}
-            model={model}
-            effort={effort}
-            onModelChange={onModelChange}
-            onEffortChange={onEffortChange}
-          />
-        </div>
-      </section>
-      {connectionSection}
-      <section
-        className={`settings-group${chatModelsAttention ? ' settings-setup-target' : ''}`}
-        ref={chatModelsRef}
-        tabIndex={-1}
-        aria-labelledby={`settings-${provider}-chat-models`}
-      >
-        <div className="settings-group__head">
-          <div className="settings-group__heading">
-            <h2 className="settings-group__title" id={`settings-${provider}-chat-models`}>Chat models</h2>
-            <p className="settings-group__desc">Switched-on models appear in the chat model picker.</p>
-          </div>
-        </div>
-        <div className="settings-list">
-          <ChatModelsList provider={provider} />
-        </div>
-      </section>
+      {orderedSections}
     </>
   )
 }

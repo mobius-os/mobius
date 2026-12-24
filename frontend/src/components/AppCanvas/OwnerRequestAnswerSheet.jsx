@@ -64,8 +64,8 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
   }, [])
   useDialogFocus({ containerRef: guard.cardProps.ref, initialFocusRef: closeRef, onClose: dismiss })
 
-  // After the panel has stored that this answer was sent (its drafts effect
-  // runs before this parent's), so the chat never offers the sent text again.
+  // Once the card has settled the accepted answer in the chat's shared record,
+  // so the chat never offers the sent text again.
   useEffect(() => { if (phase === TAKEN) finishRef.current(ANSWERED) }, [phase])
 
   const reread = useCallback(async () => {
@@ -126,7 +126,7 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
           </p>
         )}
         <ul className="canvas-owner-answer__list">
-          <OwnerRequestsPanel chatId={chatId} requests={[request]}
+          <OwnerRequestsPanel chatId={chatId} requests={[request]} onlyListed
             onSubmitAnswers={submitAnswers} onSubmitAccepted={() => setPhase(TAKEN)}
             onRescue={rescueReply} submitGate={guard.counts}
             attachControl={chooser.attachControl} attachRef={chooser.attachRef}

@@ -18,6 +18,13 @@ export function linkedProjectAppId(project) {
   return String(imported.id) || null
 }
 
+// The installed app a linked Project edits, or null when it links none or the
+// app is not in `apps` (not loaded yet, or not visible to a collaborator).
+export function linkedProjectApp(project, apps) {
+  const id = linkedProjectAppId(project)
+  return (id != null && apps?.find(app => String(app.id) === id)) || null
+}
+
 export function projectImportSource(sources, kind, id) {
   if (sources?.management !== 'linked') return null
   const rows = kind === 'app' ? sources?.apps : kind === 'artifact' ? sources?.artifacts : []

@@ -1,284 +1,318 @@
-/* A project's settings: a window over the project with its sections listed
-   down the side, one shown at a time. General holds the name and the danger
-   zone, People the sharing and Version control GitHub (both owner only), and
-   Activity who is working where. A member of someone else's project sees
-   Activity alone. */
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import SlidersHorizontal from 'lucide-react/dist/esm/icons/sliders-horizontal.mjs'
-import Users from 'lucide-react/dist/esm/icons/users.mjs'
-import X from 'lucide-react/dist/esm/icons/x.mjs'
+/* A project's settings: one page, opened as the project's own tab and built
+   from Möbius's Settings parts (SettingsView/SettingsPage.css). The first page
+   lists everything there is to change; each row opens its own page, with Back
+   at the top. People and History and GitHub belong to the owner of a project
+   that is not a live copy. A member of someone else's project sees what its
+   agents know, and who is in it. */
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
-import useDialogFocus from '../../hooks/useDialogFocus.js'
-import { useOverlayHost } from '../ui/PaneHost.jsx'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
+import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
+import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
+import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
+import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
+import Sparkles from 'lucide-react/dist/esm/icons/sparkles.mjs'
+import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
+import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { roleAllows } from '../../lib/projectMembership.js'
+import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
+import Button from '../ui/Button.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
-import ProjectInstructions, { KNOWLEDGE_COPY } from './ProjectInstructions.jsx'
-import Button from '../ui/Button.jsx'
+import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
+import '../SettingsView/settingsButtons.css'
+import '../SettingsView/SettingsView.css'
+import '../SettingsView/SettingsPage.css'
 import './ProjectSettings.css'
-import './ProjectCollaborationPanel.css'
 
-// How long a 'Saved' note stays before it clears by itself.
-export const SAVED_NOTE_MS = 2500
-
-// Shows 'Saved' briefly: true now, false again after SAVED_NOTE_MS.
-export function useSavedNote() {
-  const [saved, setSaved] = useState(false)
-  useEffect(() => {
-    if (!saved) return undefined
-    const timer = window.setTimeout(() => setSaved(false), SAVED_NOTE_MS)
-    return () => window.clearTimeout(timer)
-  }, [saved])
-  return [saved, setSaved]
+// The pages Settings opens: each one's icon, on its row and beside its title,
+// and the line under its name.
+const PAGES = {
+  instructions: { Icon: FileText, title: 'Instructions', copy: 'Agents always follow these.' },
+  memory: { Icon: BookOpen, title: 'Memory', copy: 'Shared notes agents add to.' },
+  skills: { Icon: Sparkles, title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
+  people: { Icon: Users, title: 'People', copy: COLLABORATOR_INTRO },
+  'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is committed or pushed on its own.' },
 }
-
-// Text boxes keep Escape for themselves (the Name field reverts with it), so
-// it never closes the whole window over something being typed.
-const TEXT_ENTRY = 'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"])'
-export function escapeClosesSettings(target) {
-  return !target?.closest?.(TEXT_ENTRY)
-}
+const KNOWLEDGE_PAGES = ['instructions', 'memory', 'skills']
 
 // 'Memory', 'Instructions and Memory', 'Instructions, Memory and the x skill'.
 function listNames(names) {
   return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 }
 
-function GeneralSection({ project, onRename, onDelete }) {
+// Whether unsaved text may go: true when there is none, or once the person
+// agrees to discard it.
+export async function confirmDiscard(entries, ask = confirmDialog) {
+  if (!entries.length) return true
+  return ask({
+    title: `Discard unsaved changes to ${listNames(entries.map(entry => entry.name))}?`,
+    // A save already sent can still land after Settings closes.
+    message: entries.some(entry => entry.sending)
+      ? 'A save is still being sent and may still finish. Anything else you typed hasn’t been saved.'
+      : 'Your edits haven’t been saved.',
+    confirmLabel: 'Discard',
+    tone: 'danger',
+  })
+}
+
+// Whether the Settings tab may close. It asks about the project's kept drafts,
+// not the page: a restored tab closes without ever having drawn it.
+export async function settingsMayClose(projectId, knowledge, ask) {
+  const store = projectDraftStore(projectId)
+  const mayClose = await confirmDiscard(Object.entries(store.get())
+    .map(([path, draft]) => ({ name: draftName(path, knowledge), sending: Boolean(draft.pending) })), ask)
+  if (mayClose) store.clear()
+  return mayClose
+}
+
+// One row of the first page. With `onClick` it opens its page; Möbius's
+// Settings marks no such row, so an arrow only ever means "expands here".
+function Row({ Icon, title, sub, onClick, children, ...rest }) {
+  const Tag = onClick ? 'button' : 'div'
+  return (
+    <Tag type={onClick ? 'button' : undefined} className="settings-item settings-item--icon-row" onClick={onClick} {...rest}>
+      <span className="settings-item__icon" aria-hidden="true"><Icon size={18} /></span>
+      <span className="settings-item__body">
+        <span className="settings-item__title">{title}</span>
+        {sub && <span className="settings-item__sub">{sub}</span>}
+      </span>
+      {children}
+    </Tag>
+  )
+}
+
+function Group({ title, children }) {
+  const id = useId()
+  return (
+    <section className="settings-group" aria-labelledby={id}>
+      <div className="settings-group__head"><div className="settings-group__heading"><h2 className="settings-group__title" id={id}>{title}</h2></div></div>
+      <div className="settings-list">{children}</div>
+    </section>
+  )
+}
+
+// The project's name, changed under its own row.
+function NameRow({ project, onRename }) {
+  const [open, setOpen] = useState(false)
   const [name, setName] = useState(project.name)
   const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useSavedNote()
   const [error, setError] = useState('')
-  const [confirming, setConfirming] = useState(false)
-  const [deleting, setDeleting] = useState(false)
-  useEffect(() => { if (!saving) setName(project.name) }, [project.name, saving])
+  const panelId = useId()
+  const toggle = () => { setOpen(value => !value); setName(project.name); setError('') }
 
-  async function saveName() {
+  async function save(event) {
+    event.preventDefault()
     const next = name.trim()
-    if (!onRename || saving || !next || next === project.name) { setName(project.name); return }
-    setSaving(true); setError(''); setSaved(false)
+    if (saving || !next) return
+    if (next === project.name) { setOpen(false); return }
+    setSaving(true); setError('')
     try {
       await onRename(next)
-      setSaved(true)
+      setOpen(false)
     } catch (cause) {
       setError(cause?.message || 'Could not rename this project.')
     } finally { setSaving(false) }
   }
 
-  async function remove() {
-    if (deleting) return
-    setDeleting(true); setError('')
-    try {
-      // The shell closes the project (and this window) once it is gone, and
-      // throws the server's reason when it could not delete it.
-      await onDelete()
-    } catch (cause) {
-      setError(cause?.message || 'This project could not be deleted.')
-    } finally { setDeleting(false) }
-  }
-
+  if (!onRename) return <Row Icon={Pencil} title="Name" sub={project.name} />
   return <>
-    <label className="project-settings__field">
-      <span>Name</span>
-      <input
-        value={name}
-        maxLength={256}
-        readOnly={!onRename}
-        disabled={saving}
-        onChange={event => { setName(event.target.value); setSaved(false) }}
-        onBlur={() => void saveName()}
-        onKeyDown={event => {
-          if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() }
-          if (event.key === 'Escape' && name !== project.name) { event.preventDefault(); setName(project.name) }
-        }}
-      />
-      {(saving || saved) && <small role="status">{saving ? 'Saving…' : 'Saved'}</small>}
-    </label>
-    {error && <p className="projects-error" role="alert">{error}</p>}
-
-    {onDelete && <>
-      <h3 className="project-settings__danger-label">Danger zone</h3>
-      <div className="project-settings__danger">
-        <div className="project-settings__row">
-          <span>
-            <strong>{confirming ? `Delete ${project.name}?` : 'Delete project'}</strong>
-            <small>Removes its chats, files and artifacts. You can recover it for 7 days.</small>
-          </span>
-          {confirming ? (
-            <span className="project-settings__confirm">
-              <Button variant="outline" className="project-settings__button" disabled={deleting} onClick={() => setConfirming(false)}>Cancel</Button>
-              <Button variant="outline" color="danger" className="project-settings__button" disabled={deleting} onClick={() => void remove()}>{deleting ? 'Deleting…' : 'Delete project'}</Button>
-            </span>
-          ) : (
-            <Button variant="outline" color="danger" className="project-settings__button" onClick={() => setConfirming(true)}>Delete</Button>
-          )}
-        </div>
+    <Row Icon={Pencil} title="Name" sub={project.name} aria-expanded={open} aria-controls={panelId} onClick={toggle}>
+      <ChevronDown className="settings-item__chevron" size={16} aria-hidden="true" />
+    </Row>
+    {open && (
+      <div className="settings-item-panel" id={panelId}>
+        <form className="settings-actions" onSubmit={save}>
+          <input
+            className="settings-input project-settings__name"
+            aria-label="Project name"
+            value={name}
+            maxLength={256}
+            autoFocus
+            disabled={saving}
+            enterKeyHint="done"
+            onChange={event => { setName(event.target.value); setError('') }}
+            onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); toggle() } }}
+          />
+          <Button type="submit" className="settings__btn" disabled={saving || !name.trim() || name.trim() === project.name}>{saving ? 'Saving…' : 'Save'}</Button>
+        </form>
+        {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
       </div>
-    </>}
+    )}
   </>
 }
 
-// The window's card; the default export shows it over the page.
-export function ProjectSettingsCard({
-  project,
-  // The section to show: general, instructions, people, version-control or activity.
-  section = 'general',
-  onSection,
-  onClose,
-  onRename = null,
-  onDelete = null,
-  // People and Version control belong to the project's own owner, not a live copy.
-  canShare = true,
-  // Version control: a contribution chat opens beside it.
-  onOpenChat = null,
-  // A member's view of someone else's project (ProjectWorkspace): Activity only.
-  membership = null,
-  cardRef = null,
-  // Knowledge reports each editor with unsaved text: (key, name) or (key, null).
-  onDirtyChange = null,
-}) {
-  const knowledge = { id: 'knowledge', label: 'Knowledge', Icon: BookOpen, copy: KNOWLEDGE_COPY }
-  // A member works on the project like the owner: its Knowledge, and who is in it.
-  const sections = membership != null ? [
-    knowledge,
-    { id: 'people', label: 'People', Icon: Users, copy: `Who works on ${project.name}. The owner decides who is in it.` },
-  ] : [
-    { id: 'general', label: 'General', Icon: SlidersHorizontal, copy: `The basics of ${project.name}.` },
-    knowledge,
-    ...(canShare ? [
-      { id: 'people', label: 'People', Icon: Users, copy: COLLABORATOR_INTRO },
-      { id: 'version-control', label: 'Version control', Icon: GitBranch, copy: `GitHub for ${project.name}. Nothing is committed or pushed on its own.` },
-    ] : []),
-  ]
-  const current = sections.find(item => item.id === section) || sections[0]
+// An action that ends something, asked once more in its own row.
+function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
 
-  return (
-    <section ref={cardRef} className="project-settings" role="dialog" aria-modal="true" aria-label={`${project.name} settings`} tabIndex={-1}>
-      <nav className="project-settings__nav" aria-label="Settings sections">
-        <div className="project-settings__nav-title">{project.name}</div>
-        {sections.map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="project-settings__nav-item" aria-current={id === current.id ? 'page' : undefined} onClick={() => onSection(id)}>
-            <Icon size={18} aria-hidden="true" /><span>{label}</span>
-          </button>
-        ))}
-      </nav>
-      <div className="project-settings__pane">
-        <header className="project-settings__head">
-          <div><h2>{current.label}</h2><p>{current.copy}</p></div>
-          <button type="button" className="project-settings__close" aria-label="Close settings" onClick={onClose}><X size={18} aria-hidden="true" /></button>
-        </header>
-        <div className="project-settings__body">
-          {current.id === 'general' && <GeneralSection key={project.id} project={project} onRename={onRename} onDelete={onDelete} />}
-          {current.id === 'knowledge' && <ProjectInstructions key={project.id} project={project} isOwner={membership == null} readOnly={membership != null && !roleAllows(membership.role, 'editor')} onDirtyChange={onDirtyChange} />}
-          {current.id === 'people' && (membership != null
-            ? <MemberPeople people={membership.members || []} />
-            : <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />)}
-          {current.id === 'version-control' && <ProjectGitPanel key={project.id} project={project} onOpenChat={onOpenChat} onClose={onClose} />}
-        </div>
-      </div>
-    </section>
-  )
+  async function run() {
+    if (busy) return
+    setBusy(true); setError('')
+    try {
+      await onConfirm()
+    } catch (cause) {
+      setError(cause?.message || 'That did not work. Try again.')
+    } finally { setBusy(false) }
+  }
+
+  return <>
+    <div className="settings-item settings-item--icon-row">
+      <span className="settings-item__icon" aria-hidden="true"><Icon size={18} /></span>
+      <span className="settings-item__body">
+        <span className="settings-item__title settings-item__title--wrap">{confirming ? ask : title}</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{sub}</span>
+      </span>
+      <span className="settings-item__trail">
+        {confirming && <Button variant="outline" size="sm" className="settings__btn settings__btn--sm" disabled={busy} onClick={() => setConfirming(false)}>Cancel</Button>}
+        <Button variant="outline" color="danger" size="sm" className="settings__btn settings__btn--sm" disabled={busy} onClick={() => (confirming ? void run() : setConfirming(true))}>{busy ? busyLabel : action}</Button>
+      </span>
+    </div>
+    {error && <div className="settings-item-panel"><p className="settings-message settings-message--error" role="alert">{error}</p></div>}
+  </>
 }
 
 function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 
-// A member's read-only view of who is in the project.
-function MemberPeople({ people }) {
-  if (people.length === 0) return <p className="project-collab__empty">Only you so far.</p>
-  return (
-    <div className="project-collab__claims">
+// A member's read-only view of who is in the project, and (for a link
+// member) the way to leave it, which asks first.
+function MemberPeople({ people, onLeave = null }) {
+  return <>
+    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
       {people.map(person => (
-        <div key={person.id} className="project-collab__claim">
-          <span className="project-collab__avatar">{initials(person.display_name)}</span>
-          <span><strong>{person.you ? `${person.display_name} · You` : person.display_name}</strong><small>{`${person.role === 'owner' ? 'Owner' : 'Member'}${person.online ? ' · online' : ''}`}</small></span>
+        <div key={person.id} className="settings-item settings-item--icon-row">
+          <span className="settings-item__icon settings-item__icon--round" aria-hidden="true">{initials(person.display_name)}</span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">{person.you ? `${person.display_name} · You` : person.display_name}</span>
+            <span className="settings-item__sub">{`${person.role === 'owner' ? 'Owner' : 'Member'}${person.online ? ' · online' : ''}`}</span>
+          </span>
         </div>
       ))}
+    </div>}
+    {onLeave && <Group title="Leave">
+      <Row Icon={LogOut} title="Leave project" sub="You’ll need a new invitation to come back.">
+        <Button variant="outline" color="danger" size="sm" className="settings__btn settings__btn--sm" onClick={onLeave}>Leave</Button>
+      </Row>
+    </Group>}
+  </>
+}
+
+// 'deploy, review' or, past what a row can show, a count.
+function skillsLine(skills) {
+  if (!skills) return ''
+  if (!skills.length) return 'None yet'
+  return skills.length > 3 ? `${skills.length} skills` : skills.map(skill => skill.name).join(', ')
+}
+
+export default function ProjectSettings({
+  project,
+  // The page in front: '' (the list), or one of PAGES.
+  section = '',
+  onSection,
+  onRename = null,
+  onDelete = null,
+  // A link member leaving the project (it asks first): People offers it.
+  onLeave = null,
+  // People and GitHub belong to the project's own owner, not a live copy.
+  canShare = true,
+  // GitHub: a contribution chat opens beside Settings.
+  onOpenChat = null,
+  // A member's view of someone else's project (ProjectWorkspace).
+  membership = null,
+}) {
+  const member = membership != null
+  const pages = [...KNOWLEDGE_PAGES, ...(member ? ['people'] : canShare ? ['people', 'version-control'] : [])]
+  const page = pages.includes(section) ? section : ''
+  const PageIcon = PAGES[page]?.Icon
+  const copy = page === 'people' && member ? `The owner decides who is in ${project.name}.` : PAGES[page]?.copy
+  const knowledge = useQuery(knowledgeQuery(project.id)).data
+  // Editors holding unsaved text, by file, with the name the question uses.
+  const [unsaved, setUnsaved] = useState(() => new Map())
+  const onDirtyChange = useCallback((path, name) => setUnsaved(current => {
+    const next = new Map(current)
+    if (name) next.set(path, name)
+    else next.delete(path)
+    return next
+  }), [])
+  const unsavedNames = [...unsaved.values()]
+  const isUnsaved = {
+    instructions: unsavedNames.includes('Instructions'),
+    memory: unsavedNames.includes('Memory'),
+    skills: unsavedNames.some(name => name !== 'Instructions' && name !== 'Memory'),
+  }
+
+  // A page opens at its top with its Back in reach of the keyboard, and Back
+  // returns to the row that opened it, where the list was.
+  const scrollRef = useRef(null)
+  const listTopRef = useRef(0)
+  const shownRef = useRef(page)
+  useLayoutEffect(() => {
+    const before = shownRef.current
+    if (before === page) return
+    shownRef.current = page
+    const root = scrollRef.current
+    if (!root) return
+    root.scrollTop = page ? 0 : listTopRef.current
+    root.querySelector(page ? '.settings-back__link' : `[data-page="${before}"]`)?.focus({ preventScroll: true })
+    // On a phone the project's bar holds Back, so the page itself takes focus.
+    if (!root.contains(document.activeElement)) root.focus({ preventScroll: true })
+  }, [page])
+  const openPage = id => { listTopRef.current = scrollRef.current?.scrollTop || 0; onSection(id) }
+  const [actionsNode, setActionsNode] = useState(null)
+  const row = (id, sub) => <Row data-page={id} Icon={PAGES[id].Icon} title={PAGES[id].title} sub={isUnsaved[id] ? 'Unsaved changes' : KNOWLEDGE_PAGES.includes(id) && knowledge?.review_pending ? 'Off until the owner turns it on' : sub} onClick={() => openPage(id)} />
+
+  return (
+    <div className="project-settings">
+      <div ref={scrollRef} className="settings" tabIndex={-1}>
+        <div className="settings__content">
+          {page ? (
+            <SettingsSubhead
+              title={PAGES[page].title}
+              logo={<PageIcon strokeWidth={1.75} />}
+              status={copy}
+              onBack={() => onSection('')}
+              actions={<div ref={setActionsNode} className="project-settings__actions" />}
+            />
+          ) : <>
+            <header className="settings__header"><h1 className="settings__title">Settings</h1></header>
+            {!member && <Group title="Project"><NameRow key={project.id} project={project} onRename={onRename} /></Group>}
+            <Group title="What agents know">
+              {row('instructions', 'What agents always follow')}
+              {row('memory', 'Shared notes agents add to')}
+              {row('skills', skillsLine(knowledge?.skills))}
+            </Group>
+            {pages.includes('people') && <Group title={member ? 'People' : 'Sharing'}>
+              {row('people', 'Who works on this project')}
+              {pages.includes('version-control') && row('version-control', 'Versions, and sending work to GitHub')}
+            </Group>}
+            {!member && onDelete && <Group title="Danger zone">
+              {/* The shell closes the project once it is gone, and throws the
+                  server's reason when it could not delete it. */}
+              <ConfirmRow Icon={Trash2} title="Delete project" ask={`Delete ${project.name}?`} sub={`Removes its chats, files and artifacts. You can recover it for 7 days.${unsavedNames.length ? ` Your unsaved changes to ${listNames(unsavedNames)} will be lost.` : ''}`} action="Delete" busyLabel="Deleting…" onConfirm={onDelete} />
+            </Group>}
+          </>}
+          <div hidden={!KNOWLEDGE_PAGES.includes(page)}>
+            <ProjectInstructions
+              key={project.id}
+              project={project}
+              isOwner={!member}
+              readOnly={member && !roleAllows(membership.role, 'editor')}
+              onDirtyChange={onDirtyChange}
+              view={page}
+              actionsNode={actionsNode}
+            />
+          </div>
+          {page === 'people' && (member
+            ? <MemberPeople people={membership.members || []} onLeave={onLeave} />
+            : <ProjectCollaborationPanel project={project} onOpenVersionControl={() => onSection('version-control')} />)}
+          {page === 'version-control' && <ProjectGitPanel key={project.id} project={project} onOpenChat={onOpenChat} />}
+        </div>
+      </div>
     </div>
-  )
-}
-
-// What the browser's Back does to the settings window. With nothing unsaved
-// it closes at once. Otherwise the window stays (keepOpen puts its history
-// entry back) and asks; it closes only if the person discards.
-export function dismissSettingsFromHistory(guard, { closeNow, keepOpen, closeAfterDiscard }) {
-  if (!guard?.hasUnsaved()) { closeNow(); return Promise.resolve(true) }
-  keepOpen()
-  return guard.confirm().then(discard => {
-    if (discard) closeAfterDiscard()
-    return discard
-  })
-}
-
-export default function ProjectSettings(props) {
-  // Window-scoped by design (PaneHost.jsx): the settings window spans the
-  // whole workspace. The window host resolves to the document body.
-  const windowHost = useOverlayHost('window').host
-  const cardRef = useRef(null)
-  // Editors holding unsaved text, by key, with the name the question uses.
-  const dirtyRef = useRef(new Map())
-  const onDirtyChange = useCallback((key, name, { sending = false } = {}) => {
-    if (name) dirtyRef.current.set(key, { name, sending })
-    else dirtyRef.current.delete(key)
-  }, [])
-  // Whether the window may go: true when nothing is unsaved, or once the
-  // person agrees to discard it.
-  const confirmLeave = useCallback(async () => {
-    const entries = [...dirtyRef.current.values()]
-    if (!entries.length) return true
-    const discard = await confirmDialog({
-      title: `Discard unsaved changes to ${listNames(entries.map(entry => entry.name))}?`,
-      // A save already sent can still land after the window closes.
-      message: entries.some(entry => entry.sending)
-        ? 'A save is still being sent and may still finish. Anything else you typed hasn’t been saved.'
-        : 'Your edits haven’t been saved.',
-      confirmLabel: 'Discard',
-      tone: 'danger',
-    })
-    if (discard) dirtyRef.current.clear()
-    return discard
-  }, [])
-  // The browser's Back closes the window through the page around it, which
-  // checks for unsaved edits and asks the same question here (leaveRef).
-  const { leaveRef } = props
-  useEffect(() => {
-    if (!leaveRef) return undefined
-    const guard = { hasUnsaved: () => dirtyRef.current.size > 0, confirm: confirmLeave }
-    leaveRef.current = guard
-    return () => { if (leaveRef.current === guard) leaveRef.current = null }
-  }, [leaveRef, confirmLeave])
-  // Closing or reloading the browser tab gets the browser's own leave
-  // question while an edit is unsaved.
-  useEffect(() => {
-    const onBeforeUnload = event => {
-      if (dirtyRef.current.size === 0) return
-      event.preventDefault()
-      event.returnValue = ''
-    }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [])
-  // Leaving a section or the window asks first when an edit would be lost.
-  async function leave(action) {
-    if (await confirmLeave()) action()
-  }
-  const close = () => void leave(props.onClose)
-  const showSection = id => {
-    if (id === props.section) return
-    void leave(() => props.onSection(id))
-  }
-  useDialogFocus({
-    containerRef: cardRef,
-    initialFocusRef: cardRef,
-    onClose: close,
-    shouldCloseOnEscape: event => escapeClosesSettings(event.target),
-  })
-  return createPortal(
-    <div className="project-settings__overlay" onPointerDown={event => { if (event.target === event.currentTarget) close() }}>
-      <ProjectSettingsCard {...props} onClose={close} onSection={showSection} onDirtyChange={onDirtyChange} cardRef={cardRef} />
-    </div>,
-    windowHost,
   )
 }

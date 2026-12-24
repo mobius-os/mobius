@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
-  option, renderHook, saveOwnerRequestDraftChanges, setRerender, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  dispatchOwnerRequests, ownerRequestsRecord, forgetOwnerRequestsRecords, forgetSharedFileStores,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
 
@@ -34,7 +35,10 @@ const LIVE = ownerBlockPresentation({})
 // `picks` lists every chooser the block opened, through the chat's real
 // paperclip control (ownerAnswerFiles.jsx); `attachRef` is the chat's, kept
 // across mounts as the chat view keeps it.
-function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null } } = {}) {
+function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null }, fresh = true } = {}) {
+  // Each test is a fresh page unless it says otherwise: the chat's shared
+  // record is read again from the saved drafts.
+  if (fresh) { forgetOwnerRequestsRecords(); forgetSharedFileStores() }
   const sent = []
   const picks = []
   const chooser = renderHook(useOwnerAnswerFiles, { onUnplaced: () => {} })
@@ -535,121 +539,6 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
   } finally { view.panel.unmount(); server.restore() }
 })
 
-test('a panel saves only the requests it changed, never its stale copy of one another panel saved since', () => {
-  // The chat's own block stays open while an app's answer sheet shows one of
-  // its requests. The block hydrated before the sheet saved a reply to that
-  // request (the sheet's panel saves through the same per-request path).
-  const block = mount([tone, regions])
-  const saved = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
-  try {
-    const empty = { drafts: {}, files: [] }
-    saveOwnerRequestDraftChanges('panel-chat', empty, {
-      drafts: { 'r-tone': { revision: 1, text: 'Casual, typed in the app', selected: [] } },
-      files: [{ name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }],
-    })
-    click(option(block.tree(), 'US'))
-    assert.equal(saved().drafts['r-tone'].text, 'Casual, typed in the app')
-    assert.deepEqual(saved().files.map(file => file.name), ['brief.pdf'])
-    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
-    // The block's own later edit of that request is still the block's to save.
-    type(block, 'How formal?', 'Formal')
-    assert.equal(saved().drafts['r-tone'].text, 'Formal')
-    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
-  } finally { block.panel.unmount() }
-})
-
-// Another panel on this chat (an app's answer sheet) saving its change to a
-// request, through the one save path both panels use: `before` is what that
-// panel hydrated, `after` what it holds now.
-const OTHER_PANEL = () => {}
-const saveFromOtherPanel = (before, after) => saveOwnerRequestDraftChanges('panel-chat', before, after, undefined, OTHER_PANEL)
-const brief = { name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-publish', status: 'done' }
-const storedDrafts = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
-
-test('a pick on the chat’s block after the sheet extended its reply rescues the newest reply, files and all', async () => {
-  const block = mount([publish])
-  try {
-    type(block, 'Publish the notes?', 'why now?')
-    saveFromOtherPanel(storedDrafts(), {
-      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
-      files: [brief],
-    })
-    // The block shows the one current reply at once, not its own older copy.
-    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, 'why now? and who reviewed it?')
-    click(option(block.tree(), 'Not now'))
-    click(submit(block.tree()))
-    await tick(); await tick()
-    assert.deepEqual(block.sent[0].answers, [{ request_id: 'r-publish', revision: 1, selected: ['1'] }])
-    assert.deepEqual(block.sent[0].attachments, [])
-    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
-  } finally { block.panel.unmount() }
-})
-
-test('a request closed elsewhere rescues the reply another panel saved last, and only then clears it', () => {
-  const block = mount([publish, tone])
-  try {
-    block.show({ authoritative: true })
-    type(block, 'Publish the notes?', 'why now?')
-    saveFromOtherPanel(storedDrafts(), {
-      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
-      files: [brief],
-    })
-    // Nothing was written back over the other panel's save.
-    assert.equal(storedDrafts().drafts['r-publish'].text, 'why now? and who reviewed it?')
-    assert.deepEqual(storedDrafts().files.map(file => file.name), ['brief.pdf'])
-    block.show({ requests: [tone] })
-    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
-    assert.equal(localStorage.getItem('qa-draft:panel-chat:owner-requests'), null)
-  } finally { block.panel.unmount() }
-})
-
-test('an answer another panel sent leaves the block’s copy too: its closing rescues nothing', () => {
-  const block = mount([publish, tone])
-  try {
-    block.show({ authoritative: true })
-    type(block, 'Publish the notes?', 'why now?')
-    type(block, 'How formal?', 'Casual')
-    const hydrated = storedDrafts()
-    // The sheet sent its reply to the approval: its draft is gone.
-    saveFromOtherPanel(hydrated, { drafts: { 'r-tone': hydrated.drafts['r-tone'] }, files: [] })
-    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, '')
-    block.show({ requests: [tone] })
-    assert.deepEqual(block.rescued, [], 'the sent reply is never offered again')
-    assert.equal(editor(block.tree(), 'How formal?').props.value, 'Casual', 'the block’s other drafts are its own')
-  } finally { block.panel.unmount() }
-})
-
-test('a file the block finishes as another panel saves a different request is still saved, and survives a reload', async () => {
-  // The chat's block uploads to one question while the app's sheet saves a
-  // file on another; both uploads finish in one batch, so the sheet's save
-  // reaches the block before the block's own save effect runs. Taking in the
-  // sheet's request must not count the block's finished file as saved.
-  const server = uploadServer()
-  let block = mount([tone, publish])
-  try {
-    editor(block.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'tone.pdf', { type: 'application/pdf' })])
-    await tick()
-    // As React batches: state updates land now, the render and its effects later.
-    let pending = false
-    setRerender(() => { pending = true })
-    server.release()
-    await tick(); await tick()
-    assert.equal(pending, true, 'the block’s upload finished, its save not yet run')
-    const hydrated = storedDrafts()
-    saveFromOtherPanel(hydrated, { ...hydrated, files: [...hydrated.files, brief] })
-    setRerender(() => block.panel.rerender())
-    block.panel.rerender()
-    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
-    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
-    assert.deepEqual(storedDrafts().files.map(file => `${file.group}:${file.name}`).sort(),
-      ['r-publish:brief.pdf', 'r-tone:tone.pdf'])
-    block.panel.unmount()
-    block = mount([tone, publish])
-    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
-    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
-  } finally { block.panel.unmount(); server.restore() }
-})
-
 test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {
   localStorage.setItem('qa-draft:panel-chat:owner-requests', JSON.stringify({ version: 1,
     drafts: {
@@ -929,6 +818,247 @@ test('an answer whose response was lost is not moved to the message box when its
   } finally { view.panel.unmount() }
 })
 
+// The workspace keeps a copy of a chat mounted in each world; both render
+// the chat's one record (ownerRequestsStore.js), and only the copy on screen
+// rescues into the chat's message box. The harness runs one panel at a time,
+// so the other world's copy acts here on the shared record directly.
+const SAVED = 'qa-draft:panel-chat:owner-requests'
+const savedDrafts = () => JSON.parse(localStorage.getItem(SAVED) || '{"drafts":{}}').drafts
+const otherCopy = action => dispatchOwnerRequests(ownerRequestsRecord('panel-chat'), action)
+const changed = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } })
+
+test('an offscreen copy never rescues an answer the copy on screen sent, and shows it sent', () => {
+  const view = mount([tone, regions])
+  view.show({ offscreen: true, authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    // The other copy, on screen, submits it.
+    const entry = view => ({ id: 'r-tone', index: 0, request: tone, answer: ownerRequestsRecord('panel-chat').state.drafts['r-tone'], files: [] })
+    otherCopy({ type: 'submit', entries: [entry()], cid: 'cid-other' })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [], 'an offscreen copy moves nothing to the message box')
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [], 'nor on coming on screen: the answer is on its way')
+    otherCopy({ type: 'submit_ok' })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(savedDrafts()['r-tone'], undefined, 'accepted: its draft goes')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+// An app's answer sheet (OwnerRequestAnswerSheet) is this panel over the same
+// record, listing one of the chat's requests while the chat's own block, here
+// the other copy, may hold them all.
+test('an app’s sheet for one request sends only its answer and leaves the block’s other drafts', async () => {
+  const sheet = mount([publish])
+  sheet.show({ onlyListed: true })
+  try {
+    otherCopy({ type: 'type', request: tone, text: 'Casual' })
+    otherCopy({ type: 'type', request: publish, text: 'why now?' })
+    assert.equal(editor(sheet.tree(), 'Publish the notes?').props.value, 'why now?', 'the block’s reply, to go on with')
+    type(sheet, 'Publish the notes?', 'why now? and who reviewed it?')
+    click(submit(sheet.tree()))
+    await tick()
+    assert.deepEqual(sheet.sent[0].answers, [{ request_id: 'r-publish', revision: 1, text: 'why now? and who reviewed it?' }])
+    assert.deepEqual(sheet.rescued, [])
+    sheet.panel.unmount()
+    assert.deepEqual(Object.keys(savedDrafts()), ['r-tone'])
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual')
+  } finally { sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('an app’s sheet never draws what the block pressed or sent for another request', () => {
+  const sheet = mount([publish])
+  try {
+    otherCopy({ type: 'press', entry: { id: 'r-restart', index: 0, request: restart, answer: null, files: [] } })
+    assert.ok(entryNode(sheet, 'r-restart'), 'the chat’s block shows it')
+    sheet.show({ onlyListed: true })
+    assert.equal(entryNode(sheet, 'r-restart'), undefined)
+    assert.ok(entryNode(sheet, 'r-publish'))
+  } finally { sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('typing left on a request closed while off screen is rescued once, on coming on screen', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  view.show({ offscreen: true })
+  try {
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual', 'kept for the copy that comes on screen')
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    assert.equal(savedDrafts()['r-tone'], undefined)
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.equal(view.rescued.length, 1, 'once')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('coming on screen under a barring card, typing on a request closed meanwhile is rescued once when it lifts', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  view.show({ offscreen: true })
+  try {
+    view.show({ offscreen: false, requests: [], hidden: true })
+    assert.deepEqual(view.rescued, [], 'a barring card closes nothing')
+    view.show({ requests: [regions], hidden: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('coming on screen, a copy waits for a list read after it is shown before judging what closed', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  // Off screen the chat view's list goes stale, so it is no longer current.
+  view.show({ offscreen: true, authoritative: false })
+  try {
+    // The stale list still lists a request the other copy saw close; one
+    // listing tone is never taken as closing anything either.
+    view.show({ offscreen: false, requests: [regions] })
+    assert.deepEqual(view.rescued, [], 'nothing judged on a stale list')
+    view.show({ requests: [regions], authoritative: true })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('typing in the other copy shows here at once', () => {
+  const view = mount([tone])
+  view.show({ offscreen: true })
+  try {
+    otherCopy({ type: 'type', request: tone, text: 'Formal' })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Formal')
+    assert.equal(savedDrafts()['r-tone'].text, 'Formal', 'and is saved')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('an answer refused while its copy is off screen is typing again here, rescued when its request closes', async () => {
+  let refuse
+  const view = mount([tone, regions], { answer: () => new Promise((_, reject) => { refuse = reject }) })
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    // This copy leaves the screen with the answer on its way; the refusal
+    // lands in the chat's record, which the copy on screen renders.
+    view.show({ offscreen: true })
+    refuse(changed)
+    await tick(); await tick()
+    assert.equal(savedDrafts()['r-tone'].sent, undefined, 'saved as typing again')
+    assert.equal(ownerRequestsRecord('panel-chat').state.drafts['r-tone'].sent, undefined)
+    view.show({ offscreen: false })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a refusal landing never puts its reply over an edit made meanwhile in the other copy', async () => {
+  let refuse
+  const view = mount([tone], { answer: () => new Promise((_, reject) => { refuse = reject }) })
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ offscreen: true })
+    refuse(changed)
+    await tick(); await tick()
+    otherCopy({ type: 'type', request: tone, text: 'Casual, but warm' })
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual, but warm')
+    view.show({ offscreen: false })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual, but warm')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a file that finishes uploading while its copy is off screen is attached for both copies and saved', async () => {
+  const server = uploadServer()
+  const view = mount([tone])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ offscreen: true })
+    server.release()
+    await tick(); await tick()
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files.map(file => file.name), ['brief.pdf'])
+    view.show({ offscreen: false })
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('a file still uploading for a closed request is handed to the message box once, by the copy on screen', async () => {
+  const server = uploadServer()
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }], 'the text moves at once')
+    // The file lands while this copy is off screen: the other copy hands it
+    // over; this one must not as well, now or on coming back.
+    view.show({ offscreen: true })
+    server.release()
+    await tick(); await tick()
+    assert.equal(view.rescued.length, 1, 'an offscreen copy hands nothing over')
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued.slice(1), [{ text: '', files: ['brief.pdf'], focus: false }], 'handed over once, on screen')
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.equal(view.rescued.length, 2, 'once')
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files, [])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('coming on screen while a closed request’s file uploads never moves its text a second time', async () => {
+  const server = uploadServer()
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ requests: [regions] })
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    server.release()
+    await tick(); await tick()
+    assert.deepEqual(view.rescued.slice(1), [{ text: '', files: ['brief.pdf'], focus: false }])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('a file sent while the block is gone and drawn again does not come back once the answer is accepted', async () => {
+  const server = uploadServer()
+  server.release()
+  let accept
+  const view = mount([tone], { answer: () => new Promise(resolve => { accept = resolve }) })
+  view.show({ authoritative: true })
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    click(submit(view.tree()))
+    await tick()
+    // The block leaves the page and is drawn again while the answer is on
+    // its way: the record and its upload list are the same ones.
+    view.panel.unmount()
+    const again = mount([tone], { fresh: false })
+    again.show({ authoritative: true })
+    accept({ status: 'started' })
+    await tick(); await tick()
+    again.show({ requests: [] })
+    again.show({ requests: [{ ...tone, revision: 2 }] })
+    assert.deepEqual(filesOf(again, 'r-tone').props.files, [], 'the sent file is gone for good')
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files, [])
+    assert.deepEqual(again.rescued, [])
+    again.panel.unmount()
+  } finally { server.restore(); localStorage.removeItem(SAVED) }
+})
+
 test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {
   const pick = {
     id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
@@ -1166,7 +1296,7 @@ test('stepped aside, a pressed Restart now stays read-only with only a Submitted
   } finally { view.panel.unmount() }
 })
 
-test('the historical line quietly says what happened without an action or arrow', () => {
+test('the historical line toggles its read-only prompts, without offering any request actions', () => {
   const asked = [
     { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
     { id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] },
@@ -1176,11 +1306,46 @@ test('the historical line quietly says what happened without an action or arrow'
     const row = line.result.current
     assert.equal(row.props['data-key'], 'owner-aside:1')
     const header = byClass(row, 'chat__tool-header')[0]
-    assert.match(text(header), /Asked 2 questions/)
-    assert.equal(header.type, 'div')
-    assert.equal(elements(row).some(node => node.type === 'button'), false)
+    assert.match(text(header), /Asked you 2 things/)
+    // Mixed kinds: each line names its own.
+    assert.deepEqual(byClass(row, 'owner-requests__trace-kind').map(node => text(node)).map(t => /Approval/.test(t) ? 'Approval' : /Restart/.test(t) ? 'Restart' : t), ['Approval', 'Restart'])
+    assert.equal(header.type, 'button')
+    assert.equal(header.props['aria-expanded'], false)
+    const list = () => byClass(line.result.current, 'owner-requests__trace-list')[0]
+    assert.equal(header.props['aria-controls'], list().props.id)
+    assert.equal(list().props.hidden, true)
+    click(header)
+    assert.equal(list().props.hidden, false)
+    assert.deepEqual(elements(row).filter(node => node.type === 'button'), [header])
+    click(header)
+    assert.equal(list().props.hidden, true)
   } finally { line.unmount() }
   assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
+})
+
+test('a lone approval keeps its marker in the heading, whatever the step line beside it says', () => {
+  // A compact read can strip owner_input's arguments, so the adjacent step may
+  // read "asked a question"; the trace's own heading always names the kind.
+  const asked = [{ id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [] }]
+  const line = renderHook(AsideTrace, { rowKey: 'k', asked })
+  try {
+    const header = byClass(line.result.current, 'chat__tool-header')[0]
+    assert.ok(header)
+    assert.match(text(header), /Asked for approval/)
+    assert.equal(byClass(line.result.current, 'owner-requests__trace-kind').length, 0)
+  } finally { line.unmount() }
+})
+
+test('a lone restart request is headed as one, not as a question', () => {
+  const asked = [{ id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] }]
+  const line = renderHook(AsideTrace, { rowKey: 'k', asked })
+  try {
+    const row = line.result.current
+    const header = byClass(row, 'chat__tool-header')[0]
+    assert.match(text(header), /"Asked for a restart"/)
+    assert.equal(byClass(row, 'chat__tool-icon')[0].props['data-tool-kind'], 'restart')
+    assert.equal(byClass(row, 'owner-requests__trace-kind').length, 0)
+  } finally { line.unmount() }
 })
 
 // On a phone the chooser sends the page to the background; meanwhile the

@@ -9,11 +9,15 @@ from unittest.mock import patch
 from app import models
 from app.app_capabilities import contract_and_digest
 from app.app_capabilities import contract_with_runtime_capabilities
+from app.app_capabilities import device_asset_origins
 from app.app_capabilities import diff_contracts
+from app.app_capabilities import runtime_declaration_from_contract
 from app.app_capabilities import normalize_runtime_capabilities
 from app.config import get_settings
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
-from test_app_fixtures import accept_app_consent, create_local_app, write_local_source
+from test_app_fixtures import (
+  accept_app_consent, create_local_app, release_before_asset_sites, write_local_source,
+)
 from tests.test_apps_install import (  # noqa: F401
   JSX,
   _bypass_cron_scaffold,
@@ -482,6 +486,20 @@ def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins
     normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
 
 
+def test_new_setup_needs_review_and_other_apps_keep_their_digest():
+  def contract(**setup):
+    return contract_and_digest(_manifest(**({"setup": setup} if setup else {})))
+  plain, plain_digest = contract()
+  scripted, _digest = contract(steps=["restore.sh"])
+  both, _digest = contract(steps=["restore.sh"], apt=["ffmpeg"])
+  assert "setup" not in plain
+  assert contract(steps=[], apt=[]) == (plain, plain_digest)
+  assert diff_contracts(plain, scripted)["widens"] is True
+  assert diff_contracts(scripted, both)["widens"] is True
+  assert diff_contracts(both, scripted)["widens"] is False
+  assert diff_contracts(scripted, plain)["widens"] is False
+
+
 def test_a_new_call_server_asks_again_and_dropping_one_does_not():
   def contract(*origins):
     return contract_and_digest(_manifest(capabilities=_media_call(origins=list(origins))))
@@ -569,6 +587,120 @@ def test_device_asset_cache_is_client_only_and_reviewed_by_size():
     "Download verified app assets into this browser's private storage."
   )
   assert device_cache["limits"]["max_bytes"] == 256 * 1024 * 1024
+
+
+def _asset_contract(**capabilities):
+  return contract_and_digest(_manifest(capabilities=capabilities))[0]
+
+
+def test_device_asset_cache_names_the_sites_its_files_may_come_from():
+  runtime = _asset_contract(**{
+    "device.asset-cache": {"version": 1, "origins": ["https://Models.Example.com/"]},
+  })["runtime"]
+
+  # Stored under its own key so a release without this grant can still read it.
+  assert runtime["device.asset-cache"]["download_origins"] == ["https://models.example.com"]
+  assert "origins" not in runtime["device.asset-cache"]
+
+
+def test_device_asset_cache_without_origins_reads_the_reviewed_network_sites():
+  contract = _asset_contract(**{
+    "device.asset-cache": {"version": 1},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  })
+
+  assert device_asset_origins(contract) == ["https://cdn.example.com"]
+  # Derived when read, never copied into the stored contract.
+  assert contract["runtime"]["device.asset-cache"].keys().isdisjoint(
+    {"origins", "download_origins"},
+  )
+  assert device_asset_origins(_asset_contract(**{"device.asset-cache": {"version": 1}})) == []
+
+
+def test_named_sites_win_over_network_sites():
+  contract = _asset_contract(**{
+    "device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  })
+
+  assert device_asset_origins(contract) == ["https://models.example.com"]
+
+
+@pytest.mark.parametrize("origins", [
+  [], "https://models.example.com", ["http://models.example.com"],
+  ["https://*.example.com"], ["https://localhost"],
+])
+def test_device_asset_cache_refuses_origins_that_are_not_exact_public_https(origins):
+  with pytest.raises(ValueError):
+    normalize_runtime_capabilities(_manifest(capabilities={
+      "device.asset-cache": {"version": 1, "origins": origins},
+    }))
+
+
+def test_adding_a_device_asset_site_asks_the_owner_again():
+  def contract(*origins):
+    return _asset_contract(**{"device.asset-cache": {"version": 1, "origins": list(origins)}})
+
+  before = contract("https://a.example.com")
+  assert not diff_contracts(before, contract("https://a.example.com"))["widens"]
+  assert diff_contracts(before, contract("https://a.example.com", "https://b.example.com"))["widens"]
+
+
+def test_dropping_named_asset_sites_for_wider_network_sites_asks_the_owner_again():
+  def contract(**extra):
+    return _asset_contract(**{"device.asset-cache": {"version": 1, **extra}, **_DIRECT_BOTH})
+
+  named = contract(origins=["https://a.example.com"])
+  inherited = contract()
+
+  assert diff_contracts(named, inherited)["widens"]
+  assert not diff_contracts(inherited, named)["widens"]
+  assert not diff_contracts(inherited, contract())["widens"]
+
+
+_DIRECT_BOTH = {
+  "network.direct": {
+    "version": 1, "origins": ["https://a.example.com", "https://b.example.com"],
+  },
+}
+
+
+@pytest.mark.parametrize("capabilities", [
+  {"device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]}},
+  {
+    "device.asset-cache": {"version": 1},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  },
+  {
+    "device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  },
+], ids=["named", "inherited", "named-and-network"])
+def test_a_rolled_back_release_can_still_rebuild_the_contract_and_the_upgrade_keeps_the_sites(
+  monkeypatch, capabilities,
+):
+  stored = _asset_contract(**capabilities)
+  sites = device_asset_origins(stored)
+
+  with monkeypatch.context() as older_release:
+    previous_declaration = release_before_asset_sites(older_release)
+    # The older metadata edit re-parses what it stored; this used to raise
+    # "Capability `device.asset-cache` does not take origins".
+    rebuilt = normalize_runtime_capabilities(
+      {"capabilities": previous_declaration(stored)},
+    )
+
+  assert "device.asset-cache" in rebuilt
+  # Re-upgrading: the untouched contract still reads its sites, and a contract
+  # rebuilt from the source manifest is the one that was reviewed.
+  assert device_asset_origins(stored) == sites
+  assert _asset_contract(**capabilities) == stored
+  assert runtime_declaration_from_contract(stored)["device.asset-cache"].get("origins") == (
+    sites if "origins" in capabilities["device.asset-cache"] else None
+  )
+  assert normalize_runtime_capabilities(
+    {"capabilities": runtime_declaration_from_contract(stored)},
+  ) == stored["runtime"]
 
 
 def test_device_storage_is_a_small_reviewed_invoke_capability():
@@ -920,7 +1052,7 @@ def test_matching_digest_is_persisted_with_explicit_system_identity(
   assert response.json()["capability_contract"] == contract
   # A Store app is dormant until accepted, so its first run waits for that.
   launch.assert_not_called()
-  with patch("app.routes.app_consent.launch_app_job") as first_run:
+  with patch("app.app_jobs.launch_app_job") as first_run:
     accept_app_consent(client, auth, app.id)
   first_run.assert_called_once_with(
     app.id, Path(app.source_dir) / "memory-job.sh", Path(app.source_dir),

@@ -181,7 +181,7 @@
 .canvas-file-export__actions .canvas-file-export__primary.canvas-owner-confirm__caution {
   border-color: var(--danger-fill, var(--danger));
   background: var(--danger-fill, var(--danger));
-  color: var(--accent-fg);
+  color: var(--danger-fg, var(--status-fg, var(--accent-fg)));
 }
 
 @media (max-width: 480px) {
@@ -560,7 +560,9 @@
   background: rgba(0, 0, 0, .6);
   backdrop-filter: blur(6px);
 }
+.canvas-credits:focus { outline: none; }
 .canvas-credits__sheet { gap: 14px; }
+.canvas-credits__recheck { flex: none; }
 .canvas-credits__amount { display: flex; align-items: baseline; gap: 8px; padding: 2px 2px 0; }
 .canvas-credits__figure { font-size: 34px; font-weight: 800; line-height: 1; letter-spacing: -.02em; }
 .canvas-credits__unit { color: var(--muted); font-size: 14px; font-weight: 600; }
