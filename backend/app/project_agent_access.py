@@ -176,13 +176,15 @@ def sharing_changed(project_id: str) -> None:
 
 
 def system_prompt(
-  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None,
+  role: AgentRole, *, project_name: str, room: Room, custom: str | None,
   member: str | None = None,
 ) -> str:
   """The whole system prompt of a confined project agent. Like an app's room
-  agent it gets no constitution, recent chats or Memory, only its reach and
-  the project's own context (instructions, knowledge). ``member`` names the
-  project member whose own chat this is (``project_guest_chats``)."""
+  agent it gets no constitution, recent chats or Memory, only its reach. The
+  project's own context (instructions, knowledge, failed builds) comes with
+  each message instead (``chat``), as in a private project: a provider keeps
+  the prompt a session started with, so there it would never change. ``member``
+  names the project member whose own chat this is (``project_guest_chats``)."""
   reach = {
     "read": f"You can read this project's files in {room.data}, but not change them.",
     "write": f"You can read and change this project's files in {room.data}.",
@@ -207,8 +209,6 @@ def system_prompt(
       "own chat; the project's owner does not read it. Your questions and "
       f"approval requests go to {member}."
     )
-  if context and role.spec.data is not None:
-    prompt += "\n\n" + context.strip()
   if custom:
     prompt += "\n\nThis chat's own instructions follow.\n\n" + custom.strip()
   return prompt

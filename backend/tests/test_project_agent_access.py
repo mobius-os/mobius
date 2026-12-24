@@ -188,25 +188,25 @@ def test_only_a_bearer_naming_its_project_is_a_room_key():
   assert app_key.project == "" and app_key.subject == "app:4"
 
 
-def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp_path):
+def test_the_project_prompt_states_its_reach(tmp_path):
   from app.agent_roles import Room
   role = AgentRole("read", ("ask",), "")
   room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files", outbox=tmp_path / "out")
   prompt = project_agent_access.system_prompt(
-    role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
+    role, project_name="Game", room=room, custom=None,
   )
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
-  assert "<project_context>" in prompt and "owner_input" in prompt
+  assert "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
     room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2", outbox=tmp_path / "o2"),
-    context="<project_context>secret</project_context>", custom=None,
+    custom=None,
   )
-  assert "secret" not in empty and "empty folder" in empty
+  assert "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch):
+async def _run_turn(chat_id, monkeypatch, *, turn=""):
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_writer import StartTurn, get_writer
@@ -229,10 +229,10 @@ async def _run_turn(chat_id, monkeypatch):
   monkeypatch.setattr(chat_module, "_complete_turn", fake_complete)
   monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
   monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
-  run_id = f"run-{chat_id}"
+  run_id = f"run-{chat_id}{turn}"
   get_writer().submit(StartTurn(
     chat_id=chat_id, run_token=run_id,
-    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{chat_id}"},
+    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{chat_id}{turn}"},
     title_source="Look.", default_provider="claude",
   )).result(timeout=5)
   create_broadcast(chat_id)
@@ -288,12 +288,37 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   # The owner's own agent keeps its ordinary priority.
   assert "--guest-limits" not in fence
   assert str(root) not in fence
-  assert "own copy" in call["skill_text"]
+  assert "own copy" in call["user_message"]
   claims = tokens.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims.get("scope") is None and claims["agent_project"] == project["id"]
   assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", PACKAGES, "web"]
   assert "Edit access" in call["skill_text"] and "Pixel game" in call["skill_text"]
   assert "install packages" in call["skill_text"] and "cannot install" not in call["skill_text"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_projects_chat_hears_its_current_instructions_with_every_message(
+  client, auth, db, monkeypatch,
+):
+  """A provider keeps the system prompt its session started with, so what can
+  change (instructions, failed builds) comes with the message, never there."""
+  from app import project_builders, project_knowledge
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  root = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+
+  async def told(instructions, turn):
+    (root / project_knowledge.INSTRUCTIONS).parent.mkdir(parents=True, exist_ok=True)
+    (root / project_knowledge.INSTRUCTIONS).write_text(instructions)
+    call = await _run_turn(chat.id, monkeypatch, turn=turn)
+    assert call["user_message"].endswith("Look.")
+    return call["user_message"], call["skill_text"]
+  first, prompt = await told("Write in British English.", "-1")
+  assert "British English" in first and "British English" not in prompt and "<project_context>" not in prompt
+  monkeypatch.setattr(project_builders, "failed_builds", lambda *_args: [{"name": "site", "log_end": "boom at line 3"}])
+  second, _prompt = await told("Write in Bosnian.", "-2")
+  assert "Bosnian" in second and "British English" not in second and "boom at line 3" in second
 
 
 @pytest.mark.asyncio

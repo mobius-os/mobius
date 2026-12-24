@@ -7032,8 +7032,13 @@ async def _run_chat_impl_with_db(
     # unchanging, so re-sending it every message would just waste the context
     # window. Compose app-context + report into one block so the report keeps
     # its place right AFTER </app_context>.
-    # A room agent's reach is in its system prompt; it gets only the report.
-    block = "" if room_role is not None else app_context_block
+    # An app's room agent has its reach in its system prompt, so it gets only
+    # the report. A shared project's gets the project's own context (as
+    # instructions and builds stand now) unless its role reaches no files.
+    block = (
+      app_context_block if room_role is None or (room_project is not None and room_role.spec.data is not None)
+      else ""
+    )
     if starts_fresh:
       report_block = _build_app_report_block(db, chat_id, settings.data_dir)
       if report_block:
@@ -7503,11 +7508,10 @@ async def _run_chat_impl_with_db(
   )
   try:
     if app_room is not None and room_project is not None:
-      # Derived every turn too; it carries the project's own context.
+      # Derived every turn too.
       from app import project_agent_access
       system_prompt = project_agent_access.system_prompt(
-        room_role, project_name=room_project.name, room=app_room,
-        context=app_context_block, custom=custom_prompt,
+        room_role, project_name=room_project.name, room=app_room, custom=custom_prompt,
         member=room_member.display_name if room_member is not None else None,
       )
     elif app_room is not None:

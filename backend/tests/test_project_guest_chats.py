@@ -273,7 +273,7 @@ def test_a_members_agent_is_told_whom_it_serves_and_credits_them(client, auth, d
   monkeypatch.setattr(project_agent_access, "tools_prompt", lambda role, room: "")
   prompt = project_agent_access.system_prompt(
     project_agent_access.SHARED_ROLE, project_name="Shared", room=SimpleNamespace(data="/project"),
-    context="", custom=None, member="Sam",
+    custom=None, member="Sam",
   )
   assert "You are talking with Sam" in prompt and "owner does not read it" in prompt
 
