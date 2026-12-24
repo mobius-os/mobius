@@ -38,8 +38,11 @@ and nothing the project's .gitignore excludes); everything else in it
 private to the workspace. It starts as a copy of exactly those files, after a free
 space check, with its own Git clone (copied, never hard-linked), so
 destructive Git in it touches nobody else, and the project's own history is
-out of the room's reach. Idle workspaces are reclaimed when the disk runs
-low (``reclaim_idle``); the next run starts a fresh copy.
+out of the room's reach. A member's own agent gets only the commits made since
+they joined (``_clone``). Idle workspaces are reclaimed when the disk runs
+low (``reclaim_idle``); the next run starts a fresh copy. What a member's
+agents keep on disk is bounded (``member_agent_storage``), and goes once
+nobody can use their chats (``discard``).
 
 What a workspace shares has changed over time (``SHARING_RULE``). A copy made
 under an earlier rule keeps the files that rule kept private to it out of the
@@ -65,7 +68,9 @@ import logging
 import os
 import shutil
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -105,16 +110,18 @@ class Workspace:
   # Whose edits these are when the chat is a project member's own
   # (``project_guest_chats.member_of``); otherwise the agent's.
   author_key: str | None = None
+  joined_at: datetime | None = None  # when that member joined
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   kept_newer: list = field(default_factory=list)  # set by the last publish
   held_deletions: list = field(default_factory=list)  # set by the last publish (mass removal)
   too_large: list = field(default_factory=list)  # published files grown past the size limit (last publish)
+  never_published: list = field(default_factory=list)  # files made here over the size limit (last publish)
   unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
-  told_partial: bool = False
   no_room: str | None = None  # why the last publish was refused for room (a member's chat)
+  over_room: str | None = None  # why what adds files here is stopped (``member_agent_storage``)
   reused: list = field(default_factory=list)  # names more than one change of the last publish wrote
   # The old names of the renames that last publish held back with its batch:
   # taking in keeps them as they are, so each is still a rename (``publish``).
@@ -142,7 +149,9 @@ class StepReport:
   removed_earlier: int = 0  # removals already published before the held ones
   # Files that publish but grew past the size limit: neither published nor removed.
   too_large: list[str] = field(default_factory=list)
-  partial: bool = False  # the copy has more files than a scan follows (said once per run)
+  # Files made in this copy over the size limit: the project never had them.
+  never_published: list[str] = field(default_factory=list)
+  partial: bool = False  # the copy has more files than a scan follows
   # Not taken in: a link stands where the file or one of its folders should be.
   blocked: list[str] = field(default_factory=list)
   # Files or folders the scan could not read: neither published nor removed.
@@ -161,6 +170,8 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  # A member's agent has used the room it is given: what they are told.
+  over_room: str | None = None
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
 
   def note(self) -> str | None:
@@ -213,6 +224,14 @@ class StepReport:
         f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so neither published nor removed: "
         f"{_names(self.too_large)}. The project keeps its last published version."
       )
+    if self.never_published:
+      parts.append(
+        f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so only in your copy and never in the "
+        f"project: {_names(self.never_published)}. Nobody else can see or open it there. Make it smaller or split it "
+        "if the project needs it, and say in your reply which files did not reach the project."
+      )
+    if self.over_room:
+      parts.append(self.over_room)
     if self.no_room:
       parts.append(f"Nothing was published: {self.no_room} Your changes stay in your copy.")
     if self.reused:
@@ -231,7 +250,8 @@ class StepReport:
     if self.partial:
       parts.append(
         f"This project has more than {project_scan.MAX_TRACKED_FILES} files, more than Möbius follows: "
-        "changes to files past that point may not publish, and none of them is removed from the project."
+        "changes to files past that point may not publish, and none of them is removed from the project. "
+        "Say so in your reply: files you add may never reach the project."
       )
     if self.kept_private:
       shadowing = (
@@ -276,9 +296,10 @@ def active(chat_id: str) -> Workspace | None:
   return _active.get(chat_id)
 
 
-def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None] | None:
-  """(project id, project folder, name and actor its edits are credited to)
-  when this chat's agent works in a project's edit room
+def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None, datetime | None] | None:
+  """(project id, project folder, name and actor its edits are credited to,
+  when that person joined if it is a member's own chat) when this chat's agent
+  works in a project's edit room
   (``project_agent_access.role_for``), else None. A member's own chat's edits
   are theirs (``project_guest_chats``)."""
   from app import models, project_agent_access, project_guest_chats
@@ -294,8 +315,8 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None] | None:
       return None
     member = project_guest_chats.member_of(db, chat.id)
     if member is not None:
-      return str(project.id), _project_root(project), str(member.display_name), f"member:{member.id}"
-    return str(project.id), _project_root(project), chat.title or "Project agent", None
+      return str(project.id), _project_root(project), str(member.display_name), f"member:{member.id}", member.joined_at
+    return str(project.id), _project_root(project), chat.title or "Project agent", None, None
 
 
 # The server's own half-written files in a workspace (``write_file``); one a
@@ -535,15 +556,8 @@ def _seed(ws: Workspace) -> None:
   _make_room_for(size + (_tree_bytes(ws.root / ".git") if has_git else 0))
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
-    # A local clone copies the objects and writes a fresh config, so nothing a
-    # confined project's own settings name (hooks, filters, the file-system
-    # monitor; project_git) runs here.
-    subprocess.run(
-      ["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(ws.root), str(ws.folder)],
-      check=True, capture_output=True, timeout=300, stdin=subprocess.DEVNULL,
-    )
-    subprocess.run(["git", "-C", str(ws.folder), "reset", "--quiet"], check=False,
-                   capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    _clone(ws, ws.folder)
+    _match_index(ws)
   else:
     ws.folder.mkdir(parents=True, exist_ok=True)
   large = {}
@@ -562,6 +576,57 @@ def _seed(ws: Workspace) -> None:
   _write_bases(ws, bases)
   _write_executable(ws, executable, bases)
   _write_meta_json(ws, "as-copied.json", large)
+  _write_identity(ws)
+
+
+def _git(*args: str, check: bool = True, timeout: int = 300) -> int:
+  return subprocess.run(["git", *args], check=check, capture_output=True, timeout=timeout,
+                        stdin=subprocess.DEVNULL).returncode
+
+
+def _clone(ws: Workspace, folder: Path) -> None:
+  """The copy's own Git in ``folder``, nothing checked out. A member's agent
+  gets the current branch's commits since the member joined (at least the
+  latest one, which holds the files as they stand): older commits and other
+  branches can hold what was taken out before anyone was invited."""
+  if ws.joined_at is None:
+    # A local clone copies the objects and writes a fresh config, so nothing a
+    # confined project's own settings name (hooks, filters, the file-system
+    # monitor; project_git) runs here.
+    _git("clone", "--quiet", "--no-hardlinks", "--no-checkout", str(ws.root), str(folder))
+    return
+  # Leaving commits out makes Git read the source's settings, so it reads
+  # those of a clean repository that only borrows the project's objects.
+  source = ws.meta / "history.git"
+  shutil.rmtree(source, ignore_errors=True)
+  _git("clone", "--quiet", "--bare", "--shared", "--no-tags", str(ws.root), str(source))
+  recent = ["clone", "--quiet", "--no-local", "--no-checkout", "--single-branch", "--no-tags"]
+  since = f"--shallow-since={ws.joined_at:%Y-%m-%dT%H:%M:%S}Z"
+  if _git(*recent, since, str(source), str(folder), check=False):  # no commit since
+    _git(*recent, "--depth=1", str(source), str(folder))
+  shutil.rmtree(source, ignore_errors=True)
+
+
+def _match_index(ws: Workspace) -> None:
+  _git("-C", str(ws.folder), "reset", "--quiet", check=False, timeout=120)
+
+
+def _forget_older_history(ws: Workspace) -> None:
+  """Replace the Git of a member's copy made with the project's whole
+  history. The files stay as they are; commits the agent made in it go."""
+  fresh = ws.meta / "clone"
+  shutil.rmtree(fresh, ignore_errors=True)
+  if (ws.root / ".git").is_dir():
+    _clone(ws, fresh)
+  held = ws.folder / ".git"
+  if held.is_dir() and not held.is_symlink():
+    shutil.rmtree(held)
+  elif os.path.lexists(held):
+    held.unlink()
+  if fresh.exists():
+    os.rename(fresh / ".git", held)
+    shutil.rmtree(fresh, ignore_errors=True)
+    _match_index(ws)
   _write_identity(ws)
 
 
@@ -723,16 +788,18 @@ async def prepare(chat_id: str) -> Workspace | None:
   found = await asyncio.to_thread(_shared_project, chat_id)
   if found is None:
     return None
-  project_id, root, name, author_key = found
+  project_id, root, name, author_key, joined_at = found
   base = workspaces_root() / chat_id
   ws = Workspace(
     chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name,
-    author_key=author_key,
+    author_key=author_key, joined_at=joined_at,
   )
   if not ws.folder.exists() or _recorded_project(ws) != project_id:
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)
     await asyncio.to_thread(_seed, ws)
+  elif joined_at is not None and not _recorded(ws).get("since_joined"):
+    await asyncio.to_thread(_forget_older_history, ws)
   return ws
 
 
@@ -755,6 +822,8 @@ def _recorded_project(ws: Workspace) -> str | None:
 def _write_identity(ws: Workspace) -> None:
   storage_io.atomic_write(_identity_path(ws), json.dumps({
     "project_id": ws.project_id, "sharing_rule": SHARING_RULE,
+    # Its Git holds only commits since the member joined (``_clone``).
+    "since_joined": ws.joined_at is not None,
   }), mode=0o600)
 
 
@@ -848,6 +917,14 @@ def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[st
   return sorted(path for path in seen.unread if path in seen.unread_folders or _publishes(path, rules))
 
 
+def _never_published(ws: Workspace, seen: project_scan.Scan, bases: dict[str, str]) -> list[str]:
+  """Files over the size limit that this copy made (or changed since it
+  started with them): the project has them, if at all, as they were."""
+  copied = _meta_json(ws, "as-copied.json")
+  return sorted(path for path in seen.oversized
+                if path not in bases and not _as_copied(ws, path, copied))
+
+
 async def publish(ws: Workspace, *, builds: bool = False) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
@@ -866,6 +943,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
+  ws.never_published = await asyncio.to_thread(_never_published, ws, seen, bases) if seen.oversized else []
   ws.no_room = None
   ws.reused, ws.reused_moves = [], []
   ws.unread = _unread(seen, rules)
@@ -1283,14 +1361,12 @@ async def step(
     if began_hold and not published:
       project_autobuild.settle(ws.project_id, turn)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
-    partial = ws.partial and not ws.told_partial
-    ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked, unread=list(ws.unread),
+                    list(ws.too_large), list(ws.never_published), ws.partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+                    over_room=ws.over_room, reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
@@ -1311,6 +1387,8 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),
     large_behind=_untold(ws, "large_behind", report.large_behind),
+    never_published=_untold(ws, "never_published", report.never_published),
+    partial=bool(report.partial and _untold(ws, "partial", [""])),
   ).note()
 
 
@@ -1366,13 +1444,17 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
     _active[chat_id] = ws
     with contextlib.suppress(OSError):
       _clean_marker(ws).unlink(missing_ok=True)
-    watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
+    watchers = [asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")]
+    if ws.author_key:
+      from app import member_agent_storage
+      watchers.append(asyncio.create_task(member_agent_storage.keep_within_room(ws), name=f"room-{chat_id}"))
     try:
       await step(ws)
       yield ws
     finally:
-      watcher.cancel()
-      await asyncio.gather(watcher, return_exceptions=True)
+      for watcher in watchers:
+        watcher.cancel()
+      await asyncio.gather(*watchers, return_exceptions=True)
       try:
         # The turn's last publish rebuilds results; were it to publish
         # nothing, the turn's ``agent_run_completed`` row still does. Only
@@ -1389,6 +1471,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
   finally:
     if _in_use.get(chat_id, 0) <= 1:
       _in_use.pop(chat_id, None)
+      if chat_id in _discarding:
+        await discard([chat_id])
     else:
       _in_use[chat_id] -= 1
 
@@ -1446,13 +1530,51 @@ def _holds_unpublished(ws: Workspace) -> bool:
   )
 
 
-async def reclaim_idle(idle_seconds: float) -> int:
+# Copies to delete once the run still using them has ended (``discard``).
+_discarding: set[str] = set()
+
+
+async def discard(chat_ids: Collection[str]) -> None:
+  """Delete the copies of chats nobody can use any more (a member who is no
+  longer in the project, or deleted the chat), unpublished work included:
+  right away, or when the run still ending has published its last."""
+  doomed = []
+  for chat_id in chat_ids:
+    if chat_id in _in_use:
+      _discarding.add(chat_id)
+      continue
+    _discarding.discard(chat_id)
+    doomed.append(_set_aside(workspaces_root() / chat_id))
+  await asyncio.to_thread(_remove, [folder for folder in doomed if folder is not None])
+
+
+def _set_aside(folder: Path) -> Path | None:
+  """Move a copy out of its chat's way before deleting it, so a run starting
+  meanwhile finds none and seeds a fresh one. Called on the event loop, with
+  no await since the ``_in_use`` check."""
+  target = folder.with_name(f"{_RECLAIMING}{folder.name}-{time.time_ns()}")
+  try:
+    os.rename(folder, target)
+  except OSError:
+    return None
+  return target
+
+
+def _remove(folders: list[Path]) -> int:
+  freed = 0
+  for folder in folders:
+    freed += _tree_bytes(folder)
+    shutil.rmtree(folder, ignore_errors=True)
+  return freed
+
+
+async def reclaim_idle(idle_seconds: float, *, only: Collection[str] | None = None) -> int:
   """Remove workspaces no run has used for ``idle_seconds`` (the storage
   guard's reclaim, when the disk runs low), and only those whose last run
   ended with everything published (``_holds_unpublished``; the ``clean``
   marker). What stays private to such a workspace (installed dependencies,
   build output, its clone's own commits) is what a fresh copy rebuilds or
-  never shared. Returns the bytes freed."""
+  never shared. ``only``: just these chats' copies. Returns the bytes freed."""
   root = workspaces_root()
   try:
     entries = list(os.scandir(root))
@@ -1461,6 +1583,8 @@ async def reclaim_idle(idle_seconds: float) -> int:
   now = time.time()
   doomed: list[Path] = []
   for entry in entries:
+    if only is not None and entry.name not in only:
+      continue
     if entry.name.startswith(_RECLAIMING):
       doomed.append(Path(entry.path))  # left by an interrupted reclaim
       continue
@@ -1474,18 +1598,7 @@ async def reclaim_idle(idle_seconds: float) -> int:
       used = 0.0
     if now - used < idle_seconds:
       continue
-    # Moved aside on this loop, with no await since the _in_use check, so a
-    # run starting now finds no workspace and seeds a fresh one.
-    target = root / f"{_RECLAIMING}{entry.name}-{int(now)}"
-    with contextlib.suppress(OSError):
-      os.rename(entry.path, target)
+    target = _set_aside(Path(entry.path))
+    if target is not None:
       doomed.append(target)
-
-  def remove() -> int:
-    freed = 0
-    for folder in doomed:
-      freed += _tree_bytes(folder)
-      shutil.rmtree(folder, ignore_errors=True)
-    return freed
-
-  return await asyncio.to_thread(remove) if doomed else 0
+  return await asyncio.to_thread(_remove, doomed) if doomed else 0

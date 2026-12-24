@@ -133,6 +133,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         role: membership.role,
         ownerName: ownerName || owner?.display_name || '',
         members: membership.members,
+        fileCap: membership.query.data?.file_cap || null,
       }}
     />
     </>

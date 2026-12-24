@@ -266,7 +266,7 @@ def test_a_members_agent_is_told_whom_it_serves_and_credits_them(client, auth, d
   from app import agent_workspaces, project_agent_access
   project, member_id, sam = _member(client, auth)
   chat = _start(client, project, sam)
-  _p, _root, name, author_key = agent_workspaces._shared_project(chat["id"])
+  _p, _root, name, author_key, _joined = agent_workspaces._shared_project(chat["id"])
   assert (name, author_key) == ("Sam", f"member:{member_id}")
 
   monkeypatch.setattr(project_agent_access, "web_sentence", lambda room: "")
@@ -443,12 +443,12 @@ def test_a_removed_members_unpublished_edits_never_land(client, auth, db):
   asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
 
-  # Denied: edits made before a removal stay in the copy.
+  # Denied: edits not published before a removal.
   (kim_ws.folder / "notes.md").write_text("plan\nkim after removal\n")
   assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
   asyncio.run(agent_workspaces.step(kim_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
-  assert (kim_ws.folder / "notes.md").read_text() == "plan\nkim after removal\n"
+  assert not kim_ws.folder.exists()  # their copy went with them
   db.expire_all()
   actors = {row.actor_key for row in db.query(models.ProjectChange).filter_by(project_id=project)}
   assert f"member:{kim_id}" not in actors

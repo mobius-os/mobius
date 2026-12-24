@@ -499,6 +499,20 @@ def test_storage_stop_spares_a_run_the_owner_continued(monkeypatch):
     other.close()
 
 
+def test_one_runs_commands_can_be_stopped_alone(monkeypatch):
+  filling = _Turn(f"filling-alone-{uuid4().hex}", command_name="curl")
+  other = _Turn(f"other-alone-{uuid4().hex}", command_name="curl")
+  try:
+    _scoped_to(monkeypatch, *filling.pids, *other.pids)
+
+    assert process_groups.stop_agent_commands(only_marker=filling.marker) == 1
+    assert _ended(filling.command)
+    assert filling.runtime.poll() is None and _alive(other.command)
+  finally:
+    filling.close()
+    other.close()
+
+
 def test_storage_stop_never_leaves_a_process_frozen(monkeypatch):
   """A stopped process still dies: SIGKILL ends it without a SIGCONT."""
   turn = _Turn(f"frozen-{uuid4().hex}", command_name="tar")

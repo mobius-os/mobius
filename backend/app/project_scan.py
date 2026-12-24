@@ -239,6 +239,25 @@ def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None =
   return found
 
 
+def over_file_cap(root: Path) -> bool:
+  """Whether the project has more files than Möbius follows, so that some of
+  what is added or changed in it may never reach everyone (``scan``). Counts
+  names only."""
+  found = 0
+  try:
+    rules = IgnoreRules.for_root(root)
+  except OSError:
+    return False
+  for current, dirs, files in os.walk(root, followlinks=False):
+    folder = Path(current).relative_to(root).as_posix()
+    prefix = "" if folder == "." else f"{folder}/"
+    dirs[:] = [name for name in dirs if included(f"{prefix}{name}/x", rules)]
+    found += sum(included(f"{prefix}{name}", rules) for name in files)
+    if found > MAX_TRACKED_FILES:
+      return True
+  return False
+
+
 def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None) -> Scan:
   """Every included file under ``root`` with its revision."""
   rules = rules if rules is not None else IgnoreRules.for_root(root)

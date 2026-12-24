@@ -317,8 +317,11 @@ def _agent_runtime_processes(marked: dict[int, _MarkedProcess]) -> set[int]:
   return runtime
 
 
-def stop_agent_commands(*, spare_markers: frozenset[str] = frozenset()) -> int:
-  """Freeze, then kill, every command agent runs or app jobs started.
+def stop_agent_commands(
+  *, spare_markers: frozenset[str] = frozenset(), only_marker: str | None = None,
+) -> int:
+  """Freeze, then kill, every command agent runs or app jobs started, or just
+  the run's whose marker is ``only_marker``.
 
   For a volume about to fill: the writer is almost always a command an agent
   started (an install, a download, a build) or a scheduled app job, and
@@ -339,6 +342,7 @@ def stop_agent_commands(*, spare_markers: frozenset[str] = frozenset()) -> int:
     (pid, proc.start_ticks)
     for pid, proc in marked.items()
     if proc.marker not in spare_markers
+    and (only_marker is None or proc.marker == only_marker)
     and pid not in runtime
     and proc.name not in spared_names
   ]
