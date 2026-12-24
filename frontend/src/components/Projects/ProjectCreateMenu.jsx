@@ -4,6 +4,7 @@ import { Plus, Folder, ArrowLeft } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
+import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api } from '../../api/client.js'
@@ -14,6 +15,8 @@ import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
 import { defaultProjectName, globalProjectTemplates, shortTypeName } from '../../lib/projectTypes.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
+import { useDownloadedTemplate, useProjectTypeDownloads } from './useProjectTypeDownloads.js'
+import { AppConsentRequest } from '../AppCanvas/AppConsentPanel.jsx'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import { entriesFromFolder, entriesFromZip, prepareImport, takeChosenFiles } from '../../lib/projectImportFiles.js'
 import { inviteHandle } from '../../lib/mobiusAccount.js'
@@ -65,8 +68,11 @@ export default function ProjectCreateMenu({
     [templates],
   )
 
+  const downloads = useProjectTypeDownloads(availableTemplates)
   const coreTemplates = availableTemplates.filter(template => template.source_app_id == null)
-  const appTemplates = availableTemplates.filter(template => template.source_app_id != null)
+  // One order by app, so a type keeps its place once its app is installed.
+  const appTypes = [...availableTemplates.filter(template => template.source_app_id != null), ...downloads]
+    .sort((a, b) => String(a.source_app_name || '').localeCompare(String(b.source_app_name || '')))
 
   // New project: name, type and who works on it, chosen together.
   const [templateKey, setTemplateKey] = useState('')
@@ -81,7 +87,15 @@ export default function ProjectCreateMenu({
   const [copied, setCopied] = useState(false)
   // 'creating' while the project is made, 'inviting' while invitations go out.
   const [phase, setPhase] = useState(null)
-  const selectedTemplate = availableTemplates.find(template => template.key === templateKey) || availableTemplates[0]
+  const downloadedTemplate = useDownloadedTemplate(templateKey, availableTemplates)
+  const selectedDownload = downloads.find(download => download.key === templateKey) || null
+  const selectedTemplate = selectedDownload ? null
+    : availableTemplates.find(template => template.key === templateKey) || downloadedTemplate || availableTemplates[0]
+  const selectedType = selectedDownload || selectedTemplate
+  // The download whose access request is wanted: once installed it asks at
+  // once, and Not now puts it off.
+  const [askingKey, setAskingKey] = useState('')
+  const asking = view === 'types' && selectedDownload?.state === 'needs-access' && askingKey === selectedDownload.key
 
   // The send-by-handle route refuses every handle when this Möbius has no
   // @handle of its own or isn't signed in to a Möbius account, so adding
@@ -99,7 +113,7 @@ export default function ProjectCreateMenu({
 
   function openDialog() {
     setOpen(true); setView('types'); setError(''); setSummary(null); setCopied(false)
-    setTemplateKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false)
+    setTemplateKey(''); setAskingKey(''); setNewName(''); setSharing('private'); setHandles([]); setHandleDraft(''); setWantLink(false)
   }
   function closeDialog() {
     if (busyKey) return
@@ -109,13 +123,13 @@ export default function ProjectCreateMenu({
   // Each screen replaces the one before it, focused control included: going on
   // focuses the new screen's first control, and going back the control that
   // opened the screen just left (its `data-opens`).
-  const screen = summary ? 'summary' : view
+  const screen = summary ? 'summary' : asking ? 'access' : view
   const shownScreenRef = useRef(null)
   useLayoutEffect(() => {
     const left = shownScreenRef.current
     shownScreenRef.current = open ? screen : null
     if (!open || !left || left === screen) return
-    const opener = cardRef.current.querySelector(`[data-opens="${left}"]`)
+    const opener = cardRef.current.querySelector(`[data-opens="${left}"]:not(:disabled)`)
     const target = opener || firstItemRef.current || cardRef.current
     target.focus({ preventScroll: true })
     target.scrollIntoView({ block: 'nearest' })
@@ -138,6 +152,7 @@ export default function ProjectCreateMenu({
 
   async function createProject(event) {
     event?.preventDefault()
+    if (selectedDownload) { continueDownload(selectedDownload); return }
     if (busyKey || !selectedTemplate) return
     // A handle still in the box counts, but only once it is a real @handle:
     // nothing is created while the box holds something that is not.
@@ -163,6 +178,13 @@ export default function ProjectCreateMenu({
       setBusyKey(null)
       setPhase(null)
     }
+  }
+
+  // Get, Try again or Review access: the next step toward a type not usable yet.
+  function continueDownload(download) {
+    if (download.state !== 'missing' && download.state !== 'needs-access') return
+    setAskingKey(download.key)
+    if (download.state === 'missing') void download.get()
   }
 
   async function copyLink() {
@@ -269,13 +291,14 @@ export default function ProjectCreateMenu({
   const appSources = sources?.management === 'linked' && Array.isArray(sources?.apps) ? sources.apps : []
 
   const typeCard = template => {
-    const aboutId = template.description ? `project-new-about-${availableTemplates.indexOf(template)}` : undefined
+    const aboutId = template.description ? `project-new-about-${template.key}` : undefined
+    const needsDownload = template.state === 'missing' || template.state === 'installing'
     return <button
       key={template.key}
       type="button"
       role="radio"
-      aria-checked={selectedTemplate?.key === template.key}
-      aria-label={[template.name, template.source_app_name].filter(Boolean).join(' · ')}
+      aria-checked={selectedType?.key === template.key}
+      aria-label={[template.name, template.source_app_name, needsDownload && 'needs a download'].filter(Boolean).join(' · ')}
       aria-describedby={aboutId}
       className="project-new__type"
       disabled={busyKey != null}
@@ -283,9 +306,22 @@ export default function ProjectCreateMenu({
     >
       <ProjectTypeIcon value={template} size={20} aria-hidden="true" />
       <span>{shortTypeName(template)}</span>
+      {needsDownload && <Download className="project-new__download" size={12} strokeWidth={2.25} aria-hidden="true" />}
       {aboutId && <span id={aboutId} hidden>{template.description}</span>}
     </button>
   }
+  const aboutType = !selectedDownload
+    ? [downloadedTemplate && selectedTemplate === downloadedTemplate ? 'Ready to use' : selectedTemplate?.source_app_name, selectedTemplate?.description].filter(Boolean).join(' · ')
+    : selectedDownload.state === 'missing' ? `${selectedDownload.description} Needs the ${selectedDownload.source_app_name} app.`
+      : selectedDownload.state === 'installing' ? `Getting the ${selectedDownload.source_app_name} app…`
+        : selectedDownload.state === 'needs-access' ? `${selectedDownload.source_app_name} is installed. Allow its access to start projects with it.`
+          : `Getting ${selectedDownload.source_app_name} ready…`
+  const downloadAction = selectedDownload && ({
+    missing: selectedDownload.error ? 'Try again' : `Get ${selectedDownload.source_app_name}`,
+    installing: 'Installing…',
+    'needs-access': 'Review access',
+    checking: 'Getting ready…',
+  })[selectedDownload.state]
   const importChoices = [
     onImportGithub && { id: 'github', Icon: Folder, label: 'From GitHub', detail: 'A private copy of a repository.', choose: () => setView('github') },
     onImportFiles && { id: 'computer', Icon: Upload, label: 'From your computer', detail: 'A folder or a .zip file.', choose: () => { setView('computer'); setPicked(null); setProjectName('') } },
@@ -294,7 +330,16 @@ export default function ProjectCreateMenu({
   // An import under way keeps its screen: its progress and its answer belong there.
   const backToImports = <button ref={view === 'sources' ? firstItemRef : null} type="button" className="project-create-menu__back" disabled={busyKey != null} onClick={() => { setView('import'); setError(''); setPicked(null) }}><ArrowLeft width={16} height={16} /> Back</button>
 
-  const createView = summary ? (
+  const createView = asking ? (
+    <AppConsentRequest
+      key={selectedDownload.appId}
+      appId={selectedDownload.appId}
+      appName={selectedDownload.source_app_name}
+      request={selectedDownload.request}
+      titleId="project-new-title"
+      onDecline={() => setAskingKey('')}
+    />
+  ) : summary ? (
     <div className="project-new__summary" role="status">
       <span className="project-new__done" aria-hidden="true"><Check size={20} /></span>
       <h3>{summary.name} is ready</h3>
@@ -315,16 +360,16 @@ export default function ProjectCreateMenu({
     <form className="project-new__form" onSubmit={createProject}>
       <label className="project-new__field">
         <span>Name</span>
-        <input ref={nameInputRef} value={newName} maxLength={256} placeholder={defaultProjectName(selectedTemplate)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
+        <input ref={nameInputRef} value={newName} maxLength={256} placeholder={defaultProjectName(selectedType)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
       </label>
 
       <fieldset className="project-new__group">
         <legend>Type</legend>
         <div className="project-new__types" role="radiogroup" aria-label="Project type">
           {coreTemplates.map(typeCard)}
-          {appTemplates.map(typeCard)}
+          {appTypes.map(typeCard)}
         </div>
-        {selectedTemplate && <p className="project-new__about">{[selectedTemplate.source_app_name, selectedTemplate.description].filter(Boolean).join(' · ')}</p>}
+        {selectedType && <p className="project-new__about" aria-live="polite">{aboutType}</p>}
       </fieldset>
 
       <fieldset className="project-new__group">
@@ -367,13 +412,13 @@ export default function ProjectCreateMenu({
         )}
       </fieldset>
 
-      {error && <p role="alert" className="project-new__error">{error}</p>}
+      {(error || selectedDownload?.error) && <p role="alert" className="project-new__error">{error || selectedDownload.error}</p>}
       <div className="project-new__actions">
         {importChoices.length > 0 && <button type="button" className="project-new__import" data-opens="import" disabled={busyKey != null} onClick={() => { setView('import'); setError('') }}>Start from GitHub or files…</button>}
-        <Button type="submit" size="lg" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
-          {busyKey
+        <Button type="submit" size="lg" className="project-new__primary" data-opens="access" disabled={busyKey != null || !selectedType || selectedDownload?.state === 'installing' || selectedDownload?.state === 'checking'}>
+          {downloadAction || (busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
-            : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project'}
+            : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project')}
         </Button>
       </div>
     </form>
@@ -397,8 +442,9 @@ export default function ProjectCreateMenu({
       {open && createPortal(
         <div className="project-new__overlay" onPointerDown={event => { if (event.target === event.currentTarget) closeDialog() }}>
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>
-            <header className="project-new__head">
-              <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'import' ? 'Start from something you have' : view === 'sources' ? 'Add existing work' : view === 'computer' ? 'Import from your computer' : 'Import from GitHub'}</h2>
+            <header className="project-new__head" data-access={asking ? '' : undefined}>
+              {/* The access request brings its own title. */}
+              {!asking && <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'import' ? 'Start from something you have' : view === 'sources' ? 'Add existing work' : view === 'computer' ? 'Import from your computer' : 'Import from GitHub'}</h2>}
               <button type="button" className="project-new__close" aria-label="Close" disabled={busyKey != null} onClick={closeDialog}><X size={18} /></button>
             </header>
             <div className="project-new__body">
