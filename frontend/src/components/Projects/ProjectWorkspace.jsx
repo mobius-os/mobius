@@ -17,7 +17,7 @@ import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { mintNewChatIntentId, reusableProjectEmptyChat } from '../Shell/newChatPolicy.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { listedProjectChats, liveProjectChat, projectChatActionsFor, withNewChats } from '../../lib/projectChats.js'
+import { listedProjectChats, liveProjectChat, projectChatActionsFor, withUnsentChats } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs, readPins } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -453,15 +453,29 @@ export default function ProjectWorkspace({
   // New chat, as in the Möbius sidebar's tabs: every press opens another chat
   // at once, ready to type in. The untouched blank it left behind in a closed
   // tab comes back first, with whatever was typed there; a starter's chat is
-  // always its own.
+  // always its own. A phone draws no tabs and lists no blanks, so there New
+  // chat is the way back to one still open too.
   function newChat({ title, prompt } = {}) {
     setError('')
-    const blank = prompt ? null : reusableProjectEmptyChat(
-      chats
-        .filter(chat => (!member || chat.mine) && !tabsRef.current.includes(`chat:${chat.id}`) && !chatIsBusy?.(String(chat.id)))
+    const isOpen = id => tabsRef.current.includes(`chat:${id}`)
+    const reusable = rows => reusableProjectEmptyChat(
+      rows
+        .filter(chat => (!member || chat.mine) && !chatIsBusy?.(String(chat.id)) && !newChats.sessions.get(String(chat.id))?.submitted)
         .map(chat => liveProjectChat(chat, liveChatById?.get(String(chat.id)))),
       { pinnedChatIds: member ? readPins(project.id) : pinnedChatIds },
     )
+    if (compact && !prompt) {
+      const making = [...newChats.sessions.values()].find(session => !session.submitted && !session.options.title)
+      const inFront = chats.filter(chat => `chat:${chat.id}` === activeTab)
+      const left = making?.chatId ?? reusable([...inFront, ...chats.filter(chat => isOpen(chat.id))])?.id
+      if (left) {
+        showTab(`chat:${left}`)
+        making?.onRetry()
+        onFocusComposer?.(String(left), {})
+        return
+      }
+    }
+    const blank = prompt ? null : reusable(chats.filter(chat => !isOpen(chat.id)))
     const chatId = blank ? String(blank.id) : mintNewChatIntentId()
     showTab(`chat:${chatId}`)
     newChats.start(chatId, { title })
@@ -601,11 +615,9 @@ export default function ProjectWorkspace({
   )
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
-  // reopens them. A phone draws no tabs, so its list holds every open chat,
-  // those still being created included: there is no other way back to one.
-  const openChatIds = compact ? new Set(tabs.filter(id => id.startsWith('chat:')).map(id => id.slice(5))) : null
-  const openChats = compact ? withNewChats(chats, newChats.sessions) : chats
-  const listedChats = listedProjectChats(openChats, liveChatById, compact ? new Set([...openChatIds, ...(pinnedChatIds || [])]) : pinnedChatIds)
+  // reopens them. A phone draws no tabs, so its list also holds each new chat
+  // with a message still to be sent: there is no other way back to it.
+  const listedChats = listedProjectChats(compact ? withUnsentChats(chats, newChats.sessions) : chats, liveChatById, pinnedChatIds)
   // Pinned chats have their own section, in the Möbius sidebar's order; an
   // archived one stays in the list, as there.
   const pinnedChats = pinnedInOrder(
@@ -668,8 +680,7 @@ export default function ProjectWorkspace({
               // A member's chats live on the owner's Möbius and open in their own tab.
               <GuestChatList
                 projectId={project.id}
-                chats={openChats.filter(chat => chat.mine)}
-                openChatIds={openChatIds}
+                chats={chats.filter(chat => chat.mine)}
                 activeChatId={activeChatId}
                 onOpenChat={openListedChat}
                 onError={setError}

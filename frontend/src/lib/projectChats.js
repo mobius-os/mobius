@@ -16,9 +16,10 @@ export function liveProjectChat(row, liveRow) {
 }
 
 // Whether a project chat counts as one of its chats: an untouched blank is
-// the project's New chat, not a conversation, unless the owner pinned it.
+// the project's New chat, not a conversation, unless the owner pinned it or
+// left a message in it that is still to be sent.
 export function projectChatIsListed(chat, pinnedChatIds = null) {
-  return !!(chat?.has_messages || chat?.running || pinnedChatIds?.has(String(chat?.id)))
+  return !!(chat?.has_messages || chat?.running || chat?.unsent || pinnedChatIds?.has(String(chat?.id)))
 }
 
 // A project's chats as its sidebar lists them, and the Projects list counts
@@ -30,15 +31,16 @@ export function listedProjectChats(rows, liveChatById = null, pinnedChatIds = nu
     .filter(chat => projectChatIsListed(chat, pinnedChatIds))
 }
 
-// A project's chat rows with its unfinished new chats (useProjectNewChats): a
-// row for each not created yet, and which ones hold a message still to be sent.
-export function withNewChats(rows, sessions) {
-  const waiting = chat => (sessions.get(String(chat.id))?.submitted ? { ...chat, unsent: true } : chat)
+// A project's chat rows, saying which new chats (useProjectNewChats) hold a
+// message still to be sent, those not created yet included.
+export function withUnsentChats(rows, sessions) {
+  const waiting = [...sessions.values()].filter(session => session.submitted)
+  const ids = new Set(waiting.map(session => session.chatId))
   const known = new Set(rows.map(row => String(row.id)))
-  const creating = [...sessions.values()].filter(session => !known.has(session.chatId)).map(session => ({
-    id: session.chatId, title: session.options.title || null, mine: true, has_messages: false, creating: true, activity_at: session.startedAt,
+  const creating = waiting.filter(session => !known.has(session.chatId)).map(session => ({
+    id: session.chatId, title: session.options.title || null, has_messages: false, creating: true, activity_at: session.startedAt,
   }))
-  return [...creating, ...rows].map(waiting)
+  return [...creating, ...rows].map(chat => (ids.has(String(chat.id)) ? { ...chat, unsent: true } : chat))
 }
 
 // The single status word shown under a project chat's title, or null.

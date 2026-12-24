@@ -181,29 +181,54 @@ test('a chat that could not be created is still there, and can be retried, after
   assert.deepEqual(await page.evaluate(() => window.server.chats.map(row => row.id)), [chat])
 })
 
+const PHONE = { viewport: { width: 390, height: 844 } }
+const rows = page => page.locator('.project-chat-row')
+const showList = page => page.getByRole('button', { name: 'Back to Garden plan' }).click()
+
 for (const as of ['owner', 'link', 'handle']) {
-  test(`on a phone, which has no tabs, every open new chat is in the list (${as})`, { skip }, async () => {
-    const page = await open({ as, hold: 1 }, { viewport: { width: 390, height: 844 } })
-    const back = page.getByRole('button', { name: 'Back to Garden plan' })
-    const rows = page.locator('.project-chat-row')
-    const showList = () => back.click()
-    await showList()
+  test(`on a phone, New chat comes back to the blank left open, and the list leaves it out (${as})`, { skip }, async () => {
+    const page = await open({ as, hold: 1 }, PHONE)
+    // A member's page asks for each chat as it is created.
+    const made = () => page.evaluate(() => window.server.chats.length)
+    await showList(page)
     for (let pressed = 1; pressed <= 3; pressed += 1) {
       await newChat(page).click()
-      if (as === 'owner' && pressed === 1) await send(page)
-      await showList()
-      assert.equal(await rows.count(), pressed, 'before any exists')
+      if (as === 'owner' && pressed === 1) await inFront(page).locator('[contenteditable="true"]').fill('Plan the')
+      await showList(page)
+      assert.equal(await rows(page).count(), 0, 'before it exists')
     }
-    if (as === 'owner') assert.equal(await page.getByText('Not sent yet').count(), 1)
-    const creating = await rows.last().getAttribute('data-chat-id')
-    await rows.last().click()
-    if (as === 'owner') assert.equal(await page.locator('.test-chat[data-active="true"]').getAttribute('data-id'), creating)
     await page.evaluate(() => window.release())
-    await page.waitForFunction(() => window.server.chats.length === 3)
-    await showList()
-    assert.equal(await rows.count(), 3, 'once they exist')
+    await page.waitForFunction(() => window.server.chats.length === 1)
+    for (let pressed = 1; pressed <= 2; pressed += 1) {
+      await newChat(page).click()
+      if (as === 'owner') {
+        assert.equal(await chats(page).count(), 1)
+        assert.equal((await inFront(page).locator('[contenteditable="true"]').textContent()).trim(), 'Plan the')
+      }
+      await showList(page)
+      assert.equal(await rows(page).count(), 0, 'once it exists')
+    }
+    await page.waitForTimeout(300)
+    assert.equal(await made(), 1)
   })
 }
+
+test('on a phone, a new chat with a message still to be sent is in the list', { skip }, async () => {
+  const page = await open({ hold: 1 }, PHONE)
+  await showList(page)
+  await newChat(page).click()
+  const waiting = await inFront(page).getAttribute('data-id')
+  await send(page)
+  await showList(page)
+  await newChat(page).click()
+  assert.notEqual(await inFront(page).getAttribute('data-id'), waiting, 'New chat leaves it alone')
+  await page.evaluate(() => window.release())
+  await page.waitForFunction(() => window.server.chats.length === 2)
+  await showList(page)
+  assert.equal(await rows(page).count(), 1)
+  assert.match(await rows(page).textContent(), /Not sent yet/)
+  assert.equal(await rows(page).getAttribute('data-chat-id'), waiting)
+})
 
 for (const as of ['link', 'handle']) {
   test(`a member's restored tabs stay open when New chat is pressed before the list has loaded (${as})`, { skip }, async () => {
@@ -236,6 +261,7 @@ for (const as of ['link', 'handle']) {
     await page.waitForFunction(() => window.server.chats.length === 3)
     await page.locator('.project-tabs__panel:not([hidden]) iframe').waitFor({ state: 'attached' })
     assert.equal(await tabs(page).count(), 3)
+    assert.equal(await rows(page).count(), 0, 'blanks are tabs, never in the list')
   })
 }
 
