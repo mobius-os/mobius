@@ -394,9 +394,24 @@ async def test_a_sign_in_the_provider_refuses_is_reported_as_ended(monkeypatch):
   relayed = await relay_routes._relay(target, b"{}", "claude")
   assert relayed.status_code == 403 and "on your own Möbius" in relayed.body.decode()
   own = await gateway_routes._relay(
-    target, b"{}", key=SimpleNamespace(app_id=0, provider="claude"), path="v1/messages", removed=[],
+    target, b"{}", key=SimpleNamespace(app_id=0, provider="claude", chat=""), path="v1/messages", removed=[],
   )
   assert own.status_code == 403 and "the Möbius this chat runs on" in own.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_a_working_api_key_is_not_called_an_ended_sign_in(tmp_path):
+  """Codex has web search only with a ChatGPT sign-in."""
+  auth = tmp_path / "cli-auth" / "codex" / "auth.json"
+  auth.parent.mkdir(parents=True)
+  auth.write_text('{"OPENAI_API_KEY": "key"}')
+
+  def ask(path):
+    return agent_gateway.provider_upstream("codex", path, "", {}, data_dir=str(tmp_path))
+  assert (await ask("v1/responses")).headers["Authorization"] == "Bearer key"
+  with pytest.raises(agent_gateway.GatewayError, match="Web search is not available") as refused:
+    await ask("v1/alpha/search")
+  assert not isinstance(refused.value, agent_gateway.LoginEnded)
 
 
 def test_relay_route_refuses_an_unknown_ticket(client):

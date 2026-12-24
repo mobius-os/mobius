@@ -105,7 +105,7 @@ async def _relay(
   if ended is not None:
     await reply.aclose()
     await client.aclose()
-    return _error(ended)
+    return _error(await agent_gateway.told_in_chat(key, ended))
   log.info(
     "agent gateway app=%s provider=%s path=%s status=%s removed_tools=%s",
     key.app_id,
@@ -164,6 +164,8 @@ async def model_request(
       dict(request.headers),
       data_dir=get_settings().data_dir,
     )
+  except agent_gateway.LoginEnded as exc:
+    return _error(await agent_gateway.told_in_chat(key, exc))
   except agent_gateway.GatewayError as exc:
     return _error(exc)
   if target in agent_gateway.WEB_ENDPOINTS:

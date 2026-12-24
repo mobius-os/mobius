@@ -72,18 +72,19 @@ class GatewayError(Exception):
     self.status, self.message = status, message
 
 
-# How a person gets each provider's sign-in going again on the Möbius it is on.
-_RECONNECT = {
-  "claude": ("Claude", "Reconnect it in Settings there"),
-  # Running Codex also renews a sign-in that only ran out.
-  "codex": ("Codex", "Start any Codex chat there, or reconnect it in Settings"),
-}
+# The providers whose sign-in can end, by the name people know.
+_SIGN_INS = {"claude": "Claude", "codex": "Codex"}
+# For a member whose chat runs on the owner's sign-in: they have no Settings here.
+OWNER_AI_NOT_CONNECTED = (
+  "The project owner's AI is not connected right now, so this chat cannot "
+  "answer. Ask them to reconnect it in their Möbius, then send your message again."
+)
 
 
 def _login_ended(provider: str, *, relayed: bool) -> str:
-  name, reconnect = _RECONNECT[provider]
+  name = _SIGN_INS[provider]
   whose = f"Your {name} sign-in on your own Möbius" if relayed else f"The {name} sign-in on the Möbius this chat runs on"
-  return f"{whose} has ended. {reconnect}, then send your message again."
+  return f"{whose} has ended. Reconnect it in Settings there, then send your message again."
 
 
 class LoginEnded(GatewayError):
@@ -91,7 +92,8 @@ class LoginEnded(GatewayError):
 
   A 403, which a provider's CLI reports at once: it retries a 5xx, and Claude
   Code a 401, for minutes before it says anything. ``relayed`` is what the
-  guest whose Möbius this is reads in their chat on the host."""
+  guest whose Möbius this is reads in their chat on the host; ``told_in_chat``
+  words it for a guest who uses this Möbius's sign-in."""
 
   def __init__(self, provider: str):
     super().__init__(403, _login_ended(provider, relayed=False))
@@ -320,9 +322,9 @@ async def provider_upstream(
       f"https://chatgpt.com/backend-api/codex/{path.removeprefix('v1/')}{suffix}",
       out,
     )
-  if (
-    isinstance(auth, dict) and auth.get("OPENAI_API_KEY") and path not in WEB_ENDPOINTS
-  ):
+  if isinstance(auth, dict) and auth.get("OPENAI_API_KEY"):
+    if path in WEB_ENDPOINTS:
+      raise GatewayError(403, "Web search is not available while Codex is connected with an API key.")
     out["Authorization"] = f"Bearer {auth['OPENAI_API_KEY']}"
     return Upstream(f"https://api.openai.com/{path}{suffix}", out)
   raise LoginEnded("codex")
@@ -330,7 +332,22 @@ async def provider_upstream(
 
 def login_refused(provider: str, status: int) -> LoginEnded | None:
   """The provider itself refused the sign-in added to a request."""
-  return LoginEnded(provider) if status == 401 and provider in _RECONNECT else None
+  return LoginEnded(provider) if status == 401 and provider in _SIGN_INS else None
+
+
+async def told_in_chat(key: AgentKey, ended: LoginEnded) -> GatewayError:
+  """``ended`` as this chat's reader can act on it. A guest's chat that uses
+  this Möbius's sign-in belongs to one who joined by link (any other relays)."""
+  def guests_chat() -> bool:
+    from app.database import SessionLocal
+    from app import project_guest_chats
+
+    with SessionLocal() as db:
+      return project_guest_chats.member_of(db, key.chat) is not None
+
+  if key.chat and await asyncio.to_thread(guests_chat):
+    return GatewayError(ended.status, OWNER_AI_NOT_CONNECTED)
+  return ended
 
 
 # One relay ticket per run, asked of the guest's Möbius once and reused for
@@ -378,8 +395,8 @@ RELAY_REFUSED = (
 def plain_refusal(text: str) -> str | None:
   """The sentence of this module that a provider CLI's error text carries, for
   the chat to show without the CLI's codes and addresses around it."""
-  sentences = [RELAY_IDLE, RELAY_REFUSED, *(
-    _login_ended(provider, relayed=relayed) for provider in _RECONNECT for relayed in (True, False)
+  sentences = [RELAY_IDLE, RELAY_REFUSED, OWNER_AI_NOT_CONNECTED, *(
+    _login_ended(provider, relayed=relayed) for provider in _SIGN_INS for relayed in (True, False)
   )]
   return next((sentence for sentence in sentences if sentence in text), None)
 

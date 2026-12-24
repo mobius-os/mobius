@@ -176,12 +176,6 @@ NO_AGENT_CONNECTED_MESSAGE = (
   "change how M\u00f6bius looks."
 )
 
-# For a member whose chat runs on the owner's sign-in: they have no Settings here.
-OWNER_AI_NOT_CONNECTED_MESSAGE = (
-  "The project owner's AI is not connected right now, so this chat cannot "
-  "answer. Ask them to reconnect it in their Möbius, then send your message again."
-)
-
 _NO_AGENT_USAGE_METRICS = {
   "input_tokens": 0,
   "output_tokens": 0,
@@ -7709,8 +7703,9 @@ async def _run_chat_impl_with_db(
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
   if auth_error and room_member is not None:
+    from app.agent_gateway import OWNER_AI_NOT_CONNECTED
     return await _end_turn_before_start(
-      bc, chat_id, run_token, run_gen, db, error_message=OWNER_AI_NOT_CONNECTED_MESSAGE,
+      bc, chat_id, run_token, run_gen, db, error_message=OWNER_AI_NOT_CONNECTED,
     )
   if auth_error:
     # A fresh install may intentionally finish setup without connecting an
