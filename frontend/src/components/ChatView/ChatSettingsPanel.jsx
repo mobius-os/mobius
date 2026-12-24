@@ -73,7 +73,7 @@ import { apiFetch, chatPath } from '../../api/client.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import AgentModelList, { agentModelChoices, useAgentModelCatalog } from '../ui/AgentModelList.jsx'
 import { catalogProviders } from '../../lib/modelCatalog.js'
-import { modelEfforts, modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
+import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
 import {
   beginProviderSwitch,
   clearProviderSwitch,

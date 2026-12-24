@@ -1087,7 +1087,7 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.179.0 with the fork's MCP-isolation, native-helper and
+# Traced on Codex 0.180.0 with the fork's MCP-isolation, native-helper and
 # tool-off overrides against a local fake Responses endpoint. Code-mode
 # models (gpt-5.6-sol, gpt-6-sol and gpt-6.2-sol) send their functions via
 # additional_tools; exec still fails with "code-mode host is disabled".
@@ -1100,7 +1100,7 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 # both `tools` and any `additional_tools` input item. A test fails while it
 # differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
 # unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.179.0"
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.180.0"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",
@@ -2359,6 +2359,13 @@ def _apply_app_model_declarations(
     # the next load to read it. No provider id: sign-in and allowance stay.
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "model_providers_changed"})
+
+
+def selectable_provider_ids(data_dir: str) -> list[str]:
+  """Registered providers whose owner switch is on, in registry order: the
+  providers spawn_agent offers (``MOBIUS_HELPER_PROVIDERS``)."""
+  settings = _load_agent_settings(data_dir)
+  return [pid for pid in PROVIDERS if _provider_enabled(settings, pid)]
 
 
 def provider_selectable(data_dir: str, provider_id: str) -> bool:

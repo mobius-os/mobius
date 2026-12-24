@@ -53,6 +53,7 @@ from app.deps import (
   get_owner_or_app_with_manage_apps,
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
+from app.manifest_contract import STORE_CATEGORY
 
 
 router = APIRouter(prefix="/api/community", tags=["community"])
@@ -418,6 +419,29 @@ async def _payments_refusal(
   )
 
 
+async def _category_refusal(category: str) -> CommunityPublicationError | None:
+  """Why the Store will not take this category, or None.
+
+  Asked before the source goes to GitHub for the same reason as payments. The
+  Store sends its categories with every list of apps; without them the Host
+  still decides.
+  """
+  try:
+    answer, _, _ = await community_broker.request(
+      "GET", f"{COMMUNITY_PREFIX}/apps", params={"limit": 1},
+    )
+  except CommunityBrokerError:
+    return None
+  rows = answer.get("categories") if isinstance(answer, dict) else None
+  known = [row["id"] for row in rows or []]
+  if not known or category in known:
+    return None
+  return CommunityPublicationError(
+    f"The Store has no category “{category}”. Choose one of: {', '.join(known)}.",
+    "listing_incomplete",
+  )
+
+
 def _publication_journal(
   *,
   local_app_id: str,
@@ -544,6 +568,7 @@ async def list_community_apps(
   limit: int = Query(default=50, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
   sort: Literal["updated", "trending", "installs"] = "updated",
+  category: str = Query(default="", pattern=rf"^(?:{STORE_CATEGORY.pattern})?$"),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   """List community apps, newest update first or as a registry ranking.
@@ -551,11 +576,12 @@ async def list_community_apps(
   Install counts stay in the registry; a ranking returns only the order of
   apps that clear its public minimum. The registry echoes `sort`, so a client
   can tell a ranking from an older registry that ignored the parameter; the
-  identity broker must also allow it (broker route epoch 10).
+  identity broker must also allow it (broker route epoch 10). `category` keeps
+  one Store category and is echoed the same way (broker route epoch 15).
   """
   # `sort` mirrors the registry's LISTING_SORTS (mobius.you
   # services/mobius_launch/community_registry.py) and the identity broker's
-  # COMMUNITY_LISTING_SORTS; extend all three together. The default is left
+  # COMMUNITY_LISTING_SORTS; extend all three together. Defaults are left
   # off the wire so the newest-first listing stays the request every broker
   # and registry version already accepts.
   return await _request(
@@ -563,6 +589,7 @@ async def list_community_apps(
     params={
       "q": q, "limit": limit, "offset": offset,
       "sort": None if sort == "updated" else sort,
+      "category": category or None,
     },
   )
 
@@ -668,16 +695,16 @@ async def publish_local_app_to_github(
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
     listed = await _listed_in_store(app, files)
-    await asyncio.to_thread(public_store_listing, files, listed=listed)
+    listing = await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
 
-  async def require_payments_allowed() -> None:
+  async def require_store_accepts() -> None:
     # Asked right before the first GitHub write: an earlier answer may no longer
     # hold, and nothing takes the source back once it is public.
-    refusal = await _payments_refusal(files)
+    refusal = await _category_refusal(listing["category"]) or await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
         refusal.status_code, {"code": refusal.code, "message": refusal.detail},
@@ -729,7 +756,7 @@ async def publish_local_app_to_github(
         repository_name=body.repository_name,
         accepted_commit=accepted_commit,
         files=files,
-        before_first_write=require_payments_allowed,
+        before_first_write=require_store_accepts,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,

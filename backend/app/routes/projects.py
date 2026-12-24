@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import sqlite3
 import time
+import unicodedata
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -24,6 +26,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,7 +36,7 @@ from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
-  project_drawer, project_git, providers, questions, settled, workspace_files,
+  project_drawer, project_git, project_search, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
 from app.recovery_notifications import (
@@ -303,8 +306,9 @@ class ProjectInviteCreate(BaseModel):
   @field_validator("invitee_name")
   @classmethod
   def clean_invitee_name(cls, value: str | None) -> str | None:
-    value = value.strip() if value is not None else None
-    return value or None
+    # A link's label is only a label (``ProjectInvite.kind``), and never reads
+    # like a handle.
+    return _clean_member_name(value).lstrip("@ ") or None if value is not None else None
 
 
 class ProjectInviteRedeem(BaseModel):
@@ -316,10 +320,55 @@ class ProjectInviteRedeem(BaseModel):
   @field_validator("display_name")
   @classmethod
   def clean_display_name(cls, value: str) -> str:
-    value = value.strip()
+    value = _clean_member_name(value)
     if not value:
       raise ValueError("display name must not be blank")
     return value
+
+
+def _clean_member_name(value: str) -> str:
+  """A name as typed, without the invisible characters that make one name
+  look like another (zero-width and direction marks, control characters),
+  with its spaces collapsed."""
+  value = unicodedata.normalize("NFKC", value)
+  value = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf"})
+  return " ".join(value.split())
+
+
+def _name_key(value: str | None) -> str:
+  """What two names have in common when people would read them as the same:
+  the clean name whatever its case, without a handle's @. Names saved before
+  names were cleaned are compared by it too, and stay as they are."""
+  return unicodedata.normalize("NFKC", _clean_member_name(value or "").casefold()).lstrip("@ ")
+
+
+# Words that would make a link member's name read as someone else's role:
+# "Sam (owner)", "Möbius", "Project agent".
+_RESERVED_NAME_WORDS = {"owner", "mobius", "möbius", "admin", "administrator", "system", "assistant", "agent"}
+
+
+def _member_name_refusal(db: Session, project_id: str, name: str, owner_names: list[str]) -> str | None:
+  """Why a link member may not use ``name``, or None. The name is all others
+  see of them beside their edits, chats and presence, so it may not pose as
+  the owner (known by ``owner_names``), as someone invited by @handle, as
+  Möbius, or as another member. The caller holds the database's write lock
+  until the member is saved, so two guests never pass with one name."""
+  if name.startswith("@"):
+    return "Names can’t start with @. That marks people invited by their Möbius handle."
+  words = set(re.findall(r"\w+", name.casefold()))
+  if words & _RESERVED_NAME_WORDS or name.casefold() in {"you", "collaborator"}:
+    return "That name could be mistaken for the project’s owner or for Möbius. Please use your own name."
+  key = _name_key(name)
+  if key in {_name_key(each) for each in owner_names} - {""}:
+    return "That’s the project owner’s name. Please use your own name."
+  # People invited by handle are shown as @handle.
+  taken = db.query(models.ProjectMember.display_name).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+  )
+  if any(_name_key(row[0]) == key for row in taken):
+    return "Someone in this project already uses that name. Please add something to tell you apart."
+  return None
 
 
 OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
@@ -602,18 +651,52 @@ async def _owner_label(db: Session, owner: models.Owner) -> str:
   they have one, else the local username. Remembered for a few minutes,
   because the handle comes from the Möbius account service and People
   refreshes every few seconds."""
-  now = time.monotonic()
   cached = _owner_labels.get(owner.id)
-  if cached and cached[0] > now:
+  if cached and cached[0] > time.monotonic():
     return cached[1]
+  return await _look_up_owner_label(db, owner)
+
+
+async def _look_up_owner_label(db: Session, owner: models.Owner) -> str:
+  """``_owner_label`` as the account service says it is now."""
+  cached = _owner_labels.get(owner.id)
   try:
     from app.routes.identity import owner_handle
     handle = await owner_handle(db, owner)
-  except Exception:  # an unreachable account service only loses the handle
+    label = f"@{handle}" if handle else (owner.username or "Owner")
+  except Exception:
+    # The account service cannot be reached: the last answer it gave stands.
     handle = None
-  label = f"@{handle}" if handle else (owner.username or "Owner")
-  _owner_labels[owner.id] = (now + (_OWNER_LABEL_TTL if handle else 60.0), label)
+    label = cached[1] if cached else (owner.username or "Owner")
+  _owner_labels[owner.id] = (time.monotonic() + (_OWNER_LABEL_TTL if handle else 60.0), label)
   return label
+
+
+# How long someone joining waits for the owner's handle to be looked up.
+_OWNER_LABEL_WAIT = 5.0
+
+
+def _owner_names(owner_id: int) -> list[str]:
+  """What the owner goes by in a project, for checking that a joining guest
+  uses neither: their username and their @handle, looked up now because the
+  one People remembers may be from before a rename. When the account service cannot say, the last handle it gave counts, and
+  with none known since Möbius started only the username does: an outage there
+  never keeps people out of a project. From a synchronous route, before it
+  takes the write lock."""
+  from anyio import from_thread
+  from app.database import SessionLocal
+
+  async def look_up() -> list[str]:
+    with SessionLocal() as db:
+      owner = db.get(models.Owner, owner_id)
+      username = owner.username or ""
+      try:
+        label = await asyncio.wait_for(_look_up_owner_label(db, owner), _OWNER_LABEL_WAIT)
+      except TimeoutError:
+        label = (_owner_labels.get(owner_id) or (0.0, ""))[1]
+      return [username, label]
+
+  return from_thread.run(look_up)
 
 
 def _project_collaboration_view(
@@ -766,10 +849,18 @@ async def _save_project_file(
 ) -> dict:
   """Save one file through the project's write path (``project_mutations``):
   checked against the revision the editor replaces (unless the owner forces
-  it), the replaced version kept, and the change recorded."""
+  it), the replaced version kept, and the change recorded. A save sent again
+  under its own ``txn_id`` after it landed changes nothing: it is answered
+  with what the file holds now."""
   path = target.relative_to(root).as_posix()
   actor, by = _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
+    if txn_id and not force and target.is_file() and await asyncio.to_thread(  # unsettled: read-only (the change log)
+      project_mutations.already_landed, project_id=str(project.id), path=path, actor_key=actor, txn_id=txn_id,
+      base_revision=expected_revision, revision=project_versions.revision_of(content),
+    ):
+      now = target.read_bytes()
+      return _saved(path, project_versions.revision_of(now), now if now != content else None)
     change = project_mutations.Change(
       path=path, content=content,
       base_revision=workspace_files.file_revision(target) if force else expected_revision,
@@ -809,13 +900,20 @@ async def _save_project_file(
   if outcome.result == project_mutations.NO_ROOM:
     raise _no_room_for_backup(path)
   _publish_landed(db, project.id, [outcome])
-  saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
-  if outcome.content is not None:
-    # The save was combined with edits it had not seen: what the file holds now.
+  return _saved(outcome.path, outcome.revision, outcome.content)
+
+
+def _saved(path: str, revision: str | None, content: bytes | None) -> dict:
+  """A save's answer. ``content``: what the file holds now, when that is not
+  what was sent (combined with edits the save had not seen, or changed again
+  since a save now sent twice). ``not_text``: it holds something no text
+  editor can go on from."""
+  saved = {"ok": True, "path": path, "revision": revision}
+  if content is not None:
     try:
-      saved["content"] = outcome.content.decode("utf-8")
+      saved["content"] = content.decode("utf-8")
     except UnicodeDecodeError:
-      pass
+      saved["not_text"] = True
   return saved
 
 
@@ -1731,48 +1829,57 @@ def redeem_project_invite(
   body: ProjectInviteRedeem,
   db: Session = Depends(get_db),
 ):
-  """Atomically spend an invitation and mint one project-only session."""
-  now = now_naive_utc()
-  invite = db.query(models.ProjectInvite).filter(
-    models.ProjectInvite.token_hash == _invite_hash(body.invite),
-    models.ProjectInvite.revoked_at.is_(None),
-    models.ProjectInvite.consumed_at.is_(None),
-    models.ProjectInvite.expires_at > now,
-  ).first()
-  if invite is None:
-    raise HTTPException(410, "This project invitation is invalid or has expired.")
-  project = _live_project(db, str(invite.project_id))
-  member_id = str(uuid.uuid4())
-  member = models.ProjectMember(
-    id=member_id,
-    project_id=project.id,
-    display_name=body.display_name,
-    role=MEMBER_ROLE,
-    token_epoch=0,
-    joined_at=now,
-  )
-  db.add(member)
-  db.flush()
-  claimed = db.query(models.ProjectInvite).filter(
-    models.ProjectInvite.id == invite.id,
-    models.ProjectInvite.revoked_at.is_(None),
-    models.ProjectInvite.consumed_at.is_(None),
-    models.ProjectInvite.expires_at > now,
-  ).update({
-    models.ProjectInvite.consumed_at: now,
-    models.ProjectInvite.accepted_member_id: member_id,
-  }, synchronize_session=False)
-  if claimed != 1:
-    db.rollback()
-    raise HTTPException(410, "This project invitation has already been used.")
-  try:
-    db.commit()
-  except IntegrityError as exc:
-    db.rollback()
-    raise HTTPException(409, "Project access could not be created.") from exc
-  owner = db.query(models.Owner).first()
-  if owner is None:
+  """Atomically spend an invitation and mint one project-only session. A
+  refused name spends nothing: the guest picks another with the same link."""
+  def open_invite(now: datetime) -> models.ProjectInvite:
+    invite = db.query(models.ProjectInvite).filter(
+      models.ProjectInvite.token_hash == _invite_hash(body.invite),
+      models.ProjectInvite.revoked_at.is_(None),
+      models.ProjectInvite.consumed_at.is_(None),
+      models.ProjectInvite.expires_at > now,
+    ).first()
+    # An invitation sent to an @handle is spent only by that person's own
+    # Möbius (``project_handle_invites.redeem_handle_invite``), as them. One
+    # from before invitations kept their kind may be either, whatever its
+    # label looks like: it works here, as it always did, until it expires.
+    if invite is None or invite.kind == "handle":
+      raise HTTPException(410, "This project invitation is invalid or has expired.")
+    return invite
+
+  # Unknown secrets are refused before the lookup and the write lock.
+  open_invite(now_naive_utc())
+  owner_id = db.query(models.Owner.id).scalar()
+  if owner_id is None:
     raise HTTPException(503, "The project owner is unavailable.")
+  db.commit()
+  owner_names = _owner_names(owner_id)
+  db.execute(text("BEGIN IMMEDIATE"))
+  try:
+    # The invitation may have expired during the lookup or the wait for the lock.
+    now = now_naive_utc()
+    invite = open_invite(now)
+    project = _live_project(db, str(invite.project_id))
+    refusal = _member_name_refusal(db, str(project.id), body.display_name, owner_names)
+    if refusal:
+      raise HTTPException(422, refusal)
+    member_id = str(uuid.uuid4())
+    member = models.ProjectMember(
+      id=member_id,
+      project_id=project.id,
+      display_name=body.display_name,
+      role=MEMBER_ROLE,
+      token_epoch=0,
+      joined_at=now,
+    )
+    db.add(member)
+    db.flush()
+    invite.consumed_at = now
+    invite.accepted_member_id = member_id
+    db.commit()
+  except BaseException:
+    db.rollback()
+    raise
+  owner = db.get(models.Owner, owner_id)
   # The project may have just become shared: the owner's agents lock down.
   from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(project.id))
@@ -1974,7 +2081,7 @@ def create_project_invite(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return _issue_project_invite(db, project, body.invitee_name)
+  return _issue_project_invite(db, project, body.invitee_name, kind="link")
 
 
 # Everyone in a shared project is one kind of member, the owner's equal in
@@ -1988,6 +2095,7 @@ MEMBER_ROLE = "maintainer"
 
 def _issue_project_invite(
   db: Session, project: models.Project, invitee_name: str | None,
+  *, kind: Literal["link", "handle"],
 ) -> dict[str, Any]:
   """Create and commit one single-use invitation; return it with its join URL.
 
@@ -2007,7 +2115,7 @@ def _issue_project_invite(
   now = now_naive_utc()
   invite = models.ProjectInvite(
     id=str(uuid.uuid4()), project_id=project.id,
-    token_hash=_invite_hash(secret), invitee_name=invitee_name,
+    token_hash=_invite_hash(secret), kind=kind, invitee_name=invitee_name,
     role=MEMBER_ROLE, created_at=now, expires_at=now + _INVITE_TTL,
   )
   db.add(invite)
@@ -2077,6 +2185,58 @@ def _retire_member_chats(member_id: str, *, removed: bool) -> None:
     from_thread.run(retire)
   except Exception:
     log.exception("retiring member %s's chats failed", member_id)
+
+
+def _open_link_invites(db: Session, project_id: str):
+  """The project's unused invitations that anyone holding them may be able to
+  use: all but those known to be sent to an @handle, which are that person's."""
+  return db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+    or_(models.ProjectInvite.kind.is_(None), models.ProjectInvite.kind != "handle"),
+  )
+
+
+def _unclear_invite(invite: models.ProjectInvite) -> bool:
+  """An invitation from before they kept their kind, labelled like one sent
+  to an @handle. A link could carry that label too, so nothing says which."""
+  return invite.kind is None and (invite.invitee_name or "").startswith("@")
+
+
+def _link_members(db: Session, project_id: str) -> list[models.ProjectMember]:
+  """The people in the project who joined by link."""
+  return db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+    models.ProjectMember.handle.is_(None),
+  ).all()
+
+
+def _stage_end_link_access(db: Session, project_id: str) -> set[str]:
+  """Recover a deleted project without the access it gave by link (the
+  owner's choice, ``recover_project``): each link member is removed, as
+  ``end_project_membership`` would, and each unused invitation that is, or
+  may be, a link is revoked.
+  Staged in the caller's transaction, so no link session is valid again for
+  a moment. Returns the ids of the removed members' private chats, which
+  nobody can reach any more: they stay deleted, already stopped by the
+  project's deletion. The ones they shared come back with the project."""
+  ended_at = now_naive_utc()
+  members = _link_members(db, project_id)
+  for member in members:
+    member.revoked_at = ended_at
+    member.token_epoch += 1
+  _open_link_invites(db, project_id).update(
+    {models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False,
+  )
+  return {
+    row.chat_id for row in db.query(models.ProjectGuestChat).filter(
+      models.ProjectGuestChat.member_id.in_([member.id for member in members]),
+      models.ProjectGuestChat.shared_at.is_(None),
+    )
+  }
 
 
 @router.delete(
@@ -2740,6 +2900,11 @@ async def delete_project(
 async def recover_project(
   project_id: str,
   body: schemas.RecoveryRequest | None = None,
+  # Whether the people who joined by link, and its unused invite links, come
+  # back with it. A project that had any is not recovered until the owner
+  # says (409 ``link_access_choice``): a link is a bearer pass, and bringing
+  # it back silently would hand the project to whoever holds it.
+  link_access: Literal["keep", "end"] | None = Query(default=None),
   owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
@@ -2762,6 +2927,7 @@ async def recover_project(
               "project", project.created_at,
             ),
             deleted_at=project.deleted_at,
+            link_access=link_access,
           )
           already_completed = completed_at is not None
         if already_completed:
@@ -2773,6 +2939,18 @@ async def recover_project(
             raise HTTPException(410, "Recovery window has expired.")
           if not _project_root(project).is_dir():
             raise HTTPException(409, "Project files are unavailable.")
+          if link_access is None:
+            link_members = _link_members(db, str(project.id))
+            open_invites = _open_link_invites(db, str(project.id)).all()
+            if link_members or open_invites:
+              unclear = sum(map(_unclear_invite, open_invites))
+              raise HTTPException(409, {
+                "code": "link_access_choice",
+                "message": "Choose whether the people who joined by link come back.",
+                "link_members": len(link_members),
+                "open_links": len(open_invites) - unclear,
+                "unclear_invites": unclear,
+              })
           deleted_at = project.deleted_at
           from app.shared_app_retention import stage_project_shared_app_recovery
           stage_project_shared_app_recovery(db, str(project.id), deleted_at)
@@ -2780,6 +2958,9 @@ async def recover_project(
             models.Chat.project_id == project.id,
             models.Chat.deleted_at == deleted_at,
           ).all()
+          if link_access == "end":
+            left_out = _stage_end_link_access(db, str(project.id))
+            chats = [chat for chat in chats if chat.id not in left_out]
           project.deleted_at = None
           for chat in chats:
             chat.deleted_at = None
@@ -2793,8 +2974,12 @@ async def recover_project(
               resource_generation=recovery_resource_generation(
                 "project", project.created_at,
               ),
+              link_access=link_access,
             )
           db.commit()
+    if link_access == "end":
+      from app import project_feed
+      project_feed.touch(str(project.id), "members")
     # Repeat these idempotent post-commit steps for a completed receipt. The
     # first request may have committed the database transaction and then lost
     # its response before the in-memory registry or live shell converged.
@@ -2834,20 +3019,39 @@ def list_project_files(
   project = _project_for(db, project_id, principal, "viewer")
   root, directory = _resolve_project_path(project, path)
   if not directory.exists():
-    return {"path": path, "entries": []}
+    return {"path": path, "entries": [], "searchable": True}
   if not directory.is_dir():
     raise HTTPException(400, "Path is not a directory.")
 
   # `artifacts/` at the root is managed build output surfaced above the source
   # tree, not a second editable copy of the same result. Git review hides the
   # same folder, so the tree and the change list agree on what is source.
-  return workspace_files.list_entries(
+  # ``searchable``: this server also searches the project's text (``/search``
+  # below), which a member's newer Möbius asks before relying on it.
+  return {**workspace_files.list_entries(
     root, directory,
     path=path,
     recursive=recursive,
     hidden_dirs=workspace_files.GIT_METADATA_NAMES,
     hidden_root_dirs=project_git.PROJECT_VISIBILITY.hidden_root_dirs,
-  )
+  ), "searchable": True}
+
+
+@router.get("/{project_id}/search")
+def search_project(
+  project_id: str,
+  q: str = Query(min_length=1, max_length=project_search.MAX_QUERY),
+  cursor: str | None = Query(default=None, max_length=4200),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """One page of file names and lines of text matching ``q`` across every
+  file the project shares (``project_search``); ``next`` asks for the rest."""
+  project = _project_for(db, project_id, principal, "viewer")
+  try:
+    return project_search.search(_project_root(project), q, cursor)
+  except project_search.BadCursor as exc:
+    raise HTTPException(400, "That search can’t continue. Search again.") from exc
 
 
 @router.get("/{project_id}/changes")
@@ -2906,6 +3110,15 @@ def read_project_file(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
+  held = None
+  if not download:
+    from app import text_sessions
+    # Whether the file's co-editing session holds typing it could not write
+    # yet: an editor keeps its own typing on top unsaved until it is not.
+    # Asked before the file is read: asked after, typing written in between
+    # would be missing from this text with nothing held any more, which reads
+    # as someone having removed it.
+    held = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
   try:
     payload, media_type = workspace_files.read_file(target, path)
   except FileNotFoundError as exc:
@@ -2913,10 +3126,7 @@ def read_project_file(
   except OverflowError as exc:
     raise HTTPException(413, "File is too large to open in Projects.")
   if not download and payload is not None:
-    from app import text_sessions
-    # Whether the file's co-editing session holds typing it could not write
-    # yet: an editor keeps its own typing on top unsaved until it is not.
-    payload["held"] = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
+    payload["held"] = held
     return payload
   revision = workspace_files.file_revision(target)
   return FileResponse(
@@ -3307,9 +3517,10 @@ async def write_project_file_bytes(
 
 
 def _reported_transaction(request: Request) -> str | None:
-  """``X-Mobius-Transaction``: the transaction a collaborator's own Möbius
-  recorded this edit under, kept on this side's change row so one change can
-  be followed across both servers. Only an identifier; it grants nothing."""
+  """``X-Mobius-Transaction``: the writer's own name for this one save, kept
+  on its change row: a collaborator's Möbius can follow the change across
+  both servers, and an editor that never heard back can send the same save
+  again without landing it twice. Only an identifier; it grants nothing."""
   value = (request.headers.get(TRANSACTION_HEADER) or "").strip()
   return value if re.fullmatch(r"[A-Za-z0-9-]{8,64}", value) else None
 
@@ -3462,11 +3673,11 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  # Kept outside the folder: held to the free-space reserve, not counted.
-  with _storage_refusals(), project_member_storage.reserved(
-    _change_actor(principal)[0], project_versions.keeping_bytes(str(project.id), {revision: len(content)}),
-  ):
-    await settled.run_settled(project_versions.keep, str(project.id), content)
+  # Kept outside the folder: a member's is counted with the versions members' saves kept.
+  with _storage_refusals():
+    await settled.run_settled(
+      project_member_storage.keep_handed_over, str(project.id), _change_actor(principal)[0], content,
+    )
   return Response(status_code=204)
 
 

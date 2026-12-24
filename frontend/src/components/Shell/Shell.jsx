@@ -20,6 +20,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import Drawer from '../Drawer/Drawer.jsx'
+import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
 import {
   copyChatSettings as copyNewChatSettings,
@@ -35,9 +36,6 @@ import usePushSubscription from '../../hooks/usePushSubscription.js'
 import useNativePush from '../../hooks/useNativePush.js'
 import useNavigation, { deepLink, recoveringFromCrash } from '../../hooks/useNavigation.js'
 import useLatch from '../../hooks/useLatch.js'
-import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
-import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
-import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
 import { handleAppProjectsRequest } from '../../lib/appProjectControl.js'
 import { subscribeShellLaunchTargets } from '../../lib/shellLaunchTargets.js'
@@ -49,6 +47,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -68,6 +67,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -75,8 +75,8 @@ import {
 import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
-import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
-import { projectOpenTabsKey, readProjectOpenTabs, settleTabRequest } from '../../lib/projectOpenTabs.js'
+import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -86,7 +86,6 @@ import {
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../../lib/appSourceProject.js'
-import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { immersiveReducer, isImmersiveActive } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
 import {
@@ -128,6 +127,8 @@ import {
 } from './chatFailureAttention.js'
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -226,6 +227,9 @@ import {
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
 import useProjectTarget from './useProjectTarget.js'
+import useRecencyMarks from './useRecencyMarks.js'
+import useTabMenu from './useTabMenu.js'
+import WorkspaceTabMenu from './WorkspaceTabMenu.jsx'
 import { watchSidebarPeek } from './sidebarPeek.js'
 import { useCustomizationPref } from '../../lib/customizationPrefs.js'
 import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
@@ -293,7 +297,8 @@ const SettingsView = lazy(() => import('../SettingsView/SettingsView.jsx'))
 // local to that surface and holds the launch cover while a visible one loads.
 const AppCanvas = lazy(() => import('../AppCanvas/AppCanvas.jsx'))
 const ProjectsDirectory = lazy(() => import('../Projects/ProjectsDirectory.jsx'))
-const ProjectWorkspace = lazy(() => import('../Projects/ProjectWorkspace.jsx'))
+const loadProjectWorkspace = () => import('../Projects/ProjectWorkspace.jsx')
+const ProjectWorkspace = lazy(loadProjectWorkspace)
 const AppSourceWorkspace = lazy(() => import('../Projects/AppSourceWorkspace.jsx'))
 const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx'))
 // A project that lives on another Möbius, its results and its chats.
@@ -397,7 +402,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo, recordChatNavigation, navigateBackward, navigateForward,
     tabRevealRevision, applyModeDestination, dismissSettings,
     backFiredRef, drawerPushedRef, navStackRef, navigationEpochRef,
-    activeViewRef, activeChatIdRef, activeAppIdRef,
+    activeViewRef, activeChatIdRef,
     drawerOpenRef,
     appNavPush, appNavPop, appNavReset, appNavForwardResult,
     retireAppHistory, tombstoneRoute,
@@ -753,115 +758,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Before the list queries below mount: the system stream's open barrier is
   // their live read (see reconcileSystemStateOnOpen).
   useState(() => letSystemStreamOwnListRefresh(queryClient, [appQueries, chatQueries]))
-  const recencyMarkedAppRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'canvas' || activeAppId == null) {
-      recencyMarkedAppRef.current = null
-      return
-    }
-    const appId = Number(activeAppId)
-    if (!Number.isSafeInteger(appId) || appId <= 0) return
-    const key = String(appId)
-    if (recencyMarkedAppRef.current === key) return
-    recencyMarkedAppRef.current = key
-
-    // The navigation is already authoritative locally, so move the app in
-    // Recents immediately while the durable cross-session marker catches up.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedApp = () => {
-      queryClient.setQueryData(appQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(app => (
-            Number(app.id) === appId
-              ? { ...app, last_opened_at: lastOpenedAt }
-              : app
-          ))
-          : rows
-      ))
-    }
-    promoteCachedApp()
-    void api.apps.markOpened(appId)
-      .then(response => {
-        if (response.ok) {
-          promoteCachedApp()
-          void chatAppArtifactQueries.invalidateAll(queryClient)
-        } else {
-          appQueries.list.invalidate(queryClient)
-        }
-      })
-      // Offline navigation remains useful and keeps the optimistic order for
-      // this session; the next live list fetch restores server truth.
-      .catch(() => {})
-  }, [activeAppId, activeView, queryClient])
-  const recencyMarkedProjectRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'project' || activeProjectId == null) {
-      recencyMarkedProjectRef.current = null
-      return
-    }
-    const projectId = String(activeProjectId)
-    if (!projectId || recencyMarkedProjectRef.current === projectId) return
-    recencyMarkedProjectRef.current = projectId
-    // Recents are this Möbius's own projects: a remote project's opening is
-    // not recorded on its owner's Möbius.
-    if (parseAppSourceProjectId(projectId) || remoteProjectInvite(projectId)) return
-
-    // Projects join the exact same Recents contract as apps: focused opening
-    // promotes locally first, then a tiny navigation-state write makes it
-    // durable without changing the project's content updated_at timestamp.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedProject = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(project => (
-            String(project.id) === projectId
-              ? { ...project, last_opened_at: lastOpenedAt }
-              : project
-          ))
-          : rows
-      ))
-    }
-    promoteCachedProject()
-    void api.projects.markOpened(projectId)
-      .then(response => {
-        if (response.ok) promoteCachedProject()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeProjectId, activeView, queryClient])
-  const recencyMarkedArtifactRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'artifact' || !activeArtifactRef) {
-      recencyMarkedArtifactRef.current = null
-      return
-    }
-    const parsed = tabModel.parseArtifactTabId(activeArtifactRef)
-    if (!parsed || recencyMarkedArtifactRef.current === activeArtifactRef) return
-    recencyMarkedArtifactRef.current = activeArtifactRef
-    if (remoteProjectInvite(parsed.projectId)) return
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedArtifact = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows) ? rows.map(project => (
-          String(project.id) !== parsed.projectId ? project : {
-            ...project,
-            artifacts: (project.artifacts || []).map(artifact => (
-              String(artifact.id) === parsed.artifactId
-                ? { ...artifact, last_opened_at: lastOpenedAt }
-                : artifact
-            )),
-          }
-        )) : rows
-      ))
-    }
-    promoteCachedArtifact()
-    void api.projects.markArtifactOpened(parsed.projectId, parsed.artifactId)
-      .then(response => {
-        if (response.ok) promoteCachedArtifact()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeArtifactRef, activeView, queryClient])
+  useRecencyMarks({ activeView, activeAppId, activeProjectId, activeArtifactRef, queryClient })
   const notificationCenterActionsRef = useRef(null)
   const reconcileNotifications = useCallback(() => {
     notificationCenterActionsRef.current?.reconcile()
@@ -973,23 +870,48 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const composerFocusLeaseRef = useRef(null)
   const composerFocusLeaseDraftIdRef = useRef(null)
   const composerFocusLeaseDirtyRef = useRef(false)
-  // One creation session owns the client id until allocation finishes, even
-  // while another route is visible. Its presentation hints only authorize
-  // focus/navigation; leaving that presentation must not erase row ownership.
-  // The tiny focus lease carries mobile activation, never user text.
-  const [newChatPresentation, setNewChatPresentation] = useState(null)
-  const newChatPresentationRef = useRef(null)
-  const newChatPresentationSeqRef = useRef(0)
-  const newChatAllocationPromisesRef = useRef(new Map())
-  const settleDraftFirstNewChatRef = useRef(null)
-  const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const newChatIntentLoadedRef = useRef(false)
   const newChatIntentRef = useRef(null)
   if (!newChatIntentLoadedRef.current) {
     newChatIntentLoadedRef.current = true
     newChatIntentRef.current = readNewChatIntent()
   }
+  // One creation session owns the client id until allocation finishes, even
+  // while another route is visible. Its presentation hints only authorize
+  // focus/navigation; leaving that presentation must not erase row ownership.
+  // The tiny focus lease carries mobile activation, never user text.
+  //
+  // A reload forgets the session but not the intent. An id still allocating or
+  // failed was never created, so its session comes back: a 404 for it stays
+  // "not created yet", and its creation is retried once below, with the same
+  // id, when its chat is open. A materialized intent was created; a 404 for it
+  // really is deletion.
+  const [newChatPresentation, setNewChatPresentation] = useState(() => {
+    const intent = newChatIntentRef.current
+    if (!intent || intent.status === 'materialized') return null
+    const ws = workspaceStateRef.current.ws
+    const paneKey = `chat:${intent.chatId}`
+    const panes = ws.viewMode === 'panes'
+    return {
+      token: 1,
+      chatId: intent.chatId,
+      materialized: false,
+      chatInfo: null,
+      failure: null,
+      failedAtRecoveryGeneration: null,
+      submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
+      leaseOwner: {},
+      viewMode: ws.viewMode,
+      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? null) : null,
+      paneActiveKey: panes ? paneKey : null,
+    }
+  })
+  const newChatPresentationRef = useRef(newChatPresentation)
+  const newChatPresentationSeqRef = useRef(newChatPresentation ? 1 : 0)
+  const restoredNewChatRetryRef = useRef(newChatPresentation)
+  const newChatAllocationPromisesRef = useRef(new Map())
+  const settleDraftFirstNewChatRef = useRef(null)
+  const rotateDraftFirstNewChatRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
     const next = {
       chatId: String(intent.chatId),
@@ -1200,6 +1122,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // instead so we always demote to the current most-recent chat.
   const chatsRef = useRef(chats)
   useEffect(() => { chatsRef.current = chats }, [chats])
+  // Whether a live list read has landed since mount. Until then a chat the
+  // list lacks may only be unlisted yet, not gone (see the demotion below).
+  // A later failed read does not undo it.
+  const chatListLiveRef = useRef(false)
+  if (chatsQuery.isSuccess && chatsQuery.isFetchedAfterMount) chatListLiveRef.current = true
   // Always-current apps, read by the STABLE handleAppError callback (below) so
   // it can stay `useCallback([])` — required to keep AppCanvas's message
   // listener registered once per appId mount (it lists onAppError in its deps).
@@ -1765,7 +1692,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     combine: combineRemoteChatTitles,
   })
   const [projectRenameId, setProjectRenameId] = useState(null)
-  const [projectEntryFile, setProjectEntryFile] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
   // { projectId, tab, key }: the shell asking a project to show one of its
   // own tabs ('chat:<id>' or 'artifact:<id>').
@@ -1857,72 +1783,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return [...ids].sort()
   }, [openTabs, workspace.singleScreen, activeRemoteChatRef])
 
+  // A project opens in the world the owner is in: Standard shows it as its one
+  // screen, Builder as a tab. Fresh, it opens on a chat (ProjectWorkspace),
+  // whose landing names the project and offers its main result.
   function openProject(project) {
     if (!project?.id) return
     navTo('project', { projectId: project.id })
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const projectKey = tabModel.tabKey(tabModel.projectTab(project.id))
-        if (!paneModel.paneOf(next, projectKey)) {
-          next = paneModel.openTab(next, tabModel.projectTab(project.id))
-        }
-        const projectPane = paneModel.paneOf(next, projectKey)
-        if (!projectPane) return next
-        next = paneModel.setActiveTab(next, projectPane.id, projectKey)
-        return paneModel.focusPane(next, projectPane.id)
-      },
-    })
-  }
-
-  // An ordinary entry (the list, Recents, a launcher, a new project) that opens
-  // a project's tab fresh shows its main result, or else its main file, rather
-  // than an empty pane. Re-entering an open tab, Back to project, chips, and
-  // restored tabs keep whatever the project already shows, and so does a
-  // project this browser tab has a saved place in: that place comes first.
-  function enterProject(project) {
-    if (!project?.id) return
-    const projectId = String(project.id)
-    const alreadyOpen = openTabs.some(tab => tab.kind === 'project' && String(tab.id) === projectId)
-    openProject(project)
-    const row = projectById.get(projectId) || project
-    if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
-    const target = projectEntryTarget(row, { place: readProjectOpenTabs(projectOpenTabsKey(projectId)) })
-    if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
-    else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
-  }
-
-  function openAppSource(app) {
-    if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
-  }
-
-  // Open a project artifact in its OWN workspace tab (website iframe / latex
-  // pdf preview). Mirrors openProject: reveal builder, open/activate the
-  // artifact tab, focus its pane.
-  function openArtifact(project, artifactId) {
-    const projectId = typeof project === 'object' ? project?.id : project
-    if (projectId == null || artifactId == null) return
-    const sourceApp = sourceAppByWorkspaceId.get(String(projectId))
-    if (sourceApp) {
-      openAppSource(sourceApp)
-      return
-    }
-    navTo('artifact', { projectId, artifactId })
-    const artifactRef = tabModel.artifactTabId(projectId, artifactId)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const artifactKey = tabModel.tabKey(tabModel.makeTab('artifact', artifactRef))
-        if (!paneModel.paneOf(next, artifactKey)) {
-          next = paneModel.openTab(next, tabModel.makeTab('artifact', artifactRef))
-        }
-        const pane = paneModel.paneOf(next, artifactKey)
-        if (!pane) return next
-        next = paneModel.setActiveTab(next, pane.id, artifactKey)
-        return paneModel.focusPane(next, pane.id)
-      },
+      resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
     })
   }
 
@@ -2161,7 +2030,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
-    enterProject(project)
+    openProject(project)
     return project
   }
 
@@ -2283,8 +2152,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }
   const openProjectRef = useRef(openProject)
   openProjectRef.current = openProject
-  const enterProjectRef = useRef(enterProject)
-  enterProjectRef.current = enterProject
 
   // Per-chat repair callback for a mounted chat pane (design §2 M13). A pane
   // whose chat reports a real 404 drops its tab; the derived triple follows the
@@ -2322,91 +2189,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retireOpenNewChatIntent(chatId)
   }, [retireOpenNewChatIntent])
 
-  // Tabs expose one compact browser-style close menu without adding permanent
-  // chrome: right-click or the keyboard menu key on desktop, and a stationary
-  // hold on touch. Movement after the touch hold still enters tab dragging. The
-  // same state drives both the single strip and tiled pane strips.
-  const [tabMenu, setTabMenu] = useState(null)
-  const tabMenuRef = useRef(null)
-  const tabMenuReturnFocusRef = useRef(null)
-  const openTabMenu = useCallback((event, tab, paneId) => {
-    event.preventDefault()
-    const owner = paneId || paneModel.paneOf(workspace, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    const triggerRect = event.currentTarget.getBoundingClientRect()
-    const keyboardPlacement = event.clientX === 0 && event.clientY === 0
-    tabMenuReturnFocusRef.current = event.currentTarget
-    setTabMenu({
-      x: keyboardPlacement
-        ? triggerRect.left + Math.min(triggerRect.width / 2, 28)
-        : event.clientX,
-      y: keyboardPlacement ? triggerRect.bottom : event.clientY,
-      tab,
-      tabKey: tabModel.tabKey(tab),
-      paneId: owner,
-    })
-  }, [workspace])
-  const openTabMenuAt = useCallback((x, y, tab, paneId) => {
-    if (!tab) return
-    const owner = paneId
-      || paneModel.paneOf(workspaceStateRef.current.ws, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    tabMenuReturnFocusRef.current = null
-    setTabMenu({ x, y, tab, tabKey: tabModel.tabKey(tab), paneId: owner })
-  }, [])
-  const closeTabMenu = useCallback((restoreFocus = true) => {
-    setTabMenu(null)
-    if (!restoreFocus) return
-    const returnTarget = tabMenuReturnFocusRef.current
-    queueMicrotask(() => returnTarget?.focus?.({ preventScroll: true }))
-  }, [])
-  const closeTabMenuFromOutside = useCallback(() => {
-    closeTabMenu(false)
-  }, [closeTabMenu])
-  const tabImportSources = projectQueries.importSources.useQuery(Boolean(tabMenu && ['app', 'artifact'].includes(tabMenu.tab.kind)))
-  const tabProjectAction = projectSourceAction(projects, tabImportSources.data, tabMenu?.tab?.kind, tabMenu?.tab?.id)
-
-  useContextMenuOutsideDismiss({
-    open: Boolean(tabMenu),
-    menuRef: tabMenuRef,
-    onDismiss: closeTabMenuFromOutside,
-  })
-  useLayoutEffect(() => {
-    if (!tabMenu || !tabMenuRef.current) return
-    const menu = tabMenuRef.current
-    const root = document.documentElement
-    const rootSpace = captureLayoutSpace(root)
-    const position = placeContextMenu({
-      point: clientPointToLayout({ x: tabMenu.x, y: tabMenu.y }, rootSpace),
-      viewport: { width: rootSpace.width, height: rootSpace.height },
-      menuSize: { width: menu.offsetWidth, height: menu.offsetHeight },
-    })
-    menu.style.setProperty('--workspace-menu-x', `${position.x}px`)
-    menu.style.setProperty('--workspace-menu-y', `${position.y}px`)
-    menu.dataset.positioned = 'true'
-    if (!menu.contains(document.activeElement)) menu.querySelector('[role="menuitem"]')?.focus()
-  }, [tabMenu, tabProjectAction?.label])
-  const handleTabMenuKeyDown = useCallback((event) => {
-    const items = [...(tabMenuRef.current?.querySelectorAll('[role="menuitem"]') || [])]
-    if (items.length === 0) return
-    const current = Math.max(0, items.indexOf(document.activeElement))
-    let next = null
-    if (event.key === 'ArrowDown') next = (current + 1) % items.length
-    else if (event.key === 'ArrowUp') next = (current - 1 + items.length) % items.length
-    else if (event.key === 'Home') next = 0
-    else if (event.key === 'End') next = items.length - 1
-    if (next == null) return
-    event.preventDefault()
-    items[next].focus()
-  }, [])
-  useEffect(() => {
-    if (!tabMenu) return undefined
-    const onKey = (event) => {
-      if (event.key === 'Escape') closeTabMenu()
-    }
-    document.addEventListener('keydown', onKey, true)
-    return () => document.removeEventListener('keydown', onKey, true)
-  }, [closeTabMenu, tabMenu])
+  const {
+    tabMenu, tabMenuRef, tabProjectAction, openTabMenu, openTabMenuAt, closeTabMenu, handleTabMenuKeyDown,
+  } = useTabMenu({ workspace, workspaceStateRef, projects })
 
   // ── Workspace drag controller wiring (design §3, PR3) ─────────────────────
   // One shared controller owns the shipped workspace's document-level gesture.
@@ -2907,6 +2692,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3372,7 +3159,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           client: api.projects,
           readJson: jsonOrThrow,
           browseProjects: () => navToRef.current('projects'),
-          openProject: project => enterProjectRef.current(project),
+          openProject: project => openProjectRef.current(project),
           publishProjects: rows => {
             projectsRef.current = rows
             queryClient.setQueryData(projectQueries.keys.all, rows)
@@ -3658,23 +3445,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.chatId) confirmChatRecovered(ev.chatId)
       void invalidateShellListCache('chats').then(refreshChats)
     } else if (ev.type === 'project_deleted') {
-      if (ev.projectId) {
-        const projectId = String(ev.projectId)
-        queryClient.setQueryData(projectQueries.keys.all, current => (
-          Array.isArray(current)
-            ? current.filter(project => String(project.id) !== projectId)
-            : current
-        ))
-        navStackRef.current = navStackRef.current.filter(
-          entry => String(entry.projectId ?? '') !== projectId,
-        )
-        tombstoneRoute('project', projectId)
-        dispatchWorkspace({
-          type: 'CLOSE_TAB',
-          tabKey: tabModel.tabKey(tabModel.projectTab(projectId)),
-          reason: 'deleted',
-        })
-      }
+      // It reads live refs, so it is no dependency of this handler.
+      if (ev.projectId) closeRemovedProject(ev.projectId)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
       void projectQueries.list.invalidate(queryClient)
@@ -3893,6 +3665,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_wait_changed') {
       const changedChatId = ev.chat_id ?? ev.chatId
+      if (ev.source === 'owner_requests') void notificationQueries.approvals.invalidate(queryClient)
       if (changedChatId) {
         // Goal and Wait invalidations use the same always-live reconciliation owner.
         markChatRunReconcile(changedChatId)
@@ -3996,6 +3769,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+    } else if (ev.type === 'platform_auto_update_changed') {
+      // Keeps the Settings dot and an open Automatic updates row current.
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -4011,7 +3787,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     markChatOwnerInput, markChatRunState, markShellUpdateAvailable,
     markStreamingAcknowledged, markStreamingEnd, notifyShell, observeManagedAppEvent,
     onNotificationCreated, openSettingsSection, placeInWorkspace, projectChatLookup,
-    queryClient, refreshApps, refreshChatRows, refreshChats, tombstoneRoute, warmAppCode,
+    queryClient, refreshApps, refreshChatRows, refreshChats, warmAppCode,
   ])
 
   // Shell-level SSE subscription for system events. Stays open for
@@ -4547,6 +4323,24 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retryDraftFirstNewChat()
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
+  // A session restored after a reload lost its request with the old page. Ask
+  // once, when delivery is ready and its chat is open; a chat closed or left
+  // waits for the next New chat, which takes the session over. No focus: a
+  // reload must not summon the keyboard.
+  useEffect(() => {
+    const restored = restoredNewChatRetryRef.current
+    if (!deliveryReady || !restored) return
+    // The live workspace, which a link that opened this page may just have moved.
+    const { ws } = workspaceStateRef.current
+    const open = ws.viewMode === 'panes'
+      ? paneModel.paneOf(ws, `chat:${restored.chatId}`) != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === restored.chatId
+    const superseded = newChatPresentationRef.current?.token !== restored.token
+    if (!open && !superseded) return
+    restoredNewChatRetryRef.current = null
+    if (!superseded) retryDraftFirstNewChat()
+  }, [deliveryReady, workspace, workspaceStateRef, retryDraftFirstNewChat])
+
   function startUserNewChatPresentation({ forceNew = false } = {}) {
     const ws = workspaceStateRef.current.ws
     // An explicit owner action supersedes the automatic null-slot repair. Its
@@ -4559,6 +4353,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
       requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,
@@ -4566,9 +4361,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
+    const holdsMessages = id => cachedDetailHoldsMessages(
+      queryClient.getQueryData(chatMessagesQueryKey(id)),
+    )
     const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
       recoveredChatIds: recoveredChatIdsRef.current,
       streamingChatIds: streamingChatIdsRef.current,
+      holdsMessages,
     })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
@@ -4592,6 +4391,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           activeChatId: activeChatIdRef.current,
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
+          holdsMessages,
+          listLoaded: chatListLiveRef.current,
+          intent: openIntent,
+          showsBlank: id => cachedDetailShowsBlank(
+            queryClient.getQueryData(chatMessagesQueryKey(id)),
+          ),
         })
       : null
     if (visibleBlank) {
@@ -4914,8 +4719,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,
@@ -5067,9 +4875,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       confirmChatDeleted(chatId)
       clearComposerDraft(chatId)
       chatQueries.messages.remove(queryClient, chatId)
+      tombstoneRoute('chat', chatId)
     }
     navStackRef.current = navStackRef.current.filter(entry => !chatIds.includes(String(entry.chatId ?? '')))
-    for (const chatId of chatIds) tombstoneRoute('chat', chatId)
     closeRemovedProject(projectId, { showProjects: true })
     for (const chatId of chatIds) {
       dispatchWorkspace({
@@ -5103,7 +4911,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     ))
     navStackRef.current = navStackRef.current.filter(entry => String(entry.projectId ?? '') !== id)
     tombstoneRoute('project', id)
-    if (showProjects || showing) navTo('projects')
+    // Text its Settings still held unsaved has no project left to be saved in.
+    void loadProjectWorkspace().then(project => project.forgetDrafts(id))
+    if (showProjects || showing) navToRef.current('projects')
     dispatchWorkspace({ type: 'CLOSE_PROJECT_TABS', projectId: id })
   }
 
@@ -5475,6 +5285,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             className={`shell__rail-action shell__rail-action--bottom${activeView === 'settings' ? ' shell__rail-action--active' : ''}`}
             aria-label="Settings shortcut"
             title="Settings"
+            aria-describedby={updateNeedsOwner ? 'rail-update-waiting' : undefined}
             aria-current={activeView === 'settings' ? 'page' : undefined}
             onClick={() => {
               setSettingsFocusTarget(null)
@@ -5482,6 +5293,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }}
           >
             <SettingsNavIcon aria-hidden="true" />
+            {updateNeedsOwner && <UpdateWaitingDot id="rail-update-waiting" />}
           </button>
         </nav>
         <div className="shell__bar-actions">
@@ -5534,7 +5346,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         activeAppId={activeAppId}
         projects={projects}
         activeProjectChatProjectId={activeProjectChatProjectId}
-        onProject={enterProject}
+        onProject={openProject}
         onProjectsOpen={() => navTo('projects')}
         chats={chats}
         chatsStatus={chatsStatus}
@@ -5570,6 +5382,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />
@@ -6015,13 +5828,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
                     liveStates={projectLiveStates}
+                    liveChatById={chatById}
+                    pinnedChatIds={pinnedChatIds}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
                       projectsQuery.refetch(),
                       projectTemplatesQuery.refetch(),
                     ])}
-                    onOpen={enterProject}
+                    onOpen={openProject}
                     onCreate={createProjectFromTemplate}
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
@@ -6101,9 +5916,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === projectId ? projectEntryFile : null}
                     onTabRequestHandled={handledProjectTabRequest}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === projectId ? null : current))}
                   />
                 ) : (
                   <ProjectWorkspace
@@ -6129,9 +5942,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
                     onTabRequestHandled={handledProjectTabRequest}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
                     onRenameEnd={() => setProjectRenameId(null)}
@@ -6389,102 +6200,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           <CollapseSm width={18} height={18} aria-hidden="true" />
         </button>
       )}
-      {tabMenu && (() => {
-        const menuPane = workspace.panes[tabMenu.paneId]
-        const menuTabIndex = menuPane?.tabs.findIndex(
-          tab => tabModel.tabKey(tab) === tabMenu.tabKey,
-        ) ?? -1
-        const hasSiblingTabs = Boolean(menuPane && menuPane.tabs.length > 1)
-        const hasTabsToLeft = Boolean(
-          menuPane && menuTabIndex > 0,
-        )
-        const hasTabsToRight = Boolean(
-          menuPane && menuTabIndex >= 0 && menuTabIndex < menuPane.tabs.length - 1,
-        )
-        return (
-          <div className="workspace__menu-layer">
-            <div
-              ref={tabMenuRef}
-              className="workspace__menu"
-              role="menu"
-              aria-label="Tab actions"
-              style={{
-                '--workspace-menu-x': `${tabMenu.x}px`,
-                '--workspace-menu-y': `${tabMenu.y}px`,
-              }}
-              onKeyDown={handleTabMenuKeyDown}
-            >
-              <div className="workspace__menu-items">
-                {tabProjectAction && <button type="button" role="menuitem" className="workspace__menu-item" onClick={() => {
-                  if (tabProjectAction.project) openProject(tabProjectAction.project)
-                  else void addSourceToProjects(tabProjectAction.source)
-                  closeTabMenu()
-                }}>{tabProjectAction.label}</button>}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="workspace__menu-item"
-                  onClick={() => {
-                    closeTab(tabMenu.tab)
-                    closeTabMenu()
-                  }}
-                >
-                  Close tab
-                </button>
-                {hasSiblingTabs && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_OTHER_TABS',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close all other tabs
-                  </button>
-                )}
-                {hasTabsToLeft && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_LEFT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the left
-                  </button>
-                )}
-                {hasTabsToRight && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_RIGHT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the right
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )
-      })()}
+      {tabMenu && (
+        <WorkspaceTabMenu
+          menu={tabMenu}
+          menuRef={tabMenuRef}
+          pane={workspace.panes[tabMenu.paneId]}
+          projectAction={tabProjectAction}
+          onKeyDown={handleTabMenuKeyDown}
+          onClose={closeTabMenu}
+          onCloseTab={closeTab}
+          dispatchWorkspace={dispatchWorkspace}
+          onOpenProject={openProject}
+          onAddSource={addSourceToProjects}
+        />
+      )}
     </div>
     </HistoryDismissProvider>
     </WaitingPaymentsPushedContext.Provider>

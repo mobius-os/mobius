@@ -1477,6 +1477,9 @@ quota is in /sys/fs/cgroup/cpu.max and memory.max). Run only the focused tests
 for the changed files, one process at a time, and never `pytest -n` above 2:
 every xdist worker loads the whole app, so many workers exhaust memory and
 restart the instance for every chat.
+Remove any worktree or clone you make for this review (`git worktree remove`
+or delete the clone) before you report, so finished reviews do not fill the
+shared data volume.
 {report_instructions}
 {_re_review_section(row, target)}""".strip()
 

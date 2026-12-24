@@ -25,6 +25,7 @@ from app.github_contribution_git import _reviewed_branch_diff
 from app.routes import contribution_relay as relay_route
 from app.storage_io import atomic_write
 from test_app_fixtures import create_local_app
+from tests.publication_confirmation import post_confirmed
 
 
 relay_route._limiter.enabled = False
@@ -200,11 +201,11 @@ def _create_detached_relay_attempt(
   )
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
-  first = client.post(url, headers=headers, json={
+  first = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert first.status_code == 409, first.text
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert retry.status_code == 200, retry.text
@@ -719,7 +720,7 @@ def test_submit_rejects_missing_plan_metadata_before_claim_or_broker(
     relay_route.contribution_broker, "request", broker_must_not_run,
   )
   monkeypatch.setattr(relay_route, "_merged_snapshot", snapshot_must_not_run)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -731,6 +732,120 @@ def test_submit_rejects_missing_plan_metadata_before_claim_or_broker(
   assert broker_calls == []
   assert not relay_route._relay_claim_path(app_id, record_id).exists()
   assert not relay_route._relay_request_path(app_id, record_id).exists()
+
+
+def test_relay_refuses_a_proposal_restaged_after_the_owner_confirmed_it(
+  client, owner_token, tmp_path, monkeypatch,
+):
+  record_id = "relay-restaged-after-confirm"
+  app_id, record_path = _prepared_relay_record(
+    client, owner_token, tmp_path, record_id,
+  )
+  confirmed = json.loads(record_path.read_text())
+  restaged = json.loads(record_path.read_text())
+  restaged["title"] = restaged["plan"]["title"] = "Restaged relay change"
+  atomic_write(record_path, json.dumps(restaged))
+  before = record_path.read_bytes()
+
+  async def broker_must_not_run(*_args, **_kwargs):
+    raise AssertionError("a restaged proposal reached the broker")
+
+  monkeypatch.setattr(
+    relay_route.contribution_broker, "request", broker_must_not_run,
+  )
+  response = client.post(
+    f"/api/contribution-relay/{app_id}/{record_id}/submit",
+    headers={"Authorization": f"Bearer {owner_token}"},
+    json={"confirm_publication": True, "expected_record": confirmed},
+  )
+
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "approval_changed"
+  assert detail["changed_record_ids"] == [record_id]
+  assert detail["not_attempted"] is True
+  assert record_path.read_bytes() == before
+  assert not relay_route._relay_claim_path(app_id, record_id).exists()
+  assert not relay_route._relay_request_path(app_id, record_id).exists()
+
+
+def test_relay_send_without_the_confirmed_record_is_refused_before_any_write(
+  client, owner_token, tmp_path, monkeypatch,
+):
+  record_id = "relay-unconfirmed"
+  app_id, record_path = _prepared_relay_record(
+    client, owner_token, tmp_path, record_id,
+  )
+  before = record_path.read_bytes()
+
+  async def broker_must_not_run(*_args, **_kwargs):
+    raise AssertionError("an unconfirmed send reached the broker")
+
+  monkeypatch.setattr(
+    relay_route.contribution_broker, "request", broker_must_not_run,
+  )
+  # Exactly what every Contribute release before the relay binding sends.
+  response = client.post(
+    f"/api/contribution-relay/{app_id}/{record_id}/submit",
+    headers={"Authorization": f"Bearer {owner_token}"},
+    json={
+      "confirm_publication": True,
+      "public_identity": "anonymous",
+      "submitter": "contribute-button",
+    },
+  )
+
+  assert response.status_code == 400, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "confirmation_required"
+  assert "Update Contribute" in detail["message"]
+  assert record_path.read_bytes() == before
+  assert not relay_route._relay_claim_path(app_id, record_id).exists()
+
+
+def test_relay_retry_of_the_confirmed_snapshot_needs_no_new_confirmation(
+  client, owner_token, tmp_path, monkeypatch,
+):
+  """A legacy relay record resumes its own claim under the one confirmation."""
+  record_id = "relay-retry-same-confirmation"
+  app_id, record_path = _prepared_relay_record(
+    client, owner_token, tmp_path, record_id,
+  )
+  legacy = json.loads(record_path.read_text())
+  legacy["submission_mode"] = "mobius-bot"
+  atomic_write(record_path, json.dumps(legacy))
+  confirmed = json.loads(record_path.read_text())
+  _stub_reviewed_snapshot(monkeypatch, tmp_path)
+  _allow_synthetic_source_provenance(monkeypatch, tmp_path)
+  broker_calls = []
+
+  async def accept_once(method, path, *, body=None, idempotency_key=None):
+    broker_calls.append((method, path, body, idempotency_key))
+    return ({
+      "id": _RELAY_ID,
+      "status": "queued",
+      "revision": body["revision"],
+    }, 202, {})
+
+  monkeypatch.setattr(relay_route.contribution_broker, "request", accept_once)
+  real_claim = relay_route._claim_record
+
+  def crash_after_write(**kwargs):
+    real_claim(**kwargs)
+    raise RuntimeError("crash after claim write")
+
+  monkeypatch.setattr(relay_route, "_claim_record", crash_after_write)
+  url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  body = {"confirm_publication": True, "expected_record": confirmed}
+  with pytest.raises(RuntimeError, match="crash after claim write"):
+    client.post(url, headers=headers, json=body)
+  assert json.loads(record_path.read_text())["status"] == "submitting"
+
+  monkeypatch.setattr(relay_route, "_claim_record", real_claim)
+  retry = client.post(url, headers=headers, json=body)
+  assert retry.status_code == 200, retry.text
+  assert len(broker_calls) == 1
 
 
 def test_oversized_exact_relay_request_is_rejected_before_private_write():
@@ -873,7 +988,7 @@ def test_claim_crash_before_single_write_retries_without_broker_duplication(
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
   with pytest.raises(RuntimeError, match="crash before claim write"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   unchanged = json.loads(record_path.read_text())
   assert unchanged["status"] == "prepared"
@@ -885,7 +1000,7 @@ def test_claim_crash_before_single_write_retries_without_broker_duplication(
   assert broker_calls == []
 
   monkeypatch.setattr(github_contributions, "_write_record", real_write)
-  retry = client.post(url, headers=headers, json={"confirm_publication": True})
+  retry = post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
   assert retry.status_code == 200, retry.text
   assert len(broker_calls) == 1
   assert not relay_route._relay_claim_path(app_id, record_id).exists()
@@ -911,7 +1026,7 @@ def test_changed_review_replaces_only_an_orphaned_armed_claim_receipt(
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
   with pytest.raises(RuntimeError, match="claim record was not durable"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   orphan = relay_route._read_claim_receipt(
     app_id=app_id, record_id=record_id,
@@ -943,7 +1058,7 @@ def test_changed_review_replaces_only_an_orphaned_armed_claim_receipt(
 
   monkeypatch.setattr(github_contributions, "_write_record", real_write)
   monkeypatch.setattr(relay_route.contribution_broker, "request", accept_changed)
-  retried = client.post(
+  retried = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
 
@@ -985,7 +1100,7 @@ def test_claim_crash_after_single_write_resumes_without_broker_duplication(
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
   with pytest.raises(RuntimeError, match="crash after claim write"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   claimed = json.loads(record_path.read_text())
   assert claimed["status"] == "submitting"
@@ -1003,7 +1118,7 @@ def test_claim_crash_after_single_write_resumes_without_broker_duplication(
   assert broker_calls == []
 
   monkeypatch.setattr(relay_route, "_claim_record", real_claim)
-  retry = client.post(url, headers=headers, json={"confirm_publication": True})
+  retry = post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
   assert retry.status_code == 200, retry.text
   assert len(broker_calls) == 1
   assert not relay_route._relay_claim_path(app_id, record_id).exists()
@@ -1030,7 +1145,7 @@ def test_settled_claim_json_replay_without_hidden_receipt_cannot_publish(
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   with pytest.raises(RuntimeError, match="capture signed pre-journal claim"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
   assert relay_route._relay_claim_path(app_id, record_id).is_file()
   assert "relay_attempt_witness_sha256" not in captured_claim
 
@@ -1046,7 +1161,7 @@ def test_settled_claim_json_replay_without_hidden_receipt_cannot_publish(
 
   monkeypatch.setattr(relay_route, "_claim_record", real_claim)
   monkeypatch.setattr(relay_route.contribution_broker, "request", accept_once)
-  settled = client.post(url, headers=headers, json={
+  settled = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert settled.status_code == 200, settled.text
@@ -1063,7 +1178,7 @@ def test_settled_claim_json_replay_without_hidden_receipt_cannot_publish(
   monkeypatch.setattr(
     relay_route.contribution_broker, "request", fail_replayed_broker,
   )
-  replay = client.post(url, headers=headers, json={
+  replay = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert replay.status_code == 409, replay.text
@@ -1106,7 +1221,7 @@ def test_claim_receipt_must_reach_broker_ready_before_the_broker_request(
   )
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
-  blocked = client.post(url, headers=headers, json={
+  blocked = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
 
@@ -1122,7 +1237,7 @@ def test_claim_receipt_must_reach_broker_ready_before_the_broker_request(
   monkeypatch.setattr(
     relay_route, "_write_claim_receipt", real_write_receipt,
   )
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert retry.status_code == 200, retry.text
@@ -1174,7 +1289,7 @@ def test_journaled_crash_requires_a_new_two_proof_attempt_before_broker(
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
   with pytest.raises(RuntimeError, match="before the second source proof"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   journaled = json.loads(record_path.read_text())
   receipt = relay_route._read_claim_receipt(
@@ -1189,7 +1304,7 @@ def test_journaled_crash_requires_a_new_two_proof_attempt_before_broker(
   assert broker_calls == []
 
   monkeypatch.setattr(relay_route, "_advance_claim_receipt", real_advance)
-  recovered = client.post(
+  recovered = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
   assert recovered.status_code == 409, recovered.text
@@ -1202,7 +1317,7 @@ def test_journaled_crash_requires_a_new_two_proof_attempt_before_broker(
   assert proofs == ["proof"]
   assert broker_calls == []
 
-  retried = client.post(
+  retried = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
   assert retried.status_code == 200, retried.text
@@ -1245,7 +1360,7 @@ def test_terminal_retry_crash_after_claim_resumes_next_exact_revision(
   )
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
-  first = client.post(url, headers=headers, json={
+  first = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert first.status_code == 200, first.text
@@ -1262,7 +1377,7 @@ def test_terminal_retry_crash_after_claim_resumes_next_exact_revision(
     relay_route, "_claim_record", crash_after_terminal_retry_claim,
   )
   with pytest.raises(RuntimeError, match="crash after terminal retry claim"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
   claimed = json.loads(record_path.read_text())
   assert claimed["status"] == "submitting"
   assert claimed["relay_revision"] == 1
@@ -1275,7 +1390,7 @@ def test_terminal_retry_crash_after_claim_resumes_next_exact_revision(
   assert len(calls) == 1
 
   monkeypatch.setattr(relay_route, "_claim_record", real_claim)
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert retry.status_code == 200, retry.text
@@ -1316,7 +1431,7 @@ def test_submit_route_rejects_missing_source_before_snapshot_or_broker(
     pytest.fail("missing provenance must stop before the broker request")
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1359,7 +1474,7 @@ def test_prejournal_record_drift_retires_unused_claim_and_restores_review(
     drift_during_first_source_proof,
   )
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1410,7 +1525,7 @@ def test_failing_first_source_proof_restores_concurrent_review_drift(
     relay_route, "_assert_pending_equivalence_preflight", drift_then_fail,
   )
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1443,7 +1558,7 @@ def test_retired_prejournal_phase_recovers_a_crash_before_record_restore(
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
   headers = {"Authorization": f"Bearer {owner_token}"}
   with pytest.raises(RuntimeError, match="capture prejournal claim"):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   changed = json.loads(record_path.read_text())
   changed["title"] = "Changed before restore crashed"
@@ -1483,7 +1598,7 @@ def test_retired_prejournal_phase_recovers_a_crash_before_record_restore(
     pytest.fail("a retired prejournal claim cannot reach the broker")
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  recovered = client.post(
+  recovered = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
 
@@ -1544,7 +1659,7 @@ def test_submit_route_releases_storage_lock_during_source_proof_and_broker(
   monkeypatch.setattr(
     relay_route, "_record_relay_equivalence", ignore_witness,
   )
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1580,7 +1695,7 @@ def test_submit_route_records_nonretryable_broker_failure(
     }, 202, {})
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fake_request)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1595,7 +1710,7 @@ def test_submit_route_records_nonretryable_broker_failure(
   assert stored["relay_revision"] == 1
   assert not relay_route._relay_request_path(app_id, record_id).exists()
 
-  retried = client.post(
+  retried = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -1656,7 +1771,7 @@ def test_definitive_broker_failure_write_crash_recovers_at_next_revision(
   with pytest.raises(
     RuntimeError, match="crash after definitive failure record write",
   ):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   interrupted = json.loads(record_path.read_text())
   receipt = relay_route._read_claim_receipt(
@@ -1671,7 +1786,7 @@ def test_definitive_broker_failure_write_crash_recovers_at_next_revision(
   assert len(calls) == 1
 
   monkeypatch.setattr(relay_route, "write_record", real_write)
-  retried = client.post(
+  retried = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
 
@@ -1713,7 +1828,7 @@ def test_submit_route_retries_terminal_result_as_a_new_revision(
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
 
-  failed = client.post(url, headers=headers, json={
+  failed = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert failed.status_code == 200, failed.text
@@ -1723,7 +1838,7 @@ def test_submit_route_retries_terminal_result_as_a_new_revision(
   assert first_record["last_submit_error_code"] == "failed"
   assert not relay_route._relay_request_path(app_id, record_id).exists()
 
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert retry.status_code == 200, retry.text
@@ -1787,7 +1902,7 @@ def test_terminal_result_write_crash_recovers_at_next_revision(
   with pytest.raises(
     RuntimeError, match="crash after terminal result record write",
   ):
-    client.post(url, headers=headers, json={"confirm_publication": True})
+    post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
 
   interrupted = json.loads(record_path.read_text())
   receipt = relay_route._read_claim_receipt(
@@ -1802,7 +1917,7 @@ def test_terminal_result_write_crash_recovers_at_next_revision(
   assert len(calls) == 1
 
   monkeypatch.setattr(relay_route, "write_record", real_write)
-  retried = client.post(
+  retried = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
 
@@ -1866,7 +1981,7 @@ def test_terminal_result_tombstone_failure_retains_exact_retry_capability(
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
 
-  interrupted = client.post(
+  interrupted = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
   assert interrupted.status_code == 409, interrupted.text
@@ -1880,7 +1995,7 @@ def test_terminal_result_tombstone_failure_retains_exact_retry_capability(
   assert receipt is not None
   assert receipt["phase"] == "broker_ready"
 
-  settled = client.post(
+  settled = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
   assert settled.status_code == 200, settled.text
@@ -1888,7 +2003,7 @@ def test_terminal_result_tombstone_failure_retains_exact_retry_capability(
   assert [call[0]["revision"] for call in calls] == [1, 1]
   assert calls[0][1] == calls[1][1]
 
-  retried = client.post(
+  retried = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
   assert retried.status_code == 200, retried.text
@@ -1949,7 +2064,7 @@ def test_submit_route_retries_one_lost_response_with_the_same_request(
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
 
-  first = client.post(url, headers=headers, json={
+  first = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert first.status_code == 503, first.text
@@ -1969,7 +2084,7 @@ def test_submit_route_retries_one_lost_response_with_the_same_request(
     fail_if_rechecked,
   )
 
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert retry.status_code == 200, retry.text
@@ -2018,7 +2133,7 @@ def test_exact_relay_retry_replays_private_request_after_upstream_moves(
   monkeypatch.setattr(relay_route.contribution_broker, "request", fake_request)
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
-  first = client.post(url, headers=headers, json={
+  first = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
   assert first.status_code == 503, first.text
@@ -2034,7 +2149,7 @@ def test_exact_relay_retry_replays_private_request_after_upstream_moves(
     "_assert_pending_equivalence_preflight",
     lambda _record: pytest.fail("exact retry must not recheck current source"),
   )
-  retry = client.post(url, headers=headers, json={
+  retry = post_confirmed(client, url, headers=headers, json={
     "confirm_publication": True,
   })
 
@@ -2062,7 +2177,7 @@ def test_malformed_ambiguous_relay_journal_never_starts_a_fresh_attempt(
     pytest.fail("a malformed ambiguous journal must never reach the broker")
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2108,7 +2223,7 @@ def test_forged_complete_relay_journal_without_exact_review_fails_closed(
     pytest.fail("a forged retry journal must never reach the broker")
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2163,7 +2278,7 @@ def test_submit_revalidates_journaled_source_path_before_second_proof(
     relay_route, "_assert_pending_equivalence_preflight", assert_provenance,
   )
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_broker)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2193,7 +2308,7 @@ def test_submit_revalidates_journaled_source_path_before_second_proof(
   monkeypatch.setattr(
     relay_route.contribution_broker, "request", accept_after_two_proofs,
   )
-  retried = client.post(
+  retried = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2238,7 +2353,7 @@ def test_submit_rejects_stale_response_after_public_inputs_change_in_broker(
     }, 202, {})
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fake_request)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2253,7 +2368,7 @@ def test_submit_rejects_stale_response_after_public_inputs_change_in_broker(
 
   # The current record no longer matches the owner-approved input, but the
   # server-signed attempt can still reconcile the exact accepted request.
-  retry = client.post(
+  retry = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2315,7 +2430,7 @@ def test_submit_route_never_applies_an_old_response_to_a_newer_revision(
     }, 202, {})
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fake_request)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"confirm_publication": True},
@@ -2493,7 +2608,7 @@ def test_real_submit_to_draft_then_status_transition_uses_signed_attempt(
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", real_lifecycle)
   headers = {"Authorization": f"Bearer {owner_token}"}
-  submitted = client.post(
+  submitted = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},
@@ -2550,7 +2665,7 @@ def test_successful_draft_submit_retry_never_reposts_without_request_blob(
   monkeypatch.setattr(relay_route.contribution_broker, "request", accept_draft)
   headers = {"Authorization": f"Bearer {owner_token}"}
   url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
-  first = client.post(url, headers=headers, json={"confirm_publication": True})
+  first = post_confirmed(client, url, headers=headers, json={"confirm_publication": True})
   assert first.status_code == 200, first.text
   assert first.json()["record"]["status"] == "draft"
   assert len(calls) == 1
@@ -2561,7 +2676,7 @@ def test_successful_draft_submit_retry_never_reposts_without_request_blob(
     pytest.fail("a settled draft must not make another POST request")
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fail_duplicate)
-  duplicate = client.post(
+  duplicate = post_confirmed(client,
     url, headers=headers, json={"confirm_publication": True},
   )
 
@@ -2945,7 +3060,7 @@ def test_status_route_retains_private_request_when_local_record_changes(
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", fake_request)
   headers = {"Authorization": f"Bearer {owner_token}"}
-  submitted = client.post(
+  submitted = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},
@@ -3104,7 +3219,7 @@ def test_real_submit_to_draft_then_withdraw_uses_signed_attempt(
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", real_lifecycle)
   headers = {"Authorization": f"Bearer {owner_token}"}
-  submitted = client.post(
+  submitted = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},
@@ -3177,7 +3292,7 @@ def test_detached_withdraw_then_acknowledgement_allows_a_new_claim(
   monkeypatch.setattr(
     relay_route.contribution_broker, "request", fail_unresolved_submit,
   )
-  blocked = client.post(
+  blocked = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},
@@ -3226,7 +3341,7 @@ def test_detached_withdraw_then_acknowledgement_allows_a_new_claim(
   monkeypatch.setattr(
     relay_route.contribution_broker, "request", accept_new_claim,
   )
-  resubmitted = client.post(
+  resubmitted = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},
@@ -3258,7 +3373,7 @@ def test_changed_input_withdraw_detaches_without_prior_status_poll(
 
   monkeypatch.setattr(relay_route.contribution_broker, "request", accept_submit)
   headers = {"Authorization": f"Bearer {owner_token}"}
-  submitted = client.post(
+  submitted = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/{record_id}/submit",
     headers=headers,
     json={"confirm_publication": True},

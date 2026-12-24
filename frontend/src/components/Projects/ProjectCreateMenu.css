@@ -41,15 +41,6 @@
   color: var(--text);
 }
 
-.project-create-menu__popover--start { left: 0; }
-.project-create-menu__popover--end { right: 0; }
-.project-create-menu__heading {
-  padding: 7px 9px 5px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 650;
-}
-
 .project-create-menu__popover > button {
   min-height: 52px;
   display: flex;
@@ -91,8 +82,6 @@
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
-.project-create-menu__icon--github { color: var(--text); background: color-mix(in srgb, var(--text) 9%, transparent); }
-.project-create-menu__icon--app { border-radius: 10px; }
 
 .project-create-menu__import { display: grid; gap: 11px; padding: 3px; }
 .project-create-menu__import label { display: grid; gap: 5px; padding: 0 6px; color: var(--text); font-size: 12px; font-weight: 650; }
@@ -161,7 +150,6 @@
 }
 
 .project-create-menu__trigger--label { width:auto;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 12px;font-size:13px;font-weight:600; }
-.project-create-menu__divider { height:1px;background:var(--border);margin:6px 8px; }
 .project-create-menu__back { display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;cursor:pointer; }
 .project-create-menu__error { margin:4px 8px;color:var(--danger);font-size:13px; }
 .project-create-menu__error button { min-height:44px;border:0;border-radius:8px;background:var(--surface);color:var(--text);padding:0 12px;font:inherit; }

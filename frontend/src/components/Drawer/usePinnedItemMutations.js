@@ -35,7 +35,8 @@ const PIN_TARGETS = {
  * `projectedItems` is `{ chats, apps, projects }` with every pin still in
  * flight already applied, so each surface shows the owner's choice at once.
  * `pin(kind, id, pinned)` resolves once that change has settled. `enqueue`
- * runs another pinned-list mutation in the same order.
+ * runs another pinned-list mutation in the same order, and `stopListReads`
+ * makes room for the ranks it writes.
  */
 export default function usePinnedItemMutations({ chats, apps, projects, onNotice }) {
   const queryClient = useQueryClient()
@@ -51,8 +52,29 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
     pendingPins,
   ), [chats, apps, projects, pendingPins])
 
+  // Outside the queue, so one unavailable list read cannot block later intent.
+  function reloadList(kind) {
+    void Promise.resolve().then(() => PIN_TARGETS[kind].recover(queryClient)).catch(() => {})
+  }
+
+  // A list read that began before a committed change must not overwrite it, so
+  // it is stopped before the change is written. That read may have been
+  // bringing in a row the change knows nothing about, such as an older chat
+  // pinned just before; call the returned function after writing to start it
+  // over.
+  async function stopListReads(kinds) {
+    const stopped = kinds.filter(kind => {
+      const status = queryClient.getQueryState(PIN_TARGETS[kind].queryKey)?.fetchStatus
+      return status !== undefined && status !== 'idle'
+    })
+    await Promise.all(kinds.map(kind => (
+      queryClient.cancelQueries({ queryKey: PIN_TARGETS[kind].queryKey, exact: true })
+    ))).catch(() => {})
+    return () => stopped.forEach(reloadList)
+  }
+
   function pin(kind, id, pinned) {
-    const { queryKey, request, recover } = PIN_TARGETS[kind]
+    const { queryKey, request } = PIN_TARGETS[kind]
     const generation = ++generationRef.current
     const intentWitness = reservePinnedIntent()
     const itemKey = `${kind}:${id}`
@@ -84,20 +106,22 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
         // place the server's exact rank in the canonical cache. The pending
         // projection keeps the owner's choice visible until this queue item
         // retires, but never becomes durable ordering truth.
-        try {
-          await queryClient.cancelQueries({ queryKey, exact: true })
-        } catch {}
+        const restartListReads = await stopListReads([kind])
         const applyPersistedPin = list => (list || []).map(item => (
           String(item.id) === String(id)
             ? { ...item, pinned_at: persistedPinnedAt }
             : item
         ))
         queryClient.setQueryData(queryKey, applyPersistedPin)
+        // A project also lists chats older than the shell's loaded rows. The
+        // list's own read returns every pin.
+        const loaded = queryClient.getQueryData(queryKey)
+        if (pinned && !loaded?.some(item => String(item.id) === String(id))) reloadList(kind)
+        else restartListReads()
       } catch {
         onNotice?.(`Couldn’t ${pinned ? 'pin' : 'unpin'} that item.`, { variant: 'error' })
-        // A timeout can race a successful server commit. Recovery is outside
-        // the queue so one unavailable list read cannot block later intent.
-        void Promise.resolve().then(() => recover(queryClient)).catch(() => {})
+        // A timeout can race a successful server commit.
+        reloadList(kind)
       } finally {
         setPendingPins(current => {
           if (current.get(itemKey)?.generation !== generation) return current
@@ -113,5 +137,6 @@ export default function usePinnedItemMutations({ chats, apps, projects, onNotice
     projectedItems,
     pin,
     enqueue: mutation => queueRef.current.enqueue(mutation),
+    stopListReads,
   }
 }

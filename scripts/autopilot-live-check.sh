@@ -151,7 +151,9 @@ ok "record ${REC} staged"
 
 # ── 2. Send (opens the real PR, stamps the grant) ────────────────────────────
 say "2. Send with autopilot → open the PR"
-SUBMIT="$(api POST "/api/github/contributions/${APP_ID}/${REC}/submit" '{"autopilot": true}')"
+# Send binds to the exact record being confirmed, here the one just staged.
+SUBMIT_BODY="$(RECORD="$RECORD" python3 -c 'import json,os; print(json.dumps({"autopilot": True, "expected_record": json.loads(os.environ["RECORD"])}))')"
+SUBMIT="$(api POST "/api/github/contributions/${APP_ID}/${REC}/submit" "$SUBMIT_BODY")"
 PR_URL="$(printf '%s' "$SUBMIT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("url",""))')"
 PR_NUMBER="${PR_URL##*/}"
 [ -n "$PR_NUMBER" ] || die "submit returned no PR url: $SUBMIT"

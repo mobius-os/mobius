@@ -264,6 +264,7 @@ MANAGED_UPSTREAM_TIMEOUT = 30.0
 # 12 = managed credits key for one-tap credits pairing;
 # 13 = vault email reset share upload and removal;
 # 14 = whether the owner's apps may take payments;
+# 15 = community listing category;
 # 16 = the Store reviewer's two routes.
 BROKER_ROUTE_EPOCH = 16
 
@@ -386,7 +387,7 @@ def _community_scope(method: str, route_path: str, query: str) -> str | None:
   }:
     return None
   allowed = (
-    {"q", "limit", "offset", "sort"}
+    {"q", "limit", "offset", "sort", "category"}
     if route_path == "/v1/community/apps"
     else {"limit", "offset"}
   )

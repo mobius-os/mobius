@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import ToolBlock from './ToolBlock.jsx'
 import useActivityDetails from './hooks/useActivityDetails.js'
@@ -20,7 +20,8 @@ import ActivityLineHeader, { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import SubagentChips from './SubagentChips.jsx'
 import { agentHelperEntries } from './toolTasks.js'
 import { useThinkingTrace } from './useThinkingTrace.js'
-import { useDisclosureState } from './disclosureState.js'
+import { disclosureIsOpen, persistDisclosureOpen, useDisclosureState } from './disclosureState.js'
+import { staysOutsideReplyFold } from './activityGrouping.js'
 import { mergePositionedActivityEntries } from './activityPosition.js'
 import { restartCardActivityEntries } from './streamReducers.js'
 import HelperResultCard from './HelperResultCard.jsx'
@@ -134,12 +135,39 @@ function TimelineThought({ label, thought, chatId, disclosureKey, direct = false
   )
 }
 
+// A step drawn as its own row keeps its open state apart from the same step
+// inside an opened stretch or reply line, so MsgContent can tell which rows
+// the reader left open on screen (see stepsLeftOpen).
+const standingStepKey = (surfaceKey, item, idx) => `${surfaceKey}:step:${assistantBlockKey(item, idx)}`
+
+/** The entries of one activity run whose row the reader opened, each with its
+ *  row's key: a step's own row, or a stretch from its first step on (up to a
+ *  moment that stays on screen anyway). They stay where they are instead of
+ *  moving into the reply's line until closed. */
+export function stepsLeftOpen(entries, chatId, surfaceKey) {
+  const left = new Map()
+  let stretch = null
+  for (const entry of entries) {
+    // A compact saved run is known by its first step, as its row is.
+    const saved = entry.item.type === 'activity' ? entry.item.entries || [] : []
+    const { item, idx } = saved[0] || entry
+    if (staysOutsideReplyFold(item)) {
+      stretch = null
+      continue
+    }
+    const stretchRow = `${surfaceKey}:activity:${assistantBlockKey(item, idx)}`
+    if (!stretch && disclosureIsOpen(chatId, stretchRow)) stretch = stretchRow
+    const stepRow = standingStepKey(surfaceKey, item, idx)
+    if (stretch || (!saved.length && disclosureIsOpen(chatId, stepRow))) left.set(entry, stretch || stepRow)
+  }
+  return left
+}
+
 function SingleActivity({
   entry, chatId, live, surfaceKey, onInternalNav,
   generatedFiles, generatedCapturePending,
 }) {
   const { item, idx } = entry
-  const blockKey = assistantBlockKey(item, idx)
   if (item.type === 'thinking') {
     return (
       <TimelineThought
@@ -147,7 +175,7 @@ function SingleActivity({
         label={live ? 'Thinking' : thoughtDurationLabel(item.duration_ms)}
         thought={item}
         chatId={chatId}
-        disclosureKey={`${surfaceKey}:thought:${blockKey}`}
+        disclosureKey={standingStepKey(surfaceKey, item, idx)}
         direct
         live={live}
       />
@@ -164,7 +192,7 @@ function SingleActivity({
       compact
       generatedFiles={generatedFiles}
       generatedCapturePending={generatedCapturePending}
-      disclosureKey={`${surfaceKey}:tool:${blockKey}`}
+      disclosureKey={standingStepKey(surfaceKey, item, idx)}
       onInternalNav={onInternalNav}
     />
   )
@@ -191,12 +219,19 @@ function GroupedActivityStretch({
   summaryToolCount = null,
   suppressLatestRestart = false,
   onInternalNav,
+  flat = false,
 }) {
   const stretchKey = assistantBlockKey(entries[0]?.item, entries[0]?.idx)
   const [userOpen, setUserOpen] = useDisclosureState(
     chatId,
     `${surfaceKey}:activity:${stretchKey}`,
   )
+  // A lone step that grew into this stretch gives up its own row's state, so
+  // it cannot come back as an open row later.
+  const firstStepKey = flat ? null : standingStepKey(surfaceKey, entries[0]?.item, entries[0]?.idx)
+  useEffect(() => {
+    if (firstStepKey && disclosureIsOpen(chatId, firstStepKey)) persistDisclosureOpen(chatId, firstStepKey, false)
+  }, [chatId, firstStepKey])
   const headerRef = useRef(null)
   const timelineRef = useRef(null)
   const userOpenRef = useRef(userOpen)
@@ -316,7 +351,8 @@ function GroupedActivityStretch({
   // its first complete timeline is ready, so the disclosure never paints a
   // one-line placeholder and then changes height again.
   const detailReady = !needsDetail || detailEntries !== null || detailError
-  const open = userOpen && detailReady
+  // Inside an opened reply line (flat) the steps show directly, unheaded.
+  const open = flat ? true : userOpen && detailReady
   const opening = userOpen && !open
   userOpenRef.current = userOpen
   visibleOpenRef.current = open
@@ -356,7 +392,7 @@ function GroupedActivityStretch({
       `chat__activity chat__activity--${displayState}`
       + (open ? ' chat__activity--open' : '')
     }>
-      <ActivityLineHeader
+      {!flat && <ActivityLineHeader
         ref={headerRef}
         text={text}
         displayState={displayState}
@@ -391,11 +427,11 @@ function GroupedActivityStretch({
         // A delegating turn's helper rollup ("2 running · 1 done"); the header
         // owns it so it reads without expanding the line.
         count={subagentCount}
-      />
+      />}
       <div
         ref={timelineRef}
         id={timelineId}
-        className="chat__activity-timeline"
+        className={`chat__activity-timeline${flat ? ' chat__activity-timeline--flat' : ''}`}
         hidden={!open}
       >
         {open && detailError && (
@@ -494,17 +530,29 @@ export default function ActivityStretch({
   summaryToolCount = null,
   suppressLatestRestart = false,
   onInternalNav,
+  flat = false,
 }) {
+  if (flat) {
+    return (
+      <GroupedActivityStretch
+        entries={entries}
+        chatId={chatId}
+        generatedFiles={generatedFiles}
+        generatedCapturePending={generatedCapturePending}
+        surfaceKey={surfaceKey}
+        onInternalNav={onInternalNav}
+        flat
+      />
+    )
+  }
   if (entries.length && !detailRef && !detailSegments && entries.every(entry => isViewedImageTool(entry?.item))) {
     return (
       <ViewedImages
         entries={entries}
         chatId={chatId}
         generatedFiles={generatedFiles}
-        generatedCapturePending={generatedCapturePending}
         live={live}
         surfaceKey={surfaceKey}
-        onInternalNav={onInternalNav}
       />
     )
   }

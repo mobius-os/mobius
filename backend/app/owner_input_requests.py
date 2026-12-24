@@ -709,11 +709,11 @@ OWNER_MESSAGE_APPROVED = "Approved in your message"
 def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
   """Show the owner, in their chat, that their message approved this exact action.
 
-  A read-only answered block (the compact record, no Submitted foot): the
-  action's platform-written prompt, "Approved in your message" and the cited
-  words. Never blocking and never a card. Appended in the caller's
-  transaction, as `_stage_unanswered_record` is, so the approval and its
-  record commit or roll back together.
+  One read-only line just above the reply that used it: the action's
+  platform-written prompt, with the cited words on request. Never blocking
+  and never a card. Appended in the caller's transaction, as
+  `_stage_unanswered_record` is, so the approval and its record commit or
+  roll back together.
   """
   from app import transcript_rows
 
@@ -1616,6 +1616,33 @@ def owner_projection(db: Session, chat: models.Chat) -> dict[str, Any]:
           "block_run_id": block_run_id, "requests_version": version or 0}
 
 
+def open_approvals(db: Session) -> list[dict[str, Any]]:
+  """Every chat's open approvals the owner was shown, one item per chat, the
+  longest waiting first: the Notifications panel's one list of them.
+
+  Entries are the ones the chat itself shows, so they are answered through
+  that chat at the revision given here. A chat whose barring card hides its
+  requests offers none, an approval set aside (`is_muted`) stays in its chat
+  alone, and a project member's chat is that member's, never the owner's.
+  """
+  rows = (
+    _shown_open(db).add_columns(models.Chat.title)
+    .join(models.Chat, models.Chat.id == models.OwnerInputRequest.chat_id)
+    .filter(
+      _not_muted(), models.Chat.deleted_at.is_(None), models.Chat.pending_question_id.is_(None),
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
+    )
+    .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
+    .all()
+  )
+  chats: dict[str, dict[str, Any]] = {}
+  for row, title in rows:
+    if request_kind(row.spec_json) == APPROVAL:
+      chat = chats.setdefault(row.chat_id, {"chat_id": row.chat_id, "title": title, "requests": []})
+      chat["requests"].append(_entry(row, None, None))
+  return list(chats.values())
+
+
 def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   """Whether a projection's entries need the owner now (attention: a muted
   entry does not); the projection-side twin of `needs_owner`."""
@@ -1961,21 +1988,33 @@ def stage_answered(
 # A restart request's answer, from Restart now to what the restart it asked
 # for came to. "restart_requested" is a press whose restart has not happened.
 RESTART_PRESSED = "restart_requested"
-RESTARTED = ("activated", "activation_uncertain")
+# What a press can come to: a ready boot, none confirmed in time, or a refusal
+# by the last check, before anything stopped.
+RESTART_OUTCOMES = ("activated", "activation_uncertain", "restart_refused")
 
 
 def restart_outcome(wait: models.ChatWait) -> str:
   """What a settled activation wait says the restart came to."""
-  return "activated" if wait.status == "met" else "activation_uncertain"
+  from app.platform_restart import restart_refusal
+
+  if wait.status == "met":
+    return "activated"
+  return "restart_refused" if restart_refusal(wait) else "activation_uncertain"
 
 
-def restart_answer(status: str, *, press: dict[str, Any] | None = None) -> dict[str, Any]:
-  """A restart request's answer once a ready boot (or the bounded self-heal)
-  settled it. Settling a press (its answer ``press``) keeps that the owner
-  asked for this restart and where the press is shown (`press_record_cid`)."""
-  # Uncertain: the bounded self-heal gave up without seeing a ready boot.
-  text = "Möbius restarted" if status == "activated" else "Restart not confirmed"
-  return {"text": text, "status": status, **({
+def restart_answer(
+  status: str, *, press: dict[str, Any] | None = None, reason: str | None = None,
+) -> dict[str, Any]:
+  """A restart request's answer once a ready boot, a late refusal or the
+  bounded self-heal settled it. Settling a press (its answer ``press``) keeps
+  that the owner asked for this restart and where the press is shown
+  (`press_record_cid`). ``reason`` is a refusal's fixed code."""
+  text = {
+    "activated": "Möbius restarted", "restart_refused": "Möbius did not restart",
+    # The bounded self-heal gave up without seeing a ready boot.
+    "activation_uncertain": "Restart not confirmed",
+  }[status]
+  return {"text": text, "status": status, **({"reason": reason} if reason else {}), **({
     "pressed": True, **({"recorded_in": press["recorded_in"]} if "recorded_in" in press else {}),
     **({"block_run_id": press["block_run_id"]} if "block_run_id" in press else {}),
   } if press is not None else {})}
@@ -2023,14 +2062,17 @@ def press_record_cid(db: Session, chat: models.Chat, request_id: str) -> str | N
 def _pressed_restart(answer: Any) -> bool:
   return isinstance(answer, dict) and (
     answer.get("status") == RESTART_PRESSED
-    or (answer.get("status") in RESTARTED and bool(answer.get("pressed"))))
+    or (answer.get("status") in RESTART_OUTCOMES and bool(answer.get("pressed"))))
 
 
 def _restart_record_item(row: models.OwnerInputRequest, asked: dict[str, Any]) -> dict[str, Any]:
   """A pressed restart as an answer record shows it: Restart now, and what
-  that press has come to so far (`restart`: requested, or restarted)."""
+  that press has come to so far (`restart`: requested, restarted, or refused
+  with its `restart_reason` code)."""
+  reason = row.answer_json.get("reason")
   return {"key": row.key, "kind": RESTART, "prompt": asked.get("prompt") or row.spec_json.get("prompt"),
-          "restart": row.answer_json["status"], "asked": asked}
+          "restart": row.answer_json["status"], **({"restart_reason": reason} if reason else {}),
+          "asked": asked}
 
 
 def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> list[dict]:
@@ -2091,24 +2133,30 @@ def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> 
   return projected
 
 
-def stage_restart_outcome(db: Session, row: models.OwnerInputRequest, status: str) -> bool:
-  """Rewrite a pressed restart's answer to what its restart came to, in the
-  caller's transaction: the press is history once the restart it asked for
-  happened, so the request reads as restarted everywhere (the owner's view,
-  the agent's list, the record of the block it was asked in).
+def stage_restart_outcome(db: Session, row: models.OwnerInputRequest, wait: models.ChatWait) -> bool:
+  """Rewrite a pressed restart's answer to what its settled ``wait`` says the
+  restart came to, in the caller's transaction: the press is history once the
+  restart it asked for happened or was refused, so the request reads that way
+  everywhere (the owner's view, the agent's list, the record of the block it
+  was asked in).
 
   Only a row still answered by its press moves; the press's revision and
   answer time stay. Idempotent: False when there is nothing to rewrite.
   """
+  from app.platform_restart import restart_refusal
+
   answer = row.answer_json if isinstance(row.answer_json, dict) else {}
   if (row.status != "answered" or request_kind(row) != RESTART
-      or answer.get("status") != RESTART_PRESSED or status not in RESTARTED):
+      or answer.get("status") != RESTART_PRESSED):
     return False
+  settled = restart_answer(
+    restart_outcome(wait), press=answer, reason=(restart_refusal(wait) or {}).get("reason"),
+  )
   written = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.revision == row.revision,
   ).update({
-    models.OwnerInputRequest.answer_json: restart_answer(status, press=answer),
+    models.OwnerInputRequest.answer_json: settled,
     models.OwnerInputRequest.updated_at: now_naive_utc(),
   }, synchronize_session=False)
   db.refresh(row)
@@ -2118,10 +2166,10 @@ def stage_restart_outcome(db: Session, row: models.OwnerInputRequest, status: st
 def stage_activation_settled(db: Session, wait: models.ChatWait) -> bool:
   """A settled activation wait settles the pressed restart it was made for.
 
-  Called in the commit that marks the wait met or failed (a ready boot, or
-  the bounded self-heal), so the press stops reading as pending the moment
-  its restart is known to have happened, whatever later holds the
-  continuation. An unpressed request stays offered until delivery
+  Called in the commit that marks the wait met or failed (a ready boot, a
+  late refusal, or the bounded self-heal), so the press stops reading as
+  pending the moment its restart is known to have happened or not, whatever
+  later holds the continuation. An unpressed request stays offered until delivery
   (`chat_writer._settle_activation_request`).
   """
   if wait.kind != RESTART_WAIT_KIND or wait.action_approved_at is None or not wait.linked_question_id:
@@ -2129,7 +2177,7 @@ def stage_activation_settled(db: Session, wait: models.ChatWait) -> bool:
   row = db.get(models.OwnerInputRequest, wait.linked_question_id)
   if row is None or row.chat_id != wait.chat_id or restart_wait_id(row.id) != wait.id:
     return False
-  return stage_restart_outcome(db, row, restart_outcome(wait))
+  return stage_restart_outcome(db, row, wait)
 
 
 def stage_fenced(db: Session, row: models.OwnerInputRequest, revision: int) -> bool:

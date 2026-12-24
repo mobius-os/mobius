@@ -358,7 +358,8 @@ def test_goal_routing_rechecks_phase_transitions_and_prefers_platform_tool():
   assert "first-class `promote_goal(objective:" in planning_normalized
   assert "Use the script only when the tool is absent" in planning_normalized
   assert "A refusal is an answer; do not retry it through the script" in planning_normalized
-  assert "one targeted settlement continuation in the existing runner" in planning_normalized
+  assert "gets a targeted settlement continuation in the existing runner" in planning_normalized
+  assert "Another follows only after that pass completed a checklist task" in planning_normalized
   assert "Terminal settlement" not in planning_normalized
   assert "turns are not a budget" in planning_normalized
   assert "With no arguments it returns the full plan" in planning_normalized
@@ -891,13 +892,19 @@ def test_core_prompt_keeps_the_chat_note_sparse_and_never_a_recovery_copy():
   normalized = " ".join(section.split())
 
   # The block grammar is stated verbatim (app.silent_chat_note).
-  from app.silent_chat_note import BLOCK_RULE
+  from app.silent_chat_note import BLOCK_RULE, split_notes
   assert f"Save it by {BLOCK_RULE}" in section
   assert "checkpoint_chat" not in core
   assert "A block inside a code fence, or a marker not alone on its line, is shown as written and not saved" in normalized
   # Naming: the owner's choice wins.
   assert "**Chat name** (`title`)" in normalized and "sentence case" in normalized
-  assert "Set it in your first turn" in normalized
+  # A new chat is named in its first message, not when a long first turn ends,
+  # and that early block does not replace the closing summary.
+  assert "its first message opens with one sentence and the name's own block, before any tool call" in normalized
+  assert "the first turn still ends with a block that saves the chat summary" in normalized
+  talking = core.split("## Talking with the partner", 1)[1]
+  example = split_notes(talking.split("**Register", 1)[0], final=True).blocks
+  assert [block.fields for block in example] == [{"title": "Tap highlight in the Tasks app"}]
   assert "A name the owner chose always wins" in normalized
   assert "**Chat summary** (`chat_summary`)" in normalized
   assert "two short, connected paragraphs, replaced whole" in normalized

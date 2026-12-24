@@ -1,8 +1,8 @@
 /* Borderless timeline treatment for provider-native context compaction. */
 
 /* Provider-native compaction is chronology, not a summary card and not tool
-   activity. The hairlines make the boundary visible while the borderless,
-   muted treatment stays quieter than MarkerCard's accent surface. */
+   activity. The hairlines make the boundary visible; unlike a MarkerCard line
+   it has no accent icon and nothing to open. */
 .chat__context-compaction {
   box-sizing: border-box;
   display: flex;
