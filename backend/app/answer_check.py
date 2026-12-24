@@ -45,7 +45,7 @@ import re
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
-from app.owner_input_activity import request_action
+from app.owner_input_activity import request_action, request_key
 from app.screenshot_steps import SAVED_IMAGE_FIELD, SCREENSHOT_TOOLS
 
 # A model that writes its answer into thinking often does it again after the
@@ -345,12 +345,18 @@ def _extra_thinking_part(block: dict) -> list[str]:
 
 
 def _shows_a_new_owner_request(blocks: list) -> bool:
-  """Whether this reply added or revised a request shown after it ends."""
+  """Whether this reply added or revised a request that is still open.
+
+  Each key's latest successful edit decides: a request added and then
+  resolved or withdrawn in the same reply shows the owner nothing.
+  """
+  latest: dict[str | None, str] = {}
   for block in blocks:
     action = request_action(block) if isinstance(block, dict) else None
-    if action is not None and action[0] in ("add", "update") and not action[2]:
-      return True
-  return False
+    if action is None or action[2] or action[0] == "list":
+      continue
+    latest[request_key(block)] = action[0]
+  return any(op in ("add", "update") for op in latest.values())
 
 
 def _answer_may_be_only_in_thinking(blocks: list, visible: str) -> bool:

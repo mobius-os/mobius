@@ -438,6 +438,21 @@ def test_answer_check_asks_for_a_closing_message_when_a_new_request_would_show_a
   assert _reason(silent[:1]) is None
 
 
+def test_a_request_closed_again_in_the_same_reply_needs_no_closing_message():
+  # Each key's latest successful edit decides what the owner is shown.
+  for closing in ("withdraw", "resolve"):
+    assert _reason([_owner_input("add"), _owner_input(closing)]) is None
+  assert _reason([_owner_input("add"), _owner_input("withdraw", status="failed")]) is not None
+  # Closing one request leaves another one that is still open.
+  other = {**_owner_input("add"), "input": "op=add, key=deploy-target, prompt=Where to?"}
+  assert _reason([other, _owner_input("add"), _owner_input("withdraw")]) is not None
+  # Re-adding after a withdrawal opens it again.
+  assert _reason([_owner_input("add"), _owner_input("withdraw"), _owner_input("add")]) is not None
+  # A resolve's input is JSON; it closes the same key.
+  resolved = {**_owner_input("resolve"), "input": '{"op": "resolve", "key": "theme", "answer": "Dark"}'}
+  assert _reason([_owner_input("add"), resolved]) is None
+
+
 def test_the_closing_message_reminder_speaks_once_for_the_same_request():
   blocks = [{"type": "thinking", "content": "Ask first."}, _owner_input("add")]
   assert _reason(blocks) is not None
