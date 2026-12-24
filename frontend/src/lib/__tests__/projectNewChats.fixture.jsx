@@ -1,0 +1,90 @@
+// A project whose New chat is pressed in Chromium, over an in-page fake server
+// (projectNewChatsMounted.test.js). `?as=` is who presses it: owner (the
+// project workspace, its chats drawn as their session's state), link (a member
+// invited by link) or handle (one invited by @handle, from their own Möbius).
+// Creations wait until `window.release()` with `?hold=1`; `window.refuse` is a
+// status every creation answers with. `?old=1` is an owner's Möbius from before
+// New chat named its chats. `window.server` holds the chats. All invented.
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import MemberProject from '../../components/Projects/MemberProject.jsx'
+import ProjectWorkspace from '../../components/Projects/ProjectWorkspace.jsx'
+import { projectQueries } from '../../hooks/queries.js'
+import '../../index.css'
+import '../../components/Shell/Shell.css'
+import '../../components/Shell/workspace.css'
+import '../../components/Drawer/Drawer.css'
+import '../../components/ChatView/ChatView.css'
+
+// The theme every Möbius page is given.
+document.head.insertAdjacentHTML('beforeend', `<style>:root{color-scheme:light;--bg:#fff;--surface:#f6f6f6;--surface-2:#ececec;--text:#1a1a1a;--muted:#6b6b6b;--border:#ddd;--border-light:#e8e8e8;--accent:#3b6fd4;--accent-dim:rgba(59,111,212,.16);--danger:#c33;--font:system-ui}body{background:var(--bg);color:var(--text)}</style>`)
+
+const query = new URLSearchParams(location.search)
+const as = query.get('as') || 'owner'
+const id = as === 'handle' ? 'remote-garden' : 'garden'
+const project = { id, name: 'Garden plan', chats: [] }
+const server = window.server = { chats: [], created: [], sent: [], focused: [] }
+const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
+const gates = []
+window.release = () => { while (gates.length) gates.shift()() }
+
+async function create(chatId, title = 'New chat') {
+  if (query.get('hold')) await new Promise(done => gates.push(done))
+  if (window.refuse) return json({ detail: 'Not now.' }, window.refuse)
+  server.created.push(chatId)
+  const wanted = query.get('old') ? server.chats.find(chat => !chat.has_messages) : server.chats.find(chat => chat.id === chatId)
+  if (wanted) return json(wanted, 201)
+  const chat = { id: query.get('old') || !chatId ? `host-${server.chats.length}` : chatId, title, mine: true, author: 'Sam', shared: false, has_messages: false, title_locked: false }
+  server.chats.unshift(chat)
+  return json(chat, 201)
+}
+
+window.fetch = async (input, options = {}) => {
+  const path = new URL(typeof input === 'string' ? input : input.url, location.href).pathname
+  const post = options.method === 'POST'
+  const body = options.body ? JSON.parse(options.body) : {}
+  if (path.endsWith('/model-prefs')) return json({ selected_agent: { provider: 'claude', model: 'claude-opus-5-6' } })
+  if (/\/(guest-)?chats$/.test(path)) return post ? create(body.id, body.title) : json([...server.chats])
+  if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [] })
+  if (path.endsWith('/presence')) return json({})
+  if (path.endsWith(`/projects/${id}`) || /remote-projects\/garden$/.test(path)) return json(project)
+  if (path.endsWith('/history')) return json({ recorded: true, versions: [] })
+  return json([])
+}
+
+const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+const { api, jsonOrThrow } = await import('../../api/client.js')
+
+function Owner() {
+  return (
+    <ProjectWorkspace
+      project={project}
+      visible
+      onBack={() => {}}
+      chatActions={{}}
+      onOpenChat={() => {}}
+      onCreateChat={async (chatId, { title } = {}) => {
+        const chat = await jsonOrThrow(await api.projects.createChat(id, { id: chatId, title }))
+        client.setQueryData(projectQueries.keys.chats(id), rows => [chat, ...(rows || []).filter(row => row.id !== chat.id)])
+        return chat
+      }}
+      onFocusComposer={chatId => server.focused.push(chatId)}
+      onSendMessage={(chatId, text) => server.sent.push([chatId, text])}
+      renderChat={(chatId, { active, newChat }) => (
+        <div className="test-chat" data-id={chatId} data-active={active} data-state={!newChat ? 'ready' : newChat.failure || 'creating'}>
+          <button type="button" onClick={() => newChat?.onSubmit('Plan the beds')}>Send early</button>
+          <button type="button" onClick={() => newChat?.onRetry()}>Retry</button>
+        </div>
+      )}
+    />
+  )
+}
+
+createRoot(document.getElementById('root')).render(
+  <QueryClientProvider client={client}>
+    <div style={{ width: '100vw', height: '100vh', display: 'flex', '--shell-tabstrip-height': '40px' }}>
+      {as === 'owner' ? <Owner /> : <MemberProject projectId={id} visible onBack={() => {}} />}
+    </div>
+  </QueryClientProvider>,
+)

@@ -1854,10 +1854,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo('projects')
   }
 
-  // One created project chat joins the project's caches before it opens.
-  function publishProjectChat(project, chat) {
+  // One created project chat joins the project's caches before it opens. The
+  // project closes the tab of a chat its list no longer has, so a list read
+  // that began before this chat existed must not land after it.
+  async function publishProjectChat(project, chat) {
     knownExistingOffListChatIdsRef.current.add(String(chat.id))
-    queryClient.setQueryData(projectQueries.keys.chats(project.id), current => [
+    const chatsKey = projectQueries.keys.chats(project.id)
+    await queryClient.cancelQueries({ queryKey: chatsKey, exact: true })
+    queryClient.setQueryData(chatsKey, current => [
       chat,
       ...(Array.isArray(current)
         ? current.filter(row => String(row.id) !== String(chat.id))
@@ -1876,6 +1880,35 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : row)
         : current
     ))
+    void queryClient.invalidateQueries({ queryKey: chatsKey, exact: true })
+  }
+
+  // Create New chat's chat under the id its project tab already opened with
+  // (useProjectNewChats), or find it there: a repeated request is the same chat.
+  async function createNamedProjectChat(project, id, { title = 'New chat' } = {}) {
+    const response = await api.projects.createChat(project.id, { id, title })
+    const chat = await jsonOrThrow(response, 'Project chat creation failed:')
+    await publishProjectChat(project, chat)
+    adoptProjectChat(project, chat)
+    return chat
+  }
+
+  // As New chat does everywhere: the cursor is in the composer at once, and on
+  // a touch screen the keyboard comes up with the tap.
+  function focusNewProjectChat(chatId, { draft } = {}) {
+    if (draft == null && reserveTouchComposer(chatId)) return
+    requestComposer(chatId, { draft, focus: true, restoreExistingDraft: draft == null })
+  }
+
+  function sendInNewProjectChat(chatId, text) {
+    stageComposerHandoff(chatId, text, { autoSend: true })
+    requestComposer(chatId, { draft: text, submit: true })
+  }
+
+  function moveComposerDraft(from, to) {
+    const saved = readComposerDraft(from)
+    persistComposerDraft(to, saved.input, saved.attachments)
+    focusNewProjectChat(to)
   }
 
   async function createProjectChat(project, {
@@ -1906,7 +1939,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const created = await jsonOrThrow(response, 'Project chat creation failed:')
     const copy = await copyChatSettings(created.id, settings)
     const chat = withCopiedSettings(created, copy.saved)
-    publishProjectChat(project, chat)
+    await publishProjectChat(project, chat)
     return { chat, settingsCopied: copy.ok }
   }
 
@@ -1940,18 +1973,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       })
     } catch {}
     return { chat: candidate, verdict }
-  }
-
-  // A project page's New chat reopens that project's untouched chat rather
-  // than piling up another blank, unless the owner kept that blank by pinning
-  // or renaming it. Only a verdict proving it is still empty reuses it.
-  async function newProjectChat(project) {
-    const blank = await projectBlankChatCandidate(project)
-    if (blank?.verdict === 'empty') {
-      openProjectChat(project, blank.chat)
-      return blank.chat
-    }
-    return createProjectChat(project)
   }
 
   // The chat a project opens on when it comes to the front with no tabs (after
@@ -5105,7 +5126,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // the same shell services (keep its props in step with the pane's
   // PaneChatView below). The project keeps the tab mounted while hidden, so
   // `active` pauses its runtime instead of unmounting it.
-  function renderProjectChat(chatId, { active, paneId }) {
+  function renderProjectChat(chatId, { active, newChat, paneId }) {
     // As in a pane: a settings overlay or a modal drawer owns focus, so the
     // composer request waits until the chat is interactive again.
     const interactive = active && !settingsOverlay && !modalDrawerOpen
@@ -5114,6 +5135,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         <PaneChatView
           chatId={chatId}
           paneId={paneId}
+          newChatSession={newChat}
+          onNewChatSubmit={newChat?.onSubmit}
+          onNewChatRetry={newChat?.onRetry}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
           artifactsAppId={artifactsAppId}
@@ -5926,17 +5950,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onOpenApp={() => navTo('canvas', { appId: linkedProjectAppId(project) })}
                     onOpenChat={chat => openProjectChat(project, chat)}
                     liveChatById={chatById}
-                    onCreateChat={options => (options
-                      ? createProjectChat(project, options)
-                      : newProjectChat(project))}
+                    onCreateChat={(chatId, options) => createNamedProjectChat(project, chatId, options)}
+                    onFocusComposer={focusNewProjectChat}
+                    onSendMessage={sendInNewProjectChat}
+                    onReplaceChat={moveComposerDraft}
+                    chatIsBusy={chatId => streamingChatIdsRef.current.has(chatId) || recoveredChatIdsRef.current.has(chatId)}
                     onStartChat={() => projectStartingChat(project)}
                     onChatOnScreenChange={chatId => reportProjectChatOnScreen(project.id, chatId)}
                     pinnedChatIds={pinnedChatIds}
                     ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
                     allowOpenInNewTab={!sharedBrowserAccess}
-                    renderChat={(chatId, { active }) => renderProjectChat(chatId, {
+                    renderChat={(chatId, { active, newChat }) => renderProjectChat(chatId, {
                       active: active && visible,
+                      newChat,
                       paneId: paned?.paneId ?? null,
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
