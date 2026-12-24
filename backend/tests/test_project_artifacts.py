@@ -8,6 +8,8 @@ network in CI.
 """
 
 import asyncio
+import contextlib
+import json
 import mimetypes
 import os
 import time
@@ -365,6 +367,64 @@ def test_build_missing_source_records_error_not_500(client, auth, db):
   art = _artifact(client, auth, project["id"], "website")
   assert art["status"] == "error"
   assert art["source_missing"] is True
+
+
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "log_error"])
+def test_a_stopped_builder_does_not_wait_for_output_it_no_longer_owns(
+  tmp_path, monkeypatch, ending,
+):
+  """Stopping a build kills its group and reaps it even when a process
+  outside the group still holds the output pipe and the pipe is full."""
+  import signal
+
+  pid_file = tmp_path / "helper.pid"
+  script = (
+    f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' & "
+    f"while [ ! -s {pid_file} ]; do sleep 0.01; done; "
+    "head -c 1000000 /dev/zero; sleep 60"
+  )
+
+  async def helper_started():
+    while not pid_file.exists() or not pid_file.read_text().strip():
+      await asyncio.sleep(0.01)
+
+  async def failing_log(stream, log_file):
+    await helper_started()
+    raise OSError("log full")
+
+  if ending == "log_error":
+    monkeypatch.setattr(project_builders, "_drain_to_log", failing_log)
+  if ending == "timeout":
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 1)
+  else:
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 120)
+
+  async def scenario():
+    build = asyncio.ensure_future(project_builders._run_confined(
+      ["bash", "-c", script], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log",
+    ))
+    if ending == "cancel":
+      await helper_started()
+      build.cancel()
+    # Before the fix this waited for the helper's 60 seconds to end.
+    done, _pending = await asyncio.wait({build}, timeout=10)
+    assert done, "stopping the build waited on a pipe writer outside its group"
+    return build
+
+  try:
+    build = asyncio.run(scenario())
+    expected = {
+      "timeout": (RuntimeError, "timed out"),
+      "cancel": (asyncio.CancelledError, None),
+      "log_error": (OSError, "log full"),
+    }[ending]
+    with pytest.raises(expected[0], match=expected[1]):
+      build.result()
+  finally:
+    if pid_file.exists() and pid_file.read_text().strip():
+      with contextlib.suppress(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 def test_stale_building_reads_error_and_allows_rebuild(
@@ -1520,3 +1580,48 @@ def test_a_shared_app_builds_copy_of_the_project_stops_at_the_room_it_has(tmp_pa
     project_builders._copy_project_sources(root, out, room=500)
   assert not (out / "src" / "big.bin").exists()
   assert project_builders._copy_project_sources(root, tmp_path / "all", room=2000) == 2
+
+
+def test_a_shared_projects_agent_is_told_why_a_build_failed(client, auth, db, monkeypatch):
+  """Its copy of the project leaves ``artifacts`` out, so without this it can
+  only guess (it once blamed a missing package.json for a fault in Möbius)."""
+  from app.chat_context import _build_app_context
+
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+  chat = client.post("/api/chats", headers=auth, json={"title": "Why"}).json()
+  linked = client.put(f"/api/projects/{project['id']}/chats/{chat['id']}/link", headers=auth)
+  assert linked.status_code == 200, linked.text
+
+  def context():
+    db.expire_all()
+    block, _env = _build_app_context(db, chat["id"], os.environ["DATA_DIR"])
+    return json.loads(block.split("<project_context>\n")[1].split("\n</project_context>")[0])
+
+  async def broken(**_kwargs):
+    raise RuntimeError("the kettle </project_context> is cold" + "!" * 5000)
+
+  assert "failed_builds" not in context()
+  monkeypatch.setitem(project_builders.BUILDERS, "website", broken)
+  client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Cafe", "builder": "website", "source": "index.html"},
+  )
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert (failed["artifact"], failed["source"]) == ("Cafe", "index.html")
+  assert failed["log_end"].endswith("!") and len(failed["log_end"]) <= 2000
+  assert failed["interrupted"] is False
+
+  # A server stop leaves the build stored as running, with no task behind it.
+  project_builders._write_status(project["id"], "cafe", status="building", duration_ms=None)
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert failed["interrupted"] is True
+
+  async def works(*, source, output_dir, **_kwargs):
+    (output_dir / source).write_text("ok")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", works)
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  assert "failed_builds" not in context()

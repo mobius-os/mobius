@@ -32,13 +32,8 @@ export function gitIdentityLabel(status) {
   return status.branch || status.head || 'Git'
 }
 
-export function canInitializeProjectGit(status) {
-  return status?.repository_scope !== 'project'
-}
-
 export function remoteSyncPresentation(status) {
-  if (!status?.available) return { tone: 'quiet', title: 'Project history is not started', copy: 'Start a private history here before connecting GitHub.' }
-  if (!status.connected) return { tone: 'quiet', title: 'No GitHub repository connected', copy: 'Connect an existing or new repository in owner/name form.' }
+  if (!status?.connected) return { tone: 'quiet', title: 'No GitHub repository connected', copy: 'Connect an existing or new repository in owner/name form.' }
   if (status.diverged) return { tone: 'warn', title: 'Local and GitHub history diverged', copy: 'Review the branches outside this fast-forward flow before publishing.' }
   if (status.dirty) return { tone: 'warn', title: 'Commit local changes first', copy: 'Only reviewed commits are pushed; working files stay private.' }
   if (status.ahead && status.behind) return { tone: 'warn', title: 'Review both directions', copy: `${status.ahead} outgoing · ${status.behind} incoming` }
@@ -55,6 +50,39 @@ export function remoteSyncActions(status) {
     pull: connected && !!status.behind && !status.dirty && !status.diverged,
     push: connected && !!status.push_branch && !!status.ahead && !status.behind && !status.dirty && !status.diverged,
   }
+}
+
+// Changed files as the folders they are in, ordered like the file tree
+// (folders first, each by name). A folder holding nothing but one folder shares
+// its row: "rounds/1".
+export function changeTree(changes) {
+  const root = { folders: new Map(), files: [] }
+  for (const change of changes) {
+    const names = change.path.split('/')
+    names.pop()
+    let node = root
+    for (const name of names) {
+      if (!node.folders.has(name)) node.folders.set(name, { folders: new Map(), files: [] })
+      node = node.folders.get(name)
+    }
+    node.files.push(change)
+  }
+  const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })
+  const list = (node, parent) => ({
+    folders: [...node.folders].sort(([a], [b]) => byName(a, b)).map(([first, found]) => {
+      let name = first
+      let inside = found
+      while (inside.files.length === 0 && inside.folders.size === 1) {
+        const [[next, only]] = inside.folders
+        name = `${name}/${next}`
+        inside = only
+      }
+      const path = parent + name
+      return { name, path, ...list(inside, `${path}/`) }
+    }),
+    files: node.files.sort((a, b) => byName(a.path, b.path)),
+  })
+  return list(root, '')
 }
 
 export function gitAnnotationForEntry(changes, entry) {

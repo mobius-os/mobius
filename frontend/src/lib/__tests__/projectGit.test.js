@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  canInitializeProjectGit,
+  changeTree,
   gitAnnotationForEntry,
   gitChangeCount,
   gitIdentityLabel,
@@ -16,6 +16,14 @@ const changes = [
   { path: 'src/app.js', status: 'added', staged: true },
   { path: 'src/lib/new.js', status: 'untracked', staged: false },
 ]
+
+test('changed files are listed in their folders, and a chain of single folders is one row', () => {
+  const { folders, files } = changeTree(['z.md', 'b/one/two/x.md', 'a/2.md', 'a/1.md', 'a/deep/3.md'].map(path => ({ path })))
+  assert.deepEqual(files.map(file => file.path), ['z.md'])
+  assert.deepEqual(folders.map(folder => [folder.name, folder.path]), [['a', 'a'], ['b/one/two', 'b/one/two']])
+  assert.deepEqual(folders[0].files.map(file => file.path), ['a/1.md', 'a/2.md'])
+  assert.deepEqual(folders[0].folders.map(folder => folder.path), ['a/deep'])
+})
 
 test('file annotations preserve concise Git status and readable meaning', () => {
   assert.deepEqual(
@@ -41,13 +49,6 @@ test('repository identity and totals are robust to clean and detached states', (
   assert.equal(gitChangeCount({ available: false, counts: { modified: 2 } }), 0)
   assert.equal(gitIdentityLabel({ available: true, branch: 'main', head: '12345678' }), 'main')
   assert.equal(gitIdentityLabel({ available: true, branch: null, head: '12345678' }), '12345678')
-})
-
-test('project versioning remains reachable inside the shared data repository', () => {
-  assert.equal(canInitializeProjectGit(undefined), true)
-  assert.equal(canInitializeProjectGit({ available: false, repository_scope: null }), true)
-  assert.equal(canInitializeProjectGit({ available: true, repository_scope: 'shared' }), true)
-  assert.equal(canInitializeProjectGit({ available: true, repository_scope: 'project' }), false)
 })
 
 test('remote synchronization exposes only safe fast-forward actions', () => {

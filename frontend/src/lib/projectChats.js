@@ -1,7 +1,7 @@
 // A project's chat rows come from the project's own query, which is fetched
 // when the project opens. The shell's chat list is the live source for the
-// same chats: it learns the generated title, the first message, and the running
-// state as they happen. Overlay those live facts so the project never shows a
+// same chats: it learns the generated title, the first message, the running state
+// and the last activity as they happen. Overlay those live facts so the project never shows a
 // stale "New chat · Empty" while its agent is working.
 export function liveProjectChat(row, liveRow) {
   if (!liveRow) return { ...row, running: !!row?.running }
@@ -11,7 +11,23 @@ export function liveProjectChat(row, liveRow) {
     has_messages: !!(liveRow.has_messages || row?.has_messages),
     archived_at: liveRow.archived_at === undefined ? row?.archived_at : liveRow.archived_at,
     running: !!liveRow.running,
+    activity_at: liveRow.activity_at || row?.activity_at,
   }
+}
+
+// Whether a project chat counts as one of its chats: an untouched blank is
+// the project's New chat, not a conversation, unless the owner pinned it.
+export function projectChatIsListed(chat, pinnedChatIds = null) {
+  return !!(chat?.has_messages || chat?.running || pinnedChatIds?.has(String(chat?.id)))
+}
+
+// A project's chats as its sidebar lists them, and the Projects list counts
+// them: its rows with the shell's live facts over them (`liveChatById`, the
+// shell's chat list by id), kept by `projectChatIsListed`.
+export function listedProjectChats(rows, liveChatById = null, pinnedChatIds = null) {
+  return (Array.isArray(rows) ? rows : [])
+    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
+    .filter(chat => projectChatIsListed(chat, pinnedChatIds))
 }
 
 // The single status word shown under a project chat's title, or null.

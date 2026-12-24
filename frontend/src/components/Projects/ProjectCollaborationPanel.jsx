@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
-import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import Files from 'lucide-react/dist/esm/icons/files.mjs'
 import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
@@ -207,7 +207,7 @@ function InviteLink({ project, collaboration }) {
       <span className="share-way__icon"><Link2 size={17} aria-hidden="true" /></span>
       <span className="share-way__copy">
         <strong>{busy ? 'Creating link…' : live ? 'Create another invite link' : 'Create an invite link'}</strong>
-        <small>For someone without Möbius. Works once and expires in 7 days.</small>
+        <small>For someone without Möbius. Works once and expires in 7 days. Their chats here use your AI subscription.</small>
       </span>
     </button>
     {live && <div className="share-way__body share-link-box">
@@ -231,7 +231,7 @@ function ShareWay({ id, Icon, title, copy, status = null, children }) {
         <small>{copy}</small>
         {status}
       </span>
-      <ChevronRight className="share-way__chevron" size={17} aria-hidden="true" />
+      <ChevronDown className="share-way__chevron" size={17} aria-hidden="true" />
     </button>
     {open && <div id={id} className="share-way__body">{children}</div>}
   </div>

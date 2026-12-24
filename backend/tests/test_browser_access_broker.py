@@ -129,6 +129,8 @@ def test_turn_plan_issues_bound_broker_token_from_run_session(tmp_path):
     )
     assert claims['owner_id'] == owner.id
     assert claims['browser_grant_id'] == grant.id
+    # A Claude process kept across turns compares this lineage (claude_warm).
+    assert plan.lineage == (owner.id, owner.token_epoch, grant.id)
     revoke_grant(db, grant.id, owner.id)
     with pytest.raises(connectors.ConnectorError):
       connectors.verify_broker_capability(

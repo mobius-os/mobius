@@ -7,9 +7,21 @@
   flex: 0 0 var(--project-icon-size);
   display: inline-grid;
   place-items: center;
-  overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--project-icon-accent) 24%, var(--border));
-  border-radius: calc(var(--project-icon-size) * .24);
-  color: color-mix(in srgb, var(--project-icon-accent) 72%, var(--text));
-  background: color-mix(in srgb, var(--project-icon-accent) 8%, var(--surface));
+}
+/* Mixed into transparent, so the disc shows on whatever row it is on. */
+.project-identity-icon--disc {
+  border-radius: 50%;
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+}
+/* A color the owner picked tints the disc and its drawing. */
+.project-identity-icon--disc[data-tinted] {
+  color: color-mix(in srgb, var(--project-icon-accent) 62%, var(--text));
+  background: color-mix(in srgb, var(--project-icon-accent) 20%, transparent);
+}
+.project-identity-icon__app {
+  width: 100%;
+  height: 100%;
+  border-radius: 24%;
+  font-size: calc(var(--project-icon-size) * .34);
 }

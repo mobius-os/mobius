@@ -119,6 +119,10 @@ class Workspace:
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
   no_room: str | None = None  # why the last publish was refused for room (a member's chat)
+  reused: list = field(default_factory=list)  # names more than one change of the last publish wrote
+  # The old names of the renames that last publish held back with its batch:
+  # taking in keeps them as they are, so each is still a rename (``publish``).
+  reused_moves: list = field(default_factory=list)
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
@@ -149,6 +153,10 @@ class StepReport:
   unread: list[str] = field(default_factory=list)
   # A member's changes refused for room (``project_member_storage.StorageRefused``): what they were told.
   no_room: str | None = None
+  # Nothing published: two changes of the publish need the same name, as when
+  # a renamed or edited file was moved onto a name this copy also writes
+  # (``project_mutations.PathReused``). It waits for the agent to free that name.
+  reused: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
   # has a file of its own.
@@ -157,6 +165,7 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -210,6 +219,13 @@ class StepReport:
       )
     if self.no_room:
       parts.append(f"Nothing was published: {self.no_room} Your changes stay in your copy.")
+    if self.reused:
+      parts.append(
+        f"Nothing was published: two of your changes need {_names(self.reused)}, because a file you renamed "
+        "or edited was moved to that name in the project meanwhile. Your changes stay in your copy and wait. "
+        f"Rename your own {_names(self.reused)} to a name the project does not use; then everything "
+        "publishes together, and the project's file follows your change."
+      )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
       parts.append(
@@ -246,6 +262,8 @@ class StepReport:
       parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
     if self.waiting:
       parts.append(f"Changed both by you and by others: {_names(self.waiting)}; they are combined when your changes publish.")
+    if self.out_of_time:
+      parts.append("Your copy may not have everything others changed yet. This is tried again after your next command.")
     return " ".join(parts) or None
 
 
@@ -377,9 +395,21 @@ def read_file(folder: Path, path: str) -> tuple[bytes, bool]:
     return content, bool(info.st_mode & 0o111)
 
 
-def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) -> None:
+class OutOfTime(Exception):
+  """The time a step had to change the workspace is over (``_out_of_time``)."""
+
+
+def _out_of_time(until: float | None) -> bool:
+  """Whether ``until`` (``time.monotonic``, one clock for every process of
+  this machine) has passed. From then on the agent's next command may be
+  running, so a step replaces and removes nothing more."""
+  return until is not None and time.monotonic() >= until
+
+
+def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644, until: float | None = None) -> None:
   """Replace (or create) a workspace file atomically, never through a link:
-  a link at the name is replaced by the file, not followed."""
+  a link at the name is replaced by the file, not followed. Nothing changes
+  once ``until`` has passed (``OutOfTime``)."""
   import secrets
   parent, name = _open_parent(folder, path, create=True)
   try:
@@ -389,6 +419,8 @@ def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) ->
       with os.fdopen(fd, "wb") as handle:
         handle.write(content)
         os.fchmod(handle.fileno(), mode)
+      if _out_of_time(until):
+        raise OutOfTime(path)
       os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
     except BaseException as exc:
       with contextlib.suppress(OSError):
@@ -917,6 +949,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
   ws.no_room = None
+  ws.reused, ws.reused_moves = [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -935,6 +968,14 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
+    except pm.PathReused as reused:
+      # Planned against files moved meanwhile: splitting the renames into
+      # removals and new files would land this copy's older files over the
+      # newer ones. Nothing lands until the agent frees the name, and its
+      # renames' old names are kept from taking in (``_take_in``): forgetting
+      # one would publish its file later as a new one, not as the move.
+      ws.reused, ws.reused_moves = [reused.path], sorted(renames)
+      return []
     except pm.MoveBlocked as taken:
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
@@ -1175,10 +1216,11 @@ def _rename_pairs(ws: Workspace, gone: dict[str, str], new: dict[str, str]) -> l
   return pairs
 
 
-def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
+def _take_in(ws: Workspace, until: float | None = None) -> tuple[list[str], list[str], list[str]]:
   """Bring others' changes into every file this workspace has not changed.
   Returns (taken in, waiting for the agent's own change to publish, blocked
-  by a link the agent put where the file or a folder of it should be)."""
+  by a link the agent put where the file or a folder of it should be).
+  Files not reached before ``until`` stay as they are, for a later step."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
@@ -1202,12 +1244,19 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
+  # A held batch's renames keep their old names' bases, so each still
+  # publishes as a move once the agent frees the name (``publish``).
+  held = set(ws.reused_moves)
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
   for path in sorted(set(project_seen.files) | set(bases)):
     if path in private:
       continue  # the agent's own, not published: the project's version is not taken over it
+    if path in held:
+      continue
+    if _out_of_time(until):
+      break
     theirs = _file_state(project_seen.files, project_seen.executable, path)
     base = _file_state(bases, agreed, path)
     mine = _file_state(local_seen.files, local_seen.executable, path)
@@ -1238,7 +1287,7 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
         if content is None or project_versions.revision_of(content) != revision:
           continue  # changing right now; the next step takes it in
         project_versions.keep(ws.project_id, content)
-        write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
+        write_file(ws.folder, path, content, mode=0o755 if executable else 0o644, until=until)
         if base is not None and base[0] != revision:
           # What the agent may still be working from: the version before this one.
           taken = _meta_json(ws, "taken.json")
@@ -1246,6 +1295,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
           taken[path] = {"prior": (previous or {}).get("prior", base[0]), "at": time.time()}
           _write_meta_json(ws, "taken.json", taken)
       _agree(bases, agreed, path, theirs)
+    except OutOfTime:
+      break
     except AgentChanged:
       blocked.append(path)
       continue
@@ -1296,8 +1347,12 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
     agreed.discard(path)
 
 
-async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> StepReport:
+async def step(
+  ws: Workspace, *, take_in: bool = True, builds: bool = False, until: float | None = None,
+) -> StepReport:
   """Publish, then (between tool calls) take in. Serialized per workspace.
+  ``until``: when the caller stops holding the agent's next command back, for
+  one that cannot wait for the step's end; taking in stops there.
   ``builds``: the turn has settled, so what this publishes rebuilds the
   project's results (``publish``). Until then the turn holds the project's
   builds from before its first publish lands (``project_autobuild.hold``),
@@ -1312,23 +1367,28 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     partial = ws.partial and not ws.told_partial
     ws.told_partial = ws.told_partial or ws.partial
-    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
+    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
-                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room)
+                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
+                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
 
 
-async def step_note(chat_id: str) -> str | None:
-  """For a tool hook: run the chat's workspace step and say what changed."""
+async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
+  """For a tool hook: run the chat's workspace step (``until`` as in
+  ``step``) and say what changed."""
   ws = active(chat_id)
   if ws is None:
     return None
   try:
-    report = await step(ws)
+    report = await step(ws, until=until)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
-    return "Your latest changes could not be published yet; they will be on your next step."
+    return (
+      "Your latest changes may not be published yet, and your copy may not have what others changed. "
+      "This is tried again after your next command."
+    )
   return dataclasses.replace(
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),

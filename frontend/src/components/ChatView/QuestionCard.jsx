@@ -13,7 +13,12 @@ import {
   readQuestionDraft,
   writeQuestionDraft,
 } from './questionDraft.js'
-import { autoGrowTextarea, textareaUsesNativeSizing } from './composerTextareaSizing.js'
+import {
+  autoGrowTextarea,
+  holdTextareaHeightForComposition,
+  releaseTextareaCompositionHold,
+  textareaUsesNativeSizing,
+} from './composerTextareaSizing.js'
 import { placeCaretAtTextEnd } from './composerFocusPolicy.js'
 import { isInlineEditorSubmit, isPlainTextPasteShortcut } from './composerShortcuts.js'
 import {
@@ -38,14 +43,9 @@ import {
 import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
-import KeyRequestDetails from './KeyRequestDetails.jsx'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
-import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
-import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
-import { dpx } from '../../lib/desktopDensity.js'
 
 
-const CUSTOM_ANSWER_MAX_HEIGHT = 180
 // The server's bound on one answer's files; checked here so the owner hears
 // it when attaching rather than as a failed submit.
 const MAX_ANSWER_FILES = 20
@@ -81,8 +81,8 @@ function answerDraft(draftKey, seed) {
 
 
 function resizeCustomAnswer(textarea) {
-  // Mirrors the CSS max-height, so read it as rendered.
-  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
+  // The stylesheet owns the cap (whole lines of the card's text).
+  autoGrowTextarea(textarea)
 }
 
 
@@ -157,6 +157,13 @@ export function CustomAnswerArea({
     if (!queueClipboardTextUndoably(e.currentTarget, text, insertControlled)) insertControlled()
   }
 
+  // The final text can equal the last interim result, which changes no value,
+  // so the measured fallback sizes the field again once the hold is off.
+  function endComposition(e) {
+    releaseTextareaCompositionHold(e.currentTarget)
+    resizeCustomAnswer(e.currentTarget)
+  }
+
   // The measured fallback also reacts to width: wrapping can add lines without
   // changing the answer value when a pane or device rotates.
   useEffect(() => {
@@ -195,6 +202,13 @@ export function CustomAnswerArea({
       onChange={e => onChange(e.target.value)}
       onPaste={handlePaste}
       onKeyUp={() => { plainPasteRef.current = false }}
+      // Voice typing rewrites its whole phrase per interim result: the field
+      // must not collapse between the removal and the replacement, or the
+      // chat at its bottom bounces on every update.
+      onCompositionStart={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionUpdate={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionEnd={endComposition}
+      onBlur={endComposition}
       onFocus={e => placeCaretAtTextEnd(e.currentTarget)}
       readOnly={answered}
       disabled={disabled && !answered}
@@ -222,6 +236,8 @@ export default function QuestionCard({
   onInternalNav,
   platformAction,
   // An agent's key ask (KeyQuestionCard.jsx): the card answers the vault first.
+  // It also brings what this card draws for it (`details`, `valueField`), so
+  // the key vault's code loads only with a key card.
   keyCard = null,
   submittedOptions,
   attachments,
@@ -282,7 +298,6 @@ export default function QuestionCard({
   const pendingSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().pending, () => resolveDraft().pending)
   const committedSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().committed, () => resolveDraft().committed)
   const sharedSubmitError = useSyncExternalStore(subscribeDraft, () => resolveDraft().submitError, () => resolveDraft().submitError)
-  const notifyDraft = useCallback((live) => { for (const notify of live.listeners) notify() }, [])
   const setAnswers = useCallback((updater) => {
     const live = resolveDraft()
     live.answers = typeof updater === 'function' ? updater(live.answers) : updater
@@ -761,7 +776,7 @@ export default function QuestionCard({
               ? <div className="qcard__header">{APPROVAL_LABEL}</div>
               : q.header && <div className="qcard__header"><InlineMarkdown text={q.header} /></div>}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
-            {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
+            {keyCard && !answered && keyCard.details}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
@@ -804,6 +819,10 @@ export default function QuestionCard({
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
                   number: ownerOnly ? oi + 1 : undefined,
+                  // An owner-only card reads as an owner-requests entry, so its
+                  // choices are that block's rows: in the block's stacked list a
+                  // chip's 220 px flex basis becomes each row's height.
+                  rowClass: ownerOnly ? 'owner-requests__opt' : undefined,
                 })
               })}
             </div>}
@@ -812,11 +831,8 @@ export default function QuestionCard({
             {ownerOnly && selectionLocked && writtenAnswer && (
               <div className="qcard__action-status" role="status">{writtenAnswer}</div>
             )}
-            {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
-              keyCard.unlock
-                ? <KeyUnlockField card={keyCard} disabled={inactive} />
-                : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
-            )}
+            {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW
+              && keyCard.valueField(inactive)}
             {/* A legacy Restart card keeps only a written response to read back. */}
             {(restartAction ? respondedRestartAction : !completedAction)
               && !keyCard && !ownerOnly && (

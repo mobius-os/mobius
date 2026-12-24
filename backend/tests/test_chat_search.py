@@ -533,7 +533,7 @@ def test_search_endpoint_requires_owner_and_returns_hits(client, auth, db):
   assert client.get("/api/chats/search?q=", headers=auth).json() == []
 
 
-def test_search_anchor_opens_one_authoritative_window_through_the_tail(client, auth, db):
+def test_search_anchor_opens_one_authoritative_window_around_the_hit(client, auth, db):
   c = _make_chat(db, "Window", ["before", "the searchable narwhal", "after"])
   hit = next(
     result for result in client.get(
@@ -549,6 +549,17 @@ def test_search_anchor_opens_one_authoritative_window_through_the_tail(client, a
   assert [row["content"] for row in detail["messages"]] == [
     "before", "the searchable narwhal", "after",
   ]
+  # A bounded anchor window stops short of the tail; `after` pages newer rows.
+  bounded = client.get(
+    f"/api/chats/{c.id}?anchor={hit['anchor_key']}&limit=1&compact=1",
+    headers=auth,
+  ).json()
+  assert (bounded["offset"], len(bounded["messages"]), bounded["total"]) == (0, 2, 3)
+  newer = client.get(
+    f"/api/chats/{c.id}?after=2&limit=20&compact=1", headers=auth,
+  ).json()
+  assert newer["offset"] == 2
+  assert [row["content"] for row in newer["messages"]] == ["after"]
 
 
 def test_new_and_changed_chats_are_searchable_in_their_own_transaction(db):

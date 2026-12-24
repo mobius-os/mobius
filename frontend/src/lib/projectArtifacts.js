@@ -5,7 +5,6 @@
 // the ArtifactWorkspace preview, and the build-status live update.
 
 import { formatProjectDate, formatRelativeTime } from './relativeTime.js'
-import { hasProjectPlace } from './projectOpenTabs.js'
 
 // Lenient read: the backend may return a bare array OR an envelope, and an
 // agent may hand-edit `artifacts_json` into something malformed. Never throw —
@@ -85,6 +84,19 @@ export function artifactTypeName(artifact) {
   return artifact?.builder === 'app' ? 'App' : 'Artifact'
 }
 
+// Results can share a name: draft/main.tex and final/main.tex both build
+// "main". By id, for those only, what tells each from the others of its name:
+// its source file, else its type.
+export function resultQualifiers(artifacts) {
+  const nameOf = artifact => artifact.name || artifact.id
+  return new Map(artifacts.flatMap(artifact => {
+    const others = artifacts.filter(row => row !== artifact && nameOf(row) === nameOf(artifact))
+    if (!others.length) return []
+    const own = [row => row.source, artifactTypeName].find(of => of(artifact) && others.every(row => of(row) !== of(artifact)))
+    return [[artifact.id, own ? own(artifact) : artifact.id]]
+  }))
+}
+
 // Where a result stands alone (a tab, a Recents row) it is named for its
 // project, so two "Document" results from different projects stay distinct.
 // A project's only result reads by its type ("Thesis · PDF"); several results
@@ -97,25 +109,15 @@ export function resultDisplayName(project, artifact) {
   return project?.name ? `${project.name} · ${result}` : (artifact?.name || result)
 }
 
-// What a freshly opened project shows first: its main result when one has been
-// built, otherwise that result's source file. The main result is the first
-// declared preview that is registered, in declaration order, else the first
-// result. A project with no results opens on its overview. A project this
-// browser tab already has a saved place in (projectOpenTabs) reopens there
-// instead: the saved place comes before any default.
-export function projectEntryTarget(project, { place = null } = {}) {
-  if (place && hasProjectPlace(place)) return null
-  const artifacts = Array.isArray(project?.artifacts) ? project.artifacts : []
-  if (!artifacts.length) return null
-  const byId = new Map(artifacts.map(row => [row?.id, row]))
-  const main = (project?.template?.previews || [])
+// A project's main result, which its new-chat landing keeps one tap away: the
+// first declared preview that is registered, in declaration order, else the
+// first result. Null for a project with no results.
+export function projectMainArtifact(template, artifacts) {
+  const rows = Array.isArray(artifacts) ? artifacts : []
+  const byId = new Map(rows.map(row => [row?.id, row]))
+  return (template?.previews || [])
     .map(preview => byId.get(preview?.id))
-    .find(Boolean) || artifacts[0]
-  if (main?.has_output) return { kind: 'result', artifactId: main.id }
-  if (typeof main?.source === 'string' && main.source && !main.source_missing) {
-    return { kind: 'file', path: main.source }
-  }
-  return null
+    .find(Boolean) || rows[0] || null
 }
 
 // Any source change can leave a built result out of date, whichever surface

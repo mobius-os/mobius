@@ -21,7 +21,8 @@ const hooks = shimHooksFor({
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: CodeEditor, wrapsLines } = await vite.ssrLoadModule('/src/components/Projects/CodeEditor.jsx')
-const { default: ProjectFinder, diffLayoutFor } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { diffLayoutFor } = await vite.ssrLoadModule('/src/components/Projects/DiffLayout.jsx')
 const { ProjectMoveRow } = await vite.ssrLoadModule('/src/components/Projects/ProjectFileTree.jsx?hooks')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 after(() => vite.close())
@@ -62,7 +63,7 @@ test('a narrow Finder reads saved changes inline until the person picks a layout
   assert.equal(diffLayoutFor({ chosen: 'unified', remembered: 'split', narrow: false }), 'unified')
 })
 
-// ── The file header names the file once ─────────────────────────────────────
+// ── The tab names the file; its bar adds only the folder ───────────────────
 
 function renderOpenFile(file) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -80,12 +81,9 @@ function renderOpenFile(file) {
     React.createElement(ProjectFinder, { projectId: 'project-1', projectName: 'Garden', fileSource, file, onOpenFile() {}, openFiles: [file] })))
 }
 
-test('the file header shows a path only for a file inside a folder', () => {
-  const top = renderOpenFile('notes.md')
-  assert.match(top, /<strong>notes\.md<\/strong>/)
-  assert.doesNotMatch(top, /<small>notes\.md<\/small>/)
-  const nested = renderOpenFile('docs/notes.md')
-  assert.match(nested, /<strong>notes\.md<\/strong><small>docs\/notes\.md<\/small>/)
+test('the file’s bar shows its folder only for a file inside one', () => {
+  assert.doesNotMatch(renderOpenFile('notes.md'), /project-toolbar__path/)
+  assert.match(renderOpenFile('docs/notes.md'), /class="project-toolbar__path" title="docs\/notes\.md">docs<\/span>/)
 })
 
 // ── Move… picks a folder ────────────────────────────────────────────────────
