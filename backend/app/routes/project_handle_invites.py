@@ -584,7 +584,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   project_agent_access.sharing_changed(str(answer["project"]["id"]))
   project_feed.touch(str(answer["project"]["id"]), "members")
   if joined:
-    notify_member_change(db, owner, project, member, joined=True)
+    notify_member_change(db, owner, project, member, change="joined")
   return answer
 
 

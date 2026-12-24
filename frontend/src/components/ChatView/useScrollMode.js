@@ -756,12 +756,17 @@ export default function useScrollMode({
     resumeLayoutAfterGestureRef.current?.()
   }, [])
 
-  const captureSendIntent = useCallback(({
+  // The decision a send makes, read without settling anything. An action that
+  // waits before it sends (Fast-forward waits for the queued row's save) reads
+  // it at the press and passes it to captureSendIntent as `previousIntent`: a
+  // live reply can grow under a held view during the wait, and the reader
+  // chose where they were when they pressed. Real movement after the press
+  // starts a newer reader intent, which then decides from current geometry.
+  const readSendIntent = useCallback(({
     canPin = true,
     isFirstUserMsg = false,
     previousIntent = null,
   } = {}) => {
-    transientSearchRevealRef.current = false
     const readerIntentVersion = readerIntentVersionRef.current
     const willPinNow = canPin && shouldPinSend({
       scrollEl: scrollRef.current,
@@ -781,9 +786,15 @@ export default function useScrollMode({
       }),
       readerIntentVersion,
     }
+    return intent
+  }, [scrollRef])
+
+  const captureSendIntent = useCallback((options = {}) => {
+    transientSearchRevealRef.current = false
+    const intent = readSendIntent(options)
     supersedePendingReaderGesture()
     return intent
-  }, [scrollRef, supersedePendingReaderGesture])
+  }, [readSendIntent, supersedePendingReaderGesture])
 
   const sendIntentIsCurrent = useCallback(intent => (
     !!intent
@@ -2896,6 +2907,7 @@ export default function useScrollMode({
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
+    readSendIntent,
     captureSendIntent,
     commitSendIntent,
     cancelQuestionSubmission,

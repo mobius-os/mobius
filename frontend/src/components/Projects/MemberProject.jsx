@@ -118,6 +118,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
       project={{ ...detail.data, id: projectId }}
       membership={{
         role: membership.role,
+        memberId: membership.query.data?.member_id || '',
         ownerName: ownerName || owner?.display_name || '',
         members: membership.members,
       }}

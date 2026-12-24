@@ -1851,8 +1851,9 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
-  # The membership it opened. While it is unused, the one it will open again:
-  # that of the same Möbius it was delivered to, already in the project
+  # Who used it. While it is unused, the membership it opens again: on a link,
+  # the member's whose new link it is (``create_member_link``); on an @handle
+  # invitation, that of the same Möbius it was delivered to
   # (``project_handle_invites``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
@@ -2285,6 +2286,9 @@ class ProjectChange(Base):
   # every file of one multi-file change shares it.
   txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
+  # Everyone whose edits it holds, when they were typed together and
+  # ``actor_key`` is whoever typed most. NULL for one person's change.
+  author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 

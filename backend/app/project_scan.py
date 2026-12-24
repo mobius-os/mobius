@@ -152,12 +152,12 @@ class IgnoreRules:
       return cls()
     return cls(target.read_text("utf-8", errors="replace"))
 
-  def ignores(self, path: str) -> bool:
-    """Whether ``path`` (a file) or any folder containing it is ignored."""
+  def ignores(self, path: str, *, folder: bool = False) -> bool:
+    """Whether a file or folder, or any of its parents, is ignored."""
     parts = path.split("/")
     for depth in range(1, len(parts) + 1):
       candidate = "/".join(parts[:depth])
-      is_folder = depth < len(parts)
+      is_folder = folder or depth < len(parts)
       ignored = False
       for pattern, negate, folder_only in self._rules:
         if folder_only and not is_folder:
@@ -187,6 +187,13 @@ def eligible(path: str) -> bool:
 def included(path: str, rules: IgnoreRules) -> bool:
   """Whether a project-relative path is one of the project's files."""
   return eligible(path) and not rules.ignores(path)
+
+
+def enters(folder: str, rules: IgnoreRules) -> bool:
+  """Whether a project-relative folder may hold project files: one the rules
+  ignore as a folder is pruned whole, while one ignored only by its contents
+  (``assets/*`` beside ``!assets/logo.png``) is still entered."""
+  return eligible(folder + "/x") and not rules.ignores(folder, folder=True)
 
 
 class RevisionCache:
@@ -224,9 +231,8 @@ def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None =
   for path in list(paths)[:MAX_TRACKED_FILES]:
     parts = path.split("/")
     folders = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
-    if not included(path, rules) or any(not eligible(f"{folder}/x") or rules.ignores(f"{folder}/x")
-                                        for folder in folders):
-      continue
+    if not included(path, rules) or not all(enters(folder, rules) for folder in folders):
+      continue  # the walk would not reach it (the same folder check as ``scan``)
     try:
       if not all(stat_mode.S_ISDIR(os.lstat(root / folder).st_mode) for folder in folders):
         continue  # a folder of it is a link (or not a folder now)
@@ -285,7 +291,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         continue
       if is_folder:
         # Prune whole excluded folders (node_modules, .git, ignored builds).
-        if eligible(path + "/x") and not rules.ignores(path + "/x"):
+        if enters(path, rules):
           stack.append(Path(entry.path))
         continue
       if not is_file or not included(path, rules):

@@ -17,9 +17,13 @@ async function askedFromTray(run) {
     await page.getByRole('button', { name: /^Notifications/ }).click()
     page.setDefaultTimeout(5000) // the first load compiles the page; what follows is quick
     await page.getByRole('button', { name: 'Undo' }).focus()
-    // The second press comes while the first is being answered.
+    // The second press comes while the first is being answered: the server
+    // holds its answer until both are in. (A press after the question shows
+    // lands on its Cancel, which is focused first.)
     await page.keyboard.press('Enter')
+    await page.waitForFunction(() => window.recoveries.length === 1)
     await page.keyboard.press('Enter')
+    await page.evaluate(() => window.answerQuestion())
     await page.getByRole('alertdialog').waitFor()
     // It listens for keys from the moment it takes the focus, just after it shows.
     await page.waitForFunction(() => document.activeElement.closest('[role="alertdialog"]'))

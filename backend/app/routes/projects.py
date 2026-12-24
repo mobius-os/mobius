@@ -19,6 +19,7 @@ import time
 import unicodedata
 import subprocess
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -317,15 +318,24 @@ class ProjectInviteRedeem(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
   invite: str = Field(min_length=20, max_length=256)
-  display_name: str = Field(min_length=1, max_length=128)
+  # Left out only for a member's own new link, which already says who they are.
+  display_name: str | None = Field(default=None, min_length=1, max_length=128)
 
   @field_validator("display_name")
   @classmethod
-  def clean_display_name(cls, value: str) -> str:
+  def clean_display_name(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
     value = _clean_member_name(value)
     if not value:
       raise ValueError("display name must not be blank")
     return value
+
+
+class ProjectInviteCheck(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  invite: str = Field(min_length=20, max_length=256)
 
 
 def _clean_member_name(value: str) -> str:
@@ -369,7 +379,10 @@ def _member_name_refusal(db: Session, project_id: str, name: str, owner_names: l
     models.ProjectMember.revoked_at.is_(None),
   )
   if any(_name_key(row[0]) == key for row in taken):
-    return "Someone in this project already uses that name. Please add something to tell you apart."
+    return (
+      "Someone in this project already uses that name. If that’s you, ask the owner for a new link of your own: "
+      "it brings back your place and your chats. Otherwise, please add something to tell you apart."
+    )
   return None
 
 
@@ -744,6 +757,7 @@ def _project_collaboration_view(
       "display_name": member.display_name,
       "role": member.role,
       "joined_at": member.joined_at,
+      "by_link": _joined_by_link(member),
       "online": f"member:{member.id}" in active_presence,
       "you": member.id == principal.member_id,
     })
@@ -759,6 +773,8 @@ def _project_collaboration_view(
     payload["invites"] = [{
       "id": invite.id,
       "invitee_name": invite.invitee_name,
+      # Whose new link it is, for someone already in the project.
+      "member_id": invite.accepted_member_id if invite.kind == "link" else None,
       "role": invite.role,
       "created_at": invite.created_at,
       "expires_at": invite.expires_at,
@@ -982,7 +998,7 @@ def _refuse_artifact_symlink(root: Path, artifact_id: str, *parts: str) -> None:
 
 def _artifact_view(
   project: models.Project, root: Path, entry: dict[str, Any],
-  source_fingerprint: str | None = None,
+  source_fingerprint: str | None = None, *, source_scanned: bool = False,
 ) -> dict[str, Any]:
   """Owner-facing artifact row: registry fields plus reconciled/derived state.
 
@@ -1016,6 +1032,10 @@ def _artifact_view(
   except (OSError, ValueError):
     has_output = False
   status = project_builders.effective_status(project.id, entry)
+  built = has_output and status == "ok"
+  # Only the per-project results listing fingerprints the tree; project
+  # lists leave out_of_date false rather than walk every project.
+  out_of_date = built and project_builders.is_out_of_date(entry, source_fingerprint)
   return {
     "id": artifact_id,
     "name": entry.get("name") or artifact_id,
@@ -1031,11 +1051,14 @@ def _artifact_view(
     "duration_ms": entry.get("duration_ms"),
     "has_output": has_output,
     "source_missing": not source_exists,
-    # Only the per-project results listing fingerprints the tree; project
-    # lists leave this false rather than walk every project.
-    "out_of_date": bool(
-      has_output and status == "ok"
-      and project_builders.is_out_of_date(entry, source_fingerprint)
+    "out_of_date": out_of_date,
+    # Built, but whether it is current cannot be told: its build or this
+    # scan could not fingerprint the whole tree. Rebuilding settles it.
+    "freshness_unknown": bool(
+      built and not out_of_date
+      and project_builders.freshness_unknown(
+        entry, source_fingerprint, scanned=source_scanned,
+      )
     ),
   }
 
@@ -1838,6 +1861,40 @@ def _import_project_source(body: ProjectImport, db: Session):
     return _project_response(project)
 
 
+def _open_invite(db: Session, secret: str) -> tuple[models.ProjectInvite, models.ProjectMember | None]:
+  """The unused invitation ``secret`` opens here, with the member it belongs
+  to when it is their own new link (``create_member_link``)."""
+  invite = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == _invite_hash(secret),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+  ).first()
+  member = None
+  if invite is not None and invite.accepted_member_id:
+    member = db.get(models.ProjectMember, invite.accepted_member_id)
+    if member is None or member.revoked_at is not None:
+      invite = None
+  # An invitation sent to an @handle is spent only by that person's own
+  # Möbius (``project_handle_invites.redeem_handle_invite``), as them. One
+  # from before invitations kept their kind may be either, whatever its
+  # label looks like: it works here, as it always did, until it expires.
+  if invite is None or invite.kind == "handle":
+    raise HTTPException(
+      410, "This link has expired or was already used. Each link works once: ask the project owner for a new one.",
+    )
+  return invite, member
+
+
+@router.post("/invites/check", dependencies=[Depends(reject_cross_site)])
+def check_project_invite(body: ProjectInviteCheck, db: Session = Depends(get_db)):
+  """What a link opens, without spending it: ``member_name`` for the new link
+  of someone already in the project, who is not asked for a name again."""
+  invite, member = _open_invite(db, body.invite)
+  _live_project(db, str(invite.project_id))
+  return {"member_name": member.display_name if member is not None else None}
+
+
 @router.post(
   "/invites/redeem", dependencies=[Depends(reject_cross_site)],
 )
@@ -1845,25 +1902,12 @@ def redeem_project_invite(
   body: ProjectInviteRedeem,
   db: Session = Depends(get_db),
 ):
-  """Atomically spend an invitation and mint one project-only session. A
-  refused name spends nothing: the guest picks another with the same link."""
-  def open_invite(now: datetime) -> models.ProjectInvite:
-    invite = db.query(models.ProjectInvite).filter(
-      models.ProjectInvite.token_hash == _invite_hash(body.invite),
-      models.ProjectInvite.revoked_at.is_(None),
-      models.ProjectInvite.consumed_at.is_(None),
-      models.ProjectInvite.expires_at > now,
-    ).first()
-    # An invitation sent to an @handle is spent only by that person's own
-    # Möbius (``project_handle_invites.redeem_handle_invite``), as them. One
-    # from before invitations kept their kind may be either, whatever its
-    # label looks like: it works here, as it always did, until it expires.
-    if invite is None or invite.kind == "handle":
-      raise HTTPException(410, "This project invitation is invalid or has expired.")
-    return invite
-
+  """Atomically spend an invitation and mint one project-only session: a new
+  member's, or for a member's own new link one more of theirs, with their
+  name, chats and everything else as they left it. A refused name spends
+  nothing: the guest picks another with the same link."""
   # Unknown secrets are refused before the lookup and the write lock.
-  open_invite(now_naive_utc())
+  _open_invite(db, body.invite)
   owner_id = db.query(models.Owner.id).scalar()
   if owner_id is None:
     raise HTTPException(503, "The project owner is unavailable.")
@@ -1873,24 +1917,27 @@ def redeem_project_invite(
   try:
     # The invitation may have expired during the lookup or the wait for the lock.
     now = now_naive_utc()
-    invite = open_invite(now)
+    invite, member = _open_invite(db, body.invite)
+    returning = member is not None
     project = _live_project(db, str(invite.project_id))
-    refusal = _member_name_refusal(db, str(project.id), body.display_name, owner_names)
-    if refusal:
-      raise HTTPException(422, refusal)
-    member_id = str(uuid.uuid4())
-    member = models.ProjectMember(
-      id=member_id,
-      project_id=project.id,
-      display_name=body.display_name,
-      role=MEMBER_ROLE,
-      token_epoch=0,
-      joined_at=now,
-    )
-    db.add(member)
-    db.flush()
+    if not returning:
+      if body.display_name is None:
+        raise HTTPException(422, "Please enter your name.")
+      refusal = _member_name_refusal(db, str(project.id), body.display_name, owner_names)
+      if refusal:
+        raise HTTPException(422, refusal)
+      member = models.ProjectMember(
+        id=str(uuid.uuid4()),
+        project_id=project.id,
+        display_name=body.display_name,
+        role=MEMBER_ROLE,
+        token_epoch=0,
+        joined_at=now,
+      )
+      db.add(member)
+      db.flush()
     invite.consumed_at = now
-    invite.accepted_member_id = member_id
+    invite.accepted_member_id = member.id
     db.commit()
   except BaseException:
     db.rollback()
@@ -1904,8 +1951,8 @@ def redeem_project_invite(
     owner_username=owner.username,
     owner_epoch=owner.token_epoch,
     project_id=str(project.id),
-    member_id=member_id,
-    member_epoch=0,
+    member_id=str(member.id),
+    member_epoch=int(member.token_epoch or 0),
   )
   joined = {
     "access_token": token,
@@ -1914,7 +1961,7 @@ def redeem_project_invite(
     "role": member.role,
     "member_id": member.id,
   }
-  notify_member_change(db, owner, project, member, joined=True)
+  notify_member_change(db, owner, project, member, change="returned" if returning else "joined")
   return joined
 
 
@@ -2117,6 +2164,50 @@ def create_project_invite(
   return _issue_project_invite(db, project, body.invitee_name, kind="link")
 
 
+def _joined_by_link(member: models.ProjectMember) -> bool:
+  """Whether the member's only way in is a pass in their browser. Someone
+  invited by @handle (named so before memberships kept the handle) comes back
+  through their own Möbius."""
+  return not member.handle and not member.display_name.startswith("@")
+
+
+@router.post(
+  "/{project_id}/members/{member_id}/link", dependencies=[Depends(reject_cross_site)],
+)
+def create_member_link(
+  project_id: str,
+  member_id: str,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """A new one-use link for someone already in the project by link, whose
+  browser lost its pass or who wants the project on another device. It opens
+  the project as them; a browser where they are still signed in stays so.
+  Only their newest link works."""
+  project = _live_project(db, project_id)
+  member = db.query(models.ProjectMember).filter(
+    models.ProjectMember.id == member_id,
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+  ).first()
+  if member is None:
+    raise HTTPException(404, "Project member not found.")
+  if not _joined_by_link(member):
+    raise HTTPException(409, "They open this project from their own Möbius, so they don’t need a link.")
+  _revoke_member_links(db, member_id)
+  return _issue_project_invite(db, project, member.display_name, kind="link", member=member)
+
+
+def _revoke_member_links(db: Session, member_id: str) -> None:
+  """Staged in the caller's transaction: the member's unused links stop working."""
+  db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.accepted_member_id == member_id,
+    models.ProjectInvite.kind == "link",
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+  ).update({models.ProjectInvite.revoked_at: now_naive_utc()}, synchronize_session=False)
+
+
 # Everyone in a shared project is one kind of member, the owner's equal in
 # the work: they edit, save versions, chat and see every agent and note. Only
 # the owner deletes the project and decides who is in it. It is stored, and
@@ -2128,13 +2219,14 @@ MEMBER_ROLE = "maintainer"
 
 def _issue_project_invite(
   db: Session, project: models.Project, invitee_name: str | None,
-  *, kind: Literal["link", "handle"],
+  *, kind: Literal["link", "handle"], member: models.ProjectMember | None = None,
 ) -> dict[str, Any]:
   """Create and commit one single-use invitation; return it with its join URL.
 
   The plain secret exists only in the returned ``join_url``: the link
   invitation shows it to the owner, and a Möbius-handle invitation delivers it
-  to the invitee's own Möbius.
+  to the invitee's own Möbius. ``member``: whose new link it is
+  (``create_member_link``).
   """
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
@@ -2150,6 +2242,7 @@ def _issue_project_invite(
     id=str(uuid.uuid4()), project_id=project.id,
     token_hash=_invite_hash(secret), kind=kind, invitee_name=invitee_name,
     role=MEMBER_ROLE, created_at=now, expires_at=now + _INVITE_TTL,
+    accepted_member_id=member.id if member is not None else None,
   )
   db.add(invite)
   db.commit()
@@ -2158,6 +2251,7 @@ def _issue_project_invite(
   return {
     "id": invite.id,
     "invitee_name": invite.invitee_name,
+    "member_id": invite.accepted_member_id,
     "role": invite.role,
     "created_at": invite.created_at,
     "expires_at": invite.expires_at,
@@ -2341,33 +2435,40 @@ def _quoted(text: str, limit: int = 80) -> str:
 
 
 def notify_member_change(
-  db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember, *, joined: bool,
+  db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember,
+  *, change: Literal["joined", "returned", "left"],
 ) -> None:
-  """Tell the owner someone joined her project, or left it: nothing else
-  tells her while she is elsewhere. A link member names themselves, so the
-  name is quoted as theirs. A failed notice never undoes the change, and the
-  guest's answer never waits for its delivery: a joining guest holds the only
-  way in, already spent, and a leaving one gives up after a while."""
+  """Tell the owner someone joined her project, came back with the new link
+  she made them, or left it: nothing else tells her while she is elsewhere. A
+  link member names themselves, so the name is quoted as theirs. A failed
+  notice never undoes the change, and the guest's answer never waits for its
+  delivery: a joining guest holds the only way in, already spent, and a
+  leaving one gives up after a while."""
   name = f"@{member.handle}" if member.handle else _quoted(member.display_name)
   project_name = _quoted(project.name)
-  if not joined:
-    title = f"{name} left {project_name}"
-  elif member.handle:
-    title = f"{name} joined {project_name}"
-  else:
-    title = f"Someone joined {project_name} by link as {name}"
+  title, body = {
+    "joined": (
+      f"{name} joined {project_name}" if member.handle else f"Someone joined {project_name} by link as {name}",
+      "They can see and edit all its files. Your chats stay private unless you share them. "
+      "See or remove people in the project’s Settings › People.",
+    ),
+    "returned": (
+      f"{name} opened {project_name} with their new link",
+      "Their name and chats are as they left them. If that wasn’t them, remove them in the project’s "
+      "Settings › People.",
+    ),
+    "left": (
+      f"{name} left {project_name}",
+      "They no longer have access. Their shared chats stay in the project.",
+    ),
+  }[change]
   from app.push import notify_owner
   try:
     notify_owner(
-      db, owner.id, title=title,
-      body=(
-        "They can see and edit all its files. Your chats stay private unless you share them. "
-        "See or remove people in the project’s Settings › People."
-        if joined else "They no longer have access. Their shared chats stay in the project."
-      ),
+      db, owner.id, title=title, body=body,
       source_type="system", source_id=str(member.id),
       target=f"/shell/?project={project.id}",
-      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}", later=True,
+      tag=f"project-member-{change}:{member.id}", later=True,
     )
   except Exception:
     db.rollback()
@@ -2394,6 +2495,7 @@ def end_project_membership(
     if by_owner:
       withdraw_handle_invites(db, project_id, f"@{member.handle}")
   ended = stage_end_places(db, places)
+  _revoke_member_links(db, str(member.id))
   db.commit()
   db.refresh(member)
   if not ended:
@@ -3434,6 +3536,34 @@ def get_project_git_status(
   return status
 
 
+def _member_edits(db: Session, project: models.Project) -> list[project_git.MemberEdit]:
+  """What members, and the agents in their own chats, changed (the change log),
+  wherever their files were moved since."""
+  members = {f"member:{id}": str(name) for id, name in db.query(
+    models.ProjectMember.id, models.ProjectMember.display_name,
+  ).filter(models.ProjectMember.project_id == project.id)}
+  if not members:
+    return []
+  edits: list[project_git.MemberEdit] = []
+  moves: deque[tuple[str, str]] = deque()  # those made after the change at hand, in order
+  for change in db.query(models.ProjectChange).filter(
+    models.ProjectChange.project_id == project.id, models.ProjectChange.path.isnot(None),
+    # An empty folder is nothing a commit holds; what others put in it is theirs.
+    models.ProjectChange.kind != "folder_created",
+  ).order_by(models.ProjectChange.id.desc()):
+    path = change.path
+    if change.kind != "path_deleted":
+      for old, new in moves:
+        if path == old or path.startswith(f"{old}/"):
+          path = new + path[len(old):]
+    if change.kind == "path_moved" and change.prior_path:
+      moves.appendleft((change.prior_path, change.path))
+    paths = tuple(name for name in (path, change.prior_path) if name)
+    edits.extend(project_git.MemberEdit(members[key], paths, change.created_at)
+                 for key in {change.actor_key, *(change.author_keys or ())} & members.keys())
+  return edits
+
+
 @router.post(
   "/{project_id}/git/init", dependencies=[Depends(reject_cross_site)],
 )
@@ -3446,7 +3576,7 @@ async def initialize_project_git(
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
-        project_git.initialize_project, _project_root(project),
+        project_git.initialize_project, _project_root(project), _member_edits(db, project),
       )
 
 
@@ -3464,6 +3594,7 @@ async def commit_project_git(
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
+        _member_edits(db, project),
       )
 
 
@@ -3597,7 +3728,9 @@ async def connect_project_git_remote(
   def connect() -> dict:
     # The owner's choice, kept outside the project's folder: a confined
     # project's fetch and push reach only this repository.
-    project.github_repository = project_git.connect_github_remote(root, body.repository)
+    project.github_repository = project_git.connect_github_remote(
+      root, body.repository, _member_edits(db, project),
+    )
     db.commit()
     return project_git.project_remote_status(root)
 
@@ -4169,13 +4302,12 @@ def list_project_artifacts(
     project_drawer.annotate_projects(db, [project])
   root = _project_root(project)
   entries = project_builders.read_artifacts(project)
-  fingerprint = (
-    project_builders.source_fingerprint(root)
-    if any(entry.get("built_fingerprint") for entry in entries) else None
-  )
+  # Only a known build fingerprint can be compared with the tree now.
+  scanned = any(isinstance(entry.get("built_fingerprint"), str) for entry in entries)
+  fingerprint = project_builders.source_fingerprint(root) if scanned else None
   return {
     "artifacts": [
-      _artifact_view(project, root, entry, fingerprint)
+      _artifact_view(project, root, entry, fingerprint, source_scanned=scanned)
       for entry in entries
     ],
   }

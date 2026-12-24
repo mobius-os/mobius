@@ -426,9 +426,13 @@ async def lifespan(app):
   setup_task = app_setup.start() if (
     database_boot.serviceable and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
   ) else None
+  from app import restart_util
+  if database_boot.serviceable:
+    restart_util.pause_chats_on_host_stop()
   try:
     yield
   finally:
+    await restart_util.finish_host_stop_pause()
     if setup_task is not None:
       setup_task.cancel()
       await asyncio.gather(setup_task, return_exceptions=True)

@@ -1299,6 +1299,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-tree__menu-button { width: 44px; flex-basis: 44px; opacity: .72; }
   .project-artifacts__copy small { display: block; }
   .project-finder__conflict { align-items: stretch; flex-direction: column; gap: 8px; }
+  /* Stacked, its basis would be a height. */
+  .project-finder__kept > div:first-child { flex-basis: auto; }
   .project-finder__conflict > div:last-child { width: 100%; }
   .project-finder__conflict button { flex: 1; min-height: 44px; }
 }

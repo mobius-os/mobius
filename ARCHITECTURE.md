@@ -1223,6 +1223,16 @@ before a crash/OOM, an acknowledgement skipped by a failed handshake, or an
 acknowledgement left across another boot authorizes nothing. Transcript text is
 presentation, never restart-cause evidence.
 
+A stop the host asks for (a machine reboot, `docker restart`, a redeploy) uses
+the same nonce, stamp and acknowledgement. On SIGTERM the platform stamps its
+live runs and records an intent within the five seconds the container supervisor
+gives a stopping boot. The supervisor, which received the stop signal itself, has the ledger
+accept that intent after the boot ends, and a boot within ten minutes continues
+the chats. A crash or OOM kill sends no stop signal, so its chats still wait for
+a manual Resume, and so do the chats of a second host stop within ten minutes of
+one that was continued: a host that keeps stopping Möbius must not keep
+relaunching the work that may be causing it.
+
 | Event | Durable result | Boot/sweep result |
 |-------|----------------|-------------------|
 | Provider usage/rate limit | exact run `parked` until reset | notify; continue if the usage policy is on |

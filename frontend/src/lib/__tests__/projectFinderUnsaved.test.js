@@ -70,7 +70,7 @@ function fileSource(extra) {
       own.writes.push({ path, content })
       await own.holds.shift()
       if (own.down) return json({ detail: 'That could not be saved.' }, 500)
-      const now = own.files[path] === undefined ? null : await revisionOf(own.files[path])
+      const now = own.images.has(path) ? 'image' : own.files[path] === undefined ? null : await revisionOf(own.files[path])
       if (now !== expected) return json({ detail: { code: 'file_revision_conflict', message: 'Changed' } }, 409)
       own.files[path] = content
       return json({ revision: await revisionOf(content) })

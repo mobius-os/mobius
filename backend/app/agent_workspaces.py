@@ -81,8 +81,11 @@ WORKSPACES_DIRNAME = "agent-workspaces"
 BACKGROUND_PUBLISH_SECS = 3.0
 # What a workspace shares (``project_scan.included``), as recorded in its
 # ``workspace.json``: 1 (none recorded) left saved data, uploads, build output
-# and databases private to the copy; 2 shares them as the project does.
-SHARING_RULE = 2
+# and databases private to the copy; 2 shares them as the project does, but
+# skipped every folder the .gitignore matched through its contents
+# (``assets/*``), with any file re-included in it (``!assets/logo.png``);
+# 3 shares those files too.
+SHARING_RULE = 3
 
 
 def workspaces_root() -> Path:
@@ -482,7 +485,7 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
     def project_path(name: str) -> str:
       return name if relative == "." else f"{relative}/{name}"
     dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(current, name))
-               and _publishes(project_path(name) + "/x", rules)]
+               and project_scan.enters(project_path(name), rules)]
     for name in files:
       path = project_path(name)
       if not _publishes(path, rules):
@@ -758,10 +761,16 @@ def _write_identity(ws: Workspace) -> None:
   }), mode=0o600)
 
 
-def _shared_before(path: str) -> bool:
-  """Whether sharing rule 1 published ``path`` (``.gitignore`` aside)."""
+def _shared_before(path: str, rule: int, rules: project_scan.IgnoreRules) -> bool:
+  """Whether sharing rule ``rule`` published ``path``, beside what the
+  .gitignore (``rules``) excludes under every rule."""
   from app.routes import project_copies
-  return project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"})
+  if rule < 2 and not project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"}):
+    return False
+  # Before rule 3 a folder was skipped when the rules ignored a file in it,
+  # so a file re-included there (``assets/*``, ``!assets/logo.png``) was not.
+  parts = path.split("/")
+  return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
 
 
 def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
@@ -781,12 +790,13 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   file or folder it could not read, or past the file cap): until then each
   publish classifies what it can read first, so nothing escapes unclassified."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
+  rule = _recorded(ws).get("sharing_rule", 1)
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
   held = _meta_json(ws, "kept-private.json")
   project = _scan_published(ws.root, rules, ws.project_cache)
   for path, revision in seen.files.items():
-    if path in bases or path in held or _shared_before(path):
+    if path in bases or path in held or _shared_before(path, rule, rules):
       continue
     executable = path in seen.executable
     if (project.files.get(path) == revision and (path in project.executable) == executable
@@ -797,7 +807,8 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   _write_bases(ws, bases)
   _write_executable(ws, agreed, bases)
   _write_meta_json(ws, "kept-private.json", held)
-  unknown = [path for path in _unread(seen, rules) if path in seen.unread_folders or not _shared_before(path)]
+  unknown = [path for path in _unread(seen, rules)
+             if path in seen.unread_folders or not _shared_before(path, rule, rules)]
   if seen.complete and not unknown:
     _write_identity(ws)
 
@@ -812,12 +823,16 @@ def _kept_as_base(ws: Workspace, path: str, revision: str) -> bool:
   return project_versions.revision_of(content) == revision and project_versions.keep(ws.project_id, content) == revision
 
 
-def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
+def _still_private(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> dict[str, str]:
   """The files kept private from an earlier sharing rule that the agent has
-  neither changed nor removed since (path -> revision)."""
+  neither changed nor removed since (path -> revision). One the rules now
+  exclude is out of the scan, not gone: it stays held until it is visible
+  again and can be compared, so an ignore rule added and later dropped never
+  turns it into a new file to publish."""
   held = _meta_json(ws, "kept-private.json")
   still = {path: revision for path, revision in held.items()
-           if seen.files.get(path) == revision or (path not in seen.files and not seen.gone(path))}
+           if seen.files.get(path) == revision
+           or (path not in seen.files and (not seen.gone(path) or not _publishes(path, rules)))}
   if still != held:
     _write_meta_json(ws, "kept-private.json", still)
   return still
@@ -862,7 +877,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   if _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
     await asyncio.to_thread(_keep_earlier_private_files, ws, seen)
   bases = await asyncio.to_thread(_read_bases, ws)
-  private = await asyncio.to_thread(_still_private, ws, seen)
+  private = await asyncio.to_thread(_still_private, ws, seen, rules)
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)

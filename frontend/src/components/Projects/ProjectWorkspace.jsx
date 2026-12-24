@@ -208,8 +208,8 @@ export default function ProjectWorkspace({
   const artifactsQuery = useQuery(projectArtifactsQuery(project.id))
   const artifacts = artifactsQuery.data || []
   const fileSource = useMemo(
-    () => (member ? memberFileSource(project.id, membership.role) : undefined),
-    [member, project.id, membership?.role],
+    () => (member ? memberFileSource(project.id, membership.role, membership.memberId) : undefined),
+    [member, project.id, membership?.role, membership?.memberId],
   )
   // What the finder reads: the member's source, or the project's own files.
   const searchSource = useMemo(() => fileSource || {
@@ -911,7 +911,7 @@ export default function ProjectWorkspace({
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
-      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
+      {quickOpen && <ProjectQuickOpen source={searchSource} projectName={project.name} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
     </section>
   )
 }

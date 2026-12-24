@@ -112,11 +112,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
-  # The content also holds a project member's edits while the changeset is
-  # credited to someone else (a co-editing checkpoint credits whoever typed
-  # most): the app source it lands in waits for the owner's review all the
-  # same (``app_source_review``).
-  with_member_edits: bool = False
+  # Everyone whose edits the content holds, where the changeset is credited to
+  # one person alone (a co-editing checkpoint credits whoever typed most). A
+  # commit names the members among them (``project_git.MemberEdit``), and the
+  # app source it lands in waits for the owner's review (``app_source_review``).
+  author_keys: tuple[str, ...] = ()
 
 
 class MoveBlocked(Exception):
@@ -259,7 +259,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True, replaces=current,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-          with_member_edits=change.with_member_edits,
+          author_keys=change.author_keys,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -306,17 +306,22 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
+      executable=executable, clash=clash, moves_from=moving, author_keys=change.author_keys,
     ))
     plans.append((change, result, landed))
   reused = _reused_path(writes)
   if reused is not None:
     raise PathReused(reused)
   landing = project_writes.plan(writes)
-  with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-    landed_list = count.report(project_writes.land_many(
-      landing, txn_id, builds=builds, check_names=check_names,
-    ))
+  try:
+    with project_member_storage.counted(project_id, root, actor_key, landing) as count:
+      landed_list = count.report(project_writes.land_many(
+        landing, txn_id, builds=builds, check_names=check_names,
+      ))
+  except project_writes.DestinationTaken as taken:
+    # Taken directly after the check above: the same answer, and the same
+    # outcome (nothing of the changeset landed).
+    raise MoveBlocked(taken.path) from None
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:

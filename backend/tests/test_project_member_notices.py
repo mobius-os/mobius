@@ -107,7 +107,7 @@ def test_a_leave_that_lost_to_another_ending_says_nothing(client, auth, db, monk
         there = other.get(models.ProjectMember, sam_id)
         assert end(other, project_id, there, by_owner=False)
         projects.notify_member_change(
-          other, other.query(models.Owner).first(), other.get(models.Project, project_id), there, joined=False,
+          other, other.query(models.Owner).first(), other.get(models.Project, project_id), there, change="left",
         )
       else:
         projects.revoke_project_member(project_id, sam_id, None, other)

@@ -131,7 +131,7 @@ def _pull_facts(body, pull: dict) -> list[dict]:
   return [
     _fact("Pull request", f"{body.repo}#{body.number}: {pull.get('title')}"),
     _fact("Author", (pull.get("user") or {}).get("login")),
-    _fact("Merges into", (pull.get("base") or {}).get("ref")),
+    _fact("Branch", f"{pull['head']['ref']} → {pull['base']['ref']}"),
     _fact("Version", body.head_sha[:7]),
   ]
 

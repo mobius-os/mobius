@@ -19,6 +19,9 @@ export default function SearchWindow({
   onQuery,
   // `input`: the field's own attributes (placeholder, aria-label, onKeyDown…).
   input,
+  // Whether a screen reader hears the middle as it changes. 'off' where that is
+  // long lists: the field then names the selected row, and messages have roles.
+  live = 'polite',
   dialogRef: givenDialogRef,
   contentRef: givenContentRef,
   restoreFocusRef,
@@ -65,7 +68,7 @@ export default function SearchWindow({
           />
           {shortcut && <kbd>{shortcut}</kbd>}
         </label>
-        <div ref={contentRef} className="global-search__content" aria-live="polite">{children}</div>
+        <div ref={contentRef} className="global-search__content" aria-live={live}>{children}</div>
       </div>
     </div>,
     windowHost,
@@ -97,9 +100,10 @@ export function useSearchCursor({ count, resetKey, onPick }) {
 }
 
 // One result: its icon, its name, a quiet line under it and a word at its end.
-export function SearchRow({ icon, title, detail = null, meta = null, selected, ...rest }) {
+// `tooltip` says in full what the row may have to cut.
+export function SearchRow({ icon, title, detail = null, meta = null, tooltip, selected, ...rest }) {
   return (
-    <button type="button" role="option" aria-selected={selected} className={`global-search__result${selected ? ' global-search__result--selected' : ''}`} {...rest}>
+    <button type="button" role="option" aria-selected={selected} title={tooltip} className={`global-search__result${selected ? ' global-search__result--selected' : ''}`} {...rest}>
       <span className="global-search__result-icon" aria-hidden="true">{icon}</span>
       <span className="global-search__result-main">
         <span className="global-search__result-title">{title}</span>

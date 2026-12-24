@@ -32,6 +32,7 @@
 .confirm-dialog__details:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .confirm-dialog__title { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
 .confirm-dialog__message { margin: 8px 0 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.confirm-dialog__points { display: grid; gap: 6px; margin: 10px 0 0; padding-left: 18px; list-style: disc; color: var(--muted); line-height: 1.5; }
 .confirm-dialog__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 /* The two answers are Buttons (ui/Button), full height on a phone. */
 @media (max-width: 480px) {

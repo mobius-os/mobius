@@ -50,9 +50,29 @@ function memberLine(member, ownHandle, name) {
   return joined ? `Joined ${joined}` : ''
 }
 
+// A private link to send, shown once: only its digest is kept.
+function LinkToCopy({ url, label }) {
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState('')
+  async function copy() {
+    setError('')
+    try { await navigator.clipboard.writeText(url); setCopied(true) }
+    catch { setError('Copy failed. Select the link and copy it manually.') }
+  }
+  return <>
+    <div className="share-link">
+      <input readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
+      <button type="button" className={`share-button${copied ? ' is-done' : ''}`} onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button>
+    </div>
+    {error && <p className="share-error" role="alert">{error}</p>}
+  </>
+}
+
 // One person with access: the owner, or a member (everyone else is one kind
-// of member, routes/projects MEMBER_ROLE). The owner removes a member.
-function MemberRow({ member, account, onRemove = null, busy = false }) {
+// of member, routes/projects MEMBER_ROLE). The owner removes a member, and
+// gives one who joined by link a new link when their browser lost its access.
+// `newLink`: that link while it is unused, with its `join_url` where it was made.
+function MemberRow({ member, account, onRemove = null, onNewLink = null, newLink = null, onCancelLink = null, busy = false }) {
   // The owner goes by their Möbius @handle, never the local sign-in name.
   const name = member.you && member.role === 'owner' && account.handle ? `@${account.handle}` : member.display_name
   const line = memberLine(member, account.handle, name)
@@ -64,9 +84,19 @@ function MemberRow({ member, account, onRemove = null, busy = false }) {
       {line && <small className={member.online && !member.you ? 'is-online' : undefined}>{line}</small>}
     </span>
     <span className="share-people__end">
+      {onNewLink && <button type="button" className="share-icon-button share-people__remove" aria-label={`Make a new link for ${member.display_name}`} title="Lost access? Make them a new link" disabled={busy} onClick={onNewLink}><Link2 size={15} /></button>}
       {onRemove && <button type="button" className="share-icon-button share-people__remove" aria-label={`Remove ${member.display_name}`} title="Remove access" disabled={busy} onClick={onRemove}><Trash2 size={15} /></button>}
       <span className="share-people__role">{member.role === 'owner' ? 'Owner' : 'Member'}</span>
     </span>
+    {newLink && <div className="share-people__link">
+      {newLink.join_url && <LinkToCopy key={newLink.id} url={newLink.join_url} label={`New link for ${member.display_name}`} />}
+      <p className="share-note">
+        <span>{newLink.join_url
+          ? `Send this only to ${member.display_name}: it opens the project as them, with their name and private chats. It works once, expires in 7 days, and stops working if you make another.`
+          : `The new link you made for ${member.display_name} hasn’t been used yet. Making another one stops it from working.`}</span>
+        <button type="button" className="share-icon-button" aria-label={`Cancel the new link for ${member.display_name}`} title="Cancel link" disabled={busy} onClick={onCancelLink}><X size={15} /></button>
+      </p>
+    </div>}
   </li>
 }
 
@@ -86,10 +116,16 @@ function PeopleSection({ project, collaboration }) {
   const account = useMobiusAccountSummary()
   const [handle, setHandle] = useState('')
   const [sentInvite, setSentInvite] = useState(null)
+  const [madeLinks, setMadeLinks] = useState({}) // by invitation id, while this page is open
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const members = collaboration.data?.members || []
-  const invites = collaboration.data?.invites || []
+  const allInvites = collaboration.data?.invites || []
+  const invites = allInvites.filter(invite => !invite.member_id)
+  const newLinkFor = memberId => {
+    const invite = allInvites.find(each => each.member_id === memberId)
+    return invite ? { ...invite, join_url: madeLinks[invite.id] } : null
+  }
   const cleanHandle = handle.trim().replace(/^@/, '')
 
   // Runs one action under `key` (the button it disables), then refreshes the list.
@@ -119,6 +155,10 @@ function PeopleSection({ project, collaboration }) {
     if (!(await confirmDialog({ title: `Remove ${name} from this project?`, message: 'They lose access straight away. You can invite them again later.', confirmLabel: 'Remove', tone: 'danger' }))) return
     void act(memberId, 'Could not remove that person.', async () => okOrThrow(await api.projects.revokeMember(project.id, memberId), 'Removal failed:'))
   }
+  const makeLink = memberId => act(memberId, 'Could not make that link.', async () => {
+    const link = await jsonOrThrow(await api.projects.createMemberLink(project.id, memberId), 'New link failed:')
+    setMadeLinks(made => ({ ...made, [link.id]: link.join_url }))
+  })
   const trustAgain = async () => {
     if (!(await confirmDialog({ title: 'Trust this project again?', message: 'Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.', confirmLabel: 'Trust again' }))) return
     void act('trust', 'Could not trust this project again.', async () => okOrThrow(await api.projects.trust(project.id), 'Trust failed:'))
@@ -146,6 +186,8 @@ function PeopleSection({ project, collaboration }) {
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
       : <ul className="share-people share-card" aria-label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}
+          onNewLink={member.by_link ? () => void makeLink(member.id) : null}
+          newLink={newLinkFor(member.id)} onCancelLink={() => void revokeInvite(newLinkFor(member.id)?.id)}
           onRemove={member.id !== 'owner' ? () => removeMember(member.id, member.display_name) : null} busy={busy === member.id} />)}
         {invites.map(invite => <li key={invite.id} className="is-pending">
           <span className="share-avatar share-avatar--pending">{invite.invitee_name ? initials(invite.invitee_name) : <Link2 size={14} aria-hidden="true" />}</span>
@@ -168,13 +210,12 @@ function InviteLink({ project, collaboration }) {
   const [created, setCreated] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [copied, setCopied] = useState(false)
   // Hide the link once it is revoked or used: it no longer works.
   const live = created && (collaboration.data?.invites || []).some(invite => invite.id === created.id) ? created : null
 
   async function createLink() {
     if (busy) return
-    setBusy(true); setError(''); setCopied(false)
+    setBusy(true); setError('')
     try {
       const invite = await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null }), 'Invitation failed:')
       setCreated(invite)
@@ -182,10 +223,6 @@ function InviteLink({ project, collaboration }) {
     } catch (cause) {
       setError(cause?.message || 'Could not create that link.')
     } finally { setBusy(false) }
-  }
-  async function copyLink() {
-    try { await navigator.clipboard.writeText(live.join_url); setCopied(true) }
-    catch { setError('Copy failed. Select the link and copy it manually.') }
   }
 
   return <div className="share-way">
@@ -197,10 +234,7 @@ function InviteLink({ project, collaboration }) {
       </span>
     </button>
     {live && <div className="share-way__body share-link-box">
-      <div className="share-link">
-        <input readOnly value={live.join_url} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
-        <button type="button" className={`share-button${copied ? ' is-done' : ''}`} onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button>
-      </div>
+      <LinkToCopy key={live.id} url={live.join_url} label="Invitation link" />
     </div>}
     {error && <p className="share-error" role="alert">{error}</p>}
   </div>
