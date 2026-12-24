@@ -1,7 +1,6 @@
 // Pure helpers for the platform update-review sheet. Kept side-effect-free (no
-// React, no fetch) so the "what does this preview contain" decisions — trivial
-// vs reviewable, the compact totals, the short sha — are unit-testable in
-// isolation, mirroring restartReadiness.js / streamPromotion.js.
+// React, no fetch) so the "what does this preview contain" decisions — the
+// compact totals, the short sha — are unit-testable in isolation, mirroring restartReadiness.js / streamPromotion.js.
 
 // Abbreviate a commit sha for display. The backend already sends short shas, so
 // this only guards against a full sha slipping through.
