@@ -1851,6 +1851,9 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
+  # The membership it opened. While it is unused, the one it will open again:
+  # that of the same Möbius it was delivered to, already in the project
+  # (``project_handle_invites``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,

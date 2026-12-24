@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -2228,6 +2229,14 @@ def live_handle_members(db: Session, project_id: str, handle: str | None):
   ).order_by(models.ProjectMember.joined_at.desc(), models.ProjectMember.id.desc())
 
 
+def member_host(member: models.ProjectMember) -> str | None:
+  """The Möbius a member joined from, once it has registered here as their
+  relay (``project_agent_relay``). Unlike their @handle, which can be renamed
+  and given to someone else, it shows a later invitation reaches the same
+  person."""
+  return urlsplit(member.relay_url).netloc.lower() if member.relay_url else None
+
+
 def _retire_member_chats(member_id: str, *, removed: bool) -> None:
   """From a synchronous route: stop a member's running chats, whose agents
   edit the project. A removed member's private chats are deleted (nobody
@@ -2322,7 +2331,7 @@ def revoke_project_member(
   ).first()
   if member is None:
     raise HTTPException(404, "Project member not found.")
-  end_project_membership(db, project_id, member)
+  end_project_membership(db, project_id, member, by_owner=True)
   return Response(status_code=204)
 
 
@@ -2365,28 +2374,49 @@ def notify_member_change(
     log.exception("telling the owner about member %s failed", member.id)
 
 
-def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
-  """End one person's membership, whether the owner removed them or they left
-  (``project_member_access``), with any other way in their @handle has: a
-  second membership, or an invitation not used yet. False when it had already
-  ended meanwhile, by another tab or the other of the two: that one ended it,
-  and said so. From a synchronous route."""
+def end_project_membership(
+  db: Session, project_id: str, member: models.ProjectMember, *, by_owner: bool,
+) -> bool:
+  """End one person's membership: the owner removed them, which also ends any
+  other way in their @handle has (a second membership, an invitation not used
+  yet), or they left (``project_member_access``), which ends only what is
+  theirs: a leave can arrive long after they left, and the owner may have
+  invited them again since. False when it had already ended meanwhile, by
+  another tab or the other of the two: that one ended it, and said so. From a
+  synchronous route."""
   places = {str(member.id)}
   if member.handle:
-    places |= {str(row.id) for row in live_handle_members(db, project_id, member.handle)}
-    withdraw_handle_invites(db, project_id, f"@{member.handle}")
-  # Every token the membership was ever given, renewals included, stops
-  # working at once (``deps.resolve_project_principal``).
-  ended = db.query(models.ProjectMember).filter(
+    host = member_host(member)
+    places |= {
+      str(row.id) for row in live_handle_members(db, project_id, member.handle)
+      if by_owner or (host is not None and member_host(row) == host)
+    }
+    if by_owner:
+      withdraw_handle_invites(db, project_id, f"@{member.handle}")
+  ended = stage_end_places(db, places)
+  db.commit()
+  db.refresh(member)
+  if not ended:
+    return False
+  places_ended(project_id, places)
+  return True
+
+
+def stage_end_places(db: Session, places: set[str]) -> int:
+  """Staged in the caller's transaction: these memberships end. Every token
+  one was ever given, renewals included, stops working at once
+  (``deps.resolve_project_principal``). Returns how many were still live."""
+  return db.query(models.ProjectMember).filter(
     models.ProjectMember.id.in_(places), models.ProjectMember.revoked_at.is_(None),
   ).update({
     models.ProjectMember.revoked_at: now_naive_utc(),
     models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
   }, synchronize_session=False)
-  db.commit()
-  db.refresh(member)
-  if not ended:
-    return False
+
+
+def places_ended(project_id: str, places: set[str]) -> None:
+  """After ``stage_end_places`` is committed: what these members still had
+  open closes. From a synchronous route."""
   # Their open change streams check access when woken, and close now; so
   # do their co-editing connections, told directly.
   from app import project_feed
@@ -2401,7 +2431,6 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
-  return True
 
 
 @router.post(

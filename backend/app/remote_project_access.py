@@ -14,8 +14,8 @@ one's model relay (``agent_relay.grant_current``).
 
 Leaving works the same way from this side (``leave``): the project is gone
 here at once, its row kept as ``LEAVING`` only until the inviting Möbius has
-heard that the membership ended. One that can't be reached is told again by
-the same loop.
+heard that the membership ended. It is told in the background, and one that
+can't be reached is told again by the same loop.
 
 How long access lasts here is never only the inviting Möbius's word: it is
 kept to at most ``MAX_ACCESS`` from now (``access_until``).
@@ -186,15 +186,22 @@ def _end_here(invite_id: str) -> _Due | None:
 
 
 async def leave(invite_id: str) -> bool:
-  """Remove an invitation here and, for a project this owner is in, end their
-  membership on its host. False when there is no such invitation."""
+  """Remove an invitation here and, for a project this owner is in, start
+  telling its host, which may take a while to answer: whatever becomes of
+  that, the row says it is still owed. False when there is no such
+  invitation."""
   try:
     due = await settled.run_settled(_end_here, invite_id)
   except LookupError:
     return False
   if due is not None:
-    await _tell_left(due)
+    task = asyncio.create_task(_tell_left(due), name=f"leave-{invite_id}")
+    _telling.add(task)
+    task.add_done_callback(_telling.discard)
   return True
+
+
+_telling: set[asyncio.Task] = set()
 
 
 async def _tell_left(due: _Due) -> None:

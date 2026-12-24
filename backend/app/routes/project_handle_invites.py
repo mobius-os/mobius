@@ -27,7 +27,10 @@ Leaving:   removing an accepted project here ends the membership there
 One person has one place in a project. A newer invitation replaces one still
 waiting, on both sides, and accepting one while already a member opens the
 place they have (for someone whose Möbius lost its access) rather than a
-second one that removing them would miss.
+second one that removing them would miss. A @handle can pass to someone else,
+so it alone never opens a place: the invitation must have been delivered to
+the same Möbius the place belongs to (``projects.member_host``). Otherwise the
+place under that @handle ends, and a new one begins.
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
 it and opens the shared workspace as before.
@@ -72,7 +75,8 @@ from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
   MEMBER_ROLE, _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
-  _project_response, live_handle_members, notify_member_change, withdraw_handle_invites,
+  _project_response, live_handle_members, member_host, notify_member_change, places_ended, stage_end_places,
+  withdraw_handle_invites,
 )
 from app.timeutil import now_naive_utc
 
@@ -303,6 +307,7 @@ async def send_handle_invite(
   # A host that may hold the invitation although it never said so: one whose
   # answer was lost, or one still being asked if this request is cancelled.
   unconfirmed = None
+  holders = set()  # every host that has it, or may
   in_flight = None
   refusal = None
   deadline = time.monotonic() + DELIVERY_BUDGET_S
@@ -321,8 +326,10 @@ async def send_handle_invite(
         if outcome != "unknown":
           break
         unconfirmed = unconfirmed or host
+        holders.add(host)
       if outcome == "delivered":
         delivered_to = host
+        holders.add(host)
         break
       if outcome == "refused":
         refusal = detail or refusal
@@ -334,6 +341,15 @@ async def send_handle_invite(
       if row is not None:
         row.revoked_at = now_naive_utc()
         db.commit()
+  if len(holders) == 1:
+    # Whoever uses it does so from that Möbius: if it is in the project
+    # already, this opens the place it has.
+    place = next((m for m in live_handle_members(db, project.id, handle) if member_host(m) in holders), None)
+    if place is not None:
+      db.query(models.ProjectInvite).filter(
+        models.ProjectInvite.id == invite["id"], models.ProjectInvite.consumed_at.is_(None),
+      ).update({models.ProjectInvite.accepted_member_id: place.id}, synchronize_session=False)
+      db.commit()
   if delivered_to is not None:
     # The invitation they have now is the one that counts.
     if withdraw_handle_invites(db, project.id, invite["invitee_name"], before=invite["created_at"]):
@@ -469,9 +485,12 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   a retry with the same key gets a fresh pass for the same membership, with
   the same expiry, rather than a 410 for an invitation it already spent.
 
-  Someone who already has a place in the project gets that one back.
+  Someone who already has a place in the project gets that one back, with
+  every token given for it before void: a leave still on its way from the time
+  before can no longer end it.
   """
   joined = False
+  ended: set[str] = set()
   key_hash = _invite_hash(body.redeem_key)
 
   def addressed_invite() -> models.ProjectInvite:
@@ -501,9 +520,15 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       if invite.expires_at <= now:
         raise HTTPException(410, GONE)
       handle = (invite.invitee_name or "")[1:33] or None
-      member = live_handle_members(db, project.id, handle).first()
-      if member is None:
+      member = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
+      if member is not None and member.revoked_at is None:
+        member.token_epoch += 1
+      else:
         joined = True
+        # Whoever had this @handle before, or the same person on a Möbius that
+        # nothing here ties to them.
+        ended = {str(row.id) for row in live_handle_members(db, project.id, handle)}
+        stage_end_places(db, ended)
         member = models.ProjectMember(
           id=str(uuid.uuid4()), project_id=project.id,
           display_name=invite.invitee_name, role=MEMBER_ROLE,
@@ -552,6 +577,8 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   except BaseException:
     db.rollback()
     raise
+  if ended:
+    places_ended(str(answer["project"]["id"]), ended)
   # The project may have just become shared: the owner's agents lock down.
   from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(answer["project"]["id"]))
@@ -922,8 +949,8 @@ async def remove_received_invite(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
 ):
-  """Forget an invitation, or leave the project it opened: here at once, and
-  on its owner's Möbius as soon as that hears of it."""
+  """Forget an invitation, or leave the project it opened: here at once,
+  without waiting for its owner's Möbius to hear of it."""
   if not await remote_project_access.leave(invite_id):
     raise HTTPException(404, "Invitation not found.")
   _close_tabs([invite_id])

@@ -7,6 +7,7 @@ looped back into the app, with the headers it was sent with.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -25,11 +26,12 @@ HOST = "ana.example"
 @pytest.fixture
 def peers(client, monkeypatch):
   monkeypatch.setattr(get_settings(), "frontend_origin", f"https://{HOST}")
-  # `offline`: path endings the host doesn't answer.
-  state = {"me": "ana", "calls": [], "offline": ()}
+  # `offline`: path endings the host doesn't answer. `bob`: whose Möbius the
+  # directory names for @bob.
+  state = {"me": "ana", "calls": [], "offline": (), "bob": HOST}
 
-  async def resolve(_db, _owner_id, _handle):
-    return [HOST]
+  async def resolve(_db, _owner_id, handle):
+    return [state["bob"] if handle == "bob" else HOST]
 
   async def own_handle(_db, _owner):
     return state["me"]
@@ -83,6 +85,25 @@ def _accept(client, auth, peers, invite_id=None):
 def _join(client, auth, peers, project):
   _send(client, auth, peers, project)
   return _accept(client, auth, peers)
+
+
+def _leave(client, auth, invite_id):
+  """Leave, and wait until the host was told or could not be reached."""
+  left = client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  deadline = time.monotonic() + 5
+  while remote_project_access._telling and time.monotonic() < deadline:
+    time.sleep(0.01)
+  return left
+
+
+def _chat(client, auth, invite_id):
+  started = client.post(f"/api/remote-projects/{invite_id}/guest-chats", headers=auth, json={})
+  assert started.status_code == 201, started.text
+  return started.json()["id"]
+
+
+def _chats(client, auth, invite_id):
+  return [row["id"] for row in client.get(f"/api/remote-projects/{invite_id}/guest-chats", headers=auth).json()]
 
 
 def _people(client, auth, project):
@@ -171,6 +192,53 @@ def test_removing_someone_who_is_in_twice_ends_every_way_in(client, auth, db, pe
   assert db.get(models.ProjectMember, shown.id).revoked_at is not None
 
 
+def test_someone_new_to_a_handle_never_gets_the_earlier_persons_place(client, auth, db, peers, project):
+  """@bob passed to someone else while the earlier Bob is still in the project."""
+  earlier = _join(client, auth, peers, project)
+  token, chat = _token(db, earlier), _chat(client, auth, earlier)
+  # The new Bob's own Möbius, which never heard of the earlier one's place.
+  db.query(models.ReceivedProjectInvite).delete()
+  db.commit()
+  peers["bob"] = "new-bob.example"
+  now = _join(client, auth, peers, project)
+  assert _chats(client, auth, now) == []
+  assert client.get(f"/api/remote-projects/{now}/guest-chats/{chat}", headers=auth).status_code != 200
+  assert _opens(client, project, token) == 401
+  assert _people(client, auth, project) == (["@bob"], [])
+  db.expire_all()
+  assert db.get(models.Chat, chat).deleted_at is not None
+  places = db.query(models.ProjectMember).filter_by(project_id=project).all()
+  assert len(places) == 2 and sum(place.revoked_at is None for place in places) == 1
+
+
+def test_a_place_no_mobius_is_known_for_is_not_reopened_by_its_handle(client, auth, db, peers, project):
+  peers["offline"] = ("/agent-relay",)
+  first = _token(db, _join(client, auth, peers, project))
+  _join(client, auth, peers, project)
+  assert _opens(client, project, first) == 401
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_an_invitation_two_mobiuses_may_hold_opens_no_earlier_place(client, auth, db, peers, project, monkeypatch):
+  _join(client, auth, peers, project)
+  monkeypatch.setattr(invites, "resolve_handle_hosts", _two_hosts)
+  real = invites.federation_request
+
+  async def first_answer_is_lost(method, url, **kwargs):
+    if urlsplit(url).netloc == "lost.example":
+      raise httpx.ReadTimeout("no answer")
+    return await real(method, url, **kwargs)
+
+  monkeypatch.setattr(invites, "federation_request", first_answer_is_lost)
+  sent = _send(client, auth, peers, project)
+  db.expire_all()
+  assert db.get(models.ProjectInvite, sent).accepted_member_id is None
+
+
+async def _two_hosts(_db, _owner_id, handle):
+  return ["lost.example", HOST] if handle == "bob" else [HOST]
+
+
 def test_cancelling_an_invitation_cancels_every_one_that_person_has(client, auth, db, peers, project):
   first = _send(client, auth, peers, project)
   second = _send(client, auth, peers, project)
@@ -187,7 +255,7 @@ def test_cancelling_an_invitation_cancels_every_one_that_person_has(client, auth
 def test_leaving_ends_the_membership_on_the_owners_mobius(client, auth, db, peers, project):
   invite_id = _join(client, auth, peers, project)
   token = _token(db, invite_id)
-  assert client.delete(f"/api/project-invites/{invite_id}", headers=auth).status_code == 204
+  assert _leave(client, auth, invite_id).status_code == 204
   assert _received(client, auth) == []
   assert _people(client, auth, project) == ([], [])
   assert _opens(client, project, token) == 401
@@ -203,7 +271,7 @@ def test_a_place_that_is_gone_closes_its_tabs_on_every_open_screen(client, auth,
   assert closed() == []
   second = _join(client, auth, peers, project)  # the older place gives way
   assert closed() == [f"remote-{first}"]
-  assert client.delete(f"/api/project-invites/{second}", headers=auth).status_code == 204
+  assert _leave(client, auth, second).status_code == 204
   assert closed() == [f"remote-{first}", f"remote-{second}"]
   assert "project_invites_changed" in {e["type"] for e in seen}
 
@@ -211,7 +279,7 @@ def test_a_place_that_is_gone_closes_its_tabs_on_every_open_screen(client, auth,
 def test_leaving_while_the_owners_mobius_is_away_is_told_later(client, auth, db, peers, project):
   invite_id = _join(client, auth, peers, project)
   peers["offline"] = ("/leave",)
-  assert client.delete(f"/api/project-invites/{invite_id}", headers=auth).status_code == 204
+  assert _leave(client, auth, invite_id).status_code == 204
   # Gone here at once, and nothing reaches it any more.
   assert _received(client, auth) == []
   assert client.get(f"/api/remote-projects/{invite_id}", headers=auth).status_code == 404
@@ -226,10 +294,85 @@ def test_leaving_while_the_owners_mobius_is_away_is_told_later(client, auth, db,
   assert db.query(models.ReceivedProjectInvite).count() == 0
 
 
+def test_leaving_answers_before_the_owners_mobius_does(client, auth, db, peers, project, monkeypatch):
+  invite_id = _join(client, auth, peers, project)
+  seen = []
+  monkeypatch.setattr("app.broadcast.get_system_broadcast", lambda: type("Screens", (), {"publish": lambda _self, event: seen.append(event["type"])})())
+  real = remote_project_access.federation_request
+
+  async def leave():
+    answers = asyncio.Event()
+
+    async def slow(method, url, **kwargs):
+      await answers.wait()
+      return await real(method, url, **kwargs)
+
+    monkeypatch.setattr(remote_project_access, "federation_request", slow)
+    left = await asyncio.wait_for(invites.remove_received_invite(invite_id, None), 2)
+    assert left.status_code == 204 and {"project_deleted", "project_invites_changed"} <= set(seen)
+    assert _received(client, auth) == [] and _people(client, auth, project) == (["@bob"], [])  # not told yet
+    answers.set()
+    await asyncio.gather(*remote_project_access._telling)
+
+  asyncio.run(leave())
+  assert _people(client, auth, project) == ([], [])
+
+
+def test_a_late_leave_keeps_an_invitation_sent_since(client, auth, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  peers["offline"] = ("/leave",)
+  _leave(client, auth, invite_id)
+  peers["offline"] = ()
+  _send(client, auth, peers, project)
+  _tell_again()
+  assert _people(client, auth, project) == ([], ["@bob"])
+  back = _accept(client, auth, peers)
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert client.get(f"/api/remote-projects/{back}", headers=auth).status_code == 200
+
+
+def test_leaving_keeps_an_invitation_not_answered_yet(client, auth, peers, project):
+  first = _join(client, auth, peers, project)
+  _send(client, auth, peers, project)
+  assert _leave(client, auth, first).status_code == 204
+  _accept(client, auth, peers)
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_a_leave_already_on_its_way_cannot_end_the_place_they_came_back_to(client, auth, db, peers, project):
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  peers["offline"] = ("/leave",)
+  _leave(client, auth, first)
+  on_its_way = remote_project_access._still_leaving()
+  peers["offline"] = ()
+  back = _join(client, auth, peers, project)
+  for due in on_its_way:
+    asyncio.run(remote_project_access._tell_left(due))
+  assert _chats(client, auth, back) == [chat]
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_leaving_never_ends_another_persons_place_under_the_same_handle(client, auth, db, peers, project):
+  """Two people who had @bob in turn, each in the project since before one place ended the other."""
+  invite_id = _join(client, auth, peers, project)
+  mine = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  for name, url in (("other", "https://other.example/relay"), ("mine-too", mine.relay_url)):
+    db.add(models.ProjectMember(
+      id=name, project_id=project, display_name="@bob", role="maintainer", token_epoch=0, handle="bob", relay_url=url,
+      joined_at=now_naive_utc(),
+    ))
+  db.commit()
+  _leave(client, auth, invite_id)
+  db.expire_all()
+  live = [row.id for row in db.query(models.ProjectMember).filter_by(project_id=project, revoked_at=None)]
+  assert live == ["other"]
+
+
 def test_coming_back_forgets_a_leave_not_yet_told(client, auth, db, peers, project):
   invite_id = _join(client, auth, peers, project)
   peers["offline"] = ("/leave",)
-  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  _leave(client, auth, invite_id)
   peers["offline"] = ()
   _send(client, auth, peers, project)
   back = _accept(client, auth, peers)
@@ -241,7 +384,7 @@ def test_coming_back_forgets_a_leave_not_yet_told(client, auth, db, peers, proje
 def test_a_leave_whose_pass_ran_out_is_forgotten(client, auth, db, peers, project):
   invite_id = _join(client, auth, peers, project)
   peers["offline"] = ("/leave",)
-  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  _leave(client, auth, invite_id)
   db.expire_all()
   db.get(models.ReceivedProjectInvite, invite_id).access_expires_at = now_naive_utc() - timedelta(minutes=1)
   db.commit()
@@ -324,5 +467,5 @@ def test_the_project_list_says_which_projects_are_shared(client, auth, peers, pr
   invite_id = _accept(client, auth, peers)
   assert shared() == {"Garden": True, "Alone": False}
   assert client.get(f"/api/projects/{project}", headers=auth).json()["shared"] is True
-  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  _leave(client, auth, invite_id)
   assert shared() == {"Garden": False, "Alone": False}
