@@ -180,7 +180,7 @@ the instance's own files, its database when a scan left more than a budget of it
 cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
-the platform's own warnings, such as slow database checkouts. The container's
+the platform's own warnings, such as slow requests. The container's
 raw stdout is not stored anywhere an agent can read.
 
 `sleep-status` answers "could this instance have slept right now, and what falls

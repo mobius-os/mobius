@@ -59,7 +59,9 @@ import math
 import sqlite3
 import json
 import secrets
+import threading
 import time
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
@@ -84,6 +86,7 @@ from app.deps import (
   require_nondelegated_owner_or_app_control,
 )
 from app.net_utils import rate_limit_client
+from app.settled import run_settled
 from app.storage_io import atomic_write
 
 log = logging.getLogger(__name__)
@@ -156,6 +159,22 @@ def _load_host(host_id: str) -> dict | None:
 def _save_host(host: dict) -> None:
   p = _host_path(host["id"])
   atomic_write(p, json.dumps(host, indent=2), mode=0o600)
+
+
+# Held from a record's read to its write, so a save made off the event loop and
+# one made on it cannot undo each other.
+_host_record_lock = threading.Lock()
+
+
+def _update_host(host_id: str, change: Callable[[dict], None]) -> dict | None:
+  """Apply ``change`` to one saved host; None when it is no longer paired here."""
+  with _host_record_lock:
+    host = _load_host(host_id)
+    if host is None:
+      return None
+    change(host)
+    _save_host(host)
+    return host
 
 
 def _list_hosts() -> list[dict]:
@@ -443,13 +462,8 @@ def _find_command(host_id: str, request_id: str) -> _ActiveCommand | None:
 
 
 def _persist_commands(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is None:
-    return
-  host["active_commands"] = [
-    command.record() for command in _host_commands(host_id).values()
-  ]
-  _save_host(host)
+  records = [command.record() for command in _host_commands(host_id).values()]
+  _update_host(host_id, lambda host: host.update(active_commands=records))
 
 
 def _mark_command_started(host_id: str, request_id: str) -> bool:
@@ -606,10 +620,7 @@ def _runs_in_parallel(host: dict | None) -> bool:
 
 
 def _touch(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is not None:
-    host["last_seen"] = _now()
-    _save_host(host)
+  _update_host(host_id, lambda host: host.update(last_seen=_now()))
 
 
 # --------------------------------------------------------------------------- #
@@ -933,7 +944,8 @@ def _forget_host(host_id: str) -> None:
       "exit_code": 125,
       "outcome": "lost",
     }))
-  _host_path(host_id).unlink(missing_ok=True)
+  with _host_record_lock:
+    _host_path(host_id).unlink(missing_ok=True)
   connect_output.delete_host(host_id)
 
 
@@ -1060,14 +1072,16 @@ async def rename_host(
   _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
 ) -> dict:
   """Rename a paired machine without requiring it to be online."""
-  host = _load_host(host_id)
-  if host is None:
+  if _load_host(host_id) is None:
     raise HTTPException(status_code=404, detail="No such host.")
   name = body.name.strip()
   if not name:
     raise HTTPException(status_code=400, detail="A machine name can’t be empty.")
-  host["name"] = name
-  _save_host(host)
+  host = await run_settled(
+    _update_host, host_id, lambda saved: saved.update(name=name),
+  )
+  if host is None:
+    raise HTTPException(status_code=404, detail="No such host.")
   return _public_host(host)
 
 
@@ -1502,21 +1516,27 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
   # Persist transport compatibility and implementation release independently.
   # A protocol-compatible legacy runner may stay connected while Connect still
   # offers the owner the current implementation.
-  host["runner_protocol"] = protocol_version or None
-  host["runner_release"] = runner_release
-  host["runner_capabilities"] = sorted(
-    set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
-  )
-  # A runner supervised by another Möbius is updated by that Möbius when it
-  # relaunches the runner, never by the service install command.
-  host["runner_managed"] = (
-    "mobius" if request.query_params.get("managed") == "mobius" else None
-  )
+  runner = {
+    "runner_protocol": protocol_version or None,
+    "runner_release": runner_release,
+    "runner_capabilities": sorted(
+      set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
+    ),
+    # A runner supervised by another Möbius is updated by that Möbius when it
+    # relaunches the runner, never by the service install command.
+    "runner_managed": (
+      "mobius" if request.query_params.get("managed") == "mobius" else None
+    ),
+    "last_seen": _now(),
+  }
   plat = request.query_params.get("platform")
   if plat:
-    host["platform"] = plat[:80]
-  host["last_seen"] = _now()
-  _save_host(host)
+    runner["platform"] = plat[:80]
+  if await run_settled(_update_host, host_id, lambda saved: saved.update(runner)) is None:
+    raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+  if incompatible and host_id in _channels:
+    # A current runner connected while this one's details were being saved.
+    raise _unsupported_runner()
   if incompatible:
     # No current runner is connected, so this runner replaced the one that ran
     # any active command, and it cannot report or stop them. Finish them now
@@ -1569,7 +1589,8 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
       if _channels.get(host_id) is ch:
         del _channels[host_id]
       ch.close()
-      _touch(host_id)
+      # Not awaited: this also runs while the response is being cancelled.
+      loop.run_in_executor(None, _touch, host_id)
 
   return StreamingResponse(
     gen(),
@@ -1604,7 +1625,7 @@ async def result(body: ResultBody, request: Request) -> dict:
     _runner_result(host["id"], body)
   except (OSError, sqlite3.Error) as exc:
     raise HTTPException(status_code=503, detail="Connect result could not be saved.") from exc
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 
@@ -1615,7 +1636,7 @@ async def command_state(body: CommandStateBody, request: Request) -> dict:
     raise HTTPException(status_code=400, detail="Unknown command state.")
   if not _mark_command_started(host["id"], body.request_id):
     raise HTTPException(status_code=409, detail="That command is no longer active.")
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 

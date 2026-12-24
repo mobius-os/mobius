@@ -23,6 +23,7 @@ from sqlalchemy.pool import NullPool
 
 from app import sqlite_policy, stall_recorder
 from app.config import get_settings
+from app.memory_observability import cgroup_pressure_avg10
 
 
 _log = logging.getLogger(__name__)
@@ -82,6 +83,25 @@ class IntegerOutOfRange(ValueError):
   """A bound integer (usually an id from a URL) exceeds the database range."""
 
 
+def _container_waits() -> str:
+  """What held this container up in the last ten seconds, for the log line.
+
+  Processor counts only time when nothing here could run, as when the CPU
+  quota is spent: busy background work always has some task waiting its turn,
+  which slows no request.
+  """
+  waits = [
+    f"{name} {pressure:.0f}%"
+    for name, resource, share in (
+      ("no processor time", "cpu", "full"),
+      ("waiting for disk", "io", "some"),
+      ("waiting for memory", "memory", "some"),
+    )
+    if (pressure := cgroup_pressure_avg10(resource, share)) is not None
+  ]
+  return f"; container in the last 10s: {', '.join(waits)}" if waits else ""
+
+
 def _make_engine():
   """Creates the SQLAlchemy engine, ensuring the DB directory exists."""
   _assert_test_database_isolated()
@@ -113,6 +133,7 @@ def _make_engine():
   def _track_checkout(_dbapi_conn, connection_record, _connection_proxy):
     label = _request_label.get()
     connection_record.info["mobius_checkout"] = (time.monotonic(), label)
+    connection_record.info["mobius_statement_seconds"] = 0.0
     with _pool_metrics_lock:
       _pool_metrics["checked_out"] += 1
       _pool_metrics["checkouts"] += 1
@@ -139,12 +160,30 @@ def _make_engine():
           "duration_ms": elapsed_ms,
         }
     if is_long:
+      # The hold is the request's own duration, whatever slowed it: statement
+      # time and the container's waits say whether the database was at fault.
       _log.warning(
-        "Database connection checked out for %dms by %s",
-        elapsed_ms,
+        "Slow request: %s held a database connection for %dms; "
+        "its queries ran for %dms%s",
         label,
+        elapsed_ms,
+        round(connection_record.info.get("mobius_statement_seconds", 0.0) * 1000),
+        _container_waits(),
       )
       stall_recorder.note_db_hold(label, elapsed_ms)
+
+  @event.listens_for(eng, "before_cursor_execute")
+  def _start_statement(conn, *_statement):
+    conn.info["mobius_statement_started"] = time.monotonic()
+
+  @event.listens_for(eng, "after_cursor_execute")
+  def _end_statement(conn, *_statement):
+    started = conn.info.pop("mobius_statement_started", None)
+    if started is not None:
+      conn.info["mobius_statement_seconds"] = (
+        conn.info.get("mobius_statement_seconds", 0.0) + time.monotonic() - started
+      )
+
   @event.listens_for(eng, "handle_error")
   def _reject_out_of_range_integer(context):
     # sqlite3 refuses to bind an int outside 64 bits with a bare OverflowError
