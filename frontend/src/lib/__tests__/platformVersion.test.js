@@ -32,7 +32,7 @@ test('a waiting channel says why it offers nothing', () => {
   assert.equal(channelWaitNote(main), '')
   assert.equal(channelWaitNote({ ...stable, waiting: 'installed_not_in_release' }),
     'This Möbius is newer than Stable v0.0.2. It stays as it is and updates when a Stable release includes it.')
-  assert.match(channelWaitNote({ ...stable, stable_release: null, waiting: 'no_finished_release' }), /No Stable release is known yet/)
+  assert.match(channelWaitNote({ ...stable, stable_release: null, waiting: 'no_finished_release' }), /Check for updates to find the newest Stable release/)
   assert.match(channelWaitNote({ ...stable, waiting: 'release_image_unknown' }), /could not be verified/)
   assert.match(channelWaitNote({ ...main, channel: null, waiting: 'channel_record_unreadable' }), /Choose Latest or Stable again/)
 })

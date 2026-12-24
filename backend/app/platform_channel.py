@@ -7,8 +7,9 @@ its release file, after the image for that commit passed its launcher proof.
 
 This module owns the saved choice and the read of that release file.
 ``platform_update`` decides which release the choice means for this clone
-(``_followed_release``) and is the only writer of the choice
+(``_followed_release``) and writes the owner's choice
 (``set_release_channel``): choosing a channel records it and nothing else.
+A new self-hosted install starts on Stable (``start_new_install``).
 
 The image's boot transaction reads the choice too, so this is one of its
 baked modules (``platform_activation.IMAGE_PLATFORM_BOOT_MODULES``): keep its
@@ -26,6 +27,7 @@ from typing import NamedTuple
 import urllib.error
 import urllib.request
 
+from app import platform_activation
 from app.app_git import PLATFORM_RELEASE_REPO
 
 log = logging.getLogger("mobius.platform.channel")
@@ -97,6 +99,19 @@ def write_channel(channel: str, path: Path | None = None) -> None:
   if channel not in CHANNELS:
     raise ValueError(f"unknown release channel: {channel!r}")
   atomic_write(path or STATE_PATH, json.dumps({"channel": channel}, indent=2), mode=0o600)
+
+
+def start_new_install() -> None:
+  """A new self-hosted install follows Stable. Called once its first owner
+  exists. A choice already saved is kept, and Railway has no Stable to follow
+  yet. A failed write leaves the install on Main rather than failing the
+  owner's creation."""
+  if STATE_PATH.exists() or platform_activation.deployment_kind() == "railway":
+    return
+  try:
+    write_channel(STABLE)
+  except OSError as exc:
+    log.warning("Could not start the new install on Stable: %s", exc)
 
 
 # ── the newest finished release ───────────────────────────────────────────
