@@ -20,6 +20,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import Drawer from '../Drawer/Drawer.jsx'
+import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
 import {
   copyChatSettings as copyNewChatSettings,
@@ -46,6 +47,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -65,6 +67,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -2689,6 +2692,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3764,6 +3769,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+    } else if (ev.type === 'platform_auto_update_changed') {
+      // Keeps the Settings dot and an open Automatic updates row current.
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -5277,6 +5285,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             className={`shell__rail-action shell__rail-action--bottom${activeView === 'settings' ? ' shell__rail-action--active' : ''}`}
             aria-label="Settings shortcut"
             title="Settings"
+            aria-describedby={updateNeedsOwner ? 'rail-update-waiting' : undefined}
             aria-current={activeView === 'settings' ? 'page' : undefined}
             onClick={() => {
               setSettingsFocusTarget(null)
@@ -5284,6 +5293,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }}
           >
             <SettingsNavIcon aria-hidden="true" />
+            {updateNeedsOwner && <UpdateWaitingDot id="rail-update-waiting" />}
           </button>
         </nav>
         <div className="shell__bar-actions">
@@ -5372,6 +5382,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />

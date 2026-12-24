@@ -26,6 +26,7 @@ import AppIcon from '../AppIcon.jsx'
 import ListRow from '../ui/ListRow.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
+import UpdateWaitingDot from './UpdateWaitingDot.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
@@ -184,6 +185,10 @@ export default function Drawer({
   // Truthy when local provider credentials are missing or their status could
   // not be checked. Drives a small warning dot on Settings.
   settingsWarning,
+  // Truthy when the last automatic update left the owner a step to take.
+  // Drives an amber dot on Settings, in the chats' status column. The row
+  // shows one dot: this one outranks the provider dot.
+  updateNeedsOwner,
   // Shared flag raised while a row is being dragged into the workspace. The
   // swipe-to-close handlers stand down for that same pointer stream.
   dragActiveRef,
@@ -1338,6 +1343,7 @@ export default function Drawer({
             <button
               className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
+              aria-describedby={updateNeedsOwner ? 'drawer-update-waiting' : undefined}
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
                 resetAppsSurfaceUi({ restoreFocus: false })
@@ -1352,12 +1358,17 @@ export default function Drawer({
                   longer valid. No banner, no modal: just a quiet dot
                   that says "look here." Settings already owns the
                   reconnect UI. */}
-              {settingsWarning && (
+              {settingsWarning && !updateNeedsOwner && (
                 <span
                   className="drawer__settings-warning-dot"
                   aria-label="A provider needs attention"
                   title="A provider needs attention"
                 />
+              )}
+              {updateNeedsOwner && (
+                <span className="drawer__status-slot">
+                  <UpdateWaitingDot id="drawer-update-waiting" />
+                </span>
               )}
             </button>
           </div>
