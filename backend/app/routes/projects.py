@@ -19,6 +19,7 @@ import time
 import unicodedata
 import subprocess
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -3463,6 +3464,34 @@ def get_project_git_status(
   return status
 
 
+def _member_edits(db: Session, project: models.Project) -> list[project_git.MemberEdit]:
+  """What members, and the agents in their own chats, changed (the change log),
+  wherever their files were moved since."""
+  members = {f"member:{id}": str(name) for id, name in db.query(
+    models.ProjectMember.id, models.ProjectMember.display_name,
+  ).filter(models.ProjectMember.project_id == project.id)}
+  if not members:
+    return []
+  edits: list[project_git.MemberEdit] = []
+  moves: deque[tuple[str, str]] = deque()  # those made after the change at hand, in order
+  for change in db.query(models.ProjectChange).filter(
+    models.ProjectChange.project_id == project.id, models.ProjectChange.path.isnot(None),
+    # An empty folder is nothing a commit holds; what others put in it is theirs.
+    models.ProjectChange.kind != "folder_created",
+  ).order_by(models.ProjectChange.id.desc()):
+    path = change.path
+    if change.kind != "path_deleted":
+      for old, new in moves:
+        if path == old or path.startswith(f"{old}/"):
+          path = new + path[len(old):]
+    if change.kind == "path_moved" and change.prior_path:
+      moves.appendleft((change.prior_path, change.path))
+    paths = tuple(name for name in (path, change.prior_path) if name)
+    edits.extend(project_git.MemberEdit(members[key], paths, change.created_at)
+                 for key in {change.actor_key, *(change.author_keys or ())} & members.keys())
+  return edits
+
+
 @router.post(
   "/{project_id}/git/init", dependencies=[Depends(reject_cross_site)],
 )
@@ -3475,7 +3504,7 @@ async def initialize_project_git(
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
-        project_git.initialize_project, _project_root(project),
+        project_git.initialize_project, _project_root(project), _member_edits(db, project),
       )
 
 
@@ -3493,6 +3522,7 @@ async def commit_project_git(
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
+        _member_edits(db, project),
       )
 
 
@@ -3626,7 +3656,9 @@ async def connect_project_git_remote(
   def connect() -> dict:
     # The owner's choice, kept outside the project's folder: a confined
     # project's fetch and push reach only this repository.
-    project.github_repository = project_git.connect_github_remote(root, body.repository)
+    project.github_repository = project_git.connect_github_remote(
+      root, body.repository, _member_edits(db, project),
+    )
     db.commit()
     return project_git.project_remote_status(root)
 
