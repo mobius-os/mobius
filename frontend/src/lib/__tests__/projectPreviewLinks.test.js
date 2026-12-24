@@ -34,8 +34,15 @@ async function openPreview(html = SITE, entryPath = 'index.html') {
   }, { html: safeProjectHtmlDocument(html, 'personal', entryPath), sandbox: projectPreviewSandbox() })
   const frame = page.frameLocator('iframe')
   await frame.getByRole('link').first().waitFor()
-  loads.length = 0
   const inside = () => page.frames()[1]
+  // Chrome runs the page before the frame has a size or gets the mouse. Until
+  // then nothing scrolls, and a click lands on the page around the frame.
+  await inside().evaluate(() => addEventListener('mousemove', () => { window.mouseArrived = true }, { once: true }))
+  for (let moves = 0; !await inside().evaluate(() => window.mouseArrived); moves++) {
+    assert.ok(moves < 500, 'the preview frame never got the mouse')
+    await page.mouse.move(100 + moves % 2, 100)
+  }
+  loads.length = 0
   return { page, frame, loads, inside }
 }
 
@@ -127,12 +134,13 @@ test('a page that stops a click in one listener can still cancel it in the next'
 for (const [how, script] of [
   ['with cancelBubble', "document.links[0].onclick = event => { event.cancelBubble = true }"],
   ['on the window', "addEventListener('click', event => event.stopPropagation(), true)"],
-  ['when a script clicks the link', "document.links[0].onclick = event => event.stopPropagation(); setTimeout(() => document.links[0].click())"],
+  ['when a script clicks the link', "document.links[0].onclick = event => event.stopPropagation()"],
 ]) {
   test(`a click stopped ${how} still stays in the preview`, { skip }, async () => {
     const { page, frame, loads, inside } = await openPreview(`<a href="#menu">In a menu</a>
       <div style="height:3000px"></div><h2 id="menu">Menu</h2><script>${script}</script>`)
-    if (!how.includes('script')) await frame.getByText('In a menu').click()
+    const link = frame.getByText('In a menu')
+    await (how.includes('script') ? link.evaluate(node => node.click()) : link.click())
     await inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
     assert.deepEqual(loads, [])
     await page.close()
