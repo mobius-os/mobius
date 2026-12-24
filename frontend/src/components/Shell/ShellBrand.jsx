@@ -84,7 +84,9 @@ const ShellBrand = memo(function ShellBrand({
         // gesture is supplementary and its state is announced below.
         aria-label="Toggle navigation"
         title={compactMenu ? 'Navigation menu' : undefined}
-        aria-description="Hold or press Shift+Enter for builder mode"
+        // The Staging badge's label is not part of the button's name, so the
+        // launcher side leads the description (a dot alone in the rail).
+        aria-description={`${onStaging ? 'Staging launcher. ' : ''}Hold or press Shift+Enter for builder mode`}
         aria-controls="navigation-drawer"
         aria-expanded={navigationOpen}
         onPointerDown={(e) => {

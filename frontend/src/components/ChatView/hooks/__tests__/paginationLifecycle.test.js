@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from './react-hook-shim.mjs'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
+  historyFollowupDirection,
   olderPageIsCurrent,
 } from '../../usePaginationLifecycle.js'
 
@@ -17,7 +18,7 @@ test('send or Q&A cancellation retires the active page, both frame lanes, and qu
   try {
     const page = { frame: 12, cancelled: false }
     const refs = {
-      pageRef: ref(page), loadingOlderRef: ref(true),
+      pageRef: ref(page), loadingRef: ref(true),
       followupRafRef: ref(13), retryRef: ref({ timer, attempts: 2 }),
     }
     const lifecycleRef = ref(4)
@@ -26,7 +27,7 @@ test('send or Q&A cancellation retires the active page, both frame lanes, and qu
     cancelOlderPageWork(refs)
     assert.deepEqual(cancelled, [12, 13])
     assert.equal(refs.pageRef.current, null)
-    assert.equal(refs.loadingOlderRef.current, false)
+    assert.equal(refs.loadingRef.current, false)
     assert.equal(refs.followupRafRef.current, 0)
     assert.equal(refs.retryRef.current.timer, 0)
     assert.equal(olderPageIsCurrent({ page, pageRef: refs.pageRef,
@@ -45,7 +46,7 @@ test('a chat switch layout cleanup fences queued older-page paint before the nex
   const props = {
     chatId: 'a', hidden: false, loadNonce: 0, provisionalNewChat: false,
     searchAnchorKey: null, searchRevealId: null,
-    loadingOlderRef: ref(true), pageRef: ref(null),
+    loadingRef: ref(true), pageRef: ref(null),
     followupRafRef: ref(0), retryRef: ref({ timer: 0, attempts: 2 }),
   }
   try {
@@ -59,12 +60,27 @@ test('a chat switch layout cleanup fences queued older-page paint before the nex
     assert.deepEqual(cancelled, [22, 23])
     assert.equal(page.cancelled, true)
     assert.equal(props.pageRef.current, null)
-    assert.equal(props.loadingOlderRef.current, false)
+    assert.equal(props.loadingRef.current, false)
     assert.equal(props.retryRef.current.attempts, 0)
     assert.equal(olderPageIsCurrent({ page, pageRef: props.pageRef,
       lifecycle, lifecycleRef: h.result.current, chatStale: false }), false)
     h.unmount()
   } finally {
     globalThis.cancelAnimationFrame = prior
+  }
+})
+
+test('a released page services the edge the reader moved to, finished or failed', () => {
+  for (const [released, other] of [['older', 'newer'], ['newer', 'older']]) {
+    const due = (own, opposite) => ({ [`${released}Due`]: own, [`${other}Due`]: opposite })
+    // A finished page continues its own direction first.
+    assert.equal(historyFollowupDirection({ released, ...due(true, true) }), released)
+    assert.equal(historyFollowupDirection({ released, ...due(false, true) }), other)
+    assert.equal(historyFollowupDirection({ released, ...due(false, false) }), null)
+    // A failed page leaves its own edge to its quiet retry and backoff, but
+    // the opposite edge the reader reached meanwhile loads now.
+    assert.equal(historyFollowupDirection({ released, failed: true, ...due(false, true) }), other)
+    assert.equal(historyFollowupDirection({ released, failed: true, ...due(true, true) }), other)
+    assert.equal(historyFollowupDirection({ released, failed: true, ...due(true, false) }), null)
   }
 })

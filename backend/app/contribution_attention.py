@@ -21,16 +21,20 @@ def _goes(item: object, flags: frozenset[str], untyped: bool) -> bool:
 
 def clear_flags(
   record: dict, flags: Collection[str], *, untyped: bool = False, shown_only: bool = False,
+  key: str | None = None,
 ) -> bool:
   """Clear the named flags from the record in place; report whether anything changed.
 
   `untyped` also clears an attention that names no type: the records written before
   attention was typed, whose only writer was an escalation. `shown_only` looks at the
-  attention on show alone, leaving the waiting ones and the parked outside note.
+  attention on show alone, leaving the waiting ones and the parked outside note. `key`
+  clears the attention on show only when it is that exact reason: a round answers the
+  reason it claimed, not another one that took the slot meanwhile.
   """
   names = frozenset(flags)
   changed = False
-  if _goes(record.get("attention"), names, untyped):
+  shown = record.get("attention")
+  if _goes(shown, names, untyped) and (key is None or shown.get("key") == key):
     record["attention"] = None
     record["needs_attention"] = False
     changed = True

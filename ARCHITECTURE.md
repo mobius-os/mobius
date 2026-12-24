@@ -230,7 +230,7 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `deps.py` | FastAPI auth dependencies: `get_current_owner` (owner-only), `get_current_owner_or_app` (owner + app token), `get_principal`, `require_app_permission`, and `reject_cross_site` (CSRF) |
 | `compiler.py` | `compile_jsx()` — calls the Rolldown adapter to compile a JSX string into an ES module |
 | `providers.py` | `BaseProvider` adapters (`ClaudeProvider`, `CodexProvider`) + the `PROVIDERS` registry; identity/auth/env shaping for the SDK runners (`build_env`), and `get_skill_path()`. |
-| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary |
+| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message cuts Claude's thinking or writing but never a running tool (`_ResponseProgress`) |
 | `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer) |
 | `codex_appserver.py` | Small helper module: `codex_sdk_runner.py` imports its one surviving function, `_extract_bash_command`, which pulls the bash command string out of a shell tool item. The SDK runner does its own event/tool classification locally. |
 | `chat.py` | `run_chat()` background task: spawns the turn, publishes events, routes persistence through the actor |
@@ -465,21 +465,21 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) is denser than phones: every
-length reads at 0.9 of its phone size. That density is generated at build time,
-not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a desktop copy: the
-rule's declarations from the first scaled one onwards, in order (so a later
-refinement such as `border-top: 0` after `border:` still wins), with px scaled
-by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
-stay centred; hairlines never drop below 1px) and rem kept rem-relative through
-CSS `round()`, so the reader's browser font size still applies. Text and edges
-land on whole pixels and render as crisply as other desktop apps, where the old
-`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
-below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
-a landscape iPad matches the old zoom. rem custom properties scale unrounded
-(Tailwind multiplies `--spacing` before use, and `round()` would break them in
-older browsers).
+Desktop web (the `min-width: 1024px` shell) is denser than phones: CSS lengths
+read at 0.9 of their phone size, and px font sizes of 11px or more stop at
+11px. That density is generated at build time, not applied as a document zoom.
+`frontend/scripts/postcss-desktop-density.mjs` follows each CSS rule that sets
+px or rem lengths with a desktop copy: the rule's declarations from the first
+scaled one onwards, in order (so a later refinement such as `border-top: 0`
+after `border:` still wins), with px scaled by 0.9 and rounded to whole pixels
+(box sizes to even pixels so centred glyphs stay centred; hairlines never drop
+below 1px) and rem kept rem-relative through CSS `round()`, so the reader's
+browser font size still applies. Text and edges land on whole pixels and render
+as crisply as other desktop apps, where the old `zoom: 0.9` painted fractional
+sizes. Rules desktop never matches (max-width below 1024px) and keyframes are
+left alone; touch-only rules are scaled too, so a landscape iPad matches the
+old zoom. rem custom properties scale unrounded (Tailwind multiplies
+`--spacing` before use, and `round()` would break them in older browsers).
 
 The copies are gated on the `mobius-desktop-density` class on `<html>` through
 a zero-specificity `:where()`, and only the shell sets that class, so login,
@@ -528,6 +528,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `AssistantReply.jsx` | Owns one logical reply across hidden committed steers: selects live/saved source rows, retains their keyed anchors and activity, renders their blocks through `MsgContent.jsx`, and places one lazy References disclosure after the reply |
 | `QuestionCard.jsx` | AskUserQuestion UI (gates the turn) |
 | `QueuedMessages.jsx` | Tray of messages queued while a turn streams |
+| `SteerSending.jsx` | "Sending…" for a steered message until the agent's cut: a line under its transcript row, or a foot row while that line is out of view |
 | `CompactionCard.jsx` | Compaction summary affordance |
 | `Attachments.jsx` | File/image attachment previews |
 | `ConnectionStatus.jsx` | SSE reconnection indicator |
@@ -715,7 +716,7 @@ installing Möbius.
 
 ## Chat scroll + steer contract
 
-**Owner-authoritative contract — v1.26 (2026-09-12).** This section is the
+**Owner-authoritative contract — v1.30 (2026-12-22).** This section is the
 canonical source of truth for how a chat scrolls and steers. When implementation,
 comments, and this contract disagree, the implementation/comments are the bug:
 fix behavior to match this contract. If a real case is unspecified or the desired
@@ -733,7 +734,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   (`PIN_USER_MSG` or `ANCHOR_AT`, staying at a pinned prompt or frozen reading
   position). Auto-scroll engages only through (a) the gesture-gated reader path
   after the user manually reaches or explicitly swipes toward the physical bottom,
-  (b) a composer press or edit that begins at that physical bottom, or (c) the
+  (b) a composer press or edit that begins at that physical bottom **unless a
+  sent prompt is pinned with reply room remaining**, or (c) the
   live-send pin handoff when the streaming reply has consumed its exact reserved
   room, or (d) restoration of the exact pre-submit `FOLLOW_BOTTOM` once both
   an accepted same-turn question answer and its first renderable post-answer
@@ -778,14 +780,21 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   anchor deficit through viewport changes until visible response activity or
   newer reader intent releases it (R6). A queued send may retain the minimum
   active-viewport deficit needed to keep the reading position when its composer
-  clears. That deficit and the latest-user deficit combine by maximum, never
+  clears; a manual Resume pressed from a reader hold takes the same hold, so the
+  shorter notice that replaces its recovery card cannot clamp the text. That deficit and the latest-user deficit combine by maximum, never
   addition; queued submission inherits neither question follow intent nor the
   keyboard ceiling. Content growth consumes the room and newer reader intent
   replaces the hold. Neither submission's temporary authority survives restore.
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical
-  tail. Reserved reply spacer remains part of that distance: once the reader moves
+  tail. A send from an untouched pin measures that tail at its same-width
+  pre-keyboard height while the soft keyboard is up, whether it is direct,
+  queued, or steered (v1.30): the keyboard covering part of the reply is not
+  the reader leaving the tail. The original prompt must still be at the exact
+  pin target, without newer reader movement. Queueing from that pin keeps this
+  standing for the next send until the reader moves.
+  Reserved reply spacer remains part of that distance: once the reader moves
   upward through it—even while the latest user message remains visible—the chat is
   in hold and the next send must leave the viewport untouched. Subtracting spacer
   from the send decision creates a false second bottom and is forbidden. Physical
@@ -1074,9 +1083,11 @@ path means routing it through the same entries rather than inventing another rul
 |---|---|---|---|
 | First direct/queued/steered user row becomes visible | any | `PIN_USER_MSG` | New row to top |
 | Later send submitted at the physical autoscroll tail (mode may be one frame stale; a follower still where `FOLLOW_BOTTOM` last wrote counts before layout follows newly committed output) | any | `PIN_USER_MSG` | New row to top |
+| Later direct/queued/steered send with the soft keyboard up, from an untouched pin whose tail is within its pre-keyboard height | pin, or the hold a queued send took over it | `PIN_USER_MSG` | New row to top |
 | Later send submitted anywhere else | hold or stale follow | `ANCHOR_AT`/existing hold | None |
 | Reader reaches or explicitly swipes toward physical bottom | any | `FOLLOW_BOTTOM` | User-owned; follow the one physical tail, including remaining reservation |
-| Composer press or edit begins at physical bottom | any hold | `FOLLOW_BOTTOM` | No immediate write; the next owned layout follows the existing physical tail |
+| Composer press or edit while a sent prompt has reserved reply room | live or settled pin | same pin | Keep the prompt at the top even if the keyboard covers some of the reply; an explicit scroll to the tail still follows |
+| Composer press or edit begins at physical bottom | other hold | `FOLLOW_BOTTOM` | No immediate write; the next owned layout follows the existing physical tail |
 | Current assistant disclosure expands at the physical tail | `FOLLOW_BOTTOM` | same follow | Defer layout through the press, then follow the expanded live tail |
 | Any other disclosure expands | any | `ANCHOR_AT` | From follow, freeze the tapped header; from an existing hold, preserve its visible anchor. The R1 reservation stays formula-owned. Collapse keeps the existing mode |
 | Reader scrolls manually away from bottom | any | `ANCHOR_AT` | User-owned |
@@ -1162,7 +1173,9 @@ or a particular scroll mode.
   preserves that unrelated live stream.
 - **Steer = separate rows, one turn.** Steered queued messages render as separate
   transcript rows in send order (`insertMessageBatchByTs`), never one stranded
-  after the reply. The agent receives them joined by `\n\n` (clean paragraphs,
+  after the reply. Rows one cut commits together, including separate sends Claude
+  picked up at the same step, share a `provider_batch` and display as one message.
+  The agent receives them joined by `\n\n` (clean paragraphs,
   not a `\n` blob). The request binds to specific queued rows by their stable
   `cid` (`consume_pending_cids`; `_selected_force_steer_pending` selects by cid) —
   the earlier byte-for-byte content match existed only because no shared id
@@ -1282,14 +1295,27 @@ inherited recovery. Automatic results and parks cannot override held/settled wor
 
 An unfinished Goal retains responsibility until a truthful outcome, answerable
 saved card, or genuine automatic wake. The existing writer/continuation runner
-admits one bounded settlement pass after a clean unhanded ending; another such
-ending records a visible technical recovery failure, not a fabricated outcome.
-No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
-Settlement and Goal labels share `chat_handoffs.goal_handoffs`: typed records
-for that exact Goal's cards, Waits, self-resuming helpers, claim dependencies,
-and eligible parks. A viable pending claim follow or owed automatic outcome
-prevents settlement; a missing or failed source is manual recovery, not a
-healthy handoff. The Goal presentation names the source chat and condition
+admits a bounded settlement follow-up after a clean unhanded ending. Each
+follow-up records how many Goal tasks were complete when it began
+(`continuation_json.goal_follow_up`), and resource, restart and capacity
+retries carry that mark forward. Another follow-up is admitted only when the
+Goal has more completed tasks than that mark; owner input, a manual Resume or
+a new Wait, helper or dependency result starts without a mark. A follow-up that completes no task and ends unhanded
+records a visible technical recovery failure, not a fabricated outcome. There
+is no numeric cap: every further pass is bought by a completed task recorded
+in a new plan revision, the count is a high-water mark (reopening a task does
+not raise it, and plan edits never remove tasks), and Stop, holds, dismissal,
+owner cards and resource admission still win before this seam. No separate
+Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
+Settlement, claim-source checks and Goal labels read one answer,
+`GoalHandoffs.next_step_owner`, built from typed records for that exact Goal's
+cards, Waits, self-resuming helpers, claim dependencies and parks: running,
+owner input, queued work, a Wait, a helper, a dependency or an automatic park
+owns the next step; a manual park, or only a Wait result held for Resume, does
+not, and the owner sees Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
+follow-up, or the visible unfinished note. A viable pending claim follow or
+owed automatic outcome owns the next step; a missing or failed source is
+manual recovery, not a healthy handoff. The Goal presentation names the source chat and condition
 without implying a polling deadline;
 chat-wide handoff guards conflicting actions without borrowing another task's
 question. Retired revision-budget columns remain inert historical schema.

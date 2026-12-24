@@ -38,12 +38,10 @@ const partial = { id: 'assistant-a', role: 'assistant', ts: 1788800000200, conte
   { type: 'error', message: 'Interrupted work is ready to resume.', resumable: true },
 ] }
 
-// The owner-visible proof that Resume was acknowledged. Its title also names
-// when the work continued ("Resumed manually · 16:53"), so match the marker
-// title rather than an exact text node; an exact match would make every
-// "not yet resumed" count below pass vacuously.
+// The owner-visible proof that Resume was acknowledged. The line also names its
+// subject and when the work continued, so match the marker's title alone.
 const manualResumeMarker = surface => surface.locator('.chat__marker-title', {
-  hasText: /^Resumed manually(?: · .+)?$/,
+  hasText: /^Resumed manually$/,
 })
 
 function deferred() {

@@ -41,9 +41,3 @@ async function ownChoice(projectId) {
 export async function startGuestChat(projectId) {
   return jsonOrThrow(await api.projects.startGuestChat(projectId, await ownChoice(projectId)), 'New chat failed:')
 }
-
-// How a row of the list reads under its title.
-export function guestChatByline(chat) {
-  if (!chat.mine) return `${chat.author} · shared with the project`
-  return chat.shared ? 'You · shared with the project' : 'You · only you see it'
-}

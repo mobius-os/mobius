@@ -603,6 +603,7 @@ def _apply_local_manifest_runtime(
     tools=list(manifest.get("tools") or []),
     model_provider=manifest.get("model_provider"),
     agent_access=manifest.get("agent"),
+    setup=manifest.get("setup"),
   )
 
 

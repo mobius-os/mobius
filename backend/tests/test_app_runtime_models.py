@@ -1,8 +1,11 @@
 """An opted-in app adds and removes models of its accepted provider at runtime."""
 
 import asyncio
+import json
+import shutil
 import threading
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import update
@@ -737,6 +740,58 @@ def test_hidden_runtime_id_is_reserved_until_removed(client, auth, db, lab, hidd
   assert removed.status_code == 200
   assert client.put(url, headers=auth, json=body).status_code == 200
   assert providers.provider_of_model("ft-held") == f"app-{second.id}"
+
+
+def _choose(app, *ids):
+  """Save the owner's pick for ``app``, as its storage write leaves it."""
+  folder = Path(get_settings().data_dir) / "apps" / str(app.id)
+  folder.mkdir(parents=True, exist_ok=True)
+  (folder / "chosen.json").write_text(json.dumps({"models": [_row(i) for i in ids]}))
+  providers.sync_app_model_providers("", force=True)
+
+
+@pytest.fixture
+def picking_and_adding(lab):
+  """App ``picker`` offers its owner's chosen list; app ``adder`` adds rows."""
+  manifest = _manifest(slug="picker", default="picker-base", runtime_models=None)
+  manifest["model_provider"]["chosen_models"] = "chosen.json"
+  picker, adder = lab(manifest), lab(_manifest(slug="adder", default="adder-base"))
+  yield picker, adder
+  shutil.rmtree(Path(get_settings().data_dir) / "apps" / str(picker.id), ignore_errors=True)
+
+
+def test_a_pick_never_takes_a_model_another_app_already_added(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  added = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("shared")]})
+  assert added.status_code == 200, added.text
+
+  _choose(picker, "shared", "picked")
+  # The added row keeps serving the chats pinned to it; the pick is set aside.
+  assert providers.provider_of_model("shared") == f"app-{adder.id}"
+  adapter = providers.PROVIDERS[f"app-{adder.id}"]
+  assert adapter.resolve_selection("shared", "high") == ("shared", "high")
+  assert providers.known_model_ids(f"app-{picker.id}") == ["picker-base"]
+
+  # Once that app removes it, the same pick applies.
+  assert client.put(URL.format(adder.id), headers=auth, json={"models": []}).status_code == 200
+  assert providers.known_model_ids(f"app-{picker.id}") == ["shared", "picked"]
+
+
+def test_an_added_model_never_takes_one_an_owner_already_picked(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  _choose(picker, "shared", "picked")
+  refused = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("shared")]})
+  assert refused.status_code == 409, refused.text
+  assert providers.provider_of_model("shared") == f"app-{picker.id}"
+
+
+def test_a_pick_the_registry_set_aside_holds_none_of_its_ids(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  _choose(picker, providers.KNOWN_MODELS["codex"][0], "free")
+  assert providers.known_model_ids(f"app-{picker.id}") == ["picker-base"]
+  added = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("free")]})
+  assert added.status_code == 200, added.text
+  assert providers.provider_of_model("free") == f"app-{adder.id}"
 
 
 def test_inert_broker_does_not_reserve_ids_but_live_catalogue_does(client, auth, lab):

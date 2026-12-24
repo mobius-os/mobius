@@ -133,6 +133,54 @@ def test_data_domains_includes_large_operational_trees(tmp_path):
     assert domains[domain]["bytes"] >= payload.stat().st_blocks * 512
 
 
+def test_incomplete_du_totals_are_not_ranked(tmp_path, monkeypatch):
+  class IncompleteDu:
+    returncode = 1
+
+    def communicate(self, timeout):
+      return f"4096\t{tmp_path}\n", None
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", lambda *a, **kw: IncompleteDu())
+  sizes = capacity._du_domain_sizes({"logs": tmp_path})
+  assert sizes["logs"]["bytes"] == 4096
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+  assert sizes["logs"]["truncated"]
+
+
+def test_absent_domains_do_not_start_du_without_operands(tmp_path, monkeypatch):
+  def unexpected(*args, **kwargs):
+    pytest.fail("No roots to measure")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  sizes = capacity._du_domain_sizes({"logs": tmp_path / "absent"})
+  assert not sizes["logs"]["truncated"]
+  assert not sizes["logs"]["exists"]
+
+
+def test_unreadable_subtree_is_not_a_complete_empty_total(tmp_path, monkeypatch):
+  def fail(path):
+    raise OSError("read failed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "scandir", fail)
+    result = capacity._dir_size(tmp_path)
+  assert result["truncated"]
+
+
+def test_unreadable_database_is_not_a_missing_sidecar(tmp_path, monkeypatch):
+  db = tmp_path / "db"
+  real_stat = type(db).stat
+
+  def read(path, *args, **kwargs):
+    if path == db:
+      raise OSError("stat failed")
+    return real_stat(path, *args, **kwargs)
+
+  monkeypatch.setattr(type(db), "stat", read)
+  assert capacity._files_size([db])["truncated"]
+  assert not capacity._files_size([tmp_path / "db-wal"])["truncated"]
+
+
 def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   tmp_path, monkeypatch,
 ):
@@ -144,6 +192,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   class TimedOutDu:
     def __init__(self, *_args, **_kwargs):
       self.killed = False
+      self.returncode = None
 
     def communicate(self, timeout=None):
       if timeout is not None:
@@ -152,6 +201,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
 
     def kill(self):
       self.killed = True
+      self.returncode = -9
 
   monkeypatch.setattr(capacity.subprocess, "Popen", TimedOutDu)
 
@@ -161,6 +211,147 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   assert result["first"]["truncated"] is False
   assert result["second"]["truncated"] is True
   assert result["second"]["timed_out"] is True
+
+
+def test_du_failure_before_the_timeout_kill_is_not_a_complete_total(
+  tmp_path, monkeypatch,
+):
+  # The budget expired, but du had already exited on its own read error.
+  readable = tmp_path / "readable"
+  denied = tmp_path / "denied"
+  readable.mkdir()
+  denied.mkdir()
+
+  class FailedBeforeKill:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      self.returncode = 1
+      return f"8192\t{readable}\n4096\t{denied}\n", ""
+
+    def kill(self):
+      pass  # the child has already exited
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", FailedBeforeKill)
+  sizes = capacity._du_domain_sizes({"readable": readable, "denied": denied})
+  assert sizes["readable"]["truncated"] and sizes["denied"]["truncated"]
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_du_error_report_before_a_timeout_kill_is_not_complete(
+  tmp_path, monkeypatch,
+):
+  # du reported a read error, printed that root's subtotal, then was killed.
+  first = tmp_path / "first"
+  second = tmp_path / "second"
+  first.mkdir()
+  second.mkdir()
+
+  class ErrorThenKilled:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      return f"4096\t{first}\n", "du: cannot read directory: Permission denied\n"
+
+    def kill(self):
+      self.returncode = -9
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", ErrorThenKilled)
+  sizes = capacity._du_domain_sizes({"first": first, "second": second})
+  assert sizes["first"]["truncated"] is True
+
+
+def test_root_created_during_du_is_not_a_complete_zero(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  contributions = tmp_path / "contributions"
+  logs.mkdir()
+
+  class AppearsDuringScan:
+    returncode = 0
+
+    def __init__(self, argv, **_kwargs):
+      assert str(contributions) not in argv
+
+    def communicate(self, timeout=None):
+      contributions.mkdir()  # staged tree moved in while du ran
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", AppearsDuringScan)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": contributions})
+  assert sizes["logs"]["truncated"] is False
+  assert sizes["contributions"]["truncated"] is True
+  assert sizes["contributions"]["exists"] is True
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_root_still_absent_after_du_keeps_ranking(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  logs.mkdir()
+
+  class Du:
+    returncode = 0
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", Du)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": tmp_path / "gone"})
+  assert sizes["contributions"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert "largest use is logs" in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_regular_file_at_a_domain_root_is_measured_and_ranked(tmp_path):
+  (tmp_path / "work").write_bytes(b"w" * (2 * MIB))
+  (tmp_path / "logs").mkdir()
+  (tmp_path / "logs" / "payload").write_bytes(b"l" * MIB)
+  sizes = capacity._du_domain_sizes(
+    {"work": tmp_path / "work", "logs": tmp_path / "logs"},
+  )
+  assert sizes["work"]["exists"] is True
+  assert sizes["work"]["truncated"] is False
+  assert sizes["work"]["bytes"] >= 2 * MIB
+  assert "largest use is work" in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_dir_size_measures_a_regular_file_root(tmp_path):
+  root = tmp_path / "work"
+  root.write_bytes(b"w" * 4096)
+  assert capacity._dir_size(root) == {
+    "exists": True, "bytes": root.stat().st_blocks * 512, "entries": 1,
+    "truncated": False,
+  }
+
+
+def test_symlink_domain_root_stays_an_unfollowed_absent_zero(tmp_path, monkeypatch):
+  target = tmp_path / "target"
+  target.mkdir()
+  (target / "payload").write_bytes(b"x" * MIB)
+  link = tmp_path / "work"
+  link.symlink_to(target)
+
+  def unexpected(*args, **kwargs):
+    pytest.fail("A symlink root must not be passed to du")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  assert capacity._du_domain_sizes({"work": link})["work"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert capacity._dir_size(link)["bytes"] == 0
 
 
 # --- capacity.py: snapshot ---------------------------------------------------

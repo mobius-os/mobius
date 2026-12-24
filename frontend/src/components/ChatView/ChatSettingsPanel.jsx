@@ -1,8 +1,9 @@
 /**
  * ChatSettingsPanel — the per-chat model + effort picker inside the
- * composer's brain popover. Renders the model rows and effort slider, and owns
- * the confirmation and atomic handoff flow used for cross-provider switches
- * after a chat has assistant turns.
+ * composer's brain popover. The rows and effort stepper are the shared
+ * AgentModelList every agent picker uses; this panel owns what a pick means for
+ * a chat, including the confirmation and atomic handoff flow used for
+ * cross-provider switches after a chat has assistant turns.
  *
  * ╔══════════════════════════════════════════════════════════════════╗
  * ║                                                                  ║
@@ -66,14 +67,15 @@
  * ╚══════════════════════════════════════════════════════════════════╝
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { expectedInstallation } from './modelSelectionPolicy.js'
 import { apiFetch, chatPath } from '../../api/client.js'
+import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
-import { authQueries, modelQueries } from '../../hooks/queries.js'
-import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
-import EffortStepper from '../ui/EffortStepper.jsx'
-import { modelEfforts, modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
+import { modelQueries } from '../../hooks/queries.js'
+import AgentModelList, { agentModelChoices, useAgentModelCatalog } from '../ui/AgentModelList.jsx'
+import { catalogProviders } from '../../lib/modelCatalog.js'
+import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
 import {
   beginProviderSwitch,
   clearProviderSwitch,
@@ -90,49 +92,17 @@ import {
 import {
   PROVIDER_AVAILABILITY_PHASE,
   configuredProviderOrder,
-  mobiusOutOfCredit,
-  resolveProviderAvailability,
-  visibleProviderModels,
 } from '../../lib/providerAvailability.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
-import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
 import { formatResetTime } from './resetTime.js'
-import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
-import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
-import Spinner from '../ui/Spinner.jsx'
+import { providerInfoFor } from './providerRegistry.jsx'
+import { providerSetupLink } from './providerSetupLinks.js'
+import ModelHeading from './ModelHeading.jsx'
 import './ChatSettingsPanel.css'
 import {
   afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,
 } from './settingsSaveQueue.js'
-
-/** Resolves the displayed model list for `providerId` from the live
- *  registry + owner prefs.
- *
- *  Rules (matches the codex-review spec):
- *    - Preserve registry order among models with no owner recency. The
- *      flattened picker moves recently used models ahead of them.
- *    - Hide entries whose ID appears in `hiddenIds`, UNLESS that ID
- *      is the chat's currently-selected model (`selectedId`). The
- *      currently-selected model is always visible so the user can
- *      switch away from it.
- *    - Stale prefs are tolerated: an entry in `hiddenIds` that
- *      doesn't appear in the registry simply has no effect (we
- *      can't filter out something we can't see). No error.
- */
-function resolveDisplayedModels(
-  registryEntries, hiddenIds, selectedId,
-) {
-  if (!Array.isArray(registryEntries)) return []
-  if (!hiddenIds || hiddenIds.length === 0) return registryEntries
-  const hidden = new Set(hiddenIds)
-  return registryEntries.filter(
-    m => !hidden.has(m.id) || m.id === selectedId,
-  )
-}
-
-
-
 
 export default function ChatSettingsPanel({
   chatId,
@@ -146,6 +116,11 @@ export default function ChatSettingsPanel({
   autoResumeError = '',
   onAutoResumeChange,
   onChange,
+  // Set while a New Chat has no row to save to: takes each pick instead, and
+  // the shell saves the last one as part of creating the chat.
+  onNewChatChoice = null,
+  // Set while the chat is still loading: the panel shows, but takes no pick.
+  picksHeld = false,
   // Provider logo links (absent where the host cannot navigate, as in an
   // embedded chat): a built-in's Settings page, or an app provider's app.
   onOpenProviderSettings,
@@ -182,32 +157,14 @@ export default function ChatSettingsPanel({
   const error = providerSwitchState?.error || localError
     || (holdingFailedSave ? failedSave.error : '')
 
-  // Wait for registry, preferences, and provider availability before exposing
-  // rows. The registry deliberately contains fallback models for disconnected
-  // providers, so rendering it before status settles leaks unusable choices.
-  const registryQuery = modelQueries.registry.useQuery()
-  const prefsQuery = modelQueries.prefs.useQuery()
-  const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const registry = registryQuery.data
-  // Last-known preferences stay in use while the server cannot be read.
-  const { prefs } = modelQueries.prefs.view(prefsQuery)
-  const availability = resolveProviderAvailability(providerStatusQuery)
-  const availabilitySettled = (
-    availability.phase !== PROVIDER_AVAILABILITY_PHASE.LOADING
+  const catalog = useAgentModelCatalog()
+  const queryClient = useQueryClient()
+  // A saved pick is also the owner's default, which the next New Chat shows.
+  const refreshDefaultAgent = useCallback(
+    () => { void modelQueries.prefs.invalidate(queryClient) },
+    [queryClient],
   )
-  const dataReady = !!registry && !!prefs && availabilitySettled
-  const loadingModels = !dataReady && (
-    registryQuery.isLoading
-    || registryQuery.isFetching
-    || prefsQuery.isLoading
-    || prefsQuery.isFetching
-    || (!availabilitySettled && (
-      providerStatusQuery.isLoading || providerStatusQuery.isFetching
-    ))
-  )
-  const modelLoadError = !dataReady && (
-    registryQuery.isError || prefsQuery.isError
-  )
+  const { availability, statuses: providerStatuses } = catalog
 
   const [draftChoice, setDraftChoice] = useState({
     model: effective?.model || '', installation: effective?.model_installation,
@@ -303,6 +260,10 @@ export default function ChatSettingsPanel({
 
   const patchChat = useCallback((body) => {
     if (!chatId) return Promise.resolve()
+    if (onNewChatChoice) {
+      onNewChatChoice(body)
+      return Promise.resolve()
+    }
     setSaving(true)
     setLocalError('')
     const operation = queueSettingsSave(settingsSaveTailRef, async () => {
@@ -317,6 +278,7 @@ export default function ChatSettingsPanel({
         provider: data.provider,
         effective: data.effective,
       })
+      refreshDefaultAgent()
       return ''
     }, chatId, body)
     operation.then(outcome => {
@@ -326,7 +288,7 @@ export default function ChatSettingsPanel({
       setSaving(false)
     })
     return operation
-  }, [chatId, onChange, settingsSaveTailRef])
+  }, [chatId, onChange, onNewChatChoice, refreshDefaultAgent, settingsSaveTailRef])
 
   const switchProviderWithHandoff = useCallback(async (request, effort, effortByProvider) => {
     if (!chatId) return false
@@ -375,6 +337,7 @@ export default function ChatSettingsPanel({
           return false
         }
         completeProviderSwitch(chatId, request, data)
+        refreshDefaultAgent()
         return true
       }, { chatId, retryFailed: providerSwitchState?.status === 'error' })
     } catch {
@@ -385,7 +348,7 @@ export default function ChatSettingsPanel({
       )
       return false
     }
-  }, [chatId, providerSwitchState?.status, settingsSaveTailRef])
+  }, [chatId, providerSwitchState?.status, refreshDefaultAgent, settingsSaveTailRef])
 
   const handleEffortChange = useCallback((value) => {
     // Remember this effort under the active provider so a later
@@ -536,6 +499,7 @@ export default function ChatSettingsPanel({
 
   const isCodex = draftProvider === 'codex'
   const switchBusy = compacting
+  const picksDisabled = switchBusy || picksHeld
   const codexSwitchWarning = (
     isCodex && hasAssistantTurns
     && effective?.model && draftModel
@@ -545,11 +509,8 @@ export default function ChatSettingsPanel({
   // Closing the popover unmounts this panel. Revealing choices never edits preferences.
   const [revealedProvider, setRevealedProvider] = useState(null)
   const currentOnly = recoveryScope === 'current'
-  const hiddenIds = recoveryScope && revealedProvider === provider ? null : prefs?.hidden_ids
-  const providerOrder = useMemo(
-    () => currentOnly ? [provider] : providerOrderFor(registry),
-    [currentOnly, provider, registry],
-  )
+  const revealHidden = !!recoveryScope && revealedProvider === provider
+  const onlyProvider = currentOnly ? provider : null
   const selectedProvider = pendingSwitch?.provider ?? draftProvider
   const selectedModel = pendingSwitch?.model ?? draftModel
   const selectedInstallation = (pendingSwitch || draftChoice).installation
@@ -561,43 +522,40 @@ export default function ChatSettingsPanel({
   // from drawer visibility (`visible_in_owner_drawer`) and also enforces it.
   const appProviderLocked = chat?.provider_switch_locked === true
 
-  // Build the per-provider displayed-models list once per render. The backend
-  // registry owns both live discovery and its offline fallback; keeping a
-  // second frontend catalog would let the two drift.
-  const displayedByProvider = useMemo(() => {
-    const out = {}
-    for (const pid of providerOrder) {
-      const live = catalogProviders(registry)?.[pid]
-      const source = Array.isArray(live) ? live : []
-      const selectedHere = selectedCatalogModel(registry, pid, selectedProvider === pid
-        ? selectedModel
-        : (draftProvider === pid ? draftModel : null))
-      out[pid] = resolveDisplayedModels(source, hiddenIds, selectedHere)
-    }
-    return out
-  }, [registry, providerOrder, hiddenIds, selectedModel, selectedProvider, draftModel, draftProvider])
-
-  const orderedRows = useMemo(() => orderPickerModels(
-    providerOrder.flatMap(pid => visibleProviderModels(
-      pid, displayedByProvider[pid] || [],
-      availability.configuredProviders, draftProvider, draftModel,
-    ).map(model => ({ pid, model }))),
-    prefs?.recent_ids,
-  ), [providerOrder, displayedByProvider, availability.configuredProviders, draftProvider, draftModel, prefs?.recent_ids])
+  // App chats keep their original provider; after assistant turns, another
+  // provider's row prepares a handoff (confirmed under the row).
+  const providerRow = pid => (
+    appProviderLocked && pid !== (provider || 'claude')
+      ? { locked: true, title: 'App chats keep their original provider. Create a new app chat to use this provider.' }
+      : { title: hasAssistantTurns && pid !== draftProvider ? 'Switch this chat to this provider' : undefined }
+  )
+  // A row's logo opens that provider's setup where this host can navigate.
+  const providerSetup = (pid, label) => (
+    providerSetupLink(pid, label, { onOpenProviderSettings, onOpenProviderApp })
+  )
+  const pendingProviderLabel = providerInfoFor(pendingSwitch?.provider, providerStatuses).label
 
   const currentProviderConfigured = availability.configuredProviders.has(draftProvider)
   // A disconnected provider may retain a disabled row. Only count choices we can save.
-  const connected = configuredProviderOrder(providerOrder, availability.configuredProviders)
+  const { order: listedProviders, displayed: displayedByProvider } = agentModelChoices({
+    registry: catalog.registry,
+    prefs: catalog.prefs,
+    selection: { provider: selectedProvider, model: selectedModel },
+    active: { provider: draftProvider, model: draftModel },
+    onlyProvider,
+    revealHidden,
+  })
+  const connected = configuredProviderOrder(listedProviders, availability.configuredProviders)
   const hasVisibleChoice = connected.some(pid => displayedByProvider[pid].length > 0)
   const hasHiddenChoices = connected.some(pid =>
-    displayedByProvider[pid].length < (catalogProviders(registry)?.[pid]?.length ?? 0),
+    displayedByProvider[pid].length < (catalogProviders(catalog.registry)?.[pid]?.length ?? 0),
   )
-  const needsChoice = dataReady && (currentOnly || !selectedModel) && (!recoveryScope || hasVisibleChoice)
+  const needsChoice = catalog.dataReady && (currentOnly || !selectedModel) && (!recoveryScope || hasVisibleChoice)
   // A restored failed choice can be the only visible row. Keep alternatives reachable.
-  const showRecoveryHelp = dataReady && recoveryScope && (currentProviderConfigured || hasHiddenChoices) && (
+  const showRecoveryHelp = catalog.dataReady && recoveryScope && (currentProviderConfigured || hasHiddenChoices) && (
     !hasVisibleChoice || (holdingFailedSave && hasHiddenChoices)
   )
-  const currentProviderLabel = providerInfoFor(draftProvider, providerStatusQuery.data).label
+  const currentProviderLabel = providerInfoFor(draftProvider, providerStatuses).label
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
     || 'Usage'
@@ -618,191 +576,103 @@ export default function ChatSettingsPanel({
     : 'Context'
   return (
     <div className="csp">
-      <div className="csp__heading">
-        <div className="csp__label">Model</div>
-        <div
-          className="csp__usage-key"
-          aria-label="Brain fill shows provider allowance and context tokens consumed"
-        >
-          <span className="csp__usage-key-item csp__usage-key-item--provider">
-            <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
-            <span>
-              {allowanceUsageLabel}
-              {allowanceResetLabel && <> · resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></>}
-            </span>
+      <ModelHeading loadingProvider={providerUsage?.loading ? selectedProvider : null}>
+        <span className="csp__usage-key-item csp__usage-key-item--provider">
+          <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
+          <span>
+            {allowanceUsageLabel}
+            {allowanceResetLabel && (
+              <span className="csp__usage-key-reset">resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></span>
+            )}
           </span>
-          {weeklyUsageLabel && (
-            <span className="csp__usage-key-item">
-              <span className="csp__usage-key-line csp__usage-key-line--provider-reference" aria-hidden="true" />
-              <span>{weeklyUsageLabel}</span>
-            </span>
-          )}
-          {extraUsageLabel && (
-            <span className="csp__usage-key-item">
-              <span className="csp__usage-key-line csp__usage-key-line--extra" aria-hidden="true" />
-              <span>{extraUsageLabel}</span>
-            </span>
-          )}
+        </span>
+        {weeklyUsageLabel && (
           <span className="csp__usage-key-item">
-            <span className="csp__usage-key-line csp__usage-key-line--context" aria-hidden="true" />
-            <span>{contextUsageLabel}</span>
+            <span className="csp__usage-key-line csp__usage-key-line--provider-reference" aria-hidden="true" />
+            <span>{weeklyUsageLabel}</span>
           </span>
-        </div>
-      </div>
-      {!dataReady && (
-        <>
-          {modelLoadError ? (
-            <div className="csp__availability-warning" role="alert">
-              <span>Could not load models.</span>
+        )}
+        {extraUsageLabel && (
+          <span className="csp__usage-key-item">
+            <span className="csp__usage-key-line csp__usage-key-line--extra" aria-hidden="true" />
+            <span>{extraUsageLabel}</span>
+          </span>
+        )}
+        <span className="csp__usage-key-item">
+          <span className="csp__usage-key-line csp__usage-key-line--context" aria-hidden="true" />
+          <span>{contextUsageLabel}</span>
+        </span>
+      </ModelHeading>
+      <AgentModelList
+        catalog={catalog}
+        selection={{ provider: selectedProvider, model: selectedModel, installation: selectedInstallation }}
+        active={{ provider: draftProvider, model: draftModel }}
+        showSelection={!currentOnly}
+        onlyProvider={onlyProvider}
+        revealHidden={revealHidden}
+        effort={draftEffort}
+        onEffortChange={handleEffortChange}
+        onPick={handlePickModel}
+        disabled={picksDisabled}
+        providerRow={providerRow}
+        providerSetup={providerSetup}
+        selectedFooter={pendingSwitch && (
+          <div className="csp__confirm" role="group" aria-label="Confirm provider switch">
+            <p className="csp__confirm-copy">
+              {pendingProviderLabel} continues from this chat&apos;s recent messages and saved journal.
+            </p>
+            <div className="csp__confirm-actions">
               <button
                 type="button"
-                onClick={() => {
-                  registryQuery.refetch()
-                  prefsQuery.refetch()
-                }}
+                className="csp__confirm-btn csp__confirm-btn--primary"
+                onClick={handleConfirmProviderSwitch}
+                disabled={picksDisabled}
               >
-                Retry
+                {switchBusy ? 'Switching…' : 'Switch provider'}
+              </button>
+              <button
+                type="button"
+                className="csp__confirm-btn csp__confirm-btn--ghost"
+                onClick={handleCancelProviderSwitch}
+                disabled={switchBusy}
+              >
+                Cancel
               </button>
             </div>
-          ) : (
-            <div className="csp__loading" role="status" aria-live="polite">
-              {loadingModels && <Spinner size={14} tone="accent" />}
-              <span>Loading models…</span>
-            </div>
-          )}
-          {!modelLoadError && (
-            // Skeleton placeholder while registry + prefs resolve. Two
-            // rows mirror the typical visible count without committing
-            // to a specific model list — covers the case where prefs
-            // hide most of the rows once they land.
-            <div className="csp__skeleton" aria-hidden="true">
-              <div className="csp__skeleton-row" />
-              <div className="csp__skeleton-row" />
-            </div>
-          )}
-        </>
-      )}
-      {dataReady && availability.phase === PROVIDER_AVAILABILITY_PHASE.ERROR && (
-        <div className="csp__availability-warning" role="alert">
-          <span>Could not verify providers. Showing the current model only.</span>
-          <button
-            type="button"
-            onClick={() => providerStatusQuery.refetch()}
-          >
-            Retry
-          </button>
-        </div>
-      )}
-      {dataReady
-        && availability.phase === PROVIDER_AVAILABILITY_PHASE.READY
-        && !currentProviderConfigured && (
-          <div className="csp__availability-warning" role="status">
-            <span>
-              {(recoveryScope ? hasVisibleChoice : availability.configuredProviders.size > 0)
-                ? `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it, or choose a connected provider.' : 'Choose a connected provider or reconnect it in Settings.'}`
-                : `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it.' : 'Connect a provider in Settings.'}`}
-            </span>
+            {error && <p className="csp__error" role="alert">{error}</p>}
           </div>
-      )}
-      {showRecoveryHelp && (
-        <div className="csp__availability-warning" role="status">
-          {hasHiddenChoices ? (
-            <>
-              <span>Revealing models won’t change your settings.</span>
-              <button type="button" onClick={() => setRevealedProvider(provider)}>
-                Show hidden models
-              </button>
-            </>
-          ) : (
-            <span>No models available. Open {currentProviderLabel} to add a model.</span>
+        )}
+        notice={<>
+          {availability.phase === PROVIDER_AVAILABILITY_PHASE.READY && !currentProviderConfigured && (
+            <div className="csp__availability-warning" role="status">
+              <span>
+                {(recoveryScope ? hasVisibleChoice : availability.configuredProviders.size > 0)
+                  ? `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it, or choose a connected provider.' : 'Choose a connected provider or reconnect it in Settings.'}`
+                  : `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it.' : 'Connect a provider in Settings.'}`}
+              </span>
+            </div>
           )}
-        </div>
-      )}
-      {needsChoice && !showRecoveryHelp && (
-        <div className="csp__selection-required" role="status" aria-live="polite">
-          Choose a model before sending your message.
-        </div>
-      )}
-      {dataReady && orderedRows.map(({ pid, model: m }) => {
-        const info = providerInfoFor(pid, providerStatusQuery.data)
-        const providerConfigured = availability.configuredProviders.has(pid)
-        const isCrossProvider = hasAssistantTurns && pid !== draftProvider
-        const appCrossProvider = (
-          appProviderLocked
-          && pid !== (provider || 'claude')
-        )
-        const rowEfforts = modelEfforts(info.efforts, m)
-        const isPendingRow = pendingSwitch?.model === m.id && pendingSwitch?.provider === pid
-        const isSelected = !currentOnly && selectedProvider === pid
-          && selectedCatalogModel(registry, pid, selectedModel) === m.id
-          && (!pid.startsWith('app-') || (m.model_installation && m.model_installation === selectedInstallation))
-        return (
-            <div key={`${pid}-${m.id}`}>
-              <ModelPickerRow
-                Logo={info.Logo}
-                modelLabel={m.label}
-                subtitle={!providerConfigured
-                  ? `${info.label} · Not connected`
-                  : pid === 'mobius' && mobiusOutOfCredit(providerStatusQuery.data?.mobius)
-                    ? `${info.label} · No credit`
-                    : info.label}
-                setup={providerSetupLink(pid, info.label, { onOpenProviderSettings, onOpenProviderApp })}
-                selected={isSelected}
-                disabled={switchBusy || appCrossProvider || !providerConfigured}
-                title={appCrossProvider
-                  ? 'App chats keep their original provider. Create a new app chat to use this provider.'
-                  : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
-                onSelect={() => {
-                  if (!appCrossProvider) handlePickModel(m, pid, rowEfforts)
-                }}
-              />
-              {isSelected && !isPendingRow && (
-                // Indent aligns the stepper under the model title: logo
-                // padding 10 + icon 30 + model button padding 12 = 52.
-                <div className="csp-effort-indent">
-                  <EffortStepper
-                    efforts={rowEfforts}
-                    value={draftEffort}
-                    onChange={handleEffortChange}
-                    // Routine picker writes are optimistic and serialized, so
-                    // keep the shared control visually stable and available
-                    // while a save settles. A live provider switch or
-                    // disconnected provider remains genuinely unavailable.
-                    disabled={switchBusy || !providerConfigured}
-                  />
-                </div>
-              )}
-              {isPendingRow && (
-                <div className="csp__confirm" role="group" aria-label="Confirm provider switch">
-                  <p className="csp__confirm-copy">
-                    {info.label} continues from this chat&apos;s recent messages and saved journal.
-                  </p>
-                  <div className="csp__confirm-actions">
-                    <button
-                      type="button"
-                      className="csp__confirm-btn csp__confirm-btn--primary"
-                      onClick={handleConfirmProviderSwitch}
-                      disabled={switchBusy}
-                    >
-                      {switchBusy ? 'Switching…' : 'Switch provider'}
-                    </button>
-                    <button
-                      type="button"
-                      className="csp__confirm-btn csp__confirm-btn--ghost"
-                      onClick={handleCancelProviderSwitch}
-                      disabled={switchBusy}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                  {error && (
-                    <p className="csp__error" role="alert">{error}</p>
-                  )}
-                </div>
+          {showRecoveryHelp && (
+            <div className="csp__availability-warning" role="status">
+              {hasHiddenChoices ? (
+                <>
+                  <span>Revealing models won’t change your settings.</span>
+                  <button type="button" onClick={() => setRevealedProvider(provider)}>
+                    Show hidden models
+                  </button>
+                </>
+              ) : (
+                <span>No models available. Open {currentProviderLabel} to add a model.</span>
               )}
             </div>
-        )
-      })}
+          )}
+          {needsChoice && !showRecoveryHelp && (
+            <div className="csp__selection-required" role="status" aria-live="polite">
+              Choose a model before sending your message.
+            </div>
+          )}
+        </>}
+      />
       {onAutoResumeChange && (
         <div className="csp__automation">
           <div className="csp__automation-row">
@@ -839,7 +709,7 @@ export default function ChatSettingsPanel({
           )}
           {switchBusy && (
             <p className="csp__note">
-              Switching this chat to {providerInfoFor(pendingSwitch?.provider, providerStatusQuery.data).label || 'the new provider'}…
+              Switching this chat to {providerInfoFor(pendingSwitch?.provider, providerStatuses).label || 'the new provider'}…
             </p>
           )}
           {codexSwitchWarning && (
