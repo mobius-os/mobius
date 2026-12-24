@@ -1,0 +1,328 @@
+"""One person invited by @handle has one place in a project, and leaving it,
+or being removed from it, really ends it on both sides.
+
+Both Möbius instances are this one test server: every outbound peer request is
+looped back into the app, with the headers it was sent with.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+
+from app import agent_relay, models, remote_project_access
+from app.config import get_settings
+from app.routes import project_agent_relay, remote_projects
+from app.routes import project_handle_invites as invites
+from app.timeutil import now_naive_utc
+
+HOST = "ana.example"
+
+
+@pytest.fixture
+def peers(client, monkeypatch):
+  monkeypatch.setattr(get_settings(), "frontend_origin", f"https://{HOST}")
+  # `offline`: path endings the host doesn't answer.
+  state = {"me": "ana", "calls": [], "offline": ()}
+
+  async def resolve(_db, _owner_id, _handle):
+    return [HOST]
+
+  async def own_handle(_db, _owner):
+    return state["me"]
+
+  async def federation(method, url, *, json=None, content=None, params=None, headers=None, **_):
+    parts = urlsplit(url)
+    state["calls"].append(parts.path)
+    if parts.path.endswith(state["offline"]):
+      raise httpx.ConnectError("unreachable")
+    if parts.path.endswith("/inbox"):
+      state["me"] = "bob"
+    try:
+      return client.request(method, parts.path, params=params, json=json, content=content, headers=headers)
+    finally:
+      if parts.path.endswith("/inbox"):
+        state["me"] = "ana"
+
+  monkeypatch.setattr(invites, "resolve_handle_hosts", resolve)
+  monkeypatch.setattr(invites, "owner_handle", own_handle)
+  monkeypatch.setattr(project_agent_relay, "validate_url_safe", lambda _url: None)
+  for module in (invites, remote_project_access, agent_relay, remote_projects):
+    monkeypatch.setattr(module, "federation_request", federation)
+  invites.inbox_limiter.reset()
+  return state
+
+
+@pytest.fixture
+def project(client, auth):
+  return client.post("/api/projects", headers=auth, json={"name": "Garden", "template_id": "blank"}).json()["id"]
+
+
+def _send(client, auth, peers, project):
+  peers["me"] = "ana"
+  sent = client.post("/api/project-invites/send", headers=auth, json={"project_id": project, "handle": "@bob"})
+  assert sent.status_code == 200, sent.text
+  return sent.json()["id"]
+
+
+def _received(client, auth):
+  return client.get("/api/project-invites", headers=auth).json()
+
+
+def _accept(client, auth, peers, invite_id=None):
+  invite_id = invite_id or next(row["id"] for row in _received(client, auth) if row["status"] == "pending")
+  peers["me"] = "bob"
+  accepted = client.post(f"/api/project-invites/{invite_id}/accept", headers=auth)
+  assert accepted.status_code == 200, accepted.text
+  return invite_id
+
+
+def _join(client, auth, peers, project):
+  _send(client, auth, peers, project)
+  return _accept(client, auth, peers)
+
+
+def _people(client, auth, project):
+  view = client.get(f"/api/projects/{project}/collaboration", headers=auth).json()
+  return [row["display_name"] for row in view["members"][1:]], [row["invitee_name"] for row in view["invites"]]
+
+
+def _token(db, invite_id):
+  db.expire_all()
+  return invites._unseal(db.get(models.ReceivedProjectInvite, invite_id).access_token_sealed)
+
+
+def _opens(client, project, token):
+  return client.get(f"/api/projects/{project}", headers={"Authorization": f"Bearer {token}"}).status_code
+
+
+# -- one place ----------------------------------------------------------------------
+
+def test_a_second_invitation_replaces_the_one_still_waiting_on_both_sides(client, auth, db, peers, project):
+  first = _send(client, auth, peers, project)
+  second = _send(client, auth, peers, project)
+  assert _people(client, auth, project) == ([], ["@bob"])
+  assert db.get(models.ProjectInvite, first).revoked_at is not None
+  assert db.get(models.ProjectInvite, second).revoked_at is None
+  assert len(_received(client, auth)) == 1
+  _accept(client, auth, peers)
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_a_second_invitation_that_never_arrives_leaves_the_first_one_working(client, auth, peers, project):
+  _send(client, auth, peers, project)
+  peers["offline"] = ("/inbox",)
+  peers["me"] = "ana"
+  refused = client.post("/api/project-invites/send", headers=auth, json={"project_id": project, "handle": "@bob"})
+  assert refused.status_code == 502
+  assert _people(client, auth, project) == ([], ["@bob"])
+  _accept(client, auth, peers)
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_another_projects_or_persons_invitation_is_left_alone(client, auth, peers, project):
+  other = client.post("/api/projects", headers=auth, json={"name": "Kitchen", "template_id": "blank"}).json()["id"]
+  _send(client, auth, peers, project)
+  _send(client, auth, peers, other)
+  client.post(f"/api/projects/{other}/invites", headers=auth, json={"invitee_name": None})
+  _send(client, auth, peers, other)
+  assert _people(client, auth, project)[1] == ["@bob"]
+  assert sorted(_people(client, auth, other)[1], key=str) == ["@bob", None]
+  assert sorted(row["project_name"] for row in _received(client, auth)) == ["Garden", "Kitchen"]
+
+
+def test_accepting_again_opens_the_place_they_have_with_its_private_chats(client, auth, db, peers, project):
+  """Someone whose Möbius lost its access is invited again."""
+  first = _join(client, auth, peers, project)
+  chat = client.post(f"/api/remote-projects/{first}/guest-chats", headers=auth, json={})
+  assert chat.status_code == 201, chat.text
+  _send(client, auth, peers, project)
+  second = _accept(client, auth, peers)
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert [row["id"] for row in _received(client, auth)] == [second]
+  mine = client.get(f"/api/remote-projects/{second}/guest-chats", headers=auth).json()
+  assert [row["id"] for row in mine] == [chat.json()["id"]]
+  # Only the first time is news to the owner.
+  titles = [row.title for row in db.query(models.Notification) if "joined" in row.title]
+  assert titles == ["@bob joined “Garden”"]
+
+
+def test_removing_someone_who_is_in_twice_ends_every_way_in(client, auth, db, peers, project):
+  """Two memberships of one @handle, from before a second acceptance opened
+  the place they already had, and an invitation they have not answered."""
+  invite_id = _join(client, auth, peers, project)
+  token = _token(db, invite_id)
+  shown = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  twin = models.ProjectMember(
+    id="twin", project_id=project, display_name="@bob", role="maintainer", token_epoch=0, handle="bob",
+    joined_at=now_naive_utc() + timedelta(seconds=5),
+  )
+  db.add(twin)
+  db.commit()
+  _send(client, auth, peers, project)
+  assert _opens(client, project, token) == 200
+  assert client.delete(f"/api/projects/{project}/members/twin", headers=auth).status_code == 204
+  assert _people(client, auth, project) == ([], [])
+  assert _opens(client, project, token) == 401
+  db.expire_all()
+  assert db.get(models.ProjectMember, shown.id).revoked_at is not None
+
+
+def test_cancelling_an_invitation_cancels_every_one_that_person_has(client, auth, db, peers, project):
+  first = _send(client, auth, peers, project)
+  second = _send(client, auth, peers, project)
+  # As two that were both left waiting once are.
+  db.get(models.ProjectInvite, first).revoked_at = None
+  db.commit()
+  peers["me"] = "ana"
+  assert client.delete(f"/api/projects/{project}/invites/{second}", headers=auth).status_code == 204
+  assert _people(client, auth, project)[1] == []
+
+
+# -- leaving ------------------------------------------------------------------------
+
+def test_leaving_ends_the_membership_on_the_owners_mobius(client, auth, db, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  token = _token(db, invite_id)
+  assert client.delete(f"/api/project-invites/{invite_id}", headers=auth).status_code == 204
+  assert _received(client, auth) == []
+  assert _people(client, auth, project) == ([], [])
+  assert _opens(client, project, token) == 401
+  assert db.query(models.ReceivedProjectInvite).count() == 0
+  assert "@bob left “Garden”" in [row.title for row in db.query(models.Notification)]
+
+
+def test_a_place_that_is_gone_closes_its_tabs_on_every_open_screen(client, auth, db, peers, project, monkeypatch):
+  seen = []
+  monkeypatch.setattr("app.broadcast.get_system_broadcast", lambda: type("Screens", (), {"publish": lambda _self, event: seen.append(event)})())
+  closed = lambda: [e["projectId"] for e in seen if e["type"] == "project_deleted"]
+  first = _join(client, auth, peers, project)
+  assert closed() == []
+  second = _join(client, auth, peers, project)  # the older place gives way
+  assert closed() == [f"remote-{first}"]
+  assert client.delete(f"/api/project-invites/{second}", headers=auth).status_code == 204
+  assert closed() == [f"remote-{first}", f"remote-{second}"]
+  assert "project_invites_changed" in {e["type"] for e in seen}
+
+
+def test_leaving_while_the_owners_mobius_is_away_is_told_later(client, auth, db, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  peers["offline"] = ("/leave",)
+  assert client.delete(f"/api/project-invites/{invite_id}", headers=auth).status_code == 204
+  # Gone here at once, and nothing reaches it any more.
+  assert _received(client, auth) == []
+  assert client.get(f"/api/remote-projects/{invite_id}", headers=auth).status_code == 404
+  assert db.query(models.AgentRelayGrant).count() == 0
+  assert client.delete(f"/api/project-invites/{invite_id}", headers=auth).status_code == 404
+  assert _people(client, auth, project) == (["@bob"], [])
+
+  peers["offline"] = ()
+  _tell_again()
+  assert _people(client, auth, project) == ([], [])
+  db.expire_all()
+  assert db.query(models.ReceivedProjectInvite).count() == 0
+
+
+def test_coming_back_forgets_a_leave_not_yet_told(client, auth, db, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  peers["offline"] = ("/leave",)
+  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  peers["offline"] = ()
+  _send(client, auth, peers, project)
+  back = _accept(client, auth, peers)
+  _tell_again()
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert client.get(f"/api/remote-projects/{back}", headers=auth).status_code == 200
+
+
+def test_a_leave_whose_pass_ran_out_is_forgotten(client, auth, db, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  peers["offline"] = ("/leave",)
+  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  db.expire_all()
+  db.get(models.ReceivedProjectInvite, invite_id).access_expires_at = now_naive_utc() - timedelta(minutes=1)
+  db.commit()
+  _tell_again()
+  db.expire_all()
+  assert db.query(models.ReceivedProjectInvite).count() == 0
+
+
+def _tell_again():
+  async def told():
+    for due in remote_project_access._still_leaving():
+      await remote_project_access._tell_left(due)
+  asyncio.run(told())
+
+
+def test_a_project_they_were_removed_from_is_marked_once_opened(client, auth, db, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  peers["me"] = "ana"
+  client.delete(f"/api/projects/{project}/members/{member.id}", headers=auth)
+  assert _received(client, auth)[0]["access_expired"] is False
+  assert client.get(f"/api/remote-projects/{invite_id}", headers=auth).status_code == 403
+  assert _received(client, auth)[0]["access_expired"] is True
+
+
+def test_a_deleted_project_keeps_its_place_in_the_list_while_it_can_come_back(client, auth, peers, project):
+  invite_id = _join(client, auth, peers, project)
+  assert client.delete(f"/api/projects/{project}", headers=auth).status_code in (200, 204)
+  assert client.get(f"/api/remote-projects/{invite_id}", headers=auth).status_code == 404
+  assert _received(client, auth)[0]["access_expired"] is False
+
+
+# -- the guest's own AI -------------------------------------------------------------
+
+def test_looking_at_the_chats_connects_the_guests_ai_when_joining_could_not(client, auth, db, peers, project):
+  peers["offline"] = ("/agent-relay",)
+  invite_id = _join(client, auth, peers, project)
+  chats = f"/api/remote-projects/{invite_id}/guest-chats"
+  refused = client.get(chats, headers=auth)
+  assert refused.status_code == 403 and "Try again" in refused.json()["detail"]
+
+  peers["offline"] = ()
+  assert client.get(chats, headers=auth).status_code == 200
+  assert client.post(chats, headers=auth, json={}).status_code == 201
+  # Registered once: the chats that follow ask the host for nothing more.
+  registrations = [path for path in peers["calls"] if path.endswith("/agent-relay")]
+  assert len(registrations) == 3  # joining, the refused look, the one that worked
+
+
+def test_two_looks_at_once_register_the_relay_once(client, auth, db, peers, project, monkeypatch):
+  peers["offline"] = ("/agent-relay",)
+  invite_id = _join(client, auth, peers, project)
+  sent = []
+
+  async def host(_method, _url, *, json, **_):
+    sent.append(json["secret"])
+    await asyncio.sleep(0.05)
+    return httpx.Response(200, json={"ok": True})
+
+  monkeypatch.setattr(agent_relay, "federation_request", host)
+
+  async def both():
+    await asyncio.gather(agent_relay.ensure_registered(invite_id), agent_relay.ensure_registered(invite_id))
+
+  asyncio.run(both())
+  assert len(sent) == 1
+  assert agent_relay.grant_for_secret(db, sent[0]) is not None
+
+
+# -- what the owner's list shows ----------------------------------------------------
+
+def test_the_project_list_says_which_projects_are_shared(client, auth, peers, project):
+  client.post("/api/projects", headers=auth, json={"name": "Alone", "template_id": "blank"})
+
+  def shared():
+    return {row["name"]: row["shared"] for row in client.get("/api/projects", headers=auth).json()}
+
+  _send(client, auth, peers, project)
+  assert shared() == {"Garden": False, "Alone": False}
+  invite_id = _accept(client, auth, peers)
+  assert shared() == {"Garden": True, "Alone": False}
+  assert client.get(f"/api/projects/{project}", headers=auth).json()["shared"] is True
+  client.delete(f"/api/project-invites/{invite_id}", headers=auth)
+  assert shared() == {"Garden": False, "Alone": False}

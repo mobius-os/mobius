@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
+import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import ProjectCreateMenu from './ProjectCreateMenu.jsx'
 import ProjectActions from './ProjectActions.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
@@ -79,7 +80,9 @@ export default function ProjectsDirectory({
   onPin,
   onDelete,
   onOpenRemote,
+  onOpenAccount,
 }) {
+  const openCreateRef = useRef(null)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSort)
   const visible = useMemo(() => sortProjects(projects.filter(project =>
@@ -124,7 +127,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu showLabel openRef={openCreateRef} onOpenAccount={onOpenAccount} templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
@@ -139,7 +142,7 @@ export default function ProjectsDirectory({
             <div className="projects-empty">
               <ProjectTypeIcon value="blank" size={42} strokeWidth={1.4} aria-hidden="true" />
               <h2>A place to make something.</h2><p>Start with a template, then use project chats to shape it. Files and artifacts stay together.</p>
-              <button type="button" onClick={() => onCreate?.(templates[0] || { key: 'blank', name: 'Blank project' })}>Create a project</button>
+              <button type="button" onClick={() => openCreateRef.current?.()}>Create a project</button>
             </div>
           ) : visible.length === 0 ? (
             <div className="projects-empty"><p>No projects match “{query}”.</p><button type="button" onClick={() => setQuery('')}>Clear search</button></div>
@@ -273,7 +276,7 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
         <button type="button" className="projects-collection__main" onClick={() => onOpen(project)}>
           <ProjectIdentityIcon project={project} size={44} />
           <span className="projects-collection__copy">
-            <span className="projects-collection__title"><strong>{project.name}</strong></span>
+            <span className="projects-collection__title"><strong>{project.name}</strong>{project.shared && <Users className="projects-collection__shared" size={14} role="img" aria-label="Shared" />}</span>
             {live === 'working' ? (
               <small className="projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
             ) : live === 'needs' ? (

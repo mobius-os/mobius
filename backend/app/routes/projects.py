@@ -485,6 +485,8 @@ def _project_response(
     "updated_at": project.updated_at,
     "last_opened_at": getattr(project, "last_opened_at", None),
     "pinned_at": getattr(project, "pinned_at", None),
+    # Someone else is in it (``project_drawer``), for the owner's own list.
+    "shared": bool(getattr(project, "shared", False)),
     "chats": [_project_chat_response(chat, str(chat.id) in shared) for chat in (chats or [])],
     # Its results rebuild by themselves after any saved change
     # (``project_autobuild``). A member's Möbius reaching an older host,
@@ -2157,10 +2159,43 @@ def revoke_project_invite(
   if invite is None:
     raise HTTPException(404, "Invitation not found.")
   invite.revoked_at = now_naive_utc()
+  # Every invitation still open to that @handle, not only the one shown.
+  withdraw_handle_invites(db, project_id, invite.invitee_name)
   db.commit()
   from app import project_feed
   project_feed.touch(project_id, "members")
   return Response(status_code=204)
+
+
+def withdraw_handle_invites(
+  db: Session, project_id: str, invitee_name: str | None, *, before: datetime | None = None,
+) -> int:
+  """Staged in the caller's transaction: the unused invitations to one
+  @handle stop working (``before``: only older ones). Returns how many. The
+  names on links are not identities, so those are left alone."""
+  if not (invitee_name or "").startswith("@"):
+    return 0
+  open_invites = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.invitee_name == invitee_name,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+  )
+  if before is not None:
+    open_invites = open_invites.filter(models.ProjectInvite.created_at < before)
+  return open_invites.update({models.ProjectInvite.revoked_at: now_naive_utc()}, synchronize_session=False)
+
+
+def live_handle_members(db: Session, project_id: str, handle: str | None):
+  """The project's live memberships of one @handle, the newest first: one at
+  most, except where someone accepted two invitations before the second
+  opened the place they already had."""
+  return db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.handle.isnot(None),
+    models.ProjectMember.handle == handle,
+    models.ProjectMember.revoked_at.is_(None),
+  ).order_by(models.ProjectMember.joined_at.desc(), models.ProjectMember.id.desc())
 
 
 def _retire_member_chats(member_id: str, *, removed: bool) -> None:
@@ -2269,19 +2304,26 @@ def _quoted(text: str, limit: int = 80) -> str:
 def notify_member_change(
   db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember, *, joined: bool,
 ) -> None:
-  """Tell the owner someone joined her project by link, or left it: nothing
-  else tells her while she is elsewhere. A link member names themselves, so
-  the name is quoted as theirs. A failed notice never undoes the change, and
-  the guest's answer never waits for its delivery: a joining guest holds the
-  only way in, already spent, and a leaving one gives up after a while."""
-  name, project_name = _quoted(member.display_name), _quoted(project.name)
+  """Tell the owner someone joined her project, or left it: nothing else
+  tells her while she is elsewhere. A link member names themselves, so the
+  name is quoted as theirs. A failed notice never undoes the change, and the
+  guest's answer never waits for its delivery: a joining guest holds the only
+  way in, already spent, and a leaving one gives up after a while."""
+  name = f"@{member.handle}" if member.handle else _quoted(member.display_name)
+  project_name = _quoted(project.name)
+  if not joined:
+    title = f"{name} left {project_name}"
+  elif member.handle:
+    title = f"{name} joined {project_name}"
+  else:
+    title = f"Someone joined {project_name} by link as {name}"
   from app.push import notify_owner
   try:
     notify_owner(
-      db, owner.id,
-      title=f"Someone joined {project_name} by link as {name}" if joined else f"{name} left {project_name}",
+      db, owner.id, title=title,
       body=(
-        "They can edit its files and use its chats. See or remove people in the project’s Settings › People."
+        "They can see and edit all its files. Your chats stay private unless you share them. "
+        "See or remove people in the project’s Settings › People."
         if joined else "They no longer have access. Their shared chats stay in the project."
       ),
       source_type="system", source_id=str(member.id),
@@ -2294,14 +2336,19 @@ def notify_member_change(
 
 
 def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
-  """End one membership, whether the owner removed the person or they left
-  (``project_member_access``). False when it had already ended meanwhile, by
-  another tab or the other of the two: that one ended it, and said so. From a
-  synchronous route."""
+  """End one person's membership, whether the owner removed them or they left
+  (``project_member_access``), with any other way in their @handle has: a
+  second membership, or an invitation not used yet. False when it had already
+  ended meanwhile, by another tab or the other of the two: that one ended it,
+  and said so. From a synchronous route."""
+  places = {str(member.id)}
+  if member.handle:
+    places |= {str(row.id) for row in live_handle_members(db, project_id, member.handle)}
+    withdraw_handle_invites(db, project_id, f"@{member.handle}")
   # Every token the membership was ever given, renewals included, stops
   # working at once (``deps.resolve_project_principal``).
   ended = db.query(models.ProjectMember).filter(
-    models.ProjectMember.id == member.id, models.ProjectMember.revoked_at.is_(None),
+    models.ProjectMember.id.in_(places), models.ProjectMember.revoked_at.is_(None),
   ).update({
     models.ProjectMember.revoked_at: now_naive_utc(),
     models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
@@ -2318,7 +2365,8 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
-  _retire_member_chats(str(member.id), removed=True)
+  for place in places:
+    _retire_member_chats(place, removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access

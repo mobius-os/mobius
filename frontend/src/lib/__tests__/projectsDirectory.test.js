@@ -85,3 +85,9 @@ test('the sort control appears only when there is more than one project to order
   assert.match(render(), /aria-label="Sort projects"/)
   assert.doesNotMatch(render({ projects: [PROJECTS[0]] }), /aria-label="Sort projects"/)
 })
+
+test('a project someone else is in carries a small sign, and no other does', () => {
+  const markup = render({ projects: [{ ...PROJECTS[0], shared: true }, { ...PROJECTS[1], shared: false }] })
+  assert.match(markup, /Bravo<\/strong><svg[^>]*aria-label="Shared"/)
+  assert.equal(markup.match(/aria-label="Shared"/g).length, 1)
+})

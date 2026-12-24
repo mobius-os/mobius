@@ -18,6 +18,8 @@ after(() => vite.close())
 
 // A file the shell asks to open (search, a link) opens as the project's tab.
 const OPEN_FILE = { tab: 'file:notes.md', key: 1 }
+// A project of one person heads its one list of chats plainly.
+const CHATS_HEADING = '<span>Chats</span></h2>'
 // The shell asking the project to show its Results page.
 const RESULTS = { requestedTab: { tab: 'results', key: 1 } }
 
@@ -66,13 +68,13 @@ function renderWorkspace(props = {}, status, projectFields = {}) {
 
 test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside the Artifacts page', () => {
   const markup = renderWorkspace({ onBack() {} })
-  // No project tabs open yet; the only tabs are the chat lists' toggle.
+  // No project tabs open yet, and nobody else's chats to tell apart.
   assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
   // Back stands where the project's icon was, then its name.
   assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
   assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
-  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', 'My chats</span></button>'].map(label => sidebar.indexOf(label))
+  const order = ['>New chat<', '>Files<', 'Artifacts<span class="icon-strip__count">', CHATS_HEADING].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   // New chat is an action, never a place: like the Möbius sidebar's, it is never highlighted.
@@ -169,7 +171,7 @@ test('pinned chats have their own section under Artifacts, in pin order, and lea
   const titles = markup => [...markup.matchAll(/project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1])
   // An archived chat stays in the list even while pinned; other projects' pins are not this one's.
   const sidebar = render(['saving', 'elsewhere', 'first', 'second', 'filed'])
-  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf('My chats</span></button>')]
+  const [start, end] = [sidebar.indexOf('id="project-pinned-project-pins"'), sidebar.indexOf(CHATS_HEADING)]
   assert.ok(sidebar.indexOf('Artifacts<span') < start && start < end)
   assert.match(sidebar.slice(start, end), /class="drawer__label drawer__label--section"[^]*?<span>Pinned<\/span><span class="drawer__section-count">3<\/span>/)
   assert.deepEqual(titles(sidebar.slice(start, end)), ['second', 'first', 'saving'])
@@ -187,11 +189,11 @@ test('a project\'s chats sit under the Möbius sidebar\'s date headings, newest 
     pinnedChatIds: new Set(['pinned']),
     chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
   }))
-  const list = sidebar.slice(sidebar.indexOf('My chats</span></button>'))
+  const list = sidebar.slice(sidebar.indexOf(CHATS_HEADING))
   const order = [...list.matchAll(/drawer__date-toggle-text">([^<]*)<|project-chat-row"[^]*?drawer__item-text">([^<]*)</g)].map(match => match[1] || match[2])
   assert.deepEqual(order, ['Today', 'revived', 'Yesterday', 'yesterday', 'This week', 'week', 'Earlier', 'old'])
   // Pinned chats have no date headings.
-  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('My chats</span></button>')), /drawer__date-label/)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf(CHATS_HEADING)), /drawer__date-label/)
 })
 
 test('the sidebar shows a project\'s artifacts as the Apps carousel: a heading with its count and one row of icon tiles', () => {
@@ -641,7 +643,16 @@ test('the project has one search, in its header', () => {
 
 test('the owner files an existing chat under the project from its Chats heading', () => {
   const sidebar = sidebarOf(renderWorkspace())
-  assert.match(sidebar, /class="project-nav__chats-head"><div class="drawer__label drawer__tabs" role="tablist"[^]*?<\/div><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
+  assert.match(sidebar, /class="project-nav__chats-head"><h2 class="drawer__label drawer__label--section">[^]*?<span>Chats<\/span><\/h2><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
+})
+
+test('Shared chats and the way to its people appear once a project is shared', () => {
+  const alone = sidebarOf(renderWorkspace())
+  assert.doesNotMatch(alone, /Shared chats|role="tab|Shared project/)
+  const shared = sidebarOf(renderWorkspace({}, undefined, { shared: true }))
+  assert.match(shared, /My chats<\/span><\/button>[^]*?Shared chats<\/span><\/button>[^]*?<\/div><button type="button" class="project-nav__chats-add"/)
+  assert.match(shared, /role="tabpanel" aria-labelledby="project-chats-project-1-tab-mine"/)
+  assert.match(shared, /aria-label="Shared project: see its people"/)
 })
 
 // A project whose blank chat is in front, its greeting drawn as the chat

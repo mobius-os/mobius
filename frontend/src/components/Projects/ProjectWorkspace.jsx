@@ -10,9 +10,11 @@ import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
+import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
+import useProjectPresence from '../../hooks/useProjectPresence.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
@@ -105,7 +107,7 @@ export default function ProjectWorkspace({
   onRenameEnd,
   membership = null,
   onDelete,
-  // A link member's way out (SharedProjectWorkspace), offered in Settings › People.
+  // A member's way out, offered in Settings › People.
   onLeave = null,
 }) {
   const member = membership != null
@@ -236,8 +238,13 @@ export default function ProjectWorkspace({
     queryFn: async () => jsonOrThrow(
       await api.projects.collaboration(project.id), 'Project access failed:',
     ),
-    enabled: Boolean(chatActions?.onRemoveFromProject),
+    enabled: !member,
   })
+  // Someone else is in it. The project itself says so until its people load.
+  const people = member ? membership.members : collaborationQuery.data?.members
+  const shared = member || (people ? people.length > 1 : !!project.shared)
+  // A member's presence is their screen's own (MemberProject).
+  useProjectPresence(project.id, !member && shared && visible)
   const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
   // Another project in this screen starts fresh; the first one keeps the
@@ -590,16 +597,20 @@ export default function ProjectWorkspace({
       {chatList(pinnedChats)}
     </section>
   )
+  // Chats members shared stay readable after the last of them has gone.
+  const chatTabs = shared || memberShared.length > 0
+  const shownChats = chatTabs ? chatsTab : 'mine'
   const chatsSection = (
     <section className="project-nav__chats" aria-label="Chats">
       <ProjectChatTabs
         id={`project-chats-${project.id}`}
+        single={!chatTabs}
         tab={chatsTab}
         onTab={setChatsTab}
-        extra={!member && chatsTab === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
+        extra={!member && shownChats === 'mine' && <button type="button" className="project-nav__chats-add" aria-label="Add an existing chat" title="Add an existing chat" onClick={openChatLinker}><Plus size={14} aria-hidden="true" /></button>}
       />
-      <div id={`project-chats-${project.id}-panel`} role="tabpanel" aria-labelledby={`project-chats-${project.id}-tab-${chatsTab}`}>
-        {chatsTab === 'mine' ? (
+      <div id={`project-chats-${project.id}-panel`} {...(chatTabs ? { role: 'tabpanel', 'aria-labelledby': `project-chats-${project.id}-tab-${chatsTab}` } : {})}>
+        {shownChats === 'mine' ? (
           <>
             {listState(chatsQuery) || (member ? (
               // A member's chats live on the owner's Möbius and open in their own tab.
@@ -609,7 +620,7 @@ export default function ProjectWorkspace({
                 activeChatId={activeChatId}
                 onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
                 onError={setError}
-                empty={<p className="project-nav__empty">{canEdit ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'You can read the chats others share with the project.'}</p>}
+                empty={<p className="project-nav__empty">{canEdit ? `Ask your assistant about this project. Only you see your chats unless you share them. They’re kept on ${membership?.ownerName ? `${membership.ownerName}’s` : 'the owner’s'} Möbius.` : 'You can read the chats others share with the project.'}</p>}
               />
             ) : listedChats.length === 0 ? (
               <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
@@ -650,6 +661,8 @@ export default function ProjectWorkspace({
         )}
         {compact && named && !drawerOpen && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
       </div>
+      {/* Quiet: the project is shared, and with whom is one press away. */}
+      {shared && !stepBack && <button type="button" className="project-nav__icon" aria-label="Shared project: see its people" title="Shared project" onClick={() => openSettings('people')}><Users size={compact ? 20 : 18} aria-hidden="true" /></button>}
       <button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={compact ? 20 : 18} aria-hidden="true" /></button>
     </>
   )

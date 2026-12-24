@@ -145,7 +145,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       ) : artifactsQuery.isError ? (
         <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><button type="button" onClick={() => artifactsQuery.refetch()}>Try again</button></div>
       ) : artifacts.length === 0 ? (
-        !linkedApp && <p className="projects-empty project-artifacts__empty">Build a supported file from its actions, or ask a project chat to create something.</p>
+        !linkedApp && <p className="projects-empty project-artifacts__empty">What you make in this project shows up here. Ask a chat for something, like a web page or a PDF.</p>
       ) : (
         <div className={`project-artifacts__list${compact ? ' project-artifacts__list--rows' : ''}`}>
           {artifacts.map(artifact => {

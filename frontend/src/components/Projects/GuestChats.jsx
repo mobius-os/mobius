@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
+import MessageSquare from 'lucide-react/dist/esm/icons/message-square.mjs'
 import User from 'lucide-react/dist/esm/icons/user.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
@@ -43,8 +44,20 @@ function embedUrlsFor(projectId, segment = 'guest-chats') {
 
 // The project sidebar's My chats / Shared chats toggle, drawn like the Möbius
 // sidebar's Recents / Archived. `tab` is 'mine' or 'shared'; `extra` sits at
-// the row's end (the owner's Add an existing chat).
-export function ProjectChatTabs({ tab, onTab, extra = null, id }) {
+// the row's end (the owner's Add an existing chat). A project of one person
+// has nothing to tell apart: `single` heads its one list instead.
+export function ProjectChatTabs({ tab, onTab, extra = null, id, single = false }) {
+  if (single) {
+    return (
+      <div className="project-nav__chats-head">
+        <h2 className="drawer__label drawer__label--section">
+          <MessageSquare className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+          <span>Chats</span>
+        </h2>
+        {extra}
+      </div>
+    )
+  }
   const tabs = [['mine', 'My chats', User], ['shared', 'Shared chats', Users]]
   return (
     <div className="project-nav__chats-head">

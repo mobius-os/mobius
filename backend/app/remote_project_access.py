@@ -12,6 +12,11 @@ refuses for the token itself (the person was removed) ends the access here
 at once (``end_access``), and with it the inviting Möbius's use of this
 one's model relay (``agent_relay.grant_current``).
 
+Leaving works the same way from this side (``leave``): the project is gone
+here at once, its row kept as ``LEAVING`` only until the inviting Möbius has
+heard that the membership ended. One that can't be reached is told again by
+the same loop.
+
 How long access lasts here is never only the inviting Möbius's word: it is
 kept to at most ``MAX_ACCESS`` from now (``access_until``).
 """
@@ -28,7 +33,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from fastapi import HTTPException
 
-from app import agent_relay, models
+from app import agent_relay, models, settled
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request
 from app.timeutil import now_naive_utc
@@ -39,6 +44,8 @@ RENEW_WITHIN = timedelta(days=10)
 MAX_ACCESS = timedelta(days=31)
 CHECK_EVERY_S = 6 * 3600
 PEER_TIMEOUT_S = 20.0
+# A ``ReceivedProjectInvite`` whose owner left while its host has yet to hear it.
+LEAVING = "leaving"
 _PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
 
 
@@ -74,12 +81,19 @@ def store_token(invite_id: str, token: str) -> None:
 
 def end_access(invite_id: str) -> None:
   """The inviting Möbius no longer takes this invitation's token: the access
-  is over here too."""
+  is over here too, and the owner's open screens say so."""
+  from app.routes.project_handle_invites import _invites_changed
   with SessionLocal() as db:
     invite = db.get(models.ReceivedProjectInvite, invite_id)
-    if invite is not None and invite.status == "accepted":
-      invite.access_expires_at = now_naive_utc()
-      db.commit()
+    if invite is None or invite.status != "accepted":
+      return
+    invite.access_expires_at = now_naive_utc()
+    db.commit()
+  _invites_changed()
+
+
+def ended_message(handle: str) -> str:
+  return f"Your access to this project ended. Ask @{handle} to invite you again."
 
 
 @dataclass(frozen=True)
@@ -139,12 +153,99 @@ async def renew_due() -> None:
     await renew(due)
 
 
+def _end_here(invite_id: str) -> _Due | None:
+  """End an invitation's row here. Returns what its host still has to hear,
+  for a membership only that host can end. Raises ``LookupError`` for a row
+  that is not there."""
+  from app.routes.project_handle_invites import _unseal
+  invites = models.ReceivedProjectInvite
+  with SessionLocal() as db:
+    row = db.get(invites, invite_id)
+    if row is None or row.status == LEAVING:
+      raise LookupError(invite_id)
+    # The relay secret the host holds under this invitation stops working with
+    # it, and so do the tickets of runs still in progress there.
+    agent_relay.forget_grant(db, invite_id)
+    token = _unseal(row.access_token_sealed) if row.status == "accepted" else None
+    live = token and row.remote_project_id and (
+      row.access_expires_at is None or row.access_expires_at > now_naive_utc()
+    )
+    # The same project accepted twice, from before a newer invitation took the
+    # older one's place: they are still in it through the other.
+    elsewhere = live and db.query(invites.id).filter(
+      invites.from_host == row.from_host, invites.remote_project_id == row.remote_project_id,
+      invites.status == "accepted", invites.id != row.id,
+    ).first() is not None
+    if not live or elsewhere:
+      db.delete(row)
+      db.commit()
+      return None
+    row.status = LEAVING
+    db.commit()
+    return _Due(row.id, row.from_host, str(row.remote_project_id), token)
+
+
+async def leave(invite_id: str) -> bool:
+  """Remove an invitation here and, for a project this owner is in, end their
+  membership on its host. False when there is no such invitation."""
+  try:
+    due = await settled.run_settled(_end_here, invite_id)
+  except LookupError:
+    return False
+  if due is not None:
+    await _tell_left(due)
+  return True
+
+
+async def _tell_left(due: _Due) -> None:
+  try:
+    response = await federation_request(
+      "POST", f"https://{due.host}/api/projects/{due.project_id}/member-access/leave",
+      headers={"Authorization": f"Bearer {due.token}"}, timeout_seconds=PEER_TIMEOUT_S,
+    )
+  except _PEER_ERRORS as exc:
+    log.info("leaving remote project %s isn't heard yet: %s", due.invite_id, type(exc).__name__)
+    return
+  # Any answer that is the host's own settles it: it ended the membership, or
+  # had already, or is too old to be told.
+  if response.status_code < 500 and response.status_code != 429:
+    await settled.run_settled(_forget_left, due.invite_id)
+
+
+def _forget_left(invite_id: str) -> None:
+  with SessionLocal() as db:
+    db.query(models.ReceivedProjectInvite).filter(
+      models.ReceivedProjectInvite.id == invite_id,
+      models.ReceivedProjectInvite.status == LEAVING,
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+def _still_leaving() -> list[_Due]:
+  """Projects left whose host has yet to hear it. A pass that ran out can no
+  longer say so: its row goes."""
+  from app.routes.project_handle_invites import _unseal
+  invites = models.ReceivedProjectInvite
+  with SessionLocal() as db:
+    db.query(invites).filter(
+      invites.status == LEAVING, invites.access_expires_at <= now_naive_utc(),
+    ).delete(synchronize_session=False)
+    db.commit()
+    return [
+      _Due(row.id, row.from_host, str(row.remote_project_id), token)
+      for row in db.query(invites).filter(invites.status == LEAVING).all()
+      if (token := _unseal(row.access_token_sealed))
+    ]
+
+
 async def supervise() -> None:
-  """Renew tokens that run out soon, and register this Möbius as the model
-  relay with any host that has not confirmed it (``agent_relay``), from boot
-  on."""
+  """Renew tokens that run out soon, tell hosts of projects left meanwhile,
+  and register this Möbius as the model relay with any host that has not
+  confirmed it (``agent_relay``), from boot on."""
   while True:
     try:
+      for due in await asyncio.to_thread(_still_leaving):
+        await _tell_left(due)
       await renew_due()
       await agent_relay.register_missing()
     except Exception as exc:  # noqa: BLE001 - the next pass tries again
