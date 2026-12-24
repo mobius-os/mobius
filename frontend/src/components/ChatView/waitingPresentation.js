@@ -62,20 +62,20 @@ export const RESOURCE_PAUSE_LABELS = {
     summary: 'Waiting for free RAM',
     pressure: 'RAM reached its measured critical boundary',
     paused: 'Paused while RAM was full',
-    resumed: 'RAM freed up — continuing automatically',
+    resumed: 'RAM freed up',
   },
   storage: {
     summary: 'Waiting for storage headroom',
     pressure: 'Storage reached its measured critical boundary',
     paused: 'Paused while storage was low',
-    resumed: 'Storage freed up — continuing automatically',
+    resumed: 'Storage freed up',
     continueAnyway: 'Continue this turn despite low storage—for example, to free space. If the disk fills completely, saving may fail.',
   },
   processes: {
     summary: 'Waiting for process headroom',
     pressure: 'Running processes and threads reached their measured critical boundary',
     paused: 'Paused while processes and threads were near the limit',
-    resumed: 'Processes and threads freed up — continuing automatically',
+    resumed: 'Processes and threads freed up',
     continueAnyway: 'Continue this turn despite the process limit—for example, to find what is holding processes. If the limit is reached, tools may fail to start.',
   },
 }

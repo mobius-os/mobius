@@ -23,6 +23,7 @@ import {
   speechModelLoadSnapshot,
   speechModelPackages,
   speechModels,
+  SPEECH_MODEL_ORIGINS,
   SPEECH_MODEL_STORAGE_LIMITS,
 } from '../speech/speechModels.js'
 import { POCKET_TTS_V2_ASSETS } from '../speech/speechModelAssets.js'
@@ -200,6 +201,12 @@ test('speech models download from the public versioned Voice release', () => {
       asset.url,
       `https://github.com/mobius-os/app-voice/releases/download/models-v2/${file}`,
     )
+  }
+})
+
+test('every speech model url is on a shell-owned reviewed origin', () => {
+  for (const asset of Object.values(POCKET_TTS_V2_ASSETS)) {
+    assert.ok(SPEECH_MODEL_ORIGINS.includes(new URL(asset.url).origin), asset.url)
   }
 })
 

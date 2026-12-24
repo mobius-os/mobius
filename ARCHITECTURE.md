@@ -465,21 +465,21 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) is denser than phones: every
-length reads at 0.9 of its phone size. That density is generated at build time,
-not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a desktop copy: the
-rule's declarations from the first scaled one onwards, in order (so a later
-refinement such as `border-top: 0` after `border:` still wins), with px scaled
-by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
-stay centred; hairlines never drop below 1px) and rem kept rem-relative through
-CSS `round()`, so the reader's browser font size still applies. Text and edges
-land on whole pixels and render as crisply as other desktop apps, where the old
-`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
-below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
-a landscape iPad matches the old zoom. rem custom properties scale unrounded
-(Tailwind multiplies `--spacing` before use, and `round()` would break them in
-older browsers).
+Desktop web (the `min-width: 1024px` shell) is denser than phones: CSS lengths
+read at 0.9 of their phone size, and px font sizes of 11px or more stop at
+11px. That density is generated at build time, not applied as a document zoom.
+`frontend/scripts/postcss-desktop-density.mjs` follows each CSS rule that sets
+px or rem lengths with a desktop copy: the rule's declarations from the first
+scaled one onwards, in order (so a later refinement such as `border-top: 0`
+after `border:` still wins), with px scaled by 0.9 and rounded to whole pixels
+(box sizes to even pixels so centred glyphs stay centred; hairlines never drop
+below 1px) and rem kept rem-relative through CSS `round()`, so the reader's
+browser font size still applies. Text and edges land on whole pixels and render
+as crisply as other desktop apps, where the old `zoom: 0.9` painted fractional
+sizes. Rules desktop never matches (max-width below 1024px) and keyframes are
+left alone; touch-only rules are scaled too, so a landscape iPad matches the
+old zoom. rem custom properties scale unrounded (Tailwind multiplies
+`--spacing` before use, and `round()` would break them in older browsers).
 
 The copies are gated on the `mobius-desktop-density` class on `<html>` through
 a zero-specificity `:where()`, and only the shell sets that class, so login,
@@ -528,6 +528,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | `AssistantReply.jsx` | Owns one logical reply across hidden committed steers: selects live/saved source rows, retains their keyed anchors and activity, renders their blocks through `MsgContent.jsx`, and places one lazy References disclosure after the reply |
 | `QuestionCard.jsx` | AskUserQuestion UI (gates the turn) |
 | `QueuedMessages.jsx` | Tray of messages queued while a turn streams |
+| `SteerSending.jsx` | "Sending…" for a steered message until the agent's cut: a line under its transcript row, or a foot row while that line is out of view |
 | `CompactionCard.jsx` | Compaction summary affordance |
 | `Attachments.jsx` | File/image attachment previews |
 | `ConnectionStatus.jsx` | SSE reconnection indicator |
@@ -779,7 +780,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   anchor deficit through viewport changes until visible response activity or
   newer reader intent releases it (R6). A queued send may retain the minimum
   active-viewport deficit needed to keep the reading position when its composer
-  clears. That deficit and the latest-user deficit combine by maximum, never
+  clears; a manual Resume pressed from a reader hold takes the same hold, so the
+  shorter notice that replaces its recovery card cannot clamp the text. That deficit and the latest-user deficit combine by maximum, never
   addition; queued submission inherits neither question follow intent nor the
   keyboard ceiling. Content growth consumes the room and newer reader intent
   replaces the hold. Neither submission's temporary authority survives restore.
@@ -1171,7 +1173,9 @@ or a particular scroll mode.
   preserves that unrelated live stream.
 - **Steer = separate rows, one turn.** Steered queued messages render as separate
   transcript rows in send order (`insertMessageBatchByTs`), never one stranded
-  after the reply. The agent receives them joined by `\n\n` (clean paragraphs,
+  after the reply. Rows one cut commits together, including separate sends Claude
+  picked up at the same step, share a `provider_batch` and display as one message.
+  The agent receives them joined by `\n\n` (clean paragraphs,
   not a `\n` blob). The request binds to specific queued rows by their stable
   `cid` (`consume_pending_cids`; `_selected_force_steer_pending` selects by cid) —
   the earlier byte-for-byte content match existed only because no shared id
@@ -1291,14 +1295,27 @@ inherited recovery. Automatic results and parks cannot override held/settled wor
 
 An unfinished Goal retains responsibility until a truthful outcome, answerable
 saved card, or genuine automatic wake. The existing writer/continuation runner
-admits one bounded settlement pass after a clean unhanded ending; another such
-ending records a visible technical recovery failure, not a fabricated outcome.
-No separate Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
-Settlement and Goal labels share `chat_handoffs.goal_handoffs`: typed records
-for that exact Goal's cards, Waits, self-resuming helpers, claim dependencies,
-and eligible parks. A viable pending claim follow or owed automatic outcome
-prevents settlement; a missing or failed source is manual recovery, not a
-healthy handoff. The Goal presentation names the source chat and condition
+admits a bounded settlement follow-up after a clean unhanded ending. Each
+follow-up records how many Goal tasks were complete when it began
+(`continuation_json.goal_follow_up`), and resource, restart and capacity
+retries carry that mark forward. Another follow-up is admitted only when the
+Goal has more completed tasks than that mark; owner input, a manual Resume or
+a new Wait, helper or dependency result starts without a mark. A follow-up that completes no task and ends unhanded
+records a visible technical recovery failure, not a fabricated outcome. There
+is no numeric cap: every further pass is bought by a completed task recorded
+in a new plan revision, the count is a high-water mark (reopening a task does
+not raise it, and plan edits never remove tasks), and Stop, holds, dismissal,
+owner cards and resource admission still win before this seam. No separate
+Goal worker, unlimited retry, or automatic crash/Stop recovery exists.
+Settlement, claim-source checks and Goal labels read one answer,
+`GoalHandoffs.next_step_owner`, built from typed records for that exact Goal's
+cards, Waits, self-resuming helpers, claim dependencies and parks: running,
+owner input, queued work, a Wait, a helper, a dependency or an automatic park
+owns the next step; a manual park, or only a Wait result held for Resume, does
+not, and the owner sees Resume. After a clean ending, `after_clean_end` gives exactly one of owned, a
+follow-up, or the visible unfinished note. A viable pending claim follow or
+owed automatic outcome owns the next step; a missing or failed source is
+manual recovery, not a healthy handoff. The Goal presentation names the source chat and condition
 without implying a polling deadline;
 chat-wide handoff guards conflicting actions without borrowing another task's
 question. Retired revision-budget columns remain inert historical schema.

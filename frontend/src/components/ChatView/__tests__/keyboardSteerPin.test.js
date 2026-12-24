@@ -137,3 +137,22 @@ test('a reader who scrolled up keeps their place when a message is steered in', 
   await steer(page, NEXT)
   assert.equal(await page.locator(`${chat} .chat__scroll`).evaluate(scroller => Math.round(scroller.scrollTop)), before)
 }))
+
+test('a steer tap that lands as the connection drops leaves the message queued', { skip }, () => pinnedWithKeyboard(async page => {
+  await queue(page, NEXT)
+  await page.locator(`${chat} .queued__steer:not([disabled])`).waitFor()
+  // One task: the tap reaches the control before React can hide it.
+  await page.evaluate(selector => {
+    const button = document.querySelector(selector)
+    window.dispatchEvent(new Event('offline'))
+    button.click()
+  }, `${chat} .queued__steer`)
+  await settled(page)
+  assert.deepEqual(await page.evaluate(() => window.turn.queued), [NEXT], 'no steer was sent')
+  await page.locator(`${chat} .queued__row`).filter({ hasText: NEXT }).waitFor()
+  assert.equal(await page.locator(`${chat} [data-steer-pending]`).count(), 0)
+  // Once the connection is back the same control works.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await page.locator(`${chat} .queued__steer:not([disabled])`).tap()
+  await steered(page, NEXT)
+}))

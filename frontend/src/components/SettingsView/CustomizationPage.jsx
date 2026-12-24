@@ -184,7 +184,8 @@ export default function CustomizationPage({ appearanceToggle }) {
     const countAtOpen = writes.count
     body(api.theme.customization()).then((res) => {
       if (!live) return
-      setChoices({ accents: res.accents || [], backgrounds: res.backgrounds || [], ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
+      const accents = res.accents || []
+      setChoices({ accents, themeAccent: res.theme_accent || '', backgrounds: res.backgrounds || [], ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
       // A write that finished after this request left may be newer than its answer.
       const current = writes.count !== countAtOpen ? writes.saved : res.customization || {}
       setSaved(current)
@@ -282,13 +283,19 @@ export default function CustomizationPage({ appearanceToggle }) {
 
   const reset = () => write(() => api.theme.resetCustomization(), 'Could not reset. Check your connection and try again.')
 
-  const accent = draft.accent || ''
+  // The first swatch is the default: the theme's own accent (Möbius purple
+  // unless the theme brings another), in its own colour. Choosing it saves
+  // nothing, so that colour is not offered a second time among the others.
+  const themeAccent = choices?.themeAccent || ''
+  const accent = draft.accent === themeAccent ? '' : draft.accent || ''
   const hasSaved = !same(saved, {})
   const locked = !choices || busy
-  const accentValues = ['', ...(choices?.accents || []).map(({ value }) => value)]
+  const accentLabels = new Map((choices?.accents || []).map(({ value, label }) => [value, label]))
+  const accentValues = ['', ...[...accentLabels.keys()].filter((value) => value !== themeAccent)]
+  const accentName = (value) => value
+    ? accentLabels.get(value) || value
+    : `${accentLabels.get(themeAccent) || 'Theme'} (default)`
   const pickAccent = (value) => pick({ accent: value })
-
-  const accentLabel = accent ? (choices?.accents || []).find(({ value }) => value === accent)?.label || accent : 'Theme'
 
   // Each background swatch shows its page and panel in the mode Möbius is in.
   const background = draft.background || ''
@@ -364,22 +371,22 @@ export default function CustomizationPage({ appearanceToggle }) {
                 <div className="settings-item settings-item--block customize__row customize__row--accent">
                   <span className="settings-item__body">
                     <span className="settings-item__title" id="customize-accent-title">Accent color</span>
-                    <span className="settings-item__sub settings-item__sub--wrap">A small detail: dots, focus rings and the selected item.</span>
+                    <span className="settings-item__sub settings-item__sub--wrap">The Send button, counts, dots and focus rings.</span>
                   </span>
                   <div className="customize__swatches" role="radiogroup" aria-labelledby="customize-accent-title">
                     {accentValues.map((value, index) => {
-                      const label = value ? choices.accents[index - 1].label : 'Theme'
+                      const color = value || themeAccent
                       return (
                         <button
                           key={value || 'theme'}
                           type="button"
                           role="radio"
                           aria-checked={accent === value}
-                          aria-label={value ? label : "Theme's own accent"}
-                          title={value ? label : "Theme's own accent"}
+                          aria-label={accentName(value)}
+                          title={accentName(value)}
                           tabIndex={accent === value ? 0 : -1}
-                          className={`customize__swatch${value ? '' : ' customize__swatch--theme'}${LIGHT_SWATCH.has(value) ? ' customize__swatch--light' : ''}`}
-                          style={value ? { '--swatch': value } : undefined}
+                          className={`customize__swatch${color ? '' : ' customize__swatch--unread'}${LIGHT_SWATCH.has(color) ? ' customize__swatch--light' : ''}`}
+                          style={color ? { '--swatch': color } : undefined}
                           onClick={() => pickAccent(value)}
                           onKeyDown={(event) => radioKeys(event, accentValues, index, pickAccent)}
                           disabled={locked}
@@ -393,7 +400,7 @@ export default function CustomizationPage({ appearanceToggle }) {
                       )
                     })}
                   </div>
-                  <span className="customize__selected" aria-hidden="true">Selected: {accentLabel}</span>
+                  <span className="customize__selected" aria-hidden="true">Selected: {accentName(accent)}</span>
                 </div>
                 <div className="settings-item settings-item--block customize__row customize__row--accent">
                   <span className="settings-item__body">

@@ -390,10 +390,14 @@ for (const width of [390, 900]) {
 }
 
 
-test('attachments preserve the text column and height budget in a short viewport', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 360 })
+// Each at its card's floor: a phone's is 40px, any wider view's 24px.
+for (const { width: viewport, room, budget, floor } of [
+  { width: 390, room: 222, budget: 111, floor: 40 },
+  { width: 700, room: 360, budget: 180, floor: 24 },
+]) test(`attachments preserve the text column and height budget in a short ${viewport}px viewport`, async ({ page }) => {
+  await page.setViewportSize({ width: viewport, height: 360 })
   const editor = await open(page)
-  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '360px'))
+  await page.evaluate(room => document.querySelector('.chat').style.setProperty('--composer-room', `${room}px`), room)
   for (const source of ['', 'A short draft', 'A longer draft with wrapped text. '.repeat(100)]) {
     await page.evaluate(value => window.composerFixture.replace(value), source)
     await expect.poll(() => text(page)).toBe(source)
@@ -407,22 +411,22 @@ test('attachments preserve the text column and height budget in a short viewport
         actionLeft: box('.chat__action').left, trayBottom: box('.chat__attach-tray').bottom,
         textTop: box('.chat__input-line').top }
     })
-    expect(layout.height).toBeLessThanOrEqual(181)
+    expect(layout.height).toBeLessThanOrEqual(budget + 1)
     expect(layout.textRight).toBeLessThan(layout.actionLeft)
     expect(layout.trayBottom).toBeLessThanOrEqual(layout.textTop)
     expect(await text(page)).toBe(source)
-    // Even at the 24px floor the card keeps its one-line name, and an upload
+    // Even at its floor the card keeps its one-line name, and an upload
     // spinner leads that line instead of covering it.
     for (const status of ['ready', 'uploading']) {
       await page.evaluate(status => window.composerFixture.attachments([{ id: 'sample', name: 'sample.txt', status, mime_type: 'text/plain' }]), status)
-      await expect.poll(() => page.locator('.chat__attach-card--file').evaluate(card => {
+      await expect.poll(() => page.locator('.chat__attach-card--file').evaluate((card, floor) => {
         const box = element => element?.getBoundingClientRect()
         const name = box(card.querySelector('.chat__attach-card-name'))
         const spin = box(card.querySelector('.chat__attach-card-spin'))
-        return card.getBoundingClientRect().height === 24 && name.width > 0 && name.height > 0
+        return card.getBoundingClientRect().height === floor && name.width > 0 && name.height > 0
           && name.right <= box(card.querySelector('.chat__attach-card-remove')).left
           && (!spin || spin.right <= name.left)
-      })).toBe(true)
+      }, floor)).toBe(true)
     }
     await page.getByRole('button', { name: 'Remove sample.txt' }).click()
     await expect(page.locator('.chat__attach-tray')).toHaveCount(0)
@@ -541,8 +545,9 @@ test('a caret placed far from the lines in view is scrolled into view', async ({
 })
 
 // A phone with the keyboard up leaves the chat ~470px. Half of that, minus a
-// full 96px card, used to leave the owner ~4 lines of their own message.
-for (const width of [412, 1280]) {
+// full 96px card, used to leave the owner ~4 lines of their own message. A
+// phone's composer may take two thirds instead, and its card stays 72px.
+for (const { width, budget } of [{ width: 412, budget: 316 }, { width: 1280, budget: 237 }]) {
   test(`attached drafts show six complete lines and readable filenames at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 520 })
     await open(page)
@@ -584,9 +589,10 @@ for (const width of [412, 1280]) {
     })
     expect(layout.firstTop).toBeGreaterThanOrEqual(layout.scrollerTop - 1)
     expect(layout.sixthBottom).toBeLessThanOrEqual(layout.scrollerBottom + 1)
-    expect(layout.cardHeight).toBeGreaterThan(24)
+    if (width === 412) expect(layout.cardHeight).toBe(72)
+    else expect(layout.cardHeight).toBeGreaterThan(24)
     expect(layout.filenameReadable).toBe(true)
-    expect(layout.pillHeight).toBeLessThanOrEqual(474 / 2 + 1)
+    expect(layout.pillHeight).toBeLessThanOrEqual(budget + 1)
   })
 }
 

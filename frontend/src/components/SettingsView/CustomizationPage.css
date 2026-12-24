@@ -70,15 +70,17 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: var(--swatch);
+  background: var(--swatch, var(--muted));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
 }
+/* The theme's accent is written in a form Settings cannot show. */
+.customize__swatch--unread { color: var(--bg); }
 /* A background shows its page and one of its panels, split on the diagonal. */
 .customize__swatch--bg .customize__dot {
   background: linear-gradient(135deg, var(--swatch-page) 50%, var(--swatch-panel) 50%);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 22%, transparent);
 }
-/* "Theme": no colour of its own, the theme's accent stays. */
+/* "Theme": no background of its own, the theme's stays. */
 .customize__swatch--theme { color: var(--bg); }
 .customize__swatch--theme .customize__dot { background: var(--muted); box-shadow: none; }
 

@@ -10,15 +10,18 @@ export function defaultProjectName(template) {
   return `Untitled ${name.toLowerCase()}`
 }
 
+// One word for a type's tile, where "Type" is already said: "App project" is
+// App and "LaTeX document" is LaTeX.
+export function shortTypeName(template) {
+  const name = String(template?.name || '').trim()
+  return name.replace(/\s+(project|document)$/i, '') || name
+}
+
 // Core templates and installed Project apps compose; names and glyph kinds do
 // not decide which providers are allowed into the picker.
 export function globalProjectTemplates(templates) {
   const rows = (Array.isArray(templates) ? templates : []).filter(t => !t.retired)
   return [...rows.filter(t => t.source_app_id == null), ...rows.filter(t => t.source_app_id != null)]
-}
-
-export function projectAppTemplates(templates) {
-  return globalProjectTemplates(templates).filter(t => t.source_app_id != null)
 }
 
 export function normalizeProjectColor(value) {
@@ -34,5 +37,6 @@ export function projectIdentityTone(value) {
   return {
     kind: projectTypeKind(value),
     accent: custom || 'var(--text)',
+    tinted: custom != null,
   }
 }

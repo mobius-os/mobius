@@ -394,6 +394,10 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **System packages and other installs.** Anything else the app needs installed
+  in the container, such as a Debian package or a global npm tool, is lost on
+  the next image unless `mobius.json` declares it under `"setup"`. The format
+  and the rule are in `platform-maintenance.md` ("Dependencies").
 - **A model provider (models in the picker for every chat and agent).**
   `"model_provider"` declares one HTTPS provider, its vault key and its models;
   the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
@@ -875,6 +879,8 @@ const { entries: records, complete: recordsComplete } =
 window.mobius.online                        // boolean
 await window.mobius.storage.pendingCount()  // unsynced writes — for sync logic only, never rendered as UI
 ```
+
+`set()`, `setText()`, `setBlob()` and `remove()` resolve `{ synced: true }` once the server accepted the write (removing a path that is already absent counts) and `{ queued: true }` when the server has not accepted it yet: it is saved on this device only and syncs later, or a newer write on the same path replaced it and reports its own outcome. A write the server refuses rejects with an error whose `code` is `'dead_letter'` (with its HTTP `status`), and the local copy returns to the server's value. Catch it where the person acted and tell them; never report a refused delete as done.
 
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 

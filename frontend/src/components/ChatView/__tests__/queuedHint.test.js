@@ -1,17 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { queuedHint } from '../queuedHint.js'
+import { queuedHint, queuedHintMatters } from '../queuedHint.js'
 
-test('a live turn keeps the original "after the current turn finishes" copy', () => {
+test('a live turn says the message sends after it', () => {
   assert.equal(
     queuedHint({ turnActive: true, online: true, restarting: false }),
-    'Will send after the current turn finishes',
+    'Sends after this turn',
   )
   // turnActive dominates even while offline/restarting — a real turn IS running.
   assert.equal(
     queuedHint({ turnActive: true, online: false, restarting: true }),
-    'Will send after the current turn finishes',
+    'Sends after this turn',
   )
 })
 
@@ -51,4 +51,14 @@ test('a shared-browser guest is told the owner sends the held rows', () => {
     'Waiting for the owner to send')
   assert.equal(queuedHint({ turnActive: true, held: 1, total: 2, sharedGuest: true }),
     '1 waiting for the owner; the rest send after this turn')
+})
+
+
+test('only a wait the owner could mistake for stuck must stay on screen', () => {
+  assert.equal(queuedHintMatters({ turnActive: true }), false, 'it simply follows the turn')
+  assert.equal(queuedHintMatters({ turnActive: true, online: false }), false)
+  assert.equal(queuedHintMatters({ turnActive: false }), false, 'about to send')
+  assert.equal(queuedHintMatters({ turnActive: false, online: false }), true)
+  assert.equal(queuedHintMatters({ turnActive: false, restarting: true }), true)
+  assert.equal(queuedHintMatters({ turnActive: true, held: 1 }), true)
 })

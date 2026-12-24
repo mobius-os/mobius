@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now, parse_time, pending_step,
-  read_state, record_run, update_state,
+  KEEPS_OWNER_STEP, OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now,
+  owner_step, parse_time, pending_step, read_state, record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -82,6 +82,10 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   def commit(state: dict) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
+    if snapshot.get("pending") and state.get("pending") != snapshot["pending"]:
+      # The owner cancelled that step while this tick was looking at it.
+      applied["result"] = RunResult(None)
+      return
     res = result
     if (res.pending and not state["schedule"].enabled
         and (res.pending["stage"] in ("restart", "agent")
@@ -90,8 +94,15 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
     state["pending"] = res.pending
+    step = owner_step(state)
+    if res.outcome == "skipped_unfinished" and step and step == state.get("last_run"):
+      # The earlier line still names the owner's step. A skip would bury it
+      # and send a second notice, so the record stays as that run left it.
+      applied["result"] = RunResult(None)
+      return
     # A postponed restart stays owed to its release until the next run retries it.
-    state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
+    if res.outcome not in KEEPS_OWNER_STEP:
+      state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
     if res.outcome is not None:
       record_run(state, res.outcome, target_sha=res.target_sha,
                  chat_id=res.chat_id, detail=res.detail)
@@ -284,21 +295,45 @@ async def _catch_up_finished(state: dict) -> None:
   Last run says Updated (at the run's own time) instead of asking for a step
   that no longer exists."""
   last = state.get("last_run")
-  if not last or last["outcome"] not in WAITS_FOR_OWNER:
+  line = last if last and last["outcome"] in WAITS_FOR_OWNER else None
+  # A step kept through a later failed check is watched under that newer line.
+  waiting = line or owner_step(state)
+  if not waiting:
     return
   try:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
     return
-  if not await asyncio.to_thread(_installed, status, last["target_sha"]):
+  if not await asyncio.to_thread(_installed, status, waiting["target_sha"]):
+    await _stand_down(state, status)
     return
 
   def mutate(fresh: dict) -> None:
     if fresh.get("pending") or fresh.get("last_run") != last:
       return
+    if not line:
+      fresh["owner_step"] = None
+      return
     record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
     fresh["last_run"]["at"] = last["at"]
+
+  await asyncio.to_thread(update_state, mutate)
+
+
+async def _stand_down(state: dict, status: dict) -> None:
+  """With the schedule off no later run looks at the update again, so the
+  owner's step is dropped once nothing is half-done: they cancelled or
+  declined it, and Settings offers it again by itself."""
+  step = owner_step(state)
+  if state["schedule"].enabled or not step:
+    return
+  if await asyncio.to_thread(_half_done, status, step["target_sha"]):
+    return
+
+  def mutate(fresh: dict) -> None:
+    if owner_step(fresh) == step and not fresh["schedule"].enabled:
+      fresh["owner_step"] = None
 
   await asyncio.to_thread(update_state, mutate)
 
@@ -326,6 +361,20 @@ def _installed(status: dict, target: str | None) -> bool:
   one a run stopped on."""
   return (
     not status["needs_restart"] and status["unfinished_update"] is None
+    and platform_update.release_contains(target, status["installed_release_sha"])
+  )
+
+
+def _half_done(status: dict, target: str | None) -> bool:
+  """The run's release is parked, prepared, or installed and waiting for its
+  restart, itself or inside a newer one. Another release's update does not count."""
+  unfinished = status["unfinished_update"]
+  if unfinished is None and status["state"] == "conflict":
+    return True
+  if unfinished and platform_update.release_contains(target, unfinished["target_sha"]):
+    return True
+  return bool(
+    status["needs_restart"]
     and platform_update.release_contains(target, status["installed_release_sha"])
   )
 

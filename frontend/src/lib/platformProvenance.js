@@ -1,4 +1,6 @@
-export function formatUpstreamCommitDate(value, locale, timeZone) {
+/** A version's day, with the year only when it is not the current one, so a
+ *  labelled version stays on one line on a phone. */
+export function formatUpstreamCommitDate(value, locale, timeZone, now = new Date()) {
   if (typeof value !== 'string' || !value) return ''
   const bare = /^\d{4}-\d{2}-\d{2}$/.test(value)
   const date = new Date(bare ? `${value}T12:00:00Z` : value)
@@ -11,10 +13,11 @@ export function formatUpstreamCommitDate(value, locale, timeZone) {
   // `%cI`, they still agree for that viewer.
   const zone = bare ? 'UTC' : timeZone
   try {
+    const year = new Intl.DateTimeFormat('en', { year: 'numeric', timeZone: zone })
     return new Intl.DateTimeFormat(locale, {
       day: 'numeric',
       month: 'short',
-      year: 'numeric',
+      year: year.format(date) === year.format(now) ? undefined : 'numeric',
       timeZone: zone,
     }).format(date)
   } catch {

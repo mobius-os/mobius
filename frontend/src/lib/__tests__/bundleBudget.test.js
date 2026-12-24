@@ -21,3 +21,21 @@ test('the first-paint closure follows minified static imports but not dynamic on
 test('optional editor, math, model picker and on-request cards stay out of first paint', () => {
   for (const name of ['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel', 'SideQuestionCard', 'SharedFolderUploadPrompt', 'hostRuntime']) assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
 })
+
+test('the image viewer and the drawer apps pane and sheets stay out of first paint', () => {
+  for (const name of ['ImageLightboxViewer', 'AppsDirectory', 'InstallSheet', 'ShareAppSheet']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})
+
+test('optional shell dialogs stay out of the first paint', () => {
+  for (const name of ['GlobalSearch', 'KeyboardShortcutsDialog', 'NotificationsView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})
+
+test('the key request card and the edit diff viewer stay out of the first paint', () => {
+  for (const name of ['KeyQuestionCard', 'KeyRequest', 'ToolEditPreview', 'DiffView']) {
+    assert.ok(DEFERRED_CHUNK_NAMES.includes(name), name)
+  }
+})

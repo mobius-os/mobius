@@ -72,7 +72,7 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-const ACCENTS = [{ value: '#22d3ee', label: 'Cyan' }, { value: '#ebbcba', label: 'Rose' }]
+const ACCENTS = [{ value: '#8b6cf7', label: 'Möbius' }, { value: '#22d3ee', label: 'Cyan' }, { value: '#ebbcba', label: 'Rose' }]
 const theme = (name, extra = {}) => ({ css: `:root { --fixture: ${name}; }`, bg: '#000000', mode: 'dark', ...extra })
 const json = (route, body) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
 
@@ -95,7 +95,7 @@ function intercept(page) {
 }
 
 const CHOICES = {
-  accents: ACCENTS, corners: ['sharp', 'default', 'round'],
+  accents: ACCENTS, theme_accent: '#8b6cf7', corners: ['sharp', 'default', 'round'],
   sidebar: ['shown', 'icons', 'hidden', 'auto'], text: ['default', 'large'],
   density: ['comfortable', 'compact'], chat_width: ['normal', 'wide'],
 }
@@ -211,7 +211,7 @@ test('arrow keys move the choice within a group, one Tab stop each', { skip }, a
       .map((group) => group.querySelectorAll('[role="radio"]:not([tabindex="-1"])').length))
     assert.ok(stops.length >= 6 && stops.every((count) => count === 1), String(stops))
     const accent = page.getByRole('radiogroup', { name: 'Accent color', exact: true })
-    const themeAccent = accent.getByRole('radio', { name: "Theme's own accent", exact: true })
+    const themeAccent = accent.getByRole('radio', { name: 'Möbius (default)', exact: true })
     const background = page.getByRole('radiogroup', { name: 'Background', exact: true })
     const themeBackground = background.getByRole('radio', { name: "Theme's own background", exact: true })
     const corners = page.getByRole('radiogroup', { name: 'Corner style', exact: true })
@@ -224,7 +224,7 @@ test('arrow keys move the choice within a group, one Tab stop each', { skip }, a
     await json(await take('POST', '/api/theme/customization/preview'), theme('rose'))
     assert.equal(await accent.getByRole('radio', { name: 'Rose', exact: true }).getAttribute('aria-checked'), 'true')
     await paintedSoon(page, 'rose')
-    // Past the last swatch it wraps to Theme, the saved look (no preview request).
+    // Past the last swatch it wraps to the default, the saved look (no preview request).
     await page.keyboard.press('ArrowRight')
     await paintedSoon(page, 'saved')
     assert.equal(await themeAccent.getAttribute('aria-checked'), 'true')
@@ -457,7 +457,7 @@ test('Reset on its way when the page is left and reopened: locked, then the defa
     assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), true)
     await json(write, theme('saved', { customization: {} }))
     await paintedSoon(page, 'saved')
-    await page.waitForFunction(() => document.querySelector('[aria-label="Theme\'s own accent"]')?.getAttribute('aria-checked') === 'true')
+    await page.waitForFunction(() => document.querySelector('[aria-label="Möbius (default)"]')?.getAttribute('aria-checked') === 'true')
     assert.equal(await page.getByRole('button', { name: 'Reset to defaults' }).isDisabled(), true)
   } finally { await context.close() }
 })

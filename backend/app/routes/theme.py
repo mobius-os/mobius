@@ -110,8 +110,13 @@ def get_customization(
   _: models.Owner = Depends(get_current_owner),
   settings: Settings = Depends(get_settings),
 ):
-  """Settings → Customization: the saved choices and what can be chosen."""
-  return {"customization": theme_custom.read(settings.data_dir), **theme_custom.choices()}
+  """Settings → Customization: the saved choices, what can be chosen, and the
+  accent the theme itself has, which is the default."""
+  source = _theme_source(settings.data_dir)
+  mode = _theme_mode_for(settings.data_dir, source)
+  base = source if source is not None else DEFAULT_THEME
+  return {"customization": theme_custom.read(settings.data_dir),
+          "theme_accent": theme_custom.theme_accent(base, mode), **theme_custom.choices()}
 
 
 @router.post("/customization/preview", dependencies=[Depends(reject_cross_site)])

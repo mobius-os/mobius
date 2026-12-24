@@ -23,6 +23,8 @@
 .project-copy__files small { flex:0 0 auto; margin:0; font-variant-numeric:tabular-nums; }
 .project-copy__boundary,.project-copy__warning { padding:12px; background:var(--surface); border-radius:10px; }
 .project-copy__error { color:var(--danger); }
+.project-copy__left-out p { margin:6px 0; color:var(--muted); font-size:13px; }
+.project-copy__left-out ul { margin:0; padding-left:18px; max-height:160px; overflow:auto; overflow-wrap:anywhere; font-size:13px; }
 .project-copy__result { display:grid; gap:8px; }
 .project-copy__result p { margin:0; }
 .project-copy__result button { justify-self:start; }

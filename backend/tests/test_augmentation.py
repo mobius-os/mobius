@@ -1313,6 +1313,46 @@ def test_queued_attachment_edit_adds_files_in_place_and_claims_them(client, db, 
   assert next(item for item in chat.uploads if item["name"] == "new.png")["claimed"] is True
 
 
+def test_queued_attachment_edit_removes_a_file_and_returns_it_to_drafts(client, db, auth, chat):
+  path = f"/api/chats/{chat.id}"
+  for name in ("keep.png", "drop.png", "new.png"):
+    up = client.post(
+      f"{path}/uploads", files=[("files", (name, io.BytesIO(b"image"), "image/png"))],
+      headers=auth,
+    )
+    assert up.status_code < 300, up.text
+  file = lambda name: {"name": name, "size": 5, "mime_type": "image/png"}
+  db.refresh(chat)
+  chat.uploads = [{**item, "claimed": item["name"] != "new.png"} for item in chat.uploads]
+  chat.pending_messages = [
+    {"role": "user", "content": "look", "ts": 100, "cid": "edit",
+     "attachments": [file("keep.png"), file("drop.png")]},
+  ]
+  db.commit()
+  claimed = lambda: {item["name"]: item["claimed"] for item in chat.uploads}
+
+  patch = f"{path}/pending/edit"
+  request = {"content": "look", "remove_attachments": ["drop.png"], "add_attachments": ["new.png"]}
+  first = client.patch(patch, headers=auth, json=request)
+  assert first.status_code == 200, first.text
+  assert client.patch(patch, headers=auth, json=request).json() == first.json()
+  edited = first.json()["pending_messages"][0]
+  assert edited["attachments"] == [file("keep.png"), file("new.png")]
+  assert "drop.png" not in edited["content"], "the agent is not told about a removed file"
+  db.refresh(chat)
+  assert claimed() == {"keep.png": True, "drop.png": False, "new.png": True}
+
+  # The last file can go while text remains, but never the whole message.
+  everything = ["keep.png", "new.png"]
+  empty = client.patch(patch, headers=auth, json={"content": " ", "remove_attachments": everything})
+  assert empty.status_code == 422
+  text_only = client.patch(patch, headers=auth, json={"content": "look", "remove_attachments": everything})
+  assert text_only.status_code == 200, text_only.text
+  row = text_only.json()["pending_messages"][0]
+  assert row["content"] == "look"
+  assert "attachments" not in row
+
+
 def test_unmaterialized_outbox_file_cannot_be_sent_as_caption_only(client, auth, chat):
   refused = client.post(
     f"/api/chats/{chat.id}/messages", headers=auth,

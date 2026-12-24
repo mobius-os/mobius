@@ -37,6 +37,9 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
 
   useEffect(() => {
     let cancelled = false
+    // The caller's handlers now, or (co-editing no longer offered) as they were.
+    let joinedWith = null
+    const handlers = () => callbacks.current.live || joinedWith
     Promise.all([
       import('./codeEditorSetup.js'),
       initial.current.live ? import('../../lib/liveDocument.js') : null,
@@ -59,6 +62,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
       })
       if (liveModule && start.live) {
         const options = start.live
+        joinedWith = options
         // The session's text is in the editor's form ("\n" lines); everything
         // handed back to the page is in the file's own style.
         const fileText = text => toFileText(text, editorRef.current?.lineBreak() ?? lineBreak)
@@ -67,19 +71,19 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
           token: options.token,
           renewToken: options.renewToken,
           path: options.path,
-          opened: toEditorText(options.opened ?? start.value, lineBreak),
+          opened: () => toEditorText(handlers().opened ?? start.value, lineBreak),
           host: editorRef.current.liveHost,
-          onUp: text => { liveUpRef.current = true; callbacks.current.live?.onUp?.(fileText(text)) },
-          onPending: pending => callbacks.current.live?.onPending?.(pending),
+          onUp: text => { liveUpRef.current = true; handlers().onUp?.(fileText(text)) },
+          onPending: pending => handlers().onPending?.(pending),
           onPeers: peers => {
             editorRef.current?.liveHost.showPeers(peers)
-            callbacks.current.live?.onPeers?.(peers)
+            handlers().onPeers?.(peers)
           },
           onEnd: handoff => {
             liveUpRef.current = false
             liveRef.current = null
             // Still open here, or closed with typing never confirmed.
-            ;(callbacks.current.live?.onEnd || options.onEnd)?.({
+            handlers().onEnd?.({
               ...handoff, base: fileText(handoff.base), text: fileText(handoff.text), mounted: !cancelled,
             })
           },
@@ -89,7 +93,18 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
     }).catch(() => { /* keep the textarea fallback */ })
     return () => {
       cancelled = true
-      if (liveRef.current) callbacks.current.live?.onDetach?.()
+      if (liveRef.current) {
+        // Closing with typing not yet confirmed: the text, what it was typed
+        // on, and a way to end the session now (else it ends once confirmed).
+        const { pending, confirmed, stop } = liveRef.current
+        const lineBreak = editorRef.current.lineBreak()
+        handlers().onDetach?.({
+          pending: pending(),
+          base: toFileText(confirmed(), lineBreak),
+          text: toFileText(editorRef.current.liveHost.state().doc.toString(), lineBreak),
+          stop,
+        })
+      }
       liveRef.current?.detach()
       editorRef.current?.destroy()
       editorRef.current = null
