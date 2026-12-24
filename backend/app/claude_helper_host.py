@@ -19,8 +19,10 @@ helper's exact task and model:
 - Stop is a control request (``stop_task``), no model involved.
 
 The host remembers its Claude session id, so a follow-up can reach an earlier
-helper by id even after the host restarted; a helper the new host cannot
-reach is reseeded from its chat history instead.
+helper by id even after the host restarted. Möbius never replays a helper's
+work: a helper lost with its host cannot take a follow-up
+(``follow_up_cannot_resume``), and one the new host cannot reach returns for
+its parent's review.
 """
 
 from __future__ import annotations
@@ -82,8 +84,8 @@ def resume_reference(host_session_id: str | None, turn: "HelperTurn") -> str:
   """The session reference a helper's next follow-up resumes from.
 
   A helper lost with its host keeps no agent: messaging that agent in a new
-  host would start it fresh without its task, so the follow-up instead
-  reseeds it from its own durable chat history.
+  host would start it fresh without its task, and replaying the task could
+  repeat finished work, so its follow-ups are refused.
   """
   if turn.host_lost:
     return f"{SESSION_PREFIX}{host_session_id or ''}::"
@@ -111,6 +113,17 @@ async def record_reference(chat_id: str, reference: str) -> None:
     log.warning(
       "helper session reference not saved chat_id=%s", chat_id, exc_info=True,
     )
+
+
+def follow_up_cannot_resume(session_id: str | None) -> bool:
+  """Whether a helper's saved session names a host but no agent to message.
+
+  Its next turn would only be refused once started (``run_claude_host_turn``;
+  a private runner refuses a delegated turn it cannot resume too), so a
+  follow-up is refused before it starts (``delegations.followup_refusal``).
+  """
+  return bool(session_id and session_id.startswith(SESSION_PREFIX)
+              and parse_session(session_id)[1] is None)
 
 
 def parse_session(

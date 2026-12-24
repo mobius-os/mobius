@@ -581,8 +581,11 @@ _PER_TURN_OPTIONS = frozenset({
   "resume", "fork_session", "resume_session_at",
 })
 # The chat's scratch is stable for the chat, and the CLI's own temporary files
-# belong on that bounded volume too, so the process keeps it.
-_WARM_PROCESS_KEEPS = ("TMPDIR", "TMP", "TEMP")
+# belong on that bounded volume too, so the process keeps it. The control
+# server lists spawn_agent's providers once, from the process's environment;
+# that list is non-secret and part of the fingerprint, so a change of it
+# starts a new process.
+_WARM_PROCESS_KEEPS = ("TMPDIR", "TMP", "TEMP", "MOBIUS_HELPER_PROVIDERS")
 
 
 def _warm_process_env(env: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
