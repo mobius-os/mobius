@@ -5,10 +5,12 @@ database for whatever slowed the request (2026-12-24).
 """
 
 import logging
+import sqlite3
 import time
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from app import app_tools, connect_outbound, database, models
 from app.app_capabilities import contract_from_manifest
@@ -73,6 +75,46 @@ def test_a_slow_query_is_named_as_the_cause(monkeypatch, caplog):
       "pause", 0, lambda: time.sleep(0.1) or 1,
     )
     connection.execute(text("SELECT pause()")).all()
+
+  assert _query_ms(_slow_request(monkeypatch, caplog, work)) >= 90
+
+
+def test_reading_rows_counts_as_query_time(monkeypatch, caplog):
+  def work(connection):
+    connection.connection.driver_connection.create_function(
+      "pause", 1, lambda row: time.sleep(0.01) or row,
+    )
+    connection.execute(text(
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) "
+      "SELECT pause(i) FROM n"
+    )).all()
+
+  assert _query_ms(_slow_request(monkeypatch, caplog, work)) >= 90
+
+
+def test_a_slow_commit_counts_as_query_time(monkeypatch, caplog):
+  def work(connection):
+    connection.execute(text("SELECT 1"))
+    # SQLite traces the COMMIT it runs, so this is time spent inside commit().
+    connection.connection.driver_connection.set_trace_callback(
+      lambda statement: statement == "COMMIT" and time.sleep(0.1),
+    )
+    connection.exec_driver_sql("BEGIN")
+    connection.commit()
+
+  assert _query_ms(_slow_request(monkeypatch, caplog, work)) >= 90
+
+
+def test_waiting_for_a_lock_that_never_comes_counts_as_query_time(monkeypatch, caplog):
+  def work(connection):
+    holder = sqlite3.connect(database.engine.url.database)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+      connection.exec_driver_sql("PRAGMA busy_timeout=100")
+      with pytest.raises(OperationalError, match="locked"):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    finally:
+      holder.close()
 
   assert _query_ms(_slow_request(monkeypatch, caplog, work)) >= 90
 
