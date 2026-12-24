@@ -452,14 +452,26 @@ def claude_compact_window(data_dir: str) -> int | None:
 
 
 # Anthropic's default compaction size, used until Claude Code reports the
-# current one after a reply. Anthropic adjusts it remotely, per model.
+# current one after a reply. Anthropic adjusts it remotely, per model, and
+# rarely, so a reported size is not asked for again within the hour.
 CLAUDE_DEFAULT_COMPACT_WINDOW = 400_000
-_reported_compact_windows: dict[str, int] = {}
+_COMPACT_WINDOW_RECHECK_SECONDS = 60 * 60
+# model -> (reported size, time.monotonic() of the report)
+_reported_compact_windows: dict[str, tuple[int, float]] = {}
 
 
 def remember_default_compact_window(model: str, window: int) -> None:
   """Keep the default compaction size Claude Code reported for ``model``."""
-  _reported_compact_windows[model] = window
+  _reported_compact_windows[model] = (window, time.monotonic())
+
+
+def default_compact_window_is_recent(model: str) -> bool:
+  """Whether ``model``'s reported default is new enough not to ask again."""
+  reported = _reported_compact_windows.get(model)
+  return (
+    reported is not None
+    and time.monotonic() - reported[1] < _COMPACT_WINDOW_RECHECK_SECONDS
+  )
 
 
 def _with_compact_windows(
@@ -469,9 +481,10 @@ def _with_compact_windows(
   chosen = claude_compact_window(data_dir)
 
   def compact_window(entry: dict[str, Any]) -> int:
-    limit = chosen or _reported_compact_windows.get(
-      entry["id"], CLAUDE_DEFAULT_COMPACT_WINDOW,
+    reported, _ = _reported_compact_windows.get(
+      entry["id"], (CLAUDE_DEFAULT_COMPACT_WINDOW, 0.0),
     )
+    limit = chosen or reported
     return min(limit, entry["context_window"])
 
   return [

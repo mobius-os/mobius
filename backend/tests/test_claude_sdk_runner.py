@@ -5049,4 +5049,30 @@ async def test_claudes_default_compaction_size_is_learned_once_settled(
     await claude_sdk_runner._learn_default_compact_window(
       client, "claude-x", env, reused=reused,
     )
-  assert providers._reported_compact_windows == learned
+  sizes = {model: size for model, (size, _at) in providers._reported_compact_windows.items()}
+  assert sizes == learned
+
+
+@pytest.mark.asyncio
+async def test_a_recently_learned_compaction_size_is_not_asked_for_again(monkeypatch):
+  from app import providers
+
+  asked = []
+
+  class _Client:
+    async def get_context_usage(self):
+      asked.append(1)
+      return {"maxTokens": 400_000, "autocompactSource": "experiment"}
+
+  async def learn():
+    await claude_sdk_runner._learn_default_compact_window(
+      _Client(), "claude-x", {}, reused=True,
+    )
+
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  await learn()
+  await learn()
+  assert len(asked) == 1
+  monkeypatch.setattr(providers, "_COMPACT_WINDOW_RECHECK_SECONDS", 0)
+  await learn()
+  assert len(asked) == 2

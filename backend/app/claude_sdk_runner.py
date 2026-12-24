@@ -123,7 +123,9 @@ from app.viewed_images import chat_media_dir
 log = logging.getLogger(__name__)
 
 _CONTROL_MCP_READY_TIMEOUT_SECONDS = 10.0
-_CONTEXT_USAGE_TIMEOUT_SECONDS = 2.0
+# Nothing waits for this query; the bound only ends one that will never answer.
+_CONTEXT_USAGE_TIMEOUT_SECONDS = 15.0
+_compact_window_queries: set[asyncio.Task] = set()
 
 
 async def _await_control_mcp_ready(
@@ -401,17 +403,32 @@ async def _learn_default_compact_window(
   before that remote value arrives, and until then it reports the full window
   as ``model-default``; only a ``reused`` process is believed on that.
   """
-  if not model or "CLAUDE_CODE_AUTO_COMPACT_WINDOW" in env:
+  from app import providers
+  if (
+    not model or "CLAUDE_CODE_AUTO_COMPACT_WINDOW" in env
+    or providers.default_compact_window_is_recent(model)
+  ):
     return
-  from app.providers import remember_default_compact_window
   try:
     usage = await asyncio.wait_for(
       client.get_context_usage(), timeout=_CONTEXT_USAGE_TIMEOUT_SECONDS,
     )
     if reused or usage["autocompactSource"] != "model-default":
-      remember_default_compact_window(model, int(usage["maxTokens"]))
+      providers.remember_default_compact_window(model, int(usage["maxTokens"]))
   except Exception as exc:  # noqa: BLE001 — the gauge keeps its last size
-    log.info("Claude compaction size unavailable: %s", exc)
+    log.info("Claude compaction size unavailable: %r", exc)
+
+
+def _learn_default_compact_window_in_background(
+  client: ClaudeSDKClient, model: str | None, env: dict[str, str],
+  *, reused: bool,
+) -> None:
+  """Ask off the turn's path: a process's first query can take seconds."""
+  task = asyncio.get_running_loop().create_task(
+    _learn_default_compact_window(client, model, env, reused=reused),
+  )
+  _compact_window_queries.add(task)
+  task.add_done_callback(_compact_window_queries.discard)
 
 
 def _claude_process_group_id(client: ClaudeSDKClient) -> int | None:
@@ -2672,10 +2689,6 @@ async def run_claude_sdk_turn(
               helper_result = terminal
               break
           active_client.close_admission()
-          if clean_result and provider_id == "claude":
-            await _learn_default_compact_window(
-              client, _model, process_env, reused=reused,
-            )
           return terminal
         else:
           # EOF is not delivery. Leave unconsumed rows queued for the next
@@ -2849,6 +2862,11 @@ async def run_claude_sdk_turn(
             terminate_run_processes, base_env.get(RUN_MARKER_ENV),
             logger=log, label="Claude turn",
           ),
+        )
+        # Only a kept process is asked: one about to close would hold up the
+        # chat's next turn until it answered.
+        _learn_default_compact_window_in_background(
+          client, _model, process_env, reused=reused,
         )
         active_client.mark_finished()
         teardown.finish()
