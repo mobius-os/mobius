@@ -17,6 +17,7 @@ window.answer = 'save'
 window.removeFile = () => { file = null; return client.invalidateQueries({ queryKey: ['projects', 'knowledge-file'] }) }
 window.fetch = async (url, { method = 'GET', body } = {}) => {
   if (String(url).includes('/knowledge')) return Response.json(KNOWLEDGE)
+  if (String(url).includes('/changes')) return Response.json({ cursor: 0, changes: [], truncated: false })
   if (!String(url).includes('/file?')) return Response.json({})
   if (method === 'GET') return file ? Response.json(file) : Response.json({ detail: 'Not found' }, { status: 404 })
   if (window.answer === 'drop') throw new TypeError('Failed to fetch')

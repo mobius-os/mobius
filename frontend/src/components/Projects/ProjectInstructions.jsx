@@ -17,7 +17,7 @@ import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
 import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
 import { projectDraftStore } from '../../lib/projectDraftStore.js'
-import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
+import { openSaves, saveTypedText, textRevision } from '../../lib/projectTextSave.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
@@ -95,7 +95,7 @@ const combine = (base, mine, theirs) => mergeText(base, mine, theirs, { keepBoth
 function draftOnTop(draft, { text, base }, { content, revision }) {
   const from = fromTextarea(text, base)
   const typed = combine(from, fromTextarea(draft.text, base), content)
-  const { unconfirmed: _unconfirmed, began: _began, typedFrom: _typedFrom, ...rest } = draft
+  const { saves: _saves, typedFrom: _typedFrom, ...rest } = draft
   return { ...rest, text: toTextarea(typed.text), base: content, revision, ...(typed.clashes.length && { typedFrom: from }) }
 }
 
@@ -112,37 +112,25 @@ export function draftAfterSave(draft, saveId, sent, { saved, revision }) {
 // After a save was refused, or its answer never came, with `message`: the
 // draft stays, no longer sending, and carries the reason, so a skill closed
 // meanwhile still shows why when it is opened again. Nothing was confirmed,
-// so the text is kept whatever it says. `unconfirmed` is what was sent, if
-// anything: it may be in the file all the same (draftOnFile).
-export function draftAfterRefusal(draft, saveId, message, unconfirmed = null) {
-  if (draft?.pending !== saveId) return draft
-  return { ...draftSaving(draft, null), error: message, ...(unconfirmed && { unconfirmed }) }
+// so the text is kept whatever it says, and with it the `saves` whose answers
+// never came: the next one first asks the project whether they landed.
+export function draftAfterRefusal(draft, saveId, message) {
+  return draft?.pending === saveId ? { ...draftSaving(draft, null), error: message } : draft
 }
 
 export const UNCONFIRMED_MESSAGE = 'The connection dropped, so this may not be saved. Your text is still here: press Save again.'
+// Nothing can tell what the file holds of this text (projectTextSave.js, `choice`).
+export const UNCLEAR_MESSAGE = 'This file changed in a way your text can’t be combined with. Copy your text, then press Discard to see the file as it is now.'
 export const KEPT_CHANGING_MESSAGE = 'This file kept changing while saving. Your text is still here: press Save again.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
-// `began` is what it was typed on, should that very file come back.
+// `began` is what it was typed on, should that very file come back: then it
+// is saved over that file as before, not added to it.
 export function draftAsNewFile(draft) {
   if (draft == null) return draft
-  const { unconfirmed: _unconfirmed, typedFrom: _typedFrom, ...rest } = draftSaving(draft, null)
-  return { ...rest, revision: null, base: '', error: null, began: { revision: draft.revision, base: draft.base } }
-}
-
-// A draft whose starting point may be out of date, checked against the file
-// as it is now. Text of a failed save that turns out to be in the file (its
-// answer was lost) is what the typing continues from: counted from the older
-// version, it would be the person's own text added a second time. And a
-// removed file that came back as it was is the file the draft was typed on.
-export function draftOnFile(draft, file) {
-  if (draft == null) return draft
-  const { unconfirmed, began, ...rest } = draft
-  if (began && began.revision === file.revision) return { ...rest, ...began }
-  if (!unconfirmed || file.revision == null) return draft
-  const landed = combine(unconfirmed.base, fromTextarea(unconfirmed.text, unconfirmed.base), file.content).text === file.content
-  return landed ? draftOnTop(draft, unconfirmed, file) : draft
+  const { saves: _saves, typedFrom, ...rest } = draftSaving(draft, null)
+  return { ...rest, revision: null, base: '', error: null, began: { revision: draft.revision, base: draft.base, typedFrom } }
 }
 
 // How a file's text reaches the project: as typing in Files does, except that
@@ -150,6 +138,7 @@ export function draftOnFile(draft, file) {
 const fileSource = projectId => ({
   readFile: path => api.projects.readFile(projectId, path),
   writeFile: (path, text, revision, options) => writeProjectFile(projectId, path, text, revision, options),
+  changes: after => api.projects.changes(projectId, after),
   keepVersion: (revision, text) => keepProjectVersion(projectId, revision, text),
   keepBothAdditions: true,
 })
@@ -203,8 +192,11 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 
   async function save() {
     if (!dirty || saving || removed) return
+    const source = fileSource(projectId)
     let sent = draftSaving(draft, null)
-    let sending = false
+    // Those of this text the draft has not taken in yet (openSaves). They stay
+    // with it until one is known to have landed, or it is discarded.
+    const saves = sent.saves ?? openSaves()
     const saveId = ++lastSaveId
     // Settings can close with Discard while a save is sent. If that save is
     // then refused, the discarded text must not go in again. (An editor that
@@ -216,20 +208,22 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       return !kept
     }
     setBusy(true); setStatus('')
-    setDraft(current => draftSaving(current, saveId))
+    setDraft(current => draftSaving(current && { ...current, saves }, saveId))
     try {
-      if (sent.unconfirmed || sent.began) {
-        const file = await readText(projectId, path)
-        sent = draftOnFile(sent, file)
-        setDraft(current => (current?.pending === saveId ? draftOnFile(current, file) : current))
+      if (sent.began && (await readText(projectId, path)).revision === sent.began.revision) {
+        const back = ({ began, ...rest }) => ({ ...rest, ...began })
+        sent = back(sent)
+        setDraft(current => (current?.pending === saveId ? back(current) : current))
       }
+      // Where the project's changes stand before this save: should its answer
+      // be lost, the changes since tell whether it landed.
+      const { cursor: since } = await jsonOrThrow(await source.changes(null), 'Save failed:')
       if (discarded()) return
       const from = sent.typedFrom ?? sent.base
       const typedFrom = sent.revision && { text: from, revision: sent.typedFrom == null ? sent.revision : await textRevision(from) }
-      sending = true
-      const result = await saveTypedText(fileSource(projectId), {
+      const result = await saveTypedText(source, {
         path, text: fromTextarea(sent.text, sent.base), base: sent.base, baseRevision: sent.revision,
-        typedFrom, overtaken: discarded,
+        typedFrom, since, saves, overtaken: discarded,
       })
       await fileQuery.refetch()
       const left = draftAfterSave(draftRef.current, saveId, sent, result)
@@ -239,9 +233,11 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     } catch (error) {
       // No answer at all (the connection dropped): the save may or may not
       // have landed, so the text stays and says so.
-      const lost = error.status == null && !error.code
-      const message = lost ? UNCONFIRMED_MESSAGE : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE : error.message
-      setDraft(current => draftAfterRefusal(current, saveId, message, sending ? { text: sent.text, base: sent.base } : null))
+      const lost = (error.status == null && !error.code) || [502, 503, 504].includes(error.status)
+      const message = lost ? UNCONFIRMED_MESSAGE
+        : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE
+          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : error.message
+      setDraft(current => draftAfterRefusal(current, saveId, message))
       // The file is gone: the refreshed read offers saving it as a new one.
       if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
     } finally {

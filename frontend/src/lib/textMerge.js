@@ -148,7 +148,10 @@ export function mergeText(base, mine, theirs, { keepBothAdditions = false } = {}
     const lineBreak = [base, mine, theirs].some(text => text.includes('\r\n')) ? '\r\n' : '\n'
     const [b, m, t] = [base, mine, theirs].map(text => (endsLine(text) ? text : text + lineBreak))
     const merged = mergeText(b, m, t, { keepBothAdditions })
-    return endsLine(mine) ? merged : { ...merged, text: merged.text.replace(/\r?\n$/, '') }
+    // The last line ends the way it did in the version it comes from.
+    const last = splitLines(merged.text).at(-1)
+    const added = [mine, theirs].some(text => !endsLine(text) && splitLines(text).at(-1) + lineBreak === last)
+    return added ? { ...merged, text: merged.text.slice(0, -lineBreak.length) } : merged
   }
   const baseLines = splitLines(base)
   const tagged = [

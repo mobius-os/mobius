@@ -13,26 +13,26 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, shimHooksFor } from './componentHook
 // The editors run their own hooks; the file calls are stand-ins a test answers.
 const hooks = shimHooksFor({
   '/components/Projects/ProjectInstructions.jsx?hooks': {
-    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
+    '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), changes: (...args) => globalThis.__knowledge.changes(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
       export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
     '../../api/projectFiles.js': `export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }
       export function keepProjectVersion(...args) { return globalThis.__knowledge.keep(...args) }`,
     // The real save, with this file's stand-ins for server answers.
     '../../lib/projectTextSave.js': `import { saveTypedText as save } from '/src/lib/projectTextSave.js'
-      export { textRevision } from '/src/lib/projectTextSave.js'
+      export { openSaves, textRevision } from '/src/lib/projectTextSave.js'
       const answer = async pending => {
         const { status, body, error } = await pending
         if (error && error.status == null) throw error
         return Response.json(error ? { detail: error.detail ?? error.message } : body, { status: error?.status ?? status ?? 200 })
       }
-      export const saveTypedText = (source, save_) => save({ ...source, writeFile: (...args) => answer(source.writeFile(...args)), readFile: path => answer(source.readFile(path)) }, save_)`,
+      export const saveTypedText = (source, save_) => save({ ...source, writeFile: (...args) => answer(source.writeFile(...args)), readFile: path => answer(source.readFile(path)), changes: after => answer(source.changes(after)) }, save_)`,
     // The owner's settings are read only for a pending review, which these hook tests never show.
     '../../hooks/queries.js': 'export const settingsQueries = { owner: { useQuery: () => ({ data: undefined }) } }',
   },
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE, KEPT_CHANGING_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE, KEPT_CHANGING_MESSAGE, UNCLEAR_MESSAGE, draftAsNewFile } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -55,13 +55,18 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   setShimQueryClient(client)
   // The file on the server, and every write the editor sent.
-  server = { file: { content: 'v1', revision: 'r1' }, writes: [], write: null }
+  server = { file: { content: 'v1', revision: 'r1' }, writes: [], write: null, changes: [], saving: null }
   globalThis.__knowledge = {
     read: async () => ({ status: 200, body: { ...server.file } }),
+    // As GET /projects/<id>/changes: without a cursor only where the log stands.
+    changes: async (projectId, after) => ({
+      status: 200, body: { cursor: server.changes.length, truncated: false, changes: after == null ? [] : server.changes.slice(after) },
+    }),
     // As PUT /projects/<id>/file: refused unless it names the current version.
-    write: async (projectId, path, content, expectedRevision, { openedRevision } = {}) => {
+    write: async (projectId, path, content, expectedRevision, { openedRevision, saveId } = {}) => {
       server.writes.push({ content, expectedRevision })
       server.opened = openedRevision
+      server.saving = saveId
       if (server.write) return server.write(content, expectedRevision)
       return expectedRevision === server.file.revision ? { body: accept(content) } : conflict()
     },
@@ -70,7 +75,9 @@ beforeEach(() => {
 
 const conflict = () => ({ error: Object.assign(new Error('Conflict'), { status: 409, detail: { code: 'file_revision_conflict' } }) })
 
-function accept(content) {
+// The file becomes `content`, by the save on its way or by someone else.
+function accept(content, by = server.saving) {
+  server.changes.push({ path: PATH, kind: 'file_edited', txn_id: by })
   const revision = `r${Number(server.file.revision?.slice(1) ?? 0) + 1}`
   server.file = { content, revision }
   return { ok: true, path: PATH, revision }
@@ -133,6 +140,8 @@ test('in a file that mixes line breaks, only the lines someone typed count as th
 
 // A save of `sent` lands, its answer is lost, and the person goes on to
 // `edited` and saves again.
+const elsewhere = content => accept(content, null)
+
 async function saveAfterLostAnswer({ base, sent, edited, meanwhile = text => text }) {
   server.file = { content: base, revision: base ? 'r1' : null }
   const view = editor()
@@ -143,7 +152,7 @@ async function saveAfterLostAnswer({ base, sent, edited, meanwhile = text => tex
     await settle(); await settle()
     assert.equal(view.status(), UNCONFIRMED_MESSAGE)
     server.write = null
-    if (meanwhile(server.file.content) !== server.file.content) accept(meanwhile(server.file.content))
+    if (meanwhile(server.file.content) !== server.file.content) elsewhere(meanwhile(server.file.content))
     view.type(edited)
     view.save().props.onClick()
     await settle(); await settle()
@@ -160,6 +169,38 @@ test('text saved without an answer is not added again once it is edited', async 
   assert.equal(await saveAfterLostAnswer({
     base: 'one', sent: 'one\nI like te', edited: 'one\nI like tea', meanwhile: text => `${text}\ntheirs`,
   }), 'one\nI like tea\ntheirs')
+  assert.equal(await saveAfterLostAnswer({
+    base: 'one', sent: 'one\nI like te', edited: 'one\nI like tea', meanwhile: text => `${text}\ntheirs\n`,
+  }), 'one\nI like tea\ntheirs\n')
+  // Or changed that very text: theirs stands where nothing was typed since.
+  const page = 'One\nTwo\nThree'
+  assert.equal(await saveAfterLostAnswer({ base: '', sent: page, edited: page, meanwhile: text => text.replace('Three', 'THREE') }), 'One\nTwo\nTHREE')
+  assert.equal(await saveAfterLostAnswer({
+    base: '', sent: page, edited: page.replace('One', 'First'), meanwhile: text => text.replace('Three', 'THREE'),
+  }), 'First\nTwo\nTHREE')
+})
+
+test('when nothing can tell whether a save landed, nothing is written again', async () => {
+  const view = editor()
+  try {
+    view.type('v1\nmine')
+    server.write = async content => { accept(content); return { error: new TypeError('Failed to fetch') } }
+    view.save().props.onClick()
+    await settle(); await settle()
+    server.write = null
+    elsewhere('v1\nmine, reworded')
+    // That stretch of the project's changes is no longer kept.
+    globalThis.__knowledge.changes = async (projectId, after) => ({
+      status: 200, body: { cursor: server.changes.length, truncated: after != null, changes: [] },
+    })
+    const sent = server.writes.length
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(view.status(), UNCLEAR_MESSAGE)
+    assert.equal(view.textarea().props.value, 'v1\nmine')
+    assert.equal(server.writes.length, sent)
+    assert.equal(server.file.content, 'v1\nmine, reworded')
+  } finally { view.view.unmount() }
 })
 
 test('a save that failed and did not land still combines from where the typing began', async () => {
@@ -171,7 +212,7 @@ test('a save that failed and did not land still combines from where the typing b
     view.save().props.onClick()
     await settle(); await settle()
     server.write = null
-    accept('one\nTWO')
+    elsewhere('one\nTWO')
     view.save().props.onClick()
     await settle(); await settle()
     assert.equal(server.file.content, 'ONE\nTWO')
@@ -191,7 +232,7 @@ test('a save whose draft was discarded never goes on top of a newer one', async 
   first.view.unmount()
   store.clear()
   server.write = null
-  accept('v1\nNEW')
+  elsewhere('v1\nNEW')
   refuse()
   await settle(); await settle()
   assert.equal(server.file.content, 'v1\nNEW')
@@ -216,7 +257,7 @@ test('replacing someone else’s line after a lost answer names the text it was 
     view.save().props.onClick()
     await settle(); await settle()
     server.write = null
-    accept('THEIRS\ntwo\nmine')
+    elsewhere('THEIRS\ntwo\nmine')
     view.type('MINE\ntwo\nmine')
     view.save().props.onClick()
     await settle(); await settle()
@@ -252,12 +293,13 @@ test('replacing someone else’s line typed during a combined save names the tex
   } finally { view.view.unmount() }
 })
 
-test('text discarded while its save still reads the file is never sent', async () => {
-  const store = projectDraftStore('discarded-read')
-  store.update(PATH, { text: 'v1\nDISCARDED', revision: 'r1', base: 'v1', tried: true, unconfirmed: { text: 'v1\nDISCARDED', base: 'v1' } })
+test('text discarded before its save is sent never is', async () => {
+  const store = projectDraftStore('discarded-early')
+  store.update(PATH, { text: 'v1\nDISCARDED', revision: 'r1', base: 'v1' })
   const view = editor({ draft: store.get()[PATH], onDraft: update => store.update(PATH, update) })
+  const { changes } = globalThis.__knowledge
   let answer
-  globalThis.__knowledge.read = () => new Promise(resolve => { answer = () => resolve({ status: 200, body: { ...server.file } }) })
+  globalThis.__knowledge.changes = (...args) => new Promise(resolve => { answer = () => resolve(changes(...args)) })
   view.save().props.onClick()
   await settle()
   view.view.unmount()
@@ -707,6 +749,12 @@ test('a removed file that came back as it was is saved over, not added to', asyn
   } finally { view.unmount() }
 })
 
+test('a removed file that came back keeps whose line the draft replaced', () => {
+  const draft = { text: 'MINE\ntwo', revision: 'r2', base: 'THEIRS\ntwo', typedFrom: 'one\ntwo' }
+  assert.deepEqual(draftAsNewFile(draft).began, { revision: 'r2', base: 'THEIRS\ntwo', typedFrom: 'one\ntwo' })
+  assert.equal(draftAsNewFile(draft).typedFrom, undefined)
+})
+
 test('someone who can no longer edit still sees a kept draft, can copy it, and can discard it', () => {
   let kept = { text: 'my unsaved rules', revision: 'r1', base: 'v1' }
   const view = editor({ readOnly: true, draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
@@ -880,7 +928,7 @@ test('a save that failed keeps the draft, even when the text matches a version l
     refuse()
     await settle(); view.rerender(); await settle(); view.rerender()
     assert.equal(kept?.text, 'B')
-    assert.match(kept.error, /Service unavailable\./)
+    assert.equal(kept.error, UNCONFIRMED_MESSAGE)
     assert.equal(all().find(element => element.props.className === 'knowledge__primary').props.disabled, false)
   } finally { view.unmount() }
 })
