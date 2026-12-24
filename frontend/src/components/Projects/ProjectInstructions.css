@@ -96,7 +96,7 @@
 .knowledge__editor textarea[readonly] { background: transparent; }
 .knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: -2px; }
 /* As tall as the Add skill button beside it (44px on touch, below). */
-.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--bg); color: var(--text); }
+.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 14px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--bg); color: var(--text); }
 .knowledge__name:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 @media (pointer: coarse) { .knowledge__name { height: 44px; font-size: 16px; } }
 
