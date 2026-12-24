@@ -178,10 +178,15 @@ print(done)
 """
 
 _FORK_BEHIND_A_HELD_DOOR = """
-import errno, os, socket, sys, threading, time
+import errno, os, signal, socket, sys, threading, time
 home, results = sys.argv[1], []
 
 def connect():
+  # A child can exit while fork() still blocks signals in the parent (glibc
+  # does), and its SIGCHLD then goes to a thread waiting here. The wait
+  # restarts connect() as a new request, refused while the withdrawn one still
+  # holds its place in the queue; only the forking thread may take it.
+  signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
   results.append(socket.socket().connect_ex(("127.0.0.1", 9)))
 
 def until(ready):

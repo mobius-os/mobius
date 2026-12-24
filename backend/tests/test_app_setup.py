@@ -217,7 +217,9 @@ async def test_complete_status_and_rerun_cancels_running_step(setup, tmp_path, m
   root = tmp_path / "customizations"
   root.mkdir()
   (root / "mobius.json").write_text(json.dumps({"setup": {"steps": ["first.sh", "second.sh"]}}))
-  (root / "first.sh").write_text('#!/bin/sh\ntest -f release && exit 0\necho $$ > pid\nsleep 600\n')
+  # The pid file appears only once whole: a redirect creates it before the
+  # write, and the test reads it as soon as it exists.
+  (root / "first.sh").write_text('#!/bin/sh\ntest -f release && exit 0\necho $$ > pid.part && mv pid.part pid\nsleep 600\n')
   (root / "second.sh").write_text('#!/bin/sh\nexit 0\n')
   setup.record("instance:second.sh", "failed", "previous diagnostic")
   setup.record("removed", "failed")

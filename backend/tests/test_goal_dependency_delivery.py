@@ -572,7 +572,7 @@ def test_provider_success_receipts_exact_dependency_and_kept_side_question_toget
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_sweep", ["wait", "dependency"])
 async def test_supervisor_wait_and_dependency_sweeps_survive_each_others_failure(monkeypatch, failed_sweep):
-  from app import broadcast as broadcasts, chat_waits
+  from app import agent_coordination, broadcast as broadcasts, chat_waits
   from tests.test_runtime_supervisors import _supervisors
   broadcast = broadcasts.SystemBroadcast()
   monkeypatch.setattr(broadcasts, "get_system_broadcast", lambda: broadcast)
@@ -588,6 +588,12 @@ async def test_supervisor_wait_and_dependency_sweeps_survive_each_others_failure
       raise RuntimeError("dependency sweep broke")
   monkeypatch.setattr(chat_waits, "sweep_due_waits", waits)
   monkeypatch.setattr(deps, "deliver_pending_dependencies", dependencies)
+  # The loop's next pass also runs the claim-revocation sweep, a real
+  # database write in a worker thread; under load it can outlast the wait for
+  # the next tick. It is not one of the two sweeps under test.
+  async def revocations():
+    pass
+  monkeypatch.setattr(agent_coordination, "recover_work_claim_revocations", revocations)
   supervisors = _supervisors()
   spawn = supervisors._spawn
   def only_wait_loop(name, coroutine):
