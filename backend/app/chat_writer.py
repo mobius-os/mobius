@@ -6501,6 +6501,9 @@ class ChatWriterActor:
         run_id=current.id if current else None, actor_id=cmd.actor_id,
       ):
         _settle_ended_goal_claims(db, goal)
+    if latest is not None and latest.status == "running":
+      # A server that is killed before this turn settles must not continue it.
+      latest.restart_nonce = None
     count = _cancel_activation_owners(db, chat)
     if not _commit_or_rollback(db):
       raise _PersistFailed("PrepareChatStop did not persist")
