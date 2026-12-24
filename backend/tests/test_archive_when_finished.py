@@ -128,3 +128,107 @@ def test_archiving_by_hand_consumes_the_mark_so_a_restored_chat_stays(db, marked
   chat_archive.archive_chat(db, marked_chat)
   chat_archive.unarchive_chat(db, marked_chat)
   assert not _sweep_archives(db, marked_chat)
+
+
+# ── The owner takes a marked chat back into use ────────────────────────────
+
+
+def _post(client, auth, chat, monkeypatch, body, *, running):
+  from app import chat as chat_mod
+  from app.routes import chats_stream
+
+  async def no_run(*args, **kwargs):
+    return None
+
+  monkeypatch.setattr(chats_stream, "run_chat", no_run)
+  monkeypatch.setattr(
+    chats_stream, "_schedule_continuation",
+    lambda **kwargs: chat_mod.discard_starting(kwargs["chat_id"]),
+  )
+  if running:
+    monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  response = client.post(f"/api/chats/{chat.id}/messages", json=body, headers=auth)
+  assert response.status_code == 202, response.text
+
+
+def _still_marked(db, chat):
+  db.expire_all()
+  return chat_archive.is_marked(db.get(models.Chat, chat.id))
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["new-turn", "queued"])
+def test_a_message_the_owner_types_keeps_the_chat(
+  client, auth, db, marked_chat, monkeypatch, running,
+):
+  marked_chat.agent_settings_json = {**marked_chat.agent_settings_json, "effort": "high"}
+  db.commit()
+
+  _post(client, auth, marked_chat, monkeypatch, {"content": "One more thing"}, running=running)
+
+  assert not _still_marked(db, marked_chat)
+  assert db.get(models.Chat, marked_chat.id).agent_settings_json["effort"] == "high"
+
+
+def test_pinning_keeps_the_chat(client, auth, db, marked_chat):
+  _run(db, marked_chat)
+
+  response = client.patch(
+    f"/api/chats/{marked_chat.id}", json={"pinned": True}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert not _still_marked(db, marked_chat)
+  assert not _sweep_archives(db, marked_chat)
+  assert marked_chat.pinned_at is not None
+
+
+def test_unpinning_and_renaming_leave_the_mark(client, auth, db, marked_chat):
+  for change in ({"pinned": False}, {"title": "Updated Notes"}):
+    response = client.patch(f"/api/chats/{marked_chat.id}", json=change, headers=auth)
+    assert response.status_code == 200, response.text
+  assert _still_marked(db, marked_chat)
+
+
+def test_answering_the_chats_question_still_lets_it_finish(
+  client, auth, db, marked_chat, monkeypatch,
+):
+  from tests.test_chats_stream_answer_race import _seed_question_block
+
+  _seed_question_block(marked_chat.id, "q-marked")
+  db.expire_all()
+  db.get(models.Chat, marked_chat.id).pending_question_id = "q-marked"
+  db.commit()
+
+  _post(client, auth, marked_chat, monkeypatch, {
+    "content": "- Pick one: b", "hidden": True,
+    "answers": {"Pick one": "b"}, "question_id": "q-marked",
+  }, running=False)
+
+  assert _still_marked(db, marked_chat)
+
+
+def test_answering_an_open_request_still_lets_it_finish(
+  client, auth, db, marked_chat, monkeypatch,
+):
+  from app import owner_input_requests as requests
+  from app.routes import chats_stream
+  from tests import owner_input_fixtures as inputs
+
+  _run(db, marked_chat)
+  requests.record_request(
+    db, chat_id=marked_chat.id, run_id=None, goal_id=None, key="followups",
+    spec={"prompt": "Add the new features?"},
+  )
+  db.query(models.OwnerInputRequest).update({"shown_revision": 1})
+  db.commit()
+
+  async def not_started(*args, **kwargs):
+    return None
+
+  monkeypatch.setattr(chats_stream, "start_queued_owner_continuation", not_started)
+  response = inputs.answer(
+    client, auth, marked_chat.id, inputs.item("followups", text="Yes, add them"),
+  )
+
+  assert response.status_code == 202, response.text
+  assert _still_marked(db, marked_chat)

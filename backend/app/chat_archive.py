@@ -15,6 +15,8 @@ one-shot filing after successful Goal completion. That outcome usually lands
 mid-turn, while the chat still has to report it and may still ask the owner
 something, so they never archive directly: the marked chat stays in Recents
 until it has finished (``_is_finished``), and the minute sweep then files it.
+The owner writing in or pinning a marked chat takes it back into use and drops the
+mark; answering its question or resuming its turn is part of finishing and keeps it.
 Ordinary turns, failed or held Goals, agents, helpers, waits, and app activity
 do not archive a chat.
 """
@@ -85,14 +87,32 @@ def unarchive_chat(db: Session, chat: models.Chat) -> None:
   publish_archive_changed(chat)
 
 
-def restore_on_accepted_input(chat: models.Chat, requested: bool) -> None:
+def restore_on_accepted_input(
+  chat: models.Chat, requested: bool, *, typed: bool = False,
+) -> None:
   """Join an accepted owner input's writer transaction; never commit here.
 
   The writer calls this only after its command's duplicate and validation
-  gates. The route publishes the drawer change after the writer ack.
+  gates. The route publishes the drawer change after the writer ack. ``typed``
+  is a message the owner wrote, as opposed to an answer the chat asked for.
   """
-  if requested and chat.archived_at is not None:
+  if not requested:
+    return
+  if chat.archived_at is not None:
     chat.archived_at = None
+  if typed:
+    _set_marker(chat, False)
+
+
+def keep_pinned_chat(db: Session, chat: models.Chat) -> None:
+  """Drop the mark of a chat the owner pins, inside the pin's transaction.
+
+  Caller holds the drawer pin lock and has already written the pin, so this
+  reads the settings as committed and no other write can land before the commit.
+  """
+  db.flush()
+  db.refresh(chat, ["agent_settings_json"])
+  _set_marker(chat, False)
 
 
 def stage_file_when_finished(chat: models.Chat) -> None:

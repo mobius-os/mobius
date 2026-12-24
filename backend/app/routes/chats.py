@@ -2292,6 +2292,7 @@ def _apply_chat_patch(
           raise HTTPException(
             status_code=409, detail="Restore this chat before pinning it.",
           )
+        chat_archive.keep_pinned_chat(db, chat)
       elif not superseded:
         chat.pinned_at = None
       db.commit()
