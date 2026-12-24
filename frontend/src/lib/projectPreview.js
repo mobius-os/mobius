@@ -13,8 +13,12 @@ const SAFE_PROJECT_PREVIEW_CSP = [
 // truthful place for disposable test data. The opaque frame delegates this
 // tiny storage surface to its parent; ProjectPreviewFrame owns the browser-
 // private namespace and never hands the frame a shell or project credential.
-function projectPreviewRuntime(dataScope = 'personal') {
+//
+// `entryPath` is the page's own file, so a link that names it is told from a
+// link to another page.
+function projectPreviewRuntime(dataScope, entryPath) {
   const scope = dataScope === 'shared' ? 'shared' : 'personal'
+  const pageUrl = new URL(entryPath.split('/').map(encodeURIComponent).join('/'), 'https://project.invalid/').href
   return `<script data-mobius-project-preview-runtime>
 (() => {
   const pending = new Map();
@@ -82,27 +86,38 @@ function projectPreviewRuntime(dataScope = 'personal') {
   // "#menu" scrolls instead, by replacing so the shell's Back is untouched;
   // "about.html" does nothing, since the frame holds only this page. Links with
   // their own scheme or host, and clicks the page handles, are left alone.
-  addEventListener('click', event => {
+  const pageUrl = ${JSON.stringify(pageUrl)};
+  const keepLinkInside = event => {
     if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const link = event.composedPath().find(node => node.matches?.('a[href], area[href]'));
-    const href = link?.getAttribute('href').trim();
+    const link = event.composedPath().find(node => node.matches?.('a[*|href], area[href]'));
+    const href = (link?.getAttribute('href') ?? link?.getAttribute('xlink:href'))?.trim();
     if (href == null || /^([a-z][a-z0-9+.-]*:|[\\\\/]{2})/i.test(href)) return;
     event.preventDefault();
-    if (href.startsWith('#')) location.replace('about:srcdoc' + href);
-  });
+    const hash = href.indexOf('#');
+    if (hash >= 0 && new URL(href.slice(0, hash), pageUrl).href === pageUrl) location.replace('about:srcdoc' + href.slice(hash));
+  };
+  addEventListener('click', keepLinkInside);
+  // Menus and dialogs often stop a click on its way up, so it never gets here.
+  // A microtask runs once the listener that stopped it returns, so the page can
+  // still cancel the click, and before the browser follows the link.
+  addEventListener('click', event => {
+    for (const stop of ['stopPropagation', 'stopImmediatePropagation']) {
+      event[stop] = () => { Event.prototype[stop].call(event); queueMicrotask(() => keepLinkInside(event)); };
+    }
+  }, true);
   window.mobius = Object.freeze({ ...(window.mobius || {}), storage, preview: Object.freeze({ dataScope: '${scope}' }) });
   dispatchEvent(new CustomEvent('mobius:preview-ready'));
 })();
 </script>`
 }
 
-export function safeProjectHtmlDocument(source, dataScope = 'personal') {
+export function safeProjectHtmlDocument(source, dataScope = 'personal', entryPath = 'index.html') {
   const csp = `<meta http-equiv="Content-Security-Policy" content="${SAFE_PROJECT_PREVIEW_CSP}">`
   // Keep the policy ahead of every untrusted byte. Inserting it after a
   // literal <head> is not sufficient: malformed HTML can place a fetching
   // element before that tag, causing the parser to issue a request (and ignore
   // the now-late head) before it ever encounters the policy.
-  return `${csp}${projectPreviewRuntime(dataScope)}${String(source ?? '')}`
+  return `${csp}${projectPreviewRuntime(dataScope, entryPath)}${String(source ?? '')}`
 }
 
 export function projectPreviewSandbox() {
@@ -223,5 +238,5 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     }
   }
 
-  return safeProjectHtmlDocument(document, dataScope)
+  return safeProjectHtmlDocument(document, dataScope, entryPath)
 }
