@@ -639,6 +639,7 @@ def test_source_reconciliation_shares_visited_edges_across_diamond_branches(db, 
   from collections import Counter
   from types import SimpleNamespace
   from app import chat_handoffs
+  from app.chat_handoffs import NextStepOwner
   from app.chat_writer import create_chat
   from app.goal_dependency_sources import dependency_source_blocker
   claims = {}
@@ -663,7 +664,7 @@ def test_source_reconciliation_shares_visited_edges_across_diamond_branches(db, 
   visits = Counter()
   def native(_db, goal):
     visits[goal.id] += 1
-    return SimpleNamespace(progress_owned=False)
+    return SimpleNamespace(next_step_owner=NextStepOwner("none"))
   monkeypatch.setattr(chat_handoffs, 'native_goal_handoffs', native)
   assert dependency_source_blocker(db, db.get(models.GoalDependency, 'edge-0')) == 'owner_not_progressing'
   assert visits['goal-e'] == 1  # Shared leaf edge, not a fresh traversal per branch.
