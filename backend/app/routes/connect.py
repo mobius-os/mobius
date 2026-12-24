@@ -61,6 +61,7 @@ import json
 import secrets
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -165,6 +166,9 @@ def _save_host(host: dict) -> None:
 # Held from a record's read to its write, so a save made off the event loop and
 # one made on it cannot undo each other.
 _host_record_lock = threading.Lock()
+# Held while one machine's runner is checked, saved and given its channel: the
+# save is awaited, and another runner must not slip in during it.
+_stream_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 def _update_host(host_id: str, change: Callable[[dict], None]) -> dict | None:
@@ -1018,11 +1022,15 @@ def _issue_pairing(host: dict, *, replace: bool = False) -> dict:
   The existing code is kept so re-opening the command never breaks a link the
   owner already sent; `replace` mints a new code and the old link stops working.
   """
-  code = (None if replace else _pairing_code(host)) or _new_code()
-  if host.get("pairing_code") != code or "pairing_expires_at" in host:
-    host["pairing_code"] = code
-    host.pop("pairing_expires_at", None)
-    _save_host(host)
+  with _host_record_lock:
+    # The caller's copy may predate a save made in a worker thread. A new
+    # machine has no saved record yet.
+    host = _load_host(host["id"]) or host
+    code = (None if replace else _pairing_code(host)) or _new_code()
+    if host.get("pairing_code") != code or "pairing_expires_at" in host:
+      host["pairing_code"] = code
+      host.pop("pairing_expires_at", None)
+      _save_host(host)
   return {
     "id": host["id"],
     "name": host["name"],
@@ -1457,24 +1465,31 @@ def _reconcile_runner(host_id: str, hello: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Runner surface (host-token authenticated)
 # --------------------------------------------------------------------------- #
+def _host_awaiting_code(code: str) -> dict | None:
+  for host in _list_hosts():
+    stored = _pairing_code(host)
+    if stored and secrets.compare_digest(stored, code):
+      return host
+  return None
+
+
 @router.post("/pair")
 @_pair_limiter.limit("10/minute")
 async def pair(request: Request, body: PairBody) -> dict:
   code = _normalize_code(body.code)
   if code is None:
     raise HTTPException(status_code=400, detail="Invalid pairing code.")
-  for host in _list_hosts():
-    stored = _pairing_code(host)
-    if not stored or not secrets.compare_digest(stored, code):
-      continue
+  with _host_record_lock:
+    host = _host_awaiting_code(code)
+    if host is None:
+      raise HTTPException(status_code=400, detail="Invalid pairing code.")
     token = secrets.token_urlsafe(32)
     host["token_sha256"] = _hash(token)
     host["pairing_code"] = None
     host.pop("pairing_expires_at", None)
     host["paired_at"] = _now()
     _save_host(host)
-    return {"host_id": host["id"], "token": token, "name": host["name"]}
-  raise HTTPException(status_code=400, detail="Invalid pairing code.")
+  return {"host_id": host["id"], "token": token, "name": host["name"]}
 
 
 class StreamInventory(BaseModel):
@@ -1497,6 +1512,37 @@ def _unsupported_runner() -> HTTPException:
   )
 
 
+async def _connect_runner(host_id: str, runner: dict, *, incompatible: bool) -> _Channel:
+  """Save what a runner reports and give it the machine's channel, or refuse it."""
+  async with _stream_locks[host_id]:
+    if incompatible and host_id in _channels:
+      # A stray old runner sharing the token while a current one is connected
+      # must neither describe this machine nor end the current runner's work.
+      raise _unsupported_runner()
+    await run_settled(_update_host, host_id, lambda saved: saved.update(runner))
+    if _load_host(host_id) is None:
+      # Removed before or during the save.
+      raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+    if incompatible:
+      _end_replaced_commands(host_id)
+      raise _unsupported_runner()
+    ch = _Channel()
+    # A reconnecting runner replaces any stale channel.
+    _replace_channel(host_id, ch)
+  return ch
+
+
+def _end_replaced_commands(host_id: str) -> None:
+  """With no current runner connected, an incompatible one replaced the runner
+  of any active command and cannot report or stop it. Finish them now so no
+  caller waits on them."""
+  for command in list(_host_commands(host_id).values()):
+    _finish_command_as_lost(
+      host_id, command.request_id,
+      "an incompatible Connect runner replaced the one running this command",
+    )
+
+
 @router.get("/stream")
 @router.post("/stream")
 async def stream(request: Request, inventory: StreamInventory | None = None) -> StreamingResponse:
@@ -1510,10 +1556,6 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
     request.query_params.get("release"),
   )
   incompatible = protocol_version != _RUNNER_PROTOCOL_VERSION
-  if incompatible and host_id in _channels:
-    # A stray old runner sharing the token while a current one is connected
-    # must neither describe this machine nor end the current runner's work.
-    raise _unsupported_runner()
   # Persist transport compatibility and implementation release independently.
   # A protocol-compatible legacy runner may stay connected while Connect still
   # offers the owner the current implementation.
@@ -1533,24 +1575,7 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
   plat = request.query_params.get("platform")
   if plat:
     runner["platform"] = plat[:80]
-  if await run_settled(_update_host, host_id, lambda saved: saved.update(runner)) is None:
-    raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
-  if incompatible and host_id in _channels:
-    # A current runner connected while this one's details were being saved.
-    raise _unsupported_runner()
-  if incompatible:
-    # No current runner is connected, so this runner replaced the one that ran
-    # any active command, and it cannot report or stop them. Finish them now
-    # so no caller waits on them.
-    for command in list(_host_commands(host_id).values()):
-      _finish_command_as_lost(
-        host_id, command.request_id,
-        "an incompatible Connect runner replaced the one running this command",
-      )
-    raise _unsupported_runner()
-  ch = _Channel()
-  # A reconnecting runner replaces any stale channel.
-  _replace_channel(host_id, ch)
+  ch = await _connect_runner(host_id, runner, incompatible=incompatible)
   # Runners that stream output wait for this before sending any; older runners
   # ignore event types they do not know.
   ch.queue.put_nowait({"type": "hello", "live_output": True})
