@@ -225,6 +225,19 @@ def _ensure_commit_identity(root: Path) -> None:
       _run_git_write(root, "config", key, fallback)
 
 
+def _leave_out_credentials(root: Path) -> None:
+  """What a project never shares (``project_scan``) is not committed either,
+  so sending the project to GitHub cannot take it along."""
+  from app import credential_files, project_scan
+  patterns = [
+    *map(credential_files.in_any_case, sorted(project_scan.EXCLUDED - {".git"})),
+    *(credential_files.in_any_case(f"*{end}") for end in project_scan.CREDENTIAL_SUFFIXES),
+    *credential_files.ignore_patterns(),
+  ]
+  with (root / ".git" / "info" / "exclude").open("a", encoding="utf-8") as exclude:
+    exclude.write("\n".join([*patterns, ""]))
+
+
 def initialize_project(root: Path) -> dict:
   """Create a project-owned repository and its first local snapshot."""
   root = root.resolve()
@@ -234,6 +247,7 @@ def initialize_project(root: Path) -> dict:
   if (root / ".git").exists():
     raise GitProjectError("This project already has its own repository.")
   _run_git_write(root, "init", "-b", "main")
+  _leave_out_credentials(root)
   _ensure_commit_identity(root)
   _stage_project(root)
   staged = subprocess.run(
@@ -252,7 +266,7 @@ def commit_project(root: Path, message: str, expected_head: str | None = None) -
   root = root.resolve()
   context = _discover(root)
   if context is None:
-    raise GitProjectError("Start versioning before creating a commit.")
+    raise GitProjectError("This project has no Git repository to commit to yet.")
   if context.repo != root:
     raise GitProjectError(
       "This project is inside a shared repository and cannot be committed here."
@@ -295,7 +309,7 @@ def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[Discar
   root = root.resolve()
   context = _discover(root)
   if context is None:
-    raise GitProjectError("Start versioning before discarding changes.")
+    raise GitProjectError("This project has no Git repository, so there is no commit to go back to.")
   if context.repo != root:
     raise GitProjectError("This project is inside a shared repository and cannot discard changes here.")
   code, _output, _truncated = _run_git(context.repo, "rev-parse", "-q", "--verify", "HEAD^{commit}", limit=512)
@@ -359,10 +373,10 @@ def _owned_context(root: Path) -> _GitContext:
   root = root.resolve()
   context = _discover(root)
   if context is None:
-    raise GitProjectError("Start versioning before using a remote.")
+    raise GitProjectError("Connect a GitHub repository first.")
   if context.repo != root:
     raise GitProjectError(
-      "Start project versioning before connecting or publishing this workspace."
+      "This project has no Git repository of its own. Connect a GitHub repository first."
     )
   return context
 
@@ -384,11 +398,17 @@ def connect_github_remote(root: Path, repository: str) -> str:
   """Attach one validated GitHub origin and return its ``owner/name``. A
   private project's existing remote is the owner's and is never replaced; a
   confined project's origin is whatever its room wrote, so the owner's choice
-  replaces it."""
-  context = _owned_context(root)
+  replaces it. A project with no Git of its own gets it here."""
   repository = repository.strip().removesuffix(".git").strip("/")
   if not _GITHUB_REPOSITORY_RE.fullmatch(repository):
     raise GitProjectError("Use a GitHub repository in owner/name form.")
+  context = _discover(root.resolve())
+  if context is None or context.repo != root.resolve():
+    # Nothing to press first: the project as it is now becomes the first
+    # commit to send. What Möbius saved by itself until here stays in its own
+    # history (``project_history``).
+    initialize_project(root)
+  context = _owned_context(root)
   origin = _origin_url(context)
   if origin and not _untrusted.get():
     if _github_repository(origin) == repository:

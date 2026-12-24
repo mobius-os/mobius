@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from app.providers import get_provider
 from app.schemas import SettingsUpdate
 
 
@@ -373,6 +374,49 @@ def test_set_skills_enabled_preserves_other_agent_settings(client, auth):
   assert merged["model"] == "claude-x"
   assert merged["effort"] == "high"
   assert merged["skills_enabled"] is True
+
+
+def _claude_limit_env(data_dir):
+  env = get_provider("claude").build_env({}, data_dir)
+  return env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+
+
+def test_claude_compact_window_reaches_claude_and_resets_to_default(client, auth):
+  """The chosen limit is what Claude Code is started with; null hands the
+  decision back to Anthropic, and unrelated saves leave it alone."""
+  from app.config import get_settings as _gs
+
+  data_dir = _gs().data_dir
+  assert client.get("/api/settings", headers=auth).json()["claude_compact_window"] is None
+  assert _claude_limit_env(data_dir) is None
+
+  saved = client.post(
+    "/api/settings", json={"claude_compact_window": 1_000_000}, headers=auth,
+  )
+  assert saved.status_code == 200
+  client.post("/api/settings", json={"skills_enabled": True}, headers=auth)
+  assert client.get("/api/settings", headers=auth).json()["claude_compact_window"] == 1_000_000
+  assert _claude_limit_env(data_dir) == "1000000"
+
+  client.post("/api/settings", json={"claude_compact_window": None}, headers=auth)
+  assert _claude_limit_env(data_dir) is None
+
+
+@pytest.mark.parametrize("value", [99_999, 1_000_001])
+def test_claude_compact_window_rejects_values_claude_code_cannot_use(client, auth, value):
+  response = client.post(
+    "/api/settings", json={"claude_compact_window": value}, headers=auth,
+  )
+  assert response.status_code == 422
+
+
+@pytest.mark.parametrize("value", ["1000000", True, 5, 2_000_000])
+def test_unusable_saved_compact_window_reads_as_default(tmp_path, value):
+  from app import providers
+
+  (tmp_path / "shared").mkdir()
+  providers.write_agent_settings(str(tmp_path), {"claude_compact_window": value})
+  assert providers.claude_compact_window(str(tmp_path)) is None
 
 
 def test_get_settings_returns_background_agent_defaults(client, auth):
@@ -1118,6 +1162,7 @@ def test_app_picker_can_read_saved_agent_without_reading_owner_settings(client, 
   db.commit()
   providers.update_agent_settings(os.environ["DATA_DIR"], lambda current: {
     **current, "provider": "codex", "model": "gpt-5.4", "effort": "high",
+    "effort_by_provider": {"claude": "low"},
     "unrelated_setting": "not-for-apps",
   })
   token = create_app_token(app.id, owner.username, owner.token_epoch, app.token_nonce)
@@ -1126,6 +1171,7 @@ def test_app_picker_can_read_saved_agent_without_reading_owner_settings(client, 
   assert response.status_code == 200
   assert response.json()["selected_agent"] == {
     "provider": "codex", "model": "gpt-5.4", "effort": "high",
+    "effort_by_provider": {"claude": "low"},
   }
   assert "unrelated_setting" not in response.text
   assert client.get("/api/settings", headers=headers).status_code == 403

@@ -413,7 +413,7 @@ def _approval_reason(d: dict) -> str:
     return ""
   if d["approved_older"]:
     return "The approval is for an older version."
-  return "Nobody but the author has approved it yet."
+  return "Nobody has approved it yet."
 
 
 def not_ready_to_merge(facts: dict, d: dict | None = None) -> str:

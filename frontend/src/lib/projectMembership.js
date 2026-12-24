@@ -33,7 +33,6 @@ export function memberFileSource(projectId, role, memberId = '') {
     gitStatus: options => api.projects.gitStatus(projectId, options),
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
     ...(roleAllows(role, 'maintainer') ? {
-      initGit: () => api.projects.initGit(projectId),
       commitGit: payload => api.projects.commitGit(projectId, payload),
     } : {}),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
