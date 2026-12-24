@@ -732,6 +732,201 @@ async def test_provider_usage_never_reuses_a_snapshot_past_its_reset(
   assert result["state"] == "unavailable"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_state", ["ready", "refused", "unavailable"])
+async def test_usage_reset_inside_fresh_hold(monkeypatch, tmp_path, next_state):
+  from app import provider_usage
+
+  class Clock(datetime):
+    second_now = 59
+
+    @classmethod
+    def now(cls, tz=None):
+      return cls(2030, 1, 1, second=cls.second_now, tzinfo=tz)
+
+  monkeypatch.setattr(provider_usage, "datetime", Clock)
+  monkeypatch.setattr(provider_usage, "_configured_plan_label", lambda *a: None)
+  calls = []
+
+  async def probe(*args):
+    calls.append(Clock.second_now)
+    if len(calls) == 1:
+      return {"state": "ready", "windows": [
+        {"resets_at": "2030-01-03T00:00:00Z"},
+        {"resets_at": "2030-01-01T00:00:59Z", "used_percent": 99},
+      ]}
+    if next_state == "refused":
+      raise provider_usage.ProviderUsageRefused("claude", 60)
+    if next_state == "unavailable":
+      return provider_usage._unavailable(None)
+    return {"state": "ready", "windows": [{"used_percent": 1}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+
+  async def read():
+    return await provider_usage.read_provider_usage("claude", str(tmp_path))
+
+  Clock.second_now = 58
+  before = await read()
+  assert await read() == before
+  Clock.second_now = 59
+  first, second = await asyncio.gather(read(), read())
+  assert calls == [58, 59]
+  assert first == second
+  if next_state == "ready":
+    assert first["windows"] == [{"used_percent": 1}]
+  else:
+    assert first["state"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_delayed_usage_response_does_not_trigger_a_probe_loop(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return {"state": "ready", "windows": [{"resets_at": "2020-01-01T00:00:00Z"}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(3):
+    result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+    assert result["state"] == "unavailable"
+  assert len(calls) == 1
+
+
+# Account facts only: without utilization, extra usage adds no gauge window.
+_LAGGING_CLAUDE_ACCOUNT = {
+  "extra_usage": {"is_enabled": True},
+  "cedar_ember": {
+    "eligible": True,
+    "next_grant_id": "grant-next",
+    "grants": [{"id": "grant-next", "resets_left": 1, "usable_now": True}],
+  },
+}
+
+
+@pytest.mark.asyncio
+async def test_lagging_usage_window_drops_only_that_window(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return provider_usage.normalize_claude_usage({
+      "five_hour": {"utilization": 99, "resets_at": "2020-01-01T00:00:00Z"},
+      "seven_day": {"utilization": 40, "resets_at": "2099-01-01T00:00:00Z"},
+      **_LAGGING_CLAUDE_ACCOUNT,
+    })
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(3):
+    result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+    assert result["state"] == "ready"
+    assert [window["label"] for window in result["windows"]] == ["Weekly"]
+    assert result["extra_usage"]["enabled"] is True
+    assert result["reset_credits"]["next_credit_id"] == "grant-next"
+  assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force_refresh", [False, True])
+async def test_lagging_usage_windows_keep_account_controls(
+  monkeypatch, tmp_path, force_refresh,
+):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return provider_usage.normalize_claude_usage({
+      "five_hour": {"utilization": 99, "resets_at": "2020-01-01T00:00:00Z"},
+      **_LAGGING_CLAUDE_ACCOUNT,
+    })
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(2):
+    result = await provider_usage.read_provider_usage(
+      "claude", str(tmp_path), force_refresh=force_refresh,
+    )
+    assert result["state"] == "unavailable"
+    assert result["windows"] == []
+    # The extra-usage toggle's preflight and readback depend on these.
+    assert result["extra_usage"]["manageable"] is True
+    assert result["extra_usage"]["enabled"] is True
+    assert result["reset_credits"]["next_credit_id"] == "grant-next"
+  assert len(calls) == (2 if force_refresh else 1)
+
+
+@pytest.mark.asyncio
+async def test_lagging_usage_supersedes_the_older_reading(monkeypatch, tmp_path):
+  """A successful read with only lagging rows still replaces the old reading.
+
+  Its account facts are newer than the held gauge's, in memory and on disk,
+  so neither the next hold nor a restart revives the older toggle and offer.
+  """
+  from app import provider_usage
+
+  def account(enabled, grant_id):
+    return {
+      "extra_usage": {"is_enabled": enabled},
+      "cedar_ember": {
+        "eligible": True,
+        "next_grant_id": grant_id,
+        "grants": [{"id": grant_id, "resets_left": 1, "usable_now": True}],
+      },
+    }
+
+  answers = [
+    provider_usage.normalize_claude_usage({
+      "seven_day": {"utilization": 40, "resets_at": "2099-01-01T00:00:00Z"},
+      **account(False, "grant-a"),
+    }),
+    provider_usage.normalize_claude_usage({
+      "five_hour": {"utilization": 99, "resets_at": "2020-01-01T00:00:00Z"},
+      **account(True, "grant-b"),
+    }),
+    provider_usage.ProviderUsageRefused("claude", None),
+  ]
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    answer = answers.pop(0)
+    if isinstance(answer, Exception):
+      raise answer
+    return answer
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  data_dir = str(tmp_path)
+  key = provider_usage._cache_key("claude", data_dir)
+
+  async def read():
+    return await provider_usage.read_provider_usage("claude", data_dir)
+
+  first = await read()
+  assert first["extra_usage"]["enabled"] is False
+  provider_usage._provider_usage_cache[key].next_check_at = 0.0  # hold ends
+
+  for _ in range(2):  # the refresh, then a read inside its hold
+    result = await read()
+    assert result["state"] == "unavailable"
+    assert result["stale"] is False
+    assert result["extra_usage"]["enabled"] is True
+    assert result["reset_credits"]["next_credit_id"] == "grant-b"
+  assert len(calls) == 2
+
+  provider_usage._provider_usage_cache.clear()  # the restart
+  after_restart = await read()
+  assert len(calls) == 3
+  assert after_restart["state"] == "unavailable"
+  assert after_restart.get("extra_usage") is None
+  assert after_restart.get("reset_credits") is None
+
+
 def test_settings_provider_usage_endpoint(client, auth, monkeypatch):
   from app import provider_usage
 

@@ -2040,6 +2040,9 @@ test.describe('Desktop sidebar navigation', () => {
 
     await expect(alpha).toHaveAttribute('aria-current', 'page')
     await alpha.focus()
+    // The ring follows keyboard navigation, so arrive with real keys.
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     await expect(alpha).toBeFocused()
     await expect(alpha).toHaveCSS('outline-style', 'solid')
     expect(await alpha.evaluate(element => Number.parseFloat(

@@ -2242,6 +2242,287 @@ test('useDocument path changes never seed the new document from the previous pat
   }])
 })
 
+test('useDocument ignores a superseded refresh on the same path', async t => {
+  freshEnv()
+  let reads = 0
+  let release
+  const older = new Promise(resolve => { release = resolve })
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2 ? older : { value: reads, version: String(reads) },
+    subscribe: () => () => {},
+  }, 'same.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  assert.equal(await doc.handle.refresh(), 3)
+  release({ value: 2, version: '2' })
+  await pending
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument keeps a subscription update received while refreshing', async t => {
+  freshEnv()
+  let notify
+  let release
+  let reads = 0
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 1
+      ? { value: 1, version: '1' }
+      : new Promise(resolve => { release = resolve }),
+    subscribe: (_, fn) => { notify = fn },
+  }, 'live.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  notify(7)
+  release({ value: 4, version: '4' })
+  await pending
+  assert.equal(doc.state().value, 7)
+  assert.equal(doc.state().controller.base, 7)
+})
+
+// Hold the responses of matching reads. Each held fetch observes the server at
+// call time, like a real request already answered and still in transit.
+// Each test uses its own path, so a previous test's late work never matches.
+function holdReads(path) {
+  const inner = globalThis.fetch
+  const held = []
+  let holding = false
+  let skip = 0
+  globalThis.fetch = (url, init = {}) => {
+    const response = inner(url, init)
+    if (!holding || (init.method || 'GET') !== 'GET' || !String(url).endsWith(`/${path}`)) return response
+    if (skip > 0) { skip -= 1; return response }
+    holding = false
+    return new Promise((resolve) => { held.push(() => resolve(response)) })
+  }
+  return {
+    holdNext(after = 0) { holding = true; skip = after },
+    get count() { return held.length },
+    release() { held.shift()() },
+  }
+}
+
+test('useDocument keeps a newer refresh over the older subscription snapshot', async t => {
+  const { server } = freshEnv()
+  server.seed('snapshot.json', { n: 'A' })
+  const s = await newStorage()
+  const reads = holdReads('snapshot.json')
+  reads.holdNext()
+  // The mount refresh reads A and is held; the subscription's initial snapshot
+  // queues behind it on the path lock.
+  const doc = await renderUseDocument(s, 'snapshot.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => reads.count === 1)
+  server.seed('snapshot.json', { n: 'B' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  // The snapshot (cached A) lands while the explicit read of B is pending. It
+  // is a read that began earlier, so it must not cancel the newer refresh.
+  assert.deepEqual(await explicit, { n: 'B' })
+  const latest = await s.getWithVersion('snapshot.json')
+  assert.deepEqual(doc.state().value, { n: 'B' })
+  assert.deepEqual(doc.state().controller.base, { n: 'B' })
+  assert.equal(doc.state().controller.version, latest.version)
+})
+
+test('useDocument keeps a newer refresh over the older snapshot without IndexedDB', async t => {
+  const { server } = freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  server.seed('online.json', { n: 'A' })
+  const s = await newStorage()
+  const reads = holdReads('online.json')
+  // The mount refresh reads A; the snapshot's own read of A is held.
+  reads.holdNext(1)
+  const doc = await renderUseDocument(s, 'online.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => reads.count === 1)
+  server.seed('online.json', { n: 'B' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  assert.deepEqual(await explicit, { n: 'B' })
+  assert.deepEqual(doc.state().value, { n: 'B' })
+  assert.equal(doc.state().controller.version, (await s.getWithVersion('online.json')).version)
+})
+
+test('useDocument keeps a newer refresh over an older background revalidation', async t => {
+  const { server } = freshEnv()
+  server.seed('revalidated.json', { n: 'A' })
+  const s = await newStorage()
+  const doc = await renderUseDocument(s, 'revalidated.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().value?.n === 'A')
+  await s.getWithVersion('revalidated.json')   // lets the snapshot's revalidation settle
+  server.seed('revalidated.json', { n: 'B' })
+  const reads = holdReads('revalidated.json')
+  reads.holdNext()
+  // Another reader serves cached A and revalidates in the background; that
+  // fetch observes B and is held.
+  assert.deepEqual(await s.get('revalidated.json'), { n: 'A' })
+  await waitFor(() => reads.count === 1)
+  server.seed('revalidated.json', { n: 'C' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  assert.deepEqual(await explicit, { n: 'C' })
+  const latest = await s.getWithVersion('revalidated.json')
+  assert.deepEqual(doc.state().value, { n: 'C' })
+  assert.equal(doc.state().controller.version, latest.version)
+})
+
+test('useDocument lets only change deliveries cancel a pending refresh', async t => {
+  for (const [origin, expected] of [['read', 3], ['change', 7]]) {
+    freshEnv()
+    let notify
+    let release
+    let reads = 0
+    const doc = await renderUseDocument({
+      getWithVersion: () => ++reads === 1
+        ? { value: 1, version: '1' }
+        : new Promise(resolve => { release = resolve }),
+      subscribe: (_, fn) => { notify = fn },
+    }, 'tagged.json', { initial: 0 })
+    t.after(doc.cleanup)
+    const pending = doc.handle.refresh()
+    notify(7, { origin })
+    release({ value: 3, version: '3' })
+    await pending
+    assert.equal(doc.state().value, expected, origin)
+    assert.equal(doc.state().controller.base, expected, origin)
+  }
+})
+
+// Hold the response of the next PUT to `path`. The server applies the write at
+// call time; only the acknowledgement waits, like a save still in transit.
+function holdNextWrite(path) {
+  const inner = globalThis.fetch
+  let release = null
+  globalThis.fetch = (url, init = {}) => {
+    const response = inner(url, init)
+    if (release || init.method !== 'PUT' || !String(url).endsWith(`/${path}`)) return response
+    return new Promise((resolve) => { release = () => resolve(response) })
+  }
+  return {
+    get held() { return release != null },
+    release() { release() },
+  }
+}
+
+test('useDocument keeps a refresh queued behind its own pending save', async t => {
+  const { server } = freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  server.seed('acked.json', { n: 'A' })
+  const s = await newStorage()
+  const doc = await renderUseDocument(s, 'acked.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().value?.n === 'A')
+  const write = holdNextWrite('acked.json')
+  const saving = doc.handle.set({ n: 'B' })
+  await waitFor(() => write.held)
+  // Another writer stores C after B. The refresh reads behind the save on the
+  // path lock, so it observes C and must survive the save's acknowledgement
+  // (and the save's own change notification).
+  server.seed('acked.json', { n: 'C' })
+  const explicit = doc.handle.refresh()
+  write.release()
+  await saving
+  assert.deepEqual(await explicit, { n: 'C' })
+  const latest = await s.getWithVersion('acked.json')
+  assert.deepEqual(latest.value, { n: 'C' })
+  assert.deepEqual(doc.state().value, { n: 'C' })
+  assert.deepEqual(doc.state().controller.base, { n: 'C' })
+  assert.equal(doc.state().controller.version, latest.version)
+  assert.equal(doc.state().status, 'ready')
+})
+
+test('useDocument keeps a bridged refresh queued behind a pending save and its echo', async t => {
+  freshEnv()
+  let notify
+  let acknowledge
+  const acked = new Promise(resolve => { acknowledge = resolve })
+  let reads = 0
+  let writing = false
+  // Models the frame bridge: the save's change echo arrives just before its
+  // acknowledgement, and a read issued after the write runs behind both.
+  const doc = await renderUseDocument({
+    getWithVersion: async () => {
+      reads += 1
+      if (reads <= 2) return { value: 1, version: '1' }
+      await acked
+      return { value: 3, version: '3' }
+    },
+    subscribe: (_, fn) => { notify = fn; return () => {} },
+    durableWrite: async (_, value) => {
+      writing = true
+      await acked
+      notify(value, { origin: 'change' })
+      return { durability: 'synced', version: '2' }
+    },
+  }, 'bridged.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const saving = doc.handle.set(2)
+  await waitFor(() => writing)
+  const explicit = doc.handle.refresh()
+  acknowledge()
+  await saving
+  assert.equal(await explicit, 3)
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument still drops a refresh that reads before the save is written', async t => {
+  freshEnv()
+  let reads = 0
+  let releaseCasRead
+  let releaseRefresh
+  const doc = await renderUseDocument({
+    getWithVersion: () => {
+      reads += 1
+      if (reads === 1) return { value: 1, version: '1' }
+      if (reads === 2) return new Promise(resolve => { releaseCasRead = resolve })
+      return new Promise(resolve => { releaseRefresh = resolve })
+    },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'before-save.json', { initial: 0 })
+  t.after(doc.cleanup)
+  // The edit is applied and its version read is pending. A refresh issued now
+  // is ordered before the save's write, so it reads the pre-save document.
+  const saving = doc.handle.set(2)
+  await waitFor(() => reads === 2)
+  const explicit = doc.handle.refresh()
+  releaseCasRead({ value: 1, version: '1' })
+  await saving
+  releaseRefresh({ value: 1, version: '1' })
+  assert.equal(await explicit, 2)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().controller.version, '2')
+})
+
+test('useDocument keeps a finished save when an earlier refresh rejects', async t => {
+  freshEnv()
+  let reads = 0
+  let reject
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2
+      ? new Promise((_, fail) => { reject = fail })
+      : { value: 1, version: '1' },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'late.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  await doc.handle.set(2)
+  reject(new Error('old read'))
+  await assert.rejects(pending, /old read/)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
+})
+
 test('useDocument ignores a late refresh from the previous path', async () => {
   freshEnv()
   const { createUseDocument } = await runtimeExports()

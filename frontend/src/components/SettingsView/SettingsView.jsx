@@ -33,7 +33,6 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
-import SidebarSettings from './SidebarSettings.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
@@ -1330,7 +1329,7 @@ export default function SettingsView({
               <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">Colors and layout</span>
-                <span className="settings-item__sub">Accent, corners, text, chat width, sidebar</span>
+                <span className="settings-item__sub">Accent, background, contrast, text, sidebar</span>
               </span>
             </button>
           </div>
@@ -1339,8 +1338,6 @@ export default function SettingsView({
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
-
-        <SidebarSettings />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} />

@@ -41,6 +41,11 @@ export function heldTyping() {
     },
     // What a read of the file starting now settles against (see settle).
     readStarts(path) { return held.get(path) || null },
+    // For an answer that says nothing of the session (the file is gone, or no
+    // longer text): whether the hold the read started under (`started`, from
+    // readStarts) has ended since. It is then as out of date as a text answer
+    // settle calls 'outdated': read the file again.
+    endedSince(path, started) { return !!started && held.get(path) !== started },
     // A read of the file said what its session holds now (`heldNow`: its
     // `held` message, or null). 'released': nothing any more, so typing on
     // top saves the ordinary way. 'held': still (its message refreshed in
