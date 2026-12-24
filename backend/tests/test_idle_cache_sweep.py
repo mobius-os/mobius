@@ -42,11 +42,11 @@ def pass_environment(tmp_path, monkeypatch):
   database_cached = {"bytes": 0}
   file_cache_size = {"bytes": BUSY_BULGE_BYTES // 2}
   listings: list[int] = []
-  real_listing = file_cache.files_at_least
+  cache_after = {"bytes": BUSY_BULGE_BYTES // 2}
 
-  def listing(paths, min_bytes):
+  def listing(groups, min_bytes):
     listings.append(1)
-    return real_listing(paths, min_bytes)
+    return {name: file_cache.files_at_least(roots, min_bytes) for name, roots in groups.items()}
 
   def advise(paths, *, skip_mapped=True):
     advised.append((sorted(path.name for path in paths), skip_mapped))
@@ -63,7 +63,8 @@ def pass_environment(tmp_path, monkeypatch):
   monkeypatch.setattr(idle_cache_sweep, "database_file_cache_bytes",
                       lambda: database_cached["bytes"])
   monkeypatch.setattr(idle_cache_sweep, "record_memory_checkpoint_once", lambda *_a, **_k: None)
-  monkeypatch.setattr(file_cache, "files_at_least", listing)
+  monkeypatch.setattr(file_cache, "files_at_least_in_child", listing)
+  monkeypatch.setattr(file_cache, "cached_file_bytes", lambda: cache_after["bytes"])
   monkeypatch.setattr(file_cache, "reclaim_file_cache", advise)
   monkeypatch.setattr(file_cache, "reclaim_accumulated_cache",
                       lambda _data_dir: {"observed_drop_bytes": 5,
@@ -71,7 +72,7 @@ def pass_environment(tmp_path, monkeypatch):
   return SimpleNamespace(
     sweeper=IdleCacheSweeper(tmp_path), clock=clock, advised=advised,
     database=database, database_cached=database_cached, listings=listings,
-    file_cache_size=file_cache_size,
+    file_cache_size=file_cache_size, cache_after=cache_after,
   )
 
 
@@ -151,19 +152,19 @@ def test_the_file_list_is_walked_once_an_hour_not_every_pass(pass_environment):
   for _ in range(3):
     pass_environment.sweeper.run(live_chat_ids=())
     clock["now"] += 300
-  assert len(pass_environment.listings) == 3  # cold, programs and working, once
+  assert len(pass_environment.listings) == 1
 
   clock["now"] += CANDIDATE_REFRESH_SECONDS
   pass_environment.sweeper.run(live_chat_ids=())
 
-  assert len(pass_environment.listings) == 6
+  assert len(pass_environment.listings) == 2
 
 
 def test_the_file_list_is_rebuilt_early_when_new_files_may_be_holding_the_cache(
   pass_environment,
 ):
   sweeper, size = pass_environment.sweeper, pass_environment.file_cache_size
-  walks = lambda: len(pass_environment.listings) // 3  # noqa: E731 - three groups per walk
+  walks = lambda: len(pass_environment.listings)  # noqa: E731
 
   sweeper.run(live_chat_ids=())
   sweeper.run(live_chat_ids=())
@@ -176,10 +177,70 @@ def test_the_file_list_is_rebuilt_early_when_new_files_may_be_holding_the_cache(
   sweeper.run(live_chat_ids=())
   assert walks() == 2
 
-  size["bytes"] = BUSY_BULGE_BYTES + 1    # a bulge is rebuilt every pass, busy or not
+  size["bytes"] = BUSY_BULGE_BYTES + 1    # each new bulge is rebuilt, busy or not
   sweeper.run(live_chat_ids={"chat-1"})
   sweeper.run(live_chat_ids={"chat-1"})
   assert walks() == 4
+
+
+def test_a_cache_the_pass_cannot_shrink_is_not_walked_again_until_it_grows(pass_environment):
+  sweeper = pass_environment.sweeper
+  size, after = pass_environment.file_cache_size, pass_environment.cache_after
+  walks = lambda: len(pass_environment.listings)  # noqa: E731
+
+  def busy_pass(before, remaining):
+    size["bytes"], after["bytes"] = before, remaining
+    return sweeper.run(live_chat_ids={"chat-1"})["working_swept"]
+
+  held = 4 * BUSY_BULGE_BYTES
+  assert busy_pass(held, held) is True and walks() == 1
+  # The same standing cache, pass after pass: nothing more to release.
+  assert [busy_pass(held, held) for _ in range(5)] == [False] * 5
+  assert walks() == 1
+
+  assert busy_pass(held + BUSY_BULGE_BYTES + 1, held) is True and walks() == 2
+
+  # Once the cache falls, the mark follows it back down.
+  assert busy_pass(held, BUSY_BULGE_BYTES // 2) is False
+  assert busy_pass(BUSY_BULGE_BYTES + 1, BUSY_BULGE_BYTES // 2) is True and walks() == 3
+
+
+def test_a_bulge_after_a_skipped_pass_is_judged_afresh(pass_environment, monkeypatch):
+  sweeper = pass_environment.sweeper
+  size, after = pass_environment.file_cache_size, pass_environment.cache_after
+  size["bytes"] = after["bytes"] = 4 * BUSY_BULGE_BYTES
+  assert sweeper.run(live_chat_ids={"chat-1"})["working_swept"] is True
+
+  after["bytes"] = 0
+  with monkeypatch.context() as under_the_floor:
+    under_the_floor.setattr(file_cache, "reclaim_accumulated_cache", lambda _data_dir: None)
+    assert sweeper.run(live_chat_ids={"chat-1"}) is None
+
+  size["bytes"] = after["bytes"] = BUSY_BULGE_BYTES + 1
+  assert sweeper.run(live_chat_ids={"chat-1"})["working_swept"] is True
+
+
+def test_a_failed_walk_keeps_the_last_list_and_does_not_repeat_every_pass(
+  pass_environment, monkeypatch,
+):
+  pass_environment.sweeper.run(live_chat_ids=())
+  attempts = []
+  monkeypatch.setattr(file_cache, "files_at_least_in_child",
+                      lambda *_a: attempts.append(1))
+  pass_environment.clock["now"] += CANDIDATE_REFRESH_SECONDS
+
+  report = pass_environment.sweeper.run(live_chat_ids=())
+  pass_environment.sweeper.run(live_chat_ids=())
+
+  assert report["files"] == 4 and len(attempts) == 1
+
+
+def test_a_first_walk_that_fails_leaves_the_pass_with_nothing_to_advise(
+  pass_environment, monkeypatch,
+):
+  monkeypatch.setattr(file_cache, "files_at_least_in_child", lambda *_a: None)
+
+  assert pass_environment.sweeper.run(live_chat_ids=())["files"] == 0
 
 
 def test_the_database_is_advised_once_per_long_idle_stretch_and_any_busy_pass_restarts(
@@ -301,3 +362,21 @@ def test_large_files_listing_skips_small_files_and_symlinks(tmp_path):
   (tmp_path / "linked-dir").symlink_to(tmp_path / "dir", target_is_directory=True)
 
   assert file_cache.files_at_least([tmp_path, tmp_path / "missing"], 2048) == [big]
+
+
+def test_the_child_process_lists_each_group_like_the_walk_itself(tmp_path):
+  _big_file(tmp_path / "cold" / "nested", "transcript é\nwith a newline")
+  _big_file(tmp_path / "working", "tool")
+  groups = {name: (tmp_path / name,) for name in ("cold", "working", "missing")}
+
+  assert file_cache.files_at_least_in_child(groups, SWEEP_MIN_FILE_BYTES) == {
+    "cold": [tmp_path / "cold" / "nested" / "transcript é\nwith a newline"],
+    "working": [tmp_path / "working" / "tool"],
+    "missing": [],
+  }
+
+
+def test_a_child_that_cannot_run_reports_no_listing(tmp_path, monkeypatch):
+  monkeypatch.setattr(file_cache.sys, "executable", str(tmp_path / "missing-python"))
+
+  assert file_cache.files_at_least_in_child({"cold": (tmp_path,)}, 1) is None
