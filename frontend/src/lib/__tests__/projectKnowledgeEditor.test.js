@@ -19,6 +19,7 @@ const hooks = shimHooksFor({
       export function keepProjectVersion(...args) { return globalThis.__knowledge.keep(...args) }`,
     // The real save, with this file's stand-ins for server answers.
     '../../lib/projectTextSave.js': `import { saveTypedText as save } from '/src/lib/projectTextSave.js'
+      export { textRevision } from '/src/lib/projectTextSave.js'
       const answer = async pending => {
         const { status, body, error } = await pending
         if (error && error.status == null) throw error
@@ -195,6 +196,76 @@ test('a save whose draft was discarded never goes on top of a newer one', async 
   await settle(); await settle()
   assert.equal(server.file.content, 'v1\nNEW')
   assert.equal(kept(), null)
+})
+
+// The text whose version a save named as the one its typing started from.
+const openedText = async (...texts) => {
+  const { textRevision } = await vite.ssrLoadModule('/src/lib/projectTextSave.js')
+  for (const text of texts) if (await textRevision(text) === server.opened) return text
+  return server.opened
+}
+
+test('replacing someone else’s line after a lost answer names the text it was typed on, so they are told', async () => {
+  const view = editor()
+  server.file = { content: 'one\ntwo', revision: 'r1' }
+  client.setQueryData(fileKey(PATH), { ...server.file })
+  await settle()
+  try {
+    view.type('one\ntwo\nmine')
+    server.write = async content => { accept(content); return { error: new TypeError('Failed to fetch') } }
+    view.save().props.onClick()
+    await settle(); await settle()
+    server.write = null
+    accept('THEIRS\ntwo\nmine')
+    view.type('MINE\ntwo\nmine')
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(server.file.content, 'MINE\ntwo\nmine')
+    assert.equal(await openedText('one\ntwo\nmine'), 'one\ntwo\nmine')
+    // The next save replaces nobody's line and names the version it is on.
+    const { revision } = server.file
+    view.type('MINE\ntwo\nmine\nmore')
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(server.opened, revision)
+  } finally { view.view.unmount() }
+})
+
+test('replacing someone else’s line typed during a combined save names the text it was typed on', async () => {
+  server.file = { content: 'one\ntwo', revision: 'r1' }
+  const view = editor()
+  try {
+    view.type('one\ntwo\nmine')
+    server.file = { content: 'THEIRS\ntwo', revision: 'r2' }
+    let finish
+    server.write = (content, revision) => (revision === 'r1' ? conflict() : new Promise(resolve => { finish = () => resolve({ body: accept(content) }) }))
+    view.save().props.onClick()
+    await settle(); await settle()
+    view.type('MINE\ntwo\nmine')
+    finish()
+    await settle(); await settle()
+    server.write = null
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(server.file.content, 'MINE\ntwo\nmine')
+    assert.equal(await openedText('one\ntwo\nmine'), 'one\ntwo\nmine')
+  } finally { view.view.unmount() }
+})
+
+test('text discarded while its save still reads the file is never sent', async () => {
+  const store = projectDraftStore('discarded-read')
+  store.update(PATH, { text: 'v1\nDISCARDED', revision: 'r1', base: 'v1', tried: true, unconfirmed: { text: 'v1\nDISCARDED', base: 'v1' } })
+  const view = editor({ draft: store.get()[PATH], onDraft: update => store.update(PATH, update) })
+  let answer
+  globalThis.__knowledge.read = () => new Promise(resolve => { answer = () => resolve({ status: 200, body: { ...server.file } }) })
+  view.save().props.onClick()
+  await settle()
+  view.view.unmount()
+  store.clear()
+  answer()
+  await settle(); await settle()
+  assert.deepEqual(server.writes, [])
+  assert.equal(server.file.content, 'v1')
 })
 
 test('a file that keeps changing is not called a dropped connection', async () => {

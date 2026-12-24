@@ -17,7 +17,7 @@ import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
 import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
 import { projectDraftStore } from '../../lib/projectDraftStore.js'
-import { saveTypedText } from '../../lib/projectTextSave.js'
+import { saveTypedText, textRevision } from '../../lib/projectTextSave.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
@@ -86,14 +86,17 @@ export function draftIsDirty(draft) {
 }
 
 // Lines both sides add at one place are both kept: these files are prose.
-const combine = (base, mine, theirs) => mergeText(base, mine, theirs, { keepBothAdditions: true }).text
+const combine = (base, mine, theirs) => mergeText(base, mine, theirs, { keepBothAdditions: true })
 
 // `draft` with what was typed after `text` (typed on `base`) put on top of
-// the file as it is now.
+// the file as it is now. Where that replaced lines someone else changed, the
+// draft keeps the text the typing started from (`typedFrom`): the save names
+// it, so the server sees whose lines they were and tells that person.
 function draftOnTop(draft, { text, base }, { content, revision }) {
-  const typed = combine(fromTextarea(text, base), fromTextarea(draft.text, base), content)
-  const { unconfirmed: _unconfirmed, began: _began, ...rest } = draft
-  return { ...rest, text: toTextarea(typed), base: content, revision }
+  const from = fromTextarea(text, base)
+  const typed = combine(from, fromTextarea(draft.text, base), content)
+  const { unconfirmed: _unconfirmed, began: _began, typedFrom: _typedFrom, ...rest } = draft
+  return { ...rest, text: toTextarea(typed.text), base: content, revision, ...(typed.clashes.length && { typedFrom: from }) }
 }
 
 // After `sent` was saved (acknowledged by the server) and the file holds
@@ -124,7 +127,7 @@ export const KEPT_CHANGING_MESSAGE = 'This file kept changing while saving. Your
 // `began` is what it was typed on, should that very file come back.
 export function draftAsNewFile(draft) {
   if (draft == null) return draft
-  const { unconfirmed: _unconfirmed, ...rest } = draftSaving(draft, null)
+  const { unconfirmed: _unconfirmed, typedFrom: _typedFrom, ...rest } = draftSaving(draft, null)
   return { ...rest, revision: null, base: '', error: null, began: { revision: draft.revision, base: draft.base } }
 }
 
@@ -138,7 +141,7 @@ export function draftOnFile(draft, file) {
   const { unconfirmed, began, ...rest } = draft
   if (began && began.revision === file.revision) return { ...rest, ...began }
   if (!unconfirmed || file.revision == null) return draft
-  const landed = combine(unconfirmed.base, fromTextarea(unconfirmed.text, unconfirmed.base), file.content) === file.content
+  const landed = combine(unconfirmed.base, fromTextarea(unconfirmed.text, unconfirmed.base), file.content).text === file.content
   return landed ? draftOnTop(draft, unconfirmed, file) : draft
 }
 
@@ -220,11 +223,13 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         sent = draftOnFile(sent, file)
         setDraft(current => (current?.pending === saveId ? draftOnFile(current, file) : current))
       }
+      if (discarded()) return
+      const from = sent.typedFrom ?? sent.base
+      const typedFrom = sent.revision && { text: from, revision: sent.typedFrom == null ? sent.revision : await textRevision(from) }
       sending = true
       const result = await saveTypedText(fileSource(projectId), {
         path, text: fromTextarea(sent.text, sent.base), base: sent.base, baseRevision: sent.revision,
-        typedFrom: sent.revision && { revision: sent.revision, text: sent.base },
-        overtaken: discarded,
+        typedFrom, overtaken: discarded,
       })
       await fileQuery.refetch()
       const left = draftAfterSave(draftRef.current, saveId, sent, result)
