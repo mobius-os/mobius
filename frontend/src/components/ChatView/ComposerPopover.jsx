@@ -7,8 +7,8 @@
  *      it, Slash commands (`onSlashCommandsClick`) opens the command menu.
  *   2. Apps built here and artifacts touched by this chat.
  *   3. Model / effort / summary / automation — renders
- *      <ChatSettingsPanel> when a chatInfo is available; omitted on a fresh
- *      empty chat where chatInfo hasn't loaded yet.
+ *      <ChatSettingsPanel>, or placeholder rows of the same size until its
+ *      code and chatInfo are here, so nothing below or above it moves.
  *   4. Chat changes / agent network / usage / summary / agent context — keeps
  *      chat work near the automation controls and detailed viewers at the end.
  *
@@ -35,7 +35,7 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Code,
@@ -46,7 +46,7 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
-import { providerSetupHandlers } from './ModelPickerRow.jsx'
+import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
@@ -58,6 +58,9 @@ import { usePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
+import useChatSettingsPanel from './hooks/useChatSettingsPanel.js'
+import ModelRowsSkeleton from '../ui/ModelRowsSkeleton.jsx'
+import ModelHeading from './ModelHeading.jsx'
 import { resolvedChatSettings } from './modelSelectionPolicy.js'
 import { compactChangesSummary } from './chatChanges.js'
 import {
@@ -73,17 +76,16 @@ import { formatUsageMenuText } from './chatUsageFormat.js'
 import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
 
-// The picker is not part of the chat's first paint; opening the Brain menu
-// is the first point at which its model catalogue and controls are needed.
-const ChatSettingsPanel = lazy(() => import('./ChatSettingsPanel.jsx'))
-
 export default function ComposerPopover({
   chatInfo,
+  showPicker = true,
   chatId,
   chatReady = true,
   onAttachClick,
   onSlashCommandsClick,
   onChangeChatInfo,
+  // Takes a model or effort pick for a New Chat whose row does not exist yet.
+  onNewChatChoice = null,
   onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
   // set once on mount and never refreshed when the running turn
@@ -93,6 +95,7 @@ export default function ComposerPopover({
   // flag with a `messages.some(m => m.role === 'assistant')`
   // check and passes the result down.
   hasAssistantTurns,
+  canHandoff,
   autoResumeEnabled,
   autoResumeSaving,
   autoResumeError,
@@ -133,10 +136,18 @@ export default function ComposerPopover({
   // AFTER React commits — on iOS Safari the focus state can shift
   // between the click handler and the post-commit effect, leaving
   // the ref stale. Sync capture in onClick is reliable.
-  const { open, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
+  const { open, selectingModel, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
     modelSelectionRequest,
     composerInputRef,
   )
+  const ChatSettingsPanel = useChatSettingsPanel(open)
+  // After a reply, changing providers requires a handoff, not just a settings save.
+  let recoveryScope = null
+  if (selectingModel && (embedded || !showPicker)) {
+    const currentOnly = !showPicker || chatInfo?.provider_switch_locked
+      || (hasAssistantTurns && !canHandoff)
+    recoveryScope = currentOnly ? 'current' : 'all'
+  }
   // Each context row is offered by the chat's owner (ChatView), which leaves
   // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
@@ -346,7 +357,7 @@ export default function ComposerPopover({
       setIconDropQueue([])
       acknowledgeUnseenAppUpdates(appTouches)
     }
-    setOpen(current => !current)
+    setOpen(!open)
     if (!wasFocused && el) {
       requestAnimationFrame(() => {
         if (document.activeElement === el) el.blur()
@@ -463,11 +474,9 @@ export default function ComposerPopover({
               onOpenArtifact={handleOpenArtifactItem}
             />
           )}
-          {chatReady && chatInfo && chatId && (
+          {chatId && (showPicker || selectingModel) && (
             <div className="composer-popover__section composer-popover__section--picker">
-              <Suspense fallback={
-                <div className="composer-popover__row" role="status">Loading chat settings…</div>
-              }>
+              {ChatSettingsPanel && chatInfo ? (
                 <ChatSettingsPanel
                   chatId={chatId}
                   chat={chatInfo}
@@ -475,10 +484,18 @@ export default function ComposerPopover({
                   effective={resolvedChatSettings(chatInfo)}
                   hasAssistantTurns={hasAssistantTurns}
                   autoResumeEnabled={autoResumeEnabled}
-                  autoResumeSaving={autoResumeSaving}
+                  autoResumeSaving={autoResumeSaving || !chatReady}
+                  // A chat still loading would overwrite a pick with the
+                  // settings it is reading. A New Chat without a row has none.
+                  picksHeld={!chatReady && !onNewChatChoice}
                   autoResumeError={autoResumeError}
                   onAutoResumeChange={onAutoResumeChange}
-                  onChange={onChangeChatInfo}
+                  recoveryScope={recoveryScope}
+                  onChange={recoveryScope ? change => {
+                    onChangeChatInfo(change)
+                    if (change.effective?.model) setOpen(false)
+                  } : onChangeChatInfo}
+                  onNewChatChoice={onNewChatChoice}
                   {...providerSetupHandlers({
                     embedded,
                     onOpenProviderSettings,
@@ -489,7 +506,12 @@ export default function ComposerPopover({
                   settingsSaveTailRef={settingsSaveTailRef}
                   providerUsage={providerUsage}
                 />
-              </Suspense>
+              ) : (
+                <div className="csp">
+                  <ModelHeading loadingProvider={chatInfo?.provider || 'claude'} />
+                  <ModelRowsSkeleton />
+                </div>
+              )}
             </div>
           )}
           {!embedded && onOpenChanges && (
@@ -515,7 +537,7 @@ export default function ComposerPopover({
               </button>
             </div>
           )}
-          {!embedded && chatReady && chatId && <ChatAgentNetwork chatId={chatId} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
+          {!embedded && chatId && <ChatAgentNetwork chatId={chatId} enabled={chatReady} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
           {(onOpenUsage || onOpenSummary || onOpenInspector) && (
           <div className="composer-popover__section composer-popover__section--context">
             {onOpenUsage && (

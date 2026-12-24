@@ -17,6 +17,7 @@ import {
   formatTokenCount,
   incompleteUsageNote,
   nonCachedInputTokens,
+  totalsCostEstimated,
   usageModelName,
   usageQualityLabel,
 } from './chatUsageFormat.js'
@@ -62,7 +63,7 @@ function RunField({ label, value }) {
 
 function RunSummary({ run, expandable }) {
   const when = formatTimestamp(run.started_at) || 'Unknown time'
-  const cost = formatCostUsd(run.cost_usd)
+  const cost = formatCostUsd(run.cost_usd, run.cost_estimated)
   const outcome = cost
     ? cost
     : (run.status === 'completed' ? 'Cost unavailable' : statusLabel(run.status))
@@ -112,6 +113,9 @@ function RunRow({ run, registry }) {
         <RunField label="Reasoning within output" value={formatTokenCount(run.reasoning_output_tokens)} />
         <RunField label="Turn total" value={formatTokenCount(run.total_tokens)} />
         {coverage && <RunField label="Coverage" value={coverage} />}
+        {run.cost_estimated && (
+          <RunField label="Cost" value="Estimated, not measured for this turn alone" />
+        )}
         <RunField
           label="Model"
           value={usageModelName(run.usage, registry, run.provider)}
@@ -140,7 +144,7 @@ function UsageData({ data, registry }) {
         <TotalsCell label="Input" value={formatTokenCount(nonCachedInputTokens(totals))} />
         <TotalsCell label="Output" value={formatTokenCount(totals.output_tokens)} />
         <TotalsCell label="Cache hit" value={formatCacheHitRate(totals, 1)} />
-        <TotalsCell label="Cost" value={formatCostUsd(totals.cost_usd)} />
+        <TotalsCell label="Cost" value={formatCostUsd(totals.cost_usd, totalsCostEstimated(coverage))} />
       </div>
       <div className="cui-cumulative">
         <span className="cui-cumulative__label">Cumulative input</span>

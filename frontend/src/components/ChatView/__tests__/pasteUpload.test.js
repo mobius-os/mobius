@@ -23,6 +23,14 @@ test('pastedFiles falls back to clipboard file items', () => {
   assert.deepEqual(pastedFiles(clipboard), [image])
 })
 
+test('an image the Android keyboard inserts without a name gets one', async () => {
+  const [image] = pastedFiles({ files: [new File(['pixels'], '', { type: 'image/jpeg' })] })
+  assert.equal(image.name, 'image.jpeg')
+  assert.equal(image.type, 'image/jpeg')
+  assert.equal(await image.text(), 'pixels')
+  assert.equal(pastedFiles({ files: [new File([''], '')] })[0].name, 'file')
+})
+
 test('file paste preserves accompanying text but suppresses file-only insertion', () => {
   const files = [{ name: 'shot.png' }]
   assert.equal(filePasteNeedsDefaultPrevented({ getData: () => '' }, files), true)

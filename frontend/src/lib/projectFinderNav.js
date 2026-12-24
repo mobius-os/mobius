@@ -29,6 +29,33 @@ export function isAtOrUnder(path, folder) {
   return path === folder || path.startsWith(`${folder}/`)
 }
 
+// The folders that hold files, from the project's file index (which lists
+// files only, so an empty folder is not among them), sorted.
+export function foldersOfFiles(files) {
+  const folders = new Set((files ?? []).flatMap(file => ancestorFolders(file.path)))
+  return [...folders].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
+}
+
+// A typed destination folder as a project path: '/' or nothing is the top level ('').
+export function typedFolder(text) {
+  return String(text ?? '').trim().replace(/^\/+|\/+$/g, '')
+}
+
+// The places Move… offers `entry` for what is typed: the top level ('') and
+// the known folders containing the text, the one typed in full first so the
+// limit never hides it. Never where the entry already is, nor (for a folder)
+// itself or anything inside it.
+export function moveChoices(folders, entry, typed, limit = 8) {
+  const needle = typedFolder(typed).toLowerCase()
+  const from = parentPath(entry.path)
+  const typedInFull = folder => folder.toLowerCase() === needle
+  return ['', ...folders]
+    .filter(folder => folder !== from && !(entry.type === 'directory' && isAtOrUnder(folder, entry.path)))
+    .filter(folder => (folder ? folder.toLowerCase().includes(needle) : !needle))
+    .sort((a, b) => typedInFull(b) - typedInFull(a))
+    .slice(0, limit)
+}
+
 // The folder new files go into after a folder is toggled: opening one makes
 // it the place; closing one hands that back to the folder around it when the
 // place was it or inside it.

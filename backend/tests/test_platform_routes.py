@@ -8,7 +8,7 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control, platform_update
+from app import deployment_control, platform_update, platform_version
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -31,6 +31,69 @@ def test_update_preview_failure_is_not_an_empty_success(client, auth, monkeypatc
     "code": "platform_preview_unavailable",
     "message": "Could not prepare the update review. Try again.",
   }
+
+
+FILE_DIFF = "/api/platform/update-preview/file-diff"
+FILE_DIFF_QUERY = {"base": "1" * 40, "target": "2" * 40, "path": "backend/app/main.py"}
+
+
+def test_update_file_diff_requires_owner(client):
+  assert client.get(FILE_DIFF, params=FILE_DIFF_QUERY).status_code == 401
+
+
+def test_update_file_diff_refuses_an_app_scoped_token(client, auth, monkeypatch):
+  from test_app_fixtures import create_local_app
+
+  def unreachable(**_kwargs):
+    raise AssertionError("an app token must not read platform source")
+
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.preview_file_diff", unreachable,
+  )
+  app_id = create_local_app(client, auth, name="file-diff-test", description="t")["id"]
+  minted = client.post("/api/auth/app-token", json={"app_id": app_id}, headers=auth)
+  assert minted.status_code == 200, minted.text
+  app_auth = {"Authorization": f"Bearer {minted.json()['token']}"}
+
+  assert client.get(FILE_DIFF, params=FILE_DIFF_QUERY, headers=app_auth).status_code == 403
+
+
+def test_update_file_diff_accepts_only_full_revision_ids(client, auth, monkeypatch):
+  def unreachable(**_kwargs):
+    raise AssertionError("an invalid revision must not reach git")
+
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.preview_file_diff", unreachable,
+  )
+  for bad in ("HEAD", "1" * 39, "--output=/tmp/x"):
+    response = client.get(
+      FILE_DIFF, params={**FILE_DIFF_QUERY, "base": bad}, headers=auth,
+    )
+    assert response.status_code == 422, bad
+
+
+def test_update_file_diff_reports_unknown_revisions_as_a_stale_review(
+  client, auth, monkeypatch,
+):
+  def stale(**_kwargs):
+    raise platform_update.PlatformUpdateError("update_plan_stale")
+
+  monkeypatch.setattr("app.routes.platform.platform_update.preview_file_diff", stale)
+  response = client.get(FILE_DIFF, params=FILE_DIFF_QUERY, headers=auth)
+
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == "update_plan_stale"
+
+
+def test_update_file_diff_failure_is_not_an_empty_diff(client, auth, monkeypatch):
+  def fail(**_kwargs):
+    raise RuntimeError("git could not produce this file's diff")
+
+  monkeypatch.setattr("app.routes.platform.platform_update.preview_file_diff", fail)
+  response = client.get(FILE_DIFF, params=FILE_DIFF_QUERY, headers=auth)
+
+  assert response.status_code == 503
+  assert response.json()["detail"]["code"] == "platform_preview_unavailable"
 
 
 def test_update_progress_requires_owner(client):
@@ -786,4 +849,70 @@ def test_a_refused_channel_switch_says_why(client, auth, monkeypatch):
     "message": (
       "An update is in progress. Finish or cancel it before changing the release channel."
     ),
+  }
+
+
+
+_SHA = "a" * 40
+
+
+def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
+  view = {
+    "channel": "stable", "stable_available": True, "waiting": None,
+    "stable_release": {"sha": _SHA, "version": "v1.0.0"},
+    "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
+    "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,
+              "commits": 2, "files": 3, "insertions": 4, "deletions": 1, "left_out": ["child/"]},
+    "local_unavailable": None,
+  }
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
+
+  assert client.get("/api/platform/version").status_code == 401
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 200
+  assert response.json() == view
+
+
+def test_an_unreadable_version_is_an_explicit_failure(client, auth, monkeypatch):
+  def fail():
+    raise RuntimeError("git is unavailable")
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", fail)
+
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 503
+  assert response.json()["detail"]["code"] == "platform_version_unavailable"
+
+
+def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch):
+  asked = []
+
+  def diff(*, head, comparison, tree):
+    asked.append((head, comparison, tree))
+    if head != _SHA or tree != _TREE:
+      raise platform_version.VersionSnapshotChanged
+    return {"head_sha": head, "comparison_sha": comparison, "tree_sha": tree, "files": [],
+            "files_truncated": False, "left_out": [], "diff": "", "diff_truncated": False}
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_diff", diff)
+  url = "/api/platform/version/diff"
+  _TREE = "c" * 40
+  summary = {"head": _SHA, "comparison": _SHA, "tree": _TREE}
+
+  assert client.get(url, params=summary).status_code == 401
+  assert client.get(url, headers=auth, params={**summary, "head": "main"}).status_code == 422
+  assert client.get(url, headers=auth, params={"head": _SHA, "comparison": _SHA}).status_code == 422
+  assert asked == []
+  shown = client.get(url, headers=auth, params=summary)
+  assert shown.status_code == 200 and shown.json()["tree_sha"] == _TREE
+
+  moved = client.get(url, headers=auth, params={**summary, "tree": "d" * 40})
+
+  assert moved.status_code == 409
+  # Settings reads the summary again itself, so the sentence asks nothing of
+  # the owner.
+  assert moved.json()["detail"] == {
+    "code": "version_changed", "message": "Möbius changed since these changes were read.",
   }

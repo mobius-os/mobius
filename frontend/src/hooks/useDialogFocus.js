@@ -32,6 +32,10 @@ export function dialogSiblingElements(container, boundary = null) {
   while (branch?.parentElement) {
     const parent = branch.parentElement
     for (const element of parent.children) {
+      // Where a confirmation will be drawn over this dialog (lib/confirmDialog
+      // keeps its host between questions). Empty, it has nothing to block;
+      // blocked, the next question asked from here could not be answered.
+      if (element.matches?.('.confirm-dialog__host:empty')) continue
       if (element !== branch && !seen.has(element)) {
         seen.add(element)
         siblings.push(element)
@@ -103,6 +107,29 @@ function keyOwner(target) {
   return holder && !holder.container.contains(top.container) ? holder : top
 }
 
+/**
+ * Whether opening a dialog may move the keyboard focus into it. A modal always
+ * does. A local modal blocks only its own surface while the panes beside it
+ * stay usable, so it may appear while the owner is typing in one of them: it
+ * takes focus only when focus is inside its surface or nowhere in particular.
+ */
+export function dialogTakesFocus({ modal, boundary, active, body }) {
+  if (modal || !boundary || !active || active === body) return true
+  return boundary.contains(active)
+}
+
+/**
+ * Whether closing a dialog may move the keyboard focus back to where it was
+ * before. A modal always does. A local modal leaves the panes beside it usable,
+ * so the owner may have moved into one while it was open, whether or not it
+ * took focus when it opened: it gives focus back only when focus is still
+ * inside it or was lost with it, never pulling the owner out of another pane.
+ */
+export function dialogGivesFocusBack({ modal, boundary, container, active, body }) {
+  if (modal || !boundary) return true
+  return !active || active === body || container.contains(active)
+}
+
 // A normal modal blocks every branch up to body; a local one only the branches
 // inside its boundary; a non-modal dialog without a boundary blocks nothing.
 function blockedElements(container, modal, boundaryRef) {
@@ -148,6 +175,10 @@ export default function useDialogFocus({
     const stackEntry = { container }
     dialogStack.push(stackEntry)
     const previouslyFocused = document.activeElement
+    const focusBoundary = inertBoundaryRefRef.current?.current
+    const takesFocus = dialogTakesFocus({
+      modal, boundary: focusBoundary, active: previouslyFocused, body: document.body,
+    })
     const explicitRestoreTarget = restoreFocusRef?.current
     if (lockScroll) lockBodyScroll()
 
@@ -163,6 +194,7 @@ export default function useDialogFocus({
     const focusInitial = () => {
       if (
         !active
+        || !takesFocus
         || !container.isConnected
         || dialogStack.at(-1) !== stackEntry
       ) return
@@ -220,6 +252,9 @@ export default function useDialogFocus({
       if (blockedRef.current === blocked) blockedRef.current = null
       if (lockScroll) unlockBodyScroll()
       if (shouldRestoreFocus?.() === false) return
+      if (!dialogGivesFocusBack({
+        modal, boundary: focusBoundary, container, active: document.activeElement, body: document.body,
+      })) return
       if (explicitRestoreTarget) {
         explicitRestoreTarget.focus?.({ preventScroll: true })
       } else {

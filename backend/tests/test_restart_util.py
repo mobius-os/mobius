@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import threading
 
 import pytest
 
@@ -25,6 +26,11 @@ def _unready_boots(monkeypatch, tmp_path):
   """Keep every restart away from the instance's real boot record."""
   record = tmp_path / "unready-boots.json"
   monkeypatch.setattr(platform_boot, "UNREADY_BOOTS", record)
+  # Admission asks whether a prepared update waits for this restart.
+  from app import platform_update
+  monkeypatch.setattr(
+    platform_update, "PREPARED_UPDATE_PATH", tmp_path / "prepared-update.json",
+  )
   return record
 
 
@@ -211,6 +217,56 @@ def test_admission_falls_back_to_served_strict_check_on_old_image(monkeypatch, t
     raise AssertionError("the old image's strict rule was not predicted")
 
 
+def test_a_restart_that_installs_a_prepared_update_refuses_a_work_branch(
+  monkeypatch, tmp_path,
+):
+  """The swap needs main: at shutdown it would leave the update behind, and in
+  the update image's own boot every boot would refuse. A plain restart, and
+  the prepare step's check of its own frozen copy, install nothing."""
+  from app import platform_update
+
+  monkeypatch.setenv("MOBIUS_PLATFORM_DIR", str(tmp_path / "platform"))
+  _write_probe_fixture(tmp_path / "platform", broken=False)
+  installs = [True]
+  monkeypatch.setattr(
+    platform_update, "restart_swaps_prepared_update", lambda: installs[0],
+  )
+
+  def off_main(*_a, **_kw):
+    raise platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(platform_update, "require_update_branch", off_main)
+
+  with pytest.raises(ru.RestartSourceInvalid) as refused:
+    ru.validate_restart_source()
+  assert refused.value.detail == {"reason": "platform_source_off_main"}
+  assert "work branch" in str(refused.value) and "kept" in str(refused.value)
+
+  ru.validate_restart_source(tmp_path / "platform")
+  installs[0] = False
+  ru.validate_restart_source()
+
+
+def test_a_restart_that_installs_a_prepared_update_refuses_a_locked_source(
+  monkeypatch, tmp_path,
+):
+  from app import platform_update
+
+  monkeypatch.setenv("MOBIUS_PLATFORM_DIR", str(tmp_path / "platform"))
+  _write_probe_fixture(tmp_path / "platform", broken=False)
+  monkeypatch.setattr(platform_update, "restart_swaps_prepared_update", lambda: True)
+
+  def locked(*_a, **_kw):
+    raise platform_update.PlatformUpdateError("platform_source_locked")
+
+  monkeypatch.setattr(platform_update, "require_swappable_source", locked)
+
+  with pytest.raises(ru.RestartSourceInvalid) as refused:
+    ru.validate_restart_source()
+  assert refused.value.detail == {"reason": "platform_source_locked"}
+  assert platform_update.SOURCE_LOCKED_MESSAGE in str(refused.value)
+
+
 def test_last_chance_restart_preflight_does_not_drain_invalid_source(
   monkeypatch,
 ):
@@ -223,9 +279,45 @@ def test_last_chance_restart_preflight_does_not_drain_invalid_source(
     ru, "_claim_in_process_restart", lambda: claimed.append(True) or True,
   )
 
-  asyncio.run(ru.restart_this_worker())
+  refusal = asyncio.run(ru.restart_this_worker())
 
   assert claimed == []
+  # Whoever recorded the accepted restart settles it with this.
+  assert str(refusal) == "broken"
+
+
+@pytest.mark.parametrize("step", ["wait_for_restart_source", "validate_restart_source"])
+def test_the_last_restart_check_leaves_the_event_loop_serving(monkeypatch, step):
+  """A leftover Git lock is waited on for seconds, and the startup check takes
+  seconds: neither may stop every other request meanwhile."""
+  served = threading.Event()
+
+  def slow():
+    if not served.wait(timeout=5):
+      raise ru.RestartSourceInvalid("the event loop was blocked")
+
+  monkeypatch.setattr(ru, "wait_for_restart_source", lambda: None)
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(ru, step, slow)
+  monkeypatch.setattr(ru, "_claim_in_process_restart", lambda: False)
+
+  async def other_request():
+    served.set()
+
+  async def both():
+    return (await asyncio.gather(ru.restart_this_worker(), other_request()))[0]
+
+  assert asyncio.run(both()) is None
+
+
+def test_a_refusal_during_another_restart_is_answered_by_that_restart(monkeypatch):
+  """Its drain takes the Git lock this check reads, and its boot settles every
+  accepted press: none of them may read as refused."""
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: (_ for _ in ()).throw(
+    ru.RestartSourceInvalid("locked", {"reason": "platform_source_locked"})))
+  monkeypatch.setattr(ru, "restart_admission_in_progress", lambda: True)
+
+  assert asyncio.run(ru.restart_this_worker()) is None
 
 
 def test_an_approved_restart_retries_a_commit_set_aside_for_not_starting(

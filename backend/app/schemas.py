@@ -18,7 +18,12 @@ from app.manifest_contract import (
   STORE_LISTING_IMAGE_MAX_BYTES,
 )
 from app.manifest_identity import requested_manifest_source
-from app.providers import PROVIDERS, _model_belongs_to_other_provider
+from app.providers import (
+  CLAUDE_COMPACT_WINDOW_MAX,
+  CLAUDE_COMPACT_WINDOW_MIN,
+  PROVIDERS,
+  _model_belongs_to_other_provider,
+)
 from app.update_chat import UpdateAgentChoice
 
 
@@ -116,6 +121,9 @@ class AppApply(BaseModel):
   # accepting local UI source. This explicit opt-in accepts the local manifest
   # as the package authority for this revision without discarding provenance.
   accept_local_package: bool = False
+  # The exact source tree the owner saw and confirmed, when a shared project
+  # works on this source (``source_review_required``).
+  reviewed_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 class StoreListingImageIn(BaseModel):
@@ -1090,10 +1098,12 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # Additions name uploads in this chat; metadata and existing attachments
-  # are taken from the server. Identity and ordering belong to the queue.
+  # Additions name uploads in this chat and removals name files already on the
+  # message; metadata and every other existing attachment are taken from the
+  # server. Identity and ordering belong to the queue.
   content: str
   add_attachments: list[str] = Field(default_factory=list)
+  remove_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):
@@ -1144,6 +1154,8 @@ class NotificationAction(BaseModel):
   completed_at: datetime | None = None
   deleted_at: datetime | None = None
   expires_at: datetime | None = None
+  # What recovering the project did with the people who joined it by link.
+  link_access: Literal["keep", "end"] | None = None
 
   @model_validator(mode="after")
   def require_coherent_action(self):
@@ -1152,6 +1164,8 @@ class NotificationAction(BaseModel):
       "recover_app": "app",
       "recover_project": "project",
     }.get(self.action)
+    if self.link_access is not None and recovery_type != "project":
+      raise ValueError("only recovering a project settles link access")
     has_recovery_fields = any(value is not None for value in (
       self.resource_type, self.resource_id, self.resource_generation,
     ))
@@ -1290,6 +1304,11 @@ class SettingsUpdate(BaseModel):
   # to the shared agent-settings.json rather than the frozen Owner
   # model. None means "leave unchanged".
   skills_enabled: bool | None = None
+  # Tokens at which Claude chats compact. Unlike the fields above, an explicit
+  # null is a choice: it returns to Anthropic's default. Omitted leaves it.
+  claude_compact_window: int | None = Field(
+    default=None, ge=CLAUDE_COMPACT_WINDOW_MIN, le=CLAUDE_COMPACT_WINDOW_MAX,
+  )
 
   @field_validator("provider")
   @classmethod
@@ -1323,6 +1342,10 @@ class ModelEntry(BaseModel):
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.
   context_window: int | None = None
+  # Where the provider compacts this model's chats now, when that is a setting
+  # of its own rather than the model's window (Claude). A finished run that
+  # recorded a smaller window wins over it.
+  compact_window: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ModelRegistryResponse(BaseModel):

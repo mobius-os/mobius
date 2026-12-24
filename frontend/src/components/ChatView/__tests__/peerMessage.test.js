@@ -123,6 +123,17 @@ test('the card model bounds bodies and normalizes an unknown kind', () => {
   assert.equal(model.hasDetail, true)
 })
 
+test('a sent card names its recipients as they read now, not as saved', () => {
+  const pm = { direction: 'send', status: 'sent', count: 2, peers: ['Old title', 'Other'], body: 'x' }
+  const rows = [{ recipient_name: 'an agent of the owner' }, { recipient_name: 'Other' }]
+  assert.deepEqual(peerMessageCardModel(pm, rows).peers, ['an agent of the owner', 'Other'])
+  // Rows that do not cover every recipient never bring back a saved name:
+  // the rest are only counted.
+  const partial = peerMessageCardModel(pm, rows.slice(0, 1))
+  assert.deepEqual([partial.peers, partial.count, partial.truncated], [['an agent of the owner'], 2, true])
+  assert.deepEqual(peerMessageCardModel(pm).peers, ['Old title', 'Other'])
+})
+
 test('an interrupted call is not live and reads as interrupted', () => {
   // A provisional marker left on a DONE tool (owner stopped a long-poll) must
   // settle, not spin forever.

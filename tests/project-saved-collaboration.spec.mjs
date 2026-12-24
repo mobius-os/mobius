@@ -56,13 +56,24 @@ test('two members share saves and live edits, and a stale save never overwrites 
       await guestPage.getByRole('button', { name: /^Files\b/ }).click()
       await guestPage.locator('.project-tree__main').filter({ hasText: 'notes.txt' }).click()
       await expect(guestPage.locator('.project-finder')).toBeVisible()
-      await expect(guestPage.locator('.project-finder__pane-title')).toContainText('notes.txt')
+      // Since #2788 an open file's name is its tab's title, not a heading in
+      // the file pane.
+      await expect(guestPage.getByRole('tab', { name: 'notes.txt', exact: true, selected: true })).toBeVisible()
+      await expect(guestPage.locator('.project-finder__surface')).toContainText('original')
       return guestPage
     }
     const alice = await guest('Editor Alice')
     const bob = await guest('Editor Bob')
     const aliceEditor = alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true })
     const bobEditor = bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })
+    // The editor's own text. A co-editor's caret is a widget inside the
+    // editable content whose name label adds to its textContent, so read the
+    // document without those carets; the carets themselves are checked apart.
+    const documentText = editor => editor.evaluate(content => {
+      const copy = content.cloneNode(true)
+      for (const caret of copy.querySelectorAll('.cm-peer-caret')) caret.remove()
+      return copy.textContent
+    })
 
     // Alice's typing saves itself; Bob's open file is a different browser
     // context, so it can only update through the real changes feed.
@@ -76,19 +87,20 @@ test('two members share saves and live edits, and a stale save never overwrites 
     // Both editing the same file share one live text and see each other.
     await alice.getByRole('button', { name: 'Edit', exact: true }).click()
     await bob.getByRole('button', { name: 'Edit', exact: true }).click()
-    await expect(bobEditor).toHaveText('Alice shared save')
+    await expect.poll(() => documentText(bobEditor)).toBe('Alice shared save')
     await expect(bob.getByLabel(/^Also here: .*Editor Alice/)).toBeVisible({ timeout: 15000 })
     await expect(alice.getByLabel(/^Also here: .*Editor Bob/)).toBeVisible({ timeout: 15000 })
     await aliceEditor.fill('Alice live edit')
-    await expect(bobEditor).toHaveText('Alice live edit', { timeout: 15000 })
+    await expect.poll(() => documentText(bobEditor), { timeout: 15000 }).toBe('Alice live edit')
+    await expect(bob.locator('.cm-peer-label')).toHaveText(['Editor Alice'], { timeout: 15000 })
     await bobEditor.fill('Bob live edit')
-    await expect(aliceEditor).toHaveText('Bob live edit', { timeout: 15000 })
+    await expect.poll(() => documentText(aliceEditor), { timeout: 15000 }).toBe('Bob live edit')
     await expect.poll(savedContent, { timeout: 15000 }).toBe('Bob live edit')
 
     // A write naming a revision someone else has since replaced is refused
     // and leaves the newer text in place.
     const stale = await bob.evaluate(async ({ projectId, apiUrl, expectedRevision }) => {
-      const guestToken = sessionStorage.getItem(`mobius:project-session:${projectId}`)
+      const guestToken = JSON.parse(localStorage.getItem(`mobius:project-session:${projectId}`))?.token
       const response = await fetch(`${apiUrl}/file?path=notes.txt`, {
         method: 'PUT', headers: { Authorization: `Bearer ${guestToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: 'Bob stale save', expected_revision: expectedRevision }),
@@ -98,7 +110,7 @@ test('two members share saves and live edits, and a stale save never overwrites 
     expect(stale.status).toBe(409)
     expect(stale.body?.detail?.code).toBe('file_revision_conflict')
     expect(await savedContent()).toBe('Bob live edit')
-    await expect(aliceEditor).toHaveText('Bob live edit')
+    expect(await documentText(aliceEditor)).toBe('Bob live edit')
     expect(deployments).toEqual([])
     expect(githubCalls).toEqual([])
   } finally {

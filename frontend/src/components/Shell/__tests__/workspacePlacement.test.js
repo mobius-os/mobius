@@ -839,6 +839,30 @@ test('a project in front covers the Möbius strips and hosts its own chats as it
   assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
 })
 
+test('opening a project never switches the owner into Builder', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  // It reveals its tab only in Builder (paneModel.revealInBuilder); in
+  // Standard, navigation alone sets the one screen.
+  const start = shellSource.indexOf('function openProject(')
+  const body = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
+  assert.match(body, /resolve: current => paneModel\.revealInBuilder\(current, /)
+  assert.doesNotMatch(body, /setViewMode/)
+  // Every entry (the list, Recents, a new project) opens the project itself,
+  // which lands on its chat, never on a result or source file picked for it.
+  assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
+})
+
+test('a chat request opens the project once', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // The project reports a requested tab shown; the shell then drops that
+  // request (settleTabRequest), so a later plain entry returns to the
+  // project's own place, not to that chat.
+  assert.match(workspaceSource, /showTab\(requestedTab\.tab\)\s*onTabRequestHandled\?\.\(requestedTab\)/)
+  assert.match(shellSource, /setProjectTabRequest\(current => settleTabRequest\(current, request\)\)/)
+  assert.equal(shellSource.match(/onTabRequestHandled=\{handledProjectTabRequest\}/g)?.length, 2)
+})
+
 // Prop names of the first `<PaneChatView ... />` element in `source`.
 function paneChatViewPropNames(source) {
   const start = source.indexOf('<PaneChatView')
@@ -857,7 +881,7 @@ test('a project chat tab gets the same chat services as a shell pane, /new inclu
   const projectProps = paneChatViewPropNames(projectChat)
   // Draft-first New chat lives only in the Möbius workspace: a project
   // creates its chats through the project before opening them.
-  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatRetry'])
+  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatChoice', 'onNewChatRetry'])
   const missing = [...paneChatViewPropNames(paneChat)]
     .filter(name => !paneOnly.has(name) && !projectProps.has(name))
   assert.deepEqual(missing, [], 'project chat tabs miss pane chat props')
@@ -894,11 +918,11 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
 
 test('only the focused project opens on a chat, and it does so without taking focus', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
   // A project merely visible beside a focused pane (a restored split) waits.
+  // What the project does with `inFront` (an unfocused project waits, a
+  // focused empty one opens its chat as its own item, a restored one whose
+  // last item closes starts nothing) is mounted in projectPhoneWorkspace.test.js.
   assert.match(shellSource, /inFront=\{covering\}/)
-  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current \|\| tabs\.length/)
-  assert.match(workspaceSource, /const chat = await onStartChat\?\.\(\)[^]*?openTab\(`chat:\$\{chat\.id\}`\)/)
   // The starting chat opens as the project's own tab: no navigation, no focus.
   assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
   const start = shellSource.indexOf('async function projectStartingChat(')

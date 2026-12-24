@@ -249,6 +249,13 @@ def test_open_requests_are_capped_per_chat(chat, db):
                                   {"label": "A", "description": "b"}]}, "distinct"),
   ({"prompt": "Pick", "options": [{"label": "A", "description": "a", "on_answer": "close"}]},
    "only a label and a description"),
+  ({"prompt": "Look?", "links": [{"label": "Script", "url": "javascript:alert(1)"}]}, "https://"),
+  ({"prompt": "Look?", "links": [{"label": "Plain", "url": "http://example.com"}]}, "https://"),
+  ({"prompt": "Look?", "links": [{"label": "Hidden host", "url": "https://github.com@evil.example/x"}]},
+   "https://"),
+  ({"prompt": "Look?", "links": [{"label": "Elsewhere", "url": "//evil.example/shell/"}]}, "https://"),
+  ({"prompt": "Look?", "links": [{"url": "https://example.com"}]}, "a label and a url"),
+  ({"prompt": "Look?", "links": [{"label": "x", "url": "https://example.com"}] * 5}, "at most 4"),
 ])
 def test_malformed_requests_are_refused_with_the_reason(spec, message):
   with pytest.raises(requests.RequestError, match=message):
@@ -1724,3 +1731,69 @@ def test_a_change_publishes_once_after_its_outermost_commit_and_never_on_rollbac
     assert published == []
     session.commit()
   assert published == [chat.id]
+
+
+@pytest.mark.parametrize("spec, urls", [
+  pytest.param({"prompt": "Merge acme/notes#12"}, ["https://github.com/acme/notes/pull/12"],
+               id="named-in-the-prompt"),
+  pytest.param({"prompt": "Close #9?", "kind": "approval", "work_key": "github:acme/notes:pr:9:close"},
+               ["https://github.com/acme/notes/pull/9"], id="named-in-the-work-key"),
+  pytest.param({"prompt": "Merge Acme/Notes#9?", "kind": "approval",
+                "work_key": "app:7:chat:c1:github:acme/notes:pr:9:merge"},
+               ["https://github.com/acme/notes/pull/9"], id="named-twice-linked-once"),
+  pytest.param({"prompt": "Not acme/notes#1, acme/notes#2, acme/notes#3, acme/notes#4: close acme/notes#9?", "kind": "approval",
+                "work_key": "github:acme/notes:pr:9:close",
+                "links": [{"label": f"Page {n}", "url": f"https://example.com/{n}"} for n in range(4)]},
+               [*(f"https://github.com/acme/notes/pull/{n}" for n in (9, 1, 2, 3)),
+                *(f"https://example.com/{n}" for n in range(4))], id="the-actions-own-pull-request-always-first"),
+  pytest.param({"prompt": "Merge acme/notes#9?", "links": [
+                  {"label": "The change", "url": "https://github.com/acme/notes/pull/9"},
+                  {"label": "Preview", "url": "/shell/?app=4"}]},
+               ["https://github.com/acme/notes/pull/9", "/shell/?app=4"], id="an-agents-links-follow"),
+  pytest.param({"prompt": "Close #9 and see docs/a/b#3?"}, [], id="not-named-in-full"),
+])
+def test_a_request_links_the_pages_and_pull_requests_it_names(spec, urls):
+  options = {"options": [{"label": "Yes"}, {"label": "Not now"}]} if spec.get("kind") else {}
+
+  normalized = requests.normalize_spec({**spec, **options})
+
+  assert [link["url"] for link in requests.request_links(normalized)] == urls
+
+
+@pytest.mark.asyncio
+async def test_links_reach_the_owner_and_stay_in_the_answers_record(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  link = {"label": "Release plan", "url": "https://example.com/plan"}
+  inputs.add(client, chat.id, run_auth, "plan", **{**inputs.APPROVAL, "links": [link]})
+  # An update that states something else keeps them.
+  inputs.edit(client, chat.id, run_auth, op="update", key="plan", context="Goes out at noon.")
+  chat_id = await _end_turn(db, chat, monkeypatch, inputs.asking_run_id(chat))
+
+  assert inputs.shown(chat_id)[0]["links"] == [link]
+  answered = inputs.answer(client, auth, chat_id, inputs.item("plan", selected=["0"]))
+
+  assert answered.status_code == 202, answered.text
+  assert answered.json()["message"]["owner_answers"][0]["asked"]["links"] == [link]
+
+
+@pytest.mark.asyncio
+async def test_one_submission_approves_every_open_request_and_all_are_reported(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  keys = [f"merge-{index}" for index in range(requests.MAX_OPEN_REQUESTS)]
+  for key in keys:
+    added = inputs.add(client, chat.id, run_auth, key, **{
+      **inputs.APPROVAL, "prompt": f"Do {key}?", "work_key": f"site:{key}"})
+    assert added.json()["result"] == "created", added.text
+  chat_id = await _end_turn(db, chat, monkeypatch, inputs.asking_run_id(chat))
+
+  answered = inputs.answer(client, auth, chat_id, *[inputs.item(key, selected=["0"]) for key in keys])
+
+  assert answered.status_code == 202, answered.text
+  assert answered.json()["requests"] == []
+  assert all(key in answered.json()["message"]["content"] for key in keys)
+  with SessionLocal() as session:
+    settled = requests.list_snapshot(session, chat_id)["settled"]
+  assert sorted(row["key"] for row in settled) == sorted(keys)
+  assert all(row["option_chosen"] for row in settled)

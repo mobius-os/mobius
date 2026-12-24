@@ -511,14 +511,6 @@ export function mergeDeployments(items, railwayInstances = []) {
   return cards
 }
 
-export function resourceSummary(resources) {
-  return [
-    resources.cpu ? `${resources.cpu} vCPU` : 'Plan CPU limit',
-    resources.memory_mb ? `${resources.memory_mb} MB RAM` : 'Plan RAM limit',
-    resources.volume_size_mb ? `${resources.volume_size_mb} MB storage` : '',
-  ].filter(Boolean).join(' · ')
-}
-
 function shortText(value, max) {
   return typeof value === 'string' && value.length <= max ? value : ''
 }
@@ -546,6 +538,13 @@ export function parseDeploymentMetrics(value) {
 export function meterPercent(value) {
   const parsed = parseFloat(String(value ?? '').replace('%', ''))
   return Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : 0
+}
+
+/** A meter needs both a positive capacity and a known utilization. */
+export function deploymentMeterPercent(percent, limit) {
+  const maximum = Number.parseFloat(String(limit || '').replace(/,/g, ''))
+  const ratio = Number.parseFloat(String(percent ?? '').replace('%', ''))
+  return Number.isFinite(maximum) && maximum > 0 && Number.isFinite(ratio) ? meterPercent(percent) : null
 }
 
 // ── Requests ──────────────────────────────────────────────────────────────

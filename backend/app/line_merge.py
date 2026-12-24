@@ -12,6 +12,7 @@ since through ``merge_lines`` (``project_mutations``):
 
 from __future__ import annotations
 
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -102,6 +103,10 @@ def merge3(base: bytes, ours: bytes, theirs: bytes) -> bytes | None:
   merged = list(lines)
   for first, last, new in sorted(edits, key=lambda edit: (edit[0], edit[1] != edit[0], edit[1]), reverse=True):
     merged[first:last] = list(new)
+  # An edit removed the last newline while the other side appended a
+  # line. Joining these bytes would silently turn two lines into one.
+  if any(not line.endswith((b"\n", b"\r")) for line in merged[:-1]):
+    return None
   if _counted_twice(lines, ours.splitlines(keepends=True), theirs.splitlines(keepends=True), merged):
     # Both sides made the same change but their diffs placed it differently,
     # so it would land twice (or a line both removed would go twice): git's
@@ -160,3 +165,147 @@ def _counted_twice(base: list[bytes], ours: list[bytes], theirs: list[bytes], me
       return True
   return False
 
+
+def bring_back(base: bytes, now: bytes, mine: bytes) -> bytes | None:
+  """``now`` with the lines of ``mine`` that it replaced put back, both edited
+  from ``base``: on the same lines ``mine`` stands, everything else ``now``
+  changed stays, and where both only added lines both are kept. None when a
+  version is not text or too long to compare."""
+  versions = (base, now, mine)
+  if not all(is_text(version) for version in versions):
+    return None
+  if max(version.count(b"\n") for version in versions) > MERGE_IN_PROCESS_LINES:
+    return None
+  newline = b"\r\n" if b"\r\n" in now else b"\n"
+
+  def split(version: bytes) -> list[bytes]:
+    lines = version.splitlines(keepends=True)
+    if lines and not lines[-1].endswith((b"\n", b"\r")):
+      lines[-1] += newline  # so a line added after it stays its own
+    return lines
+
+  lines = split(base)
+  theirs, own = _line_edits(lines, split(now)), _line_edits(lines, split(mine))
+  merged, at, tagged = [], 0, sorted([(*edit, 0) for edit in theirs] + [(*edit, 1) for edit in own], key=lambda e: e[:2])
+  while tagged:
+    # Edits that share a base line, or add at one place, are settled together.
+    group = [tagged.pop(0)]
+    first, last = group[0][:2]
+    while tagged and (tagged[0][0] < last or tagged[0][:2] == (first, last)):
+      group.append(tagged.pop(0))
+      last = max(last, group[-1][1])
+    sides = [[edit for edit in group if edit[3] == side] for side in (0, 1)]
+    theirs_text, own_text = (_applied(lines, first, last, side) for side in sides)
+    merged += lines[at:first]
+    if first == last and all(sides):
+      merged += _both(theirs_text, own_text)
+    else:
+      merged += own_text if sides[1] else theirs_text
+    at = last
+  merged += lines[at:]
+  # The last line ends the way it did in the version it comes from.
+  unended = [version.splitlines()[-1] for version in (now, mine) if version and not version.endswith((b"\n", b"\r"))]
+  if merged and merged[-1].removesuffix(newline) in unended:
+    merged[-1] = merged[-1].removesuffix(newline)
+  return b"".join(merged)
+
+
+# Above this many lines comparing with ``difflib`` in full takes seconds.
+_LONG_LINES = 2000
+
+
+def _line_edits(base: list[bytes], other: list[bytes]) -> list[tuple[int, int, tuple[bytes, ...]]]:
+  """``_edits``, with a block replaced by as many lines taken line by line, so
+  one shared line does not claim its whole block. Only what lies between the
+  first and the last difference is compared."""
+  start, most = 0, min(len(base), len(other))
+  while start < most and base[start] == other[start]:
+    start += 1
+  end = 0
+  while end < most - start and base[-1 - end] == other[-1 - end]:
+    end += 1
+  before, after = base[start:len(base) - end], other[start:len(other) - end]
+  spans = _spans(before, after)
+  if len(before) == len(after):
+    # Among identical lines (a table's empty rows) a line typed in place can
+    # be read as one line added and another copy removed. Where taking the
+    # lines one by one changes fewer of them, that is what was typed.
+    in_place = [(index, index + 1, index, index + 1) for index, line in enumerate(before) if line != after[index]]
+    if len(in_place) < sum(max(i2 - i1, j2 - j1) for i1, i2, j1, j2 in spans):
+      spans = in_place
+  edits = []
+  for i1, i2, j1, j2 in spans:
+    first, new = start + i1, tuple(after[j1:j2])
+    if i2 - i1 == len(new):
+      edits += [(first + index, first + index + 1, (line,)) for index, line in enumerate(new)]
+    else:
+      edits.append((first, start + i2, new))
+  return edits
+
+
+def _spans(before: list[bytes], after: list[bytes]) -> list[tuple[int, int, int, int]]:
+  """Where ``after`` differs: ``before[i1:i2]`` became ``after[j1:j2]``."""
+  if max(len(before), len(after)) > _LONG_LINES:
+    spans = _git_spans(before, after)
+    if spans is not None:
+      return spans
+  return [tuple(span) for tag, *span in _matcher(before, after).get_opcodes() if tag != "equal"]
+
+
+def _matcher(before: list[bytes], after: list[bytes]):
+  import difflib
+  return difflib.SequenceMatcher(None, before, after, autojunk=max(len(before), len(after)) > _LONG_LINES)
+
+
+def _git_spans(before: list[bytes], after: list[bytes]) -> list[tuple[int, int, int, int]] | None:
+  """``_spans`` by git, which is quick and exact on long files. None where git
+  counts lines differently (a lone carriage return) or could not be run."""
+  if not all(line.endswith(b"\n") for line in (*before, *after)):
+    return None
+  with tempfile.TemporaryDirectory(prefix="mobius-line-merge-") as tmp:
+    for name, lines in (("before", before), ("after", after)):
+      (Path(tmp) / name).write_bytes(b"".join(lines))
+    try:
+      result = subprocess.run(
+        ["git", "diff", "--no-index", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "before", "after"],
+        cwd=tmp, capture_output=True, timeout=_MERGE_TIMEOUT_S, check=False, stdin=subprocess.DEVNULL,
+      )
+    except (OSError, subprocess.TimeoutExpired):
+      return None
+  if result.returncode not in (0, 1):
+    return None
+  spans = []
+  for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", result.stdout, re.MULTILINE):
+    (i1, removed), (j1, added) = ((int(hunk[n]), int(hunk[n + 1] or 1)) for n in (1, 3))
+    # A side with no lines is named by the line before it.
+    i1, j1 = i1 - (removed > 0), j1 - (added > 0)
+    spans.append((i1, i1 + removed, j1, j1 + added))
+  return spans
+
+
+def _applied(base: list[bytes], first: int, last: int, edits: list) -> list[bytes]:
+  out = []
+  for start, end, new, _side in edits:
+    out += [*base[first:start], *new]
+    first = end
+  return out + base[first:last]
+
+
+def _both(theirs: list[bytes], own: list[bytes]) -> list[bytes]:
+  """Both additions, or only the longer one when it already holds the other.
+  Two versions of one addition (most of the shorter one's lines are in the
+  other) are lined up instead, ``own`` where they differ."""
+  def holds(whole: list[bytes], part: list[bytes]) -> bool:
+    return any(whole[index:index + len(part)] == part for index in range(len(whole) - len(part) + 1))
+  if holds(theirs, own):
+    return theirs
+  if holds(own, theirs):
+    return own
+  matcher = _matcher(theirs, own)
+  shared = sum(bool(line.strip()) for start, _own, size in matcher.get_matching_blocks() for line in theirs[start:start + size])
+  if 2 * shared <= min(sum(bool(line.strip()) for line in side) for side in (theirs, own)):
+    return theirs + own
+  out = []
+  for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    out += theirs[i1:i2] if tag == "delete" else own[j1:j2]
+  return out

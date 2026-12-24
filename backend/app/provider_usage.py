@@ -17,6 +17,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -95,7 +96,17 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     value = float(response.headers.get("retry-after", ""))
   except ValueError:
     return None
-  return value if value > 0 else None
+  return value if math.isfinite(value) and value > 0 else None
+
+
+def _refusal_backoff(refusals: int) -> float:
+  # Stop doubling at the ceiling, even after days of continuous refusals.
+  delay = _PROVIDER_USAGE_REFUSED_BACKOFF_SECONDS
+  for _ in range(refusals - 1):
+    if delay >= _PROVIDER_USAGE_STALE_SECONDS:
+      break
+    delay *= 2
+  return min(delay, _PROVIDER_USAGE_STALE_SECONDS)
 
 
 # Readers and invalidators all run on the server's one event loop: the
@@ -442,11 +453,12 @@ def normalize_codex_usage(
 
 def _epoch_to_iso(value: Any) -> str | None:
   """Codex reports credit timestamps as Unix seconds; the UI wants ISO-8601."""
-  try:
-    seconds = int(value)
-  except (TypeError, ValueError):
+  if isinstance(value, bool):
     return None
-  return datetime.fromtimestamp(seconds, tz=UTC).isoformat()
+  try:
+    return datetime.fromtimestamp(int(value), tz=UTC).isoformat()
+  except (TypeError, ValueError, OverflowError, OSError):
+    return None
 
 
 def _codex_reset_credits(summary: Any) -> dict[str, Any] | None:
@@ -1223,9 +1235,11 @@ def _restored_reading(
   """
   try:
     saved = json.loads(_last_reading_path(data_dir, provider_id).read_text())
-    age = max(0.0, time.time() - float(saved["observed_at"]))
+    age = time.time() - float(saved["observed_at"])
     snapshot = saved["snapshot"]
-  except (OSError, ValueError, KeyError, TypeError):
+  except (OSError, ValueError, KeyError, TypeError, OverflowError):
+    return None
+  if not 0 <= age <= _PROVIDER_USAGE_STALE_SECONDS:
     return None
   if not isinstance(snapshot, dict) or snapshot.get("state") != "ready":
     return None
@@ -1253,7 +1267,11 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
     return None
   if cached.stale and not _stale_reading_is_servable(cached, now):
     # Still inside a refusal backoff, but the old reading has expired.
-    return {**_unavailable(cached.snapshot.get("plan_label")), "stale": False}
+    return {
+      **_unavailable(cached.snapshot.get("plan_label")),
+      "stale": False,
+      "refused": cached.consecutive_refusals > 0,
+    }
   snapshot = copy.deepcopy(cached.snapshot)
   snapshot["stale"] = cached.stale
   return snapshot
@@ -1370,15 +1388,17 @@ async def read_provider_usage(
         next_check_at = time.monotonic() + _PROVIDER_USAGE_FRESH_SECONDS
       except ProviderUsageRefused as refused:
         refusals = (prior.consecutive_refusals if prior else 0) + 1
-        backoff = refused.retry_after or min(
-          _PROVIDER_USAGE_REFUSED_BACKOFF_SECONDS * 2 ** (refusals - 1),
-          _PROVIDER_USAGE_STALE_SECONDS,
-        )
-        log.info(
+        backoff = refused.retry_after or _refusal_backoff(refusals)
+        log.warning(
           "%s usage read rate-limited; next probe in %.0fs",
           provider_id, backoff,
         )
-        snapshot = _unavailable(_configured_plan_label(provider_id, data_dir))
+        # A refusal passes, unlike a plan with nothing to read; the gauge asks
+        # again only for the former.
+        snapshot = {
+          **_unavailable(_configured_plan_label(provider_id, data_dir)),
+          "refused": True,
+        }
         next_check_at = time.monotonic() + backoff
       if generation == _provider_usage_generation.get(key, 0):
         break
@@ -1428,3 +1448,33 @@ async def read_provider_usage(
       consecutive_refusals=refusals,
     )
     return unavailable
+
+
+# Windows that do not limit an ordinary turn on the plan: paid extra usage and
+# third-party apps signed in with the account.
+_NON_TURN_WINDOWS = frozenset({
+  "extra_usage", "seven_day_overage_included", "seven_day_oauth_apps",
+})
+# Windows that limit one model family only.
+_MODEL_FAMILY_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+
+
+def usage_confirms_allowance(snapshot: dict[str, Any], model: str | None) -> bool:
+  """Whether a reading is provider evidence that `model` has room to run.
+
+  ``state: ready`` alone only means the read succeeded; a limited account
+  reads ready with a full window. A stale fallback, a refused or unavailable
+  read, or a reading without relevant windows proves nothing. A window this
+  does not recognise counts, so an unknown limit never causes an early retry.
+  """
+  if snapshot.get("state") != "ready" or snapshot.get("stale"):
+    return False
+
+  def limits_model(window: dict[str, Any]) -> bool:
+    family = _MODEL_FAMILY_WINDOWS.get(window["id"])
+    if family is not None:
+      return not model or family in model.lower()
+    return window["id"] not in _NON_TURN_WINDOWS
+
+  windows = [w for w in snapshot.get("windows") or [] if limits_model(w)]
+  return bool(windows) and all(w["used_percent"] < 100 for w in windows)

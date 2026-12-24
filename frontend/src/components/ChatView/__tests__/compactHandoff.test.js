@@ -171,15 +171,22 @@ test('helper, condition and resource handoffs all use the established bordered W
   }
 })
 
-test('a helper is one openable row, never a "Waiting on N helpers" count; a second helper folds into the summary', async () => {
+test('one or many helpers start folded and reveal individually openable conversations', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
   // Rows open only under a chat's preview owner (HelperPanelHost).
-  const row = helper => renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
+  const row = helper => renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, isOpen: () => false } }, h(WaitingChip, {
     chatId: 'parent-chat', helpers: [helper], handoff: { kind: 'automatic', reason: 'helpers' },
   })))
-  const html = row({ delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' })
+  const running = { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' }
+  const closed = row(running)
+  assert.match(closed, /1 helper working/)
+  assert.doesNotMatch(closed, /chat__helper-row/)
+  const { persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
+  persistDisclosureOpen('parent-chat', 'foot-handoffs', true)
+  const html = row(running)
   const asking = row({ delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' })
+  persistDisclosureOpen('parent-chat', 'foot-handoffs', false)
   assert.match(html, /class="chat__wait-card chat__helper-list"/)
   assert.equal((html.match(/chat__helper-row/g) || []).length, 1)
   // Status only: the projection has no live step or start time to tick from.

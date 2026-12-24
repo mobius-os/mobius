@@ -3,8 +3,10 @@ import { redactDiagnosticText } from './diagnosticRedaction.js'
 import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
+// Refusals the owner can clear by trying again: Git's lock usually goes away by
+// itself, and its message says what to ask an agent for when it does not.
 const REVIEW_AGAIN = new Set([
-  'update_plan_stale', 'update_plan_invalid', 'activation_changed',
+  'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'platform_source_locked',
 ])
 
 function repairTarget({ preview, platform }) {
@@ -34,6 +36,9 @@ export function platformUpdateRepairReason({ preview, platform, rebuild, error =
     && ['failed', 'rolled_back'].includes(rebuild.state)) {
     return 'The last attempt to finish this update needs attention.'
   }
+  // A restart refused for the branch says what to do in a fixed sentence;
+  // other refusals can carry raw startup output, so they keep the generic line.
+  if (errorCode === 'platform_source_off_main' && error) return error
   if (error || platform?.state === 'rolled_back') {
     return 'The update needs attention before you try again.'
   }

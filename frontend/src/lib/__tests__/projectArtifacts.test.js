@@ -152,27 +152,23 @@ test('a standalone result is named for its project, then its type or its own nam
   assert.equal(resultDisplayName(null, part), 'Part 1')
 })
 
-test('a fresh project opens on its main result when built, else on that result\'s source', async () => {
-  const { projectEntryTarget } = await import('../projectArtifacts.js')
+test("a project's main result is its first registered declared preview, built or not", async () => {
+  const { projectMainArtifact } = await import('../projectArtifacts.js')
   const template = { previews: [{ id: 'document' }] }
   const extra = { id: 'notes', source: 'notes.tex', has_output: true }
-  const built = { id: 'document', source: 'main.tex', has_output: true }
-  assert.deepEqual(projectEntryTarget({ template, artifacts: [extra, built] }), { kind: 'result', artifactId: 'document' })
   const fresh = { id: 'document', source: 'main.tex', has_output: false }
-  assert.deepEqual(projectEntryTarget({ template, artifacts: [extra, fresh] }), { kind: 'file', path: 'main.tex' })
-  assert.equal(projectEntryTarget({ template, artifacts: [{ ...fresh, source_missing: true }] }), null)
-  assert.equal(projectEntryTarget({ template, artifacts: [] }), null)
+  assert.equal(projectMainArtifact(template, [extra, fresh]), fresh)
+  assert.equal(projectMainArtifact(template, []), null)
+  assert.equal(projectMainArtifact(null, undefined), null)
 })
 
 test('the main result follows declared preview order, not registry order', async () => {
-  const { projectEntryTarget } = await import('../projectArtifacts.js')
+  const { projectMainArtifact } = await import('../projectArtifacts.js')
   const template = { previews: [{ id: 'primary' }, { id: 'secondary' }] }
-  const artifacts = [
-    { id: 'secondary', source: 'appendix.tex', has_output: true },
-    { id: 'primary', source: 'main.tex', has_output: true },
-  ]
-  assert.deepEqual(projectEntryTarget({ template, artifacts }), { kind: 'result', artifactId: 'primary' })
-  assert.deepEqual(projectEntryTarget({ template: { previews: [{ id: 'gone' }] }, artifacts }), { kind: 'result', artifactId: 'secondary' })
+  const secondary = { id: 'secondary', source: 'appendix.tex', has_output: true }
+  const primary = { id: 'primary', source: 'main.tex', has_output: true }
+  assert.equal(projectMainArtifact(template, [secondary, primary]), primary)
+  assert.equal(projectMainArtifact({ previews: [{ id: 'gone' }] }, [secondary, primary]), secondary)
 })
 
 test('a collaborator source change refreshes a mounted, settled result to out of date', async () => {

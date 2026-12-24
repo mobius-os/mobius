@@ -2002,6 +2002,13 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_badge_kind",
     "0136_app_runtime_models",
+    "0138_app_source_reviews",
+    "0137_bound_remote_project_access",
+    "0140_bind_agent_relay_grants_to_invites",
+    "0139_retire_saved_copy_sessions",
+    "0141_credits_stable_installations",
+    "0142_retire_standing_pull_grants",
+    "0142_project_invite_kind",
   ]
   assert second == first
 
@@ -2022,6 +2029,28 @@ def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tm
     for table in ("project_members", "project_invites"):
       roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
       assert roles == ["maintainer"] * 3
+
+
+def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = create_engine(f"sqlite:///{tmp_path / 'source-reviews.db'}")
+  migrations._add_app_source_reviews(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE projects (id VARCHAR(8) PRIMARY KEY, root_path VARCHAR(512))"))
+    conn.execute(text("CREATE TABLE project_members (id VARCHAR(8) PRIMARY KEY, project_id VARCHAR(8))"))
+    conn.execute(text(
+      "INSERT INTO projects (id, root_path) VALUES ('left', 'apps/clock'), "
+      f"('absolute', '{tmp_path}/apps/notes'), ('private', 'apps/timer'), ('folder', 'projects/plain')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_members (id, project_id) VALUES ('a', 'left'), ('b', 'left'), "
+      "('c', 'absolute'), ('d', 'folder')"
+    ))
+  migrations._add_app_source_reviews(eng)
+  migrations._add_app_source_reviews(eng)
+  with eng.connect() as conn:
+    sources = conn.execute(text("SELECT source_dir FROM app_source_reviews ORDER BY source_dir")).scalars().all()
+  assert sources == [str(tmp_path.resolve() / "apps" / name) for name in ("clock", "notes")]
 
 
 def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
@@ -5416,3 +5445,35 @@ def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
       "ORDER BY ended_at DESC LIMIT 1"
     ), {"end": "2026-12-10"}).one()
   assert "ix_chat_runs_ended_at" in plan[-1]
+
+
+def test_credits_stable_installations_records_only_installations_present_at_upgrade(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'credits-stable.db'}")
+  migrations._record_credits_stable_installations(eng)  # no apps table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY, install_id VARCHAR(32))"))
+    conn.execute(text("INSERT INTO apps (id, install_id) VALUES (1, 'a1'), (2, NULL), (3, 'c3')"))
+  migrations._record_credits_stable_installations(eng)
+  migrations._record_credits_stable_installations(eng)  # idempotent retry
+  with eng.connect() as conn:
+    rows = conn.execute(text(
+      "SELECT install_id, app_id FROM credits_stable_installations ORDER BY app_id")).all()
+  assert [tuple(row) for row in rows] == [("a1", 1), ("c3", 3)]
+
+
+def test_retiring_standing_pull_grants_drops_both_tables_once(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'standing.db'}")
+  migrations._retire_standing_pull_grants(eng)  # fresh database: nothing to drop
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE github_standing_pull_grants (id VARCHAR(36) PRIMARY KEY)"))
+    conn.execute(text(
+      "CREATE TABLE github_standing_pull_grant_uses (id VARCHAR(36) PRIMARY KEY, "
+      "grant_id VARCHAR(36) REFERENCES github_standing_pull_grants(id))"
+    ))
+    conn.execute(text("INSERT INTO github_standing_pull_grants (id) VALUES ('g')"))
+    conn.execute(text("INSERT INTO github_standing_pull_grant_uses (id, grant_id) VALUES ('u', 'g')"))
+  migrations._retire_standing_pull_grants(eng)
+  migrations._retire_standing_pull_grants(eng)
+  from sqlalchemy import inspect as sa_inspect
+  assert not {"github_standing_pull_grants", "github_standing_pull_grant_uses"} & set(
+    sa_inspect(eng).get_table_names())

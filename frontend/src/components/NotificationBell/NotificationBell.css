@@ -17,13 +17,21 @@
   cursor: pointer;
 }
 
+/* The filled square is drawn 4px inside the 44px hit area, so the open bell
+   never touches the header's bottom line or the Notifications panel below. */
 .notification-bell--active {
   background: var(--surface);
+  background-clip: content-box;
+  padding: 4px;
+  border-radius: 12px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .notification-bell:hover {
     background: var(--surface);
+    background-clip: content-box;
+    padding: 4px;
+    border-radius: 12px;
   }
 }
 

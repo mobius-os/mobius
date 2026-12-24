@@ -1461,6 +1461,40 @@ class App(Base):
   )
 
 
+class AppToolRevision(Base):
+  """One recorded revision of the agent tools an app offers (app_tool_revisions.py).
+
+  Möbius's own tools are a versioned, checked-in contract (tool_contract.py);
+  an app's come from its accepted capability contract and change with any
+  apply, install or update. Every accepted contract is compared with the
+  app's last recorded surface, and a changed one is recorded here with what
+  changed and from which app version: never an approval step, just the
+  record that lets a run or training example name the exact tool set it
+  saw. Rows outlive their app (no foreign key), so history survives a purge.
+  ``create_all`` adds the table.
+  """
+
+  __tablename__ = "app_tool_revisions"
+  __table_args__ = (UniqueConstraint("app_id", "revision", name="uq_app_tool_revision"),)
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  app_id = Column(Integer, nullable=False, index=True)
+  # Per app, from 1.
+  revision = Column(Integer, nullable=False)
+  # sha256 of the canonical surface below.
+  digest = Column(String(64), nullable=False)
+  app_slug = Column(String(128), nullable=False)
+  app_version = Column(String(32), nullable=True)
+  source_commit = Column(String(64), nullable=True)
+  # What agents are shown: [{name (agent-facing), description, input_schema,
+  # always_load}], in listing order.
+  tools = Column(JSON, nullable=False)
+  # Against the previous revision: {added, removed, changed: {name: [fields]},
+  # from_version}.
+  changes = Column(JSON, nullable=False)
+  created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(UTC))
+
+
 class AppServiceAlias(Base):
   """One explicitly reviewed, temporary route for an app service rename.
 
@@ -1751,6 +1785,11 @@ class AgentRelayGrant(Base):
   id = Column(String(64), primary_key=True)
   host = Column(String(253), nullable=False)
   remote_project_id = Column(String(64), nullable=False)
+  # The accepted invitation (``ReceivedProjectInvite``) whose membership
+  # registered the secret: only it keeps the grant current, and only the
+  # owner's actions under it open runs (``agent_relay``). Migration 0140
+  # binds grants made before it to their project's latest invitation.
+  invite_id = Column(String(64), nullable=True)
   secret_hash = Column(String(64), nullable=False, unique=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
@@ -1776,6 +1815,21 @@ class AgentRelayTicket(Base):
   expires_at = Column(DateTime, nullable=False)
 
 
+class AgentRelayChat(Base):
+  """When this Möbius last passed its owner's own action on to one of their
+  chats in a host's project: the host may start runs in that chat on the
+  owner's subscription only soon after (``agent_relay.create_ticket``)."""
+
+  __tablename__ = "agent_relay_chats"
+
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  chat_id = Column(String(64), primary_key=True)
+  acted_at = Column(DateTime, nullable=False)
+
+
 class ProjectInvite(Base):
   """A one-use invitation; only its secret digest is stored."""
 
@@ -1787,6 +1841,10 @@ class ProjectInvite(Base):
     nullable=False, index=True,
   )
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
+  # "handle": sent to one person's Möbius, named by ``invitee_name``
+  # ("@handle"). "link": spent by whoever opens the link; ``invitee_name`` is
+  # only a label. None: made before this was recorded.
+  kind = Column(String(16), nullable=True)
   invitee_name = Column(String(128), nullable=True)
   role = Column(String(16), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
@@ -2222,6 +2280,19 @@ class ProjectChange(Base):
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+
+
+class AppSourceReview(Base):
+  """An app source folder whose next build the owner reviews first
+  (``app_source_review``): a project edit that may be a member's landed in
+  it since its last reviewed build. Keyed by the folder, not a project, so
+  deleting or expiring the project does not forget the edit."""
+
+  __tablename__ = "app_source_reviews"
+
+  source_dir = Column(String(512), primary_key=True)
+  # When the latest such edit landed.
+  changed_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class ProjectEditClash(Base):
@@ -2899,50 +2970,6 @@ class DirectMergeAttempt(Base):
   state = Column(String(16), nullable=False)  # attempting, unknown, merged or queued
   armed_at = Column(String(32), nullable=False)  # UTC ISO, the dispatch window's start
   __table_args__ = (UniqueConstraint("owner_id", "work_key", name="uq_direct_merge_attempt_key"),)
-
-
-class StandingPullGrant(Base):
-  """The owner's standing approval for their own pull requests in one GitHub organization.
-
-  While it stands, an independent all-clear of a PR's exact head and base counts
-  as the owner's approval for that PR's merge, opening for review and guarded
-  repair pushes (standing_pull_grants.py). Only the owner's own session creates
-  one; it names the GitHub account connected then, and revoking sets revoked_at.
-
-  This new table is created by normal startup metadata.create_all.
-  """
-  __tablename__ = "github_standing_pull_grants"
-  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
-  repo_owner = Column(String(64), nullable=False)  # lowercased GitHub organization or user
-  actor_id = Column(String(32), nullable=False)  # the connected GitHub account's id
-  actor_login = Column(String(64), nullable=False)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-  revoked_at = Column(DateTime, nullable=True)
-
-
-class StandingPullGrantUse(Base):
-  """One action an agent took under a standing grant, saved before its write is sent.
-
-  ``applying`` until the guarded path answers, then ``done``, ``refused`` (nothing
-  reached GitHub) or ``unconfirmed`` (it may have; never repeated). The owner
-  reads these in Settings.
-  """
-  __tablename__ = "github_standing_pull_grant_uses"
-  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-  grant_id = Column(String(36), ForeignKey("github_standing_pull_grants.id"), nullable=False, index=True)
-  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
-  chat_id = Column(String(64), nullable=False)
-  review_run_id = Column(String(64), nullable=False)
-  action = Column(String(16), nullable=False)  # merge, ready or repair-push
-  repo = Column(String(256), nullable=False)
-  number = Column(Integer, nullable=False)
-  head_sha = Column(String(40), nullable=False)
-  evidence_json = Column(JSON, nullable=False)
-  state = Column(String(16), nullable=False)
-  detail = Column(Text, nullable=True)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-  settled_at = Column(DateTime, nullable=True)
 
 
 class ProjectSourceCopy(Base):
