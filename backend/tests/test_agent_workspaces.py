@@ -843,19 +843,77 @@ def test_an_agents_work_in_data_and_build_folders_publishes_and_counts_as_unpubl
   assert not agent_workspaces._holds_unpublished(ws)
 
 
-def test_a_copy_that_would_leave_the_disk_low_waits_for_storage(client, auth, db, monkeypatch):
-  from app import resource_pressure
-  from app.agent_admission import AgentTurnDeferred
+def test_a_run_counts_the_copy_it_has_yet_to_make_and_only_then(client, auth, db):
+  project, _mo = _project(client, auth, files={"notes.md": "x" * 4000})
+  chat_id = f"agent-counted-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  git = agent_workspaces._tree_bytes(_root(db, project) / ".git")
+
+  assert agent_workspaces.bytes_to_copy(chat_id) >= 4000 + git
+  assert not agent_workspaces.folder_for(chat_id).exists(), "asking copies nothing"
+
+  asyncio.run(agent_workspaces.prepare(chat_id))
+  assert agent_workspaces.bytes_to_copy(chat_id) == 0
+
+
+def test_a_chat_outside_shared_projects_has_no_copy_to_make(client, auth, db):
+  project, _none = _project(client, auth, shared=False)
+  chat_id = f"agent-solo-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  assert agent_workspaces.bytes_to_copy(chat_id) == 0
+  assert agent_workspaces.bytes_to_copy("no-such-chat") == 0
+
+
+def _measured_free(monkeypatch, free_mib):
+  """What admission measures: an 8960 MiB volume with ``free_mib`` free."""
+  from app import agent_admission
+  from app.resource_pressure import MIB, assess_resource_pressure
+  facts = {"disk": {"available": True, "total_bytes": 8960 * MIB, "free_bytes": free_mib * MIB}}
+  monkeypatch.setattr(agent_admission, "resource_status", lambda _dir: {
+    "facts": facts, "pressure": assess_resource_pressure(facts),
+  })
+
+
+def _shared_run(db, monkeypatch, project, name, *, copy_mib=None, continued=False):
+  """Run one real turn up to its provider: (the run's row, whether it started)."""
+  from app import chat as chat_mod
+  from app.resource_pressure import MIB
+  chat_id = f"{name}-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  db.add(models.ChatRun(
+    id=f"run-{chat_id}", chat_id=chat_id, status="running", provider="claude",
+    continuation_json={"reason": "manual", "allow_low_storage": True} if continued else None,
+  ))
+  db.commit()
+  started = []
+
+  async def provider(*_args, **_kwargs):
+    started.append(agent_workspaces.folder_for(chat_id).exists())
+    return chat_mod.chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
+
+  monkeypatch.setattr(chat_mod, "_run_chat_impl", provider)
+  if copy_mib is not None:
+    monkeypatch.setattr(agent_workspaces, "bytes_to_copy", lambda _chat_id: copy_mib * MIB)
+  asyncio.run(chat_mod.run_chat([], chat_id=chat_id, run_token=f"run-{chat_id}"))
+  db.expire_all()
+  return db.get(models.ChatRun, f"run-{chat_id}"), started == [True]
+
+
+def test_a_shared_projects_chat_starts_while_ordinary_chats_do(client, auth, db, monkeypatch):
   project, _mo = _project(client, auth)
+  _measured_free(monkeypatch, 742)
+  run, started = _shared_run(db, monkeypatch, project, "agent-between-lines")
+  assert started and run.park_reason is None
 
-  def nearly_full(_data_dir, **_kwargs):
-    return {"facts": {"free_bytes": 10}, "pressure": {"state": "normal", "constrained_below_bytes": 5}}
 
-  monkeypatch.setattr(resource_pressure, "disk_status", nearly_full)
-  with pytest.raises(AgentTurnDeferred) as refused:
-    _ws(db, project, "agent-no-room")
-  assert refused.value.resource == "storage"
-  assert not agent_workspaces.folder_for(f"agent-no-room-{project[:8]}").exists()
+@pytest.mark.parametrize("continued", [False, True])
+def test_a_copy_too_large_for_the_disk_waits_until_the_owner_continues(client, auth, db, monkeypatch, continued):
+  project, _mo = _project(client, auth)
+  _measured_free(monkeypatch, 742)
+  run, started = _shared_run(db, monkeypatch, project, "agent-large", copy_mib=300, continued=continued)
+  assert started is continued
+  assert run.park_reason == (None if continued else "storage")
+  assert agent_workspaces.folder_for(run.chat_id).exists() is continued
 
 
 def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):

@@ -35,11 +35,12 @@ What a workspace publishes is exactly the set live copies sync
 (``project_scan.included``: no dependencies, version control or credentials,
 and nothing the project's .gitignore excludes); everything else in it
 (``.env`` edits, ``node_modules``, ignored build output and logs) stays
-private to the workspace. It starts as a copy of exactly those files, after a free
-space check, with its own Git clone (copied, never hard-linked), so
-destructive Git in it touches nobody else, and the project's own history is
-out of the room's reach. Idle workspaces are reclaimed when the disk runs
-low (``reclaim_idle``); the next run starts a fresh copy.
+private to the workspace. It starts as a copy of exactly those files, once
+turn admission finds room for it (``bytes_to_copy``), with its own Git clone
+(copied, never hard-linked), so destructive Git in it touches nobody else,
+and the project's own history is out of the room's reach. Idle workspaces are
+reclaimed when the disk runs low (``reclaim_idle``); the next run starts a
+fresh copy.
 
 What a workspace shares has changed over time (``SHARING_RULE``). A copy made
 under an earlier rule keeps the files that rule kept private to it out of the
@@ -506,33 +507,14 @@ def _tree_bytes(folder: Path) -> int:
   return total
 
 
-def _make_room_for(needed: int) -> None:
-  """Refuse a copy that would push the data volume into low space: the turn
-  waits for storage like any other (``agent_admission``) instead of filling
-  the disk before it starts."""
-  from app.agent_admission import AgentTurnDeferred
-  from app.resource_pressure import MIB, disk_status
-  status = disk_status(get_settings().data_dir)
-  pressure = status["pressure"]
-  if pressure.get("state") == "unknown":
-    return
-  if int(status["facts"]["free_bytes"]) - needed < int(pressure["constrained_below_bytes"]):
-    raise AgentTurnDeferred(
-      f"This chat's own copy of the shared project needs about {max(needed // MIB, 1)} MB, "
-      "more than the free space allows.",
-      resource="storage",
-    )
-
-
 def _seed(ws: Workspace) -> None:
   """Create the workspace: its own Git clone (when the project has one),
   then a copy of the project's files that publish over it, and the bases.
   Dependencies are not copied; the agent installs them in its copy when it
   needs them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
-  paths, size = _seed_files(ws.root, rules)
+  paths, _size = _seed_files(ws.root, rules)
   has_git = (ws.root / ".git").is_dir()
-  _make_room_for(size + (_tree_bytes(ws.root / ".git") if has_git else 0))
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
     # A local clone copies the objects and writes a fresh config, so nothing a
@@ -717,19 +699,43 @@ def _undoes(before: bytes, newer: bytes, written: bytes) -> bool:
   return False
 
 
-async def prepare(chat_id: str) -> Workspace | None:
-  """The chat's workspace, created on first use; None for a project nobody
-  else works on (or a chat that is not a project's agent)."""
-  found = await asyncio.to_thread(_shared_project, chat_id)
+def _workspace_for(chat_id: str) -> Workspace | None:
+  """The workspace the chat's runs use, made or not; None for a project
+  nobody else works on (or a chat that is not a project's agent)."""
+  found = _shared_project(chat_id)
   if found is None:
     return None
   project_id, root, name, author_key = found
   base = workspaces_root() / chat_id
-  ws = Workspace(
+  return Workspace(
     chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name,
     author_key=author_key,
   )
-  if not ws.folder.exists() or _recorded_project(ws) != project_id:
+
+
+def _needs_seeding(ws: Workspace) -> bool:
+  return not ws.folder.exists() or _recorded_project(ws) != ws.project_id
+
+
+def bytes_to_copy(chat_id: str) -> int:
+  """What the chat's next run writes to make its own copy before its agent
+  starts: 0 when it has its copy already or needs none. Turn admission holds
+  it to the same free-space line as every other turn (``agent_admission``),
+  so starting, retrying and Continue anyway all get one answer."""
+  ws = _workspace_for(chat_id)
+  if ws is None or not _needs_seeding(ws):
+    return 0
+  _paths, size = _seed_files(ws.root, project_scan.IgnoreRules.for_root(ws.root))
+  return size + _tree_bytes(ws.root / ".git")
+
+
+async def prepare(chat_id: str) -> Workspace | None:
+  """The chat's workspace (``_workspace_for``), created on first use. The
+  caller has admitted the room its copy takes (``bytes_to_copy``)."""
+  ws = await asyncio.to_thread(_workspace_for, chat_id)
+  if ws is None:
+    return None
+  if _needs_seeding(ws):
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)
     await asyncio.to_thread(_seed, ws)
@@ -1356,7 +1362,7 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
   only the owner works on), take in what changed since the last run, follow
   background writes, and publish what is left at the end. A shared project
   whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder (or, short of disk space, waits for it)."""
+  agent work in the project folder."""
   _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
     ws = await prepare(chat_id)

@@ -114,26 +114,44 @@ def _memory_deferral(status: dict[str, Any], *, owner_turn: bool) -> str | None:
   return f"RAM is {ratio:.0%} full (pauses at {threshold:.0%})"
 
 
-def _storage_deferral(status: dict[str, Any]) -> str | None:
-  """Why measured disk pressure requires a pause, or ``None`` otherwise.
+def _storage_deferral(
+  status: dict[str, Any], *, copy_bytes: int = 0, continued: bool = False,
+) -> str | None:
+  """Why disk headroom requires a pause, or ``None`` otherwise.
 
   The shared pressure snapshot already owns the installation-aware critical
-  floor. Admission deliberately does not multiply a guessed per-turn growth
+  floor, and it is the one line for every turn: a shared project's agent that
+  must first make its own copy of the project waits only when that copy
+  (``copy_bytes``, a measured size) would cross it. ``continued`` is the
+  owner's Continue anyway: the turn may start below the floor, but a copy must
+  still leave the volume able to save chats (the exhausted line).
+
+  Admission deliberately does not multiply a guessed per-turn growth
   allowance by the number of active chats: that turned healthy free space
   into a hidden concurrency cap and reported contradictory owner-facing
   numbers. Cleanup and the next fresh snapshot decide whether the real floor
   is still crossed.
   """
   disk = _section(status, "pressure", "disk")
-  if disk.get("state") != "critical":
+  # Every known disk assessment carries the parsed free bytes and the lines it
+  # was compared against (resource_pressure._disk_pressure).
+  if disk.get("state") == "critical" and not continued:
+    free = _section(status, "facts", "disk")["free_bytes"]
+    threshold = disk["critical_below_bytes"]
+    return (
+      f"critically low shared storage ({free // MIB} MiB free; "
+      f"safety floor {threshold // MIB} MiB)"
+    )
+  if copy_bytes <= 0 or disk.get("state", "unknown") == "unknown":
     return None
-  # A critical disk assessment always carries the parsed free bytes and the
-  # floor it was compared against (resource_pressure._disk_pressure).
   free = _section(status, "facts", "disk")["free_bytes"]
-  threshold = disk["critical_below_bytes"]
+  floor = disk["exhausted_below_bytes" if continued else "critical_below_bytes"]
+  if free - copy_bytes >= floor:
+    return None
   return (
-    f"critically low shared storage ({free // MIB} MiB free; "
-    f"safety floor {threshold // MIB} MiB)"
+    f"{free // MIB} MiB of storage free, of which {floor // MIB} MiB must stay "
+    "free, and this chat's own copy of the shared project needs about "
+    f"{max(copy_bytes // MIB, 1)} MiB"
   )
 
 
@@ -171,6 +189,7 @@ def _deferral(
   *,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  copy_bytes: int = 0,
   starting_turns: int,
 ) -> AgentTurnDeferred | None:
   """One attempt: the owner-facing deferral for measured critical memory,
@@ -179,6 +198,8 @@ def _deferral(
 
   ``owner_overrides`` names the floors one warned Continue anyway lifts
   (``storage``, ``processes``); memory admission always applies.
+  ``copy_bytes`` is what the turn writes before its agent starts (see
+  :func:`_storage_deferral`).
   ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`);
   like the public entry points it defaults to the stricter background line.
   ``starting_turns`` is required so every caller accounts for admitted turns
@@ -196,7 +217,9 @@ def _deferral(
       "messages keep room to run. It continues by itself when RAM frees up.",
       resource="memory",
     )
-  storage_reason = None if "storage" in owner_overrides else _storage_deferral(status)
+  storage_reason = _storage_deferral(
+    status, copy_bytes=copy_bytes, continued="storage" in owner_overrides,
+  )
   if storage_reason is not None:
     return AgentTurnDeferred(
       f"This turn is waiting because Möbius has {storage_reason}. It will "
@@ -224,12 +247,15 @@ async def require_agent_turn_admission(
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  copy_bytes: int = 0,
   holds: TurnStartHolds | None = None,
 ) -> TurnStartHold:
   """Admit a turn or raise its owner-facing :class:`AgentTurnDeferred`.
 
   ``owner_turn`` is true only for a turn the owner started directly; every
-  other turn defers at the lower background memory line.
+  other turn defers at the lower background memory line. ``copy_bytes`` is the
+  copy of a shared project the turn makes first
+  (``agent_workspaces.bytes_to_copy``).
 
   The returned hold counts the turn against the process budget while it
   starts; release it when the turn ends. Admission runs on the event loop and
@@ -239,7 +265,8 @@ async def require_agent_turn_admission(
   holds = START_HOLDS if holds is None else holds
   deferral = await agent_turn_deferral(
     data_dir, status_reader=status_reader, scratch_sweeper=scratch_sweeper,
-    owner_overrides=owner_overrides, owner_turn=owner_turn, holds=holds,
+    owner_overrides=owner_overrides, owner_turn=owner_turn,
+    copy_bytes=copy_bytes, holds=holds,
   )
   if deferral is not None:
     raise deferral
@@ -253,6 +280,7 @@ async def agent_turn_deferral(
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  copy_bytes: int = 0,
   holds: TurnStartHolds | None = None,
 ) -> AgentTurnDeferred | None:
   """Why a new turn must wait now, reclaiming idle scratch once first.
@@ -274,7 +302,7 @@ async def agent_turn_deferral(
   # Memory admission still applies; this is not a global resource bypass.
   deferral = _deferral(
     status, owner_overrides=owner_overrides, owner_turn=owner_turn,
-    starting_turns=holds.starting_turns(),
+    copy_bytes=copy_bytes, starting_turns=holds.starting_turns(),
   )
   if deferral is None:
     return None
@@ -285,12 +313,14 @@ async def agent_turn_deferral(
     if await release_for_resource_wait():
       deferral = _deferral(
         status_reader(data_dir), owner_overrides=owner_overrides,
-        owner_turn=owner_turn, starting_turns=holds.starting_turns(),
+        owner_turn=owner_turn, copy_bytes=copy_bytes,
+        starting_turns=holds.starting_turns(),
       )
       if deferral is None:
         return None
   if "storage" in owner_overrides or _storage_deferral(status) is None:
-    # Deleting paused chats' scratch frees no memory.
+    # Deleting paused chats' scratch frees no memory, and one chat's large
+    # copy is no reason to delete it while the volume itself has headroom.
     return deferral
   if scratch_sweeper is None:
     from app.agent_scratch import START_RACE_GRACE_SECONDS, sweep_idle_scratch
@@ -308,5 +338,6 @@ async def agent_turn_deferral(
     pass
   return _deferral(
     status_reader(data_dir), owner_overrides=owner_overrides,
-    owner_turn=owner_turn, starting_turns=holds.starting_turns(),
+    owner_turn=owner_turn, copy_bytes=copy_bytes,
+    starting_turns=holds.starting_turns(),
   )

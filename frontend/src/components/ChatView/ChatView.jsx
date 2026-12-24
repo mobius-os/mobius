@@ -114,7 +114,7 @@ import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
 import useCompactCommands from './hooks/useCompactCommands.js'
-import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
+import { canContinuePastResourceFloor, canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
@@ -5271,6 +5271,7 @@ export default function ChatView({
   // other chat embed has no manual compaction and a shared-workspace guest is
   // refused, so neither is offered the button.
   const canStartFreshSession = canStartRefusalFreshSession({ embedded: !canCondense })
+  const canContinueAnyway = canContinuePastResourceFloor({ embedded })
   // Cancel one queued message via DELETE. Keep reconciliation scoped to that
   // CID: full queue snapshots can arrive out of order when two rows are
   // cancelled quickly and would otherwise resurrect a sibling cancellation.
@@ -7072,7 +7073,7 @@ export default function ChatView({
       onResume={activeAssistantIsStreaming && active ? undefined : handleResume}
       onChooseModel={showPicker ? handleChooseModel : undefined}
       onRefusalFreshSession={canStartFreshSession ? handleRefusalFreshSession : undefined}
-      canContinueAnyway={canStartFreshSession}
+      canContinueAnyway={canContinueAnyway}
       helperChat={!!helperDelegationId}
       helperParentChatId={helperParentChatId}
       resumeState={resumeState}

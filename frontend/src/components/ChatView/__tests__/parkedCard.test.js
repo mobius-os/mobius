@@ -14,6 +14,7 @@ const { default: ErrorCard, retryClockLabel, retryProgress } = await vite.ssrLoa
   '/src/components/ChatView/ErrorCard.jsx',
 )
 const {
+  canContinuePastResourceFloor,
   canStartRefusalFreshSession,
   refusalActionSentence,
 } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
@@ -847,21 +848,23 @@ for (const [name, overrides] of [
 }
 
 test('only the installation owner is offered Continue anyway; guests and embeds keep Resume', () => {
-  // ChatView derives the prop from the same owner rule as a fresh session.
-  assert.match(chatView, /canContinueAnyway=\{canStartFreshSession\}/)
+  // Any embed, even one that may condense its own chat: a project member's
+  // chat holds `chat:lifecycle`, and was offered a button the server refuses.
+  assert.match(chatView, /const canContinueAnyway = canContinuePastResourceFloor\(\{ embedded \}\)/)
+  assert.match(chatView, /canContinueAnyway=\{canContinueAnyway\}/)
   const props = {
     msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
     isLastMsg: true, onResume() {}, resumeState: {}, handoff: { kind: 'recovery' },
   }
   for (const viewer of [{ embedded: true }, { ownerWorkspace: false }]) {
     const html = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, canContinueAnyway: canStartRefusalFreshSession(viewer),
+      ...props, canContinueAnyway: canContinuePastResourceFloor(viewer),
     }))
     assert.doesNotMatch(html, /Continue anyway|If the disk fills completely/)
     assert.match(html, /class="chat__resume chat__recovery-action"[^>]*>(Resume|Try now)<\/button>/)
   }
   const owner = renderToStaticMarkup(createElement(MsgContent, {
-    ...props, canContinueAnyway: canStartRefusalFreshSession({ embedded: false, ownerWorkspace: true }),
+    ...props, canContinueAnyway: canContinuePastResourceFloor({ embedded: false, ownerWorkspace: true }),
   }))
   assert.match(owner, />Continue anyway<\/button>/)
 })

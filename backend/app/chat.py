@@ -3086,9 +3086,12 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass for each memory line: every resource park
-  # of the same kind (an owner turn, or background work) asks the same question.
-  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
+  # Measured at most once per pass for each distinct question: parks of the
+  # same kind (an owner turn, or background work) that need the same room for a
+  # shared project's copy (none, usually) all ask the same one.
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  resource_holds: dict[tuple[bool, int], AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -3106,18 +3109,20 @@ async def sweep_reset_parks(
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
       owner_turn = owner_started_run(db, run)
-      if owner_turn not in resource_holds:
-        try:
-          resource_holds[owner_turn] = await agent_turn_deferral(
-            get_settings().data_dir, owner_turn=owner_turn,
+      hold = None
+      try:
+        question = (owner_turn, await asyncio.to_thread(bytes_to_copy, chat_id))
+        if question not in resource_holds:
+          resource_holds[question] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn, copy_bytes=question[1],
           )
-        except Exception:
-          log.warning(
-            "sweep_reset_parks: resource check failed; resuming normally",
-            exc_info=True,
-          )
-          resource_holds[owner_turn] = None
-      if resource_holds[owner_turn] is not None:
+        hold = resource_holds[question]
+      except Exception:
+        log.warning(
+          "sweep_reset_parks: resource check failed; resuming normally",
+          exc_info=True,
+        )
+      if hold is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -5867,12 +5872,15 @@ async def _admit_run(
   control, which belongs to this run alone, never its later retries,
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  copy_bytes = await asyncio.to_thread(bytes_to_copy, chat_id)
   lifted: list[str] = []
   while True:
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
-        owner_turn=owner_turn,
+        owner_turn=owner_turn, copy_bytes=copy_bytes,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
