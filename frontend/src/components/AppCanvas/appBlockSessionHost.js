@@ -59,13 +59,16 @@ export function forwardBlockState({ message, session, document, isLive, onState 
   return true
 }
 
-/** The owner event to post to the live document, once per nonce. */
+/** The owner event to post to the live document, once per nonce. A confirm
+ *  names what was on screen, so the app never applies it to a newer list. */
 export function blockEventDelivery({ session, event, document, sentNonce }) {
   if (!session || !event || document?.supported !== true) return null
   if (event.sessionId !== session.sessionId || event.generation !== document.generation) return null
   if (event.nonce === sentNonce) return null
   return { type: 'moebius:app-block-action', sessionId: event.sessionId, generation: event.generation,
-    key: event.key, event: event.event, nonce: event.nonce }
+    key: event.key, event: event.event, nonce: event.nonce,
+    ...(event.confirmation ? { confirmation: event.confirmation } : {}),
+    ...(event.label !== undefined ? { label: event.label } : {}) }
 }
 
 /** The refresh hint to post to the live document, once per hint. It names

@@ -417,6 +417,10 @@ def followup_refusal(
     return "helper_stopped"
   if status == "interrupted" or row.scope != "write":
     return "helper_cannot_resume"
+  from app.claude_helper_host import follow_up_cannot_resume
+  child = db.get(models.Chat, row.child_chat_id)
+  if child is not None and follow_up_cannot_resume(child.session_id):
+    return "helper_cannot_resume"
   if open_questions(db, [(row, run)]).get(row.id) is not None:
     return "helper_awaiting_parent"
   if not running_ok and status in ACTIVE_DELEGATION_STATUSES:

@@ -56,6 +56,7 @@ from app.wait_checks import GitHubChecks, read_check_observation
 
 if TYPE_CHECKING:
   from app.chat import ChatLifecycleFacts
+  from app.restart_util import RestartSourceInvalid
 
 _LOG = logging.getLogger("moebius.chat_waits")
 
@@ -1576,6 +1577,37 @@ async def _check_one(row_id: str) -> bool:
   # through the same event; no browser polling or model turn is needed.
   _broadcast_changed(chat_id)
   return ready_to_deliver
+
+
+async def settle_refused_restart(request_id: str, refusal: RestartSourceInvalid) -> bool:
+  """Settle one pressed restart request whose restart the last check refused.
+
+  The press was already accepted, and no boot will answer it. Its one
+  activation wait fails with the refusal, so the press reads as refused at
+  once and the next sweep resumes its chat with the reason. The press stays
+  spent: a new restart needs a new request. False when the wait is no longer
+  an armed, approved one (a boot, Stop or an earlier settlement took it).
+  """
+  from app.database import SessionLocal
+  from app.owner_input_requests import restart_wait_id, stage_activation_settled
+  from app.platform_restart import refused_restart_output
+
+  with SessionLocal() as db:
+    row = db.query(models.ChatWait).filter(
+      models.ChatWait.id == restart_wait_id(request_id),
+      models.ChatWait.status == "armed",
+      models.ChatWait.action_approved_at.isnot(None),
+    ).first()
+    if row is None:
+      return False
+    row.status = "failed"
+    row.last_checked_at = now_naive_utc()
+    row.last_output = refused_restart_output(refusal)
+    stage_activation_settled(db, row)
+    chat_id = row.chat_id
+    db.commit()
+  _broadcast_changed(chat_id)
+  return True
 
 
 def armed_waits_for_chat(db: Session, chat_id: str) -> list[models.ChatWait]:

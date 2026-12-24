@@ -246,7 +246,7 @@ def _broker(db, url, method, params, rpc_id=4):
   return _broker_response(db, url, method, params, rpc_id).json()
 
 
-def _broker_response(db, url, method, params, rpc_id=4):
+def _broker_response(db, url, method, params, rpc_id=4, query=""):
   from fastapi.testclient import TestClient
 
   from app.main import app
@@ -254,7 +254,7 @@ def _broker_response(db, url, method, params, rpc_id=4):
   db.refresh(row)
   capability = core.mint_broker_capability(row.id, row.capability_id, chat_id="chat-1")
   with TestClient(app, client=("127.0.0.1", 43110)) as loopback:
-    return loopback.post(f"/api/connectors/{row.id}/broker", headers={
+    return loopback.post(f"/api/connectors/{row.id}/broker{query}", headers={
       "Authorization": f"Bearer {capability}", "Content-Type": "application/json",
       "Accept": "application/json, text/event-stream",
     }, json={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params})
@@ -280,6 +280,46 @@ def test_the_agent_sees_every_tool_and_which_need_a_permission_not_granted(clien
   drive = listed(DRIVE)
   assert drive["trash_file"].startswith("Needs the owner's Google Drive permission “Files used with Möbius”")
   assert drive["a_future_tool"] is None  # unknown to Möbius: Google enforces it
+
+
+def test_tools_on_demand_list_the_same_tools_with_the_same_permission_notes(client, auth, db, google):
+  _granting(client, auth, google, "gmail.readonly", "gmail.compose", "calendar.events", "drive.readonly")
+
+  def listed(url):
+    reply = _broker_response(db, url, "tools/list", {}, query="?tools=on_demand").json()
+    return {t["name"]: t["description"] for t in reply["result"]["tools"]}
+
+  gmail = listed(GMAIL)
+  assert set(gmail) == {"search_threads", "send_message", "trash_thread", core.TOOL_INSTRUCTIONS_TOOL}
+  assert gmail["search_threads"] == ""  # granted: no note
+  assert gmail["trash_thread"].startswith("Needs the owner's Gmail permission “Full access”, not granted yet.")
+  # A tool no offered permission allows is left out here too.
+  assert set(listed(CALENDAR)) == {"list_events", "delete_event", core.TOOL_INSTRUCTIONS_TOOL}
+  read = _broker(db, GMAIL, "tools/call", {"name": core.TOOL_INSTRUCTIONS_TOOL,
+                                           "arguments": {"tools": ["trash_thread"]}})
+  assert read["result"]["content"][0]["text"].count("Needs the owner") == 0  # direct path: no query
+  read = _broker_response(db, GMAIL, "tools/call", {
+    "name": core.TOOL_INSTRUCTIONS_TOOL, "arguments": {"tools": ["trash_thread"]},
+  }, query="?tools=on_demand").json()
+  assert "Needs the owner's Gmail permission" in read["result"]["content"][0]["text"]
+  assert [name for name, _ in google.tool_calls] == ["tool_instructions"]  # only the direct one reached Google
+
+
+def test_a_call_on_demand_still_asks_the_owner_for_a_missing_permission(client, auth, db, google, owner):
+  import threading
+  _granting(client, auth, google, "gmail.readonly")
+  results = []
+  thread = threading.Thread(target=lambda: results.append(_broker_response(
+    db, GMAIL, "tools/call", {"name": "trash_thread", "arguments": {"threadId": "t1"}},
+    rpc_id=9, query="?tools=on_demand").json()))
+  thread.start()
+  _, card = _card(owner)
+  assert "Full access" in card["question"]
+  owner.choose("Don't allow")
+  thread.join(10)
+  result = results[0]["result"]
+  assert result["isError"] is True and "did not grant" in result["content"][0]["text"]
+  assert google.tool_calls == []  # nothing was trashed
 
 
 class Owner:

@@ -1,4 +1,4 @@
-/* Integrated chat preview: a docked column in a wide host, a bottom sheet in a narrow one. Theme tokens only, so both modes read. */
+/* Integrated chat preview: a docked column in a wide host, a bottom sheet in a narrow one, or risen from the card above the composer. Theme tokens only, so both modes read. */
 .integrated-chat-layer {
   position: absolute;
 }
@@ -13,6 +13,9 @@
   width: var(--integrated-chat-dock-width, 50%);
 }
 .integrated-chat-layer--sheet { z-index: 210; inset: 0; }
+/* Under the chat's foot (z-index 5), so the card it rises from, its row and
+   the composer stay in view and in use. */
+.integrated-chat-layer--rise { z-index: 4; inset: 0; }
 
 .integrated-chat {
   display: flex;
@@ -57,6 +60,38 @@
   animation: integrated-chat-sheet-in 320ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
 }
+/* The well ends at the card's top edge (useRiseFromFoot) and clips there, so
+   the preview grows out from behind the card and sinks back into it. */
+.integrated-chat__well {
+  position: absolute;
+  top: max(24px, 7%);
+  bottom: var(--rise-bottom, var(--composer-h, 0px));
+  left: var(--rise-left, 12px);
+  width: var(--rise-width, calc(100% - 24px));
+  clip-path: inset(-40px -40px 0);
+  pointer-events: none;
+}
+.integrated-chat-layer--rise .integrated-chat {
+  height: 100%;
+  pointer-events: auto;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  box-shadow: 0 -10px 36px color-mix(in srgb, black 18%, transparent);
+  animation: integrated-chat-sheet-in 300ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+/* Moving from one helper to the next keeps the preview standing. */
+.integrated-chat-layer--swapped :is(.integrated-chat, .integrated-chat__scrim) { animation: none; }
+/* The preview's page colour runs on behind the cards it rose from, so they
+   read as one surface; the nudges that float over the transcript's end wait
+   until it is uncovered. */
+.chat:has(> .integrated-chat-layer--rise) .chat__foot-handoffs {
+  background: var(--bg);
+  border-radius: 0 0 12px 12px;
+}
+.chat:has(> .integrated-chat-layer--rise) .chat__handoffs--open { border-radius: inherit; }
+.chat:has(> .integrated-chat-layer--rise) .chat__floating-actions { visibility: hidden; }
 .integrated-chat-layer--leaving .integrated-chat__scrim { opacity: 0; }
 .integrated-chat-layer--leaving .integrated-chat {
   transform: translateY(100%);
@@ -67,7 +102,7 @@
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
 }
-.integrated-chat-layer--sheet .integrated-chat__top { touch-action: none; }
+:is(.integrated-chat-layer--sheet, .integrated-chat-layer--rise) .integrated-chat__top { touch-action: none; }
 .integrated-chat__grabber {
   width: 36px;
   height: 4px;
@@ -139,6 +174,8 @@
   .integrated-chat__heading { flex-basis: calc(100% - 44px); }
   .integrated-chat__close { order: 1; }
   .integrated-chat__open { order: 2; margin-left: auto; }
+  /* Without a Close button everything fits the title's line. */
+  .integrated-chat__header:not(:has(.integrated-chat__close)) { flex-wrap: nowrap; }
 }
 .integrated-chat :is(button, a):focus-visible {
   outline: 2px solid var(--accent);
@@ -185,7 +222,7 @@
 @media (prefers-reduced-motion: reduce) {
   .integrated-chat,
   .integrated-chat__scrim,
-  .integrated-chat-layer--sheet .integrated-chat { animation: none; transition: none; }
+  :is(.integrated-chat-layer--sheet, .integrated-chat-layer--rise) .integrated-chat { animation: none; transition: none; }
 }
 
 /* A docked preview takes a real column of its chat, which gives that column

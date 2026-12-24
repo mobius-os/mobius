@@ -27,6 +27,16 @@ from app.path_utils import NAME_MAX_BYTES
 # save files) while still bounding the blast radius.
 MAX_STORAGE_BYTES = 50 * 1024 * 1024
 
+# Global request-body backstop, enforced by main.py's middleware. Endpoints that
+# read raw bodies stream-cap themselves (storage PUT 50 MB, icon 12 MB via
+# read_capped_body), but FastAPI buffers the WHOLE body for Pydantic-parsed
+# endpoints (e.g. a create with a huge jsx_source) before validation — an
+# unbounded body there could OOM the memory-tight host (Codex review round-9 #4,
+# round-10 #5). The cap sits ABOVE each route's per-file limit (including chat
+# uploads at 50 MiB); several files sent together can still reach it, so
+# /upload-limits reports it.
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+
 # Hard cap on the TOTAL on-disk bytes a single mini-app may store. The per-blob
 # cap above bounds one object; this bounds the app's whole tree so one app
 # (buggy or runaway) can't fill `/data` and take the disk-tight host down for
@@ -224,7 +234,7 @@ def on_volume(size: int) -> int:
 
 def atomic_write(
   file_path: Path, content: str | bytes, *, mode: int = 0o644,
-) -> None:
+) -> os.stat_result:
   """Writes content to file_path atomically — no torn or interleaved reads.
 
   A reader (or the listing-based completion poll a mini-app runs after a job)
@@ -234,7 +244,9 @@ def atomic_write(
   ``os.replace()`` onto the target — a same-filesystem rename is atomic on
   POSIX, so a reader sees either the old file or the new one, never a
   truncation. A crash mid-write leaves only the temp file; the target is never
-  partial.
+  partial. Returns the written file's ``stat``, taken before it was renamed
+  into place: its device and inode name the very file published, whatever
+  is at ``file_path`` by the time the caller looks.
   """
   make_parent_folders(file_path)
   data = content.encode("utf-8") if isinstance(content, str) else content
@@ -256,6 +268,7 @@ def atomic_write(
       f.write(data)
       f.flush()
       os.fsync(f.fileno())
+      written = os.fstat(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, file_path)
   except BaseException:
@@ -264,6 +277,7 @@ def atomic_write(
     except OSError:
       pass
     raise
+  return written
 
 
 async def read_capped_body(

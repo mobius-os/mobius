@@ -61,6 +61,13 @@ def _clean_text(value: Any, *, field: str, required: bool) -> str:
   return cleaned
 
 
+def completed_task_count(goal: models.ChatGoal) -> int:
+  """How many tasks of the Goal's saved plan are marked completed."""
+  tasks = goal.plan_json.get("tasks") if isinstance(goal.plan_json, dict) else None
+  return sum(isinstance(task, dict) and task.get("status") == "completed"
+             for task in tasks or ())
+
+
 def fold_parent_chain(by_id: dict, task_id: str, memo: dict, step) -> Any:
   """``memo[task_id]`` from its parent's value, walking each chain once.
 
@@ -869,7 +876,7 @@ def _goal_presentation(
 
 
 def _goal_handoff(db: Session, physical: models.ChatRun, goal: models.ChatGoal, *, native=None) -> dict:
-  from app.chat_handoffs import goal_handoffs, project_handoff
+  from app.chat_handoffs import goal_handoffs, present_next_step
   none = {"kind": "none", "reason": None}
   if goal.status == "stopped":
     from app.goals import goal_hold
@@ -883,36 +890,13 @@ def _goal_handoff(db: Session, physical: models.ChatRun, goal: models.ChatGoal, 
   if goal.status != "open":
     return none
   native = native if native is not None else goal_handoffs(db, goal)
-  if native.owner_input:
+  handoff = present_next_step(native.next_step_owner)
+  if native.card is not None and native.card.kind == "owner_requests":
     # The owner muted every request this Goal waits on: it still waits on
     # the owner, but its label says so quietly ("Waiting (muted)").
     from app.owner_input_requests import goal_waits_only_on_muted
-    muted = (native.card.kind == "owner_requests"
-             and goal_waits_only_on_muted(db, goal.chat_id, goal.id))
-    return {"kind": "owner_input", "reason": "saved_card", **({"muted": True} if muted else {})}
-  if native.running:
-    return {"kind": "working", "reason": None}
-  if native.queued:
-    return {"kind": "automatic", "reason": "queued_continuation"}
-  if any(wait.resume_blocker == "owner_input" for wait in native.waits):
-    return {"kind": "blocked", "reason": "other_work"}
-  handoff = project_handoff(owner_input=False, running=False,
-    waits=[{"delivery_pending": wait.delivery_pending,
-            "resume_blocker": wait.resume_blocker} for wait in native.waits],
-    helper_count=native.helper_count, park=native.park_presentation)
-  if handoff["kind"] != "none":
-    return handoff
-  # A foreign claim is a handoff only while its source can progress or its
-  # result is owed automatically. A lost/failed source needs explicit recovery.
-  if any(not dep.automatic for dep in native.dependencies):
-    return {"kind": "recovery", "reason": "dependency_source"}
-  if any(
-    dep.automatic and (dep.outcome is None or dep.delivery_pending)
-    for dep in native.dependencies
-  ):
-    return {"kind": "automatic", "reason": "dependency"}
-  if native.failed_attempt:
-    return {"kind": "recovery", "reason": "execution"}
+    if goal_waits_only_on_muted(db, goal.chat_id, goal.id):
+      handoff["muted"] = True
   return handoff
 
 

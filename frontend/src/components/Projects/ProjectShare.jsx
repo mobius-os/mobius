@@ -9,6 +9,7 @@ import {
   adoptRenewedToken, enterGuestSession, forgetGuestSession, guestSession, inviteDigest, openGuestSession,
   projectForInvite, RENEW_CHECK_MS, renewalDue,
 } from '../../lib/projectGuestSession.js'
+import { forgetDrafts } from '../../lib/projectDraftStore.js'
 import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
@@ -199,15 +200,22 @@ export default function ProjectShare() {
       endPass(pass)
       // A Leave still asking has nothing left to ask about.
       if (leaving.current) cancelConfirmDialog()
-      // Taken before the project's screen goes, while its drafts still exist,
-      // and only once: every request that meets the ended session reports it,
-      // and a later report comes after the screen (and its drafts) are gone.
-      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
-      setPhase('expired')
+      endWorkspace('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
   }, [])
+
+  // The project's screen is over, by leaving or by its session ending: what the
+  // guest had not saved goes to the end screen to copy, and nothing stays kept
+  // for a project they can't reach. Every request that meets an ended session
+  // reports it, so a later call finds no text and keeps what is there.
+  function endWorkspace(next) {
+    const unsaved = unsavedKnowledgeSnapshot()
+    setLeftBehind(current => (current.length ? current : unsaved))
+    forgetDrafts(pass.current.projectId)
+    setPhase(next)
+  }
 
   // The unsaved text lives only in this tab now: closing or reloading it asks.
   const holdingText = leftBehind.length > 0
@@ -269,7 +277,7 @@ export default function ProjectShare() {
       forgetGuestSession(id, pass.current.token)
       endPass(pass)
       clearEphemeralAuthSession()
-      setPhase('left')
+      endWorkspace('left')
     } finally {
       leaving.current = false
     }
@@ -282,7 +290,7 @@ export default function ProjectShare() {
         <span className="project-share__mark"><Users size={22} /></span>
         <p>Private project invitation</p>
         <h1 id="project-share-join-title">Work together, right here</h1>
-        <span>Your access is limited to the project in this invitation. The owner can change your role or remove access at any time.</span>
+        <span>Your access is limited to the project in this invitation. The owner can remove your access at any time.</span>
         <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
           <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />

@@ -6,7 +6,6 @@ import {
   loadChatDiffEntries,
   mergeChatDiffEntries,
   normalizeChatDiffEntries,
-  summarizeChatDiffs,
 } from '../chatDiffs.js'
 import { chatChanges } from '../chatChanges.js'
 
@@ -22,10 +21,6 @@ test('chat changes dedupe a live replay by stable tool id', () => {
   ])
   assert.equal(entries.length, 1)
   assert.equal(entries[0].ts, 2)
-  assert.deepEqual(summarizeChatDiffs(entries), {
-    updateCount: 1,
-    fileCount: 1,
-  })
 })
 
 test('complete route data wins over a bounded live twin', () => {

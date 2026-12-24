@@ -288,10 +288,14 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   display: block;
   /* A definite preferred width participates in a short reply's intrinsic
      sizing; a percentage inside min() collapses until image bytes arrive. */
+  /* One height drives both the portrait fit and the hard cap. A missing
+     ratio invalidates the fit variable, leaving the permanent fallback. */
+  --md-image-cap: min(480px, calc(var(--keyboard-free-height, 100dvh) * 0.6));
+  --md-image-fit-width: clamp(120px, calc(var(--md-image-cap) * var(--md-image-ratio)), 520px);
   width: var(--md-image-fit-width, 520px);
   max-width: 100%;
   aspect-ratio: var(--md-image-ratio, 4 / 3);
-  max-height: min(60dvh, 480px);
+  max-height: var(--md-image-cap);
   border-radius: 8px;
   background: transparent;
   border: 0;
@@ -724,7 +728,8 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
    own reading block under the step that made them. */
 .chat__generated-image { display: block; width: 100%; padding-left: 8px; }
 .chat__attach-images:has(.chat__generated-image) { flex-direction: column; width: 100%; }
-.chat__tools + .chat__attachments:has(.chat__generated-image) {
+.chat__tools + .chat__attachments:has(.chat__generated-image),
+.chat__reply-fold-part + .chat__attachments:has(.chat__generated-image) {
   margin-top: var(--activity-row-gap, 4px);
 }
 .chat__attachments:has(.chat__generated-image) + * { margin-top: 0.75rem; }

@@ -19,7 +19,7 @@ import hashlib
 import json
 import subprocess
 from datetime import timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -28,6 +28,8 @@ from app import models
 from app.timeutil import now_naive_utc
 from app.prompt_blocks import json_block_data
 
+if TYPE_CHECKING:
+  from app.restart_util import RestartSourceInvalid
 
 ACTIVATION_WAIT_KIND = "platform_activation"
 CONDITION_VERSION = 1
@@ -427,7 +429,31 @@ def _persisted_served_tree(row) -> dict | None:
   return saved.get("served_tree") if isinstance(saved, dict) else None
 
 
+def refused_restart_output(refusal: RestartSourceInvalid) -> str:
+  """What a wait saves as ``last_output`` when its accepted restart was then
+  refused before anything stopped (``restart_refusal`` reads it back)."""
+  return json.dumps({"restart_refused": {
+    "reason": refusal.detail.get("reason"), "message": str(refusal),
+  }}, sort_keys=True, ensure_ascii=True)
+
+
+def restart_refusal(row: models.ChatWait) -> dict | None:
+  """Why the restart this wait was approved for never started: its fixed
+  ``reason`` code, when the refusal has one, and the refusal's ``message``."""
+  output = getattr(row, "last_output", None) or ""
+  if not output.startswith("{"):
+    return None
+  try:
+    saved = json.loads(output)
+  except ValueError:
+    return None
+  return saved.get("restart_refused") if isinstance(saved, dict) else None
+
+
 def activation_notice(row: models.ChatWait, outcome: str) -> str:
+  refusal = restart_refusal(row)
+  if refusal:
+    outcome = "refused"
   requirement = row.condition_json if isinstance(row.condition_json, dict) else {}
   served_tree = _persisted_served_tree(row) if outcome == "met" else None
   body = json_block_data({
@@ -438,6 +464,7 @@ def activation_notice(row: models.ChatWait, outcome: str) -> str:
     "root_run_id": row.root_run_id,
     "goal_id": row.goal_id,
     **({"served_tree": served_tree} if served_tree else {}),
+    **({"refusal": refusal} if refusal else {}),
   }, sort_keys=True, ensure_ascii=True)
   if outcome == "met":
     lead = (
@@ -447,6 +474,14 @@ def activation_notice(row: models.ChatWait, outcome: str) -> str:
     )
     if served_tree:
       lead += f" Warning: {served_tree['advisory']}"
+  elif refusal:
+    lead = (
+      "Möbius did not restart. The owner's Restart now was accepted, but the "
+      "last check before the restart refused it, so nothing was stopped or "
+      "changed. Tell the owner why in plain words (the refusal below), resolve "
+      "it, and request a fresh restart only if one is still required, before "
+      "later queued work."
+    )
   else:
     lead = (
       "Möbius restarted but did not confirm a ready server. Inspect the "
