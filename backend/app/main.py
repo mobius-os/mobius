@@ -80,7 +80,13 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.project_names import NameRefused
-from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.storage_io import (
+  MAX_REQUEST_BODY_BYTES as _MAX_REQUEST_BODY_BYTES,
+  ParentFolderMissing,
+  ParentIsFile,
+  SourceChanged,
+  atomic_write,
+)
 from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
@@ -573,16 +579,6 @@ async def _source_changed_handler(_request: Request, exc: SourceChanged):
     status_code=409,
     content={"detail": {"code": "source_changed", "message": str(exc)}},
   )
-
-
-# Global request-body backstop. Endpoints that read raw bodies stream-cap
-# themselves (storage PUT 50 MB, icon 12 MB via storage_io.read_capped_body),
-# but FastAPI buffers the WHOLE body for Pydantic-parsed endpoints (e.g. a
-# create with a huge jsx_source) before validation — an unbounded body there
-# could OOM the memory-tight host (Codex review round-9 #4, round-10 #5). The
-# cap sits ABOVE legitimate route limits (including chat uploads at 50 MiB) so
-# it only ever stops abuse.
-_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 
 
 class _BodySizeLimitMiddleware:

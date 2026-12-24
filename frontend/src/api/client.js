@@ -1114,6 +1114,8 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Every chat's open approvals: `[{ chat_id, title, requests }]`.
+    openApprovals: () => apiFetch('/chats/input-requests/approvals'),
     // Answer some of the chat's open owner requests:
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
@@ -1666,6 +1668,12 @@ export const api = {
           confirmed: true,
         }),
       },
+    ),
+    // One page of names and lines matching `query` across the project's files;
+    // the page's `next` cursor asks for the rest.
+    search: (projectId, query, cursor, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/search?q=${encodeURIComponent(query)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      { signal },
     ),
     readFile: (projectId, path, { download = false, signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}${download ? '&download=true' : ''}`,

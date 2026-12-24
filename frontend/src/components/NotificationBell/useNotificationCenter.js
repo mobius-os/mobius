@@ -29,6 +29,9 @@ export default function useNotificationCenter(queryClient) {
 
   const unreadQuery = notificationQueries.unreadCount.useQuery()
   const newQuery = notificationQueries.newCount.useQuery()
+  // Read before the tray opens, so its approvals line is there from the first
+  // frame and never pushes the notifications down.
+  notificationQueries.approvals.useQuery()
   const session = useSessionNotices(displayed)
   const unreadCount = (unreadQuery.data ?? 0) + session.unreadCount
   const newCount = (newQuery.data ?? 0) + session.newCount

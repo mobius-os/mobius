@@ -374,6 +374,7 @@ def fresh_db():
   chat_mod._park_handoffs.clear()
   chat_mod._stop_drain_takeovers.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
+  chat_mod._next_limit_ready_probe_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
   # Activity log: clear the per-process debounce cache and delete any
   # /data/logs/activity*.jsonl files written by an earlier test so a

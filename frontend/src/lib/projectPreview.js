@@ -77,6 +77,19 @@ function projectPreviewRuntime(dataScope = 'personal') {
       return () => { group.delete(listener); if (!group.size) listeners.delete(path); };
     },
   };
+  // A srcDoc page resolves links against the Möbius address around it, so an
+  // ordinary "#menu" or "about.html" link would load Möbius inside the preview.
+  // "#menu" scrolls instead, by replacing so the shell's Back is untouched;
+  // "about.html" does nothing, since the frame holds only this page. Links with
+  // their own scheme or host, and clicks the page handles, are left alone.
+  addEventListener('click', event => {
+    if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.composedPath().find(node => node.matches?.('a[href], area[href]'));
+    const href = link?.getAttribute('href').trim();
+    if (href == null || /^([a-z][a-z0-9+.-]*:|[\\\\/]{2})/i.test(href)) return;
+    event.preventDefault();
+    if (href.startsWith('#')) location.replace('about:srcdoc' + href);
+  });
   window.mobius = Object.freeze({ ...(window.mobius || {}), storage, preview: Object.freeze({ dataScope: '${scope}' }) });
   dispatchEvent(new CustomEvent('mobius:preview-ready'));
 })();

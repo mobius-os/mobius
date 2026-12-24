@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { attachCleanup, createTaggedChat } from './_chatTracker.mjs'
 import { testChatAgentSettings, mockDeliveryReady, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { detailReadsSinceSend, recordRequestOrder } from './_requestOrder.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -25,7 +26,6 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
   const idleSnapshotReturned = deferred()
   const releaseAcknowledgement = deferred()
   let raceArmed = false
-  let detailReadsAfterSend = 0
 
   await page.route(new RegExp(`/api/chats/${chat.id}/messages$`), async route => {
     const request = route.request().postDataJSON()
@@ -67,7 +67,6 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
   })
   await page.route(new RegExp(`/api/chats/${chat.id}(?:\\?.*)?$`), route => {
     if (route.request().method() !== 'GET') return route.continue()
-    if (raceArmed) detailReadsAfterSend += 1
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -80,6 +79,7 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
     })
   })
 
+  await recordRequestOrder(page)
   const readinessProbed = page.waitForResponse(/\/api\/ready$/)
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',
@@ -108,7 +108,10 @@ test('an idle runtime snapshot cannot retire an unacknowledged fresh send', asyn
     requestAnimationFrame(next)
   }))
 
-  expect(detailReadsAfterSend).toBe(0)
+  // Judged by the order the page made its requests in, not by when the test
+  // pressed Enter or a mock was reached: an idle runtime answer landing just
+  // before the send can still start a harmless detail read.
+  expect(await detailReadsSinceSend(page, chat.id)).toBe(0)
   await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
   await expect(surface.locator('.chat__thinking')).toBeVisible()
   await expect(surface.locator('.chat__stop')).toBeVisible()

@@ -19,7 +19,7 @@ import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
-  isApproved, isEditable, isRestartPress, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
+  isApproved, isEditable, isRestartPress, linkedPrompt, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -28,7 +28,7 @@ import './OwnerRequestsPanel.css'
 export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
 const NONE = []
 // Fixed copy only: server text never reaches the panel.
-const SUBMIT_ERRORS = {
+export const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
   answer_invalid: 'Möbius couldn’t accept these answers as sent. Check them and submit again.',
   offline: 'You’re offline. Your answers are kept; submit them when you’re back online.',
@@ -74,7 +74,7 @@ function secretError(error, action) {
   return action === 'cancel' ? 'Couldn’t cancel. Please try again.' : 'That didn’t go through. Please enter the values again.'
 }
 
-function newCid() {
+export function newCid() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
     : `cid-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
@@ -612,11 +612,11 @@ const RESTARTED_NOTES = {
   activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
 }
 
-const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
+export const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
 
 /** Which checklist rows the owner opened. Kept with the chat's other
  * disclosures, so the record an approval leaves keeps the row as it was. */
-function useChecklistDetails(chatId) {
+export function useChecklistDetails(chatId) {
   const [, redraw] = useState(0)
   const key = id => `request:${id}`
   return {
@@ -631,7 +631,7 @@ function useChecklistDetails(chatId) {
 /** The checklist's heading: how many approvals, and one control that ticks
  * every one not answered yet, or clears the ticks once none is left. A record
  * passes no `onTick` and shows the heading alone. */
-function checklistHead({ checklist, disabled, onTick }) {
+export function checklistHead({ checklist, disabled, onTick }) {
   const left = checklist.filter(canTick)
   const ticked = checklist.filter(entry => isEditable(entry.state) && isApproved(entry))
   const selecting = left.length > 0
@@ -654,11 +654,11 @@ const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
 
 /**
  * One approval as a checklist row: a tick that chooses its approving option,
- * what it is about, its links, and Details, which opens the rest of the
+ * what it is about, how much it changes, and Details, which opens the rest of the
  * ordinary entry under the row (every option, the owner's own reply) and shows
  * a long context whole where it stands. The row's own top is held through it.
  */
-function checklistEntry(props) {
+export function checklistEntry(props) {
   const { entry, textId, selectionRef, dispatch, details, onInternalNav, locked } = props
   const { request, state } = entry
   const open = details.isOpen(entry.id)
@@ -666,13 +666,15 @@ function checklistEntry(props) {
   const on = isApproved(entry)
   const option = approvingOption(request)
   const yes = shownOptionLabel(option.label).label
+  const { prompt, links } = linkedPrompt(request)
   const means = [PLAIN_YES.test(yes) ? '' : yes, option.description].filter(Boolean).join('. ')
   return (
     <>
       <div id={textId}>
         {optionRow({
           rowClass: 'owner-requests__opt',
-          label: request.prompt,
+          title: <StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} />,
+          titleId: `${textId}-title`,
           tag: checklistNote(entry),
           description: means && `Approving means: ${means}`,
           descriptionId: `${textId}-means`,
@@ -688,9 +690,9 @@ function checklistEntry(props) {
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
         {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
-        {requestChanges(request)}
         <div className="owner-requests__check-foot">
-          {requestLinks(request, onInternalNav)}
+          {requestChanges(request)}
+          {requestLinks(links, onInternalNav)}
           <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}
             aria-describedby={textId}
             onClick={event => {
@@ -720,13 +722,13 @@ function requestChanges({ changes }) {
   )
 }
 
-/** The pages a request is about (its pull request first of all), to open
- * before answering. Never part of a choice's control. */
-function requestLinks(request, onInternalNav) {
-  if (!request.links?.length) return null
+/** The pages a request is about that its prompt does not already link
+ * (linkedPrompt), to open before answering. Never part of a choice's control. */
+function requestLinks(links, onInternalNav) {
+  if (!links.length) return null
   return (
     <div className="owner-requests__links">
-      {request.links.map(link => (
+      {links.map(link => (
         <a key={link.url} href={link.url} title={link.url} target="_blank" rel="noopener noreferrer"
           onClick={event => openInternalLink(event, link.url, onInternalNav)}>
           {link.label}<ArrowUpRight width={13} height={13} aria-hidden="true" />
@@ -737,13 +739,13 @@ function requestLinks(request, onInternalNav) {
 }
 
 // `nested`: the open details of a checklist row, which already shows the
-// prompt, the context and the links. The row's prompt is a control's label, so
-// a link written in it is reachable only here.
-function answerEntry({
+// prompt, the context and the links.
+export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
 }) {
   const { request, state, answer, files } = entry
+  const { prompt, links } = linkedPrompt(request)
   const editable = isEditable(state)
   // A draft for an older revision keeps its text; its picks answered other options.
   const picked = state === UPDATED ? [] : (answer?.selected || [])
@@ -764,10 +766,10 @@ function answerEntry({
   return (
     <>
       {!nested && entryHead(entry)}
-      {(!nested || request.prompt?.includes('://')) && <div className="qcard__text" id={nested ? undefined : textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
+      {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
       {!nested && requestChanges(request)}
-      {!nested && requestLinks(request, onInternalNav)}
+      {!nested && requestLinks(links, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
           and shown in the record too, so the entry keeps its height. The
           checkboxes' own role already tells assistive technology. */}
@@ -976,6 +978,36 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
 }
 
 const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
+
+/**
+ * An approval the owner gave in a message they typed: one quiet line naming
+ * the action, with their words on request. Nothing was asked or tapped, so it
+ * is not drawn as an answered block; one message can cover several actions,
+ * and its words would repeat under each.
+ */
+export function MessageApprovalRecord({ chatId, rowKey, answers }) {
+  const [open, setOpen] = useDisclosureState(chatId, rowKey)
+  const detailId = useId()
+  return (
+    <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside owner-requests-row--approved" data-key={rowKey}>
+      {answers.map((answer, i) => (
+        <div key={answer.key || i} className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
+          <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={`${detailId}-${i}`}
+            onClick={event => {
+              preserveTogglePosition(event.currentTarget)
+              setOpen(value => !value)
+            }}>
+            <span className="chat__tool-icon" data-tool-kind="approved" aria-hidden="true"><ActivityTypeIcon kind="approved" /></span>
+            <span className="chat__tool-name">You approved: {answer.prompt}</span>
+          </button>
+          <p id={`${detailId}-${i}`} className="owner-requests__approved-words" hidden={!open}>
+            In your message: {answer.text}
+          </p>
+        </div>
+      ))}
+    </li>
+  )
+}
 
 /**
  * The quiet, read-only mark a question leaves at the reply that first asked

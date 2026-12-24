@@ -89,10 +89,13 @@ async function assertDelivered(page) {
 test('a queued message steered while scrolled up says Sending… in place of its row until the cut', { skip }, () => duringReply(300, async page => {
   await queue(page)
   const before = await place(page)
+  const iconY = row => row.locator('.queued__toggle > svg').first().evaluate(icon => icon.getBoundingClientRect().y)
+  const queuedIconY = await iconY(page.locator(`${chat} .chat__foot .queued`))
   // Every frame from the tap on shows the message somewhere above the chat box.
   await watchFrames(page, '!document.querySelector(values[0])?.textContent.includes(values[1])', [`${chat} .chat__foot`, NEXT])
   await page.locator(`${chat} .chat__steer:not([disabled])`).tap()
   await sending(page).waitFor()
+  assert.ok(Math.abs(await iconY(sending(page)) - queuedIconY) < 1, 'the leading icon holds its place on the line')
   await page.evaluate(() => window.turn.event({ type: 'context_compacted', provider: 'codex' }))
   await settled(page)
   assert.equal(await sending(page).count(), 1, 'a compaction does not end the wait')

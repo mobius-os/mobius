@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1198,7 +1198,8 @@ class UpdatePending(_Command):
   """Edit one queued message without changing its identity.
 
   The stable `cid`, ordering `ts`, and queue position stay untouched;
-  attachments change only when the caller passes the full new list. The
+  attachments change only when the caller passes the full new list, and files
+  that list drops become drafts again unless something else names them. The
   latest editor decides the row's provenance, as if it had queued the text
   itself. Returns `{"updated", "pending"}`; `updated` is False when a racing
   promotion or cancellation already pulled the row from the queue, so the
@@ -4484,6 +4485,12 @@ class ChatWriterActor:
           source_work_id=cmd.source_work_id,
           goal_id=goal_id,
           supersedes_run_token=cmd.supersedes_run_token,
+          # A physical retry continues the same follow-up, so it keeps that
+          # follow-up's progress mark; only the owner's Resume clears it.
+          goal_follow_up=(
+            (superseded.continuation_json or {}).get("goal_follow_up")
+            if superseded is not None and cmd.reason != "manual" else None
+          ),
         )
         if control_only else None
       ),
@@ -6095,7 +6102,7 @@ class ChatWriterActor:
     return prior
 
   def _settle_unhanded_goal(self, db, chat, cmd: PromotePending) -> dict | None:
-    """Keep exact clean Goal responsibility, bounded to one settlement pass.
+    """Keep exact clean Goal responsibility, bounded by checklist progress.
 
     This is attempt admission at the existing queue drain, not a Goal worker
     or a reconstruction of promises from prose. Owner queue/card barriers win
@@ -6111,13 +6118,19 @@ class ChatWriterActor:
       or chat.dismissed_goal_id == goal.id
     ):
       return None
-    from app.chat_handoffs import goal_handoffs
-    # Presentation and settlement share native ownership; admission remains
-    # authoritative here and at each receiving run's provider boundary.
-    if goal_handoffs(db, goal).prevents_settlement:
+    from app.chat_handoffs import after_clean_end, goal_handoffs
+    from app.continuations import goal_follow_up_allowed, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
+    # The Goal status reads this same owner; admission remains authoritative
+    # here and at each receiving run's provider boundary. The ending run is
+    # still the chat's live attempt in this transaction, but owns nothing once
+    # it ends.
+    owner = replace(goal_handoffs(db, goal), running=False).next_step_owner
+    outcome = after_clean_end(
+      owner, follow_up_allowed=goal_follow_up_allowed(db, prior, goal),
+    )
+    if outcome == "owned":
       return None
-    from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
-    if recovery_attempted(db, prior, reason="goal_settlement"):
+    if outcome == "unfinished_note":
       # A broken execution is not a declaration that the owner's outcome is
       # impossible. Preserve intent and surface technical recovery, with no
       # unlimited provider loop and no manufactured success/capitulation.
@@ -6147,9 +6160,9 @@ class ChatWriterActor:
     return self._admit_goal_settlement(db, chat, prior, goal=goal)
 
   def _admit_goal_settlement(self, db, chat, prior, *, goal) -> dict:
-    """One actor-owned admission for the bounded, provider-only Goal settlement."""
+    """One actor-owned admission for a bounded, provider-only Goal follow-up."""
     from app.continuations import (
-      continuation_control_envelope, continuation_protocol_source,
+      continuation_control_envelope, continuation_protocol_source, goal_follow_up_mark,
     )
     token = "goal-settlement-" + hashlib.sha256(prior.id.encode()).hexdigest()[:48]
     source = continuation_protocol_source(
@@ -6193,6 +6206,7 @@ class ChatWriterActor:
       continuation_json=continuation_control_envelope(
         reason="goal_settlement", control_id=token, source_work_id=prior.id,
         goal_id=goal.id if goal else None, supersedes_run_token=prior.id,
+        goal_follow_up=goal_follow_up_mark(goal) if goal else None,
       ),
     )
     chat.updated_at = now
@@ -6322,6 +6336,7 @@ class ChatWriterActor:
     pending = list(chat.pending_messages or [])
     updated = False
     changed = False
+    replaced = None
     next_pending = []
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
@@ -6335,13 +6350,17 @@ class ChatWriterActor:
           }
         updated = True
         if message.get("content") == cmd.content and (
-          cmd.attachments is None or message.get("attachments") == cmd.attachments
+          cmd.attachments is None or (message.get("attachments") or []) == cmd.attachments
         ):
           next_pending.append(message)
         else:
           replacement = {**message, "content": cmd.content}
           if cmd.attachments is not None:
-            replacement["attachments"] = cmd.attachments
+            replaced = message
+            if cmd.attachments:
+              replacement["attachments"] = cmd.attachments
+            else:
+              replacement.pop("attachments", None)
             claim_uploads(chat, cmd.attachments)
           # Same provenance AppendPending gives a row this editor queues.
           if cmd.owner_input:
@@ -6362,6 +6381,9 @@ class ChatWriterActor:
     revision = chat.pending_revision
     if changed:
       revision = _replace_pending(chat, next_pending)
+      if replaced is not None:
+        # Reads the queue just written, so files the row kept stay claimed.
+        release_uploads(chat, [replaced])
       chat.updated_at = datetime.now(UTC)
       if not _commit_or_rollback(db):
         raise _PersistFailed("UpdatePending did not persist")

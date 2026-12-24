@@ -695,6 +695,15 @@ function connectorTool(name) {
   }
   return null
 }
+/** A connected service or an app did not do what was asked, such as an email
+ * that was not sent. The owner must see it. The agent's own commands and
+ * Möbius's controls are its to retry, so those failures stay quiet. */
+export function serviceCallFailed(item) {
+  if (item?.type !== 'tool') return false
+  const tool = unwrapAppTool(item)
+  const bare = bareControlName(tool.tool)
+  return !!(connectorTool(tool.tool) || (bare && !CONTROL_TOOLS.has(bare))) && callFailed(tool)
+}
 function connectorServiceName(service) {
   const known = CONNECTOR_SERVICES.get(service)
   if (known) return known[0]

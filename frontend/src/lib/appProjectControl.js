@@ -50,7 +50,6 @@ export async function handleAppProjectsRequest({
   const authorizedProjects = rows => rows.filter(
     row => isAppRuntimeProject(row, app.id),
   )
-  const projectViews = rows => authorizedProjects(rows).map(appRuntimeProjectView)
   const readProjects = async () => {
     const rows = await readRows(client.list(), 'Project discovery failed')
     publishProjects(rows)

@@ -833,6 +833,24 @@ export default function useScrollMode({
     )
   }, [scrollRef, transitionMode])
 
+  // Resume replaces its own recovery card with a one-line notice and the
+  // resumed reply's first row, which can be shorter. A reader holding a
+  // position at the tail (where the paused-turn nudge lands) would see the
+  // browser clamp the text down by that difference. Take the queued send's
+  // transient submission hold instead: its exact reachability deficit keeps
+  // the visible text still until the reply grows into it or the reader moves.
+  // Follow and pins keep their own layout ownership.
+  const holdForResume = useCallback(() => {
+    if (modeRef.current?.kind !== 'ANCHOR_AT') return modeRef.current
+    settlePendingReaderGestureRef.current?.()
+    supersedePendingReaderGesture()
+    readerLocationExplicitRef.current = true
+    return transitionMode(
+      modeForQueuedSubmission(scrollRef.current, modeRef.current),
+      'resume:hold',
+    )
+  }, [scrollRef, supersedePendingReaderGesture, transitionMode])
+
   const prepareQuestionSubmission = useCallback((questionCard) => {
     // Preserve a real reader scroll that may have positioned the card just
     // before activation. Pointerdown itself can open the gesture gate, but it
@@ -2885,6 +2903,7 @@ export default function useScrollMode({
     freezeForegroundReturn,
     freezeQuestionSubmission,
     freezeQueuedSubmission,
+    holdForResume,
     resumeQuestionSubmissionOnResponse,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,

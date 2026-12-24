@@ -24,10 +24,6 @@ export function globalProjectTemplates(templates) {
   return [...rows.filter(t => t.source_app_id == null), ...rows.filter(t => t.source_app_id != null)]
 }
 
-export function projectAppTemplates(templates) {
-  return globalProjectTemplates(templates).filter(t => t.source_app_id != null)
-}
-
 export function normalizeProjectColor(value) {
   return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
     ? value.toLowerCase()
@@ -41,5 +37,6 @@ export function projectIdentityTone(value) {
   return {
     kind: projectTypeKind(value),
     accent: custom || 'var(--text)',
+    tinted: custom != null,
   }
 }

@@ -8,6 +8,7 @@ clients can subscribe.  Provider env / auth wiring lives in
 """
 
 import asyncio
+import functools
 import hashlib
 import json
 import math
@@ -23,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from sqlalchemy import Text, cast, literal_column, or_, text
+from sqlalchemy import Text, and_, cast, literal_column, or_, text
 from sqlalchemy.orm import Session, load_only
 from starlette.concurrency import run_in_threadpool
 
@@ -732,6 +733,30 @@ def _after_terminal_status(chat_id: str, terminal_status: str) -> None:
   if terminal_status == "stopped":
     from app.agent_coordination import schedule_claim_settlement
     schedule_claim_settlement(chat_id)
+
+
+def _record_host_cost(provider, chat_id: str, run_token: str, usage, report) -> None:
+  """Record a hosted Claude helper turn's cost once its host reports it.
+
+  The report arrives after the turn ended (claude_helper_host.HostCostShare)
+  and after its own metrics were submitted, so the writer applies it last.
+  """
+  if report.cancelled() or report.result() is None or not chat_id or not run_token:
+    return
+  if usage is None:
+    return  # No model calls of its own, and nowhere to say it is an estimate.
+  cost, usage = provider.measured_run_accounting(
+    report.result(), {**usage, "cost_estimate": "host_share"},
+  )
+  if cost is None:
+    return
+  ack = get_writer().submit(RecordRunMetrics(
+    chat_id=chat_id, run_token=run_token, provider_session_id=None,
+    cost_usd=cost, usage=usage,
+  ))
+  ack.add_done_callback(lambda done: done.exception() and _get_logger().warning(
+    "helper host cost did not persist chat_id=%s run_token=%s", chat_id, run_token,
+  ))
 
 
 async def _record_run_metrics(
@@ -2187,6 +2212,16 @@ LIMIT_AUTO_RESUME_STAGGER_SECS = 30.0
 # small batches; RuntimeSupervisors drains a successful remainder promptly.
 RESTART_AUTO_RESUME_BATCH_SIZE = 2
 _next_limit_auto_resume_at = 0.0
+# A limit park's check time is its latest retry, not its earliest: a reported
+# reset can stay days ahead after the account is usable again. Once per interval
+# the sweep also asks the providers of opted-in parks for a usage reading, and
+# retries once it shows room.
+LIMIT_READY_PROBE_INTERVAL_SECS = 10 * 60.0
+# The first early retry waits this long after the park, doubled for each
+# earlier limit park in the same turn lineage, so a provider whose reading
+# disagrees with its refusals costs a few retries rather than one per probe.
+LIMIT_READY_RETRY_BASE_DELAY = timedelta(minutes=30)
+_next_limit_ready_probe_at = 0.0
 _RESTART_AUTHORIZATION_UNSET = object()
 
 
@@ -2225,6 +2260,104 @@ def _claim_limit_auto_resume_slot(now: float | None = None) -> bool:
     return False
   _next_limit_auto_resume_at = now + LIMIT_AUTO_RESUME_STAGGER_SECS
   return True
+
+
+async def _limit_usage_reading(provider_id: str) -> dict:
+  """Read the provider's usage; a failure is a reading that proves nothing."""
+  from app import provider_usage
+  try:
+    return await provider_usage.read_provider_usage(
+      provider_id, get_settings().data_dir,
+    )
+  except Exception:
+    _get_logger().warning(
+      "limit-park usage probe failed provider=%s", provider_id, exc_info=True,
+    )
+    return {}
+
+
+def _early_limit_retry_allowed(
+  db: Session, run: models.ChatRun, now: datetime,
+) -> bool:
+  """Whether this park has waited long enough for an early retry."""
+  if run.ended_at is None:
+    return False
+  parked_for = now - run.ended_at.replace(tzinfo=None)
+  waited = parked_for // LIMIT_READY_RETRY_BASE_DELAY
+  if waited < 1:
+    return False
+  root_id = run.root_run_id or run.id
+  earlier_limit_parks = db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == run.chat_id,
+    or_(
+      models.ChatRun.root_run_id == root_id,
+      models.ChatRun.id == root_id,
+    ),
+    models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS),
+    models.ChatRun.started_at < run.started_at,
+  ).count()
+  return waited >= 1 << earlier_limit_parks
+
+
+def _early_limit_parks(
+  db: Session, now: datetime,
+) -> list[tuple[models.ChatRun, str, str | None]]:
+  """Opted-in limit parks that may retry early, each with provider and model.
+
+  Not capped: a cap could hide a resumable chat behind ones that must wait.
+  """
+  from app.chat_visibility import coerce_agent_settings
+  parks = (
+    db.query(models.ChatRun, models.Chat.provider, models.Chat.agent_settings_json)
+    .join(models.Chat, models.Chat.id == models.ChatRun.chat_id)
+    .filter(models.ChatRun.status == "parked")
+    .filter(models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS))
+    .filter(models.ChatRun.parked_until > now)
+    .filter(models.Chat.auto_resume_on_limit.is_(True))
+    .filter(models.Chat.deleted_at.is_(None))
+    .order_by(models.ChatRun.parked_until.asc(), models.ChatRun.id.asc())
+    .all()
+  )
+  return [
+    (
+      run,
+      run.provider or chat_provider,
+      coerce_agent_settings(agent_settings).get("model"),
+    )
+    for run, chat_provider, agent_settings in parks
+    if _early_limit_retry_allowed(db, run, now)
+  ]
+
+
+async def _limit_parks_with_confirmed_allowance(
+  db: Session, now: datetime,
+) -> list[models.ChatRun]:
+  """Limit parks before their check time whose provider confirms room.
+
+  Runs at most once per probe interval. The sweep still applies every resume
+  rule and its pacing to these rows; a row it would not resume keeps waiting
+  for its check time. `db` must be the sweep's own session.
+  """
+  global _next_limit_ready_probe_at
+  monotonic_now = _limit_auto_resume_now()
+  if monotonic_now < _next_limit_ready_probe_at:
+    return []
+  _next_limit_ready_probe_at = monotonic_now + LIMIT_READY_PROBE_INTERVAL_SECS
+  provider_ids = {provider_id for _, provider_id, _ in _early_limit_parks(db, now)}
+  if not provider_ids:
+    return []
+  # A usage read can take seconds, so end the read transaction first. Then
+  # judge the parks as they are now: a chat may have moved on or changed model.
+  db.rollback()
+  readings = {
+    provider_id: await _limit_usage_reading(provider_id)
+    for provider_id in provider_ids
+  }
+  from app.provider_usage import usage_confirms_allowance
+  return [
+    run for run, provider_id, model in _early_limit_parks(db, now)
+    if usage_confirms_allowance(readings.get(provider_id, {}), model)
+  ]
 
 
 def _has_unanswered_question(chat: models.Chat | None) -> bool:
@@ -2691,10 +2824,14 @@ async def sweep_reset_parks(
 
   A due park is a `chat_runs` row whose
   ``status`` is ``parked`` or ``resume_pending`` and whose
-  `parked_until` has passed. Provider limits use a bounded retry/check time;
-  a planned restart is parked by the drain itself with a due time of now. Each pass
-  processes a bounded oldest-first batch so a large backlog cannot monopolize
-  the event loop or produce an unbounded burst of database work. For each row:
+  `parked_until` has passed. Provider limits use a bounded retry/check time,
+  which is their latest retry: when nothing else is due, an opted-in limit
+  park may continue earlier once its provider's fresh usage reading shows
+  room (`_limit_parks_with_confirmed_allowance`); a park the sweep would not
+  resume waits for its check time. A planned restart is parked by the drain
+  itself with a due time of now. Each pass processes a bounded oldest-first
+  batch so a large backlog cannot monopolize the event loop or produce an
+  unbounded burst of database work. For each row:
 
     - Notify-only parks resolve first, then send one best-effort notification.
     - Auto-resume parks first become ``resume_pending``. The writer then
@@ -2790,11 +2927,19 @@ async def sweep_reset_parks(
       else:
         limit_resume_started = True
   try:
+    # A limit park already chosen to continue stays due, even when an early
+    # retry chose it before its check time.
     due = (
       db.query(models.ChatRun)
       .filter(models.ChatRun.status.in_(models.CONTINUATION_RUN_STATUSES))
       .filter(models.ChatRun.parked_until.isnot(None))
-      .filter(models.ChatRun.parked_until <= now)
+      .filter(or_(
+        models.ChatRun.parked_until <= now,
+        and_(
+          models.ChatRun.status == "resume_pending",
+          models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS),
+        ),
+      ))
       .order_by(models.ChatRun.parked_until.asc(), models.ChatRun.id.asc())
       .limit(CONTINUATION_SWEEP_BATCH_SIZE)
       .all()
@@ -2802,6 +2947,12 @@ async def sweep_reset_parks(
   except Exception:
     log.exception("sweep_reset_parks: query failed")
     return ContinuationSweepResult(tuple(resolved))
+  if not due and not limit_resume_started:
+    # Early retries are opportunistic; a usage read never delays due work.
+    try:
+      due = await _limit_parks_with_confirmed_allowance(db, now)
+    except Exception:
+      log.warning("sweep_reset_parks: early-retry query failed", exc_info=True)
   if not due:
     return ContinuationSweepResult(tuple(resolved))
   chat_ids = {run.chat_id for run in due}
@@ -2944,6 +3095,11 @@ async def sweep_reset_parks(
     chat = chats.get(chat_id)
     chat_gone = chat is None or chat.deleted_at is not None
     auto_resume = wants_auto_resume(chat, run)
+    if not auto_resume and run.status == "parked" and run.parked_until > now:
+      # Only an automatic resume may act before the check time; a waiting park
+      # is not notified or resolved early. One already chosen to continue but
+      # no longer wanted resolves now, so it cannot stay due until then.
+      continue
     if auto_resume and run.park_reason in RESOURCE_PARK_REASONS:
       # A continuation started while memory or storage is still short only
       # re-parks and saves another identical waiting card (dozens per chat
@@ -7962,6 +8118,10 @@ async def _run_chat_impl_with_db(
         # The engine reports a session total; this turn's cost is the
         # writer's delta, or unknown.
         run_cost_usd = (recorded_metrics or {}).get("cost_usd")
+      if (host_cost := runner_result.get("cost_report")) is not None:
+        host_cost.add_done_callback(functools.partial(
+          _record_host_cost, provider, chat_id, run_token or "", usage_metrics,
+        ))
       if (
         not err
         and new_session_id

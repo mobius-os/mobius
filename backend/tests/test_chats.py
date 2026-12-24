@@ -402,7 +402,8 @@ def test_chat_usage_reports_totals_and_historic_coverage(
       reasoning_output_tokens=100,
       total_tokens=1_100,
       model_context_window=200_000,
-      usage_json={"provider": "codex", "calculation": "thread_delta"},
+      usage_json={"provider": "codex", "calculation": "thread_delta",
+                  "cost_estimate": "rate_card"},
       started_at=datetime.now(UTC),
     ),
   ])
@@ -415,6 +416,9 @@ def test_chat_usage_reports_totals_and_historic_coverage(
   assert payload["coverage"]["runs"] == 2
   assert payload["coverage"]["runs_with_usage"] == 1
   assert payload["coverage"]["runs_with_cost"] == 1
+  # A rate-card cost is an estimate, and says so on the run and the total.
+  assert payload["coverage"]["runs_with_estimated_cost"] == 1
+  assert [run["cost_estimated"] for run in payload["runs"]] == [False, True]
   # The unmeasured historic run keeps the observed sums from reading as a
   # complete chat aggregate.
   assert payload["coverage"]["runs_by_quality"]["final"] == 1

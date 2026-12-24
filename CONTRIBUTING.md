@@ -117,6 +117,8 @@ written exactly as before and the engine only logs where it would differ.
 ## Tests
 
 The required PR checks live in `.github/workflows/test.yml`; the commands below mirror them.
+A pull request runs only the suites its files can affect
+(`scripts/ci-test-scope.sh`); the merge queue runs all of them.
 After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.

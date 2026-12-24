@@ -25,8 +25,8 @@ const vite = await createSsrRenderServer({
   }],
 })
 after(() => vite.close())
-const { AnsweredBlock, AsideTrace } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
-const { isAnswerRecord, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')
+const { AnsweredBlock, AsideTrace, MessageApprovalRecord } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { isAnswerRecord, isMessageApproval, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
@@ -106,13 +106,12 @@ test('an approval the owner gave in a message they typed shows its action and th
     ] }
   assert.equal(isAnswerRecord(record), true)
   assert.deepEqual(recordedSettlementIds([record]), [], 'it settles no request the block draws')
-  const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: record.owner_answers }))
-  assert.match(html, /Merge example\/project#7 at aaaaaaa/)
-  assert.match(html, /Approved in your message/)
-  assert.match(html, /\u201cYes, merge it once the review is all clear\.\u201d<\/textarea>/)
-  assert.equal((html.match(/aria-checked="true"/g) || []).length, 1)
-  assert.match(html, /owner-requests--record-bare/)
-  assert.doesNotMatch(html, /owner-requests__foot|Submitted|You answered/)
+  assert.equal(isMessageApproval(record), true)
+  assert.equal(isMessageApproval({ ...record, continuation_reason: 'question_answer' }), false)
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: record.owner_answers }))
+  assert.match(html, /You approved: Merge example\/project#7 at aaaaaaa/)
+  assert.match(html, /hidden="">In your message: \u201cYes, merge it once the review is all clear\.\u201d/)
+  assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
 })
 
 test('an answer another participant gave is not credited to the owner', () => {

@@ -21,6 +21,8 @@ async function askedFromTray(run) {
     await page.keyboard.press('Enter')
     await page.keyboard.press('Enter')
     await page.getByRole('alertdialog').waitFor()
+    // It listens for keys from the moment it takes the focus, just after it shows.
+    await page.waitForFunction(() => document.activeElement.closest('[role="alertdialog"]'))
     await run(page)
   } finally {
     await context.close()

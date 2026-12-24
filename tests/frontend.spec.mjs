@@ -668,10 +668,9 @@ test.describe('Scroll position', () => {
     const initialTop = await page.evaluate(
       () => document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0,
     )
-    await page.getByRole('button', {
-      name: 'Ran verify keyboard scrolling',
-      exact: true,
-    }).focus()
+    // The finished reply's trailing command sits behind its one line (#2829);
+    // that line is the focusable control at the transcript's tail.
+    await page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header').focus()
     await page.keyboard.press('PageUp')
     await expect.poll(
       () => page.evaluate(() => (
@@ -1062,6 +1061,14 @@ test.describe('Scroll position', () => {
     // This fixture image sits after a deliberately tall prefix and therefore
     // remains outside Chromium's native lazy-load range at the initial tail.
     // Bring it into range before recording the settled reading coordinate.
+    // Scroll as the reader: the controller ignores a scroll no gesture opened
+    // and restores its tail at the next layout pass (a late detail read, the
+    // image's own load). When that came before the lazy load started, the
+    // image was never requested.
+    await page.evaluate(() => {
+      document.querySelector('[data-chat-surface="painted"] .chat__scroll')
+        ?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    })
     await page.locator('[data-chat-surface="painted"] .md-image').scrollIntoViewIfNeeded()
     await page.waitForFunction(() => {
       const img = document.querySelector('[data-chat-surface="painted"] .md-image')

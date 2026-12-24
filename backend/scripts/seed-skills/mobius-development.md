@@ -51,6 +51,9 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   on it. If an update refuses because `main` is open elsewhere, free it in
   that worktree without discarding its changes and leave a detached served
   clone as it is; the updater reattaches it and keeps its commits.
+  Several chats may edit the served clone at once, so its uncommitted changes
+  may be another chat's: never stash, hard-reset, clean or check files out
+  over them. To compare or test without your change, use a separate worktree.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner
@@ -164,7 +167,9 @@ reason to hide or skip validation. Inside Möbius:
   `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
   A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
   report, not retry harder; never detach a run with `nohup` or `setsid` to
-  outlive a stop. A component test that
+  outlive a stop. Stop only processes you started, by exact PID: a broad
+  `pkill -f` pattern such as `pytest`, `node` or `vite` also kills other
+  chats' runs in the same container. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;
@@ -173,7 +178,11 @@ reason to hide or skip validation. Inside Möbius:
   lock-matched environment or hosted checks for that contract. When it refuses
   because the checkout locks different backend Node tools, set
   `MOBIUS_WT_PYTEST_NODE_DRIFT=1` only for tests that never compile an app, and
-  say so in the PR text; and
+  say so in the PR text;
+- when a test or probe runs a provider CLI (`claude`, `codex`), point it at
+  scratch state: `CLAUDE_CONFIG_DIR="$(mktemp -d)" CODEX_HOME="$(mktemp -d)"
+  <command>`. The inherited values are the live sign-in every chat uses, and a
+  probe can rewrite or sign out of it; and
 - for concurrency or ordering, persistence, auth or security, migrations,
   provider protocols, dependency/runtime changes, or broad cross-cutting work,
   explicitly recommend opening or updating a **Draft PR** through Contribute,

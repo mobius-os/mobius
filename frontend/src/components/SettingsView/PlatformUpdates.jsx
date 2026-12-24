@@ -14,6 +14,7 @@ import AutomaticUpdatesRows from './AutomaticUpdatesRows.jsx'
 import VersionRows from './VersionRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
+import { redactDiagnosticText } from '../../lib/diagnosticRedaction.js'
 import { usePaneHost } from '../ui/PaneHost.jsx'
 import useElapsedWhile from '../../hooks/useElapsedWhile.js'
 import { elapsedLabel } from '../ChatView/toolTasks.js'
@@ -273,6 +274,15 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             <div className="platform-updates__description">
               <p>{repairReason}</p>
               {(platform?.activation?.guidance || []).map(line => <p key={line}>{line}</p>)}
+              {/* The review closes on Apply, so the row is the only place left
+                  to read what the attempt reported behind the generic reason. */}
+              {update.error && update.error !== repairReason && (
+                <details className="platform-updates__failure">
+                  <summary>Failure details</summary>
+                  {/* Raw output can carry credentials; show it as the repair prompt sends it. */}
+                  <p>{redactDiagnosticText(update.error)}</p>
+                </details>
+              )}
             </div>
           )}
           {confirmRestart === 'primary' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}

@@ -191,12 +191,15 @@ def keeps_file_of(size: int) -> bool:
   return size <= MAX_VERSION_BYTES
 
 
-def keep_file(project_id: str, target: Path) -> str | None:
+_ANY_VERSION = object()
+
+
+def keep_file(project_id: str, target: Path, *, planned: str | None | object = _ANY_VERSION) -> str | None:
   """Keep the file's current content and return its revision; None when
   there is no regular file there. A file larger than any project version is
   not kept here (``keeps_file_of``; a write that replaces it keeps it whole
   first: ``keep_original``), but its revision is still returned so callers
-  record the truth."""
+  record the truth; nor, with ``planned``, is any version but that one."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
@@ -218,7 +221,8 @@ def keep_file(project_id: str, target: Path) -> str | None:
         content += extra
   except OSError:
     return None
-  return keep(project_id, content)
+  revision = revision_of(content)
+  return keep(project_id, content) if planned is _ANY_VERSION or revision == planned else revision
 
 
 def _stored_size_limit(size: int) -> int:
@@ -492,6 +496,16 @@ def _originals(project_id: str) -> Path:
   return _project_dir(project_id) / ORIGINALS_DIRNAME
 
 
+def original_folders_bytes(project_id: str, count: int) -> int:
+  """What the folders of ``count`` large originals put on the volume: each
+  is kept in one of its own (``keep_original``)."""
+  if not count:
+    return 0
+  # An original's folder and any above it that the first one makes.
+  above = storage_io.missing_parent_folders(_originals(project_id) / "original")
+  return (count + len(above)) * storage_io.BLOCK_BYTES
+
+
 def _room_to_copy(size: int) -> bool:
   """Whether copying ``size`` bytes leaves the data volume above the line
   below which it counts as low on space (the line agent copies respect)."""
@@ -617,10 +631,15 @@ def _change_key(txn_id: str, path: str) -> str:
   return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
 
 
-def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_copy: bool = True) -> Kept | None:
+def keep_original(
+  project_id: str, target: Path, *, planned: str | None, txn_id: str, path: str, may_copy: bool = True,
+) -> Kept | None:
   """Keep the file a write is about to replace or remove, whatever its
   size; None when there is no regular file there. ``txn_id`` and ``path``
-  are what the write's change row records.
+  are what the write's change row records. ``planned`` is the revision the
+  write was planned on: a file that holds another one now is not kept, and
+  its revision says so (the write is not made, and room was set aside only
+  for the planned one).
 
   A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
   A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
@@ -635,7 +654,7 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
   except OSError:
     return None
   if size <= MAX_VERSION_BYTES:
-    revision = keep_file(project_id, target)
+    revision = keep_file(project_id, target, planned=planned)
     return Kept(revision) if revision is not None else None
   originals = _originals(project_id)
   with _project_lock(project_id, exclusive=False):
@@ -649,6 +668,9 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
       if revision is None:  # something other than a file was swapped in
         shutil.rmtree(staging)
         return None
+      if revision != planned:
+        shutil.rmtree(staging)
+        return Kept(revision)
       kept = originals / f"{revision}.{_change_key(txn_id, path)}.{os.urandom(8).hex()}"
       os.rename(staging, kept)
     except BaseException:
@@ -656,6 +678,17 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_
       raise
     _fsync_dir(originals)
   return Kept(revision, kept / ORIGINAL_NAME)
+
+
+def originals_held(project_id: str) -> dict[str, int]:
+  """Every large original the store holds for a project now, by the name of
+  its folder, with what it takes on the volume (a link too: once the live
+  file is replaced, the store is all that holds those bytes)."""
+  held: dict[str, int] = {}
+  for original in _originals(project_id).glob(f"[!.]*/{ORIGINAL_NAME}"):
+    with contextlib.suppress(OSError):
+      held[original.parent.name] = storage_io.on_volume(original.stat().st_size)
+  return held
 
 
 def original_for(project_id: str, *, txn_id: str | None, path: str | None, revision: str | None) -> Path | None:
