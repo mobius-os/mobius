@@ -1012,6 +1012,11 @@ _INDEX_LOCK_GRACE_SECONDS = 5.0
 _INDEX_LOCK_POLL_SECONDS = 0.1
 
 
+def _index_lock_path(repo: Path) -> Path:
+  """Where Git holds the live index's lock, whether or not it is held."""
+  return repo / _git("rev-parse", "--git-path", "index.lock", repo=repo).stdout.strip()
+
+
 def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
   """Refuse now, without waiting, a swap that could not run on the live checkout.
 
@@ -1025,7 +1030,7 @@ def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
   gives it time to finish, wherever sleeping is allowed.
   """
   require_update_branch(repo)
-  if _index_files(repo)[1].exists():
+  if _index_lock_path(repo).exists():
     raise PlatformUpdateError("platform_source_locked")
 
 
@@ -1046,7 +1051,7 @@ def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
   looks, one poll apart, before the branch can be trusted.
   """
   try:
-    lock = _index_files(repo)[1]
+    lock = _index_lock_path(repo)
   except subprocess.CalledProcessError:
     return  # Git can't read this checkout; the caller's check refuses it.
   if not lock.exists():
