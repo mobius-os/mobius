@@ -486,6 +486,20 @@ def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins
     normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
 
 
+def test_new_setup_needs_review_and_other_apps_keep_their_digest():
+  def contract(**setup):
+    return contract_and_digest(_manifest(**({"setup": setup} if setup else {})))
+  plain, plain_digest = contract()
+  scripted, _digest = contract(steps=["restore.sh"])
+  both, _digest = contract(steps=["restore.sh"], apt=["ffmpeg"])
+  assert "setup" not in plain
+  assert contract(steps=[], apt=[]) == (plain, plain_digest)
+  assert diff_contracts(plain, scripted)["widens"] is True
+  assert diff_contracts(scripted, both)["widens"] is True
+  assert diff_contracts(both, scripted)["widens"] is False
+  assert diff_contracts(scripted, plain)["widens"] is False
+
+
 def test_a_new_call_server_asks_again_and_dropping_one_does_not():
   def contract(*origins):
     return contract_and_digest(_manifest(capabilities=_media_call(origins=list(origins))))
@@ -1019,7 +1033,7 @@ def test_matching_digest_is_persisted_with_explicit_system_identity(
   assert response.json()["capability_contract"] == contract
   # A Store app is dormant until accepted, so its first run waits for that.
   launch.assert_not_called()
-  with patch("app.routes.app_consent.launch_app_job") as first_run:
+  with patch("app.app_jobs.launch_app_job") as first_run:
     accept_app_consent(client, auth, app.id)
   first_run.assert_called_once_with(
     app.id, Path(app.source_dir) / "memory-job.sh", Path(app.source_dir),
