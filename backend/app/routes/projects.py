@@ -3897,6 +3897,7 @@ async def delete_project_file(
     if expected is None:
       raise HTTPException(400, "expected_revision must be a file revision.")
   async with fs_locks.source_dir_lock(str(root)):
+    await project_history.before_delete(str(project.id), path)
     if target.is_file() or expected is not None:
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)

@@ -7,6 +7,8 @@ same: Möbius records a version
 
 - before an agent's turn, of what people changed since the last one, so the
   agent's own version holds only the agent's work;
+- before someone deletes a file or folder, of what it holds then
+  (``before_delete``), so undoing the delete brings all of it back;
 - when the turn ends (``turn``), named by the agent (``name_turn``); and
 - once people's own edits have been quiet for ``QUIET_S`` (``people_changed``).
 
@@ -50,7 +52,7 @@ start after it (``seen_from``). ``shared.json`` beside the repository holds
 where each member's start, and who wrote what is not kept yet. Losing it only
 starts them later.
 
-``record`` and ``undo`` run under the project's source lock.
+``record``, ``before_delete`` and ``undo`` run under the project's source lock.
 """
 
 from __future__ import annotations
@@ -442,7 +444,7 @@ def _write_shared(project_id: str, shared: _Shared) -> None:
 
 def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | None = None,
            busy: frozenset[str] = frozenset(), fallback: Actor | None = None, only: set[str] | None = None,
-           undoes: str | None = None) -> list[str]:
+           under: str | None = None, undoes: str | None = None) -> list[str]:
   """Keep what is not kept yet of the project, a version for each person or
   agent, and return the new versions' ids.
 
@@ -450,15 +452,18 @@ def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | No
   project it is then the only one: others may be in the middle of theirs. In
   a private one only people's work is logged, and it is never half done.
   Without it, everyone's but those of ``busy`` (the actors whose agents are at
-  work). ``only`` limits it to some files, whoever wrote them. A file nobody
-  logged is by ``fallback``, or the owner. When someone joined since the last
-  version, everything is kept first: their versions start after it."""
+  work). ``only`` limits it to some files, whoever wrote them, and ``under`` to
+  one file or what a folder holds. A file nobody logged is by ``fallback``, or
+  the owner. When someone joined since the last version, everything is kept
+  first: their versions start after it."""
   staged = _stage(project.id, project.root)
   if staged is None and _tip(repository(project.id)):
     return []
   shared = _read_shared(project.id)
   repo, parent, tree = (staged.repo, staged.parent, staged.tree) if staged else (repository(project.id), None, None)
   changed = _changed(repo, parent, tree) if parent else {}
+  if under is not None:
+    only = {path for path in changed if path == under or path.startswith(f"{under}/")}
   aside = staged.seen.aside & changed.keys() if staged else frozenset()
   writers, shared.cursor = _writers(project, shared, staged, changed, fallback or project.owner)
   if aside and ".gitignore" in writers:
@@ -1077,6 +1082,25 @@ async def _record(project: Recorded, *, turn_of: Actor | None = None, title: str
         made = []
     if made or was_paused != (project.id in _unsaved):
       announce(project.id)
+  except Exception:
+    log.exception("could not record a version of project %s", project.id)
+
+
+async def before_delete(project_id: str, path: str) -> None:
+  """Keep what the file or folder at ``path`` holds now, whoever wrote it and
+  however recently. The caller holds the project's source lock and deletes it
+  next. Never stops the delete: without room, that keeps its own copy or is
+  refused."""
+  if (project := await _found(recorded_project, project_id)) is None:
+    return
+  # In a private project nothing logged what the agent at work wrote (``undo``).
+  working = next(iter(_working.get(project.id, {}).values()), None)
+  fallback = working.actor if working and not project.shared else None
+  try:
+    if await settled.run_settled(record, project, under=path, fallback=fallback):
+      announce(project.id)
+  except NoRoom:
+    log.warning("not enough free space to record project %s", project.id)
   except Exception:
     log.exception("could not record a version of project %s", project.id)
 

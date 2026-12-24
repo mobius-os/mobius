@@ -908,6 +908,63 @@ def test_a_file_moved_in_a_shared_project_keeps_who_wrote_it(client, auth, db, p
   assert len(listed) == 2
 
 
+def _delete(client, who, pid, path):
+  gone = client.delete(f"/api/projects/{pid}/file?path={path}", headers=_bearer(who))
+  assert gone.status_code == 200, gone.text
+
+
+def test_undoing_a_delete_brings_back_what_was_written_just_before_it(client, auth, db, project):
+  pid, root = project
+  (root / "docs").mkdir()
+  (root / "docs" / "menu.txt").write_text("old\n")
+  (root / "index.html").write_text("old\n")
+  mia = _join(client, auth, pid)
+  _quiet(pid)
+  _save(client, mia, pid, "index.html", "old\nMia's new line\n")
+  _save(client, mia, pid, "docs/menu.txt", "old\nsoup\n")
+  _save(client, mia, pid, "docs/new.txt", "never in a version\n")
+  _save(client, mia, pid, "elsewhere.txt", "still being written\n")
+  # Both before the quiet minute that makes Mia's work a version.
+  _delete(client, auth, pid, "index.html")
+  _delete(client, auth, pid, "docs")
+  before_docs, before_index = _listed(client, auth, pid)[:2]
+  assert (_by(before_index), sorted(_files(before_index))) == (["Mia"], ["index.html"])
+  assert (_by(before_docs), sorted(_files(before_docs))) == (["Mia"], ["docs/menu.txt", "docs/new.txt"])
+  _quiet(pid)
+  deleted, = [version for version in _listed(client, auth, pid) if "deleted" in _files(version).values()]
+  assert _undo(client, auth, pid, deleted["id"]).status_code == 200
+  assert (root / "index.html").read_text() == "old\nMia's new line\n"
+  assert (root / "docs" / "menu.txt").read_text() == "old\nsoup\n"
+  assert (root / "docs" / "new.txt").read_text() == "never in a version\n"
+
+
+def test_deleting_what_the_agent_at_work_just_wrote_keeps_it_as_the_agents(client, auth, db, project):
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  _record(pid, root)
+  _during_a_turn(
+    _chat(db, pid), "Added a menu",
+    lambda: (root / "menu.html").write_text("soup\n"),
+    lambda: _delete(client, auth, pid, "menu.html"),
+  )
+  listed = _listed(client, auth, pid)
+  deleted, written = listed[:2]
+  assert (_by(written), _files(written)) == (["you's agent"], {"menu.html": "added"})
+  assert _files(deleted) == {"menu.html": "deleted"}
+  assert _undo(client, auth, pid, deleted["id"]).status_code == 200
+  assert (root / "menu.html").read_text() == "soup\n"
+
+
+def test_a_delete_goes_through_when_its_version_cannot_be_made(client, auth, project, monkeypatch):
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  def broken(*_args, **_options):
+    raise OSError("the history cannot be written")
+  monkeypatch.setattr(project_history, "record", broken)
+  _delete(client, auth, pid, "a.txt")
+  assert not (root / "a.txt").exists()
+
+
 # -- files undo cannot simply put back ------------------------------------------------------
 
 def test_a_member_removed_while_their_undo_waits_changes_nothing(client, auth, db, project):
