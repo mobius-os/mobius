@@ -16812,6 +16812,31 @@ def test_single_claim_rechecks_the_confirmed_proposal_before_writing(
   assert _record_bytes(app_id, [record_id]) == before
 
 
+def test_direct_submit_of_a_pr_update_names_the_update_existing_route(
+  client, owner_token,
+):
+  """A refresh of an open PR is refused with the route that publishes it."""
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  record_id = "submit-pr-update-hint"
+  _prepared_standalone_pr(app_id, record_id)
+  _rewrite_record(
+    app_id, record_id,
+    lambda record: record["plan"].update({"action": "pr_update"}),
+  )
+  from app.database import SessionLocal
+  db = SessionLocal()
+  try:
+    with pytest.raises(HTTPException) as raised:
+      github_contributions._claim_record(
+        app_id=app_id, record_id=record_id, db=db,
+        expected_nonce=db.get(models.App, app_id).token_nonce, confirmed={},
+      )
+  finally:
+    db.close()
+  assert raised.value.status_code == 400
+  assert "/update-existing" in raised.value.detail
+
+
 @pytest.mark.parametrize("failure", ["read", "diff", "ancestry"])
 def test_review_status_unavailable_is_not_evidence_of_source_drift(
   client, owner_token, monkeypatch, failure,
