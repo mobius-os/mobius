@@ -178,6 +178,33 @@ def test_a_project_key_reaches_only_its_allow_list(key, method, path, allowed):
   assert key.may_call(method, path) is allowed
 
 
+def test_an_agent_in_a_shared_project_finishes_its_own_chats_goal(client, auth, db):
+  from tests.goal_fixtures import persist_goal_fixture
+
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  key, chat, run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web")
+  _other_key, other, other_run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web")
+  for row in (run, other_run):
+    row.goal_id, row.goal_objective = f"goal-{row.id}", "Build the site"
+    persist_goal_fixture(db, row)
+  db.commit()
+  bearer = {"Authorization": f"Bearer {key}"}
+  # Another agent's Goal in the same project is not its to settle.
+  refused = client.post(f"/api/chats/{other.id}/goal/update", headers=bearer, json={"complete": True})
+  assert refused.status_code == 403
+  named = client.post(
+    f"/api/chats/{chat.id}/goal/update", headers=bearer,
+    json={"complete": True, "goal_id": other_run.goal_id},
+  )
+  assert named.status_code == 404
+  done = client.post(f"/api/chats/{chat.id}/goal/update", headers=bearer, json={"complete": True})
+  assert done.status_code == 200, done.text
+  db.expire_all()
+  assert db.get(models.ChatGoal, run.goal_id).status == "completed"
+  assert db.get(models.ChatGoal, other_run.goal_id).status == "open"
+
+
 def test_only_a_bearer_naming_its_project_is_a_room_key():
   plain = {"sub": "owner", "agent_chat": "c", "agent_run": "r", "agent_role": "read"}
   assert AgentKey.from_claims(plain) is None
@@ -196,6 +223,7 @@ def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp
   prompt = project_agent_access.system_prompt(
     role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
   )
+  assert "finish it with update_goal" in prompt
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
   assert "<project_context>" in prompt and "owner_input" in prompt
@@ -335,6 +363,11 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     (_pkey("edit"), "DELETE", "/api/projects/p1/work-claim", True),
     (_pkey("edit"), "PUT", "/api/projects/p2/work-claim", False),
     (_pkey("read"), "PUT", "/api/projects/p1/work-claim", False),
+    # Its own chat's Goal, whatever it does to the files; never another's.
+    (_pkey("edit"), "POST", "/api/chats/c/goal/update", True),
+    (_pkey("read"), "POST", "/api/chats/c/goal/update", True),
+    (_pkey("edit"), "POST", "/api/chats/other/goal/update", False),
+    (_pkey("edit"), "POST", "/api/chats/c/goal/promote", False),
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
@@ -507,9 +540,12 @@ def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
   assert room.door is None
   assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
   # ...the peer tools, so it knows every agent on the project and leaves
-  # them notes, and asking before the agent's copy removes many files.
-  from app.platform_tools import PEER_TOOL_NAMES
-  assert room.control_tools == (*plain.control_tools, *PEER_TOOL_NAMES, *DELETION_TOOL_NAMES)
+  # them notes, finishing its chat's Goal, and asking before the agent's copy
+  # removes many files.
+  from app.platform_tools import PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME
+  assert room.control_tools == (
+    *plain.control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME, *DELETION_TOOL_NAMES,
+  )
   env, plain_env = room.env("k"), plain.env("k")
   assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)
   plain_env.pop("MOBIUS_AGENT_TOOLS")
