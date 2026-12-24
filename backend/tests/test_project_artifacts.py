@@ -1612,6 +1612,12 @@ def test_a_shared_projects_agent_is_told_why_a_build_failed(client, auth, db, mo
   [failed] = context()["failed_builds"]["artifacts"]
   assert (failed["artifact"], failed["source"]) == ("Cafe", "index.html")
   assert failed["log_end"].endswith("!") and len(failed["log_end"]) <= 2000
+  assert failed["interrupted"] is False
+
+  # A server stop leaves the build stored as running, with no task behind it.
+  project_builders._write_status(project["id"], "cafe", status="building", duration_ms=None)
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert failed["interrupted"] is True
 
   async def works(*, source, output_dir, **_kwargs):
     (output_dir / source).write_text("ok")
