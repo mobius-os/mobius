@@ -153,3 +153,20 @@ test('an image used as a link label is part of the link, so one click opens one 
   fire(document.body.querySelector('[data-viewer]'), 'onClick', {})
   assert.deepEqual(viewers(), [], 'one dismissal closes it')
 })
+
+test('an image used as a workspace file link label opens the file, never a viewer', () => {
+  const linkedFile = {
+    type: 'link', href: '/shell/?file=%2Fdata%2Freport.pdf', text: 'report',
+    tokens: [{ type: 'image', href: 'https://example.com/cover.png', text: 'Cover' }],
+  }
+  const opened = []
+  const view = mount(h('p', null, h(InlineContent, {
+    tokens: [linkedFile], onInternalNav: url => opened.push(url.searchParams.get('file')),
+  })))
+  const link = view.container.querySelector('a')
+  assert.equal(link.querySelectorAll('button').length, 0, 'no second control inside the link')
+  assert.equal(link.querySelectorAll('.md-image-frame').length, 1, 'the image still shows')
+  fire(link, 'onClick', leftClick)
+  assert.deepEqual(opened, ['/data/report.pdf'])
+  assert.deepEqual(viewers(), [])
+})

@@ -185,6 +185,12 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
     ),
     (
       "POST",
+      "/api/community/official-apps",
+      {"repository": "mobius-os/app-notes"},
+      idempotency,
+    ),
+    (
+      "POST",
       "/api/community/editorial/assets",
       {"mime_type": "image/png", "data_base64": "AAAA"},
       idempotency,

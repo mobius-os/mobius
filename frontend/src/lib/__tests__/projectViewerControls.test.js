@@ -32,6 +32,13 @@ test('a built PDF’s zoom and Download are in its bar and in the ••• menu
   assert.deepEqual(sizes, [{ fit: 'page', zoom: 3 }, { fit: 'page', zoom: 0.5 }, { fit: 'width', zoom: 1 }])
 })
 
+test('an empty PDF file fails visibly instead of loading forever', () => {
+  const render = data => renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper', data }))
+  const empty = render(new Uint8Array())
+  assert.match(empty, /role="alert"[\s\S]*Couldn’t render this PDF[\s\S]*The PDF file is empty\./)
+  assert.doesNotMatch(render(null), /role="alert"/, 'absent data is still loading, not a failure')
+})
+
 test('built viewer exposes project navigation and respects read-only rebuild permission', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.artifacts('p'), [{

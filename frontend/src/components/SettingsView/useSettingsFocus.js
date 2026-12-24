@@ -33,6 +33,10 @@ export function useSettingsFocus({
   // { request, page, anchor } for the request being navigated.
   const taken = useRef(null)
   const handled = useRef(null)
+  // Outlives the effect below: arriving re-renders Settings and re-runs that
+  // effect, whose cleanup must not cancel the end of the highlight.
+  const clearTimer = useRef(null)
+  useEffect(() => () => clearTimeout(clearTimer.current), [])
   const section = focusTarget?.section
   // `models` needs the provider list to pick its page. When it cannot be read
   // (nothing cached and the read failed) the request lands on AI providers,
@@ -50,7 +54,6 @@ export function useSettingsFocus({
     if (target?.request !== focusTarget || !target.anchor || detailPage !== target.page) return undefined
     if (handled.current === focusTarget) return undefined
     const { anchor } = target
-    let clearTimer = null
     const raf = requestAnimationFrame(() => {
       const node = setupFocusRefs.current[anchor]
       if (!node) return
@@ -59,13 +62,9 @@ export function useSettingsFocus({
       node.scrollIntoView({ behavior: 'smooth', block: 'start' })
       node.focus({ preventScroll: true })
       setAttentionSection(anchor)
-      clearTimer = setTimeout(() => {
-        setAttentionSection(current => current === anchor ? '' : current)
-      }, 1800)
+      clearTimeout(clearTimer.current)
+      clearTimer.current = setTimeout(() => setAttentionSection(''), 1800)
     })
-    return () => {
-      cancelAnimationFrame(raf)
-      if (clearTimer) clearTimeout(clearTimer)
-    }
+    return () => cancelAnimationFrame(raf)
   }, [focusTarget, waiting, providerReady, detailPage, setupFocusRefs, setAttentionSection, onArrive])
 }
