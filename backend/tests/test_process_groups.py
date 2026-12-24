@@ -82,6 +82,43 @@ def test_a_command_started_by_any_agent_thread_stays_on_the_background_processor
     agent.wait()
 
 
+@pytest.mark.skipif(
+  not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 3,
+  reason="needs three processors whose use Linux can limit",
+)
+@pytest.mark.parametrize("quota,own,held", [
+  pytest.param(3.0, [1, 2], [1], id="keeps-to-the-processors-both-allow"),
+  pytest.param(2.0, [2], [0], id="takes-the-shared-set-when-none-is-in-both"),
+])
+def test_a_guest_room_already_at_lowest_priority_is_still_held_to_the_shared_set(
+  cpu_quota, monkeypatch, quota, own, held,
+):
+  """A member's room arrives at nice 19 with a limit of its own. The server may
+  not raise that priority, and the refusal must not skip the processor limit."""
+  cpus = sorted(os.sched_getaffinity(0))
+  monkeypatch.setattr(process_groups.random, "sample", lambda pool, count: pool[:count])
+  cpu_quota(quota)
+  room = subprocess.Popen(
+    [sys.executable, "-c", (
+      "import os, sys\n"
+      "os.nice(19)\n"
+      f"os.sched_setaffinity(0, {[cpus[i] for i in own]})\n"
+      "print('ready', flush=True)\n"
+      "sys.stdin.readline()\n"
+    )],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+  )
+  try:
+    assert room.stdout.readline() == "ready\n"
+    process_groups.lower_process_group_priority(
+      room.pid, logger=logging.getLogger(__name__), label="test",
+    )
+    assert os.sched_getaffinity(room.pid) == {cpus[i] for i in held}
+  finally:
+    room.kill()
+    room.wait()
+
+
 def test_isolated_process_group_id_refuses_shared_group(monkeypatch):
   monkeypatch.setattr(process_groups.os, "getpgid", lambda _pid: 4000)
   monkeypatch.setattr(process_groups.os, "getpgrp", lambda: 4000)

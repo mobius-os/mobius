@@ -91,6 +91,10 @@ def lower_process_group_priority(
   """
   if not isinstance(pgid, int) or isolated_process_group_id(pgid) != pgid:
     return False
+  members = _process_group_members(pgid)
+  # Before the priority: a member's room already runs at nice 19, which this
+  # server may not raise, and that refusal ends the call.
+  _hold_to_agent_cpus(members, logger=logger, label=label)
   try:
     os.setpriority(
       os.PRIO_PGRP,
@@ -105,8 +109,6 @@ def lower_process_group_priority(
       exc,
     )
     return False
-  members = _process_group_members(pgid)
-  _hold_to_agent_cpus(members, logger=logger, label=label)
   for pid in members:
     try:
       with open(f"/proc/{pid}/oom_score_adj", "w") as handle:
@@ -130,6 +132,8 @@ def _hold_to_agent_cpus(
 
   The kernel keeps this per thread, and a child inherits it from the thread
   that started it, so setting only the main thread would miss some commands.
+  A thread with a narrower limit of its own (a member's room) keeps to the
+  processors both allow, or takes the shared set when none is in both.
   """
   cpus = agent_cpus()
   if cpus is None:
@@ -141,7 +145,7 @@ def _hold_to_agent_cpus(
       continue  # exited since the group was listed
     for thread in threads:
       try:
-        os.sched_setaffinity(thread, cpus)
+        os.sched_setaffinity(thread, (os.sched_getaffinity(thread) & cpus) or cpus)
       except ProcessLookupError:
         continue
       except OSError as exc:
