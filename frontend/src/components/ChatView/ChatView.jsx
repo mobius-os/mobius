@@ -118,10 +118,12 @@ import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
+import useChatPanels from './hooks/useChatPanels.js'
 import useSideQuestion from './hooks/useSideQuestion.js'
 import useChatCommands from './hooks/useChatCommands.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
+import ChatPanels from './ChatPanels.jsx'
 import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
@@ -315,14 +317,6 @@ import {
 import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
 import './ChatView.css'
 
-// Inspectors and side panels that open only on request stay off the startup
-// path and load on first open, each inside its own LazySurface.
-const AgentContextInspector = lazy(() => import('./AgentContextInspector.jsx'))
-const ContextPanel = lazy(() => import('./ContextPanel.jsx'))
-const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
-const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
-const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
-const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
 // Cards above the chat box that only a `/btw` question or a large upload opens.
 const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
 const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
@@ -948,12 +942,8 @@ export default function ChatView({
   // observer hook (useOffscreenNudge, below); their booleans are computed near
   // hasPendingQuestion / hasPendingResume, alongside the callback refs the
   // cards themselves use to publish the node being observed.
-  const [showInspector, setShowInspector] = useState(false)
-  const [showContextPanel, setShowContextPanel] = useState(false)
-  const [showSummary, setShowSummary] = useState(false)
-  const [showChanges, setShowChanges] = useState(false)
-  const [showUsage, setShowUsage] = useState(false)
-  const [showNetwork, setShowNetwork] = useState(false)
+  const panels = useChatPanels()
+  const { show: showPanel } = panels
   // What this chat may do here. Outside an embed: everything its owner may.
   // An embedded session reads its own usage only with `chat:usage`, and
   // condenses (or changes provider) only with `chat:lifecycle`. Its summary,
@@ -5110,7 +5100,7 @@ export default function ChatView({
   const { dispatchMobiusChatCommand } = useChatCommands({
     chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
     setSendFailure, setComposerInput, inputValueRef,
-    openContextPanel: () => setShowContextPanel(true),
+    openContextPanel: () => showPanel('context'),
   })
 
   const branchFromReply = useCallback(
@@ -5951,8 +5941,8 @@ export default function ChatView({
 
   const handleOpenChanges = useCallback((returnFocus = null) => {
     changesReturnFocusRef.current = returnFocus || document.activeElement
-    setShowChanges(true)
-  }, [])
+    showPanel('changes')
+  }, [showPanel])
 
   useEffect(() => {
     if (embedded || hidden) return undefined
@@ -7313,62 +7303,18 @@ export default function ChatView({
       >
         {buildPhaseStatus}
       </div>
-      {!embedded && showInspector && (
-        <LazySurface key={chatId} label="agent-context-inspector" onDismiss={() => setShowInspector(false)}>
-          <AgentContextInspector
-            chatId={chatId}
-            onClose={() => setShowInspector(false)}
-          />
-        </LazySurface>
-      )}
-      {showContextPanel && (
-        <LazySurface key={chatId} label="context-panel" onDismiss={() => setShowContextPanel(false)}>
-          <ContextPanel
-            chatId={chatId}
-            started={!neverStarted}
-            provider={chatInfo?.provider}
-            providerSessionId={chatInfo?.session_id}
-            model={selectedChatModel(chatInfo)}
-            liveContext={liveContext}
-            onClose={() => setShowContextPanel(false)}
-            onCompact={() => {
-              setShowContextPanel(false)
-              void runCompactCommand('', null)
-            }}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showSummary && (
-        <LazySurface key={chatId} label="chat-summary-viewer" onDismiss={() => setShowSummary(false)}>
-          <ChatSummaryViewer
-            chatId={chatId}
-            onClose={() => setShowSummary(false)}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showChanges && (
-        <LazySurface key={chatId} label="chat-diff-viewer" onDismiss={() => setShowChanges(false)}>
-          <ChatDiffViewer
-            chatId={chatId}
-            initialEntries={chatDiffEntries}
-            onClose={() => setShowChanges(false)}
-            returnFocusRef={changesReturnFocusRef}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showNetwork && (
-        <LazySurface key={chatId} label="chat-network-inspector" onDismiss={() => setShowNetwork(false)}>
-          <ChatNetworkInspector chatId={chatId} onClose={() => setShowNetwork(false)} />
-        </LazySurface>
-      )}
-      {canReadUsage && showUsage && (
-        <LazySurface key={chatId} label="chat-usage-inspector" onDismiss={() => setShowUsage(false)}>
-          <ChatUsageInspector
-            chatId={chatId}
-            onClose={() => setShowUsage(false)}
-          />
-        </LazySurface>
-      )}
+      <ChatPanels
+        panels={panels}
+        chatId={chatId}
+        chatInfo={chatInfo}
+        embedded={embedded}
+        canReadUsage={canReadUsage}
+        started={!neverStarted}
+        liveContext={liveContext}
+        onCompact={() => { void runCompactCommand('', null) }}
+        diffEntries={chatDiffEntries}
+        changesReturnFocusRef={changesReturnFocusRef}
+      />
       {showEmpty && (
         <div className="chat__empty-wrap">
           {embedded && !embedGreeting ? (
@@ -7924,10 +7870,10 @@ export default function ChatView({
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
                 modelSelectionRequest={modelSelectionRequest}
-                onOpenInspector={embedded ? undefined : () => setShowInspector(true)}
-                onOpenSummary={embedded ? undefined : () => setShowSummary(true)}
-                onOpenUsage={canReadUsage ? () => setShowUsage(true) : undefined}
-                onOpenNetwork={() => setShowNetwork(true)}
+                onOpenInspector={embedded ? undefined : () => showPanel('inspector')}
+                onOpenSummary={embedded ? undefined : () => showPanel('summary')}
+                onOpenUsage={canReadUsage ? () => showPanel('usage') : undefined}
+                onOpenNetwork={() => showPanel('network')}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}
                 artifactsAppId={artifactsAppId}
