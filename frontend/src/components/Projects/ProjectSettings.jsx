@@ -35,7 +35,7 @@ const PAGES = {
   memory: { Icon: BookOpen, title: 'Memory', copy: 'Shared notes agents add to.' },
   skills: { Icon: Sparkles, title: 'Skills', copy: 'An agent uses one when its description fits the task.' },
   people: { Icon: Users, title: 'People', copy: COLLABORATOR_INTRO },
-  'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is committed or pushed on its own.' },
+  'version-control': { Icon: GitBranch, title: 'History and GitHub', copy: 'Nothing is sent to GitHub on its own.' },
 }
 const KNOWLEDGE_PAGES = ['instructions', 'memory', 'skills']
 
@@ -288,7 +288,7 @@ export default function ProjectSettings({
             </Group>
             {pages.includes('people') && <Group title={member ? 'People' : 'Sharing'}>
               {row('people', 'Who works on this project')}
-              {pages.includes('version-control') && row('version-control', 'Versions, and sending work to GitHub')}
+              {pages.includes('version-control') && row('version-control', 'Sending work to GitHub')}
             </Group>}
             {!member && onDelete && <Group title="Danger zone">
               {/* The shell closes the project once it is gone, and throws the

@@ -24,8 +24,8 @@ function render(props = {}) {
 }
 
 // Each row's line, as text: a phone hides its type and "edited" by style alone.
-const summaries = markup => [...markup.matchAll(/<small>(.*?)<\/small>/g)].map(match => match[1].replace(/<[^>]+>/g, '')).join('\n')
-const names = markup => [...markup.matchAll(/projects-collection__title"><strong>([^<]+)</g)].map(match => match[1])
+const summaries = markup => [...markup.matchAll(/<small class="settings-item__sub">(.*?)<\/small>/g)].map(match => match[1].replace(/<[^>]+>/g, '')).join('\n')
+const names = markup => [...markup.matchAll(/projects-collection__title"><strong class="settings-item__title">([^<]+)</g)].map(match => match[1])
 
 test('pinned projects lead under Pinned and the rest follow by recent activity under Recent', () => {
   const markup = render()
@@ -76,9 +76,9 @@ test('a project shows Needs you when one of its chats waits for the owner, else 
   const markup = render({
     liveStates: new Map([['b', 'needs'], ['a', 'working']]),
   })
-  assert.match(markup, /Bravo<\/strong><\/span><small class="projects-collection__live projects-collection__live--needs">[^]*?Needs you</)
-  assert.match(markup, /alpha<\/strong><\/span><small class="projects-collection__live projects-collection__live--working">[^]*?Working</)
-  assert.doesNotMatch(markup, /Charlie<\/strong><\/span><small class="projects-collection__live/)
+  assert.match(markup, /Bravo<\/strong><\/span><small class="settings-item__sub projects-collection__live projects-collection__live--needs">[^]*?Needs you</)
+  assert.match(markup, /alpha<\/strong><\/span><small class="settings-item__sub projects-collection__live projects-collection__live--working">[^]*?Working</)
+  assert.doesNotMatch(markup, /Charlie<\/strong><\/span><small class="settings-item__sub projects-collection__live/)
 })
 
 test('the sort control appears only when there is more than one project to order', () => {

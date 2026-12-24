@@ -264,8 +264,9 @@ MANAGED_UPSTREAM_TIMEOUT = 30.0
 # 12 = managed credits key for one-tap credits pairing;
 # 13 = vault email reset share upload and removal;
 # 14 = whether the owner's apps may take payments;
-# 15 = community listing category.
-BROKER_ROUTE_EPOCH = 15
+# 15 = community listing category;
+# 16 = the Store reviewer's two routes.
+BROKER_ROUTE_EPOCH = 16
 
 # Declarative public forwarding policy. Callers never supply a target URL,
 # audience, or arbitrary upstream path. Contribution and community routes are
@@ -330,6 +331,11 @@ _COMMUNITY_ROUTES = (
     "POST",
     re.compile(r"/v1/community/apps/[A-Za-z0-9_:-]{8,200}/withdraw"),
     "community:publish",
+  ),
+  (
+    "POST",
+    re.compile(r"/v1/community/submissions/(?:next|rev_[0-9a-f]{64}/decision)"),
+    "community:moderate",
   ),
   (
     "POST",

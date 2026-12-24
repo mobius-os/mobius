@@ -1,12 +1,12 @@
 /* Copy-sharing controls inherit Projects typography, surfaces and compact action rhythm. */
 .project-copy { min-width:0; color:var(--text); font:inherit; font-size:14px; line-height:1.55; }
 .project-copy p { margin:8px 0 12px; overflow-wrap:anywhere; }
-.project-copy h2 { margin:0 0 8px; font-size:18px; line-height:1.3; }
-.project-copy h3 { margin:0 0 6px; font-size:15px; }
+.project-copy h2 { margin:0 0 8px; font-size:18px; font-weight:600; line-height:1.3; }
+.project-copy h3 { margin:0 0 6px; font-size:15px; font-weight:600; }
 .project-copy > section { padding:20px 0; }
 .project-copy > section + section { border-top:1px solid var(--border-light); }
-.project-copy small { display:block; margin-top:5px; color:var(--muted); font-size:11px; }
-.project-copy button { min-height:40px; display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:8px 12px; border:1px solid var(--border-light); border-radius:9px; background:var(--surface); color:var(--text); font:inherit; font-weight:650; cursor:pointer; }
+.project-copy small { display:block; margin-top:5px; color:var(--muted); font-size:13px; }
+.project-copy button { min-height:40px; display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:8px 12px; border:1px solid var(--border-light); border-radius:9px; background:var(--surface); color:var(--text); font:inherit; font-weight:600; cursor:pointer; }
 .project-copy button:hover:not(:disabled) { background:var(--surface-2); border-color:color-mix(in srgb, var(--text) 22%, var(--border)); }
 .project-copy button:disabled { opacity:.5; cursor:default; }
 .project-copy button.project-copy__primary { background: var(--btn-fill, var(--surface-2)); color: var(--text); border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font-weight: 600; }
@@ -29,7 +29,7 @@
 .project-copy__result p { margin:0; }
 .project-copy__result button { justify-self:start; }
 .project-copy__share { padding:12px 0; border-top:1px solid var(--border-light); }
-.project-copy__share strong { font-size:12px; }
+.project-copy__share strong { font-size:14px; font-weight:500; }
 .project-copy__share button { margin:8px 6px 0 0; }
 .project-copy-page { min-height:100dvh; overflow:auto; box-sizing:border-box; padding:clamp(24px,7vw,88px) 20px; background:var(--bg); color:var(--text); }
 .project-copy-page > article { max-width:560px; margin:0 auto; font-size:14px; }

@@ -6,6 +6,8 @@ import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { isSharedWithYou, leaveReceivedProject, receivedInvitesQuery, removeReceivedInvite } from '../../lib/receivedProjectInvites.js'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import Button from '../ui/Button.jsx'
+import '../SettingsView/SettingsPage.css'
 import './ProjectInvitations.css'
 
 // Members are one kind (routes/projects MEMBER_ROLE, sent as maintainer); a
@@ -85,21 +87,21 @@ export default function ProjectInvitations({ onOpenRemote }) {
   return (
     <div className="project-invitations projects-collection">
       {pending.length > 0 && <section aria-labelledby="project-invitations-heading">
-        <h2 id="project-invitations-heading">Invitations {waiting > 0 && <span>{waiting}</span>}</h2>
+        <h2 className="projects-directory__label" id="project-invitations-heading">Invitations {waiting > 0 && <span>{waiting}</span>}</h2>
         <div className="project-invitations__list">
           {pending.map(row => (
             <div className="project-invitations__invite" key={row.id}>
               <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
               <span className="projects-collection__copy">
-                <strong>{row.project_name}</strong>
-                <small>{row.expired ? `@${row.from_handle}’s invitation expired` : `@${row.from_handle} invited you · ${roleLabel(row.role)}`}</small>
+                <strong className="settings-item__title">{row.project_name}</strong>
+                <small className="settings-item__sub">{row.expired ? `@${row.from_handle}’s invitation expired` : `@${row.from_handle} invited you · ${roleLabel(row.role)}`}</small>
               </span>
               <span className="project-invitations__actions">
                 {row.expired
-                  ? <button type="button" disabled={!!busy} onClick={() => void remove(row)}>Remove</button>
+                  ? <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void remove(row)}>Remove</Button>
                   : <>
-                    <button type="button" className="project-invitations__accept" disabled={!!busy} onClick={() => void accept(row)}>{busy === `accept:${row.id}` ? 'Joining…' : 'Accept'}</button>
-                    <button type="button" disabled={!!busy} onClick={() => void decline(row)}>Decline</button>
+                    <Button size="sm" disabled={!!busy} onClick={() => void accept(row)}>{busy === `accept:${row.id}` ? 'Joining…' : 'Accept'}</Button>
+                    <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void decline(row)}>Decline</Button>
                   </>}
               </span>
             </div>
@@ -108,15 +110,15 @@ export default function ProjectInvitations({ onOpenRemote }) {
       </section>}
 
       {shared.length > 0 && <section aria-labelledby="project-shared-heading">
-        <h2 id="project-shared-heading">Shared with you</h2>
+        <h2 className="projects-directory__label" id="project-shared-heading">Shared with you</h2>
         <div className="projects-collection--list">
           {shared.map(row => (
             <div className="projects-collection__row" key={row.id}>
               <button type="button" className="projects-collection__main" disabled={!!busy || row.access_expired} onClick={() => void open(row)}>
                 <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
                 <span className="projects-collection__copy">
-                  <strong>{row.project_name}</strong>
-                  <small>{row.access_expired ? `@${row.from_handle}’s project · access ended` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
+                  <strong className="settings-item__title">{row.project_name}</strong>
+                  <small className="settings-item__sub">{row.access_expired ? `@${row.from_handle}’s project · access ended` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
                 </span>
                 {!row.access_expired && !row.remote_project && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
               </button>
