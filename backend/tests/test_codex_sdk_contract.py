@@ -17,12 +17,11 @@ instance — a loud failure. What it does NOT catch:
      The runner's attribute access would then raise AttributeError at
      startup, but only on the first chat that uses Codex.
 
-  3. The JSON-RPC method string (`item/tool/requestUserInput`) being
-     renamed by the SDK. Same silent-wedge failure mode.
-
-These tests catch (1), (2), (3) at build time so a Codex SDK bump
+These tests catch (1) and (2) at build time so a Codex SDK bump
 (pinned in the Dockerfile to a specific commit SHA, but bumpable)
 fails CI loudly rather than producing a silent runtime regression.
+They do not catch the SDK renaming the JSON-RPC method
+(`item/tool/requestUserInput`), which would wedge a turn the same way.
 
 Earlier version of these tests probed `codex._client._sync` as a
 module import and `CodexClient` as a class — neither matches what

@@ -19,7 +19,9 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
-   lands (``ChangedMeanwhile``). Before anything changes, the attempt makes
+   lands (``ChangedMeanwhile``). A move's new file never takes a name a file
+   was saved to directly meanwhile (``DestinationTaken``). Before anything
+   changes, the attempt makes
    sure it could take back whatever it writes or removes
    (``Attempt.prepare``); where it could not, nothing lands. If a write or
    the commit fails, every
@@ -216,6 +218,15 @@ class ChangedMeanwhile(RuntimeError):
   and its edit is never written over unchecked."""
 
 
+class DestinationTaken(ChangedMeanwhile):
+  """A move's new path was taken directly after the caller checked it was
+  free: nothing of the changeset landed, and the file saved there stays."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} was created while a file was being moved there")
+    self.path = path
+
+
 class RollbackIncomplete(RuntimeError):
   """A changeset failed and could not be wholly undone: a file it had to put
   back did not go back. ``paths`` names every such file; ``taken_over`` those
@@ -357,7 +368,11 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
               taken is not None and workspace_files.file_revision(taken) != write.replaces):
             raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
         if not write.deletes:
-          written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          mode = 0o755 if write.executable else 0o644
+          if write.moves_from:
+            written = _publish_new(write, target, mode, attempt)
+          else:
+            written = storage_io.atomic_write(target, write.content, mode=mode)
           landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
       with SessionLocal() as db:
         recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
@@ -397,6 +412,18 @@ class _Mutation:
   index: int
   taken: Path | None = None
   published: tuple[int, int] | None = None
+
+
+def _publish_new(write: Write, target: Path, mode: int, attempt: project_versions.Attempt) -> os.stat_result:
+  """Put a move's new file at ``target`` in one step that never replaces
+  anything (``DestinationTaken``). It waits in the attempt's folder until
+  then, so the project never shows it under another name."""
+  storage_io.make_parent_folders(target)
+  made = attempt.write(write.content, mode, target)
+  written = os.lstat(made)
+  if not attempt.put_back(made, target):
+    raise DestinationTaken(write.path)
+  return written
 
 
 def _takes_away(write: Write) -> bool:

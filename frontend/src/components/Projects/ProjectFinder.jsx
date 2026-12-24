@@ -28,7 +28,7 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
-import CodeEditor from './CodeEditor.jsx'
+import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -651,6 +651,11 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  // A text file open to read loads the editor's code, so Edit normally shows
+  // the editor at once; the project screen alone never downloads it.
+  useEffect(() => {
+    if (!readOnly && fileKind === 'text' && loaded) loadCodeEditor().catch(() => { /* Edit tries again */ })
+  }, [fileKind, loaded, readOnly])
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   // The copy of the shown file's typing follows it; typed back to what is
@@ -913,6 +918,16 @@ export default function ProjectFinder({
     const selectedAtStart = snapshot.selected
     const heldAtStart = heldRef.current.readStarts(selectedAtStart)
     const res = await source.readFile(selectedAtStart)
+    const type = res.headers.get('content-type') || ''
+    // A missing or non-text file says nothing of the session. Its read is out
+    // of date all the same when the hold it started under ended meanwhile:
+    // answers can arrive out of order. Read again, also for a Load latest.
+    if ((res.status === 404 || !type.includes('application/json'))
+        && liveFileRef.current?.selected === selectedAtStart
+        && heldRef.current.endedSince(selectedAtStart, heldAtStart)) {
+      await refreshAgainRef.current({ replacing, change })
+      return
+    }
     if (res.status === 404) {
       if (liveFileRef.current?.selected !== selectedAtStart) return
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
@@ -925,7 +940,6 @@ export default function ProjectFinder({
       askChoice(selectedAtStart, { deleted: true })
       return
     }
-    const type = res.headers.get('content-type') || ''
     if (type.includes('application/json')) {
       const data = await jsonOrThrow(res, 'File refresh failed:')
       if (liveFileRef.current?.selected !== selectedAtStart) return

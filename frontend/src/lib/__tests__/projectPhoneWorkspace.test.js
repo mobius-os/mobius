@@ -293,7 +293,7 @@ test('with two projects side by side, Ctrl+P opens only the focused one’s find
   const wrap = historyWrap(history)
   mount(h('div', null, pane(PROJECT, true), pane(other, false)), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
   // The finder draws over the page (a portal on the body).
-  const finders = () => document.body.querySelectorAll('.project-quick-open').length
+  const finders = () => document.body.querySelectorAll('.global-search').length
   const before = history.entries.length
   keyOnWindow({ key: 'p', ctrlKey: true, preventDefault() {} })
   assert.equal(finders(), 1, 'one finder')

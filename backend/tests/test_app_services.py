@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from app import app_services, auth as auth_tokens, models
 from app.applied_app_runtime import runtime_parent
 from app.config import get_settings
+from tests.memory_peaks import async_settled_traced_peak
 
 
 @pytest.mark.asyncio
@@ -446,20 +447,18 @@ async def test_tool_lane_rejects_oversize_request_before_execution(db, auth, mon
 async def test_oversize_nested_tool_string_rejects_without_scalar_copy_or_execution(
   db, auth, monkeypatch,
 ):
-  import tracemalloc
-
   app = _service_app(db, max_bytes=1024)
   owner = db.query(models.Owner).first()
   envelope = {"actor": {}, "body": {"arguments": {"nested": ["\"" * (8 * 1024 * 1024)]}}}
   monkeypatch.setattr(app_services, "service_entry", lambda *_: pytest.fail("service executed"))
-  tracemalloc.start()
-  try:
+
+  async def rejected():
     with pytest.raises(HTTPException) as caught:
       await app_services.invoke_service(app, owner, envelope, lane="tools")
-    _current, peak = tracemalloc.get_traced_memory()
-  finally:
-    tracemalloc.stop()
-  assert caught.value.status_code == 413
+    return caught.value.status_code
+
+  status, peak = await async_settled_traced_peak(rejected)
+  assert status == 413
   assert peak < 2 * 1024 * 1024, "oversize scalar was escaped and UTF-8 encoded before admission"
 
 
@@ -3046,8 +3045,6 @@ def _scale_dense_structure_cap(monkeypatch):
 async def test_dense_service_response_is_rejected_before_json_materialization(
   db, auth, monkeypatch, backend, lane,
 ):
-  import sys
-  import tracemalloc
   from app import service_preload
 
   _scale_dense_structure_cap(monkeypatch)
@@ -3073,16 +3070,18 @@ async def test_dense_service_response_is_rejected_before_json_materialization(
     return real_loads(raw, *args, **kwargs)
 
   monkeypatch.setattr(app_services.json, "loads", guarded_loads)
-  tracemalloc.start()
-  try:
+
+  async def rejected():
     with pytest.raises(HTTPException) as caught:
       await app_services.invoke_service(app, owner, envelope, lane=lane)
-    peak = tracemalloc.get_traced_memory()[1]
+    return caught.value.status_code, caught.value.detail
+
+  try:
+    (status, detail), peak = await async_settled_traced_peak(rejected)
   finally:
-    tracemalloc.stop()
     await service_preload.shutdown()
-  assert caught.value.status_code == 502
-  assert "structural resource limit" in caught.value.detail
+  assert status == 502
+  assert "structural resource limit" in detail
   assert peak < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
 
@@ -4834,22 +4833,21 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
 @pytest.mark.asyncio
 async def test_bounded_output_reads_keep_whole_chunks_however_the_writer_splits_it():
   size = 16 * 1024
-  reader = asyncio.StreamReader()
 
-  async def drip():
+  async def drip(reader):
     for _ in range(size):
       reader.feed_data(b"x")
       await asyncio.sleep(0)
     reader.feed_eof()
 
-  tracemalloc.start()
-  try:
-    producer = asyncio.create_task(drip())
+  async def read():
+    reader = asyncio.StreamReader()
+    producer = asyncio.create_task(drip(reader))
     data = await app_services._read_bounded(reader, size)
     await producer
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+    return data
+
+  data, peak = await async_settled_traced_peak(read)
   assert data == b"x" * size
   # One object per write would hold dozens of bytes of headers per byte.
   assert peak < 4 * size, peak

@@ -225,6 +225,11 @@ def test_helper_activity_read_has_a_non_critical_row():
   assert "helper_activity_read" in app_consent.HANDLED_DATA_KEYS
 
 
+def test_reviewing_for_the_store_is_a_critical_row_of_its_own():
+  rows = app_consent.rows_from_contract(_contract(store_review=True))
+  assert [(r["id"], r["critical"]) for r in rows] == [("store_review", True)]
+
+
 def test_spending_credits_is_a_critical_row_naming_who_it_pays():
   rows = app_consent.rows_from_contract(_contract(spend_credits=["ana/prompts"]))
   assert [(r["id"], r["title"], r["critical"], r["scope"]) for r in rows] == [

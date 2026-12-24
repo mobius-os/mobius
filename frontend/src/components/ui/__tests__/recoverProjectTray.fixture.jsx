@@ -1,7 +1,9 @@
 // The notification tray with one deleted project's Undo, for
 // recoverProjectTray.test.js: the real tray, question and recovery request,
 // with the server's answers faked. `window.recoveries` lists what each request
-// chose; `window.failNext` refuses the next request that made a choice.
+// chose; `window.failNext` refuses the next request that made a choice. The
+// first answer, the question, waits for `window.answerQuestion()`, so a test
+// can press again while that request is still out.
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import NotificationCenter from '../../NotificationBell/NotificationCenter.jsx'
@@ -9,6 +11,7 @@ import { recoverProjectAsking } from '../../../lib/recoverProject.js'
 import '../../../index.css'
 
 window.recoveries = []
+const questionAnswered = new Promise(resolve => { window.answerQuestion = resolve })
 const deletedAt = new Date(Date.now() - 60_000).toISOString()
 const deleted = {
   id: 'n1', title: 'Deleted “Trip plan”', body: 'Undo within 7 days.', source_type: 'system', sent_at: deletedAt,
@@ -24,7 +27,10 @@ window.fetch = async input => {
   if (url.pathname.endsWith('/projects/p1/recover')) {
     const choice = url.searchParams.get('link_access')
     window.recoveries.push(choice)
-    if (!choice) return answer({ detail: { code: 'link_access_choice', message: 'Choose.', link_members: 2, open_links: 1 } }, 409)
+    if (!choice) {
+      await questionAnswered
+      return answer({ detail: { code: 'link_access_choice', message: 'Choose.', link_members: 2, open_links: 1 } }, 409)
+    }
     if (window.failNext) {
       window.failNext = false
       return answer({ detail: 'Project files are unavailable.' }, 409)

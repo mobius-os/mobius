@@ -89,3 +89,40 @@ test('only a complete shared status of untracked files is described as new files
   assert.equal(onlyUntrackedSharedFiles({ ...shared, counts: {} }), false)
   assert.equal(onlyUntrackedSharedFiles({ ...shared, available: false }), false)
 })
+
+test('an empty commit preview never points the owner at a missing list', () => {
+  const ready = {
+    available: true, connected: true, github_connected: true,
+    ahead: 1, behind: 0, dirty: false, diverged: false, push_branch: 'main',
+  }
+  const listed = remoteSyncPresentation({ ...ready, commits: [{ id: 'abc1234', subject: 'Complete' }] })
+  assert.equal(listed.copy, 'Review the list below, then publish explicitly.')
+  for (const commits of [[], undefined]) {
+    const unlisted = remoteSyncPresentation({ ...ready, commits })
+    assert.equal(unlisted.title, '1 commit ready to push')
+    assert.equal(unlisted.tone, 'warn')
+    assert.doesNotMatch(unlisted.copy, /list below/)
+    assert.match(unlisted.copy, /Review them locally before publishing/)
+  }
+})
+
+test('a partial commit preview sends the owner to review unlisted commits locally', () => {
+  const ready = {
+    available: true, connected: true, github_connected: true,
+    ahead: 2, behind: 0, dirty: false, diverged: false, push_branch: 'main',
+  }
+  const one = [{ id: 'abc1234', subject: 'Newer' }]
+  const partial = remoteSyncPresentation({ ...ready, commits: one })
+  assert.equal(partial.title, '2 commits ready to push')
+  assert.equal(partial.tone, 'warn')
+  assert.equal(partial.copy, 'The list below shows 1 of 2. Review the 1 unlisted commit locally before publishing.')
+  const capped = remoteSyncPresentation({
+    ...ready, ahead: 21,
+    commits: Array.from({ length: 20 }, (_, index) => ({ id: `c${index}`, subject: 'Row' })),
+  })
+  assert.equal(capped.tone, 'warn')
+  assert.match(capped.copy, /shows 20 of 21\. Review the 1 unlisted commit locally/)
+  const full = remoteSyncPresentation({ ...ready, commits: [...one, { id: 'def5678', subject: 'Older' }] })
+  assert.equal(full.tone, 'ready')
+  assert.equal(full.copy, 'Review the list below, then publish explicitly.')
+})

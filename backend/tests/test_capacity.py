@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -416,6 +418,140 @@ def test_capacity_snapshot_leaves_an_overlay_root_on_the_data_disk_to_the_data_t
   assert snap["system_alert_tier"] is None
 
 
+def _mountinfo(tmp_path, monkeypatch, *mounts, serving=None):
+  """A synthetic mount table with ids 20, 21, ...; ``serving`` maps a path to
+  the id of the mount the kernel reports for it."""
+  path = tmp_path / "mountinfo"
+  path.write_text("".join(
+    f"{i} 1 0:{i} / {point} rw,relatime shared:{i} - {fstype} src rw\n"
+    for i, (point, fstype) in enumerate(mounts, start=20)
+  ))
+  monkeypatch.setattr(capacity, "_MOUNTINFO", path)
+  serving = {os.path.realpath(k): v for k, v in (serving or {}).items()}
+  monkeypatch.setattr(
+    capacity, "_mount_id", lambda p: serving.get(os.path.realpath(p)),
+  )
+
+
+@pytest.mark.parametrize("fstype,fixed", [
+  ("ext4", True), ("xfs", True), ("zfs", False), ("btrfs", False),
+])
+def test_capacity_snapshot_marks_whether_the_data_volume_size_is_fixed(
+  tmp_path, monkeypatch, fstype, fixed,
+):
+  data = tmp_path / "data"
+  data.mkdir()
+  _mountinfo(
+    tmp_path, monkeypatch, ("/", "overlay"), (str(data), fstype),
+    serving={data: 21},
+  )
+  reader = _fake_status({"/": 20 * GIB, str(data): 3 * GIB})
+  snap = capacity.capacity_snapshot(str(data), status_reader=reader)
+  assert snap["data_size_fixed"] is fixed
+
+
+def test_filesystem_type_follows_the_serving_mount_not_a_covered_child(
+  tmp_path, monkeypatch,
+):
+  # An ext4 volume was mounted at data/child, then a ZFS dataset was mounted
+  # over data. mountinfo still lists the ext4 child, and its mount point is
+  # the longest match, but lookups of data/child now reach the ZFS mount.
+  data = tmp_path / "data"
+  child = data / "child"
+  child.mkdir(parents=True)
+  _mountinfo(
+    tmp_path, monkeypatch,
+    ("/", "overlay"), (str(child), "ext4"), (str(data), "zfs"),
+    serving={child: 22, data: 22},
+  )
+  assert capacity._filesystem_type(child) == "zfs"
+  assert capacity._size_is_fixed(child) is False
+
+
+def test_tick_keeps_the_trend_when_a_zfs_mount_covers_an_ext4_child(
+  tmp_path, monkeypatch,
+):
+  # The reviewer's topology, through the real snapshot and monitor tick: the
+  # hidden ext4 entry must not mark the ZFS dataset's moving size as fixed.
+  from app import capacity_monitor
+
+  data = tmp_path / "data"
+  child = data / "child"
+  child.mkdir(parents=True)
+  _mountinfo(
+    tmp_path, monkeypatch,
+    ("/", "overlay"), (str(child), "ext4"), (str(data), "zfs"),
+    serving={child: 22},
+  )
+  calls = []
+  for i, free_gib in enumerate([8.5, 7, 5.5, 4]):
+    free, total = int(free_gib * GIB), int((18 + free_gib) * GIB)
+
+    def reader(path, free=free, total=total):
+      size = (free, total) if path == str(child) else (20 * GIB, 40 * GIB)
+      return {
+        "facts": {"disk": {
+          "path": path, "available": True, "free_bytes": size[0],
+          "total_bytes": size[1], "used_bytes": size[1] - size[0],
+        }},
+        "pressure": {"disk": {"state": "ok"}},
+      }
+
+    clock = SimpleNamespace(time=lambda i=i: 1000.0 + i * 300)
+    monkeypatch.setattr(capacity_history, "time", clock)
+    capacity_monitor.run_capacity_tick(
+      str(child),
+      snapshot_fn=lambda dd: capacity.capacity_snapshot(dd, status_reader=reader),
+      domains_reader=_folders,
+      notify=lambda **kw: calls.append(kw), day="20260901",
+    )
+  rows = capacity_history.load_samples(str(child))
+  assert [r.get("data_size_fixed") for r in rows] == [False] * 4
+  assert calls[-1]["notification_id"] == "capacity-warning-20260901"
+  assert "fills in about 0.2h" in calls[-1]["body"]
+
+
+def test_filesystem_type_takes_the_type_of_the_matching_mount_id(
+  tmp_path, monkeypatch,
+):
+  data = tmp_path / "data"
+  data.mkdir()
+  _mountinfo(
+    tmp_path, monkeypatch,
+    ("/", "overlay"), (str(data), "zfs"), (str(data), "ext4"),
+    serving={data: 21},
+  )
+  assert capacity._filesystem_type(data) == "zfs"
+
+
+@pytest.mark.parametrize("mount_id", [None, 99])
+def test_unknown_serving_mount_does_not_mark_the_size_fixed(
+  tmp_path, monkeypatch, mount_id,
+):
+  # No mount id for the path, or an id mountinfo does not list.
+  data = tmp_path / "data"
+  data.mkdir()
+  _mountinfo(
+    tmp_path, monkeypatch, ("/", "ext4"), (str(data), "ext4"),
+    serving={data: mount_id},
+  )
+  assert capacity._size_is_fixed(data) is False
+
+
+def test_unreadable_mountinfo_does_not_mark_the_size_fixed(tmp_path, monkeypatch):
+  monkeypatch.setattr(capacity, "_MOUNTINFO", tmp_path / "missing")
+  assert capacity._size_is_fixed(tmp_path) is False
+
+
+def test_mount_id_reads_the_kernel_id_of_the_serving_mount(tmp_path):
+  ids = {
+    line.split()[0]
+    for line in Path("/proc/self/mountinfo").read_text().splitlines()
+  }
+  assert str(capacity._mount_id(tmp_path)) in ids
+  assert capacity._mount_id(tmp_path / "missing") is None
+
+
 # --- capacity_history.py: ring ----------------------------------------------
 
 
@@ -441,6 +577,63 @@ def test_ring_trims_at_high_water(tmp_path, monkeypatch):
 
 
 # --- capacity_history.py: forecast ------------------------------------------
+
+
+def test_growth_does_not_hide_ongoing_consumption():
+  samples = [
+    {"ts": i * 300, "data_total_bytes": total * GIB, "data_size_fixed": True,
+     "data_free_bytes": (total - i - 3) * GIB}
+    for i, total in enumerate([8, 8, 8, 16, 16, 16])
+  ]
+  result = capacity_history.forecast(samples)
+  assert result["time_to_exhaustion_seconds"] == pytest.approx(2400)
+  assert result["samples_used"] == 3
+
+
+def test_resize_starts_a_new_window_even_after_a_missing_read():
+  old = [{"ts": i * 300, "data_total_bytes": 16 * GIB, "data_size_fixed": True,
+          "data_free_bytes": 9 * GIB} for i in range(3)]
+  gap = {"ts": 900, "data_total_bytes": None, "data_free_bytes": None}
+  new = {"ts": 1200, "data_total_bytes": 8 * GIB, "data_size_fixed": True,
+         "data_free_bytes": GIB}
+  result = capacity_history.forecast([*old, gap, new])
+  assert result == {"status": "insufficient_history", "samples_used": 1}
+
+
+def test_clock_rollback_does_not_mix_overlapping_measurements():
+  samples = [
+    {"ts": t, "data_free_bytes": (12 - i) * GIB}
+    for i, t in enumerate([0, 300, 600, 900, 600, 900, 1200])
+  ]
+  result = capacity_history.forecast(samples)
+  assert result["time_to_exhaustion_seconds"] == pytest.approx(1800)
+  assert result["samples_used"] == 3
+
+
+def test_pooled_filesystem_size_changes_keep_the_trend():
+  # An uncapped ZFS dataset reports referenced + available bytes, so writes in
+  # other datasets shrink its size along with its free space. That is
+  # consumption to forecast, not a resize.
+  samples = [
+    {"ts": i * 300, "data_total_bytes": int((18 + free) * GIB),
+     "data_size_fixed": False, "data_free_bytes": int(free * GIB)}
+    for i, free in enumerate([8.5, 7, 5.5, 4])
+  ]
+  result = capacity_history.forecast(samples)
+  assert result["time_to_exhaustion_seconds"] == pytest.approx(800)
+  assert result["samples_used"] == 4
+
+
+def test_unreadable_row_still_shows_a_clock_rollback():
+  samples = [
+    {"ts": 0, "data_free_bytes": 12 * GIB},
+    {"ts": 300, "data_free_bytes": 11 * GIB},
+    {"ts": 600, "data_free_bytes": 10 * GIB},
+    {"ts": 550, "data_free_bytes": None},
+    {"ts": 850, "data_free_bytes": 9 * GIB},
+  ]
+  result = capacity_history.forecast(samples)
+  assert result == {"status": "insufficient_history", "samples_used": 1}
 
 
 def test_forecast_insufficient_history():
@@ -593,6 +786,38 @@ def test_run_capacity_tick_alerts_on_escalation_only(tmp_path):
   assert calls[-1]["notification_id"] == "capacity-warning-20260901"
 
   assert "forecast" in (latest_snapshot() or {})
+
+
+@pytest.mark.parametrize("size_fixed,estimate", [
+  (False, "At the current rate it fills in about 0.2h."),
+  (True, None),
+])
+def test_tick_forecasts_through_size_changes_only_on_a_pooled_filesystem(
+  tmp_path, monkeypatch, size_fixed, estimate,
+):
+  # The same free-space series either way: on a pooled filesystem the size
+  # follows other datasets' writes, on a fixed-size volume it means a resize.
+  from app import capacity_monitor
+
+  calls = []
+  for i, free_gib in enumerate([8.5, 7, 5.5, 4]):
+    free, total = int(free_gib * GIB), int((18 + free_gib) * GIB)
+    snap = {
+      **_snap(free), "data_total_bytes": total, "data_size_fixed": size_fixed,
+      "alert_tier": capacity.data_alert_tier(free, total),
+    }
+    clock = SimpleNamespace(time=lambda i=i: 1000.0 + i * 300)
+    monkeypatch.setattr(capacity_history, "time", clock)
+    capacity_monitor.run_capacity_tick(
+      str(tmp_path), snapshot_fn=lambda _dd, s=snap: s, domains_reader=_folders,
+      notify=lambda **kw: calls.append(kw), day="20260901",
+    )
+  assert calls[-1]["notification_id"] == "capacity-warning-20260901"
+  body = calls[-1]["body"]
+  if estimate:
+    assert estimate in body
+  else:
+    assert "fills in" not in body
 
 
 def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):

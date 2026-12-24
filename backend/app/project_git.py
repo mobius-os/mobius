@@ -549,11 +549,14 @@ def _remote_status(root: Path) -> tuple[dict, str | None]:
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range, "--",
+      context.repo, "log", "-n", "20", "--encoding=UTF-8", "--format=%h%x09%s",
+      revision_range, "--",
       limit=32 * 1024,
     )
     if code == 0:
-      for line in output.decode("utf-8", "replace").splitlines():
+      # Git terminates each row with LF. Other text separators belong
+      # to the subject; the output limit can also cut the last row short.
+      for line in output.decode("utf-8", "replace").split("\n")[:-1]:
         commit, _, subject = line.partition("\t")
         if commit:
           commits.append({"id": commit[:16], "subject": subject[:240]})

@@ -2043,6 +2043,9 @@ test.describe('Desktop sidebar navigation', () => {
 
     await expect(alpha).toHaveAttribute('aria-current', 'page')
     await alpha.focus()
+    // The ring follows keyboard navigation, so arrive with real keys.
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     await expect(alpha).toBeFocused()
     await expect(alpha).toHaveCSS('outline-style', 'solid')
     expect(await alpha.evaluate(element => Number.parseFloat(
@@ -3459,5 +3462,173 @@ test.describe('Split-pane navigation (PR2 gate)', () => {
     await page.evaluate(() => history.back())
     await expect.poll(() => frameB.evaluate(() => window.__navBack)).toBe(2)
     expect(await frameA.evaluate(() => window.__navBack)).toBe(0)
+  })
+})
+
+test.describe('Files mentioned in chat', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  for (const width of [384, 1512]) {
+    test(`opens the original file and returns to chat at ${width}px`, async ({ page }) => {
+      const file = '/data/notes/a #1.html'
+      const originalSource = '<h1>Original file, not executable markup</h1>'
+      const observedPaths = []
+      await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+      await page.route('**/api/fs/read?*', route => {
+        const query = new URL(route.request().url()).searchParams
+        observedPaths.push(query.get('path'))
+        return query.has('meta')
+          ? route.fulfill({ json: { mime_type: 'text/html', is_binary: false, downloadable: true } })
+          : route.fulfill({ contentType: 'text/html', body: originalSource })
+      })
+      await setup(page, { width, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+      const chat = page.locator('[data-chat-surface="painted"]')
+      const link = chat.getByRole('link', { name: file, exact: true })
+      await link.click()
+      const pane = page.getByRole('region', { name: 'File: a #1.html' })
+      await expect(pane.getByLabel('File contents')).toHaveText(originalSource)
+      await expect(pane.getByRole('heading', { name: 'Original file, not executable markup' })).toHaveCount(0)
+      expect(observedPaths).toEqual(['notes/a #1.html', 'notes/a #1.html'])
+      if (width > 1000) {
+        await expect(chat).toBeVisible()
+        const [chatBox, fileBox] = await Promise.all([chat.boundingBox(), pane.boundingBox()])
+        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(fileBox.x + 1)
+        await traverseHistory(page, 'back')
+      } else {
+        await expect(chat).not.toBeVisible()
+        await pane.getByRole('button', { name: 'Back', exact: true }).click()
+      }
+      await expect(link).toBeVisible()
+    })
+  }
+
+  test('a tall image fits inside the file pane', async ({ page }) => {
+    const file = '/data/notes/tall.png'
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: `Open the file \`${file}\`.` })
+    const tallPng = Buffer.from((await page.evaluate(() => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 1400, height: 2700 })
+      canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    })).split(',')[1], 'base64')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'image/png', is_binary: true, downloadable: true } }
+        : { contentType: 'image/png', body: tallPng },
+    ))
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: tall.png' })
+    const image = pane.getByRole('img', { name: 'tall.png' })
+    await expect.poll(() => image.evaluate(img => img.complete && img.naturalHeight)).toBe(2700)
+    const [paneBox, imageBox] = await Promise.all([pane.boundingBox(), image.boundingBox()])
+    expect(imageBox.y + imageBox.height).toBeLessThanOrEqual(paneBox.y + paneBox.height + 1)
+    expect(imageBox.x + imageBox.width).toBeLessThanOrEqual(paneBox.x + paneBox.width + 1)
+  })
+
+  test('failed previews keep Download and Back, and Download saves the original bytes', async ({ page }) => {
+    const image = '/data/notes/broken.png'
+    const pdf = '/data/notes/empty.pdf'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const mime = query.get('path').endsWith('.pdf') ? 'application/pdf' : 'image/png'
+      return route.fulfill(query.has('meta')
+        ? { json: { mime_type: mime, is_binary: true, downloadable: true } }
+        : { contentType: mime, body: query.get('path').endsWith('.pdf') ? '' : 'not an image' })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${image}\` and \`${pdf}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: image, exact: true }).click()
+    const imagePane = page.getByRole('region', { name: 'File: broken.png' })
+    await expect(imagePane.getByText('This image couldn’t be displayed.')).toBeVisible()
+    await expect(imagePane.getByRole('img')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await imagePane.getByRole('button', { name: 'Download', exact: true }).click()
+    expect((await download).suggestedFilename()).toBe('broken.png')
+    expect(reads.at(-1)).toBe(new URLSearchParams({ path: 'notes/broken.png', raw: '1' }).toString())
+    await imagePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: pdf, exact: true }).click()
+    const pdfPane = page.getByRole('region', { name: 'File: empty.pdf' })
+    await expect(pdfPane.getByText('The PDF file is empty.')).toBeVisible()
+    await expect(pdfPane.getByText('Loading PDF…')).toHaveCount(0)
+    await expect(pdfPane.getByRole('button', { name: 'Download', exact: true })).toBeVisible()
+    await pdfPane.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(chat.getByRole('link', { name: pdf, exact: true })).toBeVisible()
+  })
+
+  test('every page of a PDF can be read and enlarged', async ({ page }) => {
+    const file = '/data/notes/paper.pdf'
+    const pageObject = '<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>'
+    const pdf = `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>endobj\n3 0 obj${pageObject}endobj\n4 0 obj${pageObject}endobj\ntrailer<</Root 1 0 R>>\n%%EOF`
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'application/pdf', is_binary: true, downloadable: true } }
+        : { contentType: 'application/pdf', body: pdf },
+    ))
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${file}\`.` })
+    await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
+    const pane = page.getByRole('region', { name: 'File: paper.pdf' })
+    await expect(pane.getByLabel('Page 1 of 2')).toBeVisible()
+    await pane.getByRole('button', { name: 'Next PDF page' }).click()
+    await expect(pane.getByLabel('Page 2 of 2')).toBeVisible()
+    const canvas = pane.getByRole('img', { name: 'paper.pdf, page 2' })
+    const width = () => canvas.evaluate(node => node.getBoundingClientRect().width)
+    const before = await width()
+    await pane.getByRole('button', { name: 'More actions' }).click()
+    await pane.getByRole('menuitem', { name: 'Zoom in' }).click()
+    await expect.poll(width).toBeGreaterThan(before * 1.2)
+  })
+
+  test('a file past the reader cap offers the agent instead of Download', async ({ page }) => {
+    const archive = '/data/notes/big.zip'
+    const log = '/data/notes/big.log'
+    const reads = []
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => {
+      const query = new URL(route.request().url()).searchParams
+      reads.push(query.toString())
+      const text = query.get('path').endsWith('.log')
+      if (query.has('meta')) {
+        return route.fulfill({ json: { mime_type: text ? 'text/plain' : 'application/zip', is_binary: !text, downloadable: false } })
+      }
+      return text && query.has('head')
+        ? route.fulfill({ contentType: 'text/plain', headers: { 'X-Mobius-Truncated': '1' }, body: 'first log line' })
+        : route.fulfill({ status: 413, json: { detail: 'File too large to preview. Open it via the agent.' } })
+    })
+    await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${archive}\` and \`${log}\`.` })
+    const chat = page.locator('[data-chat-surface="painted"]')
+
+    await chat.getByRole('link', { name: archive, exact: true }).click()
+    const archivePane = page.getByRole('region', { name: 'File: big.zip' })
+    await expect(archivePane.getByText('This file is too large to open here. Ask the agent to work with it instead.')).toBeVisible()
+    await expect(archivePane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+    expect(reads.filter(query => !query.includes('meta') && query.includes('big.zip'))).toEqual([])
+    await archivePane.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await chat.getByRole('link', { name: log, exact: true }).click()
+    const logPane = page.getByRole('region', { name: 'File: big.log' })
+    await expect(logPane.getByLabel('File contents')).toHaveText('first log line')
+    await expect(logPane.getByText('Ask the agent to work with the whole file.')).toBeVisible()
+    await expect(logPane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+  })
+
+  test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {
+    await setup(page)
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/plain', is_binary: false, downloadable: true } }
+        : { contentType: 'text/plain', body: 'Direct-link file contents' },
+    ))
+    await page.goto(`${BASE}/shell/?file=%2Fdata%2Fnotes.txt&__mobius_capture=1`, { waitUntil: 'domcontentloaded' })
+    const pane = page.getByRole('region', { name: 'File: notes.txt' })
+    await expect(pane.getByLabel('File contents')).toHaveText('Direct-link file contents')
+    await traverseHistory(page, 'back')
+    await expect(pane).toHaveCount(0)
   })
 })

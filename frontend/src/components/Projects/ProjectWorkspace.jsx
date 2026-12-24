@@ -898,7 +898,7 @@ export default function ProjectWorkspace({
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
-      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
+      {quickOpen && <ProjectQuickOpen source={searchSource} projectName={project.name} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
     </section>
   )
 }
