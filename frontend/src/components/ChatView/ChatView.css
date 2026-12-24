@@ -3849,17 +3849,6 @@
   border-top: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
 }
 
-/* Stands in for ChatSettingsPanel's heading, whose styles load with it: the
-   same label, over the height of Claude's usage lines. */
-.composer-popover__picker-heading {
-  box-sizing: border-box;
-  height: 111px;
-  padding: 4px 10px 8px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-}
-
 .composer-popover__section--context {
   margin-top: 6px;
   padding-top: 6px;
@@ -3938,8 +3927,6 @@
     margin-top: 3px;
     padding-top: 3px;
   }
-
-  .composer-popover__picker-heading { height: 95px; padding: 2px 10px 4px; }
 
   .composer-popover__row {
     min-height: 44px;

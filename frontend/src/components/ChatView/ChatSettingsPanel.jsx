@@ -70,7 +70,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { expectedInstallation } from './modelSelectionPolicy.js'
 import { apiFetch, chatPath } from '../../api/client.js'
+import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import { modelQueries } from '../../hooks/queries.js'
 import AgentModelList, { agentModelChoices, useAgentModelCatalog } from '../ui/AgentModelList.jsx'
 import { catalogProviders } from '../../lib/modelCatalog.js'
 import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
@@ -96,6 +98,7 @@ import { formatRoundedTokenCount } from './brainUsage.js'
 import { formatResetTime } from './resetTime.js'
 import { providerInfoFor } from './providerRegistry.jsx'
 import { providerSetupLink } from './providerSetupLinks.js'
+import ModelHeading from './ModelHeading.jsx'
 import './ChatSettingsPanel.css'
 import {
   afterSettingsSaved, discardFailedSettingsSave, failedSettingsSave, queueSettingsSave,
@@ -116,6 +119,8 @@ export default function ChatSettingsPanel({
   // Set while a New Chat has no row to save to: takes each pick instead, and
   // the shell saves the last one as part of creating the chat.
   onNewChatChoice = null,
+  // Set while the chat is still loading: the panel shows, but takes no pick.
+  picksHeld = false,
   // Provider logo links (absent where the host cannot navigate, as in an
   // embedded chat): a built-in's Settings page, or an app provider's app.
   onOpenProviderSettings,
@@ -153,6 +158,12 @@ export default function ChatSettingsPanel({
     || (holdingFailedSave ? failedSave.error : '')
 
   const catalog = useAgentModelCatalog()
+  const queryClient = useQueryClient()
+  // A saved pick is also the owner's default, which the next New Chat shows.
+  const refreshDefaultAgent = useCallback(
+    () => { void modelQueries.prefs.invalidate(queryClient) },
+    [queryClient],
+  )
   const { availability, statuses: providerStatuses } = catalog
 
   const [draftChoice, setDraftChoice] = useState({
@@ -267,6 +278,7 @@ export default function ChatSettingsPanel({
         provider: data.provider,
         effective: data.effective,
       })
+      refreshDefaultAgent()
       return ''
     }, chatId, body)
     operation.then(outcome => {
@@ -276,7 +288,7 @@ export default function ChatSettingsPanel({
       setSaving(false)
     })
     return operation
-  }, [chatId, onChange, onNewChatChoice, settingsSaveTailRef])
+  }, [chatId, onChange, onNewChatChoice, refreshDefaultAgent, settingsSaveTailRef])
 
   const switchProviderWithHandoff = useCallback(async (request, effort, effortByProvider) => {
     if (!chatId) return false
@@ -325,6 +337,7 @@ export default function ChatSettingsPanel({
           return false
         }
         completeProviderSwitch(chatId, request, data)
+        refreshDefaultAgent()
         return true
       }, { chatId, retryFailed: providerSwitchState?.status === 'error' })
     } catch {
@@ -335,7 +348,7 @@ export default function ChatSettingsPanel({
       )
       return false
     }
-  }, [chatId, providerSwitchState?.status, settingsSaveTailRef])
+  }, [chatId, providerSwitchState?.status, refreshDefaultAgent, settingsSaveTailRef])
 
   const handleEffortChange = useCallback((value) => {
     // Remember this effort under the active provider so a later
@@ -486,6 +499,7 @@ export default function ChatSettingsPanel({
 
   const isCodex = draftProvider === 'codex'
   const switchBusy = compacting
+  const picksDisabled = switchBusy || picksHeld
   const codexSwitchWarning = (
     isCodex && hasAssistantTurns
     && effective?.model && draftModel
@@ -562,39 +576,33 @@ export default function ChatSettingsPanel({
     : 'Context'
   return (
     <div className="csp">
-      <div className="csp__heading">
-        <div className="csp__label">Model</div>
-        <div
-          className={`csp__usage-key${providerUsage?.loading && selectedProvider === 'claude' ? ' csp__usage-key--loading' : ''}`}
-          aria-label="Brain fill shows provider allowance and context tokens consumed"
-        >
-          <span className="csp__usage-key-item csp__usage-key-item--provider">
-            <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
-            <span>
-              {allowanceUsageLabel}
-              {allowanceResetLabel && (
-                <span className="csp__usage-key-reset">resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></span>
-              )}
-            </span>
+      <ModelHeading loadingProvider={providerUsage?.loading ? selectedProvider : null}>
+        <span className="csp__usage-key-item csp__usage-key-item--provider">
+          <span className="csp__usage-key-line csp__usage-key-line--provider" aria-hidden="true" />
+          <span>
+            {allowanceUsageLabel}
+            {allowanceResetLabel && (
+              <span className="csp__usage-key-reset">resets <time dateTime={allowanceResetsAt}>{allowanceResetLabel}</time></span>
+            )}
           </span>
-          {weeklyUsageLabel && (
-            <span className="csp__usage-key-item">
-              <span className="csp__usage-key-line csp__usage-key-line--provider-reference" aria-hidden="true" />
-              <span>{weeklyUsageLabel}</span>
-            </span>
-          )}
-          {extraUsageLabel && (
-            <span className="csp__usage-key-item">
-              <span className="csp__usage-key-line csp__usage-key-line--extra" aria-hidden="true" />
-              <span>{extraUsageLabel}</span>
-            </span>
-          )}
+        </span>
+        {weeklyUsageLabel && (
           <span className="csp__usage-key-item">
-            <span className="csp__usage-key-line csp__usage-key-line--context" aria-hidden="true" />
-            <span>{contextUsageLabel}</span>
+            <span className="csp__usage-key-line csp__usage-key-line--provider-reference" aria-hidden="true" />
+            <span>{weeklyUsageLabel}</span>
           </span>
-        </div>
-      </div>
+        )}
+        {extraUsageLabel && (
+          <span className="csp__usage-key-item">
+            <span className="csp__usage-key-line csp__usage-key-line--extra" aria-hidden="true" />
+            <span>{extraUsageLabel}</span>
+          </span>
+        )}
+        <span className="csp__usage-key-item">
+          <span className="csp__usage-key-line csp__usage-key-line--context" aria-hidden="true" />
+          <span>{contextUsageLabel}</span>
+        </span>
+      </ModelHeading>
       <AgentModelList
         catalog={catalog}
         selection={{ provider: selectedProvider, model: selectedModel, installation: selectedInstallation }}
@@ -605,7 +613,7 @@ export default function ChatSettingsPanel({
         effort={draftEffort}
         onEffortChange={handleEffortChange}
         onPick={handlePickModel}
-        disabled={switchBusy}
+        disabled={picksDisabled}
         providerRow={providerRow}
         providerSetup={providerSetup}
         selectedFooter={pendingSwitch && (
@@ -618,7 +626,7 @@ export default function ChatSettingsPanel({
                 type="button"
                 className="csp__confirm-btn csp__confirm-btn--primary"
                 onClick={handleConfirmProviderSwitch}
-                disabled={switchBusy}
+                disabled={picksDisabled}
               >
                 {switchBusy ? 'Switching…' : 'Switch provider'}
               </button>

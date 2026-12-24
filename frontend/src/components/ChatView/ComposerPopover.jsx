@@ -60,6 +60,7 @@ import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
 import useChatSettingsPanel from './hooks/useChatSettingsPanel.js'
 import ModelRowsSkeleton from '../ui/ModelRowsSkeleton.jsx'
+import ModelHeading from './ModelHeading.jsx'
 import { resolvedChatSettings } from './modelSelectionPolicy.js'
 import { compactChangesSummary } from './chatChanges.js'
 import {
@@ -484,6 +485,9 @@ export default function ComposerPopover({
                   hasAssistantTurns={hasAssistantTurns}
                   autoResumeEnabled={autoResumeEnabled}
                   autoResumeSaving={autoResumeSaving || !chatReady}
+                  // A chat still loading would overwrite a pick with the
+                  // settings it is reading. A New Chat without a row has none.
+                  picksHeld={!chatReady && !onNewChatChoice}
                   autoResumeError={autoResumeError}
                   onAutoResumeChange={onAutoResumeChange}
                   recoveryScope={recoveryScope}
@@ -503,10 +507,10 @@ export default function ComposerPopover({
                   providerUsage={providerUsage}
                 />
               ) : (
-                <>
-                  <div className="composer-popover__picker-heading">Model</div>
+                <div className="csp">
+                  <ModelHeading loadingProvider={chatInfo?.provider || 'claude'} />
                   <ModelRowsSkeleton />
-                </>
+                </div>
               )}
             </div>
           )}
