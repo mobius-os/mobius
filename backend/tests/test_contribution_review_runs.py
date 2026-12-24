@@ -264,8 +264,8 @@ def with_reviews(nodes):
 
 
 @pytest.mark.parametrize("reviews, reason", [
-  ([], "Nobody but the author has approved it yet."),
-  ([opinion("qa-bot", "APPROVED", kind="Bot")], "Nobody but the author has approved it yet."),
+  ([], "Nobody has approved it yet."),
+  ([opinion("qa-bot", "APPROVED", kind="Bot")], "Nobody has approved it yet."),
   ([APPROVAL, opinion("bob", "CHANGES_REQUESTED", "c" * 40)], "bob asked for changes and hasn’t approved since."),
   (None, "This PR could not be read. Try again."),
 ], ids=["nobody", "only_a_bot", "older_change_request_stands", "reviews_unreadable"])
@@ -291,7 +291,7 @@ def test_an_approval_withdrawn_while_the_merge_waited_for_its_locks_is_never_mer
   monkeypatch.setattr(merge_actions, "_github_connection_transaction", approval_dismissed_meanwhile)
   monkeypatch.setattr(domain, "perform_merge", lambda *a: pytest.fail("merged after the approval was dismissed"))
   item = report(setup)["run"]["items"][0]
-  assert (item["state"], item["summary"]) == ("needs_you", "Nobody but the author has approved it yet.")
+  assert (item["state"], item["summary"]) == ("needs_you", "Nobody has approved it yet.")
   assert db.get(models.ContributionReviewRun, row.id).outcomes_json[domain.key(ITEM)]["merge_attempted"] is False
 
 

@@ -16,7 +16,9 @@
 // Each hold is one entry from the moment the session says it holds until
 // it says it no longer does. A read that started before the hold began
 // cannot release it; a read only refreshing its message keeps the same
-// hold, so a read started meanwhile still can.
+// hold, so a read started meanwhile still can. A read that started during
+// a hold another answer has since ended is out of date: answers can arrive
+// out of order, and its older file would read as typing removed.
 
 import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 
@@ -43,11 +45,12 @@ export function heldTyping() {
     // `held` message, or null). 'released': nothing any more, so typing on
     // top saves the ordinary way. 'held': still (its message refreshed in
     // place: the same hold), or held anew since the read started (`started`,
-    // from readStarts), which its answer cannot speak for. null: nothing is
-    // held here.
+    // from readStarts), which its answer cannot speak for. 'outdated': the
+    // hold it started under has ended since, so its file may be the one from
+    // before: read it again. null: nothing is held here.
     settle(path, heldNow, started) {
       const entry = held.get(path)
-      if (!entry) return null
+      if (!entry) return started ? 'outdated' : null
       if (entry !== started) return 'held'
       if (heldNow) {
         if (heldNow.message) entry.message = heldNow.message

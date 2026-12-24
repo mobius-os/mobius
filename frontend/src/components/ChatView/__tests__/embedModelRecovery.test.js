@@ -83,7 +83,7 @@ async function openChat(t, {
   })
   await page.goto(shell.origin + '/shell/' + (picker ? '?picker' : ''))
   const plus = page.locator('.chat__plus')
-  const rows = page.locator('.model-option__button')
+  const rows = page.locator('button.model-option__button')
   const input = page.locator('.cm-content[contenteditable=true]')
   const send = page.locator('.chat__send')
   await page.getByText('Ready to continue.').waitFor()

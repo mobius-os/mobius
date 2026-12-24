@@ -475,6 +475,8 @@ def failed_builds(project, root: Path) -> list[dict[str, Any]]:
     shown.append({
       "artifact": str(entry.get("name") or entry["id"])[:200],
       "source": str(entry.get("source") or "")[:500],
+      # Still stored as building: the server stopped before it could finish.
+      "interrupted": entry.get("status") == "building",
       "log_end": strip_terminal_noise(tail.decode("utf-8", errors="replace")).strip(),
     })
   return shown

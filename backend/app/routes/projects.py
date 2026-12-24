@@ -3110,6 +3110,15 @@ def read_project_file(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
+  held = None
+  if not download:
+    from app import text_sessions
+    # Whether the file's co-editing session holds typing it could not write
+    # yet: an editor keeps its own typing on top unsaved until it is not.
+    # Asked before the file is read: asked after, typing written in between
+    # would be missing from this text with nothing held any more, which reads
+    # as someone having removed it.
+    held = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
   try:
     payload, media_type = workspace_files.read_file(target, path)
   except FileNotFoundError as exc:
@@ -3117,10 +3126,7 @@ def read_project_file(
   except OverflowError as exc:
     raise HTTPException(413, "File is too large to open in Projects.")
   if not download and payload is not None:
-    from app import text_sessions
-    # Whether the file's co-editing session holds typing it could not write
-    # yet: an editor keeps its own typing on top unsaved until it is not.
-    payload["held"] = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
+    payload["held"] = held
     return payload
   revision = workspace_files.file_revision(target)
   return FileResponse(
