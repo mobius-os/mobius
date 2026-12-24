@@ -161,6 +161,7 @@ from app.providers import (
   get_skill_path,
   provider_runtime_kind,
   registered_provider,
+  selectable_provider_ids,
 )
 from app.runner_registry import registry
 from app.runtime_types import prompt_not_sent_result
@@ -7325,6 +7326,7 @@ async def _run_chat_impl_with_db(
   base_env[RUN_MARKER_ENV] = run_marker(run_token)
   # Helpers default to the delegating agent's own provider (spawn_agent).
   base_env["MOBIUS_AGENT_PROVIDER"] = provider_id or DEFAULT_PROVIDER
+  base_env["MOBIUS_HELPER_PROVIDERS"] = ",".join(selectable_provider_ids(get_settings().data_dir))
   if run_policy is None:
     base_env["MOBIUS_RUN_TOKEN"] = run_token
   else:
@@ -7960,7 +7962,7 @@ async def _run_chat_impl_with_db(
       session_ids=(session_id, (branch_fork or {}).get("session_id")),
     )
     claude_session_id = session_id
-    # A helper on a shared host resumes through its host (or is reseeded
+    # A helper on a shared host resumes through its host (or is refused
     # there); only a private Claude session needs a resumable transcript.
     if helper_host_key is None and session_id and (session_retired or not _resumable(
       session_id, cwd, sdk_env.get("CLAUDE_CONFIG_DIR")

@@ -2361,6 +2361,13 @@ def _apply_app_model_declarations(
     get_system_broadcast().publish({"type": "model_providers_changed"})
 
 
+def selectable_provider_ids(data_dir: str) -> list[str]:
+  """Registered providers whose owner switch is on, in registry order: the
+  providers spawn_agent offers (``MOBIUS_HELPER_PROVIDERS``)."""
+  settings = _load_agent_settings(data_dir)
+  return [pid for pid in PROVIDERS if _provider_enabled(settings, pid)]
+
+
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
   """Whether a registered provider has an active, declared model connection."""
   provider = PROVIDERS.get(provider_id)
