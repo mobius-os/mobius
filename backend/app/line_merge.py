@@ -12,6 +12,7 @@ since through ``merge_lines`` (``project_mutations``):
 
 from __future__ import annotations
 
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -209,12 +210,14 @@ def bring_back(base: bytes, now: bytes, mine: bytes) -> bytes | None:
   return b"".join(merged)
 
 
+# Above this many lines comparing with ``difflib`` in full takes seconds.
+_LONG_LINES = 2000
+
+
 def _line_edits(base: list[bytes], other: list[bytes]) -> list[tuple[int, int, tuple[bytes, ...]]]:
   """``_edits``, with a block replaced by as many lines taken line by line, so
   one shared line does not claim its whole block. Only what lies between the
-  first and the last difference is compared, and a very long stretch of it
-  without looking at every repeat of a common line."""
-  import difflib
+  first and the last difference is compared."""
   start, most = 0, min(len(base), len(other))
   while start < most and base[start] == other[start]:
     start += 1
@@ -222,17 +225,62 @@ def _line_edits(base: list[bytes], other: list[bytes]) -> list[tuple[int, int, t
   while end < most - start and base[-1 - end] == other[-1 - end]:
     end += 1
   before, after = base[start:len(base) - end], other[start:len(other) - end]
-  matcher = difflib.SequenceMatcher(None, before, after, autojunk=max(len(before), len(after)) > 2000)
+  spans = _spans(before, after)
+  if len(before) == len(after):
+    # Among identical lines (a table's empty rows) a line typed in place can
+    # be read as one line added and another copy removed. Where taking the
+    # lines one by one changes fewer of them, that is what was typed.
+    in_place = [(index, index + 1, index, index + 1) for index, line in enumerate(before) if line != after[index]]
+    if len(in_place) < sum(max(i2 - i1, j2 - j1) for i1, i2, j1, j2 in spans):
+      spans = in_place
   edits = []
-  for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-    if tag == "equal":
-      continue
+  for i1, i2, j1, j2 in spans:
     first, new = start + i1, tuple(after[j1:j2])
     if i2 - i1 == len(new):
       edits += [(first + index, first + index + 1, (line,)) for index, line in enumerate(new)]
     else:
       edits.append((first, start + i2, new))
   return edits
+
+
+def _spans(before: list[bytes], after: list[bytes]) -> list[tuple[int, int, int, int]]:
+  """Where ``after`` differs: ``before[i1:i2]`` became ``after[j1:j2]``."""
+  if max(len(before), len(after)) > _LONG_LINES:
+    spans = _git_spans(before, after)
+    if spans is not None:
+      return spans
+  return [tuple(span) for tag, *span in _matcher(before, after).get_opcodes() if tag != "equal"]
+
+
+def _matcher(before: list[bytes], after: list[bytes]):
+  import difflib
+  return difflib.SequenceMatcher(None, before, after, autojunk=max(len(before), len(after)) > _LONG_LINES)
+
+
+def _git_spans(before: list[bytes], after: list[bytes]) -> list[tuple[int, int, int, int]] | None:
+  """``_spans`` by git, which is quick and exact on long files. None where git
+  counts lines differently (a lone carriage return) or could not be run."""
+  if not all(line.endswith(b"\n") for line in (*before, *after)):
+    return None
+  with tempfile.TemporaryDirectory(prefix="mobius-line-merge-") as tmp:
+    for name, lines in (("before", before), ("after", after)):
+      (Path(tmp) / name).write_bytes(b"".join(lines))
+    try:
+      result = subprocess.run(
+        ["git", "diff", "--no-index", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "before", "after"],
+        cwd=tmp, capture_output=True, timeout=_MERGE_TIMEOUT_S, check=False, stdin=subprocess.DEVNULL,
+      )
+    except (OSError, subprocess.TimeoutExpired):
+      return None
+  if result.returncode not in (0, 1):
+    return None
+  spans = []
+  for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", result.stdout, re.MULTILINE):
+    (i1, removed), (j1, added) = ((int(hunk[n]), int(hunk[n + 1] or 1)) for n in (1, 3))
+    # A side with no lines is named by the line before it.
+    i1, j1 = i1 - (removed > 0), j1 - (added > 0)
+    spans.append((i1, i1 + removed, j1, j1 + added))
+  return spans
 
 
 def _applied(base: list[bytes], first: int, last: int, edits: list) -> list[bytes]:
@@ -244,10 +292,16 @@ def _applied(base: list[bytes], first: int, last: int, edits: list) -> list[byte
 
 
 def _both(theirs: list[bytes], own: list[bytes]) -> list[bytes]:
-  """Both additions. Two versions of one addition (most of the shorter one's
-  lines are in the other) are lined up instead, ``own`` where they differ."""
-  import difflib
-  matcher = difflib.SequenceMatcher(None, theirs, own, autojunk=False)
+  """Both additions, or only the longer one when it already holds the other.
+  Two versions of one addition (most of the shorter one's lines are in the
+  other) are lined up instead, ``own`` where they differ."""
+  def holds(whole: list[bytes], part: list[bytes]) -> bool:
+    return any(whole[index:index + len(part)] == part for index in range(len(whole) - len(part) + 1))
+  if holds(theirs, own):
+    return theirs
+  if holds(own, theirs):
+    return own
+  matcher = _matcher(theirs, own)
   shared = sum(bool(line.strip()) for start, _own, size in matcher.get_matching_blocks() for line in theirs[start:start + size])
   if 2 * shared <= min(sum(bool(line.strip()) for line in side) for side in (theirs, own)):
     return theirs + own

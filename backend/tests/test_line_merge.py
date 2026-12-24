@@ -8,6 +8,7 @@ Randomised tests check its properties over many generated edits.
 from __future__ import annotations
 
 import random
+import time
 
 import pytest
 
@@ -159,6 +160,10 @@ def test_where_git_combines_this_merge_combines_too(seed):
   (b"a\n", b"a\nmine\ntheirs\n", b"a\nmine\n", b"a\nmine\ntheirs\n"),
   # Two versions of one added section are one section, mine where they differ.
   (b"t\n", b"t\n## Style\nplain words\nshort\ntheirs too\n", b"t\n## Style\nsimple words\nshort\n", b"t\n## Style\nsimple words\nshort\ntheirs too\n"),
+  # A blank line both added at one place is one blank line.
+  (b"a\nb\nc\n", b"A\nb\n\nc\n", b"mine\nb\n\nc\n", b"mine\nb\n\nc\n"),
+  # Rows filled in among identical empty ones: only the shared row is mine.
+  (b"| |\n| |\n| |\n", b"Mon Sam\nTue Sam\n| |\n", b"Mon Me\n| |\nWed Me\n", b"Mon Me\nTue Sam\nWed Me\n"),
   # Two sections that share only a blank line, or a heading, are both kept.
   (b"t\n", b"t\n## Tone\n\nwarm\n", b"t\n## Prices\n\nin KM\n", b"t\n## Tone\n\nwarm\n## Prices\n\nin KM\n"),
   (b"t\n", b"t\n## Notes\ntheirs\n", b"t\n## Notes\nmine\n", b"t\n## Notes\ntheirs\n## Notes\nmine\n"),
@@ -169,12 +174,29 @@ def test_lines_brought_back_leave_the_rest_of_the_newer_edit(base, now, mine, ex
   assert bring_back(base, now, mine) == expected
 
 
-def test_lines_are_brought_back_into_a_very_long_repetitive_file():
-  """Every edit lands once, also where comparing skips repeats of a common line."""
-  base = [b"x\n", b"x\n", b"x\n", b"y\n"] * 1000
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+@pytest.mark.parametrize("inserted", [False, True])
+def test_lines_are_brought_back_into_a_very_long_repetitive_file(inserted, ending):
+  """Every edit lands once, also where someone added a line. Git, which
+  compares such files, does not count a lone carriage return as a line end."""
+  if inserted and ending == b"\r":
+    pytest.skip("compared without git, where a repeated line can still match another copy")
+  base = [b"x", b"x", b"x", b"y"] * 1000
   now, mine = list(base), list(base)
-  now[10], now[3990], now[2000] = b"theirs 1\n", b"theirs 2\n", b"theirs 3\n"
-  mine[20], mine[3980], mine[2000] = b"mine 1\n", b"mine 2\n", b"mine 3\n"
+  now[10], now[1000], now[2000], now[3990] = b"theirs 1", b"theirs 2", b"theirs 3", b"theirs 4"
+  mine[20], mine[2000], mine[3980] = b"mine 1", b"mine 2", b"mine 3"
   expected = list(now)
-  expected[20], expected[3980], expected[2000] = b"mine 1\n", b"mine 2\n", b"mine 3\n"
-  assert bring_back(b"".join(base), b"".join(now), b"".join(mine)) == b"".join(expected)
+  expected[20], expected[2000], expected[3980] = b"mine 1", b"mine 2", b"mine 3"
+  if inserted:
+    now.insert(3000, b"theirs added")
+    expected.insert(3000, b"theirs added")
+  text = lambda lines: b"".join(line + ending for line in lines)
+  assert bring_back(text(base), text(now), text(mine)) == text(expected)
+
+
+def test_long_additions_at_one_place_are_combined_quickly():
+  theirs, mine = ([f"{who} {n % 7}\n".encode() if n % 9 == 0 else b"x\n" for n in range(9000)] for who in ("theirs", "mine"))
+  started = time.monotonic()
+  result = bring_back(b"a\n", b"a\n" + b"".join(theirs), b"a\n" + b"".join(mine))
+  assert time.monotonic() - started < 5
+  assert set(mine) <= set(result.splitlines(keepends=True))
