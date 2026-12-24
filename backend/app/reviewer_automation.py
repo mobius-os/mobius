@@ -228,9 +228,15 @@ def supersede_post(
   db: Session, claim, *, error: str, refund_grant: bool = True,
 ) -> None:
   """Close a pre-write freshness race without charging a public-post slot."""
+  # The refund can run off the event loop, beside another claim or refund: hold
+  # the write lock from the read of the counts to their write, as claim_post does.
+  db.commit()
+  db.execute(text("BEGIN IMMEDIATE"))
   grant = _charged_grant(db, claim) if refund_grant else None
   if grant is not None:
-    grant.daily_posts_used = max(0, int(grant.daily_posts_used or 0) - 1)
+    # A later day's count never held this claim.
+    if grant.daily_window == claim.claimed_at.date().isoformat():
+      grant.daily_posts_used = max(0, int(grant.daily_posts_used or 0) - 1)
     round_key = f"{claim.repository.lower()}#{claim.pr_number}"
     rounds = dict(grant.rounds_json or {})
     if int(rounds.get(round_key, 0)) > 1:
