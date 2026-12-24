@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from sqlalchemy import Text, cast, literal_column, or_, text
+from sqlalchemy import Text, and_, cast, literal_column, or_, text
 from sqlalchemy.orm import Session, load_only
 from starlette.concurrency import run_in_threadpool
 
@@ -161,6 +161,7 @@ from app.providers import (
   get_skill_path,
   provider_runtime_kind,
   registered_provider,
+  selectable_provider_ids,
 )
 from app.runner_registry import registry
 from app.runtime_types import prompt_not_sent_result
@@ -2212,6 +2213,16 @@ LIMIT_AUTO_RESUME_STAGGER_SECS = 30.0
 # small batches; RuntimeSupervisors drains a successful remainder promptly.
 RESTART_AUTO_RESUME_BATCH_SIZE = 2
 _next_limit_auto_resume_at = 0.0
+# A limit park's check time is its latest retry, not its earliest: a reported
+# reset can stay days ahead after the account is usable again. Once per interval
+# the sweep also asks the providers of opted-in parks for a usage reading, and
+# retries once it shows room.
+LIMIT_READY_PROBE_INTERVAL_SECS = 10 * 60.0
+# The first early retry waits this long after the park, doubled for each
+# earlier limit park in the same turn lineage, so a provider whose reading
+# disagrees with its refusals costs a few retries rather than one per probe.
+LIMIT_READY_RETRY_BASE_DELAY = timedelta(minutes=30)
+_next_limit_ready_probe_at = 0.0
 _RESTART_AUTHORIZATION_UNSET = object()
 
 
@@ -2250,6 +2261,104 @@ def _claim_limit_auto_resume_slot(now: float | None = None) -> bool:
     return False
   _next_limit_auto_resume_at = now + LIMIT_AUTO_RESUME_STAGGER_SECS
   return True
+
+
+async def _limit_usage_reading(provider_id: str) -> dict:
+  """Read the provider's usage; a failure is a reading that proves nothing."""
+  from app import provider_usage
+  try:
+    return await provider_usage.read_provider_usage(
+      provider_id, get_settings().data_dir,
+    )
+  except Exception:
+    _get_logger().warning(
+      "limit-park usage probe failed provider=%s", provider_id, exc_info=True,
+    )
+    return {}
+
+
+def _early_limit_retry_allowed(
+  db: Session, run: models.ChatRun, now: datetime,
+) -> bool:
+  """Whether this park has waited long enough for an early retry."""
+  if run.ended_at is None:
+    return False
+  parked_for = now - run.ended_at.replace(tzinfo=None)
+  waited = parked_for // LIMIT_READY_RETRY_BASE_DELAY
+  if waited < 1:
+    return False
+  root_id = run.root_run_id or run.id
+  earlier_limit_parks = db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == run.chat_id,
+    or_(
+      models.ChatRun.root_run_id == root_id,
+      models.ChatRun.id == root_id,
+    ),
+    models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS),
+    models.ChatRun.started_at < run.started_at,
+  ).count()
+  return waited >= 1 << earlier_limit_parks
+
+
+def _early_limit_parks(
+  db: Session, now: datetime,
+) -> list[tuple[models.ChatRun, str, str | None]]:
+  """Opted-in limit parks that may retry early, each with provider and model.
+
+  Not capped: a cap could hide a resumable chat behind ones that must wait.
+  """
+  from app.chat_visibility import coerce_agent_settings
+  parks = (
+    db.query(models.ChatRun, models.Chat.provider, models.Chat.agent_settings_json)
+    .join(models.Chat, models.Chat.id == models.ChatRun.chat_id)
+    .filter(models.ChatRun.status == "parked")
+    .filter(models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS))
+    .filter(models.ChatRun.parked_until > now)
+    .filter(models.Chat.auto_resume_on_limit.is_(True))
+    .filter(models.Chat.deleted_at.is_(None))
+    .order_by(models.ChatRun.parked_until.asc(), models.ChatRun.id.asc())
+    .all()
+  )
+  return [
+    (
+      run,
+      run.provider or chat_provider,
+      coerce_agent_settings(agent_settings).get("model"),
+    )
+    for run, chat_provider, agent_settings in parks
+    if _early_limit_retry_allowed(db, run, now)
+  ]
+
+
+async def _limit_parks_with_confirmed_allowance(
+  db: Session, now: datetime,
+) -> list[models.ChatRun]:
+  """Limit parks before their check time whose provider confirms room.
+
+  Runs at most once per probe interval. The sweep still applies every resume
+  rule and its pacing to these rows; a row it would not resume keeps waiting
+  for its check time. `db` must be the sweep's own session.
+  """
+  global _next_limit_ready_probe_at
+  monotonic_now = _limit_auto_resume_now()
+  if monotonic_now < _next_limit_ready_probe_at:
+    return []
+  _next_limit_ready_probe_at = monotonic_now + LIMIT_READY_PROBE_INTERVAL_SECS
+  provider_ids = {provider_id for _, provider_id, _ in _early_limit_parks(db, now)}
+  if not provider_ids:
+    return []
+  # A usage read can take seconds, so end the read transaction first. Then
+  # judge the parks as they are now: a chat may have moved on or changed model.
+  db.rollback()
+  readings = {
+    provider_id: await _limit_usage_reading(provider_id)
+    for provider_id in provider_ids
+  }
+  from app.provider_usage import usage_confirms_allowance
+  return [
+    run for run, provider_id, model in _early_limit_parks(db, now)
+    if usage_confirms_allowance(readings.get(provider_id, {}), model)
+  ]
 
 
 def _has_unanswered_question(chat: models.Chat | None) -> bool:
@@ -2716,10 +2825,14 @@ async def sweep_reset_parks(
 
   A due park is a `chat_runs` row whose
   ``status`` is ``parked`` or ``resume_pending`` and whose
-  `parked_until` has passed. Provider limits use a bounded retry/check time;
-  a planned restart is parked by the drain itself with a due time of now. Each pass
-  processes a bounded oldest-first batch so a large backlog cannot monopolize
-  the event loop or produce an unbounded burst of database work. For each row:
+  `parked_until` has passed. Provider limits use a bounded retry/check time,
+  which is their latest retry: when nothing else is due, an opted-in limit
+  park may continue earlier once its provider's fresh usage reading shows
+  room (`_limit_parks_with_confirmed_allowance`); a park the sweep would not
+  resume waits for its check time. A planned restart is parked by the drain
+  itself with a due time of now. Each pass processes a bounded oldest-first
+  batch so a large backlog cannot monopolize the event loop or produce an
+  unbounded burst of database work. For each row:
 
     - Notify-only parks resolve first, then send one best-effort notification.
     - Auto-resume parks first become ``resume_pending``. The writer then
@@ -2815,11 +2928,19 @@ async def sweep_reset_parks(
       else:
         limit_resume_started = True
   try:
+    # A limit park already chosen to continue stays due, even when an early
+    # retry chose it before its check time.
     due = (
       db.query(models.ChatRun)
       .filter(models.ChatRun.status.in_(models.CONTINUATION_RUN_STATUSES))
       .filter(models.ChatRun.parked_until.isnot(None))
-      .filter(models.ChatRun.parked_until <= now)
+      .filter(or_(
+        models.ChatRun.parked_until <= now,
+        and_(
+          models.ChatRun.status == "resume_pending",
+          models.ChatRun.park_reason.in_(_LIMIT_PARK_REASONS),
+        ),
+      ))
       .order_by(models.ChatRun.parked_until.asc(), models.ChatRun.id.asc())
       .limit(CONTINUATION_SWEEP_BATCH_SIZE)
       .all()
@@ -2827,6 +2948,12 @@ async def sweep_reset_parks(
   except Exception:
     log.exception("sweep_reset_parks: query failed")
     return ContinuationSweepResult(tuple(resolved))
+  if not due and not limit_resume_started:
+    # Early retries are opportunistic; a usage read never delays due work.
+    try:
+      due = await _limit_parks_with_confirmed_allowance(db, now)
+    except Exception:
+      log.warning("sweep_reset_parks: early-retry query failed", exc_info=True)
   if not due:
     return ContinuationSweepResult(tuple(resolved))
   chat_ids = {run.chat_id for run in due}
@@ -2969,6 +3096,11 @@ async def sweep_reset_parks(
     chat = chats.get(chat_id)
     chat_gone = chat is None or chat.deleted_at is not None
     auto_resume = wants_auto_resume(chat, run)
+    if not auto_resume and run.status == "parked" and run.parked_until > now:
+      # Only an automatic resume may act before the check time; a waiting park
+      # is not notified or resolved early. One already chosen to continue but
+      # no longer wanted resolves now, so it cannot stay due until then.
+      continue
     if auto_resume and run.park_reason in RESOURCE_PARK_REASONS:
       # A continuation started while memory or storage is still short only
       # re-parks and saves another identical waiting card (dozens per chat
@@ -5824,8 +5956,10 @@ async def run_chat(
     # In a shared project the agent works in its own copy and publishes
     # through the project's write path (agent_workspaces). (Imported here:
     # the project modules import this one.)
-    from app import agent_workspaces
-    async with agent_workspaces.session(chat_id):
+    # Its work, that last publish included, becomes a version of the
+    # project's history.
+    from app import agent_workspaces, project_history
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6599,6 +6733,19 @@ def _read_turn_context(
     )
 
 
+def helper_providers_env(data_dir: str, *, confined: bool) -> str:
+  """The providers spawn_agent offers this run (``MOBIUS_HELPER_PROVIDERS``).
+
+  An app's confined agent may start helpers only on the room providers
+  (``routes/delegations.py``); a confined project room is offered no helpers.
+  """
+  from app.agent_roles import ROOM_PROVIDERS
+  return ",".join(
+    pid for pid in selectable_provider_ids(data_dir)
+    if not confined or pid in ROOM_PROVIDERS
+  )
+
+
 def _coordination_tools_enabled(room_role) -> bool:
   """Whether this turn's agent is offered the peer tools.
 
@@ -6971,7 +7118,9 @@ async def _run_chat_impl_with_db(
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
   # saves them and hides them from the owner.
-  silent_chat_note = bool(chat_id) and room_role is None
+  # A shared project's agent keeps none, but names its turn's version there.
+  names_change_only = room_project is not None and room_role.spec.data == "write"
+  silent_chat_note = bool(chat_id) and (room_role is None or names_change_only)
 
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
@@ -7194,6 +7343,9 @@ async def _run_chat_impl_with_db(
   base_env[RUN_MARKER_ENV] = run_marker(run_token)
   # Helpers default to the delegating agent's own provider (spawn_agent).
   base_env["MOBIUS_AGENT_PROVIDER"] = provider_id or DEFAULT_PROVIDER
+  base_env["MOBIUS_HELPER_PROVIDERS"] = helper_providers_env(
+    get_settings().data_dir, confined=room_role is not None,
+  )
   if run_policy is None:
     base_env["MOBIUS_RUN_TOKEN"] = run_token
   else:
@@ -7448,7 +7600,7 @@ async def _run_chat_impl_with_db(
   # started before the instruction existed, or a custom prompt replaced the
   # constitution), plus a one-time report of blocks the last turn could not
   # save.
-  if silent_chat_note:
+  if silent_chat_note and not names_change_only:
     from app.silent_chat_note import turn_context as note_turn_context
     note_context = await asyncio.to_thread(
       note_turn_context, settings.data_dir, chat_id, run_token,
@@ -7639,6 +7791,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7829,7 +7982,7 @@ async def _run_chat_impl_with_db(
       session_ids=(session_id, (branch_fork or {}).get("session_id")),
     )
     claude_session_id = session_id
-    # A helper on a shared host resumes through its host (or is reseeded
+    # A helper on a shared host resumes through its host (or is refused
     # there); only a private Claude session needs a resumable transcript.
     if helper_host_key is None and session_id and (session_retired or not _resumable(
       session_id, cwd, sdk_env.get("CLAUDE_CONFIG_DIR")
@@ -7859,6 +8012,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider

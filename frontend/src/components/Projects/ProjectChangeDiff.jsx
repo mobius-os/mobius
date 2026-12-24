@@ -7,6 +7,7 @@ import DiffView from '../DiffView/DiffView.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
 import { changeTree, gitStatusPresentation } from '../../lib/projectGit.js'
 import { sharedEdges, splitDiffRows } from '../../lib/projectSplitDiff.js'
+import { gapHeader, useFoldedFile } from './DiffGaps.jsx'
 
 export function ChangeLineCounts({ additions, deletions, truncated = false }) {
   if (!Number.isFinite(additions) || !Number.isFinite(deletions)) return null
@@ -14,12 +15,15 @@ export function ChangeLineCounts({ additions, deletions, truncated = false }) {
 }
 
 // `layout` is 'split' (the last commit on the left, the file now on the right)
-// or 'unified'.
-export function ProjectFileDiff({ query, changed, dirty, layout = 'unified' }) {
-  const file = useMemo(() => parseUnifiedDiff(query.data?.patch || '')[0], [query.data?.patch])
+// or 'unified'. Unchanged lines away from a change are folded, and open where
+// the diff holds them (`query.data.whole`); `showAll` opens them all.
+export function ProjectFileDiff({ query, changed, dirty, layout = 'unified', labels, showAll = false, onFoldable }) {
+  const parsed = useMemo(() => parseUnifiedDiff(query.data?.patch || '')[0], [query.data?.patch])
+  const { file, open } = useFoldedFile(parsed, { whole: !!query.data?.whole, showAll, onFoldable })
+  const hunkHeader = hunk => gapHeader(hunk, open)
   return <div className="project-file-diff">
     {dirty && <p role="status">Showing saved changes. Your unsaved draft is preserved in Code.</p>}
-    {!changed ? <p>No saved changes against HEAD.</p> : query.isPending ? <p role="status">Loading diff…</p> : query.isError ? <div role="alert"><p>Could not load this diff.</p><button type="button" onClick={() => query.refetch()}>Retry diff</button></div> : query.data?.binary ? <p>Binary file changed. Open Preview to inspect the saved file.</p> : file ? (layout === 'split' ? <SplitDiff file={file} /> : <DiffView file={file} />) : <p>No text diff available.</p>}
+    {!changed ? <p>No saved changes against HEAD.</p> : query.isPending ? <p role="status">Loading diff…</p> : query.isError ? <div role="alert"><p>Could not load this diff.</p><button type="button" onClick={() => query.refetch()}>Retry diff</button></div> : query.data?.binary ? <p>Binary file changed. Open Preview to inspect the saved file.</p> : file ? (layout === 'split' ? <SplitDiff file={file} labels={labels} hunkHeader={hunkHeader} /> : <DiffView file={file} hunkHeader={hunkHeader} />) : <p>No text diff available.</p>}
     {query.data?.truncated && <p>Diff truncated for this large file.</p>}
   </div>
 }
@@ -42,17 +46,18 @@ function SplitSide({ line, other, side }) {
 }
 
 // The last commit on the left, the file now on the right; paired rows line up
-// and the changed words inside a paired line are highlighted.
-export function SplitDiff({ file, labels = ['Last commit', 'Now'] }) {
+// and the changed words inside a paired line are highlighted. `labels` null
+// where something above already names the two sides.
+export function SplitDiff({ file, labels = ['Last commit', 'Now'], hunkHeader }) {
   if (file.binary) return <div className="project-split-diff__message">Binary file — no preview</div>
   const hunks = Array.isArray(file.hunks) ? file.hunks : []
   if (hunks.length === 0) return <div className="project-split-diff__message">No textual changes to preview.</div>
   return (
     <div className="project-split-diff" role="region" aria-label={file.path ? `Side-by-side diff for ${file.path}` : 'Side-by-side diff'} tabIndex={0}>
-      <div className="project-split-diff__head"><span>{labels[0]}</span><span>{labels[1]}</span></div>
+      {labels && <div className="project-split-diff__head"><span>{labels[0]}</span><span>{labels[1]}</span></div>}
       {hunks.map((hunk, hunkIndex) => (
         <div className="project-split-diff__hunk" key={`${hunk.header}-${hunkIndex}`}>
-          <div className="project-split-diff__hunk-header"><code>{hunk.header}</code></div>
+          {hunkHeader(hunk)}
           {splitDiffRows(hunk.lines).map((row, rowIndex) => row.kind === 'meta' ? (
             <div className="project-split-diff__meta" key={rowIndex}><code>{row.text}</code></div>
           ) : (

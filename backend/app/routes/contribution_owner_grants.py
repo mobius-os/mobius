@@ -178,6 +178,11 @@ def _stat_changes(diff_stat) -> dict | None:
 async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
   body = ask.body
   target, repo, pull, checks, facts = await _read(direct_merge._read_mergeable_pull, body)
+  if chat_approval:
+    # Never ask the owner to approve a merge the merge guard will refuse (UNSTABLE, a working agent, ...).
+    # The owner's own Merge button keeps its sheet: the "Where it stands" line helps them decide.
+    async with routes._chat_status_job(ask.db, ask.principal.owner.id, body.repo, body.number) as job:
+      direct_merge._require_clear(target, repo, pull, checks, {**facts, "job": job()})
   method = direct_merge._method_to_send(body.method, repo, checks)
   verb = MERGE_VERBS[method]
   sheet = _sheet(f"Merge {body.repo}#{body.number}", [

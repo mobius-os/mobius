@@ -772,7 +772,7 @@
   cursor: pointer;
 }
 .drawer__project-chip .project-identity-icon { flex: 0 0 16px; }
-.drawer__project-chip span {
+.drawer__project-chip > span:last-child {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1203,6 +1203,21 @@
   color: var(--m-dot-accent, var(--accent));
   background: currentColor;
   /* The shared status-dot ring (--m-dot-ring in index.css). */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
+}
+
+/* An automatic update left the owner a step (Review update, Finish update, a
+   restart, help). The shared 6px status dot and ring (--m-dot-ring in
+   index.css) in the amber marker colour. Drawn as a border, not a fill, so it
+   survives forced-colors mode, which drops backgrounds. */
+.drawer__update-dot {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  color: var(--m-dot-warning, var(--warning));
+  border: 3px solid currentColor;
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 

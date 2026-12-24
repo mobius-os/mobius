@@ -33,7 +33,6 @@ import {
 } from 'react'
 import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
@@ -201,6 +200,7 @@ import { useChatQuestionActivation, useChatQuestionReveal } from './hooks/useCha
 import {
   highlightSearchTerms,
 } from '../../lib/searchTermHighlight.js'
+import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
 import { composerHistoryFromMessages } from './composerHistory.js'
 import { createQueuedEditOrder } from './queuedEditOrder.js'
 import { createFileDragHandlers } from './dragUpload.js'
@@ -294,6 +294,7 @@ import {
 } from './composerTextareaSizing.js'
 import {
   needsModelSelection,
+  newChatInfo,
   selectedChatModel,
 } from './modelSelectionPolicy.js'
 import { collectChatDiffs } from './chatDiffs.js'
@@ -434,6 +435,7 @@ export default function ChatView({
   chatId,
   newChatSession = null,
   onNewChatSubmit,
+  onNewChatChoice,
   onNewChatRetry,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
@@ -534,6 +536,9 @@ export default function ChatView({
   const searchReveal = searchActivationRef.current.reveal
   const searchRevealConsumed = searchActivationRef.current.consumedId === searchReveal?.id
   const searchRevealCleanupRef = useRef(() => {})
+  // A reveal that first opened a reply's folded line (see the reveal effect).
+  const [foldRevealed, setFoldRevealed] = useState(0)
+  const foldRevealedRef = useRef(null)
   useEffect(() => () => searchRevealCleanupRef.current(), [])
   const questionActivation = useChatQuestionActivation({
     chatId, hidden, searchRevealId: searchReveal?.id,
@@ -2154,6 +2159,15 @@ export default function ChatView({
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
     setChatInfo(newChatSession.chatInfo)
   }, [newChatSession?.chatInfo, newChatSession?.materialized, setChatInfo])
+
+  // Until its row exists, a New Chat shows the agent it will be created with.
+  const modelPrefs = modelQueries.prefs.useQuery({ enabled: provisionalNewChat }).data
+  const agentInfo = chatInfo
+    ?? (newChatSession ? newChatInfo(modelPrefs?.selected_agent, newChatSession.choice) : null)
+
+  // Still true once the row exists, so an empty chat's context keeps reading 0.
+  const neverStarted = provisionalNewChat
+    || (!!chatInfo && !chatInfo.has_assistant_turns && messages.length === 0)
 
   // The running turn's latest context reading. The pane is keyed by chat, so
   // it never outlives this chat's stream.
@@ -6192,19 +6206,21 @@ export default function ChatView({
 
   const newChatStatusMessage = !provisionalNewChat
     ? null
-    : newChatSession.submitted
-      ? (newChatSession.failure === 'offline'
-          ? 'Queued — your message will send when Möbius reconnects.'
-          : (newChatSession.failure
-              ? 'Queued — waiting to start this chat.'
-              : 'Queued — starting this chat…'))
-      : (newChatSession.failure === 'offline'
-          ? 'You’re offline — your draft is safe.'
-          : (newChatSession.failure === 'queue'
-              ? 'Couldn’t queue this message — your draft is safe.'
-              : (newChatSession.failure
-                  ? 'Couldn’t start a new chat — your draft is safe.'
-                  : null)))
+    : newChatSession.failure === 'refused'
+      ? `${newChatSession.submitted ? 'Queued — your' : 'Your'} chosen model wasn’t accepted. Pick another, or Retry to use your default.`
+      : newChatSession.submitted
+        ? (newChatSession.failure === 'offline'
+            ? 'Queued — your message will send when Möbius reconnects.'
+            : (newChatSession.failure
+                ? 'Queued — waiting to start this chat.'
+                : 'Queued — starting this chat…'))
+        : (newChatSession.failure === 'offline'
+            ? 'You’re offline — your draft is safe.'
+            : (newChatSession.failure === 'queue'
+                ? 'Couldn’t queue this message — your draft is safe.'
+                : (newChatSession.failure
+                    ? 'Couldn’t start a new chat — your draft is safe.'
+                    : null)))
 
   // Collect the question keys currently live in streamItems so MsgContent
   // can suppress any persisted question block that is already rendered by
@@ -6322,6 +6338,18 @@ export default function ChatView({
         highlight = highlightSearchTerms(row, searchReveal.terms)
       }
     }
+    // Words only in a folded note: its reply opens the line, and this runs
+    // again on that render to reveal them, so the reader moves once.
+    if (!highlight.firstRange && foldRevealedRef.current !== searchReveal.id) {
+      const ask = new CustomEvent(REVEAL_FOLDED_EVENT, { bubbles: true, detail: { terms: searchReveal.terms, opened: false } })
+      row.dispatchEvent(ask)
+      if (ask.detail.opened) {
+        highlight.clear()
+        foldRevealedRef.current = searchReveal.id
+        setFoldRevealed(count => count + 1)
+        return
+      }
+    }
     row.classList.add('chat__msg--search-reveal')
     row.focus({ preventScroll: true })
     if (!revealAnchor(canonicalKey, 96, highlight.firstRange)) {
@@ -6352,6 +6380,7 @@ export default function ChatView({
     revealAnchor,
     searchReveal,
     searchRevealConsumed,
+    foldRevealed,
   ])
 
   useLayoutEffect(() => {
@@ -6372,10 +6401,8 @@ export default function ChatView({
   const {
     activeMirrorMsg,
     activeMirrorMsgIdx,
-    bridgeMsgIdx,
     hasLiveAssistantPayload,
     showActiveAssistantSurface,
-    trailingAssistantPartialIdx,
     useDbActivePayload,
     activeAssistantIsStreaming,
   } = useMemo(() => deriveActiveAssistantSelection({
@@ -6917,11 +6944,10 @@ export default function ChatView({
     : null
   // Shown words and the block's site belong to the server. Compact
   // transcript tool rows and tab-arrival time have no placement authority.
-  const ownerRequestsNow = ownerRequests
   const ownerTurnStarting = turnActive || questionPending
   // The requests the block can hold: open, or on their way from Submit.
-  const ownerLiveIds = useMemo(() => [...ownerRequestsNow.map(request => request.id), ...ownerPin.sending],
-    [ownerRequestsNow, ownerPin.sending])
+  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
+    [ownerRequests, ownerPin.sending])
   // The pin counts only while it holds one of them (ownerPinHolds).
   const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
   // While the owner is in the block, it holds whatever it draws since.
@@ -7131,7 +7157,7 @@ export default function ChatView({
     <OwnerRequestsPanel
       key={OWNER_REQUESTS_ROW_KEY}
       chatId={chatId}
-      requests={ownerRequestsNow}
+      requests={ownerRequests}
       authoritative={ownerProjectionFresh}
       hidden={ownerRequestsHidden}
       offscreen={hidden}
@@ -7153,7 +7179,7 @@ export default function ChatView({
     />
   )
   const ownerTracePlaces = questionTracePlaces(
-    displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequestsNow, ownerClosedAwaitingRecord, displayedMessages),
+    displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequests, ownerClosedAwaitingRecord, displayedMessages),
     ownerBlockAt, ownerPresentation, { rootOf: assistantReplyRoot, places: ownerRecordPlaces },
   )
   // An unanswered neighbour of an answered record at its own asking reply
@@ -7165,7 +7191,7 @@ export default function ChatView({
   const traceAfterAnswerIds = new Set()
   if (ownerFoldedForSend && ownerPresentation.sending.length && ownerBlockAt != null) {
     const blockRoot = assistantReplyRoot(displayedMessages[ownerBlockAt])
-    for (const request of ownerRequestsNow) {
+    for (const request of ownerRequests) {
       if (request.asking_run_id === blockRoot && !ownerPresentation.sending.includes(request.id)) traceAfterAnswerIds.add(request.id)
     }
   }
@@ -7199,14 +7225,14 @@ export default function ChatView({
   // draws, as the panel reports. Its report only adds: the open list decides
   // the first render, so the opening scroll restore sees the final layout.
   const ownerBlockShows = (!hasUnloadedNewer || ownerPinned) && (ownerBlockDraws
-    || (ownerPresentation.showOpenEntries && ownerRequestsNow.length > 0))
+    || (ownerPresentation.showOpenEntries && ownerRequests.length > 0))
   // The nudge points at the block only where it draws open entries.
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
   const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
-    scrollRef, footRef, isTouchPrimary() && (ownerRequestsNow.length > 0 || hasPendingQuestion),
-    ownerRequestsNow.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+    scrollRef, footRef, isTouchPrimary() && (ownerRequests.length > 0 || hasPendingQuestion),
+    ownerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
   )
   const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
     // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
@@ -7288,7 +7314,7 @@ export default function ChatView({
         <LazySurface key={chatId} label="context-panel" onDismiss={() => setShowContextPanel(false)}>
           <ContextPanel
             chatId={chatId}
-            started={!provisionalNewChat}
+            started={!neverStarted}
             provider={chatInfo?.provider}
             providerSessionId={chatInfo?.session_id}
             model={selectedChatModel(chatInfo)}
@@ -7843,18 +7869,18 @@ export default function ChatView({
               // does); it reads usage when it is shown again.
               usageEnabled={!embedded && (!hidden || keepTranscriptPainted)}
               chatId={chatId}
-              provider={chatInfo?.provider}
-              providerSessionId={chatInfo?.session_id}
-              model={selectedChatModel(chatInfo)}
+              provider={agentInfo?.provider}
+              providerSessionId={agentInfo?.session_id}
+              model={selectedChatModel(agentInfo)}
               liveContext={liveContext}
-              started={!provisionalNewChat}
+              started={!neverStarted}
             >
               {({ icon, ariaLabel, providerUsage }) => (
               <ComposerPopover
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? agentInfo : null}
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
@@ -7881,6 +7907,7 @@ export default function ChatView({
                   embedded ? undefined : handleAutoResumeSettingsChange
                 }
                 onChangeChatInfo={mergeChatInfo}
+                onNewChatChoice={provisionalNewChat ? onNewChatChoice : null}
                 onOpenProviderSettings={onOpenProviderSettings}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}

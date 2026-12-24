@@ -298,7 +298,6 @@ export default function QuestionCard({
   const pendingSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().pending, () => resolveDraft().pending)
   const committedSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().committed, () => resolveDraft().committed)
   const sharedSubmitError = useSyncExternalStore(subscribeDraft, () => resolveDraft().submitError, () => resolveDraft().submitError)
-  const notifyDraft = useCallback((live) => { for (const notify of live.listeners) notify() }, [])
   const setAnswers = useCallback((updater) => {
     const live = resolveDraft()
     live.answers = typeof updater === 'function' ? updater(live.answers) : updater

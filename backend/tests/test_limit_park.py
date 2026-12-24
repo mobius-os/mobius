@@ -1840,6 +1840,319 @@ def test_limit_auto_resumes_are_staggered_not_blocked_by_live_work(
     chat_mod.discard_starting(second)
 
 
+# -- early retry once the provider reports room ---------------------------------
+
+def _stale_reset_park(
+  cid: str, token: str, *, auto_resume=True, parked_for=timedelta(hours=1),
+  status="parked",
+):
+  """A usage-limit park whose reported reset is still days away."""
+  _seed_chat(cid, auto_resume=auto_resume)
+  now = datetime.now(UTC).replace(tzinfo=None)
+  _seed_run(
+    cid, token, status=status, park_reason="usage_limit",
+    parked_until=now + timedelta(days=5),
+  )
+  with SessionLocal() as db:
+    db.get(models.ChatRun, token).ended_at = now - parked_for
+    db.commit()
+
+
+def _usage_reading(*used_percents, state="ready", stale=False, **extra):
+  return {
+    "state": state,
+    "stale": stale,
+    "windows": [
+      {"id": f"window-{index}", "used_percent": used}
+      for index, used in enumerate(used_percents)
+    ],
+    **extra,
+  }
+
+
+def _fake_usage(monkeypatch, reading):
+  reads = []
+
+  async def read(provider_id, data_dir, **kwargs):
+    del data_dir, kwargs
+    reads.append(provider_id)
+    return reading
+
+  monkeypatch.setattr("app.provider_usage.read_provider_usage", read)
+  return reads
+
+
+def _record_continuations(monkeypatch):
+  scheduled = []
+  monkeypatch.setattr(
+    chat_mod, "_schedule_continuation",
+    lambda **kwargs: scheduled.append(kwargs),
+  )
+  monkeypatch.setattr(
+    "app.push.notify_owner_async",
+    _async_notify(lambda db, owner_id, **kw: "notif-id"),
+  )
+  return scheduled
+
+
+def test_opted_in_limit_park_continues_before_a_stale_reset_once_the_provider_reports_room(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  reads = _fake_usage(monkeypatch, _usage_reading(6, 14))
+  cid = "early-ready"
+  _stale_reset_park(cid, f"rt-{cid}")
+
+  try:
+    assert _run_sweep() == [cid]
+    assert reads == ["claude"]
+    assert [item["chat_id"] for item in scheduled] == [cid]
+    assert _run_row(f"rt-{cid}")["status"] == "completed"
+  finally:
+    chat_mod.discard_starting(cid)
+
+
+@pytest.mark.parametrize("reading", [
+  _usage_reading(100, 14),
+  _usage_reading(6, 14, stale=True),
+  _usage_reading(state="unavailable"),
+  _usage_reading(state="unavailable", refused=True),
+  _usage_reading(state="disconnected"),
+], ids=["window-full", "stale", "unavailable", "refused", "disconnected"])
+def test_limit_park_keeps_its_check_time_without_fresh_evidence_of_room(
+  owner_token, monkeypatch, reading,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  _fake_usage(monkeypatch, reading)
+  cid = "early-no-evidence"
+  _stale_reset_park(cid, f"rt-{cid}")
+
+  assert _run_sweep() == []
+  assert scheduled == []
+  assert _run_row(f"rt-{cid}")["status"] == "parked"
+
+
+def test_ready_reading_never_resolves_or_notifies_a_park_it_would_not_resume(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  notices = []
+  monkeypatch.setattr(
+    "app.push.notify_owner_async",
+    _async_notify(lambda db, owner_id, **kw: notices.append(kw) or "notif-id"),
+  )
+  reads = _fake_usage(monkeypatch, _usage_reading(6, 14))
+  _stale_reset_park("early-notify-only", "rt-early-notify-only", auto_resume=False)
+  _stale_reset_park("early-question", "rt-early-question")
+  _set_pending_question("early-question", "q-open")
+
+  assert _run_sweep() == []
+  assert scheduled == []
+  assert notices == []
+  assert _run_row("rt-early-notify-only")["status"] == "parked"
+  assert _run_row("rt-early-question")["status"] == "parked"
+  # A chat that did not opt in to automatic retries never triggers a probe.
+  _set_pending_question("early-question", None)
+  with SessionLocal() as db:
+    db.get(models.Chat, "early-question").auto_resume_on_limit = False
+    db.commit()
+  chat_mod._next_limit_ready_probe_at = 0.0
+  reads.clear()
+  assert _run_sweep() == []
+  assert reads == []
+
+
+def test_early_retries_are_considered_at_most_once_per_interval(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  _record_continuations(monkeypatch)
+  clock = [100.0]
+  monkeypatch.setattr(chat_mod, "_limit_auto_resume_now", lambda: clock[0])
+  reads = _fake_usage(monkeypatch, _usage_reading(100, 14))
+  _stale_reset_park("probe-a", "rt-probe-a")
+  _stale_reset_park("probe-b", "rt-probe-b")
+
+  assert _run_sweep() == []
+  assert _run_sweep() == []
+  assert reads == ["claude"]
+
+  clock[0] += chat_mod.LIMIT_READY_PROBE_INTERVAL_SECS
+  assert _run_sweep() == []
+  assert reads == ["claude", "claude"]
+
+
+def test_early_retry_waits_longer_after_each_limit_park_in_the_same_lineage(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  reads = _fake_usage(monkeypatch, _usage_reading(6, 14))
+  base = chat_mod.LIMIT_READY_RETRY_BASE_DELAY
+  monkeypatch.setattr(chat_mod, "LIMIT_READY_PROBE_INTERVAL_SECS", 0.0)
+
+  _stale_reset_park("early-fresh", "rt-early-fresh", parked_for=base / 2)
+  assert _run_sweep() == []
+  assert reads == []
+
+  cid = "early-lineage"
+  _stale_reset_park(cid, f"rt-{cid}", parked_for=base * 1.5)
+  _seed_run(
+    cid, f"rt-{cid}-first", status="completed", park_reason="usage_limit",
+    started_offset=-7200,
+  )
+  with SessionLocal() as db:
+    db.get(models.ChatRun, f"rt-{cid}").root_run_id = f"rt-{cid}-first"
+    db.commit()
+  # One earlier limit park in this lineage doubles the wait to 2x the base.
+  assert _run_sweep() == []
+  assert scheduled == []
+
+  with SessionLocal() as db:
+    db.get(models.ChatRun, f"rt-{cid}").ended_at = (
+      datetime.now(UTC).replace(tzinfo=None) - base * 2.5
+    )
+    db.commit()
+  try:
+    assert _run_sweep() == [cid]
+    assert [item["chat_id"] for item in scheduled] == [cid]
+    assert _run_row("rt-early-fresh")["status"] == "parked"
+  finally:
+    chat_mod.discard_starting(cid)
+
+
+def test_due_parks_are_settled_without_waiting_on_a_usage_read(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  reads = _fake_usage(monkeypatch, _usage_reading(6, 14))
+  _due_park("due-first", "rt-due-first")
+  _stale_reset_park("early-later", "rt-early-later")
+
+  assert _run_sweep() == ["due-first"]
+  assert reads == []
+  assert _run_row("rt-early-later")["status"] == "parked"
+
+  try:
+    assert _run_sweep() == ["early-later"]
+    assert reads == ["claude"]
+    assert [item["chat_id"] for item in scheduled] == ["early-later"]
+  finally:
+    chat_mod.discard_starting("early-later")
+
+
+def test_an_early_retry_held_by_the_stagger_starts_on_a_later_sweep(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  cid = "early-pending"
+  _stale_reset_park(cid, f"rt-{cid}", status="resume_pending")
+
+  try:
+    assert _run_sweep() == [cid]
+    assert [item["chat_id"] for item in scheduled] == [cid]
+  finally:
+    chat_mod.discard_starting(cid)
+
+
+def test_a_cancelled_early_retry_does_not_hold_back_other_chats(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  _fake_usage(monkeypatch, _usage_reading(6, 14))
+  # Chosen to continue early, then the owner turned automatic retries off.
+  _stale_reset_park(
+    "early-cancelled", "rt-early-cancelled", auto_resume=False,
+    status="resume_pending",
+  )
+  _stale_reset_park("early-next", "rt-early-next")
+
+  try:
+    assert _run_sweep() == ["early-cancelled"]
+    assert _run_sweep() == ["early-next"]
+    assert [item["chat_id"] for item in scheduled] == ["early-next"]
+  finally:
+    chat_mod.discard_starting("early-next")
+
+
+def test_waiting_chats_never_hide_one_that_can_resume_early(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  _fake_usage(monkeypatch, _usage_reading(6, 14))
+  monkeypatch.setattr(chat_mod, "CONTINUATION_SWEEP_BATCH_SIZE", 2)
+  for index in range(3):
+    cid = f"early-a-waiting-{index}"
+    _stale_reset_park(cid, f"rt-{cid}")
+    _set_pending_question(cid, f"q-{index}")
+  _stale_reset_park("early-z", "rt-early-z")
+
+  try:
+    assert _run_sweep() == ["early-z"]
+    assert [item["chat_id"] for item in scheduled] == ["early-z"]
+  finally:
+    chat_mod.discard_starting("early-z")
+
+
+def test_early_retry_judges_room_for_the_chats_own_model(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  reading = _usage_reading(6)
+  reading["windows"].append({"id": "seven_day_opus", "used_percent": 100})
+  _fake_usage(monkeypatch, reading)
+  for cid, model in (("early-opus", "claude-opus-5-5"), ("early-sonnet", "claude-sonnet-5")):
+    _stale_reset_park(cid, f"rt-{cid}")
+    with SessionLocal() as db:
+      db.get(models.Chat, cid).agent_settings_json = {"model": model}
+      db.commit()
+
+  try:
+    assert _run_sweep() == ["early-sonnet"]
+    assert _run_row("rt-early-opus")["status"] == "parked"
+    assert [item["chat_id"] for item in scheduled] == ["early-sonnet"]
+  finally:
+    chat_mod.discard_starting("early-sonnet")
+
+
+def test_early_retry_judges_the_model_chosen_when_the_provider_answers(
+  owner_token, monkeypatch,
+):
+  del owner_token
+  scheduled = _record_continuations(monkeypatch)
+  cid = "early-switched"
+  _stale_reset_park(cid, f"rt-{cid}")
+
+  def choose(model):
+    with SessionLocal() as db:
+      db.get(models.Chat, cid).agent_settings_json = {"model": model}
+      db.commit()
+
+  choose("claude-sonnet-5")
+  reading = _usage_reading(6)
+  reading["windows"].append({"id": "seven_day_opus", "used_percent": 100})
+
+  async def switch_during_the_read(provider_id, data_dir):
+    del provider_id, data_dir
+    choose("claude-opus-5-5")
+    return reading
+
+  monkeypatch.setattr(
+    "app.provider_usage.read_provider_usage", switch_during_the_read,
+  )
+  assert _run_sweep() == []
+  assert scheduled == []
+  assert _run_row(f"rt-{cid}")["status"] == "parked"
+
+
 def test_restart_park_auto_continues_with_product_marker(
   owner_token, monkeypatch,
 ):

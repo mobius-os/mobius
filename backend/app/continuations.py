@@ -57,55 +57,44 @@ GOAL_SETTLEMENT_UNFINISHED_MESSAGE = (
 )
 
 
-def recovery_attempted(db, run, *, reason: str) -> bool:
-  """Fail closed when recovery was used or its exact lineage cannot be proven.
+def goal_follow_up_mark(goal) -> dict:
+  """What an automatic Goal follow-up records when it starts: its Goal and how
+  many of its tasks were complete then."""
+  from app.goal_plans import completed_task_count
+  return {"goal_id": goal.id, "completed_tasks": completed_task_count(goal)}
 
-  Manual owner Resume resets the budget. A broken chain is not evidence that
-  an attempt happened, only that another automatic attempt is not justified.
+
+def goal_follow_up_allowed(db, run, goal) -> bool:
+  """Whether a clean end of ``run`` may admit another automatic follow-up.
+
+  Each follow-up stores ``goal_follow_up_mark`` in its continuation control,
+  and resource, restart and capacity retries of that run carry it forward. A
+  run started by something new has none and may get one follow-up: an owner
+  send, a manual Resume, or a Wait, helper or dependency result. A run with a
+  mark earns another only when its Goal now has more completed tasks than when
+  that follow-up began, so a follow-up that completes nothing is the last.
+
+  The count is a high-water mark: reopening and recompleting a task is not
+  progress, and plan edits add or change tasks but never remove one.
   """
   from app import models
-  goal_id = run.goal_id if run is not None else None
-  seen = set()
-  while run is not None:
-    if run.id in seen:
-      return True
-    seen.add(run.id)
-    control = run.continuation_json or {}
-    if control.get("reason") == "manual":
-      return False
-    saved_goal_id = control.get("goal_id")
-    if "goal_id" in control and saved_goal_id is not None and saved_goal_id != goal_id:
-      # A terminal Goal may finish and mint its successor inside one physical
-      # settlement turn. The immutable carrier, not the rebound run, owns that
-      # earlier allowance. Unknown or nonterminal identities stay fail-closed.
-      if saved_goal_id is not None and not isinstance(saved_goal_id, str):
-        return True
-      previous_goal = db.get(models.ChatGoal, saved_goal_id) if saved_goal_id else None
-      current_goal = db.get(models.ChatGoal, goal_id) if goal_id else None
-      proven_boundary = (
-        current_goal is not None and current_goal.chat_id == run.chat_id
-        and previous_goal is not None and previous_goal.chat_id == run.chat_id
-        and previous_goal.status in {"completed", "cannot_complete", "cancelled"}
-      )
-      return not proven_boundary
-    if control.get("reason") == reason:
-      return True
-    predecessor = control.get("supersedes_run_token")
-    if not predecessor:
-      return False
-    previous = db.get(models.ChatRun, predecessor)
-    if previous is None or previous.chat_id != run.chat_id:
-      return True
-    if previous.goal_id != goal_id:
-      # Explicit Goal-less origin plus an actual Goal-less predecessor proves
-      # promotion; a NULL hint alone cannot bypass this Goal's earlier pass.
-      current_goal = db.get(models.ChatGoal, goal_id) if goal_id else None
-      return not ("goal_id" in control and saved_goal_id is None
-                  and previous.goal_id is None and current_goal is not None
-                  and current_goal.chat_id == run.chat_id)
-    run = previous
-  return False
-
+  from app.goal_plans import completed_task_count
+  control = run.continuation_json if isinstance(run.continuation_json, dict) else {}
+  mark = control.get("goal_follow_up")
+  if mark is None:
+    # A follow-up admitted before marks existed has spent its pass.
+    return control.get("reason") != "goal_settlement"
+  if not isinstance(mark, dict):
+    return False
+  if mark.get("goal_id") != goal.id:
+    # A follow-up may finish its Goal and start the next one in the same run.
+    # Only a finished earlier Goal of this chat proves that boundary.
+    previous_id = mark.get("goal_id")
+    previous = db.get(models.ChatGoal, previous_id) if isinstance(previous_id, str) else None
+    return (previous is not None and previous.chat_id == goal.chat_id == run.chat_id
+            and previous.status in {"completed", "cannot_complete", "cancelled"})
+  completed = mark.get("completed_tasks")
+  return isinstance(completed, int) and completed_task_count(goal) > completed
 
 
 HELPER_ANSWER_REASON = "helper_answer"
@@ -371,14 +360,14 @@ def continuation_protocol_source(
     "model_capacity": "Resume the interrupted owner work now that the selected model may be available.",
     "goal_settlement": (
       "The exact Goal remains open after a clean execution ended without an outcome or durable handoff. "
-      "This is one targeted settlement recovery, not permission to redo verified work or shrink the objective. "
+      "This is a targeted settlement follow-up, not permission to redo verified work or shrink the objective. "
       "Read the saved Goal and reconcile its checklist with the original request. Complete only if the original promised outcome is verified, not merely a milestone. "
       "Otherwise continue necessary authorized work in this run, or record a concrete owner question/approval (owner_input) "
       "with instructions and meaningful choices; never re-ask a step the owner declined, which is a "
       "manual hold for update_goal(defer). If unreachable, explain why, efforts and partial results, "
       "and seek actionable owner input before declaring Cannot complete. Use a durable Wait/helper only "
       "when it actually owns continuation. Do not end with optional Unpause or a prose promise. "
-      "This recovery will not automatically repeat."
+      "Without verified checklist progress in this run, this follow-up will not automatically repeat."
     ),
   }
   content = prompts.get(
@@ -412,6 +401,7 @@ def continuation_control_envelope(
   source_work_id: str | None = None, goal_id: str | None = None,
   supersedes_run_token: str | None = None,
   goal_revision: int | None = None,
+  goal_follow_up: dict | None = None,
   allow_low_storage: bool = False,
 ) -> dict:
   """Return the bounded durable half of a provider-only continuation."""
@@ -427,6 +417,8 @@ def continuation_control_envelope(
     envelope["supersedes_run_token"] = supersedes_run_token
   if goal_revision is not None:
     envelope["goal_revision"] = goal_revision
+  if goal_follow_up is not None:
+    envelope["goal_follow_up"] = goal_follow_up
   if allow_low_storage:
     envelope["allow_low_storage"] = True
   return envelope

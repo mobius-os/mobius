@@ -5,7 +5,7 @@
    after. The editor reads a held file again at every check for changes, so
    it sees the hold end and saves its typing. Drives the real ProjectFinder
    hooks. (A plain text file: a Markdown preview needs a DOM.) */
-import test, { after, beforeEach } from 'node:test'
+import test, { after, afterEach, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
@@ -14,6 +14,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/ProjectPdfPreview.jsx': {},
@@ -26,7 +27,8 @@ const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
 
 // The page, with its waits (the change check's cadence, autosave) shortened.
-const quick = (fn, ms) => setTimeout(fn, Math.min(ms, 20))
+let longestWait
+const quick = (fn, ms) => setTimeout(fn, Math.min(ms, longestWait))
 globalThis.window = Object.assign(new EventTarget(), { setTimeout: quick, clearTimeout, setInterval, clearInterval })
 globalThis.document ??= { addEventListener() {}, removeEventListener() {}, hidden: false, visibilityState: 'visible' }
 
@@ -56,7 +58,12 @@ function fileSource() {
     gitDiff: async () => json({ available: false }),
     readFile: async path => {
       own.reads += 1
-      return json({ content: own.files[path], revision: await revisionOf(own.files[path]), held: own.held })
+      // As the server does: whether it is held, then the file, both from
+      // before the answer goes out.
+      const { held, files: { [path]: content } } = own
+      const revision = await revisionOf(content)
+      await own.answer?.()
+      return json({ content, revision, held })
     },
     writeFile: async (path, content, expected) => {
       if (await revisionOf(own.files[path]) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
@@ -70,14 +77,25 @@ function fileSource() {
 }
 
 beforeEach(() => {
+  longestWait = 20
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 }
   server = { files: { 'notes.txt': 'one\n' }, held: null, pages: [], reads: 0, writes: [] }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
 })
 
+// A finder left mounted keeps checking for changes on the page's (shortened)
+// timer, so this file's process would never exit: each test's finder is
+// unmounted after it, however the test ended.
+const mounted = new Set()
+afterEach(() => {
+  for (const view of mounted) view.unmount()
+  mounted.clear()
+})
+
 function openFinder() {
   const props = { projectId: 'project-1', projectName: 'Notes', fileSource: fileSource(), file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
   const view = renderHook(next => ProjectFinder(next), props)
+  mounted.add(view)
   const all = () => elementsOf(view.result.current)
   return {
     view,
@@ -92,43 +110,48 @@ async function until(reached, ms = 3000) {
   return reached()
 }
 
+// Opens notes.txt for editing and returns its live session. The file read
+// hashes on a worker thread, so it can take more than a few turns.
+async function editNotes(finder) {
+  assert.ok(await until(() => finder.button(' Edit')), 'the file opens')
+  finder.button(' Edit').props.onClick()
+  assert.ok(await until(() => finder.editor()), 'the editor opens')
+  await settle()
+  return finder.editor().props.live
+}
+
 test('typing held behind shared typing saves once the checkpoint settles, with no change left to hear of', async () => {
   const finder = openFinder()
-  try {
-    await settle()
-    finder.button(' Edit').props.onClick()
-    await settle()
-    const live = finder.editor().props.live
-    live.onUp('one\n')
-    await settle()
-    finder.editor().props.onChange('one\nshared\n')
-    await settle()
-    // The server will not write the shared typing (no room): the session
-    // holds it, and this editor's typing on top waits.
-    server.held = { type: 'held', code: 'storage_low', message: 'No room.' }
-    live.onEnd({ reason: 'held', message: 'No room.', mounted: true, pending: true, text: 'one\nshared\nmine\n', base: 'one\nshared\n' })
-    assert.ok(await until(() => finder.editor()?.props.value === 'one\nshared\nmine\n'), 'the typing on top stays in the editor')
-    // Read again at every check while held; the file lacks the shared
-    // typing yet, which must not read as removed from the editor.
-    const readsHeld = server.reads
-    assert.ok(await until(() => server.reads >= readsHeld + 3), 'a held file is read at every check')
-    assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
-    assert.deepEqual(server.writes, [], 'held: nothing of it is saved')
-    // Recovery writes the shared typing; a read of that change still says
-    // held, as the checkpoint is saved just after.
-    server.files['notes.txt'] = 'one\nshared\n'
-    server.held = { type: 'held', code: 'unwritten' }
-    server.pages.push({ cursor: 1, changes: [{ path: 'notes.txt' }] })
-    const readsBefore = server.reads
-    assert.ok(await until(() => server.pages.length === 0 && server.reads > readsBefore), 'the change is read')
-    await new Promise(resolve => setTimeout(resolve, 100))
-    assert.deepEqual(server.writes, [], 'still held')
-    assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
-    // The checkpoint settles: no new revision, no change row.
-    server.held = null
-    assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'the typing on top saves')
-    assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
-  } finally { finder.view.unmount() }
+  const live = await editNotes(finder)
+  live.onUp('one\n')
+  await settle()
+  finder.editor().props.onChange('one\nshared\n')
+  await settle()
+  // The server will not write the shared typing (no room): the session
+  // holds it, and this editor's typing on top waits.
+  server.held = { type: 'held', code: 'storage_low', message: 'No room.' }
+  live.onEnd({ reason: 'held', message: 'No room.', mounted: true, pending: true, text: 'one\nshared\nmine\n', base: 'one\nshared\n' })
+  assert.ok(await until(() => finder.editor()?.props.value === 'one\nshared\nmine\n'), 'the typing on top stays in the editor')
+  // Read again at every check while held; the file lacks the shared
+  // typing yet, which must not read as removed from the editor.
+  const readsHeld = server.reads
+  assert.ok(await until(() => server.reads >= readsHeld + 3), 'a held file is read at every check')
+  assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
+  assert.deepEqual(server.writes, [], 'held: nothing of it is saved')
+  // Recovery writes the shared typing; a read of that change still says
+  // held, as the checkpoint is saved just after.
+  server.files['notes.txt'] = 'one\nshared\n'
+  server.held = { type: 'held', code: 'unwritten' }
+  server.pages.push({ cursor: 1, changes: [{ path: 'notes.txt' }] })
+  const readsBefore = server.reads
+  assert.ok(await until(() => server.pages.length === 0 && server.reads > readsBefore), 'the change is read')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.deepEqual(server.writes, [], 'still held')
+  assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
+  // The checkpoint settles: no new revision, no change row.
+  server.held = null
+  assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'the typing on top saves')
+  assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
 })
 
 // Every string the finder shows, for what a person can read.
@@ -137,10 +160,7 @@ const shown = finder => elementsOf(finder.view.result.current)
 
 async function openHeld() {
   const finder = openFinder()
-  await settle()
-  finder.button(' Edit').props.onClick()
-  await settle()
-  const live = finder.editor().props.live
+  const live = await editNotes(finder)
   live.onUp('one\n')
   await settle()
   server.held = { type: 'held', code: 'storage_low', message: 'No room.' }
@@ -163,25 +183,53 @@ test('the owner saves held typing herself, and what she typed on top follows', a
     },
   }
   const finder = await openHeld()
-  try {
-    assert.ok(await until(() => finder.button('Save it now')), 'the owner is offered the save')
-    assert.ok(!shown(finder).includes('No room.'), 'the message for collaborators is not shown to her')
-    await finder.button('Save it now').props.onClick()
-    assert.ok(await until(() => shown(finder).includes('Still no room.')), 'a save that did not land says so')
-    assert.deepEqual(server.writes, [])
-    refuse = false
-    await finder.button('Save it now').props.onClick()
-    assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'her own typing saves on top')
-    assert.ok(await until(() => !finder.button('Save it now')), 'nothing is held any more')
-    assert.deepEqual(asked, ['notes.txt', 'notes.txt'])
-  } finally { finder.view.unmount() }
+  assert.ok(await until(() => finder.button('Save it now')), 'the owner is offered the save')
+  assert.ok(!shown(finder).includes('No room.'), 'the message for collaborators is not shown to her')
+  await finder.button('Save it now').props.onClick()
+  assert.ok(await until(() => shown(finder).includes('Still no room.')), 'a save that did not land says so')
+  assert.deepEqual(server.writes, [])
+  refuse = false
+  await finder.button('Save it now').props.onClick()
+  assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'her own typing saves on top')
+  assert.ok(await until(() => !finder.button('Save it now')), 'nothing is held any more')
+  assert.deepEqual(asked, ['notes.txt', 'notes.txt'])
 })
 
 test('a collaborator sees why the typing waits, and no save of their own', async () => {
   const finder = await openHeld()
-  try {
-    assert.ok(!finder.button('Save it now'))
-    const text = shown(finder)
-    assert.ok(text.includes('kept and saved once it can be'), text)
-  } finally { finder.view.unmount() }
+  assert.ok(!finder.button('Save it now'))
+  const text = shown(finder)
+  assert.ok(text.includes('kept and saved once it can be'), text)
+})
+
+test('a read from before the hold ended, answering last, takes nothing back', async () => {
+  server.source = {
+    saveHeld: async path => {
+      server.files[path] = 'one\nshared\n'
+      server.held = null
+      return { held: null }
+    },
+  }
+  const finder = await openHeld()
+  assert.ok(await until(() => finder.button('Save it now')))
+  // The next check's read leaves with the file from before, and stalls.
+  let answerLate
+  let stalled = false
+  const late = new Promise(resolve => { answerLate = resolve })
+  server.answer = () => {
+    if (stalled) return null
+    stalled = true
+    return late
+  }
+  assert.ok(await until(() => stalled), 'a check reads the held file')
+  // The hold ends, and it answers before autosave gets to her typing.
+  longestWait = 300
+  finder.button('Save it now').props.onClick()
+  assert.ok(await until(() => !finder.button('Save it now') && !finder.button('Saving…')), 'the hold ends')
+  assert.deepEqual(server.writes, [])
+  answerLate()
+  assert.ok(await until(() => server.writes.length), 'her typing saves on top')
+  assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
+  assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
+  assert.ok(!finder.button('Load latest'), 'nothing to choose')
 })

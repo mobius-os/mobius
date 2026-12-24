@@ -13,6 +13,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/KeptTyping.jsx?hooks': {},
@@ -68,7 +69,7 @@ function fileSource(extra) {
     writeFile: async (path, content, expected) => {
       own.writes.push({ path, content })
       await own.holds.shift()
-      if (own.down) return json({ detail: 'Service unavailable' }, 503)
+      if (own.down) return json({ detail: 'That could not be saved.' }, 500)
       const now = own.files[path] === undefined ? null : await revisionOf(own.files[path])
       if (now !== expected) return json({ detail: { code: 'file_revision_conflict', message: 'Changed' } }, 409)
       own.files[path] = content
@@ -290,6 +291,31 @@ test('the same for a file left for another, shown again and typed in on the same
   assert.deepEqual(copied(), [])
 })
 
+test('an older save that gets no answer after newer typing was saved leaves nothing unsaved', async () => {
+  const finder = openFinder()
+  let lose
+  server.holds.push(new Promise((_, reject) => { lose = () => reject(new TypeError('Failed to fetch')) }))
+  await typing(finder, 'one\ntwo\nold\n')
+  finder.show('other.txt')
+  assert.ok(await until(() => server.writes.length === 1))
+  finder.show('notes.txt')
+  assert.ok(await until(() => finder.editor()?.props.value === 'one\ntwo\nold\n'))
+  finder.editor().props.onChange('one\ntwo\nnewest\n')
+  await settle()
+  finder.editor().props.onSave()
+  assert.ok(await until(() => server.files['notes.txt'] === 'one\ntwo\nnewest\n'))
+  await until(() => !closingAsks())
+  lose()
+  await settle()
+  finder.editor().props.onChange('one\ntwo\nnewest\nmore\n')
+  await settle()
+  finder.editor().props.onChange('one\ntwo\nnewest\n')
+  await settle()
+  assert.equal(closingAsks(), false)
+  assert.deepEqual(copied(), [])
+  assert.equal(server.files['notes.txt'], 'one\ntwo\nnewest\n')
+})
+
 test('typing in the sheet while the session still sends what was typed in the code keeps both, and someone else’s row', async () => {
   const finder = openFinder({ file: 'table.csv' })
   const base = 'a,b\n1,2\n3,4\n'
@@ -325,7 +351,7 @@ for (const coEdited of [false, true]) {
     else await typing(finder)
     server.images.add('notes.txt')
     window.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
-    assert.ok(await until(() => finder.button('Close file')))
+    assert.ok(await until(() => finder.button('Load latest')))
     assert.match(finder.text(), /replaced elsewhere/)
     assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
     finder.button('Keep as a new file').props.onClick()

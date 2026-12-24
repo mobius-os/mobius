@@ -61,7 +61,7 @@ def test_plain_foreign_question_is_one_handoff_and_one_exact_goal_continuation(d
   row = _follow(db, chat)
   assert _follow(db, chat).id == row.id
   handoff = goal_handoffs(db, db.get(models.ChatGoal, "dependent-goal"))
-  assert handoff.prevents_settlement and not handoff.owner_input
+  assert handoff.next_step_owner.owned and not handoff.owner_input
   from app.chat_writer import PromotePending
   from app import transcript_rows
   response = get_writer().submit(PromotePending(chat_id=chat.id, run_token="must-not-settle",

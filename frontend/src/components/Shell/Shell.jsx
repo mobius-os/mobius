@@ -20,6 +20,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import Drawer from '../Drawer/Drawer.jsx'
+import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
 import {
   copyChatSettings as copyNewChatSettings,
@@ -28,7 +29,7 @@ import {
 } from './newChatCommand.js'
 import NotificationCenter from '../NotificationBell/NotificationCenter.jsx'
 import {
-  api, apiFetch, jsonOrThrow, probeDeletion, clearAppRuntimeData,
+  api, apiFetch, chatPath, jsonOrThrow, probeDeletion, clearAppRuntimeData,
   invalidateShellListCache, remoteProjectId, remoteProjectInvite,
 } from '../../api/client.js'
 import usePushSubscription from '../../hooks/usePushSubscription.js'
@@ -46,6 +47,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -65,6 +67,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -125,6 +128,7 @@ import {
 import {
   addCreatedChatToList,
   cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -132,6 +136,7 @@ import {
   mergeChatListWithCreatedGuards,
   newChatIsAllocating,
   newChatPresentationIsCurrent,
+  nextNewChatIntent,
   readNewChatIntent,
   reconcileCreatedChatGuard,
   reconcileNewChatIntentCreate,
@@ -145,6 +150,7 @@ import {
   shouldRetryNewChatAllocation,
   stageVerifiedNewChatHandoff,
   startingChatReusesBlank,
+  withNewChatChoice,
   writeNewChatIntent,
 } from './newChatPolicy.js'
 import { saveDrawerRename } from '../Drawer/drawerRename.js'
@@ -398,7 +404,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo, recordChatNavigation, navigateBackward, navigateForward,
     tabRevealRevision, applyModeDestination, dismissSettings,
     backFiredRef, drawerPushedRef, navStackRef, navigationEpochRef,
-    activeViewRef, activeChatIdRef, activeAppIdRef,
+    activeViewRef, activeChatIdRef,
     drawerOpenRef,
     appNavPush, appNavPop, appNavReset, appNavForwardResult,
     retireAppHistory, tombstoneRoute,
@@ -893,6 +899,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId: intent.chatId,
       materialized: false,
       chatInfo: null,
+      choice: intent.choice ?? null,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
@@ -908,12 +915,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const newChatAllocationPromisesRef = useRef(new Map())
   const settleDraftFirstNewChatRef = useRef(null)
   const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
-    const next = {
-      chatId: String(intent.chatId),
-      status: intent.status,
-    }
+    const next = nextNewChatIntent(newChatIntentRef.current, intent)
     newChatIntentRef.current = next
     writeNewChatIntent(next)
     return next
@@ -1119,6 +1122,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // instead so we always demote to the current most-recent chat.
   const chatsRef = useRef(chats)
   useEffect(() => { chatsRef.current = chats }, [chats])
+  // Whether a live list read has landed since mount. Until then a chat the
+  // list lacks may only be unlisted yet, not gone (see the demotion below).
+  // A later failed read does not undo it.
+  const chatListLiveRef = useRef(false)
+  if (chatsQuery.isSuccess && chatsQuery.isFetchedAfterMount) chatListLiveRef.current = true
   // Always-current apps, read by the STABLE handleAppError callback (below) so
   // it can stay `useCallback([])` — required to keep AppCanvas's message
   // listener registered once per appId mount (it lists onAppError in its deps).
@@ -1784,28 +1792,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
       resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
-    })
-  }
-
-  function openAppSource(app) {
-    if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
-  }
-
-  // Open a project artifact on its own (website iframe / latex pdf preview).
-  // Mirrors openProject: Standard's one screen, or a focused Builder tab.
-  function openArtifact(project, artifactId) {
-    const projectId = typeof project === 'object' ? project?.id : project
-    if (projectId == null || artifactId == null) return
-    const sourceApp = sourceAppByWorkspaceId.get(String(projectId))
-    if (sourceApp) {
-      openAppSource(sourceApp)
-      return
-    }
-    navTo('artifact', { projectId, artifactId })
-    const artifactRef = tabModel.artifactTabId(projectId, artifactId)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: current => paneModel.revealInBuilder(current, tabModel.makeTab('artifact', artifactRef)),
     })
   }
 
@@ -2722,6 +2708,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3491,7 +3479,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       void chatQueries.list.invalidate(queryClient)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_touched') {
-      // A project's chats, people or results changed (backend project_feed).
+      // A project's chats, versions, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
@@ -3797,6 +3785,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+    } else if (ev.type === 'platform_auto_update_changed') {
+      // Keeps the Settings dot and an open Automatic updates row current.
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -4032,8 +4023,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         status: response.status,
         detail: chat.detail,
       })
-      if (verdict === 'empty') publishCreatedChat(chat)
-      return { verdict, chat }
+      if (verdict !== 'empty') return { verdict, chat }
+      const saved = await saveNewChatChoice(chat)
+      if (saved.chat) publishCreatedChat(saved.chat)
+      return saved
     })()
     newChatAllocationPromisesRef.current.set(id, promise)
     try {
@@ -4042,6 +4035,32 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (newChatAllocationPromisesRef.current.get(id) === promise) {
         newChatAllocationPromisesRef.current.delete(id)
       }
+    }
+  }
+
+  // Puts the pick on the created chat. When that fails, the creation fails
+  // visibly rather than opening on another model: a retry saves the pick again,
+  // and a refused one is reported as such.
+  async function saveNewChatChoice(chat) {
+    const session = () => {
+      const current = newChatPresentationRef.current
+      return String(current?.chatId ?? '') === String(chat.id) ? current : null
+    }
+    try {
+      const saved = await withNewChatChoice(chat, () => session()?.choice, choice => (
+        apiFetch(chatPath(chat.id), { method: 'PATCH', body: JSON.stringify(choice) })
+      ))
+      // The pick is now the owner's default too, which the next New Chat shows.
+      if (saved !== chat) void modelQueries.prefs.invalidate(queryClient)
+      return { verdict: 'empty', chat: saved }
+    } catch (error) {
+      if (!error.refused) return { verdict: 'uncertain', chat: null }
+      // Dropped from this session only, so Retry can go on with the default.
+      // The stored pick stays: after a reload the server is asked again, rather
+      // than the chat starting on another model unasked.
+      const current = session()
+      if (current) newChatPresentationRef.current = { ...current, choice: null }
+      return { verdict: 'refused', chat: null }
     }
   }
 
@@ -4124,7 +4143,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       stageComposerHandoff(rotatedId, autoSendDraft, { autoSend: true })
       if (readComposerHandoff(rotatedId).autoSendDraft !== autoSendDraft) {
         consumeComposerHandoff(intentId, autoSendDraft, { autoSend: true })
-        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed' })
+        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed', replaces: intentId })
         const current = newChatPresentationRef.current
         const failed = {
           ...current,
@@ -4156,7 +4175,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         return
       }
     }
-    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating' })
+    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating', replaces: intentId })
     const current = newChatPresentationRef.current
     const replacement = {
       ...current,
@@ -4297,6 +4316,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     void settleDraftFirstNewChatRef.current?.(retrying)
   }, [rememberOpenNewChatIntent])
 
+  // A model or effort picked in a New Chat before its row exists. It stays with
+  // the creation, so it survives navigation, a reload and an id rotation.
+  const chooseNewChatAgent = useCallback((choice) => {
+    const presentation = newChatPresentationRef.current
+    if (!presentation || presentation.materialized) return
+    // A new pick answers a refusal, so the ordinary retry rules apply again.
+    const failure = presentation.failure === 'refused' ? 'error' : presentation.failure
+    const chosen = { ...presentation, choice, failure }
+    newChatPresentationRef.current = chosen
+    setNewChatPresentation(chosen)
+    const intent = newChatIntentRef.current
+    if (intent?.chatId === String(chosen.chatId)) rememberOpenNewChatIntent({ ...intent, choice })
+  }, [rememberOpenNewChatIntent])
+
   const queueDraftFirstNewChat = useCallback((input) => {
     const presentation = newChatPresentationRef.current
     if (!presentation) return
@@ -4417,6 +4450,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
           holdsMessages,
+          listLoaded: chatListLiveRef.current,
+          intent: openIntent,
+          showsBlank: id => cachedDetailShowsBlank(
+            queryClient.getQueryData(chatMessagesQueryKey(id)),
+          ),
         })
       : null
     if (visibleBlank) {
@@ -4443,7 +4481,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const pending = materializedIntentAlreadyOpen ? null : openIntent
     const saved = pending ? openIntentDraft : null
     const chatId = resolveNewChatIntentId(pending)
-    rememberOpenNewChatIntent({ chatId, status: 'allocating' })
+    // Reopening the same unfinished chat keeps the model picked in it.
+    const { choice = null } = rememberOpenNewChatIntent({ chatId, status: 'allocating' })
 
     newChatPresentationSeqRef.current += 1
     const token = newChatPresentationSeqRef.current
@@ -4461,6 +4500,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId,
       materialized: false,
       chatInfo: null,
+      choice,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(chatId).autoSendDraft != null,
@@ -5308,6 +5348,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             className={`shell__rail-action shell__rail-action--bottom${activeView === 'settings' ? ' shell__rail-action--active' : ''}`}
             aria-label="Settings shortcut"
             title="Settings"
+            aria-describedby={updateNeedsOwner ? 'rail-update-waiting' : undefined}
             aria-current={activeView === 'settings' ? 'page' : undefined}
             onClick={() => {
               setSettingsFocusTarget(null)
@@ -5315,6 +5356,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }}
           >
             <SettingsNavIcon aria-hidden="true" />
+            {updateNeedsOwner && <UpdateWaitingDot id="rail-update-waiting" />}
           </button>
         </nav>
         <div className="shell__bar-actions">
@@ -5403,6 +5445,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />
@@ -5717,6 +5760,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 paneId={paneId}
                 newChatSession={newChatSession}
                 onNewChatSubmit={queueDraftFirstNewChat}
+                onNewChatChoice={chooseNewChatAgent}
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}

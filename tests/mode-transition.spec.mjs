@@ -24,6 +24,7 @@ import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import * as tabModel from '../frontend/src/components/Shell/tabModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -94,10 +95,7 @@ async function bootSeededWorkspace(page, viewport, ws, messages = []) {
   // Some mode exits materialize a provider-backed empty chat. Pin its quota
   // boundary without changing the workspace geometry under test.
   await installMockProviderUsage(page)
-  const blob = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([key, raw]) => {
-    try { localStorage.setItem(key, raw) } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, ws)
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.shell', { timeout: 10000 })
   const notNow = page.getByRole('button', { name: /not now/i })

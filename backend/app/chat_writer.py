@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -4485,6 +4485,12 @@ class ChatWriterActor:
           source_work_id=cmd.source_work_id,
           goal_id=goal_id,
           supersedes_run_token=cmd.supersedes_run_token,
+          # A physical retry continues the same follow-up, so it keeps that
+          # follow-up's progress mark; only the owner's Resume clears it.
+          goal_follow_up=(
+            (superseded.continuation_json or {}).get("goal_follow_up")
+            if superseded is not None and cmd.reason != "manual" else None
+          ),
         )
         if control_only else None
       ),
@@ -4999,7 +5005,7 @@ class ChatWriterActor:
     answer = row.answer_json if isinstance(row.answer_json, dict) else {}
     if (row.status == "answered" and row.answered_revision == cmd.revision
         and (answer.get("status") == requests.RESTART_PRESSED
-             or (answer.get("status") in requests.RESTARTED and answer.get("pressed")))):
+             or (answer.get("status") in requests.RESTART_OUTCOMES and answer.get("pressed")))):
       # This press, repeated (a lost response, a second tab): never a second
       # restart, before or after the one it asked for.
       db.rollback()
@@ -6092,7 +6098,7 @@ class ChatWriterActor:
     return prior
 
   def _settle_unhanded_goal(self, db, chat, cmd: PromotePending) -> dict | None:
-    """Keep exact clean Goal responsibility, bounded to one settlement pass.
+    """Keep exact clean Goal responsibility, bounded by checklist progress.
 
     This is attempt admission at the existing queue drain, not a Goal worker
     or a reconstruction of promises from prose. Owner queue/card barriers win
@@ -6108,13 +6114,19 @@ class ChatWriterActor:
       or chat.dismissed_goal_id == goal.id
     ):
       return None
-    from app.chat_handoffs import goal_handoffs
-    # Presentation and settlement share native ownership; admission remains
-    # authoritative here and at each receiving run's provider boundary.
-    if goal_handoffs(db, goal).prevents_settlement:
+    from app.chat_handoffs import after_clean_end, goal_handoffs
+    from app.continuations import goal_follow_up_allowed, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
+    # The Goal status reads this same owner; admission remains authoritative
+    # here and at each receiving run's provider boundary. The ending run is
+    # still the chat's live attempt in this transaction, but owns nothing once
+    # it ends.
+    owner = replace(goal_handoffs(db, goal), running=False).next_step_owner
+    outcome = after_clean_end(
+      owner, follow_up_allowed=goal_follow_up_allowed(db, prior, goal),
+    )
+    if outcome == "owned":
       return None
-    from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
-    if recovery_attempted(db, prior, reason="goal_settlement"):
+    if outcome == "unfinished_note":
       # A broken execution is not a declaration that the owner's outcome is
       # impossible. Preserve intent and surface technical recovery, with no
       # unlimited provider loop and no manufactured success/capitulation.
@@ -6144,9 +6156,9 @@ class ChatWriterActor:
     return self._admit_goal_settlement(db, chat, prior, goal=goal)
 
   def _admit_goal_settlement(self, db, chat, prior, *, goal) -> dict:
-    """One actor-owned admission for the bounded, provider-only Goal settlement."""
+    """One actor-owned admission for a bounded, provider-only Goal follow-up."""
     from app.continuations import (
-      continuation_control_envelope, continuation_protocol_source,
+      continuation_control_envelope, continuation_protocol_source, goal_follow_up_mark,
     )
     token = "goal-settlement-" + hashlib.sha256(prior.id.encode()).hexdigest()[:48]
     source = continuation_protocol_source(
@@ -6190,6 +6202,7 @@ class ChatWriterActor:
       continuation_json=continuation_control_envelope(
         reason="goal_settlement", control_id=token, source_work_id=prior.id,
         goal_id=goal.id if goal else None, supersedes_run_token=prior.id,
+        goal_follow_up=goal_follow_up_mark(goal) if goal else None,
       ),
     )
     chat.updated_at = now
@@ -8548,7 +8561,6 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
   if (row is None or row.chat_id != chat.id
       or activation_wait.id != requests.restart_wait_id(row.id)):
     return False
-  status = requests.restart_outcome(activation_wait)
   if row.status == "open":
     # A restart completed by somebody else is not an owner press. Leave the
     # shown request's durable unanswered trace rather than inventing Yes.
@@ -8557,7 +8569,7 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
     requests.bump_owner_requests_version(db, chat.id)
     requests._stage_unanswered_record(db, chat.id, row)
   else:
-    requests.stage_restart_outcome(db, row, status)
+    requests.stage_restart_outcome(db, row, activation_wait)
   return True
 
 

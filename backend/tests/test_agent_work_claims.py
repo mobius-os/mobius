@@ -1241,7 +1241,7 @@ def test_accepted_answer_owns_source_progress_before_queue_promotion(db, goal_le
   assert goal_identity_for_run_start(db, first.id, answer["stored"])[1] == source.goal_id
   if not goal_less:
     native = goal_handoffs(db, db.get(models.ChatGoal, source.goal_id))
-    assert native.queued == ("answer:source-question",) and native.progress_owned
+    assert native.queued == ("answer:source-question",) and native.next_step_owner.owned
   # The real production reconciliation command shares the writer's order with
   # both ends of the card -> accepted queue -> physical run handoff.
   assert writer.submit(ReconcileClaimSources()).result(timeout=5) == 0
@@ -1336,7 +1336,7 @@ def test_transfer_only_suppresses_executing_goal_not_its_chats_other_followers(
   db.expire_all()
   b2_dep = db.query(models.GoalDependency).filter_by(waiting_goal_id=b2.goal_id).one()
   assert b2_dep.owner_suppressed_at is None and b2_dep.withdrawn_at is None
-  assert goal_handoffs(db, db.get(models.ChatGoal, b2.goal_id)).prevents_settlement
+  assert goal_handoffs(db, db.get(models.ChatGoal, b2.goal_id)).next_step_owner.owned
   assert db.query(models.GoalDependency).filter_by(
     waiting_goal_id=b1.goal_id).one().owner_suppressed_at is not None
   source = second

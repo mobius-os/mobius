@@ -71,6 +71,8 @@ log = logging.getLogger(__name__)
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM = (
   "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked", "no_room",
 )
+# The results that leave the file without the change.
+NOT_MADE = frozenset({KEPT, REFUSED, BLOCKED, NO_ROOM})
 
 
 class BaseMissing(Exception):
@@ -162,7 +164,7 @@ def _is_member(actor_key: str) -> bool:
   return actor_key.startswith("member:")
 
 
-def _may_still_write(project_id: str, actor_key: str) -> bool:
+def may_still_write(project_id: str, actor_key: str) -> bool:
   """Whether the changeset's author may edit the project now. The owner and
   her agents always may; a member only while they still may write, read
   fresh, since a role can change while their edits are on the way."""
@@ -579,12 +581,18 @@ def _reused_path(writes: list[project_writes.Write]) -> str | None:
 def _would_lose(root: Path, path: str) -> bool:
   """Whether writing a file at ``path`` would lose what stands there (see
   ``BLOCKED``)."""
-  folder = root.resolve()
-  for name in path.split("/")[:-1]:
+  return in_the_way(root, path) is not None
+
+
+def in_the_way(root: Path, path: str) -> str | None:
+  """What stands where a file at ``path`` goes: a file or a link in place of
+  one of its folders, or a folder at the path itself."""
+  folder, parts = root.resolve(), path.split("/")
+  for depth, name in enumerate(parts[:-1], 1):
     folder = folder / name
-    if os.path.lexists(folder) and not folder.is_dir():
-      return True
-  return (folder / path.split("/")[-1]).is_dir()
+    if folder.is_symlink() or (os.path.lexists(folder) and not folder.is_dir()):
+      return "/".join(parts[:depth])
+  return path if (folder / parts[-1]).is_dir() else None
 
 
 def _exists(root: Path, path: str) -> bool:
@@ -608,6 +616,30 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   return moved if moved and _exists(root, moved) else change.path
 
 
+def already_landed(
+  *, project_id: str, path: str, actor_key: str, txn_id: str, base_revision: str | None, revision: str,
+) -> bool:
+  """Whether this exact save of the file now at ``path`` landed before: its
+  answer was lost, and its writer sends it again. The log names every save's
+  transaction, so whoever changed the file since keeps their edit, which
+  comparing the texts alone could not tell from a newer one. The caller
+  holds the project's source lock."""
+  from app import models, project_files
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    saves = db.query(models.ProjectChange).filter(
+      models.ProjectChange.txn_id == txn_id, models.ProjectChange.project_id == project_id,
+      models.ProjectChange.actor_key == actor_key, models.ProjectChange.kind == "file_saved",
+      models.ProjectChange.base_revision == base_revision,
+    )
+    return any(
+      # A save typed on an older version lands combined with what came since.
+      (save.revision == revision or save.opened_revision not in (None, save.base_revision))
+      and (project_files.follow(db, project_id, save.path, [save.revision]) or save.path) == path
+      for save in saves
+    )
+
+
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
@@ -618,7 +650,7 @@ async def apply_changeset(
   session checks each person's access as they type (``text_sessions``), so
   its checkpoints pass ``check_author=False``."""
   async with fs_locks.source_dir_lock(str(root)):
-    if check_author and not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+    if check_author and not await asyncio.to_thread(may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,

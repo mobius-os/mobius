@@ -368,6 +368,7 @@ class ChatEventSink:
     agent_activity_binding: AgentActivityBinding = EMPTY_AGENT_ACTIVITY_BINDING,
     provider_id: str | None = None,
     silent_chat_note: bool = False,
+    names_change_only: bool = False,
   ):
     self.bc = bc
     self.chat_id = chat_id
@@ -438,6 +439,9 @@ class ChatEventSink:
     # broadcast and persisted, and its blocks are saved once the item is
     # complete.
     self._silent_note = silent_chat_note
+    # A shared project's agent: of its blocks only ``project_change`` counts,
+    # so what other people write never reaches the owner's own notes.
+    self._names_change_only = names_change_only
     self._note_streams: dict[str, dict] = {}
     self._note_anon = 0
     self._note_last: asyncio.Task | None = None
@@ -1216,9 +1220,12 @@ class ChatEventSink:
     )
     if previous is not None:
       await asyncio.wait({previous})
+    fields = block.fields
+    if self._names_change_only:
+      fields = {name: value for name, value in fields.items() if name == "project_change"}
     try:
       await save_checkpoint(
-        self.chat_id, self.run_token or "", CheckpointBody.model_validate(block.fields),
+        self.chat_id, self.run_token or "", CheckpointBody.model_validate(fields),
       )
     except ValidationError as exc:
       reason = "; ".join(
@@ -1274,7 +1281,7 @@ class ChatEventSink:
       applied=sum(o["outcome"] == "applied" for o in self._note_outcomes),
       failures=[{"outcome": o["outcome"], "reason": o["reason"]} for o in failures],
     )
-    if failures:
+    if failures and not self._names_change_only:
       try:
         record_failures(get_settings().data_dir, self.chat_id, failures)
       except Exception:

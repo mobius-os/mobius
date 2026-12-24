@@ -284,7 +284,8 @@ def read_text(name: str, folder: int) -> str | None:
 
 
 def read_file(target: Path, path: str) -> tuple[dict | None, str]:
-  """Return a UTF-8 payload when it opens as text, otherwise its media type."""
+  """Return a UTF-8 payload when it opens as text, otherwise its media type:
+  never JSON, which is how a caller's answer says it holds the payload."""
   if not target.is_file():
     raise FileNotFoundError(path)
   if target.stat().st_size > READ_MAX:
@@ -293,7 +294,7 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
   with target.open("rb") as handle:
     raw = _text_bytes(handle, target.name)
   if raw is None:
-    return None, media_type
+    return None, "application/octet-stream" if media_type == "application/json" else media_type
   return {
     "path": path,
     "content": raw.decode("utf-8"),

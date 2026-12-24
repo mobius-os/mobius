@@ -11,20 +11,27 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import functools
+import json
 import logging
 import mmap
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 
 log = logging.getLogger(__name__)
 
+# Below this a file is not worth an open and a syscall.
+WORTH_ADVISING_BYTES = 64 * 1024
 
-def _cached_file_bytes() -> int | None:
+
+def cached_file_bytes() -> int | None:
   """Cheap observation, not attribution of concurrent activity to cleanup."""
   try:
     for line in Path('/sys/fs/cgroup/memory.stat').read_text().splitlines():
@@ -83,16 +90,81 @@ def files_at_least(paths: Iterable[str | Path], min_bytes: int) -> list[Path]:
 
   Walking is the cost worth sharing between passes: advising a file the walk
   found is one open and one syscall, while finding it touches every directory.
+  Entries stay plain strings until one qualifies: a data volume can hold over a
+  million, and building a ``Path`` for each cost more than reading them.
   """
   large: list[Path] = []
-  for path in _files(Path(value) for value in paths):
+  pending: list[str] = []
+
+  def visit(path: str, status: os.stat_result) -> None:
+    if stat.S_ISDIR(status.st_mode):
+      pending.append(path)
+    elif stat.S_ISREG(status.st_mode) and status.st_size >= min_bytes:
+      large.append(Path(path))
+
+  for root in paths:
     try:
-      status = path.lstat()
+      visit(os.fspath(root), os.lstat(root))
     except OSError:
       continue
-    if stat.S_ISREG(status.st_mode) and status.st_size >= min_bytes:
-      large.append(path)
+  while pending:
+    try:
+      with os.scandir(pending.pop()) as entries:
+        for entry in entries:
+          try:
+            if entry.is_dir(follow_symlinks=False):
+              pending.append(entry.path)
+            elif entry.is_file(follow_symlinks=False):
+              visit(entry.path, entry.stat(follow_symlinks=False))
+          except OSError:
+            continue
+    except OSError:
+      continue
   return large
+
+
+# A walk of a slow or very large volume that takes longer than this is given up.
+_LISTING_TIMEOUT_SECONDS = 15 * 60
+
+
+def files_at_least_in_child(
+  groups: Mapping[str, Iterable[str | Path]], min_bytes: int,
+) -> dict[str, list[Path]] | None:
+  """``files_at_least`` for each group of roots, walked by one short-lived process.
+
+  A walk of a large volume is a minute of Python work. On a server thread it
+  competes for the interpreter lock with every request, so the process that
+  answers the owner must not do it. The child runs at the lowest CPU priority
+  and exits with its memory. ``None`` when the walk failed.
+  """
+  request = {
+    "min_bytes": min_bytes,
+    "groups": {name: [os.fspath(root) for root in roots] for name, roots in groups.items()},
+  }
+  try:
+    listed = subprocess.run(
+      [sys.executable, "-I", os.path.abspath(__file__)], input=json.dumps(request),
+      capture_output=True, text=True, timeout=_LISTING_TIMEOUT_SECONDS, check=True,
+    )
+    return {
+      name: [Path(path) for path in paths]
+      for name, paths in json.loads(listed.stdout).items()
+    }
+  except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    log.warning(
+      "listing large files for the cache pass failed: %s", getattr(exc, "stderr", None) or exc,
+    )
+    return None
+
+
+def _list_for_parent() -> None:
+  """The child's side of ``files_at_least_in_child``: request in, lists out."""
+  os.nice(19)
+  request = json.load(sys.stdin)
+  json.dump({
+    name: [os.fspath(path) for path in files_at_least(roots, request["min_bytes"])]
+    for name, roots in request["groups"].items()
+  }, sys.stdout)
 
 
 # Only the lowest bit of each byte ``mincore`` fills in is defined: set means resident.
@@ -157,7 +229,7 @@ def reclaim_file_cache(
   released remainder refaults at roughly 7 GB/s, so the trade is cheap.
   """
   started = time.monotonic()
-  before = _cached_file_bytes()
+  before = cached_file_bytes()
   if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
     return {"files": 0, "advised_file_bytes": 0, "skipped_mapped": 0, "errors": 0,
             "supported": False}
@@ -198,10 +270,33 @@ def reclaim_file_cache(
     "supported": True,
     "duration_ms": round((time.monotonic() - started) * 1000, 2),
     "file_cache_before_bytes": before,
-    "file_cache_after_bytes": _cached_file_bytes(),
+    "file_cache_after_bytes": cached_file_bytes(),
   }
   log.debug('file cache advice: %s', result)
   return result
+
+
+def reclaim_frontend_tool_cache(frontend_dir: str | Path) -> None:
+  """Release what a build read, leaving out files too small to matter.
+
+  ``node_modules`` is tens of thousands of small files. Walking and advising
+  them all took the server about two seconds of interpreter time after every
+  rebuild, so the few hundred worth advising are listed once per install.
+  """
+  roots = frontend_tool_paths(frontend_dir)
+  try:
+    installed_at = (roots[0] / ".package-lock.json").stat().st_mtime_ns
+  except OSError:
+    installed_at = None
+  reclaim_file_cache(_large_tool_files(roots, installed_at))
+
+
+@functools.lru_cache(maxsize=1)
+def _large_tool_files(
+  roots: tuple[Path, ...], installed_at: int | None,
+) -> tuple[Path, ...]:
+  """``installed_at`` only keys the cache: npm rewrites that file on every install."""
+  return tuple(files_at_least(roots, WORTH_ADVISING_BYTES))
 
 
 def frontend_tool_paths(frontend_dir: str | Path) -> tuple[Path, ...]:
@@ -343,11 +438,11 @@ def reclaim_accumulated_cache(data_dir: str | Path) -> dict | None:
   concurrent work moves the same counter, so a pass that races a busy turn can
   show no drop at all.
   """
-  cached = _cached_file_bytes()
+  cached = cached_file_bytes()
   if cached is None or cached < ACCUMULATED_CACHE_FLOOR_BYTES:
     return None
   reclaim_background_work_cache(data_dir)
-  remaining = _cached_file_bytes()
+  remaining = cached_file_bytes()
   return {
     "file_cache_before_bytes": cached,
     "file_cache_after_bytes": remaining,
@@ -355,3 +450,7 @@ def reclaim_accumulated_cache(data_dir: str | Path) -> dict | None:
       max(cached - remaining, 0) if remaining is not None else 0
     ),
   }
+
+
+if __name__ == "__main__":
+  _list_for_parent()
