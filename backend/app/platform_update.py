@@ -4640,8 +4640,8 @@ def _archive_observed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: resolver filing could not take the reconcile lock", exc_info=True)
 
 
-def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
-  """Drop an update that has not been swapped in yet.
+def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
+  """Drop an update that has not been swapped in yet, and return it.
 
   Until the swap the live checkout is untouched, whether the update is parked
   for its resolver or prepared, so dropping it is always safe and is the
@@ -4651,7 +4651,7 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
   with _reconcile_flock():
     pending = unfinished_update(repo)
     if pending is None:
-      return
+      return None
     if not pending["cancellable"]:
       raise PlatformUpdateError("prepared_update_swapped")
     record = read_prepared_update()
@@ -4662,6 +4662,7 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
       _drop_parked_resolution(repo)
     _clear_prepared_update(repo)
     _completed_resolver_path(repo).unlink(missing_ok=True)
+    return pending
 
 
 def bind_update_operation(

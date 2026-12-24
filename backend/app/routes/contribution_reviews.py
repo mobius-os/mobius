@@ -1304,18 +1304,20 @@ def _respond_chats(db, app_id, *, pull=None) -> list[dict]:
 
   Live means the chat still has a next move; `needs_answer` means that move is the
   owner's (a card or secure input waiting), else `running`. Only the scope column is
-  read until a chat matches, because a handoff costs several queries.
+  read until a chat matches, because a handoff costs several queries. The whole list
+  rules its quiet chats out together, as answered chats only add up; admission (`pull`)
+  asks for the exact handoff.
   """
   chats = db.query(models.Chat).options(load_only(
     models.Chat.id, models.Chat.agent_settings_json, models.Chat.pending_question_id)).filter(
     models.Chat.deleted_at.is_(None), (models.Chat.created_by_app_id == app_id if app_id is not None else models.Chat.created_by_app_id.is_not(None)),
     cast(models.Chat.agent_settings_json, Text).like("%contribute-address:%")).all()
+  targets = [(chat, target) for chat in chats if (target := _respond_pull(chat)) and pull in (None, target)]
+  handoff_for = (partial(_chat_handoff, db) if pull
+                 else _listed_chat_handoffs(db, {chat.id for chat, _ in targets}))
   found = []
-  for chat in chats:
-    target = _respond_pull(chat)
-    if target is None or pull not in (None, target):
-      continue
-    kind = _chat_handoff(db, chat)["kind"]
+  for chat, target in targets:
+    kind = handoff_for(chat)["kind"]
     if kind != "none":
       found.append({"repo": target[0], "number": target[1], "chat_id": chat.id,
                     "state": "needs_answer" if kind == "owner_input" else "running"})

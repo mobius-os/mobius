@@ -1365,7 +1365,15 @@
   }
 
   .shell__rail-action--bottom {
+    position: relative;
     margin-top: auto;
+  }
+
+  /* The Settings row's update dot, on the collapsed rail's icon. */
+  .shell__rail-action .drawer__update-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
   }
 
   .shell--drawer-docked .shell__rail-actions {

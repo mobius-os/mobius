@@ -20,6 +20,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import Drawer from '../Drawer/Drawer.jsx'
+import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
 import {
   copyChatSettings as copyNewChatSettings,
@@ -46,6 +47,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -65,6 +67,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -125,6 +128,7 @@ import {
 import {
   addCreatedChatToList,
   cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -398,7 +402,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo, recordChatNavigation, navigateBackward, navigateForward,
     tabRevealRevision, applyModeDestination, dismissSettings,
     backFiredRef, drawerPushedRef, navStackRef, navigationEpochRef,
-    activeViewRef, activeChatIdRef, activeAppIdRef,
+    activeViewRef, activeChatIdRef,
     drawerOpenRef,
     appNavPush, appNavPop, appNavReset, appNavForwardResult,
     retireAppHistory, tombstoneRoute,
@@ -908,7 +912,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const newChatAllocationPromisesRef = useRef(new Map())
   const settleDraftFirstNewChatRef = useRef(null)
   const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
     const next = {
       chatId: String(intent.chatId),
@@ -1119,6 +1122,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // instead so we always demote to the current most-recent chat.
   const chatsRef = useRef(chats)
   useEffect(() => { chatsRef.current = chats }, [chats])
+  // Whether a live list read has landed since mount. Until then a chat the
+  // list lacks may only be unlisted yet, not gone (see the demotion below).
+  // A later failed read does not undo it.
+  const chatListLiveRef = useRef(false)
+  if (chatsQuery.isSuccess && chatsQuery.isFetchedAfterMount) chatListLiveRef.current = true
   // Always-current apps, read by the STABLE handleAppError callback (below) so
   // it can stay `useCallback([])` — required to keep AppCanvas's message
   // listener registered once per appId mount (it lists onAppError in its deps).
@@ -1784,28 +1792,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
       resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
-    })
-  }
-
-  function openAppSource(app) {
-    if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
-  }
-
-  // Open a project artifact on its own (website iframe / latex pdf preview).
-  // Mirrors openProject: Standard's one screen, or a focused Builder tab.
-  function openArtifact(project, artifactId) {
-    const projectId = typeof project === 'object' ? project?.id : project
-    if (projectId == null || artifactId == null) return
-    const sourceApp = sourceAppByWorkspaceId.get(String(projectId))
-    if (sourceApp) {
-      openAppSource(sourceApp)
-      return
-    }
-    navTo('artifact', { projectId, artifactId })
-    const artifactRef = tabModel.artifactTabId(projectId, artifactId)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: current => paneModel.revealInBuilder(current, tabModel.makeTab('artifact', artifactRef)),
     })
   }
 
@@ -2706,6 +2692,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3781,6 +3769,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+    } else if (ev.type === 'platform_auto_update_changed') {
+      // Keeps the Settings dot and an open Automatic updates row current.
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -4401,6 +4392,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
           holdsMessages,
+          listLoaded: chatListLiveRef.current,
+          intent: openIntent,
+          showsBlank: id => cachedDetailShowsBlank(
+            queryClient.getQueryData(chatMessagesQueryKey(id)),
+          ),
         })
       : null
     if (visibleBlank) {
@@ -5289,6 +5285,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             className={`shell__rail-action shell__rail-action--bottom${activeView === 'settings' ? ' shell__rail-action--active' : ''}`}
             aria-label="Settings shortcut"
             title="Settings"
+            aria-describedby={updateNeedsOwner ? 'rail-update-waiting' : undefined}
             aria-current={activeView === 'settings' ? 'page' : undefined}
             onClick={() => {
               setSettingsFocusTarget(null)
@@ -5296,6 +5293,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }}
           >
             <SettingsNavIcon aria-hidden="true" />
+            {updateNeedsOwner && <UpdateWaitingDot id="rail-update-waiting" />}
           </button>
         </nav>
         <div className="shell__bar-actions">
@@ -5384,6 +5382,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />

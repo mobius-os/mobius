@@ -1448,3 +1448,33 @@ async def read_provider_usage(
       consecutive_refusals=refusals,
     )
     return unavailable
+
+
+# Windows that do not limit an ordinary turn on the plan: paid extra usage and
+# third-party apps signed in with the account.
+_NON_TURN_WINDOWS = frozenset({
+  "extra_usage", "seven_day_overage_included", "seven_day_oauth_apps",
+})
+# Windows that limit one model family only.
+_MODEL_FAMILY_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+
+
+def usage_confirms_allowance(snapshot: dict[str, Any], model: str | None) -> bool:
+  """Whether a reading is provider evidence that `model` has room to run.
+
+  ``state: ready`` alone only means the read succeeded; a limited account
+  reads ready with a full window. A stale fallback, a refused or unavailable
+  read, or a reading without relevant windows proves nothing. A window this
+  does not recognise counts, so an unknown limit never causes an early retry.
+  """
+  if snapshot.get("state") != "ready" or snapshot.get("stale"):
+    return False
+
+  def limits_model(window: dict[str, Any]) -> bool:
+    family = _MODEL_FAMILY_WINDOWS.get(window["id"])
+    if family is not None:
+      return not model or family in model.lower()
+    return window["id"] not in _NON_TURN_WINDOWS
+
+  windows = [w for w in snapshot.get("windows") or [] if limits_model(w)]
+  return bool(windows) and all(w["used_percent"] < 100 for w in windows)

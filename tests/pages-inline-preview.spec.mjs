@@ -2,6 +2,7 @@
 import { test, expect } from '@playwright/test'
 import { emptyChatPage, installMockProviderUsage, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import * as workspace from '../frontend/src/components/Shell/paneModel.js'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
 
@@ -10,9 +11,7 @@ test('inline Pages previews skip the app-icon flash and reuse the last page whil
   const chatId = 'c0d0a123-8870-4c43-b2fa-1f3a19857751'
   const tab = { kind: 'chat', id: chatId }
   const state = workspace.setViewMode(workspace.setSingleScreen(workspace.seedFromFlatTabs([tab]), tab), 'single')
-  await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [
-    workspace.STORAGE_KEY, workspace.serializeWorkspace(state),
-  ])
+  await seedWorkspace(page, state)
   await page.route('**/api/apps/', route => route.fulfill({ json: [{ id: 432, slug: 'pages', name: 'Pages' }] }))
   await installMockProviderUsage(page)
   const link = label => `[${label}](/shell/?app=pages&intent=artifact:fixture-page)`

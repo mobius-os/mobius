@@ -1377,13 +1377,6 @@ export function flatten(ws) {
 // reads the tree/focus and returns positioned rectangles the flat content
 // wrappers are laid into (no reparenting — a move changes only rect vars).
 
-// True when node contains leafId anywhere beneath it.
-function containsLeaf(node, leafId) {
-  if (typeof node === 'string') return node === leafId
-  if (!isSplit(node)) return false
-  return containsLeaf(node.a, leafId) || containsLeaf(node.b, leafId)
-}
-
 // First in-order leaf id of a subtree — the "representative" a compact/phone
 // pair pulls from the sibling subtree when the sibling is itself a split.
 function firstLeaf(node) {

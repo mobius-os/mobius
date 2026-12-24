@@ -84,7 +84,7 @@ def test_advised_size_is_not_reported_as_reclaimed_memory(tmp_path, monkeypatch)
   path = tmp_path / 'cold.bin'
   path.write_bytes(b'x' * 8192)
   samples = iter([100, 120])  # Concurrent work can increase cache during cleanup.
-  monkeypatch.setattr(file_cache, '_cached_file_bytes', lambda: next(samples))
+  monkeypatch.setattr(file_cache, 'cached_file_bytes', lambda: next(samples))
   monkeypatch.setattr(os, 'posix_fadvise', lambda *args: None)
   result = file_cache.reclaim_file_cache([path])
   assert result['advised_file_bytes'] == 8192
@@ -215,7 +215,7 @@ def test_background_work_cleanup_covers_every_repository_pack_but_no_chat_profil
 def test_periodic_release_waits_for_the_floor(tmp_path, monkeypatch, cached):
   """A quiet instance, or one without a readable cgroup, is left alone."""
   calls = []
-  monkeypatch.setattr(file_cache, "_cached_file_bytes", lambda: cached)
+  monkeypatch.setattr(file_cache, "cached_file_bytes", lambda: cached)
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", calls.append)
 
   assert file_cache.reclaim_accumulated_cache(tmp_path) is None
@@ -234,7 +234,7 @@ def test_periodic_release_frees_what_a_long_turn_keeps_hot(tmp_path, monkeypatch
   calls = []
   floor = file_cache.ACCUMULATED_CACHE_FLOOR_BYTES
   monkeypatch.setattr(
-    file_cache, "_cached_file_bytes", _readings(floor, floor - 50 * 1024 * 1024),
+    file_cache, "cached_file_bytes", _readings(floor, floor - 50 * 1024 * 1024),
   )
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", calls.append)
 
@@ -254,7 +254,7 @@ def test_periodic_release_claims_no_drop_when_the_counter_only_grew(
   so the drop floors at zero and the caller stays quiet."""
   floor = file_cache.ACCUMULATED_CACHE_FLOOR_BYTES
   monkeypatch.setattr(
-    file_cache, "_cached_file_bytes", _readings(floor, floor + 10 * 1024 * 1024),
+    file_cache, "cached_file_bytes", _readings(floor, floor + 10 * 1024 * 1024),
   )
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", lambda _path: None)
 

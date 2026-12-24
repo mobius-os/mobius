@@ -46,11 +46,13 @@
 .platform-updates__failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 /* A status dot on an icon tile: accent for a waiting update, green when
-   automatic updates are on, red when they are off. */
+   automatic updates are on, red when they are off, amber while the last
+   automatic run waits for the owner. */
 .settings-item__icon--dot { position: relative; }
 .settings-item__icon--dot::after { content: ""; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; color: var(--m-dot-accent, var(--accent)); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface-2)); }
 .settings-item__icon--dot-on::after { color: var(--m-dot-green, var(--green)); }
 .settings-item__icon--dot-off::after { color: var(--m-dot-danger, var(--danger)); }
+.settings-item__icon--dot-waiting::after { color: var(--m-dot-warning, var(--warning)); }
 
 /* The short actions share one width with centred text, so Review, Restart
    and Edit line up down the right edge. */
