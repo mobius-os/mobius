@@ -4674,6 +4674,15 @@ export default function ChatView({
     onComposerRequestHandled,
   ])
 
+  // A project's new chat keeps the message sent before the chat existed until
+  // this takes it, under the same conditions as a request above.
+  const takeNewChatMessage = newChatSession?.materialized ? newChatSession.takeMessage : null
+  useEffect(() => {
+    if (!takeNewChatMessage || hidden || loading || loadError || !activationSettled || providerSwitching) return
+    const text = takeNewChatMessage()?.trim()
+    if (text) doSend(text)
+  }, [takeNewChatMessage, hidden, loading, loadError, activationSettled, providerSwitching, doSend])
+
   // Sends the answer without a visible user message bubble.
   // Sends the answer to an AskUserQuestion as a hidden user message.
   // Answers ride along in the SAME POST as the hidden message. The backend

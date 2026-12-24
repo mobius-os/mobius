@@ -10,6 +10,11 @@ const DESKTOP = { viewport: { width: 1100, height: 700 } }
 const newChat = page => page.locator('.drawer__item--new')
 const tabs = page => page.locator('.project-tabs__strip [role="tab"]')
 const chats = page => page.locator('.test-chat')
+const inFront = page => page.locator('.test-chat[data-active="true"]')
+async function send(page, text = 'Plan the beds') {
+  await inFront(page).locator('[contenteditable="true"]').fill(text)
+  await page.keyboard.press('Enter')
+}
 
 // Every press is taken at once: another tab in front, the row never renamed or
 // switched off while the server has yet to answer any of them.
@@ -60,7 +65,7 @@ test('New chat comes back to the blank left in a closed tab, but not to one used
 test('a message sent before the chat exists goes out once it does, and a failed start can be retried', { skip }, async () => {
   const page = await open({ hold: 1 }, DESKTOP)
   await newChat(page).click()
-  await page.getByRole('button', { name: 'Send early' }).click()
+  await send(page)
   await page.evaluate(() => { window.refuse = 503; window.release() })
   await page.locator('.test-chat[data-state="error"]').waitFor()
   assert.deepEqual(await page.evaluate(() => window.server.sent), [])
@@ -76,7 +81,7 @@ test('sending in a chat that could not be created tries again, as in the Möbius
   await page.evaluate(() => { window.refuse = 503; window.release() })
   await page.locator('.test-chat[data-state="error"]').waitFor()
   await page.evaluate(() => { window.refuse = 0 })
-  await page.getByRole('button', { name: 'Send early' }).click()
+  await send(page)
   await page.locator('.test-chat[data-state="creating"]').waitFor()
   await page.evaluate(() => window.release())
   await page.waitForFunction(() => window.server.sent.length === 1)
@@ -86,7 +91,7 @@ test('a message sent before its chat exists says so once its tab is behind, and 
   const page = await open({ hold: 1 }, DESKTOP)
   await newChat(page).click()
   const first = await chats(page).first().getAttribute('data-id')
-  await page.getByRole('button', { name: 'Send early' }).click()
+  await send(page)
   await newChat(page).click()
   await page.evaluate(() => window.release())
   await page.waitForFunction(() => window.server.chats.length === 2)
@@ -99,11 +104,57 @@ test('a message sent before its chat exists says so once its tab is behind, and 
   assert.equal((await tabs(page).first().textContent()).trim(), 'New chat')
 })
 
+test('a message waits, and says so, until its chat has loaded, whatever another chat sends meanwhile', { skip }, async () => {
+  const page = await open({ hold: 1 }, DESKTOP)
+  const sent = () => page.evaluate(() => window.server.sent)
+  const label = async () => (await tabs(page).first().textContent()).trim()
+  await newChat(page).click()
+  const first = await inFront(page).getAttribute('data-id')
+  await send(page, 'Plan the beds')
+  await newChat(page).click()
+  await page.evaluate(() => { window.holdChats = true; window.release() })
+  await page.waitForFunction(() => window.server.chats.length === 2)
+  // In front again, but left while it loads, and another message is sent early.
+  await tabs(page).first().click()
+  await page.waitForFunction(() => window.loadingChats() > 0)
+  await newChat(page).click()
+  const other = await inFront(page).getAttribute('data-id')
+  assert.equal(await label(), 'Not sent yet')
+  await send(page, 'Order the seeds')
+  await page.evaluate(() => { window.loadChats(); window.release() })
+  await page.waitForFunction(() => window.server.sent.length === 1)
+  assert.deepEqual(await sent(), [[other, 'Order the seeds']])
+  assert.equal(await label(), 'Not sent yet')
+  await tabs(page).first().click()
+  await page.waitForFunction(() => window.server.sent.length === 2)
+  for (const tab of [tabs(page).last(), tabs(page).first(), tabs(page).last()]) await tab.click()
+  await page.waitForTimeout(300)
+  assert.deepEqual(await sent(), [[other, 'Order the seeds'], [first, 'Plan the beds']], 'each once')
+  assert.equal(await label(), 'New chat')
+})
+
+test('a message still waiting for its chat to load goes out once after a reload', { skip }, async () => {
+  const page = await open({ hold: 1 }, DESKTOP)
+  await newChat(page).click()
+  const first = await inFront(page).getAttribute('data-id')
+  await send(page)
+  await newChat(page).click()
+  await page.evaluate(() => { window.holdChats = true; window.release() })
+  await page.waitForFunction(() => window.server.chats.length === 2)
+  await tabs(page).first().click()
+  await page.waitForFunction(() => window.loadingChats() > 0)
+  await page.addInitScript(rows => { window.startWith = rows }, await page.evaluate(() => window.server.chats))
+  await page.reload()
+  await page.waitForFunction(() => window.server?.sent.length === 1)
+  await page.waitForTimeout(300)
+  assert.deepEqual(await page.evaluate(() => window.server.sent), [[first, 'Plan the beds']])
+})
+
 test('a message sent early is kept when the project is left before its chat exists', { skip }, async () => {
   const page = await open({ hold: 1 }, DESKTOP)
   await newChat(page).click()
   const chat = await chats(page).first().getAttribute('data-id')
-  await page.getByRole('button', { name: 'Send early' }).click()
+  await send(page)
   await page.evaluate(() => window.leave())
   await page.evaluate(() => window.release())
   await page.waitForFunction(() => window.server.chats.length === 1)
@@ -139,7 +190,7 @@ for (const as of ['owner', 'link', 'handle']) {
     await showList()
     for (let pressed = 1; pressed <= 3; pressed += 1) {
       await newChat(page).click()
-      if (as === 'owner' && pressed === 1) await page.getByRole('button', { name: 'Send early' }).click()
+      if (as === 'owner' && pressed === 1) await send(page)
       await showList()
       assert.equal(await rows.count(), pressed, 'before any exists')
     }

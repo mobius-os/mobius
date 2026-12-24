@@ -1900,11 +1900,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     requestComposer(chatId, { draft, focus: true, restoreExistingDraft: draft == null })
   }
 
-  function sendInNewProjectChat(chatId, text) {
-    stageComposerHandoff(chatId, text, { autoSend: true })
-    requestComposer(chatId, { draft: text, submit: true })
-  }
-
   function moveComposerDraft(from, to) {
     const saved = readComposerDraft(from)
     persistComposerDraft(to, saved.input, saved.attachments)
@@ -5952,7 +5947,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     liveChatById={chatById}
                     onCreateChat={(chatId, options) => createNamedProjectChat(project, chatId, options)}
                     onFocusComposer={focusNewProjectChat}
-                    onSendMessage={sendInNewProjectChat}
                     onReplaceChat={moveComposerDraft}
                     chatIsBusy={chatId => streamingChatIdsRef.current.has(chatId) || recoveredChatIdsRef.current.has(chatId)}
                     onStartChat={() => projectStartingChat(project)}

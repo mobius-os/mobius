@@ -83,8 +83,6 @@ export default function ProjectWorkspace({
   onCreateChat,
   // (chatId, { draft }) => put the cursor in that chat's composer.
   onFocusComposer,
-  // (chatId, text) => send a message submitted before its chat existed.
-  onSendMessage,
   // (from, to) => New chat's chat got another id: its draft moves along.
   onReplaceChat,
   // (chatId) => this browser is sending in that chat or recovering it, so New
@@ -278,14 +276,10 @@ export default function ProjectWorkspace({
     onTabRequestHandled?.(requestedTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedTab?.key])
-  // The chat in front while the project is visible is on screen.
-  const chatOnScreen = visible && activeTab.startsWith('chat:') ? activeTab.slice(5) : null
   const newChats = useProjectNewChats({
     saved: restored.newChats,
     onCreate: onCreateChat,
     onReplace: (from, to) => { onReplaceChat?.(from, to); replaceTab(`chat:${from}`, `chat:${to}`) },
-    onSend: onSendMessage,
-    chatInFront: chatOnScreen,
   })
   useEffect(() => {
     // Until the layout is measured, a restored drawer is still in front.
@@ -331,6 +325,8 @@ export default function ProjectWorkspace({
     void openOnChat()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inFront, project.id, tabs.length])
+  // The chat in front while the project is visible is on screen.
+  const chatOnScreen = visible && activeTab.startsWith('chat:') ? activeTab.slice(5) : null
   useEffect(() => {
     if (!chatOnScreen) return undefined
     onChatOnScreenChange?.(chatOnScreen)

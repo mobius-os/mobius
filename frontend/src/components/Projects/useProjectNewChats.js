@@ -9,7 +9,11 @@
    again are the Möbius New chat's own (newChatPolicy). Shell runs those for its
    one New chat and its panes; a project has many at once, in its own tabs, and a
    link member's page has no Shell. Each session is shaped as ChatView's
-   `newChatSession`, with its own `onSubmit` and `onRetry`. */
+   `newChatSession`, with its own `onSubmit` and `onRetry`.
+
+   A message sent before its chat existed stays with the session until that chat
+   sends it (`takeMessage`): only the open chat knows when it can, and until then
+   the message is still waiting, whatever is in front. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRecoveryGeneration } from '../../hooks/useOnlineStatus.js'
 import {
@@ -40,10 +44,6 @@ export default function useProjectNewChats({
   onCreate,
   // (from, to): the chat got another id than the tab opened under.
   onReplace,
-  // (id, text): send what was submitted before the chat existed.
-  onSend,
-  // The chat in front, or null: a queued message is sent by its own composer.
-  chatInFront = null,
 }) {
   // The first render already has the saved ones: the project closes the tab of a
   // chat it knows nothing about.
@@ -52,7 +52,7 @@ export default function useProjectNewChats({
   const mountedRef = useRef(false)
   const recoveryGeneration = useRecoveryGeneration()
   const live = useRef(null)
-  live.current = { onCreate, onReplace, onSend, recoveryGeneration }
+  live.current = { onCreate, onReplace, recoveryGeneration }
 
   const put = useCallback((id, session) => {
     const next = new Map(sessionsRef.current)
@@ -85,11 +85,18 @@ export default function useProjectNewChats({
     const chatId = String(chat.id)
     if (chatId !== id) live.current.onReplace(id, chatId)
     put(id, null)
-    if (session.submitted) put(chatId, { ...session, chatId, materialized: true })
+    if (session.submitted) put(chatId, { ...newSession({ ...session, chatId, materialized: true }), startedAt: session.startedAt })
   }, [change, put])
 
   function newSession({ chatId, options = {}, text = null, materialized = false }) {
     const retry = () => { if (sessionsRef.current.get(chatId)?.failure) void settle(chatId) }
+    // Gives the message out once, however often the chat asks.
+    const takeMessage = () => {
+      const waiting = sessionsRef.current.get(chatId)
+      if (!waiting?.materialized) return null
+      put(chatId, null)
+      return waiting.text
+    }
     return {
       chatId,
       options,
@@ -102,6 +109,7 @@ export default function useProjectNewChats({
       text,
       onSubmit: message => { change(chatId, { submitted: true, text: message }); retry() },
       onRetry: retry,
+      takeMessage,
     }
   }
 
@@ -126,13 +134,6 @@ export default function useProjectNewChats({
       if (shouldRetryNewChatAllocation(session, recoveryGeneration)) void settle(id)
     }
   }, [recoveryGeneration, settle])
-
-  const front = chatInFront == null ? null : sessions.get(chatInFront)
-  useEffect(() => {
-    if (!front?.materialized) return
-    live.current.onSend?.(front.chatId, front.text)
-    put(front.chatId, null)
-  }, [front, put])
 
   return { sessions, start, forget }
 }
