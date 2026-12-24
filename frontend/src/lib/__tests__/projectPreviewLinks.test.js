@@ -46,6 +46,10 @@ async function openPreview(html = SITE, entryPath = 'index.html') {
   return { page, frame, loads, inside }
 }
 
+// Says where the frame ended up, so a lost scroll is told from Möbius loading.
+const waitForMenu = ({ loads, inside }) => inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
+  .catch(error => assert.fail(`${error.message} at ${inside().url()}, loads: ${loads}`))
+
 test('a same-page link in a preview scrolls it, without a new Back step', { skip }, async () => {
   const { page, frame, loads, inside } = await openPreview()
   const steps = await page.evaluate(() => history.length)
@@ -89,7 +93,7 @@ for (const name of ['In a menu', 'Stops itself', 'Drawing', 'Same file']) {
     const { page, frame, loads, inside } = await openPreview(MENU, 'site/my page.html')
     const steps = await page.evaluate(() => history.length)
     await frame.getByText(name, { exact: true }).click()
-    await inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
+    await waitForMenu({ loads, inside })
     assert.equal(await page.evaluate(() => history.length), steps)
     assert.deepEqual(loads, [])
     await page.close()
@@ -141,7 +145,7 @@ for (const [how, script] of [
       <div style="height:3000px"></div><h2 id="menu">Menu</h2><script>${script}</script>`)
     const link = frame.getByText('In a menu')
     await (how.includes('script') ? link.evaluate(node => node.click()) : link.click())
-    await inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
+    await waitForMenu({ loads, inside })
     assert.deepEqual(loads, [])
     await page.close()
   })
@@ -168,7 +172,7 @@ for (const stop of ['', 'event.stopPropagation()']) {
     // The browser follows the link for these, so the preview has to step in.
     await frame.locator('#field').click()
     await frame.getByRole('button').click()
-    await inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
+    await waitForMenu({ loads, inside })
     assert.deepEqual(loads, [])
     await page.close()
   })
@@ -188,7 +192,7 @@ test("a link with the file's own name is recognised however it is spelled", { sk
     const { page, frame, loads, inside } = await openPreview(`<a href="${href}">Link</a>
       <div style="height:3000px"></div><h2 id="menu">Menu</h2>`, file)
     await frame.getByRole('link').click()
-    if (scrolls) await inside().waitForFunction(() => scrollY > 2000, null, { timeout: 5000 })
+    if (scrolls) await waitForMenu({ loads, inside })
     else assert.equal(await inside().evaluate(() => scrollY), 0, href)
     assert.deepEqual(loads, [], href)
     await page.close()
