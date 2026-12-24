@@ -7483,6 +7483,15 @@ async def _run_chat_impl_with_db(
         )
         db.rollback()
 
+  # A Claude-runtime turn (owner or helper) checks the model's effort support
+  # against a catalog no older than its TTL right before the CLI starts, which
+  # waits on a remote model-list request whenever the catalog has expired.
+  # Start that refresh now so it overlaps the prompt, connector and memory
+  # setup below; the check still waits for it (app.providers).
+  if agent_settings.get("model") and provider_runtime_kind(provider) == "claude_sdk":
+    from app.providers import prefetch_model_catalog
+    prefetch_model_catalog(settings.data_dir, provider_id)
+
   # A per-chat custom prompt replaces the base constitution, but installed-app
   # contributions are still part of the ONE prompt snapshot selected when the
   # chat starts. Provider SDKs receive those same immutable bytes on every

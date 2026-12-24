@@ -38,7 +38,20 @@ export function remoteSyncPresentation(status) {
   if (status.dirty) return { tone: 'warn', title: 'Commit local changes first', copy: 'Only reviewed commits are pushed; working files stay private.' }
   if (status.ahead && status.behind) return { tone: 'warn', title: 'Review both directions', copy: `${status.ahead} outgoing · ${status.behind} incoming` }
   if (status.ahead && !status.push_branch) return { tone: 'warn', title: 'No GitHub branch to push to', copy: 'Switch to a branch that tracks a branch on the connected repository before publishing.' }
-  if (status.ahead) return { tone: 'ready', title: `${status.ahead} ${status.ahead === 1 ? 'commit' : 'commits'} ready to push`, copy: 'Review the list below, then publish explicitly.' }
+  if (status.ahead) {
+    const title = `${status.ahead} ${status.ahead === 1 ? 'commit' : 'commits'} ready to push`
+    // The commit preview can be shorter than the outgoing count, or empty: it
+    // keeps at most 20 rows and drops a record that a long subject cut off at
+    // the history read's byte cap. Push still publishes every outgoing commit,
+    // so never present an incomplete list as the whole review step.
+    const listed = status.commits?.length || 0
+    if (!listed) return { tone: 'warn', title, copy: 'No preview is available for these commits. Review them locally before publishing.' }
+    if (listed < status.ahead) {
+      const unlisted = status.ahead - listed
+      return { tone: 'warn', title, copy: `The list below shows ${listed} of ${status.ahead}. Review the ${unlisted} unlisted ${unlisted === 1 ? 'commit' : 'commits'} locally before publishing.` }
+    }
+    return { tone: 'ready', title, copy: 'Review the list below, then publish explicitly.' }
+  }
   if (status.behind) return { tone: 'info', title: `${status.behind} ${status.behind === 1 ? 'commit' : 'commits'} ready to pull`, copy: 'Your clean project can fast-forward safely.' }
   return { tone: 'ready', title: 'Up to date', copy: 'Local history and the tracked GitHub branch match.' }
 }
