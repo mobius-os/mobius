@@ -719,6 +719,16 @@ class UpdateCandidateRejection(BaseModel):
   message: str
 
 
+class UpdateResolverOut(BaseModel):
+  """The chat fitting a pending update around the owner's changes, live now.
+
+  ``awaiting_owner``: it asked the owner something and stopped until they
+  answer there. Neither flag set means it is not working on the update."""
+  chat_id: str
+  running: bool
+  awaiting_owner: bool
+
+
 class UpdateCheckOut(BaseModel):
   """Git-native update detection: fetched upstream source vs recorded upstream.
 
@@ -743,6 +753,9 @@ class UpdateCheckOut(BaseModel):
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
   needs_resolution: bool = False
+  # The chat bound to this pending update; null when none was opened for it.
+  # Only the owner and an app manager are told.
+  resolver: UpdateResolverOut | None = None
   upstream_version: str | None = None
   local_version: str | None = None
   # The recorded pristine source base. This is a real upstream Git commit for

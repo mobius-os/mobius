@@ -4368,6 +4368,62 @@ def _prepare_conflict_resolver_apps(client, auth, suffixes):
   return apps
 
 
+def test_update_check_reports_the_live_chat_working_on_a_pending_update(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """The Store says who works on a blocked update, and when that chat waits
+  for the owner; an app checking only itself hears nothing of the chat."""
+  from app.auth import create_app_token
+  from app.database import SessionLocal
+
+  async def start_turn(*_args, **_kwargs):
+    return True
+
+  monkeypatch.setattr("app.routes.apps._start_conflict_resolver_turn", start_turn)
+  running = set()
+  monkeypatch.setattr("app.chat.is_chat_running", running.__contains__)
+  app_id, _dir, _name = _prepare_conflict_resolver_apps(client, auth, ("live",))[0]
+
+  def resolver(headers=auth):
+    response = client.get(f"/api/apps/{app_id}/update-check", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["pending_update_state"] == "needs_resolution"
+    return response.json()["resolver"]
+
+  assert resolver() is None
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  assert resolver() == {"chat_id": chat_id, "running": False, "awaiting_owner": False}
+
+  running.add(chat_id)
+  assert resolver() == {"chat_id": chat_id, "running": True, "awaiting_owner": False}
+
+  running.clear()
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).pending_question_id = "question-1"
+    db.commit()
+  waiting = {"chat_id": chat_id, "running": False, "awaiting_owner": True}
+  assert resolver() == waiting
+
+  monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).one()
+    token = create_app_token(app_id, owner.username, owner.token_epoch)
+  as_app = {"Authorization": f"Bearer {token}"}
+  assert resolver(as_app) is None
+  with SessionLocal() as db:
+    db.get(models.App, app_id).manage_apps = True
+    db.commit()
+  assert resolver(as_app) == waiting
+
+  # A chat left over from an earlier release of the update is not this one's.
+  with SessionLocal() as db:
+    db.get(models.App, app_id).conflict_resolver_upstream_commit = "0" * 40
+    db.commit()
+  assert resolver() is None
+
+
 def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   client, auth, bypass_url_validation, monkeypatch,
 ):

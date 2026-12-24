@@ -1561,6 +1561,32 @@ def _read_pending_update(repo: Path, app_id: int) -> tuple[
   return receipt, state
 
 
+def _pending_update_resolver(
+  app_id: int, upstream_commit: str,
+) -> schemas.UpdateResolverOut | None:
+  """The live chat bound to exactly this pending update, if one was opened."""
+  from app import database, owner_input_requests, questions
+  from app.chat import is_chat_busy, is_chat_running
+
+  with database.SessionLocal() as db:
+    row = db.get(models.App, app_id)
+    if row is None or row.conflict_resolver_upstream_commit != upstream_commit:
+      return None
+    chat = db.get(models.Chat, row.conflict_resolver_chat_id or "")
+    if chat is None or chat.deleted_at is not None:
+      return None
+    awaiting_owner = questions.owner_waiting(
+      chat.pending_question_id,
+      owner_input_requests.owner_waiting(db, chat.id),
+      running=is_chat_running(chat.id),
+    )
+    return schemas.UpdateResolverOut(
+      chat_id=chat.id,
+      running=not awaiting_owner and is_chat_busy(db, chat),
+      awaiting_owner=awaiting_owner,
+    )
+
+
 def _update_check_access_change(
   app_id: int, candidate_manifest: dict,
 ) -> Literal["widens", "changed", "unchanged"] | None:
@@ -1705,7 +1731,8 @@ async def update_check(
   # Mirror update-preview's trust boundary exactly: an app token may check its
   # OWN app; an App-Store-style manager token (manage_apps) may check other
   # apps; the owner (app_id is None) may check any.
-  if principal.app_id is not None and principal.app_id != app_id:
+  checks_other_apps = principal.app_id is None
+  if principal.app_id is not None:
     caller = (
       db.query(models.App)
       .filter(models.App.id == principal.app_id)
@@ -1713,7 +1740,8 @@ async def update_check(
     )
     if caller is None:
       raise HTTPException(status_code=401, detail="App not found.")
-    if not bool(caller.manage_apps):
+    checks_other_apps = bool(caller.manage_apps)
+    if not checks_other_apps and principal.app_id != app_id:
       raise HTTPException(
         status_code=403,
         detail=(
@@ -1766,14 +1794,19 @@ async def update_check(
   ):
     return _unknown()
 
-  def _pending_result(
+  async def _pending_result(
     receipt: dict,
     state: Literal["needs_resolution", "replay_pending", "unknown"],
   ) -> schemas.UpdateCheckOut:
+    # An app checking only itself is not told about the owner's chats.
+    resolver = await asyncio.to_thread(
+      _pending_update_resolver, target_app_id, str(receipt["upstream_commit"]),
+    ) if checks_other_apps else None
     return schemas.UpdateCheckOut(
       update_available=True,
       pending_update_state=state,
       needs_resolution=state == "needs_resolution",
+      resolver=resolver,
       upstream_version=str(receipt["manifest"].get("version") or "") or None,
       local_version=local_version,
       installed_source_revision=str(receipt["upstream_commit"]),
@@ -1793,7 +1826,7 @@ async def update_check(
     # but do not send already-resolved source back through the resolver endpoint
     # (which correctly 409s once upstream is an ancestor of main). The explicit
     # resolver can replay the same durable receipt after a restart.
-    return _pending_result(pending, pending_state)
+    return await _pending_result(pending, pending_state)
 
   # A catalog-aware caller supplies the mutable discovery locator explicitly.
   # Direct/unlisted installs fall back to the stored canonical identity key,
@@ -1848,7 +1881,7 @@ async def update_check(
       # The durable pending receipt wins before parsing/comparing a baseline.
       # This fence stays inside the source lock after the fetch/identity check.
       if pending is not None:
-        return _pending_result(pending, pending_state)
+        return await _pending_result(pending, pending_state)
       recorded_package = await settled.run_settled(
         install.package_content_digest_from_git, repo, app_git.UPSTREAM_BRANCH,
       )
