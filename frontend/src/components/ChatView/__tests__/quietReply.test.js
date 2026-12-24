@@ -183,6 +183,20 @@ test('an answer never folds behind the closing up or the sign-off that follows i
     'an earlier message folds once a fuller answer replaces it')
 })
 
+test('the spoken companion of a reply does not count as its answer, and the Listen control never folds', () => {
+  const spoken = `<section data-chat-speech hidden>\n<script type="application/mobius-speech+json">${JSON.stringify({
+    version: 1, locale: 'en', segments: [{ text: 'A long spoken version. '.repeat(20) }],
+  })}</script>\n</section>`
+  const answer = 'Mix flour, water and salt, then rest the dough overnight. '.repeat(4).trim()
+  const work = tool('w', 'Bash', 'date')
+  const folded = (...blocks) => foldFinishedReply([{ key: 'k', message: { role: 'assistant', blocks } }])
+    .rows[0].message.blocks.map(block => !!block.reply_folded)
+  assert.deepEqual(folded(text(answer), work, text(`Tap **Listen**.\n\n${spoken}`)), [false, false, false])
+  assert.deepEqual(folded(text('Short answer.'), work, text(spoken)), [false, false, false], 'only the companion after it')
+  assert.deepEqual(folded(text(`Tap **Listen**.\n\n${spoken}`), work, text(answer)), [false, false, false])
+  assert.deepEqual(folded(text(PROGRESS_1), work, text(`${answer}\n\n${spoken}`)), [true, false, false], 'progress still folds')
+})
+
 test('the line says how long the work took and how many steps', () => {
   assert.equal(replyFoldLabel({ steps: 1, startedAt: 0, endedAt: 40000 }), 'Worked for 40s · 1 step')
   assert.equal(replyFoldLabel({ steps: 12, startedAt: 0, endedAt: 400 }), 'Worked for 1s · 12 steps')

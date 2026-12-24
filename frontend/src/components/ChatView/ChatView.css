@@ -3964,7 +3964,7 @@
   /* With the keyboard open, a full 96px card plus its chrome leaves the text
      few lines. The words are what the owner is writing, so they are paid
      first: the pending card gives back height until the text area can show six
-     lines (16px × 1.45 plus its 8px padding; ten on a phone, below), and only
+     lines (16px × 1.45 plus its 8px padding; phones differ, below), and only
      once the card is down to its floor does the text shrink below that. The
      pill's total stays inside the same budget as plain text. */
   --composer-input-floor: 24px;
@@ -4003,12 +4003,16 @@
     --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
   }
 }
-/* A phone's larger budget has room for ten lines, and for a picture that stays
-   recognisable beside its ×. */
+/* On a phone the picture keeps one size whether or not the keyboard is open:
+   big enough to recognise, small enough that about eight lines of a long draft
+   still show above a usual keyboard. Only a very short view takes it lower.
+   File cards stay wide at every height, so their one-line name stays readable. */
 @media (max-width: 620px) {
   .chat:not(.chat-embed *) .chat__pill--with-attach {
-    --composer-text-floor: calc(10 * 16px * 1.45 + 8px);
-    --composer-card-floor: 40px;
+    --composer-attach-card: clamp(40px, calc(var(--composer-budget) * 0.27), 72px);
+  }
+  .chat:not(.chat-embed *) .chat__pill--with-attach .chat__attach-card--file {
+    width: min(152px, 100%);
   }
 }
 /* Keep the text row's alignment independent of the attachment tray;

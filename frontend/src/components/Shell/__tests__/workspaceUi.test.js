@@ -9,6 +9,8 @@ const css = readFileSync(
 )
 const shell = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
 
+const tabMenuMarkup = readFileSync(new URL('../WorkspaceTabMenu.jsx', import.meta.url), 'utf8')
+
 const shellChatLifecycle = readFileSync(
   new URL('../useShellChatRunLifecycle.js', import.meta.url),
   'utf8',
@@ -81,31 +83,13 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
 })
 
-test('the workspace tab menu stays close-only, edge-clamped, and keyboard navigable', () => {
-  const menuMarkup = shell.slice(
-    shell.indexOf('{tabMenu &&'),
-    shell.indexOf('</HistoryDismissProvider>'),
-  )
-  assert.match(shell, /aria-label="Tab actions"/)
-  assert.match(menuMarkup, /Close tab/)
-  assert.match(menuMarkup, /Close all other tabs/)
-  assert.match(menuMarkup, /Close tabs to the left/)
-  assert.match(menuMarkup, /Close tabs to the right/)
-  assert.doesNotMatch(
-    menuMarkup,
-    /type: 'MOVE_TAB'|type: 'CLOSE_PANE'|Split |Move to |Close pane/,
-  )
-  assert.match(shell, /placeContextMenu\(\{/)
-  assert.match(shell, /event\.key === 'ArrowDown'/)
-  assert.match(shell, /querySelector\('\[role="menuitem"\]'\)\?\.focus\(\)/)
-  assert.match(shell, /tabMenuReturnFocusRef\.current = event\.currentTarget/)
-  assert.match(shell, /returnTarget\?\.focus\?\.\(\{ preventScroll: true \}\)/)
-  assert.match(shell, /const openTabMenuAt = useCallback/)
+test('the workspace tab menu stays a compact menu, reachable from the drag controller', () => {
+  // tabMenu.test.js mounts the menu itself: its items, placement, keyboard
+  // walk, focus return and outside dismissal.
   assert.match(shell, /const openTabMenuAtRef = useRef\(openTabMenuAt\)/)
-  assert.match(shell, /\{tabMenu &&/)
   assert.doesNotMatch(shell, /tabActionsAvailable/)
-  assert.match(shell, /useContextMenuOutsideDismiss\(\{[\s\S]*?open: Boolean\(tabMenu\)/)
   assert.doesNotMatch(shell, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
+  assert.doesNotMatch(tabMenuMarkup, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
   assert.doesNotMatch(css, /workspace__menu-handle|workspace__menu-header|workspace__menu-close|workspace-tab-sheet-in/)
 })
 
@@ -300,18 +284,6 @@ test('the divider drag tears down from the window, surviving a mid-drag unmount'
   // user-select even if the divider handle unmounts mid-drag.
   assert.match(chrome, /window\.addEventListener\('lostpointercapture', end\)/)
   assert.match(chrome, /document\.body\.style\.userSelect = prevUserSelect/)
-})
-
-test('the context menu offers pane-scoped bulk close actions only when useful', () => {
-  assert.match(shell, /const hasSiblingTabs = Boolean\(menuPane && menuPane\.tabs\.length > 1\)/)
-  assert.match(shell, /type: 'CLOSE_OTHER_TABS',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close all other tabs/)
-  assert.match(shell, /const hasTabsToLeft = Boolean\(/)
-  assert.match(shell, /type: 'CLOSE_TABS_TO_LEFT',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close tabs to the left/)
-  assert.match(shell, /const hasTabsToRight = Boolean\(/)
-  assert.match(shell, /type: 'CLOSE_TABS_TO_RIGHT',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close tabs to the right/)
 })
 
 test('tab labels resolve through memoized id Maps, not per-render linear scans', () => {
@@ -1392,7 +1364,7 @@ test('drawer row actions have one opening path without a custom touch hold', () 
 })
 
 test('both context menus dismiss without stealing the destination press, including app frames', () => {
-  assert.match(shell, /useContextMenuOutsideDismiss\(\{[\s\S]*?open: Boolean\(tabMenu\)/)
+  // The tab menu's side is mounted in tabMenu.test.js.
   assert.match(drawerItemActionMenu, /useContextMenuOutsideDismiss\(\{[\s\S]*?open,[\s\S]*?menuRef,[\s\S]*?onDismiss: closeFromOutside/)
   assert.match(
     drawerItemActionMenu,
