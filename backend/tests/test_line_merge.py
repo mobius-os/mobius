@@ -11,7 +11,7 @@ import random
 
 import pytest
 
-from app.line_merge import _merge_file, merge3, merge_lines
+from app.line_merge import _merge_file, bring_back, merge3, merge_lines
 
 B = b"one\ntwo\nthree\nfour\nfive\n"
 
@@ -143,3 +143,22 @@ def test_where_git_combines_this_merge_combines_too(seed):
   git = _merge_file(base, ours, theirs)
   if git.returncode == 0 and ours != theirs:
     assert merge3(base, ours, theirs) is not None
+
+
+@pytest.mark.parametrize(("base", "now", "mine", "expected"), [
+  # One shared line of a block both rewrote: the rest of theirs stays.
+  (b"a\nb\nc\n", b"A\nB\nC\n", b"a\nmine\nc\n", b"A\nmine\nC\n"),
+  # A block rewritten to another length is one place.
+  (b"a\nb\nc\n", b"X\nc\nnew\n", b"mine\nb\nc\n", b"mine\nb\nc\nnew\n"),
+  # A line only mine removed, and one only theirs did.
+  (b"a\nb\nc\n", b"a\nb\n", b"b\nc\n", b"b\n"),
+  # Lines both added at one place, also after a last line without its break.
+  (b"a", b"a\ntheirs", b"a\nmine", b"a\ntheirs\nmine"),
+  (b"", b"theirs\n", b"mine", b"theirs\nmine"),
+  # Mine is already there with theirs after it.
+  (b"a\n", b"a\nmine\ntheirs\n", b"a\nmine\n", b"a\nmine\ntheirs\n"),
+  (b"a\r\nb\r\n", b"A\r\nb\r\nnew", b"mine\r\nb\r\n", b"mine\r\nb\r\nnew"),
+  (b"a\n", b"\x00", b"b\n", None),
+])
+def test_lines_brought_back_leave_the_rest_of_the_newer_edit(base, now, mine, expected):
+  assert bring_back(base, now, mine) == expected

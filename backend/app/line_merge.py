@@ -164,3 +164,75 @@ def _counted_twice(base: list[bytes], ours: list[bytes], theirs: list[bytes], me
       return True
   return False
 
+
+def bring_back(base: bytes, now: bytes, mine: bytes) -> bytes | None:
+  """``now`` with the lines of ``mine`` that it replaced put back, both edited
+  from ``base``: on the same lines ``mine`` stands, everything else ``now``
+  changed stays, and where both only added lines both are kept. None when a
+  version is not text or too long to compare."""
+  versions = (base, now, mine)
+  if not all(is_text(version) for version in versions):
+    return None
+  if max(version.count(b"\n") for version in versions) > MERGE_IN_PROCESS_LINES:
+    return None
+  newline = b"\r\n" if b"\r\n" in now else b"\n"
+
+  def split(version: bytes) -> list[bytes]:
+    lines = version.splitlines(keepends=True)
+    if lines and not lines[-1].endswith((b"\n", b"\r")):
+      lines[-1] += newline  # so a line added after it stays its own
+    return lines
+
+  lines = split(base)
+  theirs, own = _line_edits(lines, split(now)), _line_edits(lines, split(mine))
+  merged, at, tagged = [], 0, sorted([(*edit, 0) for edit in theirs] + [(*edit, 1) for edit in own], key=lambda e: e[:2])
+  while tagged:
+    # Edits that share a base line, or add at one place, are settled together.
+    group = [tagged.pop(0)]
+    first, last = group[0][:2]
+    while tagged and (tagged[0][0] < last or tagged[0][:2] == (first, last)):
+      group.append(tagged.pop(0))
+      last = max(last, group[-1][1])
+    sides = [[edit for edit in group if edit[3] == side] for side in (0, 1)]
+    theirs_text, own_text = (_applied(lines, first, last, side) for side in sides)
+    merged += lines[at:first]
+    if first == last and all(sides):
+      merged += _both(theirs_text, own_text)
+    else:
+      merged += own_text if sides[1] else theirs_text
+    at = last
+  merged += lines[at:]
+  # The last line ends the way it did in the version it comes from.
+  unended = [version.splitlines()[-1] for version in (now, mine) if version and not version.endswith((b"\n", b"\r"))]
+  if merged and merged[-1].removesuffix(newline) in unended:
+    merged[-1] = merged[-1].removesuffix(newline)
+  return b"".join(merged)
+
+
+def _line_edits(base: list[bytes], other: list[bytes]) -> list[tuple[int, int, tuple[bytes, ...]]]:
+  """``_edits``, with a block replaced by as many lines taken line by line, so
+  one shared line does not claim its whole block."""
+  edits = []
+  for first, last, new in _edits(base, other):
+    if last - first == len(new):
+      edits += [(first + index, first + index + 1, (line,)) for index, line in enumerate(new)]
+    else:
+      edits.append((first, last, new))
+  return edits
+
+
+def _applied(base: list[bytes], first: int, last: int, edits: list) -> list[bytes]:
+  out = []
+  for start, end, new, _side in edits:
+    out += [*base[first:start], *new]
+    first = end
+  return out + base[first:last]
+
+
+def _both(theirs: list[bytes], own: list[bytes]) -> list[bytes]:
+  """Both additions, or only the longer one when it already holds the other."""
+  def holds(whole: list[bytes], part: list[bytes]) -> bool:
+    return any(whole[index:index + len(part)] == part for index in range(len(whole) - len(part) + 1))
+  if holds(theirs, own):
+    return theirs
+  return own if holds(own, theirs) else theirs + own

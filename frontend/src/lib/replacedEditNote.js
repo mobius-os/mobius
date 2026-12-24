@@ -12,11 +12,26 @@ function gapBetween(earlier, later) {
   return `${Math.round(seconds / 86400)} days `
 }
 
-export function noteTitle(note) {
-  const file = String(note.path || '').split('/').pop() || note.path
-  return `Your edit in ${file} was replaced`
+// A project's instructions, memory and skills are named as Settings names
+// them; any other file by its own name.
+function fileName(path, knowledge) {
+  if (path === (knowledge?.paths.instructions ?? 'AGENTS.md')) return 'Instructions'
+  if (path === (knowledge?.paths.memory ?? '.mobius/memory.md')) return 'Memory'
+  const skill = knowledge?.skills?.find(entry => entry.path === path)
+  return skill ? `the ${skill.name} skill` : path.split('/').pop()
+}
+
+export function noteTitle(note, knowledge) {
+  return `Your edit in ${fileName(note.path, knowledge)} was replaced`
 }
 
 export function noteLine(note) {
   return `${note.kept_by || 'Someone'} changed it ${gapBetween(note.replaced_at, note.kept_at)}after your edit.`
+}
+
+/** The places a note quotes, each as [label, text] pairs: what Bring mine back
+ * would put there, and what it replaces. Empty when the server has nothing to
+ * quote (a picture, or a server that does not say). */
+export function notePlaces({ text }) {
+  return (text?.places ?? []).map(({ mine, theirs }) => [['Yours', mine || 'Removed'], ['Theirs', theirs || 'Removed']])
 }
