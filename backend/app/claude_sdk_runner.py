@@ -303,16 +303,17 @@ _CLAUDE_BUILTIN_HELPER_TOOLS = (
   "Task",
 )
 # The tools whose result can end a turn: a helper's recorded question
-# (`ask_parent`) and the key vault's saved `request_key` card, plus Bash for
-# the `mobius_control_mcp.py call ask_parent` and `call request_key`
+# (`ask_parent`), the key vault's saved `request_key` card and the saved
+# shared-project removal card, plus Bash for the `mobius_control_mcp.py call`
 # command-line fallbacks, which print the same receipts. Owner-input requests
-# never end a turn (they are shown when it ends by itself); the key card is
-# the one owner card that does. Naming the tools
+# never end a turn (they are shown when it ends by itself); those two saved
+# cards are the owner cards that do. Naming the tools
 # keeps the hook from cutting on an unrelated tool that merely echoes
 # receipt-shaped JSON — notably a Task result quoting a child agent's receipt.
 _CLAUDE_TURN_END_TOOLS = (
   f"mcp__{CONTROL_SERVER_NAME}__{ASK_PARENT_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}",
+  f"mcp__{CONTROL_SERVER_NAME}__{DELETION_CONFIRMATION_TOOL_NAME}",
   "Bash",
 )
 # The one owner card saved mid-turn, so the visible-answer check runs just

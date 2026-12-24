@@ -752,11 +752,15 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["mcp__mobius_control__request_key", "Bash"])
-async def test_a_saved_key_card_ends_the_turn_at_its_receipt(monkeypatch, tool_name):
-  """The key vault's card is the one owner card saved mid-turn; its receipt
-  (from the tool or its command-line fallback) ends the turn like a helper's
-  recorded question."""
+@pytest.mark.parametrize("tool_name", [
+  "mcp__mobius_control__request_key",
+  "mcp__mobius_control__request_deletion_confirmation",
+  "Bash",
+])
+async def test_a_saved_owner_card_ends_the_turn_at_its_receipt(monkeypatch, tool_name):
+  """The key vault's card and the shared-project removal card are saved
+  mid-turn; the receipt (from the tool or its command-line fallback) ends the
+  turn like a helper's recorded question."""
   decisions: list[dict] = []
   response = json.dumps(_KEY_CARD_RECEIPT)
 

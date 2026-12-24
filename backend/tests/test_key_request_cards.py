@@ -101,7 +101,7 @@ def test_a_saved_key_card_is_the_turn_ending_result_of_its_own_turn(
     assert get_active_sink(chat.id) is sink
     assert turn_end_receipt_id(asked.text) == receipt["question_id"]
     assert sink.ends_turn(receipt["question_id"]) is True
-    assert sink.has_key_card("some-other-card") is False
+    assert sink.has_saved_card("some-other-card") is False
     sink.publish({"type": "tool_output", "tool_use_id": "key-call", "content": asked.text,
                   "output_complete": True, "output_exit_code": 0})
     tool = next(b for b in sink.assistant_blocks if b.get("tool_use_id") == "key-call")
