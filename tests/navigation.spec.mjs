@@ -840,58 +840,85 @@ test.describe('Touch navigation', () => {
     await expect(drawer).not.toHaveClass(/drawer--locked/)
   })
 
-  test('New chat keeps the visible blank and its complete draft', async ({ page }) => {
-    const blank = {
-      ...NAV_CHATS[0],
-      id: '10000000-0000-4000-8000-000000000098',
-      title: 'Visible blank',
-      has_messages: false,
-    }
-    await page.addInitScript(chatId => {
-      sessionStorage.setItem('new-chat-intent', JSON.stringify({
-        chatId,
-        status: 'materialized',
-      }))
-      sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
-        type: 'mobius-composer-draft',
-        version: 2,
-        updated_at: Date.now(),
-        input: 'Keep this unfinished thought',
-        attachments: [{
-          name: 'reference.txt', size: 12, mime_type: 'text/plain',
-        }],
-      }))
-    }, blank.id)
-    await setup(page, undefined, {
-      chats: [blank],
-      detailForChat: emptyChatDetail,
+  // The visible chat is the owner's own blank, already created ('materialized')
+  // and untouched. New chat only refocuses it, whether or not the drawer list
+  // has loaded: before it has, the list cannot vouch for the row, but the
+  // open intent does. A create here would be refused (500) and show an error.
+  for (const listState of ['loaded', 'still loading']) {
+    test(`New chat keeps the visible blank and its complete draft (list ${listState})`, async ({ page }) => {
+      const blank = {
+        ...NAV_CHATS[0],
+        id: '10000000-0000-4000-8000-000000000098',
+        title: 'Visible blank',
+        has_messages: false,
+      }
+      await page.addInitScript(chatId => {
+        sessionStorage.setItem('new-chat-intent', JSON.stringify({
+          chatId,
+          status: 'materialized',
+        }))
+        sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
+          type: 'mobius-composer-draft',
+          version: 2,
+          updated_at: Date.now(),
+          input: 'Keep this unfinished thought',
+          attachments: [{
+            name: 'reference.txt', size: 12, mime_type: 'text/plain',
+          }],
+        }))
+      }, blank.id)
+      const holdList = listState === 'still loading'
+      let releaseList
+      const listReleased = new Promise(resolve => { releaseList = resolve })
+      let listServed = false
+      await setup(page, undefined, {
+        chats: [blank],
+        detailForChat: emptyChatDetail,
+        chatListResponder: async route => {
+          if (holdList) await listReleased
+          listServed = true
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify([blank]),
+          }).catch(() => {})
+        },
+      })
+
+      const painted = page.locator('[data-chat-surface="painted"]')
+      const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+
+      let createRequests = 0
+      await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
+        if (route.request().method() !== 'POST') return route.fallback()
+        createRequests += 1
+        return route.fulfill({ status: 500, body: '{}' })
+      })
+      await openDrawer(page)
+      const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+      await expect(navigation).toBeFocused()
+      // Recents leaves an untouched blank out, so a loaded list shows as empty.
+      await expect(navigation.getByText(holdList ? 'Loading recents…' : 'Nothing recent yet'))
+        .toBeVisible()
+      await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
+
+      await expect(page.getByRole('button', { name: 'Toggle navigation' }))
+        .toHaveAttribute('aria-expanded', 'false')
+      await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
+        .toBe(blank.id)
+      await expect(composer).toBeFocused()
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+      expect(createRequests).toBe(0)
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('new-chat-intent'))))
+        .toEqual({ chatId: blank.id, status: 'materialized' })
+      await expect(painted.getByText('Couldn’t start a new chat', { exact: false })).toHaveCount(0)
+      expect(listServed).toBe(!holdList)
+      releaseList()
     })
-
-    const painted = page.locator('[data-chat-surface="painted"]')
-    const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-
-    let createRequests = 0
-    await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
-      if (route.request().method() !== 'POST') return route.fallback()
-      createRequests += 1
-      return route.fulfill({ status: 500, body: '{}' })
-    })
-    await openDrawer(page)
-    const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(navigation).toBeFocused()
-    await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    await expect(page.getByRole('button', { name: 'Toggle navigation' }))
-      .toHaveAttribute('aria-expanded', 'false')
-    await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
-      .toBe(blank.id)
-    expect(createRequests).toBe(0)
-    await expect(composer).toBeFocused()
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-  })
+  }
 
   test('a saved New Chat draft outranks a different visible blank', async ({ page }) => {
     const blank = {
