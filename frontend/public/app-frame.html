@@ -229,6 +229,57 @@
     forward(shortcut.actionId);
   }, true);
 })();</script>
+      <!-- Focus rings: the exact source of installFocusRings
+           (src/lib/focusRings.js), which owns the rule. The shell cannot see
+           focus inside this document, so it needs its own copy. The
+           data-quiet-focus styles are in this file's <style>. -->
+      <script data-mobius-focus-rings>(function installFocusRings() {
+  const QUIET = 'data-quiet-focus'
+  // Typing surfaces always show where the text goes.
+  const fields = 'textarea, [role=textbox], input:not([type=checkbox], [type=radio], [type=file], [type=range], [type=button], [type=submit])'
+  // Arrow keys belong to these widgets. On a plain button they only scroll.
+  const widgets = '[role=tablist], [role=menu], [role=menubar], [role=listbox], [role=radiogroup], [role=toolbar], [role=tree], [role=grid], [role=separator], [role=slider]'
+  const steps = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
+  let navigating = false // Tab (or operating a control by key) since the last pointer press
+  let stepping = false // an arrow, Home or End is down: focus it moves is navigation
+  let kept = null // focused when the window was left, and still focused on return
+
+  const reveal = target => {
+    navigating = true
+    target.removeAttribute?.(QUIET)
+  }
+
+  document.addEventListener('focusin', ({ target }) => {
+    if (target === kept) return
+    kept = null
+    if (stepping) navigating = true
+    if (target.isContentEditable || target.matches(fields)) return
+    target.toggleAttribute(QUIET, !navigating)
+  }, true)
+  document.addEventListener('focusout', ({ target }) => {
+    // Leaving the window blurs the control but leaves it the active element.
+    kept = document.activeElement === target ? target : null
+    if (!kept) target.removeAttribute(QUIET)
+  }, true)
+  document.addEventListener('pointerdown', () => { navigating = stepping = false }, true)
+
+  document.addEventListener('keydown', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
+    const { key, target } = event
+    if (steps.includes(key)) {
+      stepping = true
+      if (target.closest?.(widgets)) reveal(target)
+    } else if (key === 'Tab') reveal(target)
+    else if ((key === 'Enter' || key === ' ') && target.hasAttribute?.(QUIET)) reveal(target)
+  }, true)
+  document.addEventListener('keyup', ({ key, target }) => {
+    if (steps.includes(key)) stepping = false
+    // Tab from another document (an app frame, the address bar) is pressed
+    // there and released here. Alt+Tab returns to the kept control instead.
+    if (key === 'Tab' && target !== kept && target.hasAttribute?.(QUIET)) reveal(target)
+  }, true)
+  window.addEventListener('blur', () => { stepping = false })
+})();</script>
       <!-- Background pause. The shell keeps recently used apps loaded but
            hidden so they reopen instantly. Hiding a shell ancestor does not
            change this document's native Page Visibility, so a closed game
@@ -777,6 +828,17 @@
     }
     /* No grey/blue tap-flash on any interactive element across mini-apps (mobile). */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    /* Focus that keyboard navigation did not cause draws no ring, whether the
+       app paints it on the control, its label, its glyph or a custom switch.
+       High-contrast mode keeps every ring. */
+    @media (forced-colors: none) {
+      [data-quiet-focus]:focus-visible,
+      [data-quiet-focus]:focus-visible::before,
+      [data-quiet-focus]:focus-visible::after,
+      [data-quiet-focus]:focus-visible > *,
+      input[data-quiet-focus]:focus-visible + *,
+      label:has(> input[data-quiet-focus]:focus) { outline-style: none !important; }
+    }
     /* Content is selectable by default. Limit accidental touch selection to
        controls and drag handles; app styles can still opt specific surfaces out. */
     body { -webkit-user-select: text; user-select: text; }
