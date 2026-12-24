@@ -16,11 +16,11 @@ for (const viewport of [{ width: 1100, height: 700 }, { width: 340, height: 640 
     await page.getByText('Write everything in English.').waitFor()
     assert.equal(await page.getByText('Prices in KM.').count(), 0)
     const card = await page.locator('.m-notice').evaluate(node => ({
-      height: node.getBoundingClientRect().height,
+      lines: Math.max(...[...node.querySelectorAll('dd')].map(text => Math.round(text.clientHeight / parseFloat(getComputedStyle(text).lineHeight)))),
       fits: document.documentElement.scrollWidth <= window.innerWidth,
       sizes: [...new Set([...node.querySelectorAll('*')].filter(item => item.childNodes[0]?.nodeType === 3).map(item => getComputedStyle(item).fontSize))],
     }))
-    assert.ok(card.height < 260, `the long line is cut short (${card.height}px)`)
+    assert.equal(card.lines, 3, 'the long text is cut to three lines')
     assert.equal(card.fits, true)
     assert.deepEqual(card.sizes, ['13px'])
 
