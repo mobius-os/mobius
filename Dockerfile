@@ -534,7 +534,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
 # ON_FAILURE never revives a clean stop) and the host never sees it. Host stops
 # and crashes still end the container with their own status; see its docstring.
 # `-e 143` reports a host's SIGTERM stop (a redeploy or `docker stop`) as a
-# clean exit 0: `su` and uvicorn re-raise SIGTERM after shutting down, so
+# clean exit 0: uvicorn re-raises SIGTERM after shutting down, so
 # without the remap Railway records each one as "Deployment crashed" and emails
 # the owner. Real failures keep their own status, and SIGKILL/OOM still exits 137.
 ENTRYPOINT ["/usr/bin/tini", "-s", "-e", "143", "--", "python3", "-I", "/app/runtime/container_supervisor.py"]

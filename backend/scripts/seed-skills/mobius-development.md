@@ -250,9 +250,11 @@ maintainer steps behind them.
   Both open a root-owned cutover challenge, ask the running worker to park and
   nonce-bind exact active chat runs, then let Docker perform the only stop. A
   failed replacement re-arms the same receipt for one rollback boot. A raw
-  `docker compose up --force-recreate`, `docker restart`, or direct replacement
-  bypasses that handoff and falls back to manual Resume after boot. Unexpected
-  crashes stay manual by design; never make arbitrary boots look planned.
+  `docker compose up --force-recreate`, `docker restart`, machine reboot or
+  direct replacement bypasses that handoff: active chats get about five seconds
+  to pause, and continue only if the next boot follows within ten minutes.
+  Unexpected crashes stay manual by design; never make arbitrary boots look
+  planned.
 - **Cutover helper.** The running image must already contain the frozen
   `external-cutover-v1` helper. The first upgrade from an older image cannot
   manufacture that root capability; `deploy-prod.sh` reports when it uses the
