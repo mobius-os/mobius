@@ -4,8 +4,11 @@
 // invited by link) or handle (one invited by @handle, from their own Möbius).
 // Creations wait until `window.release()` with `?hold=1`; `window.refuse` is a
 // status every creation answers with. `?old=1` is an owner's Möbius from before
-// New chat named its chats. `window.server` holds the chats. All invented.
-import React from 'react'
+// New chat named its chats. `window.server` holds the chats, starting with
+// `window.startWith`; the member's list waits for `window.releaseList()` when
+// `window.holdList` is set. `window.leave()` and `window.enter()` close and open
+// the project on the same page. All invented.
+import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import MemberProject from '../../components/Projects/MemberProject.jsx'
@@ -24,9 +27,11 @@ const query = new URLSearchParams(location.search)
 const as = query.get('as') || 'owner'
 const id = as === 'handle' ? 'remote-garden' : 'garden'
 const project = { id, name: 'Garden plan', chats: [] }
-const server = window.server = { chats: [], created: [], sent: [], focused: [] }
+const server = window.server = { chats: window.startWith || [], created: [], sent: [], focused: [], opened: [] }
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 const gates = []
+const lists = []
+window.releaseList = () => { window.holdList = false; while (lists.length) lists.shift()() }
 window.release = () => { while (gates.length) gates.shift()() }
 
 async function create(chatId, title = 'New chat') {
@@ -35,7 +40,7 @@ async function create(chatId, title = 'New chat') {
   server.created.push(chatId)
   const wanted = query.get('old') ? server.chats.find(chat => !chat.has_messages) : server.chats.find(chat => chat.id === chatId)
   if (wanted) return json(wanted, 201)
-  const chat = { id: query.get('old') || !chatId ? `host-${server.chats.length}` : chatId, title, mine: true, author: 'Sam', shared: false, has_messages: false, title_locked: false }
+  const chat = { id: query.get('old') || !chatId ? `host-${server.chats.length}` : chatId, title, mine: true, author: 'Sam', shared: false, has_messages: false, title_locked: false, updated_at: new Date().toISOString() }
   server.chats.unshift(chat)
   return json(chat, 201)
 }
@@ -45,7 +50,11 @@ window.fetch = async (input, options = {}) => {
   const post = options.method === 'POST'
   const body = options.body ? JSON.parse(options.body) : {}
   if (path.endsWith('/model-prefs')) return json({ selected_agent: { provider: 'claude', model: 'claude-opus-5-6' } })
-  if (/\/(guest-)?chats$/.test(path)) return post ? create(body.id, body.title) : json([...server.chats])
+  if (/\/(guest-)?chats$/.test(path)) {
+    if (post) return create(body.id, body.title)
+    if (window.holdList) await new Promise(done => lists.push(done))
+    return json([...server.chats])
+  }
   if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [] })
   if (path.endsWith('/presence')) return json({})
   if (path.endsWith(`/projects/${id}`) || /remote-projects\/garden$/.test(path)) return json(project)
@@ -63,7 +72,7 @@ function Owner() {
       visible
       onBack={() => {}}
       chatActions={{}}
-      onOpenChat={() => {}}
+      onOpenChat={chat => server.opened.push(chat.id)}
       onCreateChat={async (chatId, { title } = {}) => {
         const chat = await jsonOrThrow(await api.projects.createChat(id, { id: chatId, title }))
         client.setQueryData(projectQueries.keys.chats(id), rows => [chat, ...(rows || []).filter(row => row.id !== chat.id)])
@@ -81,10 +90,18 @@ function Owner() {
   )
 }
 
+function Screen() {
+  const [open, setOpen] = useState(true)
+  window.leave = () => setOpen(false)
+  window.enter = () => setOpen(true)
+  if (!open) return null
+  return as === 'owner' ? <Owner /> : <MemberProject projectId={id} visible onBack={() => {}} />
+}
+
 createRoot(document.getElementById('root')).render(
   <QueryClientProvider client={client}>
     <div style={{ width: '100vw', height: '100vh', display: 'flex', '--shell-tabstrip-height': '40px' }}>
-      {as === 'owner' ? <Owner /> : <MemberProject projectId={id} visible onBack={() => {}} />}
+      <Screen />
     </div>
   </QueryClientProvider>,
 )

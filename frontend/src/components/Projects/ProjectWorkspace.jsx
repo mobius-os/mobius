@@ -17,7 +17,7 @@ import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { mintNewChatIntentId, reusableProjectEmptyChat } from '../Shell/newChatPolicy.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { listedProjectChats, liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { listedProjectChats, liveProjectChat, projectChatActionsFor, withNewChats } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs, readPins } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -278,10 +278,19 @@ export default function ProjectWorkspace({
     onTabRequestHandled?.(requestedTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedTab?.key])
+  // The chat in front while the project is visible is on screen.
+  const chatOnScreen = visible && activeTab.startsWith('chat:') ? activeTab.slice(5) : null
+  const newChats = useProjectNewChats({
+    saved: restored.newChats,
+    onCreate: onCreateChat,
+    onReplace: (from, to) => { onReplaceChat?.(from, to); replaceTab(`chat:${from}`, `chat:${to}`) },
+    onSend: onSendMessage,
+    chatInFront: chatOnScreen,
+  })
   useEffect(() => {
     // Until the layout is measured, a restored drawer is still in front.
-    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen })
-  }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen])
+    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen, newChats: [...newChats.sessions.values()] })
+  }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen, newChats.sessions])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -322,14 +331,6 @@ export default function ProjectWorkspace({
     void openOnChat()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inFront, project.id, tabs.length])
-  // The chat in front while the project is visible is on screen.
-  const chatOnScreen = visible && activeTab.startsWith('chat:') ? activeTab.slice(5) : null
-  const newChats = useProjectNewChats({
-    onCreate: onCreateChat,
-    onReplace: (from, to) => { onReplaceChat?.(from, to); replaceTab(`chat:${from}`, `chat:${to}`) },
-    onSend: onSendMessage,
-    chatInFront: chatOnScreen,
-  })
   useEffect(() => {
     if (!chatOnScreen) return undefined
     onChatOnScreenChange?.(chatOnScreen)
@@ -551,6 +552,7 @@ export default function ProjectWorkspace({
     }
     if (id.startsWith('chat:')) {
       const chatId = id.slice(5)
+      if (id !== activeTab && newChats.sessions.get(chatId)?.submitted) return 'Not sent yet'
       const row = chats.find(chat => String(chat.id) === chatId)
       return liveChatById?.get(chatId)?.title || row?.title || 'New chat'
     }
@@ -577,8 +579,11 @@ export default function ProjectWorkspace({
   )
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
-  // reopens them.
-  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
+  // reopens them. A phone draws no tabs, so its list holds every open chat,
+  // those still being created included: there is no other way back to one.
+  const openChatIds = compact ? new Set(tabs.filter(id => id.startsWith('chat:')).map(id => id.slice(5))) : null
+  const openChats = compact ? withNewChats(chats, newChats.sessions) : chats
+  const listedChats = listedProjectChats(openChats, liveChatById, compact ? new Set([...openChatIds, ...(pinnedChatIds || [])]) : pinnedChatIds)
   // Pinned chats have their own section, in the Möbius sidebar's order; an
   // archived one stays in the list, as there.
   const pinnedChats = pinnedInOrder(
@@ -599,6 +604,8 @@ export default function ProjectWorkspace({
     <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
   ) : null)
   const sharedEmpty = <p className="project-nav__empty">{member ? 'Chats others share with the project appear here.' : 'Chats your members share with the project appear here.'}</p>
+  // One still being created is only here yet: the shell can't open it.
+  const openListedChat = fromDrawer(chat => (chat.creating ? openTab(`chat:${chat.id}`) : onOpenChat?.(chat)))
   const chatList = (rows, options) => (
     <ProjectChatList
       {...options}
@@ -608,7 +615,7 @@ export default function ProjectWorkspace({
       chatActions={projectChatActions}
       onShare={shareChat}
       activeChatId={activeChatId}
-      onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+      onOpenChat={openListedChat}
       onError={setError}
     />
   )
@@ -639,9 +646,10 @@ export default function ProjectWorkspace({
               // A member's chats live on the owner's Möbius and open in their own tab.
               <GuestChatList
                 projectId={project.id}
-                chats={chats.filter(chat => chat.mine)}
+                chats={openChats.filter(chat => chat.mine)}
+                openChatIds={openChatIds}
                 activeChatId={activeChatId}
-                onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+                onOpenChat={openListedChat}
                 onError={setError}
                 empty={<p className="project-nav__empty">{canEdit ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'You can read the chats others share with the project.'}</p>}
               />

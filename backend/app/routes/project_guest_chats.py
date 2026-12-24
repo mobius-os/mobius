@@ -24,6 +24,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import agent_relay, models, project_feed, project_guest_chats, providers
@@ -137,6 +138,14 @@ def list_guest_chats(
   return [view for _chat, view in rows]
 
 
+def _named(db: Session, chat_id: str, member: models.ProjectMember) -> models.Chat | None:
+  """The member's own chat of that id; None while nobody has one."""
+  chat = db.get(models.Chat, chat_id)
+  if chat is not None and project_guest_chats.readable_by(db, chat_id, member) != "author":
+    raise HTTPException(409, "Chat identity is already in use.")
+  return chat
+
+
 @router.post("/{project_id}/guest-chats", status_code=201, dependencies=[Depends(reject_cross_site)])
 def start_guest_chat(
   project_id: str,
@@ -160,12 +169,17 @@ def start_guest_chat(
       if author.id == member.id and not chat.has_messages
     ), None)
   else:
-    chat = db.get(models.Chat, chat_id)
-    if chat is not None and project_guest_chats.readable_by(db, chat_id, member) != "author":
-      raise HTTPException(409, "Chat identity is already in use.")
+    chat = _named(db, chat_id, member)
   if chat is None:
-    chat = project_guest_chats.create(db, project, member, choice=choice, chat_id=chat_id)
-    db.commit()
+    try:
+      chat = project_guest_chats.create(db, project, member, choice=choice, chat_id=chat_id)
+      db.commit()
+    except IntegrityError:
+      db.rollback()
+      # The same request, sent again before the first had answered, got there first.
+      chat = _named(db, chat_id, member) if chat_id else None
+      if chat is None:
+        raise
   elif not chat.has_messages and choice is not None and not project_guest_chats.on_choice(chat, choice):
     # The member may have changed their own model since; the blank chat
     # follows, so it starts where a new one would.

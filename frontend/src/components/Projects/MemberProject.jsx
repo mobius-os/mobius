@@ -56,8 +56,12 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     const chat = await startGuestChat(projectId, chatId)
     const queryKey = guestChatsKey(projectId)
     await queryClient.cancelQueries({ queryKey })
-    queryClient.setQueryData(queryKey, rows => [chat, ...(rows || []).filter(row => row.id !== chat.id)])
-    void queryClient.invalidateQueries({ queryKey })
+    const listed = queryClient.getQueryData(queryKey)
+    if (listed) queryClient.setQueryData(queryKey, [chat, ...listed.filter(row => row.id !== chat.id)])
+    const read = queryClient.invalidateQueries({ queryKey })
+    // Not read yet: this chat alone is not the list, and would pass for one
+    // that no longer has the other open chats.
+    if (!listed) await read
     return chat
   }
   // Opening the project lands in a chat, as it does for the owner: the

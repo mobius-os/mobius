@@ -1,7 +1,9 @@
 /* New chat inside a project, as in the Möbius sidebar: its tab opens at once
    under an id this page mints, and the chat is created behind it. Any number
    can be on their way together; one whose creation failed keeps its tab (and
-   what was typed in it) until it is retried or closed.
+   what was typed in it) until it is retried or closed. Those not finished are
+   saved with the project's open tabs, so they survive leaving the project or a
+   reload.
 
    The rules for what a creation's answer means and when a failed one is tried
    again are the Möbius New chat's own (newChatPolicy). Shell runs those for its
@@ -32,6 +34,8 @@ async function createUntouched(create, id) {
 }
 
 export default function useProjectNewChats({
+  // The unfinished ones this browser tab saved (projectOpenTabs).
+  saved = [],
   // (id, options) => the created chat, already in the project's list.
   onCreate,
   // (from, to): the chat got another id than the tab opened under.
@@ -41,8 +45,11 @@ export default function useProjectNewChats({
   // The chat in front, or null: a queued message is sent by its own composer.
   chatInFront = null,
 }) {
-  const [sessions, setSessions] = useState(() => new Map())
+  // The first render already has the saved ones: the project closes the tab of a
+  // chat it knows nothing about.
+  const [sessions, setSessions] = useState(() => new Map(saved.map(kept => [kept.chatId, newSession(kept)])))
   const sessionsRef = useRef(sessions)
+  const mountedRef = useRef(false)
   const recoveryGeneration = useRecoveryGeneration()
   const live = useRef(null)
   live.current = { onCreate, onReplace, onSend, recoveryGeneration }
@@ -67,11 +74,13 @@ export default function useProjectNewChats({
     try {
       chat = await createUntouched(nextId => live.current.onCreate(nextId, options), id)
     } catch (cause) {
+      if (!mountedRef.current) return
       const verdict = globalThis.navigator?.onLine === false ? 'offline' : 'error'
       change(id, failedNewChatPresentation({ reason: cause?.message || '' }, verdict, live.current.recoveryGeneration))
       return
     }
-    const session = sessionsRef.current.get(id)
+    // Left meanwhile: what was saved asks again, for the same chat, on return.
+    const session = mountedRef.current && sessionsRef.current.get(id)
     if (!session) return
     const chatId = String(chat.id)
     if (chatId !== id) live.current.onReplace(id, chatId)
@@ -79,23 +88,37 @@ export default function useProjectNewChats({
     if (session.submitted) put(chatId, { ...session, chatId, materialized: true })
   }, [change, put])
 
-  const start = useCallback((id, options = {}) => {
-    const retry = () => { if (sessionsRef.current.get(id)?.failure) void settle(id) }
-    put(id, {
-      chatId: id,
+  function newSession({ chatId, options = {}, text = null, materialized = false }) {
+    const retry = () => { if (sessionsRef.current.get(chatId)?.failure) void settle(chatId) }
+    return {
+      chatId,
       options,
-      materialized: false,
+      startedAt: new Date().toISOString(),
+      materialized,
       chatInfo: null,
       failure: null,
       reason: '',
-      submitted: false,
-      onSubmit: text => { change(id, { submitted: true, text }); retry() },
+      submitted: text != null,
+      text,
+      onSubmit: message => { change(chatId, { submitted: true, text: message }); retry() },
       onRetry: retry,
-    })
-    void settle(id)
-  }, [change, put, settle])
+    }
+  }
+
+  function start(chatId, options) {
+    put(chatId, newSession({ chatId, options }))
+    void settle(chatId)
+  }
 
   const forget = useCallback(id => { if (sessionsRef.current.has(id)) put(id, null) }, [put])
+
+  useEffect(() => {
+    mountedRef.current = true
+    for (const [id, session] of sessionsRef.current) {
+      if (!session.materialized) void settle(id)
+    }
+    return () => { mountedRef.current = false }
+  }, [settle])
 
   // A failed creation tries again once the connection is proven back.
   useEffect(() => {

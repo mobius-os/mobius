@@ -126,15 +126,16 @@ function pinnedFirst(chats, pins) {
 // Right-click, hold, or the menu key opens the sidebar's chat menu: Pin, Copy
 // name, Rename, Share with project (or Stop sharing) and Delete on a member's
 // own chats; Pin and Copy name on others'. `projectId` keys pins and, for a
-// member's own chats, their changes (routes/project_guest_chats).
-export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat, onError, empty = null }) {
+// member's own chats, their changes (routes/project_guest_chats). `openChatIds`
+// are open chats to list whatever they hold (a phone, which draws no tabs).
+export function GuestChatList({ projectId, chats, activeChatId = '', openChatIds = null, onOpenChat, onError, empty = null }) {
   const queryClient = useQueryClient()
   const [renamingId, setRenamingId] = useState(null)
   const [pins, setPinned] = usePinnedChats(projectId)
   // Untouched blanks stay out of the list, as in the Möbius sidebar (New chat
   // reopens them), except the one open now.
   const listed = chats.filter(chat => (
-    chat.has_messages !== false || String(chat.id) === String(activeChatId) || pins.has(String(chat.id))
+    chat.has_messages !== false || String(chat.id) === String(activeChatId) || openChatIds?.has(String(chat.id)) || pins.has(String(chat.id))
   ))
   const ordered = pinnedFirst(listed, pins)
   const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
@@ -174,7 +175,7 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
         // In My chats a shared chat says so; in Shared chats, whose it is.
         status={chat => (chat.mine ? (chat.shared ? 'Shared' : null) : chat.author)}
         onOpenChat={onOpenChat}
-        onOpenMenu={openMenu}
+        onOpenMenu={(chat, ...press) => { if (!chat.creating) openMenu(chat, ...press) }}
         onRename={(chat, title) => {
           setRenamingId(null)
           if (title.trim() && title.trim() !== chat.title) void change(chat, { title: title.trim() })

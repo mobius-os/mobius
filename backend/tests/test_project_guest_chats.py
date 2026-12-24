@@ -7,7 +7,7 @@ import asyncio
 import uuid
 from urllib.parse import urlsplit
 
-from app import models
+from app import models, project_guest_chats
 from tests._member_roles import set_member_role
 
 
@@ -94,6 +94,24 @@ def test_new_chat_starts_as_many_chats_as_a_member_asks_for(client, auth, db):
   # One written in since says so, so New chat moves on to another.
   _used(db, ids[1])
   assert client.post(url, headers=sam, json={"id": ids[1]}).json()["has_messages"] is True
+
+
+def test_a_request_repeated_before_the_first_answered_is_the_same_chat(client, auth, monkeypatch):
+  project, _member_id, sam = _member(client, auth)
+  url = f"/api/projects/{project}/guest-chats"
+  chat_id = str(uuid.uuid4())
+  create = project_guest_chats.create
+  answers = []
+
+  def overtaken(*args, **kwargs):
+    monkeypatch.setattr(project_guest_chats, "create", create)
+    answers.append(client.post(url, headers=sam, json={"id": chat_id}))
+    return create(*args, **kwargs)
+
+  monkeypatch.setattr(project_guest_chats, "create", overtaken)
+  answers.append(client.post(url, headers=sam, json={"id": chat_id}))
+  assert [(r.status_code, r.json()["id"]) for r in answers] == [(201, chat_id)] * 2
+  assert [row["id"] for row in client.get(url, headers=sam).json()] == [chat_id]
 
 
 def test_new_chat_never_reaches_someone_elses_chat_by_its_id(client, auth):

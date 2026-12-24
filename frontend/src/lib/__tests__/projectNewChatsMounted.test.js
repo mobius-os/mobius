@@ -82,7 +82,97 @@ test('sending in a chat that could not be created tries again, as in the Möbius
   await page.waitForFunction(() => window.server.sent.length === 1)
 })
 
+test('a message sent before its chat exists says so once its tab is behind, and goes out when it is in front', { skip }, async () => {
+  const page = await open({ hold: 1 }, DESKTOP)
+  await newChat(page).click()
+  const first = await chats(page).first().getAttribute('data-id')
+  await page.getByRole('button', { name: 'Send early' }).click()
+  await newChat(page).click()
+  await page.evaluate(() => window.release())
+  await page.waitForFunction(() => window.server.chats.length === 2)
+  assert.equal((await tabs(page).first().textContent()).trim(), 'Not sent yet')
+  assert.deepEqual(await page.evaluate(() => window.server.sent), [])
+  await tabs(page).first().click()
+  await page.waitForFunction(() => window.server.sent.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.server.sent), [[first, 'Plan the beds']])
+  await tabs(page).last().click()
+  assert.equal((await tabs(page).first().textContent()).trim(), 'New chat')
+})
+
+test('a message sent early is kept when the project is left before its chat exists', { skip }, async () => {
+  const page = await open({ hold: 1 }, DESKTOP)
+  await newChat(page).click()
+  const chat = await chats(page).first().getAttribute('data-id')
+  await page.getByRole('button', { name: 'Send early' }).click()
+  await page.evaluate(() => window.leave())
+  await page.evaluate(() => window.release())
+  await page.waitForFunction(() => window.server.chats.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.server.sent), [])
+  await page.evaluate(() => window.enter())
+  await page.waitForFunction(() => { window.release(); return window.server.sent.length === 1 })
+  assert.deepEqual(await page.evaluate(() => [window.server.sent, window.server.chats.length]), [[[chat, 'Plan the beds']], 1])
+})
+
+test('a chat that could not be created is still there, and can be retried, after a reload', { skip }, async () => {
+  const page = await open({}, DESKTOP)
+  await page.addInitScript(() => { window.refuse = 503 })
+  await page.evaluate(() => { window.refuse = 503 })
+  await newChat(page).click()
+  const chat = await chats(page).first().getAttribute('data-id')
+  await page.locator('.test-chat[data-state="error"]').waitFor()
+  await page.reload()
+  await page.locator('.test-chat[data-state="error"]').waitFor()
+  assert.equal(await tabs(page).count(), 1)
+  assert.equal(await chats(page).first().getAttribute('data-id'), chat, 'what was typed is kept under this id')
+  await page.evaluate(() => { window.refuse = 0 })
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await page.locator('.test-chat[data-state="ready"]').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.server.chats.map(row => row.id)), [chat])
+})
+
+for (const as of ['owner', 'link', 'handle']) {
+  test(`on a phone, which has no tabs, every open new chat is in the list (${as})`, { skip }, async () => {
+    const page = await open({ as, hold: 1 }, { viewport: { width: 390, height: 844 } })
+    const back = page.getByRole('button', { name: 'Back to Garden plan' })
+    const rows = page.locator('.project-chat-row')
+    const showList = () => back.click()
+    await showList()
+    for (let pressed = 1; pressed <= 3; pressed += 1) {
+      await newChat(page).click()
+      if (as === 'owner' && pressed === 1) await page.getByRole('button', { name: 'Send early' }).click()
+      await showList()
+      assert.equal(await rows.count(), pressed, 'before any exists')
+    }
+    if (as === 'owner') assert.equal(await page.getByText('Not sent yet').count(), 1)
+    const creating = await rows.last().getAttribute('data-chat-id')
+    await rows.last().click()
+    if (as === 'owner') assert.equal(await page.locator('.test-chat[data-active="true"]').getAttribute('data-id'), creating)
+    await page.evaluate(() => window.release())
+    await page.waitForFunction(() => window.server.chats.length === 3)
+    await showList()
+    assert.equal(await rows.count(), 3, 'once they exist')
+  })
+}
+
 for (const as of ['link', 'handle']) {
+  test(`a member's restored tabs stay open when New chat is pressed before the list has loaded (${as})`, { skip }, async () => {
+    const page = await open({ as }, DESKTOP)
+    const key = `mobius:project-open:member:${as === 'handle' ? 'remote-garden' : 'garden'}`
+    await page.addInitScript(key => {
+      window.startWith = ['a', 'b'].map(id => ({ id, title: `Chat ${id}`, mine: true, author: 'Sam', shared: false, has_messages: true, title_locked: false }))
+      window.holdList = true
+      sessionStorage.setItem(key, JSON.stringify({ tabs: ['chat:a', 'chat:b'], activeTab: 'chat:b' }))
+    }, key)
+    await page.reload()
+    await newChat(page).click()
+    await page.waitForFunction(() => window.server.chats.length === 3)
+    await page.waitForTimeout(300)
+    assert.equal(await tabs(page).count(), 3)
+    await page.evaluate(() => window.releaseList())
+    await page.getByRole('tab', { name: 'Chat a' }).waitFor()
+    assert.equal(await tabs(page).count(), 3)
+  })
+
   test(`a member (${as}) opens as many new chats as they press for`, { skip }, async () => {
     const page = await open({ as, hold: 1 }, DESKTOP)
     await newChat(page).waitFor()

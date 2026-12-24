@@ -30,8 +30,20 @@ export function listedProjectChats(rows, liveChatById = null, pinnedChatIds = nu
     .filter(chat => projectChatIsListed(chat, pinnedChatIds))
 }
 
+// A project's chat rows with its unfinished new chats (useProjectNewChats): a
+// row for each not created yet, and which ones hold a message still to be sent.
+export function withNewChats(rows, sessions) {
+  const waiting = chat => (sessions.get(String(chat.id))?.submitted ? { ...chat, unsent: true } : chat)
+  const known = new Set(rows.map(row => String(row.id)))
+  const creating = [...sessions.values()].filter(session => !known.has(session.chatId)).map(session => ({
+    id: session.chatId, title: session.options.title || null, mine: true, has_messages: false, creating: true, activity_at: session.startedAt,
+  }))
+  return [...creating, ...rows].map(waiting)
+}
+
 // The single status word shown under a project chat's title, or null.
 export function projectChatStatus(chat) {
+  if (chat?.unsent) return 'Not sent yet'
   if (chat?.running) return 'Working…'
   if (chat?.archived_at) return 'Archived'
   if (!chat?.has_messages) return 'Empty'
