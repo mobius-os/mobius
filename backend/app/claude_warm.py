@@ -103,9 +103,10 @@ class TurnCallbacks:
 
   can_use_tool: Callable
   user_prompt_submit: Callable
-  before_key_request: Callable
+  before_card: Callable
   before_app_tool: Callable
   after_tool: Callable
+  after_card_failure: Callable
   precompact: Callable
   session_start: Callable
   stop: Callable
@@ -156,12 +157,19 @@ class HookRouter:
       }}
     return await turn.before_tool_identity(hook_input, tool_use_id, context)
 
-  async def before_key_request(self, hook_input, tool_use_id, context):
+  async def before_card(self, hook_input, tool_use_id, context):
     turn = self._turn
     if turn is None:
-      self._idle("a key request check")
+      self._idle("a card check")
       return {"continue_": True}
-    return await turn.before_key_request(hook_input, tool_use_id, context)
+    return await turn.before_card(hook_input, tool_use_id, context)
+
+  async def after_card_failure(self, hook_input, tool_use_id, context):
+    turn = self._turn
+    if turn is None:
+      self._idle("a failed card call")
+      return {"continue_": True}
+    return await turn.after_card_failure(hook_input, tool_use_id, context)
 
   async def before_app_tool(self, hook_input, tool_use_id, context):
     turn = self._turn
