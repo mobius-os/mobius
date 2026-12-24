@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
@@ -12,8 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   assignShards, collectRawCoverage, coverageThresholds, filterRawCoverage, listSuiteFiles,
-  parseShard, readSuiteScript, readWeights, sha256, shardCommand, shardRawCoverageName, simulatedSeconds,
-  testsWithoutRawCoverage, weightLookup,
+  parseShard, readSuiteScript, readWeights, runWithFileLimit, sha256, shardCommand, shardRawCoverageName,
+  simulatedSeconds, testFileProcesses, testsWithoutRawCoverage, weightLookup,
 } from '../../../scripts/test-lib-shard.mjs'
 import {
   lcovSourcePaths, missingFromReplay, rawCoverageProblems, REPLAY_TEST, replayCommand, verifyManifests,
@@ -189,6 +189,40 @@ describe('raw coverage', () => {
     assert.match(partial.stdout, /SF:mod\.mjs\n[\s\S]*FNH:1\n/)
     assert.deepEqual(missingFromReplay(['SF:mod.mjs\nend_of_record\n'], partial.stdout), [])
     assert.match(rawCoverageProblems(path.join(dir, 'shards'), manifests).join('\n'), /shard 2 is missing 1 of its 1 raw coverage files/)
+  })
+})
+
+describe('a test file that never ends', () => {
+  test('is told from its runner and from processes outside the run', () => {
+    const table = new Map([
+      [10, { ppid: 1, argv: ['sh', '-c', 'node --test a.test.js b.test.js'] }],
+      [11, { ppid: 10, argv: ['node', '--loader=x.mjs', '--test', 'a.test.js', 'b.test.js'] }],
+      [12, { ppid: 11, argv: ['/usr/bin/node', '--test-isolation=process', 'a.test.js'] }],
+      [13, { ppid: 11, argv: ['/usr/bin/node', '--test-isolation=process', 'b.test.js'] }],
+      [14, { ppid: 13, argv: ['chrome', '--headless'] }],
+      [20, { ppid: 1, argv: ['node', 'other.test.js'] }],
+    ])
+    assert.deepEqual(testFileProcesses(table, 10), [{ pid: 12, file: 'a.test.js' }, { pid: 13, file: 'b.test.js' }])
+  })
+
+  test('is named and killed, which fails the run, while the others finish', {
+    skip: !existsSync('/proc/self/stat') && 'the watchdog reads /proc',
+  }, async () => {
+    const dir = mkdtempSync(path.join(scratch, 'stuck-'))
+    writeFileSync(path.join(dir, 'leaks.test.js'), "import { test } from 'node:test'\ntest('passes, then keeps a timer', () => { setInterval(() => {}, 1000) })\n")
+    writeFileSync(path.join(dir, 'ends.test.js'), "import { test } from 'node:test'\ntest('passes', () => {})\n")
+    const report = path.join(dir, 'report.tap')
+    const started = Date.now()
+    const result = await runWithFileLimit(
+      `node --test --test-reporter=tap --test-reporter-destination=${report} ends.test.js leaks.test.js`,
+      { cwd: dir, env: env(), label: 'fixture', fileLimitSeconds: 2, pollMs: 200 },
+    )
+    assert.deepEqual(result.stopped.map(entry => entry.file), ['leaks.test.js'])
+    assert.notEqual(result.status, 0)
+    assert.ok(Date.now() - started < 20_000)
+    const tap = readFileSync(report, 'utf8')
+    assert.match(tap, /^not ok \d+ - .*leaks\.test\.js/m)
+    assert.match(tap, /^ok \d+ - passes$/m)
   })
 })
 
