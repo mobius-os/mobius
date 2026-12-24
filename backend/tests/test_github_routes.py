@@ -16812,17 +16812,25 @@ def test_single_claim_rechecks_the_confirmed_proposal_before_writing(
   assert _record_bytes(app_id, [record_id]) == before
 
 
-def test_direct_submit_of_a_pr_update_names_the_update_existing_route(
-  client, owner_token,
+@pytest.mark.parametrize("state,named", [
+  ("prepared", True), ("open", False), ("stacked", False),
+])
+def test_direct_submit_of_a_pr_update_names_the_route_only_when_it_works(
+  client, owner_token, state, named,
 ):
-  """A refresh of an open PR is refused with the route that publishes it."""
+  """Update PR takes a prepared, unstacked update; other states get no hint."""
   app_id, _ = _app_token(client, owner_token, github_access=True)
-  record_id = "submit-pr-update-hint"
+  record_id = f"submit-pr-update-{state}"
   _prepared_standalone_pr(app_id, record_id)
-  _rewrite_record(
-    app_id, record_id,
-    lambda record: record["plan"].update({"action": "pr_update"}),
-  )
+
+  def as_update(record):
+    record["plan"]["action"] = "pr_update"
+    if state == "stacked":
+      record["plan"]["stack"] = {"id": "chain", "position": 1}
+    elif state == "open":
+      record["status"] = "open"
+
+  _rewrite_record(app_id, record_id, as_update)
   from app.database import SessionLocal
   db = SessionLocal()
   try:
@@ -16834,7 +16842,7 @@ def test_direct_submit_of_a_pr_update_names_the_update_existing_route(
   finally:
     db.close()
   assert raised.value.status_code == 400
-  assert "/update-existing" in raised.value.detail
+  assert ("/update-existing" in raised.value.detail) is named
 
 
 @pytest.mark.parametrize("failure", ["read", "diff", "ancestry"])
