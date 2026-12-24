@@ -154,6 +154,77 @@ def test_plain_lines_follow_the_wall_clock_of_the_servers_zone_through_a_clock_c
   assert fire("0 9 * * *", utc(2026, 10, 24, 12, 0), belgrade) == utc(2026, 10, 25, 8, 0)
 
 
+@pytest.mark.parametrize(("after", "line", "expected"), [
+  # Chatham skips from 02:44 to 03:45 in spring and repeats from 02:45 in autumn.
+  (utc(2026, 9, 26, 13, 30), "50 3 * * *", utc(2026, 9, 26, 14, 5)),
+  # A wildcard line runs again in the repeated hour, at its second 02:50.
+  (utc(2026, 4, 4, 13, 30), "*/10 2 * * *", utc(2026, 4, 4, 14, 5)),
+  (utc(2026, 4, 4, 13, 30), "50 * * * *", utc(2026, 4, 4, 14, 5)),
+])
+def test_plain_lines_find_the_partial_hour_after_a_clock_change(after, line, expected):
+  assert fire(line, after, ZoneInfo("Pacific/Chatham")) == expected
+
+
+@pytest.mark.parametrize("after", [
+  utc(2026, 4, 4, 13, 30),  # 03:15, after the first 02:50 (13:05 UTC) ran
+  utc(2026, 4, 4, 13, 56),  # 03:41, just before the clock goes back
+  utc(2026, 4, 4, 14, 1),  # 02:46 again, inside the repeated hour
+])
+def test_a_fixed_time_line_is_not_due_again_in_the_hour_the_clock_repeats(after):
+  # Debian cron does not rerun a fixed-time job when the clock is set back.
+  chatham = ZoneInfo("Pacific/Chatham")
+  assert fire("50 2 * * *", after, chatham) == utc(2026, 4, 5, 14, 5)
+  assert fire("50 2 * * *", utc(2026, 4, 4, 13, 0), chatham) == utc(2026, 4, 4, 13, 5)
+
+
+# Belgrade sets 03:00 CEST back to 02:00 CET at 01:00 UTC on 25 October 2026;
+# its second 02:45 is 01:45 UTC.
+@pytest.mark.parametrize(("cron_started", "expected"), [
+  (None, utc(2026, 10, 26, 1, 45)),  # unknown: taken to have seen the change
+  (utc(2026, 10, 20, 8, 0), utc(2026, 10, 26, 1, 45)),  # running all week
+  (utc(2026, 10, 25, 0, 59), utc(2026, 10, 26, 1, 45)),  # 02:59 CEST, just before
+  (utc(2026, 10, 25, 1, 0), utc(2026, 10, 25, 1, 45)),  # the second 02:00
+  (utc(2026, 10, 25, 1, 1), utc(2026, 10, 25, 1, 45)),  # the second 02:01
+])
+def test_a_daemon_started_inside_the_repeated_hour_runs_a_fixed_time_line_there(
+  cron_started, expected,
+):
+  # Debian cron starts its clock at the current minute, so a daemon started
+  # after the clock went back never saw it and runs 02:45 on its usual tick.
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  after = utc(2026, 10, 25, 1, 40)
+  assert next_fire(schedule, after, belgrade, cron_started) == expected
+
+
+def test_a_start_inside_another_years_repeated_hour_does_not_count():
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  last_year = utc(2025, 10, 26, 1, 1)  # inside 2025's repeated hour
+  assert next_fire(schedule, utc(2026, 10, 25, 1, 40), belgrade, last_year) == utc(2026, 10, 26, 1, 45)
+
+
+def test_repeated_hour_runs_counts_the_second_pass_whatever_the_start():
+  # For a daemon whose start is unknown to the caller (one already replaced).
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  after = utc(2026, 10, 25, 1, 40)
+  for started in (None, utc(2026, 10, 18, 9, 0)):
+    assert next_fire(schedule, after, belgrade, started) == utc(2026, 10, 26, 1, 45)
+    assert next_fire(
+      schedule, after, belgrade, started, repeated_hour_runs=True,
+    ) == utc(2026, 10, 25, 1, 45)
+
+
+def test_a_chatham_daemon_started_in_the_repeated_hour_runs_the_second_0250():
+  # Chatham repeats 02:45-03:45 from 14:00 UTC; a start at 14:01 is inside.
+  chatham = ZoneInfo("Pacific/Chatham")
+  schedule = parse_cron_expression("50 2 * * *")
+  started = utc(2026, 4, 4, 14, 1)
+  assert next_fire(schedule, utc(2026, 4, 4, 14, 1), chatham, started) == utc(2026, 4, 4, 14, 5)
+  assert next_fire(schedule, utc(2026, 4, 4, 14, 5), chatham, started) == utc(2026, 4, 5, 14, 5)
+
+
 def test_the_zone_decides_the_calendar_day_not_utc():
   auckland = ZoneInfo("Pacific/Auckland")
   # 22:00 UTC on the 8th is already the 9th, 11:00, in Auckland (UTC+13 in summer).

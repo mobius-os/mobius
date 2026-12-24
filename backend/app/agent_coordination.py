@@ -42,7 +42,7 @@ MAX_CONTEXT_PEERS = 24
 RECENT_PEER_WINDOW = timedelta(hours=24)
 # A turn's coordination block carries at most this many notes, each whole up
 # to context_budget.PEER_NOTE_CHARS. A longer note arrives as a marked excerpt
-# naming read_agent_message, so the block stays bounded and its cursor still
+# naming read_more(message_id), so the block stays bounded and its cursor still
 # advances.
 MAX_CONTEXT_MESSAGES = 12
 PEER_MESSAGE_CURSOR_FIELD = "peer_message_through"
@@ -358,12 +358,24 @@ def finished_helper_reach(parent_chat_id: str, name: str | None) -> str:
   )
 
 
-def _helper_reach(
-  status: str, parent_chat_id: str | None, delegation: Any | None,
-) -> str | None:
-  if delegation is None or status not in _FINISHED_HELPER_STATUSES:
-    return None
-  return finished_helper_reach(str(parent_chat_id), str(delegation.task_key))
+FINISHED_HELPERS_NOTE = (
+  "A helper whose status is "
+  + ", ".join(sorted(_FINISHED_HELPER_STATUSES - {"cancelled"}))
+  + " or cancelled reads a note only when its parent follows up with "
+  "message_agent; send your note to its parent_chat_id instead."
+)
+
+
+def _is_finished_helper(peer: dict[str, Any]) -> bool:
+  return bool(
+    peer.get("parent_chat_id") and peer.get("status") in _FINISHED_HELPER_STATUSES
+  )
+
+
+def _finished_helpers_note(peers: list[dict[str, Any]]) -> dict[str, str]:
+  """The one line a listing with finished helpers says about reaching them."""
+  finished = any(_is_finished_helper(peer) for peer in peers)
+  return {"finished_helpers": FINISHED_HELPERS_NOTE} if finished else {}
 
 
 def _delegation_status(
@@ -464,10 +476,15 @@ def private_names(db: Session, reader_chat_id: str, chat_ids) -> dict[str, str]:
     str(chat_id) for chat_id in dict.fromkeys(chat_ids)
     if chat_id and str(chat_id) != reader_chat_id
   ]
-  if not ids:
+  return private_names_for(db, person_of(db, reader_chat_id), ids) if ids else {}
+
+
+def private_names_for(db: Session, viewer: str, chat_ids: list[str]) -> dict[str, str]:
+  """``private_names`` for a person (``person_of``) rather than their agent."""
+  if not chat_ids:
     return {}
-  above = _delegations_above(db, ids)
-  hidden = _hidden_from(db, person_of(db, reader_chat_id), ids, above)
+  above = _delegations_above(db, chat_ids)
+  hidden = _hidden_from(db, viewer, chat_ids, above)
   people = _people_of(db, list(hidden), above) if hidden else {}
   return {
     chat_id: f"an agent of {people.get(chat_id, 'the owner')}"
@@ -553,7 +570,6 @@ def scope_participants(
       "provider": provider,
       "parent_chat_id": parent_chat_id,
       "status": status,
-      "reach": _helper_reach(status, parent_chat_id, delegation),
       "online": is_alive(chat_id),
       "is_current": chat_id == current_chat_id,
       "scope_member": True,
@@ -564,7 +580,7 @@ def scope_participants(
     if chat_id in hidden:
       result[-1].update(
         name=f"an agent of {people.get(chat_id, 'the owner')}",
-        title=None, goal=None, reach=None, private=True,
+        title=None, goal=None, private=True,
       )
   return sorted(
     result,
@@ -796,7 +812,6 @@ def _idle_peers(
       ),
       "parent_chat_id": parent_chat_id,
       "status": status,
-      "reach": _helper_reach(status, parent_chat_id, delegation),
       "online": registry.is_alive(chat_id),
       "is_current": chat_id == current_chat_id,
       "scope_member": False,
@@ -819,6 +834,7 @@ def peer_roster(
   after_id: str | None = None,
   include_global_goals: bool = False,
   scope_only: bool = False,
+  omit_finished_helpers: bool = False,
   viewer: str | None = None,
 ) -> PeerPage:
   """Every addressable peer: the current scope's agents, every running chat,
@@ -827,6 +843,9 @@ def peer_roster(
   ``scope_only`` keeps the roster to the scope's own agents. A Project's
   shared screen and its confined agents use it: outside chats' titles,
   status and Goals belong to the owner's instance-wide view alone.
+  ``omit_finished_helpers`` is for an agent choosing whom to message: a
+  finished helper reads notes only when its parent follows up, so it is left
+  out unless it is the parent of a helper that is listed.
   ``viewer`` is ``scope_participants``'s.
   """
   # Scope-only pages every eligible member below; cutting the scope's chats
@@ -867,6 +886,17 @@ def peer_roster(
       include_global_goals=include_global_goals,
     ):
       merged[str(peer["id"])] = peer
+  if omit_finished_helpers:
+    finished = {
+      peer_id for peer_id, peer in merged.items()
+      if _is_finished_helper(peer) and not peer["is_current"]
+    }
+    listed_parents = {
+      str(peer["parent_chat_id"]) for peer_id, peer in merged.items()
+      if peer_id not in finished and peer.get("parent_chat_id")
+    }
+    for peer_id in finished - listed_parents:
+      del merged[peer_id]
   ordered = sorted(
     merged.values(),
     key=lambda peer: (
@@ -1102,7 +1132,7 @@ def serialize_messages(
 
 _MODEL_PEER_KEYS = (
   "id", "name", "title", "person", "role", "provider", "parent_chat_id", "status",
-  "reach", "online", "is_current", "scope_member", "goal", "private",
+  "online", "is_current", "scope_member", "goal", "private",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
@@ -1113,9 +1143,14 @@ _MODEL_MESSAGE_KEYS = (
 def model_peer(
   peer: dict[str, Any], *, include_ended_at: bool = False,
 ) -> dict[str, Any]:
-  """The token-bounded peer shape an agent sees in context and tool results."""
+  """The token-bounded peer shape an agent sees in context and tool results.
+
+  A flag is present only when it is true: most rows are idle chats outside
+  the reader's scope, and spelling out what each is not made a list half again as long.
+  """
   result = {
-    key: peer[key] for key in _MODEL_PEER_KEYS if peer.get(key) is not None
+    key: peer[key] for key in _MODEL_PEER_KEYS
+    if peer.get(key) is not None and peer[key] is not False
   }
   if include_ended_at and peer.get("ended_at") is not None:
     result["ended_at"] = peer["ended_at"]
@@ -1138,7 +1173,7 @@ def context_message(message: dict[str, Any]) -> dict[str, Any]:
   if isinstance(body, str):
     result["body"] = excerpt(
       body, PEER_NOTE_CHARS,
-      f"read_agent_message(message_id={result['id']}) pages the full note",
+      f"read_more(message_id={result['id']}) pages the full note",
       total=message.get("body_chars") or len(body),
     )
   return result
@@ -1496,6 +1531,7 @@ def agent_context_snapshot(
     "scope": {"kind": scope.kind, "id": scope.id},
     "self_chat_id": chat_id,
     "collaborators": collaborators[:MAX_CONTEXT_PEERS],
+    **_finished_helpers_note(collaborators[:MAX_CONTEXT_PEERS]),
     "messages": messages,
   }
   if delivered_rows:
@@ -1558,17 +1594,17 @@ def agent_network_snapshot(
     after_id=peer_after,
     include_global_goals=False,
     scope_only=scope_only,
+    omit_finished_helpers=True,
     viewer=person_of(db, chat_id) if scope.kind == "project" else None,
   )
   return {
     "scope": {"kind": scope.kind, "id": scope.id},
     "self_chat_id": chat_id,
     "peers": [model_peer(peer) for peer in page.peers],
-    "scope_peer_ids": page.scope_peer_ids,
+    **_finished_helpers_note(page.peers),
     "peer_total": page.total,
     "online_peer_total": page.online_total,
-    "peers_truncated": page.next_cursor is not None,
-    "next_peer_cursor": page.next_cursor,
+    **({"next_peer_cursor": page.next_cursor} if page.next_cursor else {}),
   }
 
 
@@ -2998,9 +3034,10 @@ def build_coordination_context_delivery(
       models.ProjectWorkClaim.project_id == scope["id"],
       models.ProjectWorkClaim.expires_at > now_naive_utc(),
     ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
+    private = private_names(db, chat_id, [row.chat_id for row in claim_rows])
     claims = [{
       "actor_kind": row.actor_kind,
-      "display_name": row.display_name,
+      "display_name": private.get(str(row.chat_id), row.display_name),
       "chat_id": row.chat_id,
       "path": row.path,
       "summary": row.summary,
@@ -3045,7 +3082,8 @@ def build_coordination_context_delivery(
       "Before materially editing Project files, claim your relative path with "
       f"mapi -X PUT /api/projects/{scope['id']}/work-claim using CHAT_ID, path, "
       "and summary; refresh while work continues and DELETE the same endpoint "
-      "with chat_id when done. Claims coordinate work but never override files "
+      "with chat_id when done. Everyone in the Project can read a claim's path "
+      "and summary. Claims coordinate work but never override files "
       "or owner instructions."
     )
   text = "\n".join([

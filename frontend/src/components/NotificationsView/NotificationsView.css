@@ -201,9 +201,11 @@
   display: inline-block;
   width: 7px;
   height: 7px;
-  margin-right: 7px;
+  margin-right: 10px;
   border-radius: 50%;
+  color: var(--accent);
   background: var(--accent);
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
   vertical-align: 1px;
 }
 
@@ -478,7 +480,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .notifications__recovery-action:hover:not(:disabled) {
+  .notifications__recovery-action:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
@@ -488,7 +490,7 @@
   outline-offset: 2px;
 }
 
-.notifications__recovery-action:disabled {
+.notifications__recovery-action:is(:disabled, [aria-disabled='true']) {
   cursor: default;
   opacity: 0.62;
 }

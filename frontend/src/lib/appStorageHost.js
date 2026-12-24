@@ -120,7 +120,7 @@ export function createAppStorageHost({
     const current = subscriptions.get(record.source)?.get(record.id)
     if (current !== record) return
     const method = SUBSCRIBE_METHODS[record.kind]
-    const detach = entry.storage?.[method]?.(record.path, (value) => {
+    const detach = entry.storage?.[method]?.(record.path, (value, info) => {
       if (destroyed || ready !== entry) return
       if (currentIdentity()?.key !== entry.identity.key) return
       if (subscriptions.get(record.source)?.get(record.id) !== record) return
@@ -128,6 +128,8 @@ export function createAppStorageHost({
         type: 'moebius:storage-change',
         subscriptionId: record.id,
         value,
+        // Keep read snapshots distinguishable from changes inside the frame.
+        origin: info?.origin === 'read' ? 'read' : 'change',
       })
     })
     if (typeof detach !== 'function') {
@@ -313,10 +315,4 @@ export function createAppStorageHost({
     detachSource,
     destroy,
   }
-}
-
-export const _appStorageHostLimits = {
-  MAX_SUBSCRIPTIONS_PER_SOURCE,
-  MAX_SUBSCRIPTION_ID_LENGTH,
-  MAX_SUBSCRIPTION_PATH_LENGTH,
 }

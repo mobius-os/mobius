@@ -16,11 +16,17 @@ export function formatTokenCount(value) {
   return `${millions.toFixed(millions < 9.95 ? 1 : 0)}M`
 }
 
-export function formatCostUsd(value) {
+// `estimated` comes from the usage API (`run.cost_estimated`, or
+// `coverage.runs_with_estimated_cost` for totals): the cost was not measured
+// for that run alone.
+export function formatCostUsd(value, estimated = false) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null
-  if (value <= 0) return '$0.00'
-  if (value < 0.01) return '<$0.01'
-  return `$${value.toFixed(2)}`
+  const amount = value <= 0 ? '$0.00' : value < 0.01 ? '<$0.01' : `$${value.toFixed(2)}`
+  return estimated ? `est. ${amount}` : amount
+}
+
+export function totalsCostEstimated(coverage) {
+  return Number(coverage?.runs_with_estimated_cost) > 0
 }
 
 export function nonCachedInputTokens(totals) {
@@ -53,7 +59,7 @@ export function formatUsageMenuText(totals, coverage) {
   const input = formatTokenCount(nonCachedInputTokens(totals))
   const output = formatTokenCount(totals.output_tokens)
   const cache = formatCacheHitRate(totals)
-  const cost = formatCostUsd(totals.cost_usd)
+  const cost = formatCostUsd(totals.cost_usd, totalsCostEstimated(coverage))
   const parts = []
   if (input) parts.push(`${input} in`)
   if (output) parts.push(`${output} out`)

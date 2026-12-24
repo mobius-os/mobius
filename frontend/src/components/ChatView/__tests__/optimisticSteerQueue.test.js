@@ -58,7 +58,7 @@ test('Stop leaves the queue to the server; steer bails under a committed Stop', 
     'Stop must not read the local queue or resend it')
   assert.match(
     source,
-    /async function steerRows\(steerRowsList\) \{[\s\S]*?if \(handlingStopRef\.current\) return/,
+    /async function steerRows\(steerRowsList, \{ pressIntent = null \} = \{\}\) \{[\s\S]*?if \(handlingStopRef\.current\) return/,
     'steerRows must bail when a Stop has already committed to the teardown',
   )
 })

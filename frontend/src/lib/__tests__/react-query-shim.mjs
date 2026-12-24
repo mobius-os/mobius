@@ -2,8 +2,10 @@
 // (vite-env-loader.mjs): the same QueryObserver the real useQuery uses,
 // subscribed through the shim's hooks. A test installs its QueryClient with
 // setShimQueryClient before rendering.
-import { QueryObserver } from '@tanstack/react-query'
+import { QueryObserver, notifyManager } from '@tanstack/react-query'
 import { useCallback, useMemo, useSyncExternalStore } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
+
+export { notifyManager }
 
 let client = null
 
@@ -18,7 +20,8 @@ export function useQuery(options) {
   const queryClient = useQueryClient()
   const observer = useMemo(() => new QueryObserver(queryClient, options), [queryClient])
   observer.setOptions(options)
-  const subscribe = useCallback(onChange => observer.subscribe(onChange), [observer])
+  // Changes arrive after the current render, as useQuery delivers them.
+  const subscribe = useCallback(onChange => observer.subscribe(notifyManager.batchCalls(onChange)), [observer])
   const current = useCallback(() => observer.getCurrentResult(), [observer])
   return useSyncExternalStore(subscribe, current)
 }

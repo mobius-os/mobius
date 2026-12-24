@@ -279,3 +279,62 @@ def test_discovery_transport_timeout_is_visible_to_the_agent(monkeypatch):
   tools = control._dispatch_message(_list_message())["result"]["tools"]
   diagnostic = next(tool for tool in tools if tool["name"] == "app_tools_unavailable")
   assert "request timed out" in diagnostic["description"]
+
+
+def test_an_engine_without_tool_search_reaches_other_app_tools_through_one_tool(tmp_path):
+  gmail = {**APP_TOOL, "inputSchema": {"type": "object", "required": ["child"]}}
+  up_front = {**APP_TOOL, "name": "memory_search", "_meta": {"anthropic/alwaysLoad": True}}
+  call = lambda id_, arguments: {
+    "jsonrpc": "2.0", "id": id_, "method": "tools/call",
+    "params": {"name": "app_tool", "arguments": arguments, "_meta": {"itemId": "call-9"}},
+  }
+  with _catalogue_api({"tools": [gmail, up_front]}) as (base, calls):
+    host_env, turn_env = helper_hosts.split_env({
+      "API_BASE_URL": base, "AGENT_TOKEN": "child-a-bearer", "CHAT_ID": "child",
+    })
+    # A shared helper host keeps the setting per thread, beside its identity.
+    config = helper_hosts.codex_turn_thread_config(
+      codex_turn_mcp_config(None, control_enabled=True, app_tools_on_demand=True),
+      turn_env=turn_env, env_file=helper_hosts.TurnEnvFile(tmp_path, "c", turn_env),
+    )
+    server = config["mcp_servers"][CONTROL_SERVER_NAME]
+    assert server["tools"]["app_tool"] == {"approval_mode": "approve"}
+    replies = _exchange(server, host_env, [
+      _list_message(),
+      call("read", {"tool": "gmail_read"}),
+      call("read_empty", {"tool": "gmail_read", "arguments": {}}),
+      call("run", {"tool": "gmail_read", "arguments": {"child": "child-a"}}),
+      call("absent", {"tool": "maps_find", "arguments": {}}),
+      call("misnamed", {"name": "gmail_read"}),
+    ])
+
+  offered = {tool["name"]: tool for tool in replies["list"]["result"]["tools"]}
+  assert "gmail_read" not in offered
+  assert offered["memory_search"] == up_front
+  assert offered["app_tool"]["inputSchema"]["properties"]["tool"]["enum"] == ["gmail_read"]
+  result = lambda id_: json.loads(replies[id_]["result"]["content"][0]["text"])
+  assert result("read") == {
+    key: gmail[key] for key in ("name", "description", "inputSchema")}
+  # {} cannot run a tool with required inputs, so it reads the instructions too.
+  assert result("read_empty") == result("read")
+  assert replies["run"]["result"] == {
+    "content": [{"type": "text", "text": "child-a"}], "isError": False}
+  assert result("absent")["error"]["code"] == "unknown_tool"
+  assert result("absent")["error"]["available"] == ["gmail_read", "memory_search"]
+  assert result("misnamed")["error"]["code"] == "invalid_args"
+  # Only the run reached the app, with the provider's own id for the call.
+  (_method, _token, payload), = [row for row in calls if row[0] == "POST"]
+  assert payload == {
+    "name": "gmail_read", "arguments": {"child": "child-a"}, "meta": {"itemId": "call-9"}}
+
+
+def test_no_on_demand_tool_when_every_app_tool_is_loaded_up_front(tmp_path):
+  up_front = {**APP_TOOL, "_meta": {"anthropic/alwaysLoad": True}}
+  with _catalogue_api({"tools": [up_front]}) as (base, _calls):
+    env = {"API_BASE_URL": base, "AGENT_TOKEN": "child-a-bearer", "CHAT_ID": "c"}
+    server = codex_turn_mcp_config(
+      None, control_enabled=True, app_tools_on_demand=True,
+    )["mcp_servers"][CONTROL_SERVER_NAME]
+    listed = _exchange(server, env, [_list_message()])["list"]["result"]["tools"]
+  assert up_front in listed
+  assert "app_tool" not in [tool["name"] for tool in listed]

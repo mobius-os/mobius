@@ -253,7 +253,9 @@ test.describe('handleStop keeps the queue for the owner', () => {
     const surface = page.locator('[data-chat-surface="painted"]')
     await expect(surface.locator('.chat__stop')).toBeVisible({ timeout: 5000 })
     await queueMessage(page, 'queued message')
-    await expect(surface.locator('.queued__hint')).toHaveText('Will send after the current turn finishes')
+    // One ordinary message needs no header; the reason is spoken only.
+    await expect(surface.locator('.queued__hdr')).toHaveCount(0)
+    await expect(surface.locator('.queued__row')).toContainText('Sends after this turn')
 
     // A Steer in flight reveals Stop; let the refused steer return the row
     // to the tray before the Stop answers.

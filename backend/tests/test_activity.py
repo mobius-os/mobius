@@ -14,6 +14,7 @@ from test_app_fixtures import create_local_app
 
 from app import activity
 from app.config import get_settings
+from tests.memory_peaks import settled_traced_peak
 
 
 def _activity_path() -> Path:
@@ -440,6 +441,89 @@ def test_read_events_archive_with_counter_suffix():
     until=datetime(2026, 5, 4, 0, 0, 0, tzinfo=timezone.utc),
   ))
   assert sorted(e["app_id"] for e in events) == [1, 2]
+
+
+@pytest.mark.parametrize("damaged", [b"null", b"[]", b'{"value":"\xff"}'])
+def test_activity_skips_damaged_records_before_and_after_rotation(damaged):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  old = now - timedelta(days=activity.ROTATION_DAYS + 1)
+  event = {"ev": "app_open", "ts": old.isoformat(), "slug": "old"}
+  path.write_bytes(damaged + b"\n" + json.dumps(event).encode() + b"\n")
+
+  assert activity.log_event("app_open", slug="new")
+  assert [line["slug"] for line in _read_lines()] == ["new"]
+  events = activity.read_events(old, datetime.now(timezone.utc))
+  assert [line["slug"] for line in events] == ["old", "new"]
+
+
+@pytest.mark.parametrize("damaged", [b"true", b"\xff"])
+def test_activity_read_keeps_events_on_both_sides_of_damage(damaged):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  event = json.dumps({"ev": "app_open", "ts": now.isoformat()}).encode()
+  path.write_bytes(b"\n".join([event, damaged, event]) + b"\n")
+  assert len(list(activity.read_events(now, now))) == 2
+
+
+@pytest.mark.parametrize("ending", [b"\r", b"\r\n", b"\n"])
+def test_activity_read_keeps_record_boundaries_for_every_line_ending(ending):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  events = [
+    json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": slug}).encode()
+    for slug in ("a", "b")
+  ]
+  path.write_bytes(events[0] + ending + b"\xff" + ending + events[1] + b"\n")
+  assert [e["slug"] for e in activity.read_events(now, now)] == ["a", "b"]
+
+
+def test_activity_append_rotates_old_cr_only_file_without_losing_it():
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  old = datetime.now(timezone.utc) - timedelta(days=activity.ROTATION_DAYS + 1)
+  records = [
+    json.dumps({"ev": "app_open", "ts": old.isoformat(), "slug": slug})
+    for slug in ("a", "b")
+  ]
+  path.write_bytes("".join(r + "\r" for r in records).encode())
+
+  assert activity.log_event("app_open", slug="new")
+  assert [line["slug"] for line in _read_lines()] == ["new"]
+  events = activity.read_events(old, datetime.now(timezone.utc))
+  assert [e["slug"] for e in events] == ["a", "b", "new"]
+
+
+def test_activity_append_keeps_recent_cr_terminated_records():
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  record = json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": "a"})
+  path.write_bytes(record.encode() + b"\r" + b'{"ev":"app_op')
+
+  assert activity.log_event("app_open", slug="new")
+  assert path.read_bytes().startswith(record.encode() + b"\r{")
+  since = now - timedelta(minutes=1)
+  events = activity.read_events(since, datetime.now(timezone.utc))
+  assert [e["slug"] for e in events] == ["a", "new"]
+
+
+def test_activity_start_lookup_streams_a_long_cr_only_file():
+  # Every append reads the start ts under the write lock; with no LF in the
+  # file, it must still stop at the first record instead of the whole file.
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  record = json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": "a" * 200})
+  path.write_bytes((record + "\r").encode() * 20_000)
+  assert path.stat().st_size > 4 * 1024 * 1024
+
+  started, peak = settled_traced_peak(lambda: activity._active_file_started(path))
+  assert started == now
+  assert peak < 1024 * 1024
 
 
 def test_read_events_skips_malformed_lines():

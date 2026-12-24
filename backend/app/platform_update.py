@@ -553,6 +553,9 @@ class PlatformUpdatePreview(TypedDict):
   files: list[PlatformFileChange]
   diff: str | None
   diff_truncated: bool
+  # The revision ``diff`` and ``files`` compare against, so a file left out of
+  # a truncated ``diff`` can be loaded on its own (``preview_file_diff``).
+  diff_base: NotRequired[str]
   conflict_paths: list[str]
   # Local image-owned changes the release's official image will not run
   # (:func:`local_image_changes`). They stay in the checkout; the update
@@ -882,7 +885,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
-  require_update_branch(repo)
+  wait_for_swappable_source(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -989,10 +992,75 @@ MAIN_HELD_ELSEWHERE_MESSAGE = (
   "changes, then review the update again. Leave Möbius's own source as it "
   "is: the update moves it back to main and keeps its work."
 )
+SOURCE_LOCKED_MESSAGE = (
+  "Git has Möbius's own source locked, so this update can't install yet. "
+  "Nothing was changed. Try again in a minute. If you see this again, a Git "
+  "command was probably cut off and left its lock behind: ask an agent in "
+  "chat to check that no Git command is still using Möbius's source and move "
+  "the leftover index.lock aside, then review the update again."
+)
 SOURCE_REFUSAL_MESSAGES = {
   "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
   "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+  "platform_source_locked": SOURCE_LOCKED_MESSAGE,
 }
+
+# Every Git command that writes the index, ``git status`` included, holds its
+# lock for a moment. One still there after this long belongs to a command that
+# is stuck or was cut off.
+_INDEX_LOCK_GRACE_SECONDS = 5.0
+_INDEX_LOCK_POLL_SECONDS = 0.1
+
+
+def _index_lock_path(repo: Path) -> Path:
+  """Where Git holds the live index's lock, whether or not it is held."""
+  return repo / _git("rev-parse", "--git-path", "index.lock", repo=repo).stdout.strip()
+
+
+def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse now, without waiting, a swap that could not run on the live checkout.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
+  lock, which it takes to carry working edits. For an image update it runs in
+  the new container's boot, so a lock left by a Git command that was cut off
+  fails every boot of that image until the host rolls the container back.
+  Nothing here can prove such a lock dead, so it is reported, never removed.
+
+  A Git command in progress refuses too: ``wait_for_swappable_source`` first
+  gives it time to finish, wherever sleeping is allowed.
+  """
+  require_update_branch(repo)
+  if _index_lock_path(repo).exists():
+    raise PlatformUpdateError("platform_source_locked")
+
+
+def wait_for_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """``require_swappable_source``, once a Git command in progress had time to
+  finish. The branch is read after the wait, because that command may be the
+  one switching it. Sleeps (``wait_for_git_to_finish``)."""
+  wait_for_git_to_finish(repo)
+  require_swappable_source(repo)
+
+
+def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
+  """Give a Git command holding the live index a few seconds to finish.
+
+  Decides nothing: the caller checks the source afterwards. It sleeps, so it
+  must not run on the event loop or in the chat writer. A branch switch frees
+  the index just before it moves HEAD, so the lock has to be gone on two
+  looks, one poll apart, before the branch can be trusted.
+  """
+  try:
+    lock = _index_lock_path(repo)
+  except subprocess.CalledProcessError:
+    return  # Git can't read this checkout; the caller's check refuses it.
+  if not lock.exists():
+    return
+  deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
+  free_looks = 0
+  while free_looks < 2 and (free_looks or time.monotonic() < deadline):
+    time.sleep(_INDEX_LOCK_POLL_SECONDS)
+    free_looks = 0 if lock.exists() else free_looks + 1
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -1459,6 +1527,8 @@ def _preserve_checkout_state(
   a split index's companion is part of that same saved index, not optional.
   Naming each blob also keeps it reachable through Git garbage collection.
   Callers removing a whole worktree include every ignored path they displace.
+  A nested checkout with no commit cannot be snapshotted, so this raises
+  rather than leave it out.
   """
   ignored = sorted(set(_ignored_checkout_obstructions(repo, restoring)) | set(force_paths or []))
   working = _working_tree_oid(repo, current, force_paths=ignored)
@@ -1579,11 +1649,15 @@ def _reset_hard_to(repo: Path, local: str, sha: str) -> None:
   Callers must first preserve displaced state under the checkout journal.
   Separating ref mutation from forced read-tree avoids reset --hard's
   unconditional ref write over a branch that moved after preservation.
+  It stops before any of that when it would remove a nested checkout
+  (``_nested_checkouts_in_the_way``).
   """
   expected = _rev(repo, local)
   pre, tip = _read_reconcile_pre()
   if expected not in {pre, tip}:
     raise BootTransactionError("Forced checkout branch changed; recovery marker retained")
+  if _nested_checkouts_in_the_way(repo, sha):
+    raise BootTransactionError("A nested checkout is in the forced checkout's way; recovery marker retained")
   _git("update-ref", f"refs/heads/{local}", sha, expected, repo=repo)
   # These flags can make reset --hard retain unchanged tracked working
   # bytes. Clear them only here, after callers durably save the raw index.
@@ -3451,6 +3525,52 @@ def _carry_working_edits(repo: Path, local: str) -> _Carried:
   return _Carried(served=served, pre=pre, working=pre if pre != served else None)
 
 
+def _writes_into(tracked: set[str], checkout: str) -> bool:
+  """Whether a tracked path is the nested checkout ``checkout`` (``dir/``),
+  lies under it, or lies above it."""
+  return any(path.startswith(checkout) or checkout.startswith(f"{path}/") for path in tracked if path)
+
+
+def _nested_checkouts_in_the_way(repo: Path, target: str) -> list[str]:
+  """Nested Git checkouts, ignored or not, with a commit or without, that a
+  forced checkout of ``target`` would write into or remove. ``read-tree
+  --reset`` deletes such a directory whole, its history and uncommitted
+  files with it, and no snapshot holds those: a commit is only a gitlink."""
+  tracked = set(_git("ls-tree", "-r", "--name-only", "-z", target, repo=repo).stdout.split("\0"))
+  return [
+    path for listing in (("--exclude-standard",), ("--ignored", "--exclude-standard"))
+    for path in _git("ls-files", "--others", "-z", *listing, repo=repo).stdout.split("\0")
+    if path.endswith("/") and _writes_into(tracked, path)
+  ]
+
+
+def _nested_checkouts_under(worktree: Path) -> list[str]:
+  """Every Git checkout inside ``worktree`` but its own, ignored or not, with
+  a commit or without: a directory holding a ``.git``. Removing ``worktree``
+  whole would delete each, its history and uncommitted files with it, and no
+  snapshot of ``worktree`` holds those (a commit is only a gitlink)."""
+  found = []
+  for top, dirs, files in os.walk(worktree):
+    here = Path(top)
+    if here != worktree and (".git" in dirs or ".git" in files):
+      found.append(f"{here.relative_to(worktree).as_posix()}/")
+      dirs.clear()
+    else:
+      dirs[:] = [name for name in dirs if name != ".git"]
+  return sorted(found)
+
+
+def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
+  """Remove the resolver's copy (the update candidate worktree) whole, only
+  while no Git checkout is inside it (``_nested_checkouts_under``). With one,
+  nothing is removed and this returns False: the copy stays where it is."""
+  if worktree.is_dir() and (nested := _nested_checkouts_under(worktree)):
+    log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
+    return False
+  app_git.remove_overlay_worktree(repo, worktree)
+  return True
+
+
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
   """Snapshot tracked and unignored files without changing the shared index."""
   with tempfile.TemporaryDirectory(prefix="mobius-platform-index-") as tmp:
@@ -3611,7 +3731,7 @@ def _reconcile_pass(
     # Nothing here is actionable by a resolver, and any earlier flag belonged
     # to an attempt this pass already superseded: leave the served tree at PRE
     # with no stale conflict/rollback state to mislead the next status read.
-    app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+    _remove_resolver_copy(repo, _overlay_candidate_path(repo))
     CONFLICT_FLAG.unlink(missing_ok=True)
     ROLLED_BACK_FLAG.unlink(missing_ok=True)
     marked_pre, marked_tip = _read_reconcile_pre()
@@ -3698,7 +3818,7 @@ def _finalize_update(
     # latest replaced chain reachable for undo; main's reflog has older ones.
     _git("update-ref", _PRE_UPDATE_REF, pre, repo=repo)
   _activate_candidate(repo, local, pre, tip)
-  app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+  _remove_resolver_copy(repo, _overlay_candidate_path(repo))
 
   # A text-clean merge can fail at import or the candidate startup smoke. Roll it
   # back before accepting the update. Skip the probe when no served backend
@@ -3970,7 +4090,8 @@ def _park_net_conflict(
   local copies; the resolver starts there (``left``).
   """
   worktree = _overlay_candidate_path(repo)
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), source, repo=repo)
   paths = app_git.start_conflict_merge(
     worktree, merge_base=base, local_branch="HEAD", upstream_branch=right,
@@ -4086,7 +4207,8 @@ def _park_for_repair(
     return
   left = merged.local_oid
   worktree = _overlay_candidate_path(repo)
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), left, repo=repo)
   # Leave the clean merge open so the agent's staged answer is picked up by
   # the same continue step a conflict resolution uses.
@@ -4583,8 +4705,8 @@ def _archive_observed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: resolver filing could not take the reconcile lock", exc_info=True)
 
 
-def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
-  """Drop an update that has not been swapped in yet.
+def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
+  """Drop an update that has not been swapped in yet, and return it.
 
   Until the swap the live checkout is untouched, whether the update is parked
   for its resolver or prepared, so dropping it is always safe and is the
@@ -4594,7 +4716,7 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
   with _reconcile_flock():
     pending = unfinished_update(repo)
     if pending is None:
-      return
+      return None
     if not pending["cancellable"]:
       raise PlatformUpdateError("prepared_update_swapped")
     record = read_prepared_update()
@@ -4605,6 +4727,7 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
       _drop_parked_resolution(repo)
     _clear_prepared_update(repo)
     _completed_resolver_path(repo).unlink(missing_ok=True)
+    return pending
 
 
 def bind_update_operation(
@@ -4645,9 +4768,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    # The swap this replacement leads to needs main; a work branch checked
-    # out since the update was prepared would refuse it on every boot.
-    require_update_branch(repo)
+    # A work branch checked out, or a Git lock left behind, since the update
+    # was prepared would refuse this replacement's swap on every boot.
+    wait_for_swappable_source(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -5419,12 +5542,16 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
   # Snapshots are journaled by _keep_set_aside before they return, including
   # a resolver answer whose worktree may be removed before a process dies.
   if _replay_parked(record):
-    _set_aside_resolver_work(repo)
     flag = _read_conflict_flag() or {}
     worktree = Path(str(
       (flag.get("overlay") or {}).get("worktree") or _overlay_candidate_path(repo)
     ))
-    app_git.remove_overlay_worktree(repo, worktree)
+    # Its snapshot cannot hold a checkout inside it: stop, never delete one.
+    if worktree.is_dir() and _nested_checkouts_under(worktree):
+      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
+    _set_aside_resolver_work(repo, worktree)
+    if not _remove_resolver_copy(repo, worktree):
+      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
     CONFLICT_FLAG.unlink(missing_ok=True)
   _set_aside_unsaved_update_work(repo, local, record)
   _abort_interrupted(repo)
@@ -5864,6 +5991,13 @@ def _parked_worktree(repo: Path, parked: dict) -> Path:
   return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
 
 
+def _refuse_checkout_in_resolver_copy(worktree: Path) -> None:
+  """Refuse, before anything is read or moved, to finish a parked merge whose
+  copy holds a Git checkout: finishing removes that copy whole."""
+  if worktree.is_dir() and _nested_checkouts_under(worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
+
+
 def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
   """The parked net merge and its resolver's staged answer tree.
 
@@ -5880,6 +6014,7 @@ def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
     or not (worktree / ".git").exists()
   ):
     raise PlatformUpdateError("The parked net merge is incomplete.")
+  _refuse_checkout_in_resolver_copy(worktree)
   return flag, parked, _resolved_tree(parked, worktree)
 
 
@@ -5924,7 +6059,7 @@ def _continue_parked_resolution(
       image_digest=parked.get("image_digest"), progress=progress,
     )
     keep_candidate()
-    app_git.remove_overlay_worktree(repo, worktree)
+    _remove_resolver_copy(repo, worktree)
     if flag.get("chat_id"):
       _atomic_write_text(_completed_resolver_path(repo), json.dumps({
         "target": target, "chat_id": flag["chat_id"],
@@ -6090,11 +6225,13 @@ def abandon_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
 
 
 def _drop_parked_resolution(repo: Path) -> None:
-  """Remove the parked merge and its frozen copy; the caller holds the lock."""
+  """Remove the parked merge and its frozen copy; the caller holds the lock.
+  Refused, and still parked, while that copy holds a Git checkout."""
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
   worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
   CONFLICT_FLAG.unlink(missing_ok=True)
   _restore_working_edits(repo, _local_branch(repo))
   if parked.get("replay"):
@@ -7096,8 +7233,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
-  # Finish leads to the swap, which needs main: say so before the owner confirms.
-  require_update_branch(repo)
+  # Finish leads to the swap: say what would stop it before the owner confirms.
+  wait_for_swappable_source(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -7211,6 +7348,82 @@ def _preview_diff(repo: Path, base: str, target: str) -> tuple[str | None, bool]
   return (text or None), False
 
 
+class PlatformFileDiff(TypedDict):
+  """Response shape for ``GET /api/platform/update-preview/file-diff``."""
+
+  diff: str | None
+  truncated: bool
+
+
+def _renamed_from(repo: Path, base: str, target: str, path: str) -> str | None:
+  """The old path when ``path`` arrives by a rename in ``base..target``.
+
+  Limiting a diff to the new path alone hides the rename (it reads as a new
+  file), so the caller adds the old path to its pathspec. Names only: the
+  ``-z`` listing is bounded by the number of changed files, not their size.
+  """
+  listing = _git(
+    "diff", "--no-ext-diff", "-M", "--name-status", "-z", f"{base}..{target}",
+    repo=repo, check=False,
+  )
+  if listing.returncode != 0:
+    return None
+  fields = listing.stdout.split("\0")
+  index = 0
+  while index < len(fields) and fields[index]:
+    status = fields[index]
+    if status[:1] in ("R", "C"):
+      old, new = fields[index + 1:index + 3]
+      if status[:1] == "R" and new == path:
+        return old
+      index += 3
+    else:
+      index += 2
+  return None
+
+
+def preview_file_diff(
+  repo: Path = PLATFORM_REPO, *, base: str, target: str, path: str,
+) -> PlatformFileDiff:
+  """One file's unified diff for a reviewed ``base..target``.
+
+  The review's combined diff stops at :data:`MAX_PREVIEW_DIFF_CHARS`, so a large
+  update loads each remaining file's diff when the owner opens it. Read-only;
+  both revisions must already be commits in the clone (a preview made them so),
+  and paths are matched literally. A renamed file shows as a rename. At most
+  the same bound is read from Git, so one huge file never sits in memory whole.
+  """
+  for sha in (base, target):
+    known = _git("cat-file", "-e", f"{sha}^{{commit}}", repo=repo, check=False)
+    if known.returncode != 0:
+      raise PlatformUpdateError("update_plan_stale")
+  old_path = _renamed_from(repo, base, target, path)
+  paths = [old_path, path] if old_path else [path]
+  with subprocess.Popen(
+    ["git", "-C", str(repo), "diff", "--no-ext-diff", "-M", f"{base}..{target}",
+     "--", *(f":(literal){item}" for item in paths)],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+    env=_scrubbed_git_env(repo),
+  ) as proc:
+    # The read has no timeout of its own; a stuck Git ends it by being killed.
+    watchdog = threading.Timer(_GIT_TIMEOUT, proc.kill)
+    watchdog.start()
+    try:
+      text = proc.stdout.read(MAX_PREVIEW_DIFF_CHARS + 1)
+      truncated = len(text) > MAX_PREVIEW_DIFF_CHARS
+      if truncated:
+        proc.kill()
+      proc.stdout.close()
+      returncode = proc.wait()
+    finally:
+      watchdog.cancel()
+  if truncated:
+    return PlatformFileDiff(diff=text[:MAX_PREVIEW_DIFF_CHARS], truncated=True)
+  if returncode != 0:
+    raise RuntimeError("git could not produce this file's diff")
+  return PlatformFileDiff(diff=text or None, truncated=False)
+
+
 def platform_update_preview(
   repo: Path = PLATFORM_REPO,
   *,
@@ -7248,7 +7461,7 @@ def platform_update_preview(
     # Say so at review rather than letting Apply refuse a plan the owner
     # already approved. Nothing to do leaves a work branch alone.
     if preview["actionable"]:
-      require_update_branch(repo)
+      wait_for_swappable_source(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(
@@ -7368,7 +7581,7 @@ def _platform_update_preview_unlocked(
     commits_truncated=total_commits > len(commits),
     commits=commits,
     files=_preview_files(repo, change_base, target),
-    diff=diff, diff_truncated=truncated,
+    diff=diff, diff_truncated=truncated, diff_base=change_base,
     conflict_paths=sorted(set(conflict_paths)),
     retired_paths=[item.as_dict() for item in retired],
     local_image_paths=[],
@@ -7653,6 +7866,7 @@ def _finish_overlay_operation_sync(
         # It already ended and cleared its park (a lost reply): report it.
         return latest
       raise PlatformUpdateError("No parked net-tree platform resolution.")
+    _refuse_checkout_in_resolver_copy(_parked_worktree(repo, parked))
     candidate = _candidate_state(_parked_worktree(repo, parked))
     flag, parked, answer = _parked_answer(repo)
     if parked.get("target") != target_sha:
@@ -8014,7 +8228,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8023,8 +8240,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8073,7 +8294,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)

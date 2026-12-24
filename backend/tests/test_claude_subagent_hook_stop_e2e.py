@@ -185,7 +185,7 @@ class FakeAnthropic:
       return [self._tool("card", "mcp__mobius_control__request_key",
                          {"key": "weather"})]
     if any("_work_" in tid for tid in results):
-      return [self._tool("checkpoint", "mcp__mobius_control__update_goal_tasks",
+      return [self._tool("checkpoint", "mcp__mobius_control__update_goal",
                          {"note": "saved"})]
     return [self._tool("work", "Bash", {"command": "echo work", "description": "work"})]
 
@@ -695,9 +695,9 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
   ran: list[str] = []
   hooked: list[str] = []
 
-  @tool("update_goal_tasks", "Record progress.", {"note": str})
-  async def update_goal_tasks(args):
-    ran.append("update_goal_tasks")
+  @tool("update_goal", "Record progress.", {"note": str})
+  async def update_goal(args):
+    ran.append("update_goal")
     return {"content": [{"type": "text", "text": "saved"}]}
 
   @tool("request_key", "Ask the owner for a key.", {"key": str})
@@ -720,7 +720,7 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
     env={k: os.environ[k] for k in os.environ},
     strict_mcp_config=True, setting_sources=None,
     mcp_servers={"mobius_control": create_sdk_mcp_server(
-      "mobius_control", tools=[update_goal_tasks, request_key],
+      "mobius_control", tools=[update_goal, request_key],
     )},
     permission_mode="default", can_use_tool=allow_all,
     disallowed_tools=["Workflow"], cli_path=str(CLI),
@@ -745,7 +745,64 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
   # Neither Bash nor a control tool sharing the card's server prefix reaches
   # the hook; the card does, and its deny keeps the card tool from running.
   assert hooked == ["mcp__mobius_control__request_key"]
-  assert ran == ["update_goal_tasks"]
+  assert ran == ["update_goal"]
   card = next(text for tid, text in results.items() if "_card_" in tid)
   assert "PROBE-CARD-DENIED" in card
   assert any("CARD-DONE" in str(r["reply"]) for r in fake_api.requests)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_mcp_card_call_reaches_post_tool_use_failure_not_post_tool_use(
+  scrubbed_env, fake_api,
+):
+  """A card tool that refuses (an MCP result with ``isError``) is reported
+  through PostToolUseFailure only, so the runner's card checks must listen
+  there to forget a hold the refused call made."""
+  from claude_agent_sdk import (
+    ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, create_sdk_mcp_server, tool,
+  )
+  from claude_agent_sdk.types import PermissionResultAllow, ResultMessage
+
+  from app.claude_sdk_runner import _ANSWER_CHECK_KEY_TOOL
+
+  seen: list[tuple[str, str]] = []
+
+  @tool("update_goal", "Record progress.", {"note": str})
+  async def update_goal(args):
+    return {"content": [{"type": "text", "text": "saved"}]}
+
+  @tool("request_key", "Ask the owner for a key.", {"key": str})
+  async def request_key(args):
+    return {"content": [{"type": "text", "text": "refused"}], "is_error": True}
+
+  async def after(data, tool_use_id, context):
+    seen.append((data.get("hook_event_name"), data.get("tool_name")))
+    return {"continue_": True}
+
+  async def allow_all(_tool, _input, _context):
+    return PermissionResultAllow()
+
+  options = ClaudeAgentOptions(
+    system_prompt=CARD_SYS, model="haiku", cwd=str(scrubbed_env),
+    env={k: os.environ[k] for k in os.environ},
+    strict_mcp_config=True, setting_sources=None,
+    mcp_servers={"mobius_control": create_sdk_mcp_server(
+      "mobius_control", tools=[update_goal, request_key],
+    )},
+    permission_mode="default", can_use_tool=allow_all,
+    disallowed_tools=["Workflow"], cli_path=str(CLI),
+    hooks={
+      "PostToolUse": [HookMatcher(matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[after])],
+      "PostToolUseFailure": [HookMatcher(matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[after])],
+    },
+    extra_args={"settings": json.dumps({"disableWorkflows": True})},
+  )
+  async with ClaudeSDKClient(options) as client:
+    await client.query("WORK THEN CARD")
+    async def read():
+      async for message in client.receive_response():
+        if isinstance(message, ResultMessage):
+          return
+    await asyncio.wait_for(read(), timeout=60)
+
+  assert seen == [("PostToolUseFailure", "mcp__mobius_control__request_key")]

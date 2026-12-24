@@ -51,7 +51,7 @@ def _normalize_subagent_status(status: str | None) -> str:
 # the durable transcript: `resumable` drives the one-tap Resume affordance
 # (MsgContent), and `pause` is the single descriptor
 # `chat_event_sink._pause_note` builds
-# — {kind: 'restart'|'rate_limit'|'usage_limit', resets_at?, check_at?} — that
+# — {kind: 'restart'|'rate_limit'|'usage_limit', resets_at?, check_at?, parked_at?} — that
 # ErrorCard reads to render the calm "Paused" family or the live "resets at …"
 # limit card. Folding the whole classification into `pause` keeps this
 # whitelist at TWO keys no matter how many pause facts exist, so it never grows
@@ -564,6 +564,9 @@ def _process_question_event(event: dict, assistant_blocks: list) -> bool:
       # An agent's key ask (app/key_request_cards.py): names the vault request.
       if isinstance(event.get("key_request"), dict):
         new_block["key_request"] = copy.deepcopy(event["key_request"])
+      # A shared-project removal card (app/deletion_cards.py).
+      if event.get("deletion_confirmation") is True:
+        new_block["deletion_confirmation"] = True
     if question_id:
       new_block["question_id"] = question_id
     key = question_block_key(new_block)

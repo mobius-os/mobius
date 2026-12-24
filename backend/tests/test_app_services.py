@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from app import app_services, auth as auth_tokens, models
 from app.applied_app_runtime import runtime_parent
 from app.config import get_settings
+from tests.memory_peaks import async_settled_traced_peak
 
 
 def test_capabilities_document_cross_lane_concurrency():
@@ -452,20 +453,18 @@ async def test_tool_lane_rejects_oversize_request_before_execution(db, auth, mon
 async def test_oversize_nested_tool_string_rejects_without_scalar_copy_or_execution(
   db, auth, monkeypatch,
 ):
-  import tracemalloc
-
   app = _service_app(db, max_bytes=1024)
   owner = db.query(models.Owner).first()
   envelope = {"actor": {}, "body": {"arguments": {"nested": ["\"" * (8 * 1024 * 1024)]}}}
   monkeypatch.setattr(app_services, "service_entry", lambda *_: pytest.fail("service executed"))
-  tracemalloc.start()
-  try:
+
+  async def rejected():
     with pytest.raises(HTTPException) as caught:
       await app_services.invoke_service(app, owner, envelope, lane="tools")
-    _current, peak = tracemalloc.get_traced_memory()
-  finally:
-    tracemalloc.stop()
-  assert caught.value.status_code == 413
+    return caught.value.status_code
+
+  status, peak = await async_settled_traced_peak(rejected)
+  assert status == 413
   assert peak < 2 * 1024 * 1024, "oversize scalar was escaped and UTF-8 encoded before admission"
 
 
@@ -2408,9 +2407,69 @@ print(sys.getsizeof(value), sum(trace.size for trace in parsed.traces))
 """
 
 
+# Each phase's allocation peak, measured in a fresh single-threaded
+# interpreter that runs this checkout's app_services. tracemalloc's peak
+# counts every thread's allocations, and a CI worker that has run other test
+# files keeps their threads (and a coverage tracer's bookkeeping for them):
+# one of them allocating some 80 KiB mid-decode once put a request's peak over
+# an estimate that covers the decode itself with 8 KiB to spare.
+_DECODE_PEAK_PROBE = """import asyncio, gc, sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from app import app_services
+reservation = 60 * 1024 * 1024
+
+async def measure(raw):
+  # Exclude one-time codec module imports from the measurements.
+  with app_services.ServiceExchangeAdmission(reservation) as admission:
+    await admission.decode(raw)
+  with app_services.ServiceExchangeAdmission(reservation) as admission:
+    await app_services.render_json(await admission.decode_response(raw))
+  for direction in ("request", "response"):
+    gc.collect()
+    with app_services.ServiceExchangeAdmission(reservation) as admission:
+      tracemalloc.start()
+      try:
+        if direction == "request":
+          value = await admission.decode(raw)
+          decode_peak = tracemalloc.get_traced_memory()[1]
+          estimate = admission.request_cost
+          tracemalloc.stop()  # retain() is charged, not measured
+          await admission.retain(value)
+          print(decode_peak, estimate, admission.request_cost)
+        else:
+          value = await admission.decode_response(raw)
+          decode_peak = tracemalloc.get_traced_memory()[1]
+          tracemalloc.reset_peak()
+          await app_services.render_json(value)
+          print(decode_peak, admission.response_cost, tracemalloc.get_traced_memory()[1])
+      finally:
+        tracemalloc.stop()
+    del value
+
+async def main():
+  while size := sys.stdin.buffer.read(8):
+    await measure(sys.stdin.buffer.read(int.from_bytes(size, "big")))
+
+asyncio.run(main())
+"""
+
+
+@pytest.fixture(scope="module")
+def decode_peaks():
+  """Every shape's request and response figures, from one probe process."""
+  corpus = _resource_corpus()
+  lines = subprocess.run(
+    [sys.executable, "-I", "-c", _DECODE_PEAK_PROBE, str(Path(app_services.__file__).parents[1])],
+    input=b"".join(len(raw).to_bytes(8, "big") + raw for raw in corpus.values()),
+    capture_output=True, check=True,
+  ).stdout.decode().splitlines()
+  figures = [tuple(map(int, line.split())) for line in lines]
+  return dict(zip(corpus, zip(figures[::2], figures[1::2], strict=True), strict=True))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(_resource_corpus()))
-async def test_decode_estimates_cover_measured_allocation_peaks(shape):
+async def test_decode_estimates_cover_measured_allocation_peaks(shape, decode_peaks):
   """Each phase's reservation bounds what it actually allocates.
 
   Raw bytes are excluded (transfer owns them). The measured decode is the
@@ -2418,45 +2477,23 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
   tree; a response's estimate plus three stdout copies must cover the tree
   while it renders; rendering is byte-identical to Starlette's JSONResponse.
   """
-  import gc
-  import tracemalloc
   from starlette.responses import JSONResponse
 
   raw = _resource_corpus()[shape]
-  # Exclude one-time codec module imports, and a coverage tracer's growing
-  # record of newly started code objects, from the measurements.
-  with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
-    await admission.decode(raw)
-  with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
-    await app_services.render_json(await admission.decode_response(raw))
-  for direction in ("request", "response"):
-    gc.collect()
-    with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
-      tracemalloc.start()
-      try:
-        value = await (admission.decode(raw) if direction == "request" else admission.decode_response(raw))
-        decode_peak = tracemalloc.get_traced_memory()[1]
-        # Scan chunks, the Unicode copy and parsing, never released early.
-        estimate = admission.request_cost if direction == "request" else admission.response_cost
-        assert decode_peak <= estimate, direction
-        if direction == "request":
-          tracemalloc.stop()  # retain() is charged below, not measured
-          await admission.retain(value)
-          retained = admission.request_cost
-        else:
-          tracemalloc.reset_peak()
-          rendered = await app_services.render_json(value)
-          _current, render_peak = tracemalloc.get_traced_memory()
-          assert render_peak <= estimate + 3 * len(raw)
-      finally:
-        tracemalloc.stop()
-    print(f"{shape} {direction}: {len(raw)} bytes, decode peak {decode_peak} <= {estimate}")
-    del value
+  (request_peak, request_estimate, retained), (response_peak, response_estimate, render_peak) = decode_peaks[shape]
+  print(f"{shape} request: {len(raw)} bytes, decode peak {request_peak} <= {request_estimate}")
+  print(f"{shape} response: {len(raw)} bytes, decode peak {response_peak} <= {response_estimate}")
+  # Scan chunks, the Unicode copy and parsing, never released early.
+  assert request_peak <= request_estimate, "request"
+  assert response_peak <= response_estimate, "response"
+  assert render_peak <= response_estimate + 3 * len(raw)
   top_level, tree = map(int, subprocess.run(
     [sys.executable, "-I", "-S", "-c", _PARSED_TREE_PROBE], input=raw, capture_output=True, check=True,
   ).stdout.split())
   # The filter must still see the value: at least its top-level object.
   assert top_level <= tree <= retained
+  with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
+    rendered = await app_services.render_json(await admission.decode_response(raw))
   assert rendered == JSONResponse(json.loads(raw)).body
   assert app_services._admitted_exchange_cost == 0
 
@@ -2632,10 +2669,70 @@ async def test_http_render_cancellation_releases_the_held_response(db, auth, mon
   assert app_services._admitted_exchange_cost == app_services._public_ingress_cost == 0
 
 
+def _thread_runqueue_seconds() -> float:
+  """Time the calling thread has spent runnable but waiting for a CPU.
+
+  Linux schedstat's second field; 0 where the kernel does not report it, which
+  only makes a heartbeat gap stricter.
+  """
+  try:
+    with open("/proc/thread-self/schedstat") as stats:
+      return int(stats.read().split()[1]) / 1e9
+  except (OSError, IndexError, ValueError):
+    return 0.0
+
+
+class _LoopHeartbeat:
+  """Beat every 10 ms on the running event loop and report how long it went without running.
+
+  Two kinds of time between beats are not work the loop's other tasks did, and
+  a busy shared runner supplies both. The kernel can leave the loop thread
+  runnable but off-CPU while other processes run (about 0.13 s at once on a
+  machine with twice as many runnable threads as CPUs): a gap counts only its
+  wall time minus that run-queue wait. And a cyclic collection that falls due
+  mid-exchange scans every tracked object the worker process holds (about
+  0.3 s of loop CPU for one test file's leftovers, around a second late in a
+  CI shard); freezing the existing heap first leaves the collector running
+  for what the measured exchange itself allocates. A step that holds the loop
+  by computing, sleeping or waiting for the GIL still counts in full.
+  """
+
+  def __init__(self):
+    self.beats = []
+    self._running = True
+
+  async def _beat(self):
+    while self._running:
+      self.beats.append((time.monotonic(), time.thread_time(), _thread_runqueue_seconds()))
+      await asyncio.sleep(0.01)
+
+  async def __aenter__(self):
+    gc.collect()
+    gc.freeze()
+    self._task = asyncio.create_task(self._beat())
+    await asyncio.sleep(0.02)
+    return self
+
+  async def __aexit__(self, *exc):
+    try:
+      await asyncio.sleep(0.02)
+    finally:
+      self._running = False
+      await self._task
+      gc.unfreeze()
+
+  def longest_gap(self) -> float:
+    """Wall seconds between beats, less the loop thread's run-queue wait."""
+    return max((b[0] - a[0]) - (b[2] - a[2]) for a, b in zip(self.beats, self.beats[1:]))
+
+  def longest_cpu_gap(self) -> float:
+    """Loop-thread CPU seconds between beats."""
+    return max(b[1] - a[1] for a, b in zip(self.beats, self.beats[1:]))
+
+
 @pytest.mark.asyncio
 async def test_actual_public_http_dense_payload_at_the_mark_bound_does_not_starve_heartbeat(db, auth):
   import httpx
-  import time
   from app.main import app as application
 
   service = b'''import json, sys
@@ -2646,27 +2743,13 @@ print(json.dumps({"body": json.load(sys.stdin)["body"]}, separators=(",", ":")))
   # the envelope adds a few dozen marks and the response wrapper three.
   value = [5] * ((app_services.MAX_JSON_STRUCTURE - 64) * 12 // 13)
   raw = _compact(value)
-  beats = []
-  running = True
-
-  async def heartbeat():
-    while running:
-      beats.append(time.monotonic())
-      await asyncio.sleep(0.01)
-
-  beat = asyncio.create_task(heartbeat())
-  try:
-    await asyncio.sleep(0.02)
+  async with _LoopHeartbeat() as heartbeat:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test") as http:
       response = await http.post(f"/api/app-services/{app.slug}/echo", content=raw)
-    await asyncio.sleep(0.02)
-  finally:
-    running = False
-    await beat
   assert response.status_code == 200
   assert response.json() == value
-  gap = max(b - a for a, b in zip(beats, beats[1:]))
-  print(f"Actual public {len(raw)}-byte {len(value)}-element round trip maximum 10ms heartbeat gap: {gap:.4f}s")
+  gap = heartbeat.longest_gap()
+  print(f"Actual public {len(raw)}-byte {len(value)}-element round trip maximum 10ms heartbeat gap: {gap:.4f}s less run-queue wait")
   assert gap < 0.2, "a dense exchange monopolized the event loop"
   assert app_services._admitted_exchange_cost == app_services._public_ingress_cost == 0
 
@@ -2968,8 +3051,6 @@ def _scale_dense_structure_cap(monkeypatch):
 async def test_dense_service_response_is_rejected_before_json_materialization(
   db, auth, monkeypatch, backend, lane,
 ):
-  import sys
-  import tracemalloc
   from app import service_preload
 
   _scale_dense_structure_cap(monkeypatch)
@@ -2995,23 +3076,24 @@ async def test_dense_service_response_is_rejected_before_json_materialization(
     return real_loads(raw, *args, **kwargs)
 
   monkeypatch.setattr(app_services.json, "loads", guarded_loads)
-  tracemalloc.start()
-  try:
+
+  async def rejected():
     with pytest.raises(HTTPException) as caught:
       await app_services.invoke_service(app, owner, envelope, lane=lane)
-    peak = tracemalloc.get_traced_memory()[1]
+    return caught.value.status_code, caught.value.detail
+
+  try:
+    (status, detail), peak = await async_settled_traced_peak(rejected)
   finally:
-    tracemalloc.stop()
     await service_preload.shutdown()
-  assert caught.value.status_code == 502
-  assert "structural resource limit" in caught.value.detail
+  assert status == 502
+  assert "structural resource limit" in detail
   assert peak < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
 
 
 @pytest.mark.asyncio
 async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth, monkeypatch):
-  import tracemalloc
   from app import service_preload
 
   _scale_dense_structure_cap(monkeypatch)
@@ -3032,14 +3114,14 @@ async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth,
     tracemalloc.stop()
   del result
   monkeypatch.setattr(app_services.ServiceExchangeAdmission, "decode_response", real_decode)
-  tracemalloc.start()
-  try:
+
+  async def rejected():
     with pytest.raises(HTTPException) as caught:
       await app_services.invoke_service(app, owner, {"actor": {}}, lane="tools")
-    after = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
-  assert caught.value.status_code == 502
+    return caught.value.status_code
+
+  status, after = await async_settled_traced_peak(rejected)
+  assert status == 502
   assert before > 20 * 1024 * 1024 // DENSE_SCALE
   assert after < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
@@ -3469,7 +3551,6 @@ async def test_actual_public_http_escape_heavy_scalar_does_not_starve_heartbeat(
   db, auth, escape,
 ):
   import httpx
-  import time
   from app.main import app as application
 
   service = b'''import json, sys
@@ -3479,38 +3560,22 @@ print(json.dumps({"body": {"length": len(value)}}))
   app = _service_app(db, access="public", service_bytes=service, max_bytes=60 * 1024 * 1024)
   raw = b'"' + escape * ((4 * 1024 * 1024) // len(escape)) + b'"'
   expected = len(json.loads(raw))
-  # Each beat records wall-clock and event-loop-thread CPU time. The CPU gap
-  # is the work other tasks did before the heartbeat ran again, which a
-  # loaded runner's descheduling does not inflate: its floor is the one
-  # json.loads of the whole text (about 30 ms), while one unyielding 4 MiB
-  # scan takes 0.2-0.4 s. The wall gap still catches a step that blocks
-  # without burning loop CPU (a sleep, a GIL-holding thread).
-  beats = []
-  running = True
-
-  async def heartbeat():
-    while running:
-      beats.append((time.monotonic(), time.thread_time()))
-      await asyncio.sleep(0.01)
-
+  # The CPU gap is the work other tasks did before the heartbeat ran again:
+  # its floor is the one json.loads of the whole text (about 30 ms), while one
+  # unyielding 4 MiB scan takes 0.2-0.4 s. The wall gap still catches a step
+  # that blocks without burning loop CPU (a sleep, a GIL-holding thread).
   async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test") as http:
     # The app's first request builds its routes and opens the database once;
     # that one-time setup is not the scan this measures.
     warmup = await http.post(f"/api/app-services/{app.slug}/echo", content=b'"x"')
     assert warmup.json() == {"length": 1}
-    beat = asyncio.create_task(heartbeat())
-    try:
-      await asyncio.sleep(0.02)
+    async with _LoopHeartbeat() as heartbeat:
       response = await http.post(f"/api/app-services/{app.slug}/echo", content=raw)
-      await asyncio.sleep(0.02)
-    finally:
-      running = False
-      await beat
   assert response.status_code == 200
   assert response.json() == {"length": expected}
-  wall = max(b[0] - a[0] for a, b in zip(beats, beats[1:]))
-  cpu = max(b[1] - a[1] for a, b in zip(beats, beats[1:]))
-  print(f"Actual public 4 MiB {escape!r} scalar maximum 10ms heartbeat gap: {wall:.4f}s wall, {cpu:.4f}s CPU")
+  wall = heartbeat.longest_gap()
+  cpu = heartbeat.longest_cpu_gap()
+  print(f"Actual public 4 MiB {escape!r} scalar maximum 10ms heartbeat gap: {wall:.4f}s wall less run-queue wait, {cpu:.4f}s CPU")
   assert cpu < 0.1, "bounded scanner monopolized the event loop for an escaped scalar"
   assert wall < 0.2, "the event loop was blocked for an escaped scalar"
   assert app_services._admitted_exchange_cost == app_services._public_ingress_cost == 0
@@ -4810,22 +4875,21 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
 @pytest.mark.asyncio
 async def test_bounded_output_reads_keep_whole_chunks_however_the_writer_splits_it():
   size = 16 * 1024
-  reader = asyncio.StreamReader()
 
-  async def drip():
+  async def drip(reader):
     for _ in range(size):
       reader.feed_data(b"x")
       await asyncio.sleep(0)
     reader.feed_eof()
 
-  tracemalloc.start()
-  try:
-    producer = asyncio.create_task(drip())
+  async def read():
+    reader = asyncio.StreamReader()
+    producer = asyncio.create_task(drip(reader))
     data = await app_services._read_bounded(reader, size)
     await producer
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+    return data
+
+  data, peak = await async_settled_traced_peak(read)
   assert data == b"x" * size
   # One object per write would hold dozens of bytes of headers per byte.
   assert peak < 4 * size, peak

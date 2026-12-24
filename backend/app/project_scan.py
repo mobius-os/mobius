@@ -44,7 +44,7 @@ EXCLUDED = frozenset({
   ".ssh", ".aws", ".env", "credentials", "cli-auth", "app-secrets", ".vault",
 })
 # A .pem file can hold a private key.
-_CREDENTIAL_SUFFIXES = (".pem",)
+CREDENTIAL_SUFFIXES = (".pem",)
 
 MAX_FILE_BYTES = workspace_files.WRITE_MAX
 MAX_TRACKED_FILES = 2000
@@ -60,7 +60,8 @@ class Scan:
   list ("" for the root), which leaves every path under it unknown too.
   ``unread_folders`` are the unread paths that are (or, when not even their
   kind could be told, may be) folders, as the walk saw them. ``executable``
-  holds the included files with an execute bit set.
+  holds the included files with an execute bit set; ``links`` the symbolic
+  links passed over.
 
   Only a successful observation of absence makes a file gone (``gone``):
   a file the scan could not look at is unknown, never deleted."""
@@ -70,6 +71,7 @@ class Scan:
   unread: frozenset[str] = frozenset()
   unread_folders: frozenset[str] = frozenset()
   executable: frozenset[str] = frozenset()
+  links: frozenset[str] = frozenset()
 
   def unknown(self, path: str) -> bool:
     """Whether the scan could not look at ``path``: over the size limit,
@@ -96,6 +98,7 @@ class IgnoreRules:
   Nested ``.gitignore`` files are not read."""
 
   def __init__(self, text: str = ""):
+    self.text = text
     self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
     for raw in text.splitlines():
       line = raw.rstrip()
@@ -106,7 +109,7 @@ class IgnoreRules:
         line = line[1:]
       line = line.replace("\\ ", " ")
       folder_only = line.endswith("/")
-      line = line.strip("/") if folder_only else line
+      line = line.rstrip("/") if folder_only else line
       anchored = line.startswith("/") or "/" in line
       line = line.lstrip("/")
       if not line:
@@ -149,12 +152,12 @@ class IgnoreRules:
       return cls()
     return cls(target.read_text("utf-8", errors="replace"))
 
-  def ignores(self, path: str) -> bool:
-    """Whether ``path`` (a file) or any folder containing it is ignored."""
+  def ignores(self, path: str, *, folder: bool = False) -> bool:
+    """Whether a file or folder, or any of its parents, is ignored."""
     parts = path.split("/")
     for depth in range(1, len(parts) + 1):
       candidate = "/".join(parts[:depth])
-      is_folder = depth < len(parts)
+      is_folder = folder or depth < len(parts)
       ignored = False
       for pattern, negate, folder_only in self._rules:
         if folder_only and not is_folder:
@@ -176,7 +179,7 @@ def eligible(path: str) -> bool:
     return False
   for part in rel.parts:
     lower = part.lower()
-    if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(_CREDENTIAL_SUFFIXES):
+    if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(CREDENTIAL_SUFFIXES):
       return False
   return not is_credential_file(rel.name)
 
@@ -186,21 +189,30 @@ def included(path: str, rules: IgnoreRules) -> bool:
   return eligible(path) and not rules.ignores(path)
 
 
+def enters(folder: str, rules: IgnoreRules) -> bool:
+  """Whether a project-relative folder may hold project files: one the rules
+  ignore as a folder is pruned whole, while one ignored only by its contents
+  (``assets/*`` beside ``!assets/logo.png``) is still entered."""
+  return eligible(folder + "/x") and not rules.ignores(folder, folder=True)
+
+
 class RevisionCache:
-  """Remembers file revisions by (size, mtime) so a scan rereads only what
+  """Remembers file revisions by identity and metadata so a scan rereads only what
   changed. One per root; bounded by the tracked-file cap."""
 
   def __init__(self):
-    self._known: dict[str, tuple[int, int, str]] = {}
+    self._known: dict[str, tuple[tuple[int, ...], str]] = {}
 
   def revision(self, path: str, target: Path, stat: os.stat_result) -> str | None:
-    key = (stat.st_size, stat.st_mtime_ns)
+    # Copies can preserve both size and mtime. Detect replacements by
+    # identity and in-place rewrites by the filesystem change time.
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     known = self._known.get(path)
-    if known is not None and known[:2] == key:
-      return known[2]
+    if known is not None and known[0] == key:
+      return known[1]
     revision = workspace_files.file_revision(target)
     if revision is not None:
-      self._known[path] = (*key, revision)
+      self._known[path] = (key, revision)
     return revision
 
   def retain(self, paths) -> None:
@@ -219,9 +231,8 @@ def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None =
   for path in list(paths)[:MAX_TRACKED_FILES]:
     parts = path.split("/")
     folders = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
-    if not included(path, rules) or any(not eligible(f"{folder}/x") or rules.ignores(f"{folder}/x")
-                                        for folder in folders):
-      continue
+    if not included(path, rules) or not all(enters(folder, rules) for folder in folders):
+      continue  # the walk would not reach it (the same folder check as ``scan``)
     try:
       if not all(stat_mode.S_ISDIR(os.lstat(root / folder).st_mode) for folder in folders):
         continue  # a folder of it is a link (or not a folder now)
@@ -245,6 +256,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   unread: set[str] = set()
   unread_folders: set[str] = set()
   executable: set[str] = set()
+  links: set[str] = set()
   complete = True
   try:
     is_folder = root.is_dir()
@@ -269,6 +281,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
       path = Path(entry.path).relative_to(root).as_posix()
       try:
         if entry.is_symlink():
+          links.add(path)
           continue
         is_folder = entry.is_dir(follow_symlinks=False)
         is_file = not is_folder and entry.is_file(follow_symlinks=False)
@@ -278,7 +291,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         continue
       if is_folder:
         # Prune whole excluded folders (node_modules, .git, ignored builds).
-        if eligible(path + "/x") and not rules.ignores(path + "/x"):
+        if enters(path, rules):
           stack.append(Path(entry.path))
         continue
       if not is_file or not included(path, rules):
@@ -307,7 +320,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         files[path] = revision
         if stat.st_mode & 0o111:
           executable.add(path)
-  if cache is not None and complete:
+  # This is only a hash cache: eviction never means a file is gone.
+  # Keep it bounded even when each partial walk sees different files.
+  if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
-              frozenset(executable))
+              frozenset(executable), frozenset(links))

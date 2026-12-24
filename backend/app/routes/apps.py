@@ -57,7 +57,9 @@ from app.storage_io import (
   delete_content_type_tree,
   make_parent_folders,
   read_capped_body,
+  require_existing_parent_folder,
   require_parent_folders,
+  require_same_source,
   rmtree_strict as _rmtree_strict,
 )
 from app.terminal_output import readable_output
@@ -153,6 +155,11 @@ class AppSourcePathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # As for a project move: False refuses a missing destination folder.
+  create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _app_source_root(db: Session, app_id: int) -> tuple[models.App, Path]:
@@ -344,11 +351,15 @@ async def move_app_source_path(
       raise HTTPException(400, "The app source root cannot be moved.")
     if destination == source or destination.is_relative_to(source):
       raise HTTPException(400, "Cannot move a path into itself or a descendant.")
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if destination.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(destination)
+    if body.create_parents:
+      make_parent_folders(destination)
+    else:
+      require_existing_parent_folder(destination, source=source)
     try:
       os.replace(source, destination)
     except OSError as exc:
@@ -792,6 +803,42 @@ def list_uninstalled_apps(
       background_color=row.background_color, theme_color=row.theme_color,
       manifest_url=row.manifest_url, package_id=row.package_id,
     )
+    for row in rows
+  ]
+
+
+@router.get("/tool-surface")
+def app_tool_surface(
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> dict:
+  """The exact app tool set live runs are offered, beside Möbius's own
+  contract revision: what a run or training example names as its tools."""
+  from app.app_tool_revisions import app_tool_set
+  return app_tool_set(db)
+
+
+@router.get("/{app_id}/tool-revisions")
+def app_tool_revisions(
+  app_id: int,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> list[dict]:
+  """Every recorded revision of one app's agent tools, newest first: what
+  changed, from which app version, with the full surface agents saw."""
+  rows = (
+    db.query(models.AppToolRevision)
+    .filter(models.AppToolRevision.app_id == app_id)
+    .order_by(models.AppToolRevision.revision.desc())
+    .all()
+  )
+  return [
+    {
+      "revision": row.revision, "digest": row.digest, "app_slug": row.app_slug,
+      "app_version": row.app_version, "source_commit": row.source_commit,
+      "changes": row.changes, "tools": row.tools,
+      "created_at": row.created_at.replace(tzinfo=UTC).isoformat() if row.created_at else None,
+    }
     for row in rows
   ]
 
@@ -2432,6 +2479,9 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
+  # A changed agent tool surface is recorded, never held (app_tool_revisions).
+  from app.app_tool_revisions import describe, recorded_for
+  warnings += [describe(row) for row in recorded_for(db, result.app.id)]
   if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
@@ -3949,6 +3999,9 @@ async def delete_app_data(
     app.updated_at = now_naive_utc()
     db.commit()
 
+  # The owner's chosen models were in the erased storage.
+  if providers.chosen_models_file(app.capability_contract):
+    await providers.refresh_app_model_providers(data_dir, force=True)
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).
   get_system_broadcast().publish(

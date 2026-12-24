@@ -9,13 +9,15 @@ new way; every step calls the owning function in ``platform_update``,
 
 This module owns the saved record and the Settings view of it;
 ``platform_auto_runner`` runs the update. One JSON record holds the schedule, the last scheduled time handled, the
-last run's outcome, and the step a run is still waiting on (``pending``).
+last run's outcome, the run that left the owner a step (``owner_step``), and
+the step a run is still waiting on (``pending``).
 The handled time is saved before a run starts, so a crash or restart never
 repeats a scheduled run.
 """
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, datetime
 import json
 import logging
@@ -25,6 +27,7 @@ from typing import Literal, NamedTuple, TypedDict
 
 from pydantic import ValidationError
 
+from app.broadcast import get_system_broadcast
 from app.platform_auto_schedule import AutoUpdateSchedule, latest_slot, next_slot
 from app.storage_io import atomic_write
 
@@ -59,6 +62,10 @@ OUTCOMES: dict[str, OutcomeText] = {
   "needs_help": OutcomeText(
     "warn", "Stopped: the update needs help. Open Settings to see what it needs.", "Update needs help",
   ),
+  "unconfirmed": OutcomeText(
+    "warn", "Not confirmed: the update's status could not be read. Open Settings to check it.",
+    "Update not confirmed",
+  ),
   "needs_review": OutcomeText(
     "warn", "Waiting for your review: it needs a new container. Choose Review update.",
     "Update waiting for your review",
@@ -79,12 +86,21 @@ OUTCOMES: dict[str, OutcomeText] = {
 
 # Outcomes where the run stopped on a release and left the update to the owner.
 # Settings' own controls (Finish update, Review update) or an update agent can
-# still finish it, so the runner watches for that release being installed. A
-# skipped run names no release, so it has nothing to watch for.
+# still finish it, so the runner watches for that release being installed (an
+# unconfirmed run may simply have finished unseen). A skipped run names no
+# release, so it has nothing to watch for.
 WAITS_FOR_OWNER = frozenset({
-  "stopped_overlap", "checks_failed", "needs_help", "needs_review",
+  "stopped_overlap", "checks_failed", "needs_help", "unconfirmed", "needs_review",
   "container_ready", "restart_postponed", "turned_off",
 })
+
+# Outcomes that leave the owner a step to take, which Settings marks with a
+# dot. A merge the owner cancelled is their own choice and asks for nothing.
+NEEDS_OWNER = WAITS_FOR_OWNER - {"stopped_overlap"}
+
+# A run that ends like this never reached the update, so what an earlier run
+# left the owner (and a restart it owes) still stands.
+KEEPS_OWNER_STEP = frozenset({"failed", "skipped_unfinished"})
 
 PENDING_TEXT = {
   "restart": "Ready. Restarts when no chat is working.",
@@ -118,6 +134,9 @@ class AutoUpdateView(TypedDict):
   # Each carries its Settings wording ("tone", "text") from OUTCOMES.
   last_run: dict | None
   pending: dict | None
+  # A run left the owner a step and no step of a run is under way:
+  # the sidebar's Settings row and the Automatic updates row show a dot.
+  needs_owner: bool
 
 
 # ── record ────────────────────────────────────────────────────────────────
@@ -173,9 +192,13 @@ def update_state(mutate, path: Path | None = None) -> dict:
   the freshly read state and changes only the fields it owns."""
   with _LOCK:
     state = read_state(path)
+    before = copy.deepcopy(state)
     mutate(state)
     write_state(state, path)
-    return state
+  if state != before:
+    # Open shells re-read the view; many changes send no notification.
+    get_system_broadcast().publish({"type": "platform_auto_update_changed"})
+  return state
 
 
 def automatic_run_awaits_agent(target_sha: str | None, path: Path | None = None) -> bool:
@@ -214,8 +237,41 @@ def record_run(state: dict, outcome: str, *, target_sha=None, chat_id=None, deta
     at=iso(now()), outcome=outcome, target_sha=target_sha,
     chat_id=chat_id, detail=detail,
   )
+  if outcome in NEEDS_OWNER:
+    state["owner_step"] = run
+  else:
+    state["owner_step"] = owner_step(state) if outcome in KEEPS_OWNER_STEP else None
   state["last_run"] = run
   return run
+
+
+def owner_step(state: dict) -> RunRecord | None:
+  """The run whose step is still the owner's to take, kept apart from
+  ``last_run`` so a later failed check does not dismiss it. A record saved
+  without it reads it from ``last_run``."""
+  last = state.get("last_run")
+  fallback = last if last and last["outcome"] in NEEDS_OWNER else None
+  return state.get("owner_step", fallback)
+
+
+def drop_cancelled_update(target_sha: str, path: Path | None = None) -> None:
+  """The owner cancelled that release's update: neither a step left to them nor
+  one a run still waits on is left for it. Another release's stays."""
+  def mutate(state: dict) -> None:
+    step = owner_step(state)
+    if step and step["target_sha"] == target_sha:
+      state["owner_step"] = None
+    if (state.get("unconfirmed") or {}).get("target_sha") == target_sha:
+      state["unconfirmed"] = None
+    pending = state.get("pending")
+    if not pending or pending["target_sha"] != target_sha:
+      return
+    state["pending"] = None
+    last = state.get("last_run")
+    # "An agent is merging them" would otherwise stay as the Last run line.
+    if last and last["outcome"] == "agent_fixing" and last["target_sha"] == target_sha:
+      record_run(state, "stopped_overlap", target_sha=target_sha, chat_id=last["chat_id"])
+  update_state(mutate, path)
 
 
 def pending_step(stage: str, target_sha: str | None, chat_id: str | None = None) -> PendingStep:
@@ -238,9 +294,11 @@ def _pending_with_text(pending: PendingStep | None) -> dict | None:
 def view(path: Path | None = None) -> AutoUpdateView:
   state = read_state(path)
   schedule: AutoUpdateSchedule = state["schedule"]
+  last_run, pending = state.get("last_run"), state.get("pending")
   return AutoUpdateView(
     schedule=schedule.model_dump(mode="json"),
     next_run=iso(next_slot(schedule, now())),
-    last_run=_with_text(state.get("last_run")),
-    pending=_pending_with_text(state.get("pending")),
+    last_run=_with_text(last_run),
+    pending=_pending_with_text(pending),
+    needs_owner=bool(owner_step(state)) and not pending,
   )

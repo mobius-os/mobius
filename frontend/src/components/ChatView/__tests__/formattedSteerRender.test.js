@@ -387,3 +387,12 @@ test('repeated ID-less active steers format every predecessor through its positi
   assert.match(html, /<strong> continue<\/strong>/)
   assert.doesNotMatch(html, /\*\*/)
 })
+
+for (const legacy of [false, true]) test(`selecting a whole reply copies no spoken companion (legacy=${legacy})`, () => {
+  const speech = JSON.stringify({ version: 1, locale: 'en', segments: [{ text: 'Said aloud.' }] })
+  const msg = assistant(`**Answer**\n\n<section data-chat-speech hidden>\n<script type="application/mobius-speech+json">${speech}</script>\n</section>`)
+  if (legacy) delete msg.blocks
+  const { clipboardData } = copyWholeFragment(msg, 'Answer')
+  assert.equal(clipboardData.getData('text/markdown'), '**Answer**')
+  assert.doesNotMatch(clipboardData.getData('text/html'), /Said aloud/)
+})

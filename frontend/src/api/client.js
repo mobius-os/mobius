@@ -7,6 +7,7 @@ import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
+import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
 import { clearOwnerDraftStorage } from '../lib/ownerDraftStorage.js'
 import { clearReadingPositions } from '../components/ChatView/scroll/readingPositions.js'
 import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft.js'
@@ -294,8 +295,10 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   // harmless shell preferences, they must not survive logout/token expiry and
   // appear in a later owner's session on the same browser.
   clearOwnerDraftStorage()
-  // Where each app was (a search query, an open item) is owner app data too.
+  // Where each app was (a search query, an open item) is owner app data too,
+  // and so are the files and chats each project had open.
   clearAppNavLocations()
+  clearProjectOpenTabs()
   // Media token cache is per-owner (tokens carry the owner's epoch). Clear
   // on logout so a new session doesn't inherit stale media tokens.
   try {
@@ -1111,6 +1114,8 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Every chat's open approvals: `[{ chat_id, title, requests }]`.
+    openApprovals: () => apiFetch('/chats/input-requests/approvals'),
     // Answer some of the chat's open owner requests:
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
@@ -1362,9 +1367,9 @@ export const api = {
       `/apps/${encodeURIComponent(appId)}/source/file?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
-    moveSourcePath: (appId, { from_path, to_path }) => apiFetch(
+    moveSourcePath: (appId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/apps/${encodeURIComponent(appId)}/source/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     applySource: payload => apiFetch('/apps/apply', {
       method: 'POST', body: JSON.stringify(payload),
@@ -1377,6 +1382,7 @@ export const api = {
     acceptConsent: (appId, digest) => apiFetch(`/apps/${appId}/consent`, {
       method: 'POST', body: JSON.stringify({ digest }),
     }),
+    creditsBalance: () => apiFetch('/identity/credits/balance'),
     // Every credits charge waits for the owner's Pay or Cancel.
     waitingPayments: (appId) => apiFetch(`/apps/${appId}/credits-charges`),
     answerPayment: (appId, paymentId, pay) => apiFetch(`/apps/${appId}/credits-charges/${encodeURIComponent(paymentId)}`, {
@@ -1563,7 +1569,10 @@ export const api = {
     remove: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     }),
-    recover: (projectId, payload) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover`, {
+    // `linkAccess` ('keep' or 'end'): whether people who joined by link come
+    // back with it; a project that had any answers 409 link_access_choice
+    // until it is given.
+    recover: (projectId, payload, linkAccess = null) => apiFetch(`/projects/${encodeURIComponent(projectId)}/recover${linkAccess ? `?link_access=${linkAccess}` : ''}`, {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
     }),
@@ -1619,8 +1628,21 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(path)}`,
       { signal },
     ),
-    initGit: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/init`, { method: 'POST' },
+    // The versions Möbius saves of a project by itself, newest first.
+    history: (projectId, before = null, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history${before ? `?before=${encodeURIComponent(before)}` : ''}`,
+      { signal },
+    ),
+    version: (projectId, versionId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}`,
+      { signal },
+    ),
+    versionDiff: (projectId, versionId, path, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/diff?path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+    undoVersion: (projectId, versionId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/undo`, { method: 'POST' },
     ),
     commitGit: (projectId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/commit`, {
@@ -1659,6 +1681,12 @@ export const api = {
           confirmed: true,
         }),
       },
+    ),
+    // One page of names and lines matching `query` across the project's files;
+    // the page's `next` cursor asks for the rest.
+    search: (projectId, query, cursor, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/search?q=${encodeURIComponent(query)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+      { signal },
     ),
     readFile: (projectId, path, { download = false, signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}${download ? '&download=true' : ''}`,
@@ -1706,9 +1734,13 @@ export const api = {
     // Rename or move a file/dir within the project tree. The backend confines
     // both paths, rejects symlink escape / dst-exists / into-descendant, and
     // maps an os.replace failure to a 4xx rather than a 500 (see the build spec).
-    move: (projectId, { from_path, to_path }) => apiFetch(
+    // create_parents: false refuses a missing destination folder
+    // (409 parent_folder_missing, naming the item as `source`) instead of
+    // creating it; a confirmed retry sends that back as expect_source, so only
+    // the same item moves (409 source_changed otherwise).
+    move: (projectId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     // ── Artifacts (buildable outputs: website / latex) ───────────────────────
     artifacts: (projectId, { signal } = {}) => apiFetch(
@@ -1826,9 +1858,6 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
     emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
-    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
-      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
-    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1917,6 +1946,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
+    // Settings → Customization (backend theme_custom.py): accent and corners
+    // over any theme. `previewCustomization` saves nothing.
+    customization: () => apiFetch('/theme/customization'),
+    previewCustomization: (values) => apiFetch('/theme/customization/preview', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    }),
+    saveCustomization: (values) => apiFetch('/theme/customization', {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    }),
+    resetCustomization: () => apiFetch('/theme/customization', { method: 'DELETE' }),
   },
   notify: {
     send: (payload) => apiFetch('/notify', {
@@ -2057,6 +2098,7 @@ export const api = {
     check: () => apiFetch('/platform/check', { method: 'POST' }),
     // Read-only preview of the incoming update, shown for review before Apply.
     updatePreview: ({ intent = 'update' } = {}) => apiFetch(`/platform/update-preview?intent=${encodeURIComponent(intent)}`),
+    updateFileDiff: ({ base, target, path }) => apiFetch(`/platform/update-preview/file-diff?${new URLSearchParams({ base, target, path })}`),
     updateProgress: () => apiFetch('/platform/update-progress'),
     apply: (plan) => apiFetch('/platform/apply', {
       method: 'POST',
@@ -2083,11 +2125,8 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
-    // The release channel, the running version and its local changes.
+    // The release channel and the running version.
     version: () => apiFetch('/platform/version'),
-    versionDiff: ({ head, comparison, tree }) => apiFetch(
-      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
-    ),
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),

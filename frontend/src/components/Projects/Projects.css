@@ -19,13 +19,13 @@
   container-name: project-workspace;
 }
 
-/* The sidebar's rows are the Möbius sidebar's own (Drawer.css) and keep its type. */
-.projects-directory button,
-.project-workspace button:not(:where(.drawer__item)),
+/* Only a default, in :where(), so any class that sets a button's type wins:
+   Möbius's shared parts (sidebar rows, ui/Button.css) and Projects' own. */
+:where(.projects-directory, .project-workspace) button:not(:where(.project-settings *)) { font: inherit; }
 .projects-directory input,
 .projects-directory select,
-.project-workspace input,
-.project-workspace textarea { font: inherit; }
+.project-workspace input:not(:where(.project-settings *)),
+.project-workspace textarea:not(:where(.project-settings *)) { font: inherit; }
 
 .projects-directory__header {
   min-height: 52px;
@@ -42,12 +42,6 @@
 .projects-directory h2,
 .project-workspace h1,
 .project-workspace h2 { margin: 0; color: var(--text); }
-
-.projects-directory__header h1 {
-  font-size: clamp(26px, 3vw, 34px);
-  font-weight: 600;
-  letter-spacing: -0.025em;
-}
 
 
 
@@ -72,6 +66,22 @@
 .projects-directory__tool:hover,
 .projects-directory__tool[aria-expanded="true"] { background: var(--surface); }
 .projects-directory__actions .projects-add-menu { margin-left: 6px; }
+/* Every Projects menu's rows are the size of the Möbius sidebar's menu rows
+   (Drawer.css .drawer__item-action-item); each menu adds only its place. */
+.project-menu__popover button,
+.projects-sort__menu button,
+.project-finder__add-menu button,
+.project-tree__menu button,
+.project-artifacts__menu .m-menu__row,
+.project-toolbar__menu .m-menu__row { min-height: 36px; padding: 0 10px; font: inherit; font-size: 13px; }
+@media (max-width: 720px) {
+  .project-menu__popover button,
+  .projects-sort__menu button,
+  .project-finder__add-menu button,
+  .project-tree__menu button,
+  .project-artifacts__menu .m-menu__row,
+  .project-toolbar__menu .m-menu__row { min-height: 44px; padding: 0 11px; font-size: 14px; }
+}
 .projects-sort { position: relative; }
 .projects-sort__menu {
   --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .28);
@@ -85,16 +95,13 @@
 .projects-sort__heading { padding: 7px 10px 5px; color: var(--muted); font-size: 12px; }
 .projects-sort__menu button {
   width: 100%;
-  min-height: 38px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font-size: 14px;
   text-align: left;
   cursor: pointer;
 }
@@ -136,14 +143,10 @@
   padding: 5px;
 }
 
-.project-menu__popover--end { right: 0; left: auto; }
-
 .project-menu__popover button {
-  min-height: 36px;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 0 9px;
   border: 0;
   color: var(--text);
   background: transparent;
@@ -174,14 +177,15 @@
   max-width: 240px;
   overflow: hidden;
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .project-actions__heading small {
   max-width: 250px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.35;
 }
 .project-actions__color {
@@ -191,7 +195,7 @@
 }
 .project-actions__color > span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .project-actions__palette {
@@ -225,15 +229,16 @@
 .project-actions__error {
   margin: 0 9px 5px;
   color: var(--danger);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.4;
 }
 .project-actions__confirm { display: grid; gap: 2px; }
 .project-actions__confirm p {
   margin: 3px 9px;
   color: var(--danger);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.4;
 }
-.project-actions__confirm .project-actions__delete { font-weight: 650; }
 
 .projects-directory__scroll {
   flex: 1;
@@ -273,10 +278,10 @@
 .projects-collection__copy .projects-collection__live--working { color: var(--text); }
 /* A few pixels of inset so the dot's ring and pulse clear the left edge of the
    overflow-clipped live label. */
-.projects-collection__dot { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
+.projects-collection__dot { width: 7px; height: 7px; margin-left: 6px; border-radius: 50%; flex: 0 0 auto; color: var(--m-dot-warning, var(--warning-fill, var(--warning))); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent); }
 .projects-collection__live--working .projects-collection__dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   animation: projects-live-pulse 1.6s ease-in-out infinite;
 }
 @keyframes projects-live-pulse { 50% { box-shadow: 0 0 0 6px transparent; } }
@@ -301,7 +306,9 @@
 .projects-collection__row:hover { border-color: var(--border); }
 .projects-collection__main:focus-visible,
 .project-icon-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.projects-collection__copy { flex: 1; min-width: 0; display: grid; gap: 3px; }
+/* Names and the lines under them are a Settings row's (.settings-item__title,
+   .settings-item__sub), here and in the artifact rows. */
+.projects-collection__copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .projects-collection__title { min-width: 0; display: flex; align-items: center; gap: 8px; }
 
 .projects-collection--list { display: grid; gap: 1px; }
@@ -354,9 +361,7 @@
   visibility: inherit;
 }
 .projects-collection__row--editing { border-color: var(--accent); }
-.projects-collection--list .projects-collection__copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.projects-collection__copy strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; }
-.projects-collection__copy small { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projects-collection__copy strong { min-width: 0; }
 .projects-collection__rename {
   flex: 1;
   min-width: 0;
@@ -378,7 +383,7 @@
   background: transparent;
   box-shadow: 0 0 0 2px var(--accent-dim);
 }
-.projects-collection__rename label small { color: var(--danger); font-size: 10px; }
+.projects-collection__rename label small { color: var(--danger); font-size: 13px; line-height: 1.4; }
 .projects-collection__rename > button {
   min-height: 34px;
   padding: 0 10px;
@@ -394,40 +399,22 @@
   background: var(--btn-fill, var(--surface-2));
   font-weight: 600;
 }
+/* A phone or narrow pane: the project's bar, the height of the Möbius bar it
+   stands in for, with the drawer opening below it. */
+.project-workspace--compact { --project-bar-height: 46px; }
 .project-workspace__bar {
   flex: 0 0 auto;
-  min-height: 48px;
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border-light);
-}
-.project-workspace__identity {
-  flex: 1 1 auto;
-  min-width: 0;
+  box-sizing: border-box;
+  height: var(--project-bar-height);
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 2px;
+  padding: 0 8px 0 4px;
+  border-bottom: 1px solid var(--border-light);
 }
-.project-workspace__title {
-  min-width: 0;
-  height: 32px;
-  display: block;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--text);
-  background: transparent;
-  font-size: 14px;
-  font-weight: 650;
-  text-align: left;
-  cursor: pointer;
-}
-.project-workspace__title:hover { background: var(--surface); }
-.project-workspace__title span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-workspace__title:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* A project someone else owns: not renamable here, with whose it is beneath. */
+.project-workspace__bar .project-nav__icon { width: 44px; height: 44px; color: var(--text); }
+/* A link guest has nowhere further back than the project's list. */
+.project-workspace__bar .project-nav__name:first-child { padding-left: 12px; }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
 .project-workspace__rename input {
   width: 100%;
@@ -452,16 +439,9 @@
 .project-workspace__frame > .project-nav { flex: 0 0 min(var(--desktop-sidebar-width, 320px), 34%); min-width: 232px; }
 .project-workspace__page { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .project-workspace__results { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 28px 40px; }
-.project-workspace__results > h2 { margin-bottom: 14px; font-size: 17px; font-weight: 600; }
+.project-workspace__results > .settings-subhead__title { margin-bottom: 14px; }
 .project-workspace__results > .project-artifacts { max-width: 760px; }
-.project-workspace__menu { align-self: center; flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer; }
-.project-workspace__menu:hover { color: var(--text); background: var(--surface); }
 .project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
-/* A phone or narrow pane: one bar with the menu and the tab in front's name,
-   centred, in place of the Möbius bar. */
-.project-workspace--compact .project-workspace__bar { min-height: 56px; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; padding: 0 6px; }
-.project-workspace--compact .project-workspace__identity { justify-content: center; }
-.project-workspace--compact .project-workspace__title { display: flex; align-items: center; justify-content: center; max-width: 100%; font-size: 15px; font-weight: 600; }
 /* The project's own tabs: the Möbius tab strip's look (.shell__tabstrip and
    .shell__tab), above the tab in front. Chats and results stay mounted while
    another tab is in front. */
@@ -471,12 +451,8 @@
 .project-tabs__panel > * { flex: 1 1 auto; min-height: 0; }
 .project-tabs__body > [hidden] { display: none; }
 .project-tabs__waiting { flex: 1 1 auto; min-height: 0; }
-/* The workspace's `button { font: inherit }` would otherwise outrank the
-   Möbius tab's own size. */
-.project-workspace .project-tabs__strip .shell__tab-open { font-size: 12.5px; }
-.project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:11px;font-weight:650;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:12px;font-weight:600;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @container project-workspace (max-width: 520px) {
-  .project-workspace__identity { min-height: 44px; }
   .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
 }
 .app-source-workspace__bar {
@@ -506,11 +482,11 @@
   overflow: hidden;
   color: var(--text);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.app-source-workspace__identity small { color: var(--muted); font-size: 10px; }
+.app-source-workspace__identity small { color: var(--muted); font-size: 12px; }
 .app-source-workspace__open {
   min-height: 30px;
   display: inline-flex;
@@ -521,8 +497,8 @@
   border-radius: 8px;
   color: var(--text);
   background: var(--surface);
-  font-size: 11px;
-  font-weight: 620;
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -538,40 +514,22 @@
   border-radius: 9px;
   color: var(--text);
   background: var(--accent-dim);
-  font-weight: 650;
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
 }
 .project-build-button:hover { filter: brightness(1.08); }
 .project-build-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.project-use-together-button {
-  min-height: 38px;
-  padding: 0 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 750;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.project-use-together-button:hover { background: color-mix(in srgb, var(--accent) 20%, var(--surface)); }
-.project-use-together-button:disabled { opacity: .6; cursor: wait; }
-.project-use-together-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-actions--context-only { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; }
 .project-preview { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
-.project-preview > p { margin: 0; padding: 7px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: 11px; }
+.project-preview > p { margin: 0; padding: 7px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: 12px; }
 .project-preview iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .project-preview--asset { padding: 14px; overflow: auto; }
 .project-preview--asset img { max-width: 100%; max-height: 100%; margin: auto; object-fit: contain; }
 .project-preview--asset iframe { min-height: 100%; border-radius: 8px; }
 .project-pdf { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface-2); }
-.project-pdf__toolbar { min-height: 38px; display: flex; align-items: center; justify-content: center; gap: 9px; border-bottom: 1px solid var(--border-light); color: var(--text); background: var(--surface); font-size: 12px; }
-.project-pdf__toolbar button { width: 30px; height: 30px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; color: inherit; background: transparent; cursor: pointer; }
-.project-pdf__toolbar button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
 .project-pdf__viewport { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 14px; }
 .project-pdf__viewport canvas { display: block; max-width: 100%; background: white; box-shadow: 0 4px 16px rgba(0, 0, 0, .28); }
 .project-document__empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 28px; color: var(--muted); text-align: center; }
@@ -591,8 +549,8 @@
   background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
 .project-finder__conflict > div:first-child { min-width: 0; display: grid; gap: 2px; }
-.project-finder__conflict strong { font-size: 11px; }
-.project-finder__conflict span { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.project-finder__conflict strong { font-size: 13px; font-weight: 600; }
+.project-finder__conflict span { color: var(--muted); font-size: 12px; line-height: 1.4; }
 .project-finder__conflict > div:last-child { display: flex; flex: 0 0 auto; gap: 5px; }
 .project-finder__conflict button {
   min-height: 32px;
@@ -601,11 +559,17 @@
   border-radius: 8px;
   color: var(--text);
   background: transparent;
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
 }
 .project-finder__conflict button:first-child { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
+/* Typing an earlier visit left unsaved (KeptTyping). */
+.project-finder__kept { flex-wrap: wrap; border-bottom-color: var(--border-light); background: var(--surface); }
+.project-finder__kept > div:first-child { flex: 1 1 240px; }
+.project-finder__kept strong { overflow-wrap: anywhere; }
+.project-finder__kept summary { min-height: 24px; align-content: center; color: var(--muted); font-size: 12px; cursor: pointer; }
+.project-finder__kept pre { max-height: 180px; margin: 4px 0 0; overflow: auto; color: var(--text); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ── Finder ─────────────────────────────────────────────────────────────────── */
 .project-finder {
@@ -646,33 +610,7 @@
   border-bottom: 1px solid var(--border-light);
 }
 .project-finder__title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; }
-.project-finder__scan { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
-
-.project-finder__git-summary {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 42%;
-  height: 25px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 7px;
-  border: 1px solid var(--border-light);
-  border-radius: 7px;
-  color: var(--muted);
-  background: var(--surface);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.project-finder__git-summary span { overflow: hidden; text-overflow: ellipsis; }
-.project-finder__git-summary b { color: var(--text); font-weight: 650; }
-.project-finder__version-action {
-  min-height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
-  border: 1px solid var(--border-light); border-radius: 999px; color: var(--muted);
-  background: transparent; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer;
-}
-.project-finder__version-action:hover { color: var(--text); background: var(--surface); }
-.project-finder__version-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-finder__scan { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 
 .project-finder__changes {
   border-bottom: 1px solid var(--border-light);
@@ -687,17 +625,24 @@
   padding: 0 11px;
   cursor: pointer;
   list-style: none;
-  font-size: 11px;
-  font-weight: 620;
+  font-size: 13px;
+  font-weight: 600;
 }
 .project-finder__changes > summary::-webkit-details-marker { display: none; }
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
-.project-finder__commit { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border-light); }
-.project-finder__commit > label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 11px; font-weight: 700; }
-.project-finder__commit > div { display: flex; gap: 7px; }
-.project-finder__commit input { min-width: 0; flex: 1; min-height: 38px; padding: 7px 9px; border: 1px solid var(--border-light); border-radius: 8px; color: var(--text); background: transparent; font: inherit; }
-.project-finder__commit button { min-height: 38px; padding: 7px 10px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 11px; font-weight: 700; }
-.project-finder__commit small { color: var(--muted); font-size: 10px; }
+.project-finder__commit { display: grid; gap: 6px; padding: 4px 12px 10px; }
+.project-finder__commit > div { display: flex; gap: 8px; }
+.project-finder__commit input { min-width: 0; flex: 1; min-height: 36px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: transparent; font: inherit; font-size: 13.5px; }
+.project-finder__commit input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.project-finder__commit button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 13.5px; font-weight: 500; cursor: pointer; }
+.project-finder__commit button:disabled { opacity: .5; cursor: default; }
+.project-finder__commit small { color: var(--muted); font-size: 12px; }
+/* The branch and GitHub: one quiet line on the rows' own edges. */
+.project-finder__history { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; color: var(--muted); font-size: 14px; }
+.project-finder__history > svg { flex: none; }
+.project-finder__history > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-finder__history button { flex: none; min-height: 36px; padding: 0; border: 0; color: var(--text); background: none; font: inherit; cursor: pointer; }
+.project-finder__history button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .project-finder__changes[open] > summary { color: var(--text); background: var(--surface); }
 .project-finder__change-list {
   max-height: 216px;
@@ -715,7 +660,7 @@
   border-radius: 6px;
   color: var(--muted);
   background: transparent;
-  font-size: 10px;
+  font-size: 12px;
   text-align: left;
 }
 button.project-finder__change { cursor: pointer; }
@@ -724,12 +669,12 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   width: 16px;
   flex: 0 0 auto;
   color: var(--text);
-  font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-style: normal;
   text-align: center;
 }
 .project-finder__change span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-finder__change-list > small { display: block; padding: 5px; color: var(--muted); font-size: 10px; }
+.project-finder__change-list > small { display: block; padding: 5px; color: var(--muted); font-size: 12px; }
 
 .project-finder__tool {
   width: 32px;
@@ -782,13 +727,9 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font: inherit;
-  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -804,7 +745,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   outline: 0;
   color: var(--text);
   background: transparent;
-  font-size: 12px;
+  font-size: 13px;
 }
 .project-finder__search:focus-within { color: var(--text); }
 .project-finder__search input::placeholder { color: var(--muted); opacity: .8; }
@@ -821,7 +762,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder[data-inspecting] .project-finder__explorer { display: none; }
 /* Inside a project the tree is in its sidebar: the Finder is the open file. */
 .project-finder--in-project .project-finder__pane { display: flex; }
-.project-finder--in-project .project-finder__pane-back { display: none; }
 .project-finder[data-inspecting] .project-finder__pane { display: flex; }
 
 @container project-finder (min-width: 680px) {
@@ -844,7 +784,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-radius: 5px;
   color: var(--text);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
-  font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .project-finder__git-badge--directory { color: var(--muted); background: var(--surface); }
 /* The file tree: folders open in place, indented by depth. */
@@ -868,7 +808,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   color: var(--text);
   background: transparent;
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
@@ -878,10 +818,12 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__chevron--open { transform: rotate(90deg); }
 .project-tree__icon { width: 16px; flex: 0 0 16px; display: grid; place-items: center; color: var(--muted); }
 .project-tree__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.project-tree__main--path { padding-top: 6px; padding-bottom: 6px; white-space: normal; }
+.project-tree__main--path .project-tree__name { overflow-wrap: anywhere; }
 .project-tree__name--modified { color: var(--warning); }
 .project-tree__name--added, .project-tree__name--untracked { color: var(--green); }
 .project-tree__name--deleted { color: var(--danger); text-decoration: line-through; }
-.project-tree__size { flex: 0 0 auto; color: var(--muted); font-size: 10px; opacity: 0; }
+.project-tree__size { flex: 0 0 auto; color: var(--muted); font-size: 12px; opacity: 0; }
 .project-tree__row:hover .project-tree__size { opacity: .8; }
 .project-tree__unsaved { flex: 0 0 auto; width: 7px; height: 7px; margin: 0 4px; border-radius: 50%; background: var(--text); }
 .project-tree__menu-button {
@@ -913,7 +855,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-radius: 8px;
   background: var(--surface-2);
   box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 30%, var(--border)));
-  font-size: 13px;
+  font-size: 14px;
 }
 .project-name-row::before { content: ''; width: 14px; flex: 0 0 14px; }
 .project-name-row__input {
@@ -945,7 +887,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-name-row__cancel:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
 .project-name-row :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.project-finder-side .project-name-row { font-size: 14px; }
 
 .project-tree__menu {
   --own-menu-row-radius: 6px;
@@ -959,59 +900,27 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-tree__menu button {
   width: 100%;
-  min-height: 32px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font: inherit;
-  font-size: 12px;
   text-align: left;
   cursor: pointer;
 }
 .project-tree__menu button:hover { background: var(--surface-2); }
 .project-tree__menu .project-menu__danger { color: var(--danger); }
 
-.project-finder__pane-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 42px;
-  padding: 4px clamp(9px, 2vw, 13px);
-  border-bottom: 1px solid var(--border-light);
-}
-/* The file name keeps at least 96px; the actions give way instead, though
-   only what can shrink does (co-editors' names), so Done stays in view. */
-.project-finder__pane-title { flex: 1 0 96px; min-width: 0; display: grid; gap: 1px; }
-.project-finder__pane-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.project-finder__pane-head small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
-.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-finder__diff-total b { color: var(--green); font: inherit; }
 .project-finder__diff-total i { color: var(--danger); font: inherit; font-style: normal; }
-.project-finder__pane-actions { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; }
-.project-finder__pane-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--text);
-  background: var(--surface);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-@container project-finder (max-width: 679px) {
-  .project-finder__pane-back { display: grid; }
-}
+/* In the sidebar the counts are part of the row, in its own type. */
+.project-nav .project-finder__diff-total { font: 400 12px/1 var(--font); font-variant-numeric: tabular-nums; }
+/* Where the tree and the open file take turns, the file's bar starts with the
+   way back to the tree. */
 @container project-finder (min-width: 680px) {
-  .project-finder__pane-back { display: none; }
+  .project-finder .project-finder__pane-back { display: none; }
 }
 .project-finder__surface { flex: 1; min-height: 0; display: flex; }
 .project-finder__surface textarea {
@@ -1054,8 +963,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-bottom: 1px solid var(--border-light);
   color: var(--muted);
   background: var(--surface);
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: .05em;
   text-transform: uppercase;
 }
@@ -1097,13 +1006,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-markdown img { max-width: 100%; }
 .project-sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .project-sheet__toolbar { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; gap: 7px; padding: 5px 9px; border-bottom: 1px solid var(--border-light); background: var(--bg); }
-.project-sheet__toolbar button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: var(--surface); font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
-.project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 10px; }
+.project-sheet__toolbar button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: var(--surface); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 12px; }
 .project-sheet__scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px; }
 .project-sheet table { width: max(100%, 620px); border: 1px solid var(--border-light); border-collapse: separate; border-spacing: 0; border-radius: 11px; overflow: hidden; background: var(--bg); }
 .project-sheet th,
 .project-sheet td { min-width: 140px; padding: 10px 12px; border: 0; border-right: 1px solid var(--border-light); border-bottom: 1px solid var(--border-light); color: var(--text); font-size: 12px; text-align: left; }
-.project-sheet th { position: sticky; top: 0; z-index: 1; background: var(--surface); font-size: 11px; font-weight: 700; }
+.project-sheet th { position: sticky; top: 0; z-index: 1; background: var(--surface); font-size: 12px; font-weight: 600; }
 .project-sheet th:last-child,
 .project-sheet td:last-child { border-right: 0; }
 .project-sheet tbody tr:last-child td { border-bottom: 0; }
@@ -1155,7 +1064,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-bottom: 1px solid var(--border-light);
   color: var(--muted);
   background: var(--surface);
-  font-size: 11px;
+  font-size: 12px;
 }
 .project-finder__placeholder {
   flex: 1;
@@ -1176,6 +1085,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   padding: 0;
 }
 .project-artifacts__list { width: 100%; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.project-artifacts__list--rows { grid-template-columns: minmax(0, 1fr); }
 .project-artifacts__row {
   width: 100%;
   display: grid;
@@ -1215,7 +1125,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   align-items: center;
   justify-content: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   place-items: center;
   padding: 0;
   border: 0;
@@ -1233,10 +1143,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   60% { transform: rotate(10deg); }
 }
 @media (prefers-reduced-motion: reduce) { .project-artifacts__action-icon--busy { animation: none; } }
-.project-artifacts__copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.project-artifacts__copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.project-artifacts__copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
-.project-artifacts__chevron { flex: 0 0 auto; color: var(--muted); opacity: .5; }
+.project-artifacts__copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .project-artifacts .projects-empty { min-height: 0; }
 .project-artifacts__empty { font-size: 12px; line-height: 1.4; }
 /* A result card: its live thumbnail, its name and status, its actions, and
@@ -1269,7 +1176,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__tools { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
 .project-artifacts__tools:empty { display: none; }
 .project-artifacts__card .project-artifacts__action { min-width: 40px; }
-.project-artifacts__action--text { padding: 0 8px; font-size: 12.5px; }
+.project-artifacts__action--text { padding: 0 8px; }
 .project-artifacts__action--danger:hover { color: var(--danger-text); }
 .project-artifacts__log {
   margin: 0 8px 8px;
@@ -1284,11 +1191,26 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   max-height: 260px;
   overflow: auto;
   padding: 10px;
-  font: 11px/1.55 var(--mono);
+  font: 12px/1.55 var(--mono);
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* A phone's row: icon, name and state, and one menu. */
+.project-artifacts__card--row { overflow: visible; border-radius: 14px; }
+.project-artifacts__card--row .project-artifacts__meta { flex-wrap: nowrap; padding: 6px 6px 6px 8px; }
+.project-artifacts__card--row .project-artifacts__main { flex: 1 1 0; min-height: 52px; gap: 12px; }
+.project-artifacts__card--row .project-artifacts__qualifier { white-space: normal; overflow-wrap: anywhere; }
+.project-artifacts__state--error { color: var(--danger-text); }
+.project-artifacts__state--stale { color: var(--warning-text); }
+.project-artifacts__state--ready { color: var(--green-text); }
+.project-artifacts__menu { position: relative; flex: none; }
+.project-artifacts__menu > .project-artifacts__action { width: 44px; }
+.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; overflow-y: auto; }
+.project-artifacts__menu .project-artifacts__menu-list--up { top: auto; bottom: calc(100% + 2px); }
+.project-artifacts__menu .m-menu__row { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+.project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger-text); }
+.project-artifacts__menu .m-menu__row:disabled { opacity: .45; cursor: default; }
 /* ── Status pill ────────────────────────────────────────────────────────────── */
 .artifact-pill {
   flex: 0 0 auto;
@@ -1303,8 +1225,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .artifact-pill--idle { color: var(--muted); background: var(--surface); }
 .artifact-pill--building { color: var(--text); background: var(--accent-dim); }
 .artifact-pill--ok { color: var(--green-text); background: color-mix(in srgb, var(--green) 16%, transparent); }
-.artifact-pill--ready { color: var(--accent-fg); background: var(--green-fill); }
-.artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning) 18%, transparent); }
+.artifact-pill--ready { color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
+.artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 18%, transparent); }
 .artifact-pill--error { color: var(--danger-text); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 
 /* ── Artifact workspace (its own tab) ───────────────────────────────────────── */
@@ -1318,41 +1240,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   color: var(--text);
   background: var(--bg);
 }
-.artifact-workspace__header {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 60px;
-  padding: 10px clamp(14px, 3vw, 30px);
-  border-bottom: 1px solid var(--border-light);
-}
-.artifact-workspace__identity { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.artifact-workspace__identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
-.artifact-workspace__identity small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
-.artifact-workspace__edit,
-.artifact-workspace__open-project {
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 11px;
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--surface);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-}
-.artifact-workspace__edit:hover,
-.artifact-workspace__open-project:hover { background: var(--surface-hover, var(--surface)); }
-.artifact-workspace__edit:focus-visible,
-.artifact-workspace__open-project:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .artifact-workspace__surface { flex: 1; min-height: 0; display: flex; }
-.artifact-workspace__surface:fullscreen { background: var(--bg); }
 .artifact-preview { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .artifact-preview__frame { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .artifact-preview--image { align-items: center; justify-content: center; overflow: auto; padding: 18px; }
@@ -1389,35 +1277,17 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
     border-radius: 16px;
     box-shadow: 0 18px 60px rgba(0, 0, 0, .36);
   }
-  .project-actions__popover button { min-height: 46px; padding: 0 12px; }
   .project-actions__heading { padding: 9px 12px 11px; }
-  .project-actions__heading strong { font-size: 15px; }
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
   .projects-collection__rename { flex-wrap: wrap; }
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > button { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .project-workspace__rename { max-width: min(150px, 38vw); }
-  .artifact-workspace__header {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-inline: 10px;
-  }
-  .artifact-workspace__header .project-use-together-button {
-    grid-column: 1 / -1;
-    width: 100%;
-  }
-  .artifact-workspace__edit span { display: none; }
-  .artifact-workspace__edit { width: 38px; padding: 0; }
   .project-build-button span { display: none; }
   .project-build-button { width: 38px; padding: 0; justify-content: center; }
 }
 
 @container project-workspace (max-width: 620px) {
-  .project-workspace__bar { min-height: 45px; padding: 0 8px; }
-  .project-workspace__identity { max-width: 100%; gap: 5px; }
-  .project-workspace__title { max-width: 100%; padding-inline: 5px; font-size: 13px; }
   .project-artifacts__row,
   .project-artifacts__main { min-height: 44px; }
   .project-finder__explorer-head { min-height: 46px; padding: 3px 5px 3px 10px; }
@@ -1430,6 +1300,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-finder__conflict { align-items: stretch; flex-direction: column; gap: 8px; }
   .project-finder__conflict > div:last-child { width: 100%; }
   .project-finder__conflict button { flex: 1; min-height: 44px; }
+}
+
+/* No hover to reveal it on a touch screen: every row shows its ⋯, at a
+   finger's size. After the narrow-pane sizes above, so it wins over them. */
+@media (hover: none) {
+  .project-tree__row { min-height: 44px; }
+  .project-tree__menu-button { width: 44px; flex-basis: 44px; opacity: .72; }
 }
 
 @container project-finder (max-width: 780px) {
@@ -1483,7 +1360,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .projects-directory__heading { min-width: 0; display: grid; gap: 6px; }
 .projects-directory__heading p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
 .projects-directory__section + .projects-directory__section { margin-top: 22px; }
-.projects-directory h2.projects-directory__label { margin: 0 6px 6px; color: var(--muted); font-size: 13px; font-weight: 550; letter-spacing: 0; }
+/* Section titles as in the Möbius sidebar (Drawer.css .drawer__label). */
+.projects-directory h2.projects-directory__label { margin: 0 6px 6px; color: var(--muted); font-size: 13px; font-weight: 600; line-height: 20px; }
 .projects-collection--rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 28px; }
 @container projects-directory (max-width: 680px) {
   .projects-collection--rows { grid-template-columns: minmax(0, 1fr); }
@@ -1492,7 +1370,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .projects-collection--rows .projects-collection__row:hover,
 .projects-collection--rows .projects-collection__row:focus-within { border-color: transparent; background: var(--surface); }
 .projects-collection--rows .projects-collection__row--editing { border-color: var(--accent); }
-.projects-collection--rows .projects-collection__main { min-height: 68px; padding: 12px 10px; }
+.projects-collection--rows .projects-collection__main { min-height: 56px; gap: 12px; padding: 8px 10px; }
 .projects-collection--rows .projects-collection__pin { opacity: 0; }
 .projects-collection--rows .projects-collection__row:hover .projects-collection__pin,
 .projects-collection--rows .projects-collection__pin:focus-visible { opacity: 1; }
@@ -1503,16 +1381,25 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
      faint, rather than hidden behind a blind tap. */
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
 }
+/* A phone: the title with New project beside it, then the search with Sort at
+   its end, then one quiet line per project. Unpin is in the row's ••• menu. */
 @container projects-directory (max-width: 640px) {
-  .projects-directory__header { flex-wrap: wrap; align-items: flex-start; gap: 12px; }
-  .projects-directory__heading { flex: 1 1 100%; }
-  .projects-directory__actions { margin-left: auto; }
-  /* Once the header wraps, the sort button can sit far from the right edge, so
-     anchoring the 200px menu to it can push it off the left of the screen.
-     Anchor to the (relative) header instead and clamp the width so the menu
-     always stays within the viewport. */
-  .projects-sort { position: static; }
+  .projects-directory__header {
+    display: grid; grid-template: 'title create' auto 'search search' auto / minmax(0, 1fr) auto;
+    align-items: center; gap: 14px 10px; margin-bottom: 22px;
+  }
+  .projects-directory__heading p { display: none; }
+  .projects-directory__actions { display: contents; }
+  .projects-directory__actions .projects-add-menu { grid-area: create; margin: 0; }
+  .projects-directory__search { grid-area: search; width: auto; padding-right: 48px; }
+  .projects-sort { grid-area: search; justify-self: end; position: static; }
+  .projects-directory__tool { width: 44px; }
+  .projects-directory__tool:hover { background: transparent; }
+  /* Anchored to the (relative) header, so the menu always stays on screen. */
   .projects-sort__menu { right: 0; left: auto; width: min(200px, calc(100cqw - 24px)); }
+  .projects-collection__more { display: none; }
+  .projects-collection--rows .projects-collection__pin { display: none; }
+  .projects-collection--rows .project-identity-icon { --project-icon-size: 36px !important; }
 }
 
 
@@ -1527,46 +1414,37 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-update-status { color: var(--green); font-size: 12px; }
 .project-workspace__view { position: relative; }
-/* Changed files are navigation rows; patches use the main pane's full width. */
-/* Changed files are navigation rows with their letter, line counts and
-   Discard; patches use the main pane's full width. */
-.project-change-diff { display: flex; align-items: center; gap: 2px; border-radius: 6px; }
-.project-change-diff:hover { background: var(--surface); }
-.project-change-diff--active { background: var(--surface-2); }
-.project-change-diff__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.project-change-diff__name { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
-.project-change-diff__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
-/* Who changed it, under the name. */
-.project-change-diff__name > small { overflow: hidden; color: var(--muted); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
-.project-change-diff small { color: var(--muted); font-size: 11px; }
-.project-change-diff__undo { flex: 0 0 auto; display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; }
-.project-change-diff:hover .project-change-diff__undo, .project-change-diff__undo:focus-visible { opacity: 1; }
+/* Changed files are the file tree's own rows, with line counts and Discard.
+   Patches use the main pane's full width. */
+.project-change-diff .project-tree__main { padding-top: 5px; padding-right: 12px; padding-bottom: 5px; }
+/* With no folders, files sit on the sidebar rows' own edge. */
+.project-finder .project-change-tree--flat .project-tree__main,
+.project-finder-side .project-change-tree--flat .project-tree__main { gap: 9px; padding-left: 12px; }
+.project-change-diff .project-finder__diff-total { align-self: center; }
+.project-change-diff__conflict { flex: none; align-self: center; color: var(--danger); font-size: 12px; font-weight: 600; }
+.project-change-diff__deleted { color: var(--muted); text-decoration: line-through; }
+.project-change-diff__undo { flex: none; align-self: center; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+/* Under a mouse Discard takes the counts' place while the row is pointed at,
+   so every count sits on the sidebar's right edge. */
+@media (hover: hover) {
+  .project-change-diff__undo { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); opacity: 0; }
+  .project-change-diff:is(:hover, :focus-within) .project-change-diff__undo { opacity: 1; }
+  .project-change-diff:has(.project-change-diff__undo):is(:hover, :focus-within) :is(.project-finder__diff-total, .project-change-diff__conflict) { visibility: hidden; }
+}
 .project-change-diff__undo:hover { color: var(--text); background: var(--surface-2); }
 .project-change-diff__undo:disabled { opacity: .45; cursor: default; }
-@media (hover: none) { .project-change-diff__undo { opacity: 1; } }
-.project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 4px 0; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+@media (hover: none) {
+  .project-change-diff__undo { width: 44px; height: 44px; }
+}
+.project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 0 0; padding: 8px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
 .project-finder__discard-all:hover { color: var(--danger); background: var(--surface); }
 .project-finder__discard-all:disabled { opacity: .5; cursor: default; }
-.project-finder__section-label { display: flex; align-items: center; gap: 6px; padding: 10px 12px 4px; border-top: 1px solid var(--border-light); color: var(--text); font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
-.project-finder__section-label span { padding: 0 6px; border-radius: 8px; color: var(--muted); background: var(--surface-2); font-size: 10px; line-height: 16px; }
 .project-finder__hint { margin: 0; padding: 6px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .project-finder__hint button { padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-/* Each changed file's letter, in its status colour. */
+/* A changed file's letter in the tree, in its status colour. */
 .project-finder__git-badge--modified { color: var(--warning); }
 .project-finder__git-badge--added, .project-finder__git-badge--untracked { color: var(--green); }
 .project-finder__git-badge--deleted, .project-finder__git-badge--conflict { color: var(--danger); }
-/* "4 changed ›" beside the Files title: a plain link that opens Changes. */
-.project-changes-count { margin-left: auto; display: inline-flex; align-items: center; gap: 1px; padding: 4px 0; border: 0; color: var(--text); background: transparent; font: 500 12.5px/1 var(--font); cursor: pointer; }
-.project-changes-count:hover { text-decoration: underline; text-underline-offset: 3px; }
-.project-finder__git-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
-.project-finder__git-controls .project-finder__git-summary { margin-right: auto; }
-.project-finder__view-switch { display: flex; flex: 0 0 auto; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--border-light); }
-.project-finder__view-switch button { min-height: 36px; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
-.project-finder__view-switch button:hover { color: var(--text); background: var(--surface); }
-.project-finder__view-switch button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
-/* Side by side or inline, at the end of the file's views. */
-.project-finder__diff-layout { display: flex; gap: 2px; margin-left: auto; padding: 2px; border: 1px solid var(--border-light); border-radius: 8px; }
-.project-finder__view-switch .project-finder__diff-layout button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 9px; }
 
 /* Side-by-side diff: the last commit on the left, the file now on the right. */
 .project-split-diff { flex: 1; min-height: 0; overflow: auto; font: 12.5px/20px var(--mono); }
@@ -1574,8 +1452,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-split-diff__head span { padding: 0 12px; }
 .project-split-diff__head span + span { border-left: 1px solid var(--border-light); }
 .project-split-diff__hunk { min-width: 720px; }
-.project-split-diff__hunk-header, .project-split-diff__meta { padding: 2px 12px; color: var(--muted); background: var(--accent-dim); font-size: 12px; }
-.project-split-diff__meta { color: var(--muted); background: transparent; }
+.project-split-diff__meta { padding: 2px 12px; color: var(--muted); font-size: 12px; }
 .project-split-diff__row { display: grid; grid-template-columns: 46px minmax(0, 1fr) 46px minmax(0, 1fr); }
 .project-split-diff__num { padding: 0 8px; color: color-mix(in srgb, var(--muted) 60%, transparent); text-align: right; user-select: none; }
 .project-split-diff__num:nth-child(3) { border-left: 1px solid var(--border-light); }

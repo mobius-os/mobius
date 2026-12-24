@@ -1,10 +1,10 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
-import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlementIds, ownerRequestsOf, recordPlaces, replyHostAt,
+  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlementIds, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withOwnerBlock, withRecordsInPlace,
 } from './ownerRequests.js'
 import {
@@ -16,6 +16,7 @@ import {
 import { questionAnswerPatch } from './questionSubmission.js'
 import { usePeerTimeline, PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
+import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import { consumeChatChanges, subscribeChatChanges } from '../../lib/chatChangesNavigation.js'
 import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import {
@@ -32,11 +33,10 @@ import {
 } from 'react'
 import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getAuthSessionCacheKey, getToken, isSharedBrowserAuth, jsonOrThrow, apiUrl, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
@@ -49,11 +49,14 @@ import useScrollMode from './useScrollMode.js'
 import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
+  historyFollowupDirection,
+  historyPageMayStart,
   olderPageIsCurrent,
 } from './usePaginationLifecycle.js'
 import {
   followStickBand,
   isNearPhysicalBottom,
+  newerHistoryShouldLoad,
   olderHistoryRetryDelayMs,
   olderHistoryShouldLoad,
 } from './scroll/policy.js'
@@ -98,27 +101,29 @@ import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
-import useFileUpload from './useFileUpload.js'
-import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
+import useQueuedEditFiles from './hooks/useQueuedEditFiles.js'
+import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
+import { attachmentKeyName, blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
 import { uploadStagedFiles } from './chatOutboxTransport.js'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
+import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
 import useCompactCommands from './hooks/useCompactCommands.js'
 import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
-import { chatCommandRejection, mobiusChatCommand } from './slashCommands.js'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
-import SideQuestionCard from './SideQuestionCard.jsx'
-import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
+import useChatPanels from './hooks/useChatPanels.js'
 import useSideQuestion from './hooks/useSideQuestion.js'
+import useChatCommands from './hooks/useChatCommands.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
+import ChatPanels from './ChatPanels.jsx'
 import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
@@ -132,11 +137,13 @@ import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalCo
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
 import QueuedMessages from './QueuedMessages.jsx'
+import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
 import MsgContent from './MsgContent.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { messageCopyText } from './messageCopy.js'
+import { SpokenReplyContext } from './spokenReply/spokenReplyContext.js'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import { isResourcePause, resourcePausePresentation } from './waitingPresentation.js'
 import { limitRecoveryCredit } from './limitRecoveryCredit.js'
@@ -157,7 +164,6 @@ import {
   questionAnswerHandoffReady,
   questionAnswerHandoffReducer,
 } from './questionAnswerHandoff.js'
-import { clearChatQuestionDrafts } from './questionDraft.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import {
@@ -196,6 +202,7 @@ import { useChatQuestionActivation, useChatQuestionReveal } from './hooks/useCha
 import {
   highlightSearchTerms,
 } from '../../lib/searchTermHighlight.js'
+import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
 import { composerHistoryFromMessages } from './composerHistory.js'
 import { createQueuedEditOrder } from './queuedEditOrder.js'
 import { createFileDragHandlers } from './dragUpload.js'
@@ -226,7 +233,7 @@ import { assistantReplyGroups, runningReplyAtTail } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
 import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
-import { olderHistoryBatches } from './olderHistoryBatches.js'
+import { newerHistoryBatches, newerPageOutcome, olderHistoryBatches } from './olderHistoryBatches.js'
 import {
   assistantReplyRoot,
   projectSettledSteerContinuations,
@@ -250,6 +257,7 @@ import {
   runtimeSnapshot,
   runtimeSnapshotTransition,
   shouldRepairRuntimeStream,
+  settledEntryPhase,
   shouldRetireRestoredQuestionSnapshot,
   shouldAttachRunningStream,
   shouldAdoptRuntimeAssistantOwner,
@@ -257,6 +265,7 @@ import {
   shouldRecoverSettledRuntime,
   shouldRetireSettledRunMarker,
   shouldRetryStopAfterConfirm,
+  runtimeTranscriptReconcile,
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
@@ -274,13 +283,10 @@ import {
   sendDraftIdentity,
 } from './sendAttemptIdentity.js'
 import {
-  clearFailedSendAttempt,
   coordinateFailedSendRecovery,
   settleFailedSendConfirmation,
 } from './sendAttemptRecovery.js'
 import {
-  clearComposerDraft,
-  composerDraftRevision,
   consumeComposerHandoff,
 } from './composerDraft.js'
 import {
@@ -290,7 +296,7 @@ import {
 } from './composerTextareaSizing.js'
 import {
   needsModelSelection,
-  resolvedChatSettings,
+  newChatInfo,
   selectedChatModel,
 } from './modelSelectionPolicy.js'
 import { collectChatDiffs } from './chatDiffs.js'
@@ -311,14 +317,9 @@ import {
 import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
 import './ChatView.css'
 
-// Inspectors and side panels that open only on request stay off the startup
-// path and load on first open, each inside its own LazySurface.
-const AgentContextInspector = lazy(() => import('./AgentContextInspector.jsx'))
-const ContextPanel = lazy(() => import('./ContextPanel.jsx'))
-const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
-const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
-const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
-const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
+// Cards above the chat box that only a `/btw` question or a large upload opens.
+const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
+const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -337,6 +338,9 @@ const STOP_REQUEST_TIMEOUT_MS = 10000
 const CHAT_FETCH_TIMEOUT_MS = 15000
 
 const MESSAGE_META_VISIBLE_MS = 5000
+// Why a send from a window detached from the latest message did not go.
+const LATEST_LOAD_FAILED_MESSAGE = 'The latest messages could not be loaded, so nothing was sent. Try again.'
+const LATEST_STILL_LOADING_MESSAGE = 'The latest messages are still loading. Try again in a moment.'
 // The floating jump-to-latest control is driven by follow-state plus physical
 // tail distance. Reserved reply room remains part of that range, so an upward
 // reader escape can reveal the control even while the latest row is visible.
@@ -405,18 +409,6 @@ function findUserIndexByCid(messages, cid) {
   return -1
 }
 
-// Exported for sibling components (Shell, etc.) to clean up drafts when a
-// chat is deleted. Shell's actual deletion flow currently only calls
-// `clearComposerDraft` directly (Shell.jsx) rather than this helper, so the
-// failed-send-attempt and question-draft keys it also clears are not wired
-// into deletion today — call this instead of the narrower clear if that gap
-// is closed.
-export function deleteChatDraft(chatId) {
-  clearComposerDraft(chatId)
-  clearFailedSendAttempt(chatId)
-  clearChatQuestionDrafts(chatId)
-}
-
 function tailResumableBlock(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i].hidden) continue
@@ -437,6 +429,7 @@ export default function ChatView({
   chatId,
   newChatSession = null,
   onNewChatSubmit,
+  onNewChatChoice,
   onNewChatRetry,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
@@ -537,6 +530,9 @@ export default function ChatView({
   const searchReveal = searchActivationRef.current.reveal
   const searchRevealConsumed = searchActivationRef.current.consumedId === searchReveal?.id
   const searchRevealCleanupRef = useRef(() => {})
+  // A reveal that first opened a reply's folded line (see the reveal effect).
+  const [foldRevealed, setFoldRevealed] = useState(0)
+  const foldRevealedRef = useRef(null)
   useEffect(() => () => searchRevealCleanupRef.current(), [])
   const questionActivation = useChatQuestionActivation({
     chatId, hidden, searchRevealId: searchReveal?.id,
@@ -580,12 +576,19 @@ export default function ChatView({
     offset,
     offsetRef,
     hasUnloadedNewer,
+    hasUnloadedNewerRef,
     setHasUnloadedNewer,
     applyMessagesToView,
     commitMessages,
   } = useTranscriptState({ cacheKey: transcriptCacheKey, cached, queryClient })
   const finishedReplyHandoffRef = useRef(null)
   const loadingLatestRef = useRef(false)
+  // While the window is detached from the latest message (hasUnloadedNewer),
+  // tail refreshes and the live stream would splice the newest rows below an
+  // older page and move the reader. They are deferred instead, and this marks
+  // that the window must reconcile once it reaches the latest message
+  // (resumeLatestAfterAttach).
+  const latestDeferredRef = useRef(false)
   const messageHistory = useMemo(
     () => composerHistoryFromMessages(messages),
     [messages],
@@ -801,23 +804,6 @@ export default function ChatView({
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
   const [queuedInComposer, setQueuedInComposer] = useState(null)
-  const {
-    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
-    forgetFiles: forgetQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
-  } = useFileUpload({ chatId, deferUnavailable: isOwnerWorkspace() })
-  const addChatFiles = useCallback((files) => (
-    queuedInComposer?.cid
-      ? addQueuedEditFiles(files, queuedInComposer.cid)
-      : handleComposerAddFiles(files)
-  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
-  // Big uploads wait here until the owner chooses to share the folder instead.
-  const uploadGate = useSharedFolderUploadGate({
-    chatId, addFiles: addChatFiles, appendToComposer,
-  })
-  // The question block's file chooser lives with the chat, not the block: a
-  // file chosen while the block moved or was drawn again still lands, on its
-  // entry or, when that entry can no longer take it, in the message box.
-  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -856,6 +842,11 @@ export default function ChatView({
   // Whether a server projection was applied since this view mounted: only
   // then may drafts restored for requests no longer listed be rescued.
   const [ownerProjectionFresh, setOwnerProjectionFresh] = useState(false)
+  // A copy off screen goes stale: once it is hidden, only a projection applied
+  // while it is on screen counts. One applied while hidden (an answer's
+  // response landing there) still updates its list, but returning to view
+  // re-runs the load, whose projection is the one that counts.
+  useLayoutEffect(() => { if (hidden) setOwnerProjectionFresh(false) }, [hidden])
   const ownerProjectionRef = useRef(ownerEnvelope(cached))
   // Shown requests an applied projection closed, kept as trace sources until
   // the record the same commit wrote arrives (closedAwaitingRecord): a
@@ -874,7 +865,7 @@ export default function ChatView({
     const incoming = acceptedOwnerEnvelope(previous, envelope)
     if (!incoming) return false
     ownerProjectionRef.current = incoming
-    setOwnerProjectionFresh(true)
+    if (!hiddenRef.current) setOwnerProjectionFresh(true)
     setOwnerClosedAwaitingRecord(kept => closedAwaitingRecord(kept, previous, incoming))
     if (!incoming.hidden && (previous?.requests || []).some(old => !incoming.requests.some(now => now.id === old.id))) {
       setOwnerClosedSerial(value => value + 1)
@@ -928,11 +919,18 @@ export default function ChatView({
     questionAnswerHandoffReducer,
     null,
   )
+  // The same handshake for an owner-requests answer whose Submit kept a held
+  // tail (endEntryHoldForSubmit): that tail follows the reply the answer
+  // started once its first content renders, never at the press or acceptance.
+  const [ownerAnswerFollowHandoff, dispatchOwnerAnswerFollowHandoff] = useReducer(
+    questionAnswerHandoffReducer,
+    null,
+  )
+  // Each handoff keeps only its own answer's key.
   const handleQuestionResponseStart = useCallback((responseQuestionKey) => {
-    dispatchQuestionFollowHandoff({
-      type: 'response_activity',
-      questionKey: responseQuestionKey,
-    })
+    const event = { type: 'response_activity', questionKey: responseQuestionKey }
+    dispatchQuestionFollowHandoff(event)
+    dispatchOwnerAnswerFollowHandoff(event)
   }, [])
   // Runtime polling stays small, but a parked question is a transcript-owned
   // control. Keep its necessary detail refresh single-flight per exact owner;
@@ -944,12 +942,8 @@ export default function ChatView({
   // observer hook (useOffscreenNudge, below); their booleans are computed near
   // hasPendingQuestion / hasPendingResume, alongside the callback refs the
   // cards themselves use to publish the node being observed.
-  const [showInspector, setShowInspector] = useState(false)
-  const [showContextPanel, setShowContextPanel] = useState(false)
-  const [showSummary, setShowSummary] = useState(false)
-  const [showChanges, setShowChanges] = useState(false)
-  const [showUsage, setShowUsage] = useState(false)
-  const [showNetwork, setShowNetwork] = useState(false)
+  const panels = useChatPanels()
+  const { show: showPanel } = panels
   // What this chat may do here. Outside an embed: everything its owner may.
   // An embedded session reads its own usage only with `chat:usage`, and
   // condenses (or changes provider) only with `chat:lifecycle`. Its summary,
@@ -958,6 +952,8 @@ export default function ChatView({
   const canReadUsage = !embedded || Boolean(embedOperations?.includes('chat:usage'))
   const canCondense = !embedded || Boolean(embedOperations?.includes('chat:lifecycle'))
   const changesReturnFocusRef = useRef(null)
+  // The steered message that last left the queue tray.
+  const [traySteerCid, setTraySteerCid] = useState(null)
   const [visibleMessageMetaKey, setVisibleMessageMetaKey] = useState(null)
   const messageMetaTimerRef = useRef(null)
   // Build-milestone rail: phases accumulated from chat-scoped `build_phase`
@@ -1051,6 +1047,26 @@ export default function ChatView({
     initialRevision: cached?.pending_revision,
   })
   const { acknowledgeLocalAnswers, localAnswerIntents } = pendingQueue
+  const {
+    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
+    removedKeysFor: removedQueuedFileKeys, discardEdit: discardQueuedEditFiles,
+    settleEdit: settleQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
+  } = useQueuedEditFiles({
+    chatId, queuedMessages: pendingQueue.pendingMessages, deferUnavailable: isOwnerWorkspace(),
+  })
+  const addChatFiles = useCallback((files) => (
+    queuedInComposer?.cid
+      ? addQueuedEditFiles(files, queuedInComposer.cid)
+      : handleComposerAddFiles(files)
+  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
+  // Big uploads wait here until the owner chooses to share the folder instead.
+  const uploadGate = useSharedFolderUploadGate({
+    chatId, addFiles: addChatFiles, appendToComposer,
+  })
+  // The question block's file chooser lives with the chat, not the block: a
+  // file chosen while the block moved or was drawn again still lands, on its
+  // entry or, when that entry can no longer take it, in the message box.
+  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   useEffect(() => {
     // The POST error and the server's durable transcript can settle in either
     // order. If a later SSE/reconcile render proves this exact cid is already
@@ -1305,6 +1321,8 @@ export default function ChatView({
   onOwnerActivityRef.current = onOwnerActivity
   const onFirstMessageRef = useRef(onFirstMessage)
   onFirstMessageRef.current = onFirstMessage
+  // Accepted by the server, or kept on this device to be sent later: either way
+  // this is no longer an untouched new chat.
   const acknowledgeFirstMessageAccepted = useCallback(() => {
     if (hadMessagesRef.current) return false
     hadMessagesRef.current = true
@@ -1364,10 +1382,28 @@ export default function ChatView({
     provisionalNewChat,
     searchAnchorKey: decisionAnchorKey || searchReveal?.anchorKey,
     searchRevealId: searchReveal?.id,
-    loadingOlderRef: loadingOlder,
+    loadingRef: loadingOlder,
     pageRef: olderPageRef,
     followupRafRef: paginationFollowupRafRef,
     retryRef: olderHistoryRetryRef,
+  })
+  // The same fence for newer pages of a detached window (loadNewerMessages).
+  // The two directions never run at once; each owns its own page and retry.
+  const loadingNewer = useRef(false)
+  const newerPageRef = useRef(null)
+  const newerPageFollowupRafRef = useRef(0)
+  const newerHistoryRetryRef = useRef({ timer: 0, attempts: 0 })
+  const newerPaginationLifecycleRef = usePaginationLifecycle({
+    chatId,
+    hidden,
+    loadNonce,
+    provisionalNewChat,
+    searchAnchorKey: decisionAnchorKey || searchReveal?.anchorKey,
+    searchRevealId: searchReveal?.id,
+    loadingRef: loadingNewer,
+    pageRef: newerPageRef,
+    followupRafRef: newerPageFollowupRafRef,
+    retryRef: newerHistoryRetryRef,
   })
 
   // ── Scroll subsystem ─────────────────────────────────────────────
@@ -1399,6 +1435,7 @@ export default function ChatView({
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
+    readSendIntent,
     captureSendIntent,
     commitSendIntent,
     cancelQuestionSubmission,
@@ -1406,6 +1443,7 @@ export default function ChatView({
     freezeForegroundReturn,
     freezeQuestionSubmission,
     freezeQueuedSubmission,
+    holdForResume,
     resumeQuestionSubmissionOnResponse,
     revealConversationTail,
     revealPendingQuestion,
@@ -1421,6 +1459,7 @@ export default function ChatView({
     followLatest,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
+    followEntryAnswerResponse,
   } = useScrollMode({
     chatId,
     scrollRef,
@@ -1435,6 +1474,7 @@ export default function ChatView({
     ownsReadingPosition: !hidden,
     readingHandoff: incomingHandoff,
     onReadingHandoffDone,
+    tailDetachedRef: hasUnloadedNewerRef,
   })
 
   // Answer acceptance and response rendering are separate boundaries. Keep
@@ -1450,6 +1490,15 @@ export default function ChatView({
       submission: questionFollowHandoff.submission,
     })
   }, [questionFollowHandoff, resumeQuestionSubmissionOnResponse])
+
+  useLayoutEffect(() => {
+    if (!questionAnswerHandoffReady(ownerAnswerFollowHandoff)) return
+    followEntryAnswerResponse(ownerAnswerFollowHandoff.submission)
+    dispatchOwnerAnswerFollowHandoff({
+      type: 'released',
+      submission: ownerAnswerFollowHandoff.submission,
+    })
+  }, [ownerAnswerFollowHandoff, followEntryAnswerResponse])
 
   // Forward committed pane-geometry changes to the scroll controller. A new
   // projected height (divider commit, projection/mode flip, rotation) signals
@@ -1606,6 +1655,13 @@ export default function ChatView({
     // this is not the ambiguous `null` that callers may attach on.
     if (!activationSettledRef.current) return
     if (provisionalNewChatRef.current) return
+    // A latest page cannot merge into a window detached from it without
+    // replacing it under the reader. Runtime reads keep liveness current; the
+    // transcript reconciles when the window reaches the latest message.
+    if (hasUnloadedNewerRef.current) {
+      latestDeferredRef.current = true
+      return
+    }
     const gen = fetchGenRef.current
     try {
       const res = await apiFetch(
@@ -1752,6 +1808,10 @@ export default function ChatView({
         pendingQueue.hydrateFromTranscript(
           data.pending_messages || [], data.messages || [], data.pending_revision,
         )
+      } else {
+        // The transcript was merged above, so every owner row it proves
+        // committed must leave the queue/steer surfaces in this same commit.
+        pendingQueue.completeFromTranscript(data.messages || [])
       }
       const runtime = {
         running: !!data.running,
@@ -1782,7 +1842,9 @@ export default function ChatView({
     chatId,
     applyOwnerProjection,
     commitMessages,
+    hasUnloadedNewerRef,
     pendingQueue.hydrateFromTranscript,
+    pendingQueue.completeFromTranscript,
     embedded,
     queryClient,
     reconcileFailedSendOutbox,
@@ -1905,15 +1967,22 @@ export default function ChatView({
       // A finalized reply can advance while this client holds an idle warm
       // cache with no stream left to reconcile it. Foreground runtime reads
       // already carry the durable version; when it disproves the cache, use
-      // the same authoritative detail path a full reload would use.
-      if (shouldRefetchTranscriptForRuntime(
-        queryClient.getQueryData(chatMessagesQueryKey(chatId)),
-        data,
-        localAuthoritative,
-      )) {
+      // the same authoritative detail path a full reload would use. A window
+      // detached from the latest message defers that read until it attaches,
+      // so this runtime read alone settles its controls below.
+      const transcriptReconcile = runtimeTranscriptReconcile({
+        transcriptStale: shouldRefetchTranscriptForRuntime(
+          queryClient.getQueryData(chatMessagesQueryKey(chatId)),
+          data,
+          localAuthoritative,
+        ),
+        detached: hasUnloadedNewerRef.current,
+      })
+      if (transcriptReconcile === 'refetch') {
         const refreshed = await fetchMessages({ force: true, authoritative: true })
         return { ...runtime, transcriptCurrent: refreshed != null }
       }
+      if (transcriptReconcile === 'defer') latestDeferredRef.current = true
       if (data.running) {
         setSending(true)
       } else if (serverPending.length === 0 && !localAuthoritative) {
@@ -1988,7 +2057,11 @@ export default function ChatView({
       // Reaching here idle and without a local owner means the retained
       // page matched its transcript version and lifecycle cards (otherwise it
       // was re-read above).
-      return { ...runtime, transcriptCurrent: !data.running && !localAuthoritative }
+      return {
+        ...runtime,
+        transcriptCurrent: transcriptReconcile === 'current'
+          && !data.running && !localAuthoritative,
+      }
     } catch { /* background reconciliation is best-effort */ }
     return null
   }, [
@@ -1996,6 +2069,7 @@ export default function ChatView({
     applyOwnerProjection,
     commitRuntimeSnapshot,
     fetchMessages,
+    hasUnloadedNewerRef,
     inspectRuntimeSnapshot,
     messagesRef,
     onRuntimeSettledIdle,
@@ -2075,6 +2149,15 @@ export default function ChatView({
     setChatInfo(newChatSession.chatInfo)
   }, [newChatSession?.chatInfo, newChatSession?.materialized, setChatInfo])
 
+  // Until its row exists, a New Chat shows the agent it will be created with.
+  const modelPrefs = modelQueries.prefs.useQuery({ enabled: provisionalNewChat }).data
+  const agentInfo = chatInfo
+    ?? (newChatSession ? newChatInfo(modelPrefs?.selected_agent, newChatSession.choice) : null)
+
+  // Still true once the row exists, so an empty chat's context keeps reading 0.
+  const neverStarted = provisionalNewChat
+    || (!!chatInfo && !chatInfo.has_assistant_turns && messages.length === 0)
+
   // The running turn's latest context reading. The pane is keyed by chat, so
   // it never outlives this chat's stream.
   const [liveContext, setLiveContext] = useState(null)
@@ -2089,7 +2172,7 @@ export default function ChatView({
     connectionError,
     catchUpCommitSeq,
     sendMessage: streamSend,
-    connectToStream,
+    connectToStream: connectLiveStream,
     retry,
     disconnect,
     clearStreamItems,
@@ -2112,6 +2195,7 @@ export default function ChatView({
     },
     onStreamEnd: ({ continues, promotedMessage, runEndedTs } = {}) => {
       dispatchQuestionFollowHandoff({ type: 'stream_ended' })
+      dispatchOwnerAnswerFollowHandoff({ type: 'stream_ended' })
       if (embedded && continues === false) setEmbeddedRunActive(false)
       const continuation = continues ? queuedContinuationRef.current : null
       queuedContinuationRef.current = null
@@ -2366,6 +2450,17 @@ export default function ChatView({
     clearStreamItems()
   }
 
+  // Every live-stream attach in this view goes through here. The stream
+  // extends the latest assistant row, which a detached window does not hold,
+  // so attaching waits until the window reaches the latest message.
+  const connectToStream = useCallback((resetState = false) => {
+    if (hasUnloadedNewerRef.current) {
+      latestDeferredRef.current = true
+      return Promise.resolve()
+    }
+    return connectLiveStream(resetState)
+  }, [connectLiveStream, hasUnloadedNewerRef])
+
   // useScrollMode's layout effect is registered before this one. At a steer
   // cut it therefore commits the new row's PIN_USER_MSG/ANCHOR_AT position
   // first; only then may a still-focused, otherwise-unchanged touch composer
@@ -2503,11 +2598,17 @@ export default function ChatView({
           authoritative: true,
         })
         if (externalSignalRef.current.seq !== target.seq) continue
-        const running = snapshot?.running
+        // A detached window defers the detail read (no snapshot), but the
+        // signal alone still settles a finish for the embedding app. Without
+        // that read a finish cannot be told from a usage-limit pause, so it
+        // reports chat_run_finished either way.
+        const running = snapshot === undefined && hasUnloadedNewerRef.current
+          ? (delta.finished ? false : undefined)
+          : snapshot?.running
         if (running === false) {
           externalClaimedRunRef.current = false
           if (embedded) setEmbeddedRunActive(false)
-          if (!snapshot.pendingLimitResume) {
+          if (!snapshot?.pendingLimitResume) {
             onExternalRunEventRef.current?.('chat_run_finished')
           }
         } else if (running === true && embedded) {
@@ -2533,6 +2634,7 @@ export default function ChatView({
     connectToStream,
     embedded,
     fetchMessages,
+    hasUnloadedNewerRef,
     isStreamingRef,
     reconcileRuntimeState,
     refreshRuntimeState,
@@ -2863,6 +2965,20 @@ export default function ChatView({
       ? activationLatestCacheState
       : activationCacheEntryState
     remapAnchorMatch(activationAnchorMatch)
+    // The entry gate below opens on this cache, so the view must show this
+    // cache. A fresh mount was seeded from it; a retained copy returning from
+    // hidden (Standard after a Builder switch) still holds its own older rows,
+    // and restoring against them dropped a just-sent message's saved place
+    // onto the old tail. Same list: no render.
+    if (activationShownCacheState !== 'missing' && Array.isArray(activationCache?.messages)) {
+      applyMessagesToView(
+        activationCache.messages,
+        Number.isInteger(activationCache.offset) ? activationCache.offset : 0,
+      )
+      // Whether newer rows are unloaded belongs to the same window: restore
+      // reads it (no latest-turn reservation while detached).
+      setHasUnloadedNewer(hasUnloadedNewerMessages(activationCache))
+    }
     chatIdStaleRef.current = false
     setLoadError(false)
     setLoading(activationShownCacheState === 'missing')
@@ -2933,7 +3049,9 @@ export default function ChatView({
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
       setBridgeMountInputs({
-        runningAtMount: running,
+        // A detached window's last row is not the live tail, so it can never
+        // be the mount-time partial this legacy bridge would extend.
+        runningAtMount: running && !hasUnloadedNewerRef.current,
         lastMsgAtMount: visibleMessages.length > 0
           ? visibleMessages[visibleMessages.length - 1]
           : null,
@@ -2942,7 +3060,10 @@ export default function ChatView({
       // stable in-progress assistant surface. Subscribe-time replay reconciles
       // into that same row after presentation instead of holding the outgoing
       // chat—and its stale reading cues—through the transport catch-up.
-      setInitialEntryPhase(attachesToStream ? 'stream-catchup' : 'ready')
+      setInitialEntryPhase(settledEntryPhase({
+        attachesToStream,
+        detached: hasUnloadedNewerRef.current,
+      }))
       setLoading(false)
       setActivationRetrying(false)
       setActivationPhase('ready')
@@ -3062,11 +3183,14 @@ export default function ChatView({
         return
       }
       const msgs = detailCache.messages
-      setHasUnloadedNewer(hasUnloadedNewerMessages(detailCache))
+      const detached = hasUnloadedNewerMessages(detailCache)
+      setHasUnloadedNewer(detached)
+      // A detached window ends before the latest rows, where a delivered send
+      // would be: it cannot prove one missing. Attaching checks again.
       await reconcileFailedSendOutbox({
         visibleMessages: msgs,
         pendingMessages: runtime.pending_messages || [],
-        authoritative: true,
+        authoritative: !detached,
         expectedAttempt: activationFailedAttempt,
         expectedFetchGeneration: gen,
       })
@@ -3117,6 +3241,8 @@ export default function ChatView({
         setActivationPhase('cold')
       }
       if (!anchorRetired && serverSnapshotBehindLocal(msgs, messagesRef.current)) {
+        // The mounted window stays: its optimistic rows sit at the real tail.
+        setHasUnloadedNewer(false)
         const runtimeGoal = goalPresentationFromRuntime(runtime)
         queryClient.setQueryData(queryKey, existing => {
           const handoffWindow = optimisticHandoffWindow(
@@ -3359,7 +3485,7 @@ export default function ChatView({
   function cancelOlderPage() {
     cancelOlderPageWork({
       pageRef: olderPageRef,
-      loadingOlderRef: loadingOlder,
+      loadingRef: loadingOlder,
       followupRafRef: paginationFollowupRafRef,
       retryRef: olderHistoryRetryRef,
     })
@@ -3370,7 +3496,11 @@ export default function ChatView({
     // A pending quiet retry owns the next attempt, so a failing page cannot
     // turn scroll or resize events into a request storm.
     if (olderHistoryRetryRef.current.timer) return
-    if (!el || loadingOlder.current || loading || before <= 0) return
+    if (!el || loading || before <= 0 || !historyPageMayStart({
+      loadingOlder: loadingOlder.current,
+      loadingNewer: loadingNewer.current,
+      loadingLatest: loadingLatestRef.current,
+    })) return
     loadingOlder.current = true
     const page = { frame: 0, cancelled: false, committed: false }
     olderPageRef.current = page
@@ -3397,22 +3527,23 @@ export default function ChatView({
       // before-offset and duplicate rows already installed in the window.
       if (page.committed) {
         console.error('Older history render stopped after a partial page', error)
-        return
+      } else {
+        // No retry control: ask again quietly, with backoff, while the reader
+        // still waits at the top for this page.
+        const retry = olderHistoryRetryRef.current
+        retry.timer = setTimeout(() => {
+          retry.timer = 0
+          const scrollEl = scrollRef.current
+          if (paginationLifecycleRef.current === paginationLifecycle
+              && !chatIdStaleRef.current
+              && scrollEl
+              && olderHistoryShouldLoad(scrollEl, { userDriven: true })) {
+            loadOlderMessages(before, { readerDriven })
+          }
+        }, olderHistoryRetryDelayMs(retry.attempts))
+        retry.attempts += 1
       }
-      // No retry control: ask again quietly, with backoff, while the reader
-      // still waits at the top for this page.
-      const retry = olderHistoryRetryRef.current
-      retry.timer = setTimeout(() => {
-        retry.timer = 0
-        const scrollEl = scrollRef.current
-        if (paginationLifecycleRef.current === paginationLifecycle
-            && !chatIdStaleRef.current
-            && scrollEl
-            && olderHistoryShouldLoad(scrollEl, { userDriven: true })) {
-          loadOlderMessages(before, { readerDriven })
-        }
-      }, olderHistoryRetryDelayMs(retry.attempts))
-      retry.attempts += 1
+      loadHistoryFollowup('older', { failed: true, readerDriven })
     }
     apiFetch(
       `${chatPath(chatId)}?limit=20&before=${before}&compact=1`,
@@ -3443,11 +3574,11 @@ export default function ChatView({
             if (!requestIsCurrent()) return
             olderPageRef.current = null
             loadingOlder.current = false
-            const scrollEl = scrollRef.current
-            if (scrollEl && nextOffset > 0 && nextOffset < before
-                && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven })) {
-              loadOlderMessages(nextOffset, { readerDriven })
-            }
+            // An unchanged cursor would only fetch this page again.
+            loadHistoryFollowup('older', {
+              readerDriven,
+              olderBefore: nextOffset < before ? nextOffset : 0,
+            })
           })
         }
         if (!batches.length) {
@@ -3485,6 +3616,29 @@ export default function ChatView({
       .catch(failPage)
   }
 
+  // The two directions never load at once, so a page the opposite edge asked
+  // for while one was in flight was skipped; request whatever
+  // historyFollowupDirection says is due once that page lets go of the guard.
+  // `olderBefore` is the cursor an older page continues from.
+  function loadHistoryFollowup(released, {
+    failed = false,
+    readerDriven = false,
+    olderBefore = offsetRef.current,
+  } = {}) {
+    const scrollEl = scrollRef.current
+    if (!scrollEl) return
+    const next = historyFollowupDirection({
+      released,
+      failed,
+      olderDue: olderBefore > 0
+        && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
+      newerDue: hasUnloadedNewerRef.current
+        && newerHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
+    })
+    if (next === 'older') loadOlderMessages(olderBefore, { readerDriven })
+    else if (next === 'newer') loadNewerMessages({ readerDriven })
+  }
+
   // Jump-to-latest visibility (contract R5a): a pure geometry READ — it never
   // writes scrollTop, so it lives outside the scroll controller's ownership
   // gates. Recomputed from every scroll event and from the transcript
@@ -3509,7 +3663,247 @@ export default function ChatView({
     if (offset > 0 && olderHistoryShouldLoad(el, { userDriven })) {
       loadOlderMessages(offset, { readerDriven: userDriven })
     }
+    if (hasUnloadedNewerRef.current && newerHistoryShouldLoad(el, { userDriven })) {
+      loadNewerMessages({ readerDriven: userDriven })
+    }
   }
+
+  // Page a window detached from the latest message (a bounded reopen at a
+  // saved reading spot) toward that message with the `after` cursor. Rows are
+  // appended below the reader, so unlike older pages no viewport compensation
+  // is needed: the reader's ANCHOR_AT holds (useScrollMode never follows the
+  // bottom of a detached window). The page that reaches `total` turns the
+  // window into the ordinary attached one and resumes deferred live work.
+  function loadNewerMessages({ readerDriven = false } = {}) {
+    const el = scrollRef.current
+    // A pending quiet retry owns the next attempt (see loadOlderMessages).
+    if (newerHistoryRetryRef.current.timer) return
+    // Activation marks the window detached just before it mounts the
+    // window; only its settled rows may name the forward cursor.
+    if (!el || !hasUnloadedNewerRef.current || !activationSettledRef.current
+        || loading || !historyPageMayStart({
+          loadingOlder: loadingOlder.current,
+          loadingNewer: loadingNewer.current,
+          loadingLatest: loadingLatestRef.current,
+        })) return
+    const after = offsetRef.current + messagesRef.current.length
+    loadingNewer.current = true
+    const page = { frame: 0, cancelled: false, committed: false }
+    newerPageRef.current = page
+    const paginationLifecycle = newerPaginationLifecycleRef.current
+    const requestIsCurrent = () => olderPageIsCurrent({
+      page, pageRef: newerPageRef,
+      lifecycle: paginationLifecycle,
+      lifecycleRef: newerPaginationLifecycleRef,
+      chatStale: chatIdStaleRef.current,
+    })
+    const releasePage = () => {
+      newerPageRef.current = null
+      loadingNewer.current = false
+    }
+    const failPage = error => {
+      if (!requestIsCurrent()) return
+      releasePage()
+      // Later pages read their cursor from the committed window, so a partial
+      // page can never be duplicated; the next scroll continues from it.
+      if (page.committed) {
+        console.error('Newer history render stopped after a partial page', error)
+      } else {
+        const retry = newerHistoryRetryRef.current
+        retry.timer = setTimeout(() => {
+          retry.timer = 0
+          const scrollEl = scrollRef.current
+          if (newerPaginationLifecycleRef.current === paginationLifecycle
+              && !chatIdStaleRef.current
+              && scrollEl
+              && newerHistoryShouldLoad(scrollEl, { userDriven: true })) {
+            loadNewerMessages({ readerDriven })
+          }
+        }, olderHistoryRetryDelayMs(retry.attempts))
+        retry.attempts += 1
+      }
+      loadHistoryFollowup('newer', { failed: true, readerDriven })
+    }
+    apiFetch(
+      `${chatPath(chatId)}?limit=20&after=${after}&compact=1`,
+      { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
+    )
+      .then(r => jsonOrThrow(r, 'Later messages failed to load'))
+      .then(data => {
+        if (!requestIsCurrent()) return
+        newerHistoryRetryRef.current.attempts = 0
+        const outcome = newerPageOutcome({
+          after,
+          detached: hasUnloadedNewerRef.current,
+          windowEnd: offsetRef.current + messagesRef.current.length,
+          pageOffset: data.offset,
+        })
+        if (outcome !== 'extend') {
+          releasePage()
+          if (outcome === 'rewritten') void followLatestIncludingUnloaded()
+          return
+        }
+        const newer = data.messages || []
+        for (const msg of newer) {
+          if (msg.blocks) {
+            for (const blk of msg.blocks) {
+              if (blk.type === 'tool' && blk.status === 'running') {
+                blk.status = 'done'
+              }
+            }
+          }
+        }
+        const batches = newerHistoryBatches(newer, messagesRef.current, offsetRef.current)
+        const finishPage = () => {
+          if (!hasUnloadedNewerRef.current) {
+            // The window now reaches the latest message: it is as complete a
+            // restoration window as an attached activation would publish.
+            queryClient.setQueryData(chatMessagesQueryKey(chatId), existing => (
+              existing ? { ...existing, total: data.total, restorationWindowComplete: true } : existing
+            ))
+            void resumeLatestAfterAttach({
+              running: !!data.running,
+              pendingQuestionId: data.pending_question_id || null,
+            })
+          }
+          newerPageFollowupRafRef.current = requestAnimationFrame(() => {
+            newerPageFollowupRafRef.current = 0
+            if (!requestIsCurrent()) return
+            releasePage()
+            loadHistoryFollowup('newer', { readerDriven })
+          })
+        }
+        if (!batches.length) {
+          // An empty page proves the cursor already reaches the latest row.
+          commitMessages(prev => prev, undefined, { total: data.total })
+          finishPage()
+          return
+        }
+        let batchIndex = 0
+        const renderNext = () => {
+          if (!requestIsCurrent()) return
+          const batch = batches[batchIndex++]
+          const lastBatch = batchIndex === batches.length
+          // Only the final batch carries `total`: the window stays detached,
+          // with tail work deferred, until every row of this page is mounted.
+          flushSync(() => {
+            commitMessages(
+              prev => [...prev, ...batch.rows],
+              undefined,
+              lastBatch ? { total: data.total } : undefined,
+            )
+            page.committed = true
+          })
+          if (lastBatch) { finishPage(); return }
+          page.frame = requestAnimationFrame(() => {
+            page.frame = requestAnimationFrame(() => {
+              page.frame = 0
+              try { renderNext() } catch (error) { failPage(error) }
+            })
+          })
+        }
+        renderNext()
+      })
+      .catch(failPage)
+  }
+
+  // Resume what a detached window deferred once it reaches the latest
+  // message: one ordinary authoritative refresh when a tail refresh was
+  // skipped, then the live stream for a running turn. `runtime` comes from
+  // the response that attached the window.
+  const resumeLatestAfterAttach = useCallback(async ({
+    running,
+    pendingQuestionId,
+    refreshed = false,
+  }) => {
+    if (hasUnloadedNewerRef.current) return
+    const deferred = latestDeferredRef.current
+    latestDeferredRef.current = false
+    let runtime = { running, pendingQuestionId }
+    if (deferred && !refreshed) {
+      const snapshot = await fetchMessages({ force: true, authoritative: true })
+      // Undefined: a Stop, send or chat switch superseded this refresh and
+      // now owns the stream decision.
+      if (snapshot === undefined) return
+      if (snapshot) runtime = snapshot
+    } else {
+      // The refresh above checks a restored failed send itself; otherwise the
+      // window that now reaches the latest message is the first that can.
+      void reconcileFailedSendOutbox({ authoritative: true })
+    }
+    if (shouldAttachRunningStream(runtime) && !isStreamingRef.current) {
+      void connectToStream(true)
+    }
+  }, [connectToStream, fetchMessages, hasUnloadedNewerRef, isStreamingRef, reconcileFailedSendOutbox])
+
+  // Jump to latest. A detached window installs the latest page in place of
+  // itself (the reader asked to be there) and then behaves as attached.
+  // Resolves true once the view shows the latest message.
+  const followLatestIncludingUnloaded = useCallback(async () => {
+    if (!hasUnloadedNewerRef.current) {
+      followLatest()
+      return true
+    }
+    if (loadingLatestRef.current) return false
+    loadingLatestRef.current = true
+    // The latest page supersedes any page still on its way in either
+    // direction: an older page's rows belong above the window it replaces.
+    cancelOlderPageWork({
+      pageRef: newerPageRef,
+      loadingRef: loadingNewer,
+      followupRafRef: newerPageFollowupRafRef,
+      retryRef: newerHistoryRetryRef,
+    })
+    cancelOlderPageWork({
+      pageRef: olderPageRef,
+      loadingRef: loadingOlder,
+      followupRafRef: paginationFollowupRafRef,
+      retryRef: olderHistoryRetryRef,
+    })
+    const generation = fetchGenRef.current
+    try {
+      const response = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, {
+        timeoutMs: CHAT_FETCH_TIMEOUT_MS,
+      })
+      if (!response.ok) return false
+      const latest = chatDetailCacheValue(await response.json())
+      if (chatIdStaleRef.current || fetchGenRef.current !== generation
+          || !latest.restorationWindowComplete) return false
+      if (hasUnloadedNewerRef.current) {
+        const accepted = acceptReturnToLatestDetail(queryClient, chatMessagesQueryKey(chatId), latest)
+        flushSync(() => {
+          if (applyOwnerProjection(accepted)) setLiveQuestionId(accepted.pending_question_id || null)
+          applyMessagesToView(latest.messages, latest.offset)
+          setHasUnloadedNewer(false)
+        })
+        void resumeLatestAfterAttach({
+          running: latest.running,
+          pendingQuestionId: latest.pending_question_id,
+          refreshed: true,
+        })
+      }
+      followLatest()
+      return true
+    } catch {
+      // Keep the control available for retry; never label the old window latest.
+      return false
+    } finally {
+      loadingLatestRef.current = false
+    }
+  }, [
+    followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection,
+    setHasUnloadedNewer, hasUnloadedNewerRef, resumeLatestAfterAttach,
+  ])
+
+  // Anything that starts a turn installs the latest message first, so its rows
+  // and stream land at the real tail. Resolves null once attached, otherwise
+  // the reason nothing should be sent.
+  const installLatestBeforeSend = useCallback(async () => {
+    if (!hasUnloadedNewerRef.current) return null
+    const alreadyLoading = loadingLatestRef.current
+    if (await followLatestIncludingUnloaded()) return null
+    return alreadyLoading ? LATEST_STILL_LOADING_MESSAGE : LATEST_LOAD_FAILED_MESSAGE
+  }, [hasUnloadedNewerRef, followLatestIncludingUnloaded])
 
 
   // `opts.pin` allows the shared submit-time rule to pin the message. Normal
@@ -3552,6 +3946,14 @@ export default function ChatView({
     bridgeHook.markBridged()
   }
 
+  // Sent images keep their composer previews, keyed by message cid, so the
+  // transcript draws them at once instead of an empty tile until the media
+  // token and the uploaded bytes arrive. One handoff per chat and sign-in.
+  const previewAuthority = getAuthSessionCacheKey()
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a fresh handoff per chat and sign-in.
+  const sentAttachmentPreviews = useMemo(() => createSentAttachmentPreviews(), [chatId, previewAuthority])
+  useEffect(() => sentAttachmentPreviews.clear, [sentAttachmentPreviews])
+
   const stagedSendRef = useRef(false)
   const doSend = useCallback(async (text, opts = {}) => {
     if (isProviderSwitchBlocking(chatId)) return false
@@ -3577,6 +3979,15 @@ export default function ChatView({
     if (!hasSendablePayload(text, attachments) && !stagesFiles) return false
     if (stagesFiles && opts.directSteer === true) {
       setSendFailure('This attachment is still on this device. Use Send to queue it for upload.')
+      return false
+    }
+    // A send continues the latest turn. From a window detached from the
+    // latest message, first install that message (as jump-to-latest does) so
+    // the new row lands at the real tail and the ordinary pin rule applies.
+    // A failed or concurrent load sends nothing, keeps the draft and says why.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) {
+      if (opts.composer !== false) setSendFailure(latestFailure)
       return false
     }
 
@@ -3644,7 +4055,7 @@ export default function ChatView({
       clearFiles({ revoke: false })
     }
     function releaseComposerFilesAfterAccepted() {
-      if (usesComposerFiles) releaseFiles(composerFileSnapshot)
+      if (usesComposerFiles) releaseFiles(sentAttachmentPreviews.accept(cid, composerFileSnapshot))
     }
     function clearComposerFailedAttempt() {
       if (fromComposer) clearFailedAttempt()
@@ -3652,7 +4063,10 @@ export default function ChatView({
     function restoreComposerAfterFailedSend() {
       if (!fromComposer) return
       restoreComposerText(text, { preserveFailedAttempt: true })
-      if (usesComposerFiles) restoreFiles(composerFileSnapshot)
+      if (usesComposerFiles) {
+        sentAttachmentPreviews.reject(cid)
+        restoreFiles(composerFileSnapshot)
+      }
     }
     function clearComposerForSend() {
       if (!fromComposer) return
@@ -3704,6 +4118,14 @@ export default function ChatView({
         draftIdentity,
         mintCid: mintSendCid,
       })
+
+    // Lend the uploaded images' previews to the sent message. A deferred batch
+    // still belongs to the draft until the outbox takes its bytes, and later
+    // uploads can rename its files, so it uses the persisted path instead.
+    if (fromComposer && usesComposerFiles && !stagesFiles && !chatIdStaleRef.current
+        && getAuthSessionCacheKey() === previewAuthority) {
+      sentAttachmentPreviews.stage(cid, composerFileSnapshot)
+    }
 
     // ACTIVE-TURN PATH: every send gets one optimistic pending row immediately.
     // Ordinary sends present it in the queue; a direct steer reserves it in the
@@ -3764,6 +4186,7 @@ export default function ChatView({
             if (inputValueRef.current === boxAtSubmit) setComposerInput('')
             forgetFiles(new Set(composerFileSnapshot.map(chip => chip.id)))
           }
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(cid)
           if (result.status === 'locally_settled') void fetchMessages({ force: true, authoritative: true })
           if (!stagesFiles) releaseComposerFilesAfterAccepted()
@@ -3916,6 +4339,7 @@ export default function ChatView({
         // protects the original POST race; it must be cleared once that POST
         // has failed so an authoritative hydrate can reconcile the cid.
         if (keepQueued) {
+          acknowledgeFirstMessageAccepted()
           pendingQueue.clearInFlight(queuedMsg.cid)
           releaseComposerFilesAfterAccepted()
           clearComposerFailedAttempt()
@@ -4019,6 +4443,7 @@ export default function ChatView({
       if (result?.status === 'locally_queued' || result?.status === 'locally_settled') {
         // Readiness can change while a pending settings write settles. That
         // deferred receipt is not permission to keep an optimistic run alive.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(message => !(message.role === 'user' && cidOf(message) === cid && message.optimistic)))
         if (result.status === 'locally_queued') {
           pendingQueue.add({ ...userMsg, optimistic: false, queued: true, localOnly: true }, { inFlight: false })
@@ -4130,6 +4555,7 @@ export default function ChatView({
         // The optimistic transcript row becomes the durable-outbox tray row.
         // Keep its cid so the drain's confirmed server row reconciles rather
         // than rendering a second owner message.
+        acknowledgeFirstMessageAccepted()
         commitMessages(prev => prev.filter(
           message => !(message?.role === 'user' && cidOf(message) === cid && message.optimistic),
         ))
@@ -4197,10 +4623,13 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    sentAttachmentPreviews,
+    previewAuthority,
     forgetFiles,
     inputValueRef,
     acknowledgeFirstMessageAccepted,
     internalNav,
+    installLatestBeforeSend,
   ])
 
   useEffect(() => {
@@ -4527,9 +4956,21 @@ export default function ChatView({
   // from the press; `fold`: it minimises on the press, unless the owner is
   // still in an unanswered entry.
   const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
+    // A turn the answers start lands at the real tail, as a composer send does.
+    // Awaited only from a detached window: an attached Submit folds in the
+    // press's own frame.
+    if (hasUnloadedNewerRef.current) {
+      const latestFailure = await installLatestBeforeSend()
+      if (latestFailure) throw new Error(latestFailure)
+    }
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
-    endEntryHoldForSubmit()
+    // A held tail keeps its hold until the reply this answer starts renders.
+    const tailSubmission = endEntryHoldForSubmit({ folds: fold })
+    const responseKey = tailSubmission ? `owner-answers:${body.cid}` : null
+    if (tailSubmission) {
+      dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
+    }
     dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
     let data
     try {
@@ -4554,6 +4995,7 @@ export default function ChatView({
         error.answersNotRecorded = recorded === false && !chatIdStaleRef.current
       }
       dispatchOwnerPin({ type: 'sent' })
+      if (tailSubmission) dispatchOwnerAnswerFollowHandoff({ type: 'cancelled', submission: tailSubmission })
       throw error
     }
     // Accepted: the record, the new list and the turn it starts land in this
@@ -4563,6 +5005,12 @@ export default function ChatView({
     // requests never read as open on return, whose reads bring the record.
     dispatchOwnerPin({ type: 'sent' })
     applyOwnerProjection(data)
+    // Only a turn this answer started has a reply here to follow; a queued
+    // answer's reply begins in a later turn, so a held tail stays held.
+    if (tailSubmission) {
+      const followsResponse = data.status === 'started' && !chatIdStaleRef.current
+      dispatchOwnerAnswerFollowHandoff({ type: followsResponse ? 'accepted' : 'cancelled', submission: tailSubmission })
+    }
     if (chatIdStaleRef.current) return data
     const rows = startedMessagesFromResponse(data) || []
     if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
@@ -4573,13 +5021,14 @@ export default function ChatView({
       sendingRef.current = true
       setSending(true)
       setServerRunningState(true)
-      attachStartedTurn()
+      attachStartedTurn({ responseKey })
     }
     // Started or queued behind the running turn: followed as a picked answer is.
     if (data.status === 'started' || data.status === 'queued') resumeFollowAfterEntryAnswer()
     onOwnerActivityRef.current?.()
     return data
-  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer, endEntryHoldForSubmit])
+  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer, endEntryHoldForSubmit,
+    hasUnloadedNewerRef, installLatestBeforeSend])
 
   // What the owner typed or attached for a request closed under them (by
   // another tab or participant, or the agent) joins the message box, after
@@ -4648,97 +5097,16 @@ export default function ChatView({
     onAdded: () => fetchMessages({ force: true }),
   })
 
-  // Chat commands (slashCommands.mobiusChatCommand) run here and are never
-  // sent. Nothing typed is lost to a failure: /compact leaves the chat box once
-  // the server starts compacting and /new once the new chat exists, and /btw
-  // moves its question into the side-question card, which offers Try again.
-  function dispatchMobiusChatCommand(composed) {
-    const command = mobiusChatCommand(composed)
-    if (!command) return false
-    const rejection = chatCommandRejection(command, chatInfo?.provider)
-    if (rejection) {
-      // The command is consumed but nothing runs; the typed text stays.
-      setSendFailure(rejection)
-    } else if (command.action === 'compact') {
-      void runCompactCommand(command.argument, composed)
-    } else if (command.action === 'new') {
-      void startNewChatFromCommand(command.argument, composed)
-    } else if (command.action === 'context') {
-      setComposerInput('')
-      setShowContextPanel(true)
-    } else if (command.action === 'btw') {
-      askSideQuestionFromCommand(command.argument)
-    }
-    return true
-  }
-
-  // `/new` keeps this chat untouched: Shell opens a new one in its project,
-  // on its provider and model, and sends any text after the command there.
-  // The command stays in the box until the chat exists, so a second Enter
-  // meanwhile must not start a second chat.
-  const newChatCommandInFlightRef = useRef(false)
-  async function startNewChatFromCommand(firstMessage, submittedInput) {
-    if (!onNewChatCommand) {
-      setSendFailure('Open this chat in Möbius to start a new chat from it.')
-      return
-    }
-    if (newChatCommandInFlightRef.current) return
-    newChatCommandInFlightRef.current = true
-    setSendFailure(null)
-    const sourceChatId = chatId
-    const revision = composerDraftRevision(sourceChatId)
-    const settings = resolvedChatSettings(chatInfo)
-    const started = await onNewChatCommand({
-      projectId: chatInfo?.project?.id ?? null,
-      settings: chatInfo?.provider && settings.model
-        ? {
-          provider: chatInfo.provider,
-          installation: settings.model_installation,
-          agentSettings: {
-            model: settings.model,
-            ...(settings.effort ? { effort: settings.effort } : {}),
-            ...(settings.effort_by_provider
-              ? { effort_by_provider: settings.effort_by_provider }
-              : {}),
-          },
-        }
-        : null,
-      firstMessage,
-    }).finally(() => { newChatCommandInFlightRef.current = false })
-    // Typing since the submit is newer than the command and stays.
-    if (started && composerDraftRevision(sourceChatId) === revision
-        && inputValueRef.current.trim() === submittedInput) {
-      setComposerInput('')
-    }
-  }
+  const { dispatchMobiusChatCommand } = useChatCommands({
+    chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
+    setSendFailure, setComposerInput, inputValueRef,
+    openContextPanel: () => showPanel('context'),
+  })
 
   const branchFromReply = useCallback(
     throughId => onBranchChat(chatId, throughId),
     [onBranchChat, chatId],
   )
-
-  function askSideQuestionFromCommand(question) {
-    if (!question) {
-      setSendFailure('Type a question after /btw.')
-      return
-    }
-    if (provisionalNewChat) {
-      setSendFailure('This chat has nothing to answer from yet. Ask again after its first reply.')
-      return
-    }
-    if (sideQuestions.sideQuestion?.status === 'asking') {
-      setSendFailure('A side question is already being answered. Close it to ask another.')
-      return
-    }
-    // Replacing the card mid-add would race the committed row's confirmation.
-    if (sideQuestions.sideQuestion?.status === 'adding') {
-      setSendFailure('The previous answer is still being added to the chat. One moment.')
-      return
-    }
-    setSendFailure(null)
-    setComposerInput('')
-    void sideQuestions.ask(question)
-  }
 
   // An earlier message sent again from history (`fromHistory`, ChatInputBar
   // contract 8) goes without the composer's attached files: they belong to the
@@ -4861,6 +5229,12 @@ export default function ChatView({
   const helperDelegationId = chatInfo?.helper_delegation_id || null
   const helperParentChatId = chatInfo?.helper_parent_chat_id || null
   const sendResume = useCallback(async (text, attachments, options) => {
+    // Like doSend: the resumed turn's rows and stream belong at the real
+    // tail, so a window detached from the latest message installs it first.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) throw new Error(latestFailure)
+    // The accepted Resume collapses its card; keep the reader's text still.
+    holdForResume()
     const request = { chatId: String(chatId) }
     resumeRequestRef.current = request
     try {
@@ -4870,7 +5244,10 @@ export default function ChatView({
     } finally {
       if (resumeRequestRef.current === request) resumeRequestRef.current = null
     }
-  }, [chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved])
+  }, [
+    chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved,
+    installLatestBeforeSend, holdForResume,
+  ])
   const { resume: handleResume, state: resumeState } = useResume({
     chatId,
     runId: recoveryRunId,
@@ -4999,9 +5376,13 @@ export default function ChatView({
   }, [chatId, setSendFailure])
 
   const updateQueuedContent = useCallback(async (cid, content, chips) => {
-    const { attachments, files } = chatAttachmentPayload(chips)
+    // The message's own files stay unless taken off; only added ones are sent.
+    const added = chips.filter(chip => !chip.saved)
+    const queuedRow = () => pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const removed = removedQueuedFileKeys(cid, queuedRow()?.attachments)
+    const { attachments, files } = chatAttachmentPayload(added)
     const local = await editLocalIntent(cid, {
-      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files,
+      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files, removed,
     })
     if (local.status === 'saved') return 'saved'
     if (local.status === 'unsupported') return 'context_pending'
@@ -5011,25 +5392,33 @@ export default function ChatView({
     // the server already knows about rather than racing its POST.
     const queueWrite = queuedSendRequestsRef.current.get(cid)
     if (getDeliveryReadySnapshot() && queueWrite) await Promise.allSettled([queueWrite])
-    const currentRow = pendingQueue.pendingMessagesRef.current.find(row => cidOf(row) === cid)
+    const currentRow = queuedRow()
     if ((local.status === 'uncertain' || currentRow?.localOnly) && currentRow?.serverTs !== true) return 'confirming'
     if (!getDeliveryReadySnapshot()) return 'waiting'
+    // Its upload renamed files while this save waited: a removal could now name
+    // another one, so the owner sees the new list before anything is removed.
+    if (removed.length && !removedQueuedFileKeys(cid, currentRow?.attachments).length) return 'attachment_error'
     try {
       if (files.length) {
         const uploaded = await uploadStagedFiles(chatId, files)
         if (!uploaded.attachments) return 'attachment_error'
-        const localChips = chips.filter(chip => chip.status === 'deferred')
+        const localChips = added.filter(chip => chip.status === 'deferred')
         markQueuedEditFilesUploaded(new Map(localChips.map((chip, index) => [chip.id, uploaded.attachments[index]])))
         attachments.push(...uploaded.attachments)
         if (!getDeliveryReadySnapshot()) return 'waiting'
       }
       const addAttachments = attachments.map(attachment => attachment.name)
+      const removeAttachments = removed.map(attachmentKeyName)
       const res = await apiFetch(
         `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content, ...(addAttachments.length ? { add_attachments: addAttachments } : {}) }),
+          body: JSON.stringify({
+            content,
+            ...(addAttachments.length ? { add_attachments: addAttachments } : {}),
+            ...(removeAttachments.length ? { remove_attachments: removeAttachments } : {}),
+          }),
           timeoutMs: CHAT_FETCH_TIMEOUT_MS,
         },
       )
@@ -5038,7 +5427,9 @@ export default function ChatView({
         // This edit confirms only its own row, not the pre-cut snapshot of
         // siblings. A concurrent steer must not be undone by that old list.
         const serverMsg = data.pending_messages.find(row => cidOf(row) === cid)
-        if (addAttachments.some(name => !serverMsg?.attachments?.some(file => file.name === name))) {
+        const has = name => !!serverMsg?.attachments?.some(file => file.name === name)
+        if (!addAttachments.every(has)
+            || removeAttachments.some(name => has(name) && !addAttachments.includes(name))) {
           return 'attachment_error'
         }
         if (serverMsg) {
@@ -5054,18 +5445,15 @@ export default function ChatView({
     } catch {
       return 'error'
     }
-  }, [chatId, pendingQueue, markQueuedEditFilesUploaded])
+  }, [chatId, pendingQueue, markQueuedEditFilesUploaded, removedQueuedFileKeys])
 
   const handleUpdatePending = useCallback((cid, content, chips = []) => (
     queuedEditOrder.run(cid, async () => {
       const result = await updateQueuedContent(cid, content, chips)
-      if (result === 'saved' && chips.length) {
-        const remaining = forgetQueuedEditFiles(new Set(chips.map(chip => chip.id)))
-        if (remaining.some(chip => chip.group === cid)) return 'saved_more'
-      }
+      if (result === 'saved' && settleQueuedEditFiles(cid, chips)) return 'saved_more'
       return result
     })
-  ), [queuedEditOrder, updateQueuedContent, forgetQueuedEditFiles])
+  ), [queuedEditOrder, updateQueuedContent, settleQueuedEditFiles])
 
   async function handleStop() {
     // Stop interrupts the running turn and nothing else. The server holds
@@ -5180,6 +5568,7 @@ export default function ChatView({
       // teardown. Keep the stream attached.
       if (!stoppedCleanly) return
       dispatchQuestionFollowHandoff({ type: 'cancelled' })
+      dispatchOwnerAnswerFollowHandoff({ type: 'cancelled' })
       disconnect({ clearStreaming: true })
       promoteStreamToMessages()
       setSending(false)
@@ -5250,6 +5639,12 @@ export default function ChatView({
     sendQueueInFlightRef.current = true
     setSendFailure(null)
     try {
+      // Like doSend: the started rows belong at the real tail.
+      const latestFailure = await installLatestBeforeSend()
+      if (latestFailure) {
+        setSendFailure(latestFailure)
+        return
+      }
       const result = await sendAfterSettingsSaved('', undefined, { continuation: 'queue' })
       // Accepted (started or queued behind other work): the server released
       // every hold, including rows this turn did not start.
@@ -5296,13 +5691,34 @@ export default function ChatView({
   // durable rows stay in pendingQueue until the backend commits the transcript
   // cut; only their tray presentation is hidden in that window. A rejected
   // request releases the reservation and shows the unchanged queue again.
-  async function steerRows(steerRowsList) {
+  async function steerRows(steerRowsList, { pressIntent = null } = {}) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
-    await steerRowsImpl(steerRowsList)
+    // The steered rows leave the tray on the live stream's split event, which
+    // only an attached window receives.
+    const latestFailure = await installLatestBeforeSend()
+    if (latestFailure) {
+      setSendFailure(latestFailure)
+      return
+    }
+    await steerRowsImpl(steerRowsList, pressIntent)
   }
 
-  async function steerRowsImpl(steerRowsList) {
+  // Where the reader was when they pressed Fast-forward decides whether the
+  // steered row goes to the top. Read it before any wait: a live reply keeps
+  // growing under a held view while the queued row's save settles.
+  function readSteerPressIntent(cid) {
+    if (!cid) return null
+    return {
+      cid,
+      intent: readSendIntent({
+        isFirstUserMsg: isFirstVisibleUserMessage(),
+        previousIntent: sendIntentByCidRef.current.get(cid) || null,
+      }),
+    }
+  }
+
+  async function steerRowsImpl(steerRowsList, pressIntent = null) {
     const steerTexts = steerRowsList
       .map(m => (m.content || '').trim())
       .filter(Boolean)
@@ -5326,11 +5742,14 @@ export default function ChatView({
     let previousSendIntent = null
     try {
       previousSendIntent = sendIntentByCidRef.current.get(steerCid) || null
-      // Preserve queue-time intent through tray reflow. The controller replaces
-      // it after real reader movement and retires any older gesture settlement.
+      // Preserve the press-time (else queue-time) intent through the waits and
+      // tray reflow. The controller replaces it after real reader movement and
+      // retires any older gesture settlement.
       explicitSteerIntent = captureSendIntent({
         isFirstUserMsg: isFirstVisibleUserMessage(),
-        previousIntent: previousSendIntent,
+        previousIntent: pressIntent?.cid === steerCid
+          ? pressIntent.intent
+          : previousSendIntent,
       })
       cancelOlderPage()
       rememberSendIntent(steerCid, explicitSteerIntent)
@@ -5354,6 +5773,7 @@ export default function ChatView({
       // provider cut is deferred.
       landSentMessage(steerCid, { intent: explicitSteerIntent })
       pendingQueue.reserveForSteer(consumePendingCids)
+      setTraySteerCid(steerCid)
       const result = await streamSend(content, attachments, {
         forceSteer: true,
         consumePendingCids,
@@ -5421,6 +5841,9 @@ export default function ChatView({
   // the cut until their live handle settles delivery.
   async function handleSteer() {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(
+      cidOf(pendingQueue.getSteerCandidates()[0] || {}),
+    )
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5457,7 +5880,7 @@ export default function ChatView({
         m => typeof m.ts === 'number' && m.serverTs === true,
       )
       if (!allServerConfirmed) return
-      await steerRows(confirmedSnapshot)
+      await steerRows(confirmedSnapshot, { pressIntent })
     } finally {
       handlingSteerRef.current = false
       setSteerBusy(false)
@@ -5474,6 +5897,7 @@ export default function ChatView({
   // a stale mounted client whose local confirmation flag lagged the server.
   async function handleSteerOne(cid) {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(cid)
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5490,7 +5914,7 @@ export default function ChatView({
           row = findRow()
         }
         if (!row || !(typeof row.ts === 'number' && row.serverTs === true)) return
-        await steerRows([row])
+        await steerRows([row], { pressIntent })
       })
     } finally {
       handlingSteerRef.current = false
@@ -5517,8 +5941,8 @@ export default function ChatView({
 
   const handleOpenChanges = useCallback((returnFocus = null) => {
     changesReturnFocusRef.current = returnFocus || document.activeElement
-    setShowChanges(true)
-  }, [])
+    showPanel('changes')
+  }, [showPanel])
 
   useEffect(() => {
     if (embedded || hidden) return undefined
@@ -5783,19 +6207,21 @@ export default function ChatView({
 
   const newChatStatusMessage = !provisionalNewChat
     ? null
-    : newChatSession.submitted
-      ? (newChatSession.failure === 'offline'
-          ? 'Queued — your message will send when Möbius reconnects.'
-          : (newChatSession.failure
-              ? 'Queued — waiting to start this chat.'
-              : 'Queued — starting this chat…'))
-      : (newChatSession.failure === 'offline'
-          ? 'You’re offline — your draft is safe.'
-          : (newChatSession.failure === 'queue'
-              ? 'Couldn’t queue this message — your draft is safe.'
-              : (newChatSession.failure
-                  ? 'Couldn’t start a new chat — your draft is safe.'
-                  : null)))
+    : newChatSession.failure === 'refused'
+      ? `${newChatSession.submitted ? 'Queued — your' : 'Your'} chosen model wasn’t accepted. Pick another, or Retry to use your default.`
+      : newChatSession.submitted
+        ? (newChatSession.failure === 'offline'
+            ? 'Queued — your message will send when Möbius reconnects.'
+            : (newChatSession.failure
+                ? 'Queued — waiting to start this chat.'
+                : 'Queued — starting this chat…'))
+        : (newChatSession.failure === 'offline'
+            ? 'You’re offline — your draft is safe.'
+            : (newChatSession.failure === 'queue'
+                ? 'Couldn’t queue this message — your draft is safe.'
+                : (newChatSession.failure
+                    ? 'Couldn’t start a new chat — your draft is safe.'
+                    : null)))
 
   // Collect the question keys currently live in streamItems so MsgContent
   // can suppress any persisted question block that is already rendered by
@@ -5847,10 +6273,10 @@ export default function ChatView({
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather
   // than running after every commit. A tall viewport or an unusually compact
-  // page can have older history but no scroll range: fill only until
-  // scrolling becomes possible; later pages remain user-driven and bounded.
-  // Observation reports an initial size, so re-subscribing when loading or
-  // the loaded page changes re-checks both.
+  // page can have older history, or a detached window newer history, but no
+  // scroll range: fill only until scrolling becomes possible; later pages
+  // remain user-driven and bounded. Observation reports an initial size, so
+  // re-subscribing when loading or the loaded window changes re-checks both.
   useFootReveal(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError)
   const hasTranscript = !showEmpty && !showLoadError
   useEffect(() => {
@@ -5867,14 +6293,16 @@ export default function ChatView({
       updateJumpToLatest()
       if (!loadingOlder.current && !loading && offset > 0
           && olderHistoryShouldLoad(el)) loadOlderMessages()
+      else if (hasUnloadedNewerRef.current && !loadingNewer.current && !loading
+          && newerHistoryShouldLoad(el)) loadNewerMessages()
     })
     observer.observe(el)
     observer.observe(el.querySelector('.chat__list'))
     observer.observe(spacerRef.current)
     return () => observer.disconnect()
-  }, [chatId, hasTranscript, loading, offset]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [chatId, hasTranscript, loading, offset, hasUnloadedNewer, activationSettled]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // The requested server window contains the matching row through the tail.
+  // The requested server window starts just before the matching row.
   // Resolve the result's alias only after validation made the visible transcript
   // paintable. The saved reading coordinate stays untouched until the owner
   // next scrolls or otherwise chooses a new position.
@@ -5911,6 +6339,18 @@ export default function ChatView({
         highlight = highlightSearchTerms(row, searchReveal.terms)
       }
     }
+    // Words only in a folded note: its reply opens the line, and this runs
+    // again on that render to reveal them, so the reader moves once.
+    if (!highlight.firstRange && foldRevealedRef.current !== searchReveal.id) {
+      const ask = new CustomEvent(REVEAL_FOLDED_EVENT, { bubbles: true, detail: { terms: searchReveal.terms, opened: false } })
+      row.dispatchEvent(ask)
+      if (ask.detail.opened) {
+        highlight.clear()
+        foldRevealedRef.current = searchReveal.id
+        setFoldRevealed(count => count + 1)
+        return
+      }
+    }
     row.classList.add('chat__msg--search-reveal')
     row.focus({ preventScroll: true })
     if (!revealAnchor(canonicalKey, 96, highlight.firstRange)) {
@@ -5941,6 +6381,7 @@ export default function ChatView({
     revealAnchor,
     searchReveal,
     searchRevealConsumed,
+    foldRevealed,
   ])
 
   useLayoutEffect(() => {
@@ -5949,6 +6390,11 @@ export default function ChatView({
   const lastUserIdx = messages.reduce((acc, m, i) => (
     isOwnerUserMessage(m) ? i : acc
   ), -1)
+  // The transcript's tail presentation (live assistant surface, Thinking row,
+  // working footer, tail Resume) belongs to the latest message. A window
+  // detached from it shows settled history only; the composer and runtime
+  // controls still follow `turnActive`.
+  const tailTurnActive = turnActive && !hasUnloadedNewer
   // The captured bridge partial enters the active row before catch-up emits a
   // single item. Source comparison can walk and normalize the complete live
   // block list several times, so memoize it on transcript/stream ownership:
@@ -5956,14 +6402,12 @@ export default function ChatView({
   const {
     activeMirrorMsg,
     activeMirrorMsgIdx,
-    bridgeMsgIdx,
     hasLiveAssistantPayload,
     showActiveAssistantSurface,
-    trailingAssistantPartialIdx,
     useDbActivePayload,
     activeAssistantIsStreaming,
   } = useMemo(() => deriveActiveAssistantSelection({
-    turnActive,
+    turnActive: tailTurnActive,
     messages,
     streamItems,
     streamAssistantMessageId,
@@ -5976,7 +6420,7 @@ export default function ChatView({
     messages,
     streamAssistantMessageId,
     streamItems,
-    turnActive,
+    tailTurnActive,
   ])
 
   // A cold parked chat does not own a live socket. If its restored stream
@@ -6059,7 +6503,7 @@ export default function ChatView({
     activeAssistantMessageId,
     streamAssistantMessageId,
   }), [messages, serverRunning, hasPendingQuestion, activeAssistantMessageId, streamAssistantMessageId])
-  const pendingResumeBlock = tailResumableBlock(recoveryMessages)
+  const pendingResumeBlock = hasUnloadedNewer ? null : tailResumableBlock(recoveryMessages)
   const resourcePause = isResourcePause(pendingResumeBlock)
     ? pendingResumeBlock
     : null
@@ -6207,35 +6651,6 @@ export default function ChatView({
     revealElement: revealPendingQuestion, contentVersion: messages,
   })
   const resumeNudgeShown = hasPendingResume && resumeCardOffscreen
-  const followLatestIncludingUnloaded = useCallback(async () => {
-    if (!hasUnloadedNewer) {
-      followLatest()
-      return
-    }
-    if (loadingLatestRef.current) return
-    loadingLatestRef.current = true
-    const generation = fetchGenRef.current
-    try {
-      const response = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, {
-        timeoutMs: CHAT_FETCH_TIMEOUT_MS,
-      })
-      if (!response.ok) return
-      const latest = chatDetailCacheValue(await response.json())
-      if (chatIdStaleRef.current || fetchGenRef.current !== generation
-          || !latest.restorationWindowComplete) return
-      const accepted = acceptReturnToLatestDetail(queryClient, chatMessagesQueryKey(chatId), latest)
-      flushSync(() => {
-        if (applyOwnerProjection(accepted)) setLiveQuestionId(accepted.pending_question_id || null)
-        applyMessagesToView(latest.messages, latest.offset)
-        setHasUnloadedNewer(false)
-      })
-      followLatest()
-    } catch {
-      // Keep the control available for retry; never label the old window latest.
-    } finally {
-      loadingLatestRef.current = false
-    }
-  }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection])
 
   // The ONE active <li> carries this data-key for both DB and live payloads.
   // ANCHOR_AT resolves `[data-key]`, so source selection must never change it.
@@ -6381,11 +6796,16 @@ export default function ChatView({
   })
   const progressGoal = currentProgressGoal(goalPresentation, { turnActive })
   const ownedHelpers = trayHelpers(backgroundHelpers, progressGoal)
-  // A resource or provider park is the idle chat's own hold; a running turn
-  // has already moved past it.
+  // A resource or model-capacity park is the idle chat's own hold; a running
+  // turn has already moved past it. A provider-limit park is not repeated
+  // here: its card in the transcript is the one place it lives (with the next
+  // retry time and its actions), and the off-screen nudge points back to it.
   const footResourcePause = turnActive
     ? null
-    : resourcePause || (modelCapacityPause || pendingLimitPark ? pendingResumeBlock : null)
+    : resourcePause || (modelCapacityPause ? pendingResumeBlock : null)
+  // While that card holds the chat, the waits it is blocking fold into one
+  // line under it instead of stacking their own bars above the composer.
+  const footFoldWaits = !turnActive && pendingLimitPark
   const buildPhaseRail = buildPhaseRailViewModel(buildPhases)
   // Goal ownership comes from authoritative runtime reconciliation, never
   // message text or a momentary browser transport signal.
@@ -6496,19 +6916,17 @@ export default function ChatView({
     : activeMirrorMsgIdx >= 0
       ? peerTimeline.messages[activeMirrorMsgIdx] || activeMirrorMsg
       : activeMirrorMsg
-  let lastVisibleMessageIndex = -1
-  for (let i = displayedMessages.length - 1; i >= 0; i -= 1) {
-    if (!displayedMessages[i].hidden) {
-      lastVisibleMessageIndex = i
-      break
-    }
-  }
+  // A window detached from the latest message has no last row: its bottom is
+  // not the conversation's tail, so tail-only presentation keys off -1.
+  const lastVisibleMessageIndex = hasUnloadedNewer
+    ? -1
+    : displayedMessages.findLastIndex(message => !message.hidden)
 
   // Answering a card starts the turn the moment it is submitted, before the
   // server acknowledges it; a failed answer ends it and the controls return
   // in the line the answer kept.
   const questionPending = questionFollowHandoff != null
-  const turnStarting = turnActive || questionPending
+  const turnStarting = tailTurnActive || questionPending
   // The settled footer reply's end (see replyFooters). It is state set from a
   // committed render's layout effect, so a discarded render cannot name a
   // reply, and it updates before paint. ChatView is mounted per chat (keyed
@@ -6522,16 +6940,15 @@ export default function ChatView({
   // such an answer waits for its footer's `branchReady`.
   const footerLiveIndex = showActiveAssistantSurface
     ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1
-  const runningRoot = turnActive
+  const runningRoot = tailTurnActive
     ? assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId })
     : null
   // Shown words and the block's site belong to the server. Compact
   // transcript tool rows and tab-arrival time have no placement authority.
-  const ownerRequestsNow = ownerRequests
   const ownerTurnStarting = turnActive || questionPending
   // The requests the block can hold: open, or on their way from Submit.
-  const ownerLiveIds = useMemo(() => [...ownerRequestsNow.map(request => request.id), ...ownerPin.sending],
-    [ownerRequestsNow, ownerPin.sending])
+  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
+    [ownerRequests, ownerPin.sending])
   // The pin counts only while it holds one of them (ownerPinHolds).
   const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
   // While the owner is in the block, it holds whatever it draws since.
@@ -6581,16 +6998,17 @@ export default function ChatView({
   // same-run delivery its next segment starts empty, and that reply's live
   // stretch already shows the work, so the segment's first event extends it
   // in place instead of collapsing a separate row into it.
-  const replyPending = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  const replyPending = tailTurnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
   const runningReplyPending = replyPending
     && runningReplyAtTail(displayedMessages, lastVisibleMessageIndex, runningRoot)
   const thinkingShown = replyPending && !runningReplyPending
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
-    questionPending, thinkingShown,
+    questionPending, thinkingShown, endsBeforeLatest: hasUnloadedNewer,
   }), [peerTimeline.messages, replyGroups, footerLiveIndex,
-    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown])
+    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown,
+    hasUnloadedNewer])
   const footerEnd = footers.current?.end ?? null
   useLayoutEffect(() => {
     if (!turnStarting) {
@@ -6636,6 +7054,12 @@ export default function ChatView({
   const reservedSteerMessage = combineOwnerMessagesForDisplay(
     pendingQueue.steerReservedMessages,
   )
+  // A reader who is not at the tail keeps their place when they steer, so the
+  // message's own row can be out of view, or scroll away while it waits.
+  const [steerNoteEl, steerNoteRef] = useNudgeTargetRef()
+  const steerNoteOffscreen = useOffscreenNudge(
+    scrollRef, reservedSteerMessage != null, steerNoteEl, footRef,
+  )
 
   // A DB refresh may commit the steer before its cut reaches this socket.
   // Keep the identity-owned active row in its transcript slot through that
@@ -6651,7 +7075,8 @@ export default function ChatView({
     const continuingRun = !!runningRoot && replyRoot === runningRoot
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
-    const last = active || group.lastVisibleIndex === lastVisibleMessageIndex
+    const last = active || (lastVisibleMessageIndex >= 0
+      && group.lastVisibleIndex === lastVisibleMessageIndex)
     // The running reply carries the turn's live state until its next segment
     // has content (runningReplyPending).
     const liveTail = runningReplyPending && !active && last
@@ -6733,9 +7158,10 @@ export default function ChatView({
     <OwnerRequestsPanel
       key={OWNER_REQUESTS_ROW_KEY}
       chatId={chatId}
-      requests={ownerRequestsNow}
+      requests={ownerRequests}
       authoritative={ownerProjectionFresh}
       hidden={ownerRequestsHidden}
+      offscreen={hidden}
       placementHidden={ownerPlacement.detached}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={pressOwnerRestart}
@@ -6754,7 +7180,7 @@ export default function ChatView({
     />
   )
   const ownerTracePlaces = questionTracePlaces(
-    displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequestsNow, ownerClosedAwaitingRecord, displayedMessages),
+    displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequests, ownerClosedAwaitingRecord, displayedMessages),
     ownerBlockAt, ownerPresentation, { rootOf: assistantReplyRoot, places: ownerRecordPlaces },
   )
   // An unanswered neighbour of an answered record at its own asking reply
@@ -6766,7 +7192,7 @@ export default function ChatView({
   const traceAfterAnswerIds = new Set()
   if (ownerFoldedForSend && ownerPresentation.sending.length && ownerBlockAt != null) {
     const blockRoot = assistantReplyRoot(displayedMessages[ownerBlockAt])
-    for (const request of ownerRequestsNow) {
+    for (const request of ownerRequests) {
       if (request.asking_run_id === blockRoot && !ownerPresentation.sending.includes(request.id)) traceAfterAnswerIds.add(request.id)
     }
   }
@@ -6786,7 +7212,7 @@ export default function ChatView({
   ]).filter(([, asked]) => asked.length).map(([at, asked]) => {
     const root = assistantReplyRoot(displayedMessages[at])
     const rowKey = `${kind}:${root || messageKey(displayedMessages[at], offset + at)}`
-    return [at, <AsideTrace key={rowKey} rowKey={rowKey} asked={asked} />]
+    return [at, <AsideTrace key={rowKey} chatId={chatId} rowKey={rowKey} asked={asked} />]
   }))
   const ownerTraceRows = ownerTraceRowsOf('owner-trace', after => !after)
   const ownerTraceAfterRows = ownerTraceRowsOf('owner-trace-after', after => after)
@@ -6800,12 +7226,16 @@ export default function ChatView({
   // draws, as the panel reports. Its report only adds: the open list decides
   // the first render, so the opening scroll restore sees the final layout.
   const ownerBlockShows = (!hasUnloadedNewer || ownerPinned) && (ownerBlockDraws
-    || (ownerPresentation.showOpenEntries && ownerRequestsNow.length > 0))
+    || (ownerPresentation.showOpenEntries && ownerRequests.length > 0))
   // The nudge points at the block only where it draws open entries.
   const ownerRequestNudgeShown = ownerRequestsNeedOwner
     && !turnActive && ownerRequestOffscreen
     && ownerBlockShows && ownerPresentation.showOpenEntries
-  const jumpToLatestVisible = hasUnloadedNewer || jumpToLatestShown({
+  const finalQuestionSubmitVisible = useVisibleQuestionSubmit(
+    scrollRef, footRef, isTouchPrimary() && (ownerRequests.length > 0 || hasPendingQuestion),
+    ownerRequests.length > 0 && ownerPresentation.showOpenEntries ? ownerRequestEl : pendingQuestionEl,
+  )
+  const jumpToLatestVisible = hasUnloadedNewer || (!finalQuestionSubmitVisible && jumpToLatestShown({
     // A send-owned PIN_USER_MSG is the expected latest-turn location, not a
     // reader escape. Its keyboard-close reachability floor can temporarily
     // extend the physical tail before the viewport grows, so suppress the
@@ -6813,8 +7243,9 @@ export default function ChatView({
     // scrolls into an ordinary anchor.
     awayFromTail: awayFromLatest && !following && !pinning,
     questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
+    blockNudgeShown,
     resumeNudgeShown,
-  })
+  }))
   const offscreenControlsVisible = questionNudgeShown
     || ownerRequestNudgeShown
     || blockNudgeShown
@@ -6872,62 +7303,18 @@ export default function ChatView({
       >
         {buildPhaseStatus}
       </div>
-      {!embedded && showInspector && (
-        <LazySurface key={chatId} label="agent-context-inspector" onDismiss={() => setShowInspector(false)}>
-          <AgentContextInspector
-            chatId={chatId}
-            onClose={() => setShowInspector(false)}
-          />
-        </LazySurface>
-      )}
-      {showContextPanel && (
-        <LazySurface key={chatId} label="context-panel" onDismiss={() => setShowContextPanel(false)}>
-          <ContextPanel
-            chatId={chatId}
-            started={!provisionalNewChat}
-            provider={chatInfo?.provider}
-            providerSessionId={chatInfo?.session_id}
-            model={selectedChatModel(chatInfo)}
-            liveContext={liveContext}
-            onClose={() => setShowContextPanel(false)}
-            onCompact={() => {
-              setShowContextPanel(false)
-              void runCompactCommand('', null)
-            }}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showSummary && (
-        <LazySurface key={chatId} label="chat-summary-viewer" onDismiss={() => setShowSummary(false)}>
-          <ChatSummaryViewer
-            chatId={chatId}
-            onClose={() => setShowSummary(false)}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showChanges && (
-        <LazySurface key={chatId} label="chat-diff-viewer" onDismiss={() => setShowChanges(false)}>
-          <ChatDiffViewer
-            chatId={chatId}
-            initialEntries={chatDiffEntries}
-            onClose={() => setShowChanges(false)}
-            returnFocusRef={changesReturnFocusRef}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showNetwork && (
-        <LazySurface key={chatId} label="chat-network-inspector" onDismiss={() => setShowNetwork(false)}>
-          <ChatNetworkInspector chatId={chatId} onClose={() => setShowNetwork(false)} />
-        </LazySurface>
-      )}
-      {canReadUsage && showUsage && (
-        <LazySurface key={chatId} label="chat-usage-inspector" onDismiss={() => setShowUsage(false)}>
-          <ChatUsageInspector
-            chatId={chatId}
-            onClose={() => setShowUsage(false)}
-          />
-        </LazySurface>
-      )}
+      <ChatPanels
+        panels={panels}
+        chatId={chatId}
+        chatInfo={chatInfo}
+        embedded={embedded}
+        canReadUsage={canReadUsage}
+        started={!neverStarted}
+        liveContext={liveContext}
+        onCompact={() => { void runCompactCommand('', null) }}
+        diffEntries={chatDiffEntries}
+        changesReturnFocusRef={changesReturnFocusRef}
+      />
       {showEmpty && (
         <div className="chat__empty-wrap">
           {embedded && !embedGreeting ? (
@@ -6962,8 +7349,7 @@ export default function ChatView({
             )
           ) : (
             <div className="chat__empty">
-              <img className="chat__empty-glyph" src="/moebius.png" alt="" width="76" height="76" />
-              <p className="chat__empty-title">What's on your mind?</p>
+              <ChatLandingGreeting onSuggestion={restoreComposerText} draft={input} />
               {newChatStatusMessage && (
                 <>
                   <p className="chat__empty-sub" role="status">
@@ -7017,6 +7403,7 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
+        <SpokenReplyContext.Provider value={embedded ? null : revealPendingQuestion}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
@@ -7037,6 +7424,10 @@ export default function ChatView({
               // A hidden request continuation keeps its answered block where it
               // was answered, from the commit that accepted it. A closure
               // without answers leaves only its trace (ownerTraceRows).
+              if (isMessageApproval(projectedMsg)) return [...peerRows, (
+                <MessageApprovalRecord key={`owner-approval-${msg.cid || msg.id || msg.ts || i}`} chatId={chatId}
+                  rowKey={messageKey(msg, offset + i)} answers={projectedMsg.owner_answers} />
+              )]
               return isAnswerRecord(projectedMsg) && projectedMsg.owner_answers?.length ? [...peerRows, (
                 <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
                   <AnsweredBlock answers={projectedMsg.owner_answers}
@@ -7152,6 +7543,10 @@ export default function ChatView({
                   chatId={chatId}
                   messageKey={dataKey}
                 />
+                <SteerSendingNote
+                  noteRef={steerNoteRef}
+                  concealed={visibleMessageMetaKey === dataKey}
+                />
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
                   copyText={copyText}
@@ -7163,6 +7558,7 @@ export default function ChatView({
           ownerBlockAt == null && ownerBlock,
           ]}
         </ul>
+        </SpokenReplyContext.Provider>
         </PeerTimelineContext.Provider>
         </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
@@ -7193,6 +7589,21 @@ export default function ChatView({
                 <div className="chat__offscreen-nudges">
                   {/* Touches use the keyboard-safe path; mouse and keyboard retain
                       the native click path. */}
+                  {/* When newer messages are not loaded, the jump still has
+                      a distinct destination. Keep it above the local cue. */}
+                  {jumpToLatestVisible && (
+                    <button
+                      type="button"
+                      className="chat__jump-latest"
+                      aria-label="Jump to the latest message"
+                      title="Jump to latest"
+                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
+                        activateOnTouchEnd: true,
+                      })}
+                    >
+                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
+                    </button>
+                  )}
                   {questionNudgeShown && (
                     <button
                       type="button"
@@ -7255,19 +7666,6 @@ export default function ChatView({
                             : 'Turn paused — tap to resume'}
                     </button>
                   )}
-                  {jumpToLatestVisible && (
-                    <button
-                      type="button"
-                      className="chat__jump-latest"
-                      aria-label="Jump to the latest message"
-                      title="Jump to latest"
-                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
-                        activateOnTouchEnd: true,
-                      })}
-                    >
-                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
-                    </button>
-                  )}
                 </div>
               )}
             </div>
@@ -7292,6 +7690,7 @@ export default function ChatView({
             helpers={ownedHelpers.rows}
             unlistedHelpers={ownedHelpers.unlistedHelpers}
             resourcePause={footResourcePause}
+            foldWaits={footFoldWaits}
             handoff={turnActive ? null : serverHandoff}
             chatId={chatId}
             onCancel={handleCancelWait}
@@ -7306,6 +7705,13 @@ export default function ChatView({
           error={connectionError}
           onRetry={retry}
         />
+        {reservedSteerMessage && steerNoteOffscreen && (
+          <SteerSendingRow
+            key={cidOf(reservedSteerMessage)}
+            message={reservedSteerMessage}
+            fromQueue={cidOf(reservedSteerMessage) === traySteerCid}
+          />
+        )}
         <QueuedMessages
             items={pendingQueue.visiblePendingMessages}
             onCancel={cid => {
@@ -7336,18 +7742,26 @@ export default function ChatView({
           onStartOver={() => runCompactCommand('', null)}
           onStop={stopCompactCommand}
         />
-        <SideQuestionCard
-          sideQuestion={sideQuestions.sideQuestion}
-          onAdd={sideQuestions.add}
-          onClose={sideQuestions.close}
-          onRetry={sideQuestions.retry}
-        />
-        <SharedFolderUploadPrompt
-          pending={uploadGate.pending}
-          onUploadAnyway={uploadGate.uploadAnyway}
-          onCancel={uploadGate.cancel}
-          onShared={uploadGate.folderShared}
-        />
+        {sideQuestions.sideQuestion && (
+          <LazySurface label="side-question-card" onDismiss={sideQuestions.close}>
+            <SideQuestionCard
+              sideQuestion={sideQuestions.sideQuestion}
+              onAdd={sideQuestions.add}
+              onClose={sideQuestions.close}
+              onRetry={sideQuestions.retry}
+            />
+          </LazySurface>
+        )}
+        {uploadGate.pending && (
+          <LazySurface label="shared-folder-upload-prompt" onDismiss={uploadGate.cancel}>
+            <SharedFolderUploadPrompt
+              pending={uploadGate.pending}
+              onUploadAnyway={uploadGate.uploadAnyway}
+              onCancel={uploadGate.cancel}
+              onShared={uploadGate.folderShared}
+            />
+          </LazySurface>
+        )}
         {readOnly && (
           <section className="chat__waits" aria-label="Read-only chat">
             <div className="chat__wait-card chat__archived-card">
@@ -7400,6 +7814,7 @@ export default function ChatView({
           onSaveQueued={handleUpdatePending}
           queuedEditFiles={queuedEditFiles}
           onRemoveQueuedEditFile={removeQueuedEditFile}
+          onDiscardQueuedEditFiles={discardQueuedEditFiles}
           draftAside={composerDraftAside}
           queuedComposerRef={queuedComposerRef}
           onQueuedInComposerChange={setQueuedInComposer}
@@ -7411,18 +7826,18 @@ export default function ChatView({
               // does); it reads usage when it is shown again.
               usageEnabled={!embedded && (!hidden || keepTranscriptPainted)}
               chatId={chatId}
-              provider={chatInfo?.provider}
-              providerSessionId={chatInfo?.session_id}
-              model={selectedChatModel(chatInfo)}
+              provider={agentInfo?.provider}
+              providerSessionId={agentInfo?.session_id}
+              model={selectedChatModel(agentInfo)}
               liveContext={liveContext}
-              started={!provisionalNewChat}
+              started={!neverStarted}
             >
               {({ icon, ariaLabel, providerUsage }) => (
               <ComposerPopover
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? agentInfo : null}
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
@@ -7449,15 +7864,16 @@ export default function ChatView({
                   embedded ? undefined : handleAutoResumeSettingsChange
                 }
                 onChangeChatInfo={mergeChatInfo}
+                onNewChatChoice={provisionalNewChat ? onNewChatChoice : null}
                 onOpenProviderSettings={onOpenProviderSettings}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
                 modelSelectionRequest={modelSelectionRequest}
-                onOpenInspector={embedded ? undefined : () => setShowInspector(true)}
-                onOpenSummary={embedded ? undefined : () => setShowSummary(true)}
-                onOpenUsage={canReadUsage ? () => setShowUsage(true) : undefined}
-                onOpenNetwork={() => setShowNetwork(true)}
+                onOpenInspector={embedded ? undefined : () => showPanel('inspector')}
+                onOpenSummary={embedded ? undefined : () => showPanel('summary')}
+                onOpenUsage={canReadUsage ? () => showPanel('usage') : undefined}
+                onOpenNetwork={() => showPanel('network')}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}
                 artifactsAppId={artifactsAppId}
@@ -7479,6 +7895,8 @@ export default function ChatView({
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
-      onInternalNav={internalNav}>{pane}</HelperPanelHost>
+      onInternalNav={internalNav}>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+    </HelperPanelHost>
   </PaneHostProvider>
 }

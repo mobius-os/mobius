@@ -94,9 +94,20 @@ test('an attached file comes out of the text share, not on top of it', async ({ 
 
   // Same pill height with and without the attachment — that is the reserve.
   expect(Math.abs(after.pill - before.pill)).toBeLessThanOrEqual(1)
-  // And it still leaves the conversation the larger half. Before the cap, this
-  // composer was a 280px text area plus a ~124px tray inside a ~430px pane.
-  expect(after.pill / after.chat).toBeLessThan(0.6)
+  // The taller phone limit still leaves 140px of conversation, and the same
+  // total budget applies whether the draft has an attachment or not.
+  expect(after.chat - after.pill).toBeGreaterThanOrEqual(139)
+  expect(after.pill).toBeGreaterThan(after.chat / 2)
+  expect(after.pill).toBeLessThanOrEqual(after.chat * 2 / 3 + 1)
+})
+
+test('a 412px keyboard-open chat grows the phone draft to 272px, not the old 206px', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 480 })
+  const { painted, composer } = await openNewChat(page, 'growth-cap-taller')
+  await painted.locator('.chat').evaluate(chat => chat.style.setProperty('--composer-room', '412px'))
+  await composer.fill(LONG_DRAFT.repeat(3))
+  const geometry = await settledGeometry(page)
+  expect(geometry.pill).toBeCloseTo(272, 0)
 })
 
 // The tray used to stay 96px tall regardless of the room. Once half the room

@@ -8,7 +8,13 @@
    membership, renews it while they keep coming back, and voids every copy
    at once when they leave or the owner removes them
    (`routes/project_member_access.py`). Each tab also keeps a copy of the
-   pass it works with, so that it reopens as the same member (`settlePass`). */
+   pass it works with, so that it reopens as the same member (`settlePass`).
+   What the tab had open in the project (`projectOpenTabs.js`) belongs to
+   that membership: it goes when the tab's pass goes, or is replaced by one
+   of another membership (another invitation or handoff), and stays through
+   a reload or a renewal. */
+
+import { forgetProjectOpenTabs, projectOpenTabsKey } from './projectOpenTabs.js'
 
 const PREFIX = 'mobius:project-session:'
 
@@ -55,7 +61,14 @@ function tabPass(projectId) {
 }
 
 function keepTabPass(projectId, token) {
+  const previous = tabPass(projectId)
+  if (previous !== token && !sameMembership(previous, token)) forgetTabPlace(projectId)
   try { tabStorage()?.setItem(PREFIX + projectId, token) } catch { /* the tab goes on with the pass in memory */ }
+}
+
+// What the tab had open in the project, kept for its membership.
+function forgetTabPlace(projectId) {
+  forgetProjectOpenTabs(projectOpenTabsKey(projectId, { member: true }))
 }
 
 // The membership a pass belongs to and when it runs out, read (not verified)
@@ -73,6 +86,13 @@ function passClaims(token) {
   } catch {
     return null
   }
+}
+
+// Whether two passes are of one membership, as far as their claims tell.
+function sameMembership(one, other) {
+  const a = one && passClaims(one)
+  const b = other && passClaims(other)
+  return !!(a && b && a.member === b.member)
 }
 
 // The one rule for the pass a tab goes on with, when it opens and after
@@ -130,7 +150,10 @@ export function adoptRenewedToken(projectId, token, fresh) {
 export function forgetGuestSession(projectId, token) {
   if (!token) return
   try {
-    if (tabStorage()?.getItem(PREFIX + projectId) === token) tabStorage().removeItem(PREFIX + projectId)
+    if (tabStorage()?.getItem(PREFIX + projectId) === token) {
+      tabStorage().removeItem(PREFIX + projectId)
+      forgetTabPlace(projectId)
+    }
   } catch { /* nothing kept for the tab */ }
   if (guestSession(projectId)?.token !== token) return
   try { storage()?.removeItem(PREFIX + projectId) } catch { /* nothing kept */ }

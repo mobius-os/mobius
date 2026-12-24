@@ -5,7 +5,9 @@
   /* The shell draws edge-to-edge, so the last rows must scroll clear of the
      device's navigation bar / home indicator. --shell-bottom-inset is 0 while
      the shell is fitted above a keyboard, which already covers the bar. */
-  padding: 28px 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
+  /* Named because a sub-page's sticky bar cancels it (SettingsPage.css). */
+  --settings-top: 28px;
+  padding: var(--settings-top) 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   scrollbar-gutter: stable;
 }
 
@@ -21,7 +23,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 26px;
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--border);
 }
 
 .settings__header .settings__title {
@@ -29,9 +33,10 @@
   margin: 0;
 }
 .settings__title {
-  font-size: 25px;
+  font-size: 28px;
   font-weight: 600;
-  letter-spacing: 0;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
   margin-bottom: 18px;
 }
 
@@ -58,19 +63,28 @@
 }
 
 .settings__appearance-toggle {
+  position: relative;
   flex-shrink: 0;
   box-sizing: border-box;
   display: inline-grid;
   grid-template-columns: repeat(2, 34px);
   align-items: center;
-  height: 44px;
+  height: 36px;
   padding: var(--m-seg-pad, 3px);
   border: 1px solid var(--m-seg-line, var(--border));
-  border-radius: var(--m-radius-seg, 8px);
-  background: var(--m-seg-fill, var(--bg));
+  border-radius: var(--m-radius-seg, 10px);
+  background: var(--m-seg-fill, var(--surface));
   color: var(--muted);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* 44px touch target around the 36px visual toggle, measured from inside its
+   1px border: 34px plus 5px on each side. */
+.settings__appearance-toggle::before {
+  content: '';
+  position: absolute;
+  inset: -5px;
 }
 
 .settings__appearance-toggle:focus-visible {
@@ -82,10 +96,9 @@
   display: grid;
   place-items: center;
   width: 34px;
-  height: 36px;
-  border-radius: var(--m-radius-seg-thumb, 5px);
+  height: 28px;
+  border-radius: var(--m-radius-seg-thumb, 7px);
   color: var(--muted);
-  opacity: 0.68;
 }
 
 .settings__appearance-option svg {
@@ -108,10 +121,16 @@
   outline: none;
 }
 
+/* The section a link led to: a soft fill that fades out, never an outline,
+   which would read as a stray focus ring. */
 .settings-setup-target {
-  outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
-  outline-offset: 4px;
-  transition: outline-color 0.18s ease, outline-offset 0.18s ease;
+  --target-fill: var(--sel-fill, var(--surface-2));
+  border-radius: 8px;
+  animation: settings-target-fade 1.8s ease-out both;
+}
+@keyframes settings-target-fade {
+  0%, 45% { background: var(--target-fill); box-shadow: 0 0 0 8px var(--target-fill); }
+  100% { background: transparent; box-shadow: 0 0 0 8px transparent; }
 }
 
 .settings__btn--nowrap { white-space: nowrap; }
@@ -145,7 +164,9 @@
 .settings-bg-row:last-child { border-bottom-left-radius: 11px; border-bottom-right-radius: 11px; }
 
 /* The drag handle sits on the right, so the provider icon starts where the
-   Accounts and Keys icons do; the body and the handle share one grid row. */
+   Accounts and Keys icons do; the body and the handle share one grid row. A
+   disconnected provider has no handle, so its row keeps the single column and
+   its call to action ends where the other rows' do. */
 .settings-bg-row--reordering {
   grid-template-columns: minmax(0, 1fr) 40px;
   will-change: transform;
@@ -160,7 +181,7 @@
 
 .settings-bg-row--dragging {
   border-radius: 11px;
-  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 10px 24px rgb(0 0 0 / 22%);
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 35%, var(--border))), 0 6px 16px color-mix(in srgb, var(--bg) 45%, transparent);
 }
 
 .settings-bg-row--drop-target {
@@ -269,8 +290,10 @@
 }
 .settings-provider-summary__copy > span { grid-column: 2 / 4; grid-row: 1; min-width: 0; align-self: end; }
 .settings-provider-summary__copy > small { grid-column: 2; grid-row: 2; min-width: 0; align-self: baseline; }
-/* The connect prompt of a provider that is not signed in. */
-.settings-provider-summary > .settings-badge { grid-column: 3; grid-row: 1 / span 2; }
+/* The call to action of a provider that is not signed in: centred beside both
+   text lines, which stay in their own column so a long name never runs under it. */
+.settings-provider-summary > .settings-item__cta { grid-column: 3; grid-row: 1 / span 2; }
+.settings-bg-row--disconnected .settings-provider-summary__copy > span { grid-column: 2; }
 
 .settings-provider-summary__copy small {
   display: block;
@@ -366,7 +389,8 @@
    overflow. Tested against the 280px pane floor. */
 @container settings (max-width: 400px) {
   .settings {
-    padding: 18px 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
+    --settings-top: 18px;
+    padding: var(--settings-top) 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   }
 
   .settings__title {
@@ -386,3 +410,29 @@
 /* A provider page's sign-in notice: the badge, then when the sign-in may end. */
 .settings-signin-notice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .settings-signin-notice__when { color: var(--muted); font-size: 13px; }
+
+/* Loading placeholders: the loaded rows' own boxes, softly pulsing, so text
+   appears in place and nothing below moves when it arrives. */
+.settings-skeleton {
+  background: color-mix(in srgb, var(--text) 9%, var(--surface));
+  animation: settings-skeleton-pulse 1.6s ease-in-out infinite;
+}
+/* A bar inside the real text element it stands in for, so the line keeps
+   that text's own height and the row does not change when the words arrive. */
+.settings-skeleton__text {
+  display: inline-block;
+  height: 10px;
+  vertical-align: middle;
+  border-radius: 5px;
+}
+.settings-bg-row--skeleton { cursor: default; }
+/* Announced, not shown: the placeholder rows themselves are hidden from assistive tech. */
+.settings-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.settings-meter--pending .settings-meter__track { animation: settings-skeleton-pulse 1.6s ease-in-out infinite; }
+@keyframes settings-skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-skeleton, .settings-meter--pending .settings-meter__track { animation: none; opacity: 0.7; }
+}

@@ -251,3 +251,33 @@ test('blocked browser storage leaves the tab working with nothing kept', () => {
   assert.equal(adoptRenewedToken('project-9', 'pass', 'fresh'), 'fresh')
   forgetGuestSession('project-9', 'pass')
 })
+
+test('what a tab had open stays through a reload or a renewal, and goes with its pass or a change of membership', () => {
+  useStorage(memoryStorage())
+  const tab = useTabStorage(memoryStorage())
+  const PLACE = 'mobius:project-open:member:project-9'
+  const OTHER_PROJECT = 'mobius:project-open:member:project-10'
+  const place = JSON.stringify({ tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null })
+  const first = signedPass('member-1', 1000)
+  enterGuestSession('project-9', { token: first })
+  tab.setItem(PLACE, place)
+  tab.setItem(OTHER_PROJECT, place)
+  // A reload, a renewal, and the same membership handed over again keep it.
+  assert.equal(openGuestSession('project-9'), first)
+  const renewed = signedPass('member-1', 2000)
+  assert.equal(adoptRenewedToken('project-9', first, renewed), renewed)
+  enterGuestSession('project-9', { token: renewed })
+  assert.equal(tab.getItem(PLACE), place)
+  // Another membership's pass (another invitation or handoff): what the
+  // earlier one had open is not its own.
+  const other = signedPass('member-2', 3000)
+  enterGuestSession('project-9', { token: other })
+  assert.equal(tab.getItem(PLACE), null)
+  // The tab's pass going (Leave, or the session ending) takes it too.
+  tab.setItem(PLACE, place)
+  forgetGuestSession('project-9', renewed)
+  assert.equal(tab.getItem(PLACE), place, 'an older pass going is not this tab’s')
+  forgetGuestSession('project-9', other)
+  assert.equal(tab.getItem(PLACE), null)
+  assert.equal(tab.getItem(OTHER_PROJECT), place, 'another project’s place stays')
+})

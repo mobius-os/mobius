@@ -34,6 +34,7 @@ per-probe readiness path.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -119,6 +120,69 @@ def _system_disk_is_data_disk(
           and abs(root_free - data_free) <= _SAME_DISK_FREE_SLACK)
 
 
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
+# Filesystems whose reported size is the volume's own fixed size, so a change
+# in it means the volume was resized. Pooled filesystems such as ZFS report a
+# size that moves as other datasets in the pool write, and an unknown type
+# proves nothing, so neither marks its size as fixed.
+_FIXED_SIZE_FILESYSTEMS = frozenset({"ext2", "ext3", "ext4", "xfs"})
+
+
+def _mount_id(path: str | Path) -> int | None:
+  """The kernel's id for the mount that serves ``path``, from its open fd.
+
+  This is the mount a lookup of ``path`` actually reaches, so a mount stacked
+  over a parent directory that hides an earlier child mount is the answer,
+  whatever mount-point strings mountinfo still lists.
+  """
+  try:
+    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    info = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+  except (OSError, ValueError):
+    return None
+  finally:
+    os.close(fd)
+  for line in info.splitlines():
+    key, _, value = line.partition(":")
+    if key == "mnt_id":
+      try:
+        return int(value.strip())
+      except ValueError:
+        return None
+  return None
+
+
+def _filesystem_type(path: str | Path) -> str | None:
+  """The type of the filesystem that serves ``path``, or None if unknown.
+
+  Matched by mount id, not by the longest mount-point string: mountinfo keeps
+  listing a child mount after another mount covers its parent directory.
+  """
+  mount_id = _mount_id(path)
+  if mount_id is None:
+    return None
+  try:
+    lines = _MOUNTINFO.read_text(encoding="utf-8").splitlines()
+  except (OSError, ValueError):
+    return None
+  for line in lines:
+    fields = line.split()
+    if not fields or fields[0] != str(mount_id) or "-" not in fields:
+      continue
+    sep = fields.index("-")
+    return fields[sep + 1] if sep + 1 < len(fields) else None
+  return None
+
+
+def _size_is_fixed(path: str | Path) -> bool:
+  """Whether the reported size of ``path``'s volume changes only on a resize."""
+  return _filesystem_type(path) in _FIXED_SIZE_FILESYSTEMS
+
+
 def _db_paths() -> list[Path]:
   """The SQLite database file and its WAL/SHM sidecars, if SQLite."""
   from app.config import get_settings
@@ -133,13 +197,31 @@ def _db_paths() -> list[Path]:
 def _files_size(paths: list[Path]) -> dict[str, Any]:
   total = 0
   present = 0
+  truncated = False
   for p in paths:
     try:
       total += p.stat().st_blocks * 512
       present += 1
-    except OSError:
+    except FileNotFoundError:
       continue
-  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": False}
+    except OSError:
+      truncated = True
+  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": truncated}
+
+
+def _domain_root(path: Path) -> bool | None:
+  """Whether a domain root is present, distinguishing absent from unreadable.
+
+  A symlink counts as absent because it is never followed. Any other entry,
+  including a regular file where a directory is expected, is present and must
+  be measured rather than ranked as a complete zero.
+  """
+  try:
+    return not stat.S_ISLNK(path.lstat().st_mode)
+  except FileNotFoundError:
+    return False
+  except OSError:
+    return None
 
 
 def _dir_size(
@@ -155,8 +237,15 @@ def _dir_size(
   budget or entry cap — reporting ``truncated: True`` rather than silently
   undercounting.
   """
-  if not root.exists() or root.is_symlink():
-    return {"exists": False, "bytes": 0, "entries": 0, "truncated": False}
+  exists = _domain_root(root)
+  if not exists:
+    return {"exists": False, "bytes": 0, "entries": 0, "truncated": exists is None}
+  try:
+    root_stat = root.lstat()
+  except OSError:
+    return {"exists": True, "bytes": 0, "entries": 0, "truncated": True}
+  if not stat.S_ISDIR(root_stat.st_mode):
+    return {"exists": True, "bytes": root_stat.st_blocks * 512, "entries": 1, "truncated": False}
   total = 0
   entries = 0
   truncated = False
@@ -182,33 +271,48 @@ def _dir_size(
             elif entry.is_file(follow_symlinks=False):
               total += entry.stat(follow_symlinks=False).st_blocks * 512
           except OSError:
-            continue
+            truncated = True
     except OSError:
-      continue
+      truncated = True
   return {"exists": True, "bytes": total, "entries": entries, "truncated": truncated}
 
 
 def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   """Return exact allocated totals from one bounded, non-following du pass."""
+  # An absent optional root must not make the entire pass fail. A present
+  # non-directory (say a regular file) is still a du operand: du measures it
+  # without following, exactly as it would a directory.
+  # Never run du with no operands: that would measure the working directory.
+  result = {}
+  roots = []
+  for name, path in paths.items():
+    exists = _domain_root(path)
+    if exists:
+      roots.append(str(path))
+    else:
+      result[name] = {"exists": False, "bytes": 0, "entries": None, "truncated": exists is None}
+  if not roots:
+    return result
+  skipped = list(result)
   # -l makes each domain independent of operand order when Git has hard-links
   # across roots. Summed domain totals may therefore exceed physical volume
   # use; each individual figure is the domain's reclaim footprint.
   argv = [
-    "du", "-sxl", "-B1", "--", *(str(path) for path in paths.values()),
+    "du", "-sxl", "-B1", "--", *roots,
   ]
   process = subprocess.Popen(
     argv,
     stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
     text=True,
   )
   timed_out = False
   try:
-    stdout, _ = process.communicate(timeout=_DU_TIME_BUDGET_S)
+    stdout, errors = process.communicate(timeout=_DU_TIME_BUDGET_S)
   except subprocess.TimeoutExpired:
     timed_out = True
     process.kill()
-    stdout, _ = process.communicate()
+    stdout, errors = process.communicate()
 
   by_path: dict[str, int] = {}
   for line in stdout.splitlines():
@@ -219,16 +323,30 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       by_path[raw_path] = int(raw_size)
     except ValueError:
       continue
-  return {
-    name: {
-      "exists": path.exists() and not path.is_symlink(),
+  # du can emit a subtotal even for a directory it could not finish.
+  # Without per-root diagnostics no subtotal from a failed pass is certain.
+  # A timeout does not prove our kill ended du: it may already have exited
+  # on an error. Only a signal death leaves the printed subtotals complete,
+  # and only if du reported no error before it.
+  failed = process.returncode > 0 or bool(errors)
+  for name, path in paths.items():
+    if name in result:
+      continue
+    missing = str(path) not in by_path
+    result[name] = {
+      "exists": True,
       "bytes": by_path.get(str(path), 0),
       "entries": None,
-      "truncated": str(path) not in by_path and path.exists(),
-      **({"timed_out": True} if timed_out and str(path) not in by_path else {}),
+      "truncated": failed or missing,
+      **({"timed_out": True} if timed_out and missing else {}),
     }
-    for name, path in paths.items()
-  }
+  # A root that appeared or became unreadable while du ran was never
+  # measured, so its zero is not a complete total.
+  for name in skipped:
+    exists = _domain_root(paths[name])
+    if exists is not False:
+      result[name] = {**result[name], "exists": bool(exists), "truncated": True}
+  return result
 
 
 def data_domains(
@@ -339,6 +457,7 @@ def capacity_snapshot(
     "mounts": mounts,
     "data_free_bytes": data_free if isinstance(data_free, int) else None,
     "data_total_bytes": mounts["data"].get("total_bytes"),
+    "data_size_fixed": _size_is_fixed(data_dir),
     "alert_tier": tier,
     "alert_ladder": data_alert_ladder(data_total),
     "system_alert_tier": system_tier,

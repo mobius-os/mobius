@@ -522,7 +522,8 @@ async function handleStorageRpc(message) {
 				send({
 					type: "moebius:storage-change",
 					subscriptionId,
-					value
+					value,
+					origin: "read"
 				});
 			}).catch(() => {});
 			return ok(true);

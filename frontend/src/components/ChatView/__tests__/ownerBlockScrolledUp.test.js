@@ -141,3 +141,106 @@ test('A chat opened while a turn runs draws the line of a request folded aside w
     await context.close()
   }
 })
+
+async function sendToTail(page, editor, scroller) {
+  await editor.fill('Please keep the summary short and use plain language. '.repeat(11))
+  await settled(page)
+  await scroller.evaluate(s => {
+    s.dispatchEvent(new WheelEvent('wheel', { deltaY: 2000, bubbles: true }))
+    s.scrollTop = s.scrollHeight
+  })
+  await settled(page)
+  await page.locator('.chat__send:visible').tap()
+  await page.waitForFunction(() => document.body.textContent.includes('Here is the summary section.'))
+}
+
+test('drafting keeps a reserved prompt pinned but lifts a full reply with the keyboard', { skip }, async () => {
+  const width = 426
+  const context = await shell.browser.newContext({ viewport: { width, height: 860 }, isMobile: true, hasTouch: true })
+  try {
+    const page = await open(context, '&idle=1')
+    const editor = page.locator('.chat__editor-content:visible')
+    const scroller = page.locator('.chat__scroll:visible')
+    const measure = async () => {
+      await settled(page)
+      return scroller.evaluate(s => {
+        const last = [...s.querySelectorAll('.chat__msg--user')].at(-1)
+        return {
+          mode: s.dataset.scrollMode,
+          top: last.getBoundingClientRect().top - s.getBoundingClientRect().top,
+          gap: s.scrollHeight - s.scrollTop - s.clientHeight,
+          room: s.querySelector('.spacer-dynamic').offsetHeight,
+        }
+      })
+    }
+    await sendToTail(page, editor, scroller)
+    await editor.blur()
+    const pinned = await measure()
+    assert.equal(pinned.mode, 'PIN_USER_MSG')
+    assert.ok(pinned.room > 1 && pinned.room < 326, 'the reply fits only with the keyboard closed')
+    await editor.tap()
+    assert.equal((await measure()).mode, 'PIN_USER_MSG')
+    await editor.fill('One more thing')
+    for (const height of [654, 534, 860]) {
+      await page.setViewportSize({ width, height })
+      const current = await measure()
+      assert.equal(current.mode, 'PIN_USER_MSG')
+      assert.ok(Math.abs(current.top - pinned.top) <= 1)
+    }
+
+    await page.evaluate(() => window.turn.text('More of the report follows here. '.repeat(80)))
+    await page.waitForSelector('.chat__scroll[data-scroll-mode="FOLLOW_BOTTOM"]')
+    const full = await measure()
+    await editor.blur()
+    await editor.tap()
+    await page.setViewportSize({ width, height: 534 })
+    const lifted = await measure()
+    assert.ok(Math.abs(lifted.gap) <= 2)
+    assert.ok(Math.abs(full.top - lifted.top - 326) <= 2)
+    await page.setViewportSize({ width, height: 860 })
+    assert.ok(Math.abs((await measure()).top - full.top) <= 2)
+  } finally { await context.close() }
+})
+
+for (const moved of [false, true]) {
+  test(`follow-up Send with the keyboard open ${moved ? 'preserves reader scroll' : 'pins the new prompt'}`, { skip }, async () => {
+    const width = 426
+    const context = await shell.browser.newContext({ viewport: { width, height: 860 }, isMobile: true, hasTouch: true })
+    try {
+      const page = await open(context, '&idle=1')
+      const editor = page.locator('.chat__editor-content:visible')
+      const scroller = page.locator('.chat__scroll:visible')
+      const send = page.locator('.chat__send:visible')
+      await sendToTail(page, editor, scroller)
+      await page.evaluate(() => window.turn.end())
+      await page.locator('.chat__stop:visible').waitFor({ state: 'hidden' })
+      await editor.blur()
+      await settled(page)
+      await editor.tap()
+      await page.setViewportSize({ width, height: 534 })
+      await editor.fill('One more thing')
+      await settled(page)
+      assert.equal(await scroller.getAttribute('data-scroll-mode'), 'PIN_USER_MSG')
+      if (moved) {
+        await scroller.evaluate(s => {
+          s.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+          s.scrollTop -= 120
+        })
+        await settled(page)
+      }
+      const before = await scroller.evaluate(s => s.scrollTop)
+      await send.tap()
+      await scroller.locator('.chat__msg--user').filter({ hasText: 'One more thing' }).waitFor()
+      await settled(page)
+      const after = await scroller.evaluate(s => ({
+        mode: s.dataset.scrollMode, top: s.scrollTop,
+        pin: [...s.querySelectorAll('.chat__msg--user')].at(-1).offsetTop - s.scrollTop,
+      }))
+      if (moved) assert.ok(Math.abs(after.top - before) <= 1, JSON.stringify(after))
+      else {
+        assert.equal(after.mode, 'PIN_USER_MSG')
+        assert.ok(Math.abs(after.pin - 4) <= 1, JSON.stringify(after))
+      }
+    } finally { await context.close() }
+  })
+}
