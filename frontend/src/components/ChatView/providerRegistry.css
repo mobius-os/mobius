@@ -12,8 +12,7 @@
 }
 /* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
    the same size there instead of overflowing them. */
-.model-sheet__group-icon .csp__mobius-logo,
-.model-trigger__icon .csp__mobius-logo {
+.model-sheet__group-icon .csp__mobius-logo {
   width: 15px;
   height: 15px;
 }
@@ -26,8 +25,7 @@
   border-radius: 6px;
   font-size: 9px;
 }
-.model-sheet__group-icon .csp__app-logo,
-.model-trigger__icon .csp__app-logo {
+.model-sheet__group-icon .csp__app-logo {
   width: 15px;
   height: 15px;
   border-radius: 4px;

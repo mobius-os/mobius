@@ -10,45 +10,16 @@
  *
  * TanStack reads an infinite query again by re-reading every page it holds,
  * so the pages scrolled in are not kept: they are dropped when the Credits
- * page closes and trimmed to the newest page before a changed balance reads
+ * page closes and trimmed to the newest page before a new wallet read refreshes
  * the history again. Reopening or a purchase then costs one request, however
  * far the owner had scrolled.
  */
 import { useEffect, useRef } from 'react'
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
-import { apiFetch, jsonOrThrow } from '../../api/client.js'
-import { activityDays, activityTime } from '../../lib/creditsWallet.js'
+import { useInfiniteQuery } from '@tanstack/react-query'
+import { activityHistory, loadOlderActivity } from '../../lib/creditsActivity.js'
+import { activityDays, activityTime, showsActivity } from '../../lib/creditsWallet.js'
 import { ActivityRow } from './WalletSection.jsx'
 import './WalletSection.css'
-
-const PAGE = 50
-export const ACTIVITY_KEY = 'credits-activity'
-
-async function readPage({ pageParam, signal }) {
-  const before = pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''
-  return jsonOrThrow(await apiFetch(`/identity/credits/transactions?limit=${PAGE}${before}`, { signal }))
-}
-
-export function activityHistory(pairing) {
-  return {
-    queryKey: [ACTIVITY_KEY, pairing],
-    queryFn: readPage,
-    initialPageParam: null,
-    getNextPageParam: last => last?.next_cursor || undefined,
-    staleTime: 0,
-    gcTime: 0,
-  }
-}
-
-/** Read the history again from its newest page, dropping the older pages scrolled in. */
-export function restartHistory(client, pairing) {
-  const { queryKey } = activityHistory(pairing)
-  client.setQueryData(queryKey, data => data && {
-    pages: data.pages.slice(0, 1),
-    pageParams: data.pageParams.slice(0, 1),
-  })
-  return client.refetchQueries({ queryKey, exact: true })
-}
 
 /** The Recent activity group around the window, last on the Credits page. */
 export function RecentActivity({ children }) {
@@ -64,43 +35,29 @@ export function RecentActivity({ children }) {
   )
 }
 
-/**
- * `refreshKey` changes when the balance does (a purchase, a paid run); the
- * window then reads its history again so the new line appears at the top.
- */
-export default function ActivityWindow({ pairing = null, refreshKey = null, currency = null }) {
-  const client = useQueryClient()
+export default function ActivityWindow({ pairing, currency = null }) {
   const history = useInfiniteQuery(activityHistory(pairing))
   const frame = useRef(null)
   const sentinel = useRef(null)
-  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = history
-  const seen = useRef({ pairing, refreshKey })
-
-  useEffect(() => {
-    const last = seen.current
-    seen.current = { pairing, refreshKey }
-    // A new pairing is a new query that reads on its own; only a changed
-    // balance under the same pairing needs the history read again.
-    if (last.pairing === pairing && last.refreshKey !== refreshKey) void restartHistory(client, pairing)
-  }, [client, pairing, refreshKey])
+  const { hasNextPage, isFetching, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = history
 
   // Load the next page a little before the window is scrolled to its end.
   // After a failed page the window waits for Try again: a fresh observer would
   // report the still-visible end at once and retry in a loop.
   useEffect(() => {
     const node = sentinel.current
-    if (!node || !hasNextPage || isFetchNextPageError || typeof IntersectionObserver === 'undefined') return undefined
+    if (!node || !hasNextPage || isFetching || isFetchNextPageError || typeof IntersectionObserver === 'undefined') return undefined
     const watcher = new IntersectionObserver(([seen]) => {
-      if (seen.isIntersecting && !isFetchingNextPage) void fetchNextPage()
+      if (seen.isIntersecting) void loadOlderActivity(fetchNextPage)
     }, { root: frame.current, rootMargin: '0px 0px 240px 0px' })
     watcher.observe(node)
     return () => watcher.disconnect()
-  }, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage])
+  }, [hasNextPage, isFetching, isFetchNextPageError, fetchNextPage])
 
   let body
   if (history.isPending) {
     body = <p className="settings-item wallet-activity__status" role="status">Loading your activity…</p>
-  } else if (history.isError && !history.data) {
+  } else if (history.isError && !isFetchNextPageError) {
     body = (
       <div className="settings-item wallet-activity__status" role="alert">
         <span>Your activity could not be read just now.</span>
@@ -108,7 +65,7 @@ export default function ActivityWindow({ pairing = null, refreshKey = null, curr
       </div>
     )
   } else {
-    const entries = history.data.pages.flatMap(page => page?.transactions || [])
+    const entries = history.data.pages.flatMap(page => page?.transactions || []).filter(showsActivity)
     body = entries.length ? (
       <>
         {activityDays(entries).map(day => (
@@ -126,7 +83,7 @@ export default function ActivityWindow({ pairing = null, refreshKey = null, curr
         {isFetchNextPageError && (
           <div className="settings-item wallet-activity__status" role="alert">
             <span>More activity could not be loaded.</span>
-            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => fetchNextPage()}>Try again</button>
+            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={isFetching} onClick={() => loadOlderActivity(fetchNextPage)}>Try again</button>
           </div>
         )}
       </>

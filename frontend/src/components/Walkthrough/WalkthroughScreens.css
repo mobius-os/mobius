@@ -82,7 +82,7 @@
 .wt-claimed > div { min-width: 0; flex: 1; display: grid; }
 .wt-claimed strong { overflow: hidden; font-size: 18px; letter-spacing: -.02em; text-overflow: ellipsis; }
 .wt-claimed span:not(.wt-claimed__badge) { color: var(--muted); font-size: 12px; }
-.wt-claimed__badge { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: 50%; color: var(--accent-fg); background: var(--green-fill); font-size: 13px; font-weight: 800; animation: wt-pop .45s var(--wt-ease); }
+.wt-claimed__badge { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: 50%; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); font-size: 13px; font-weight: 800; animation: wt-pop .45s var(--wt-ease); }
 
 /* ---------- the Möbius chat as both demos draw it ---------- */
 .wt-user { margin-bottom: 14px; align-self: flex-end; max-width: min(85%, 75ch); padding: 11px 16px; border-radius: 18px 18px 5px 18px; font-size: 15px; line-height: 1.7; color: var(--accent-fg); background: var(--accent-fill); box-shadow: 0 2px 14px -4px color-mix(in srgb, var(--accent) 40%, transparent); animation: wt-pop .4s var(--wt-ease) both; }
@@ -126,7 +126,7 @@
 .wt-chatmock__pane { display: flex; flex-direction: column; min-width: 0; background: var(--surface); }
 .wt-chatmock__title { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; animation: wt-pop .4s var(--wt-ease) both; }
 .wt-chatmock__title small { margin-left: auto; color: var(--muted); font-size: 11px; }
-.wt-chatmock__icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--accent-fg); background: var(--green-fill); font-size: 12px; font-weight: 800; }
+.wt-chatmock__icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); font-size: 12px; font-weight: 800; }
 .wt-chatmock__empty { margin: auto; padding: 0 18px; color: var(--muted); font-size: 12.5px; line-height: 1.5; text-align: center; }
 .wt-picker { position: absolute; left: 10px; bottom: 62px; z-index: 3; width: min(288px, calc(100% - 20px)); max-height: calc(100% - 56px); overflow: hidden; padding: 6px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 14px 36px rgba(0, 0, 0, .45); animation: wt-pop .35s var(--wt-ease) both; }
 .wt-picker__attach { display: flex; align-items: center; gap: 10px; padding: 8px; border-bottom: 1px solid var(--border); border-radius: 8px; transition: background .25s; }
@@ -273,7 +273,7 @@
 .wt-setup__choices { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .wt-setup__choices button { display: inline-flex; align-items: center; gap: 8px; padding: 9px 13px; border: 1px solid var(--wt-control-border); border-radius: 9px; color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer; }
 .wt-setup__choices button.is-selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.wt-setup__tick { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--accent-fg); background: var(--green-fill); }
+.wt-setup__tick { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
 .wt-setup__form { min-height: 36px; }
 .wt-setup .wt-note, .wt-setup .wt-success { margin-top: 0; }
 

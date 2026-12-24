@@ -628,7 +628,7 @@ export function CreditsLink({ summary, onOpen }) {
           <span className="settings-item__icon"><Credits width={18} height={18} aria-hidden="true" /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Credits wallet</span>
-            <span className="settings-item__sub">Buy credits and see your activity</span>
+            <span className="settings-item__sub">Buy credits, see activity and withdraw earnings</span>
           </span>
           {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
             <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">

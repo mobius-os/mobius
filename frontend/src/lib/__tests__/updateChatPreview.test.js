@@ -37,7 +37,7 @@ function fixture(width, override = {}, View = PlatformUpdatesView) {
     h('div', { ref: node => { if (node) node.clientWidth = width; hostRef.current = node } },
       h('div', { className: 'settings' }, node)))
   const view = mount(settings(), { wrap })
-  return { view, opened, hostRef, settings,
+  return { view, opened, hostRef, settings, update,
     button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
 }
 
@@ -91,6 +91,20 @@ test('hiding Settings closes the preview and does not revive it when returning',
   view.rerender(settings())
   assert.equal(view.container.querySelector('[role="dialog"]'), null)
   assert.deepEqual(opened, [])
+})
+
+test('opening an update review closes a docked repair preview it would cover', async () => {
+  useChatFetch({})
+  const { view, button, settings, update } = fixture(1400)
+  click(button('Finish in chat'))
+  await find(view, 'Update repair')
+  // A refresh after the repair offers an update while the preview stays docked.
+  update.platform = { state: 'available', available: true }
+  update.clearError = () => {}
+  view.rerender(settings())
+  assert.ok(view.container.querySelector('[role="dialog"]'), 'the preview survives the status refresh')
+  click(button('Review'))
+  assert.equal(view.container.querySelector('[role="dialog"]'), null)
 })
 
 test('a removed repair chat is reported without a broken Open chat action', async () => {

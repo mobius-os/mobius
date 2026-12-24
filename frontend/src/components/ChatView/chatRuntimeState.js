@@ -417,9 +417,10 @@ export function serverSnapshotBehindLocal(serverMsgs, localMsgs) {
 export function jumpToLatestShown({
   awayFromTail = false,
   questionNudgeShown = false,
+  blockNudgeShown = false,
   resumeNudgeShown = false,
 } = {}) {
-  return !!awayFromTail && !questionNudgeShown && !resumeNudgeShown
+  return !!awayFromTail && !questionNudgeShown && !blockNudgeShown && !resumeNudgeShown
 }
 
 export function canFastForwardQueue(pendingMessages, turnActive) {
@@ -479,6 +480,19 @@ export function shouldAttachRunningStream({
   pendingQuestionId,
 } = {}) {
   return !!running && !pendingQuestionId
+}
+
+/**
+ * A running persisted frame holds an explicit stream catch-up phase while its
+ * replay attaches, so the transcript is presented before reconciliation ends.
+ * A detached window defers its stream, so no catch-up will arrive to end that
+ * phase: it is ready at once.
+ */
+export function settledEntryPhase({
+  attachesToStream = false,
+  detached = false,
+} = {}) {
+  return attachesToStream && !detached ? 'stream-catchup' : 'ready'
 }
 
 /**
@@ -634,6 +648,19 @@ export function shouldRecoverSettledRuntime({
 }
 
 /**
+ * How a runtime read reconciles a cached transcript it proved stale. An
+ * attached window re-reads the detail page, which applies the runtime state
+ * with it. A window detached from the latest message cannot take that page
+ * under the reader, so it defers the transcript until it attaches and applies
+ * the runtime read itself: a run that finished unseen still clears Stop and
+ * publishes the queue and question state.
+ */
+export function runtimeTranscriptReconcile({ transcriptStale = false, detached = false } = {}) {
+  if (!transcriptStale) return 'current'
+  return detached ? 'defer' : 'refetch'
+}
+
+/**
  * Do not let an idle response captured before a local start/stop/stream
  * transition retire that transition's assistant owner. A running response has
  * crossed StartTurn's atomic boundary and is safe to adopt; an explicit
@@ -656,22 +683,6 @@ export function shouldAdoptRuntimeAssistantOwner({
   const superseded = !!runtimeOwner && !!liveOwner && owner !== String(liveOwner)
     && messages.some(message => message?.role === 'assistant' && String(message.id) === owner)
   return !superseded && (!!authoritativeRefresh || !!runtimeRunning || !localAuthoritative)
-}
-
-/**
- * The runtime endpoint deliberately omits transcript blocks, but an open
- * question is only actionable when its durable card is in the mounted
- * transcript. A runtime marker without that card means a live viewer missed
- * the question event and must refresh the compact detail page.
- */
-export function pendingQuestionIsHydrated(messages, pendingQuestionId) {
-  if (!pendingQuestionId || !Array.isArray(messages)) return false
-  return messages.some(message => message?.role === 'assistant'
-    && (message.blocks || []).some(block => (
-      block?.type === 'question'
-      && block.question_id === pendingQuestionId
-      && !block.answers
-    )))
 }
 
 function coldBlockRenderCost(block) {

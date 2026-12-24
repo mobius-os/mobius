@@ -3,12 +3,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import {
+  autoGrowTextarea,
   textareaUsesNativeSizing,
   reconcileComposerTextarea,
   resetComposerTextarea,
   resizeComposerTextarea,
   syncComposerTallState,
   textareaHasWrappedLines,
+  holdTextareaHeightForComposition,
+  releaseTextareaCompositionHold,
 } from '../composerTextareaSizing.js'
 
 function textareaStub({ value = '', scrollHeight = 31, tall = false } = {}) {
@@ -119,6 +122,28 @@ test('attachment class changes preserve measured multiline alignment', () => {
   assert.equal(pill.hasAttribute('data-composer-tall'), false)
 })
 
+test('a composition holds the field at its tallest height until it ends', () => {
+  // Each composition update removes the whole composing text before inserting
+  // its replacement; the field must not collapse in between.
+  const textarea = { offsetHeight: 46, style: { minHeight: '' } }
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '46px')
+  textarea.offsetHeight = 94
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '94px', 'growth raises the floor')
+  textarea.offsetHeight = 70
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '94px', 'a shorter interim result never lowers it')
+  releaseTextareaCompositionHold(textarea)
+  assert.equal(textarea.style.minHeight, '', 'the end of the composition sizes the field to its text')
+})
+
+test('a hidden pane holds nothing', () => {
+  const textarea = { offsetHeight: 0, style: { minHeight: '' } }
+  holdTextareaHeightForComposition(textarea)
+  assert.equal(textarea.style.minHeight, '')
+})
+
 test('ChatView reconciles textarea geometry on value commits and foreground return', () => {
   const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
   const inputBarSource = readFileSync(new URL('../MarkdownComposer.jsx', import.meta.url), 'utf8')
@@ -152,4 +177,48 @@ test('wrapped-line detection answers true when geometry is unknown', () => {
   assert.equal(textareaHasWrappedLines(textarea, null), true)
   assert.equal(textareaHasWrappedLines(textarea, () => ({ lineHeight: 'normal' })), true)
   assert.equal(textareaHasWrappedLines({ value: 'text', scrollHeight: 0 }, () => ({ lineHeight: '23.2px' })), true)
+})
+
+
+// The measured fallback (no native field-sizing) follows the stylesheet's
+// cap and counts a border-box field's vertical borders, which scrollHeight
+// leaves out.
+function growStub(scrollHeight) {
+  return { scrollHeight, style: { height: '', overflowY: '' } }
+}
+const borderBox = (maxHeight = '171px') => () => ({
+  boxSizing: 'border-box', borderTopWidth: '10px', borderBottomWidth: '10px', maxHeight,
+})
+
+test('the measured fallback adds vertical borders below the cap', () => {
+  const textarea = growStub(100)
+  autoGrowTextarea(textarea, borderBox())
+  assert.equal(textarea.style.height, '120px')
+  assert.equal(textarea.style.overflowY, 'hidden')
+})
+
+test('the measured fallback stops at the stylesheet cap and scrolls', () => {
+  const textarea = growStub(200)
+  autoGrowTextarea(textarea, borderBox())
+  assert.equal(textarea.style.height, '171px')
+  assert.equal(textarea.style.overflowY, 'auto')
+})
+
+test('the measured fallback grows without limit when the stylesheet sets no cap', () => {
+  const textarea = growStub(400)
+  autoGrowTextarea(textarea, borderBox('none'))
+  assert.equal(textarea.style.height, '420px')
+  assert.equal(textarea.style.overflowY, 'hidden')
+})
+
+test('the measured fallback leaves a content-box field without its borders', () => {
+  const textarea = growStub(100)
+  autoGrowTextarea(textarea, () => ({ boxSizing: 'content-box', borderTopWidth: '10px', borderBottomWidth: '10px', maxHeight: '171px' }))
+  assert.equal(textarea.style.height, '100px')
+})
+
+test('the measured fallback keeps a hidden field at its intrinsic height', () => {
+  const textarea = growStub(0)
+  autoGrowTextarea(textarea, borderBox())
+  assert.equal(textarea.style.height, 'auto')
 })

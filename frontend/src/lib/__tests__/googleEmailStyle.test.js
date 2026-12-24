@@ -4,7 +4,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
-import { GOOGLE_EMAIL_STYLE_KEY, GOOGLE_STATUS_KEY } from '../googleConnection.js'
+import { EMAIL_STYLE_LEARN_REQUEST, EMAIL_STYLE_UPDATE_REQUEST, GOOGLE_EMAIL_STYLE_KEY, GOOGLE_STATUS_KEY, emailStyleGuideText } from '../googleConnection.js'
 
 const vite = await createSsrRenderServer()
 const { default: GoogleConnection } = await vite.ssrLoadModule('/src/components/SettingsView/GoogleConnection.jsx')
@@ -22,7 +22,7 @@ function render(services, style) {
     client.setQueryData(GOOGLE_STATUS_KEY, status(services))
     if (style) client.setQueryData(GOOGLE_EMAIL_STYLE_KEY, style)
     return renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(GoogleConnection, { expanded: true, active: false })))
+      createElement(GoogleConnection, { expanded: true, active: false, onStartChat: () => {} })))
   } finally {
     client.clear()
   }
@@ -33,19 +33,30 @@ test('the writing style is offered only while Gmail is connected', () => {
   assert.match(render([service('gmail', true)]), /Email writing style/)
 })
 
-test('before learning, the owner picks how many sent emails to read and sees what stays private', () => {
-  const html = render([service('gmail', true)], { status: 'none', sample: { default: 100, min: 4, max: 200 } })
-  const input = html.match(/<input[^>]*name="sample_size"[^>]*>/)?.[0] || ''
-  for (const attribute of ['type="number"', 'min="4"', 'max="200"', 'value="100"']) assert.ok(input.includes(attribute), attribute)
-  assert.match(html, /No AI model sees your mail, and no text from it is kept/)
+test('before learning, one brief line and one action', () => {
+  const html = render([service('gmail', true)], { status: 'none' })
+  assert.match(html, /Learn your writing style from your last sent emails into a skill\./)
   assert.match(html, />Learn my writing style</)
+  assert.doesNotMatch(html, /View guide|Update from sent emails/)
 })
 
-test('a saved style is shown for review, and a skill Möbius did not write is left alone', () => {
+test('learning and updating ask for the skill Settings shows, with sentences the owner really uses', () => {
+  for (const request of [EMAIL_STYLE_LEARN_REQUEST, EMAIL_STYLE_UPDATE_REQUEST]) {
+    assert.match(request, /email-writing-style/)
+    assert.match(request, /sentences I really use/)
+  }
+})
+
+test('the guide is shown to the owner without the skill file parts agents need', () => {
+  const saved = '---\nname: email-writing-style\ndescription: Private.\n---\n\n<!-- mobius:marker -->\n# Email writing style\n\nKeep emails concise.\n\n## Greeting\n\n- "Good day,"\n'
+  assert.equal(emailStyleGuideText(saved), 'Keep emails concise.\n\n## Greeting\n\n- "Good day,"')
+  assert.equal(emailStyleGuideText(undefined), '')
+})
+
+test('a saved guide can be viewed and updated', () => {
   const ready = render([service('gmail', true)], { status: 'ready', content: '# Email writing style\nKeep emails concise.' })
-  assert.match(ready, /<pre class="settings-google__style"># Email writing style\nKeep emails concise.<\/pre>/)
+  assert.match(ready, /aria-expanded="false" aria-controls="settings-google-guide"/)
+  assert.match(ready, />View guide</)
+  assert.match(ready, />Update from sent emails</)
   assert.doesNotMatch(ready, /Learn my writing style/)
-  const blocked = render([service('gmail', true)], { status: 'blocked', message: 'Another skill already uses the name.' })
-  assert.match(blocked, /Another skill already uses the name/)
-  assert.doesNotMatch(blocked, /<input/)
 })

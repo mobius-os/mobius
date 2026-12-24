@@ -241,6 +241,12 @@ for (const [device, viewport, mobile] of SIZES) {
     await withPage({ viewport, mobile, scale: mobile ? 3 : 1, query: 'chat=asks&oldMark=1' }, async page => {
       const trace = page.locator('.owner-requests-row--aside').first()
       await trace.waitFor()
+      const toggle = trace.locator('button.chat__tool-header')
+      const list = trace.locator('.owner-requests__trace-list')
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.isVisible(), false)
+      await toggle.click()
+      await list.waitFor({ state: 'visible' })
       // Captured first, so a build without the change still leaves its picture.
       if (process.env.QA_SHOTS_DIR) {
         await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
@@ -274,6 +280,10 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.equal(facts.overflow, 'ellipsis')
       const muted = await page.evaluate(value => { const probe = document.createElement('i'); probe.style.color = value; document.body.append(probe); const rgb = getComputedStyle(probe).color; probe.remove(); return rgb }, facts.muted)
       assert.equal(facts.color, muted, 'the prompts are grey')
+      await toggle.press('Enter')
+      await list.waitFor({ state: 'hidden' })
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await block(page).isVisible(), true, 'the open requests remain actionable')
     })
   })
 }

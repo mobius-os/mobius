@@ -49,11 +49,11 @@ def _contract(tools=(LOG_TOOL,), *, service=True):
   return contract_from_manifest(manifest)
 
 
-def _app(db, slug="reflection", *, contract=None, deleted=False):
+def _app(db, slug="reflection", *, contract=None, deleted=False, version=None):
   from datetime import datetime
 
   row = models.App(
-    name=slug.title(), slug=slug, description="", jsx_source="",
+    name=slug.title(), slug=slug, description="", jsx_source="", version=version,
     source_dir=f"/tmp/apps/{slug}",
     capability_contract=contract if contract is not None else _contract(),
     deleted_at=datetime(2026, 1, 1) if deleted else None,
@@ -437,3 +437,133 @@ def test_only_a_service_that_may_run_provider_clis_learns_limited_providers(
   assert response.status_code == 200, response.text
   assert bodies[0].get("limited_providers") == expected
   assert bodies[0]["arguments"]["limited_providers"] == ["forged"]
+
+
+# ── Tool revisions: the version check for app tools ─────────────────────
+
+
+def test_every_change_to_what_agents_see_of_an_apps_tools_is_a_recorded_revision(db):
+  from app import app_tool_revisions
+
+  app = _app(db, version="1.0.0")
+  first = app_tool_revisions.latest_revision(db, app.id)
+  assert first.revision == 1 and first.changes["added"] == ["reflection_log_friction"]
+  assert first.tools == [{"name": "reflection_log_friction", "description": LOG_TOOL["description"],
+                          "input_schema": LOG_TOOL["input_schema"], "always_load": False}]
+
+  # A write that leaves the surface alone records nothing.
+  app.capability_contract = {**_contract()}
+  app.name = "Reflection 2"
+  db.commit()
+  assert app_tool_revisions.latest_revision(db, app.id).revision == 1
+
+  # Rewording a tool, loading it up front and adding one are each recorded,
+  # with the version they came from; nothing is refused.
+  app.version = "1.1.0"
+  reworded = {**LOG_TOOL, "description": "Record friction.", "always_load": True}
+  other = {**LOG_TOOL, "name": "list_friction"}
+  app.capability_contract = _contract((reworded, other))
+  db.commit()
+  second = app_tool_revisions.latest_revision(db, app.id)
+  assert second.revision == 2 and second.app_version == "1.1.0"
+  assert second.changes == {
+    "added": ["reflection_list_friction"], "removed": [],
+    "changed": {"reflection_log_friction": ["description", "always_load"]},
+    "reordered": False, "from_version": "1.0.0",
+  }
+  assert app_tool_revisions.describe(second) == (
+    "reflection's agent tools are now tool revision 2 (version 1.0.0 to 1.1.0): "
+    "added reflection_list_friction; changed reflection_log_friction (description, always_load).")
+  # The routine flag is chat display only, never part of what a model sees.
+  app.capability_contract = _contract(({**reworded, "routine": True}, other))
+  db.commit()
+  assert app_tool_revisions.latest_revision(db, app.id).revision == 2
+  # Dropping every tool is recorded too.
+  app.capability_contract = _contract(())
+  db.commit()
+  assert app_tool_revisions.latest_revision(db, app.id).changes["removed"] == [
+    "reflection_log_friction", "reflection_list_friction"]
+
+
+def test_the_live_app_tool_set_is_named_by_one_digest_beside_the_platform_contract(client, auth, db):
+  from app import app_tool_revisions, tool_contract
+
+  _app(db)
+  surface = client.get("/api/apps/tool-surface", headers=auth).json()
+  assert surface["platform_contract_revision"] == tool_contract.CONTRACT_REVISION
+  assert surface["apps"] == [{
+    "app_id": surface["apps"][0]["app_id"], "slug": "reflection", "version": None,
+    "tool_revision": 1, "recorded": True,
+    "digest": app_tool_revisions.surface_digest(
+      app_tool_revisions.latest_revision(db, surface["apps"][0]["app_id"]).tools),
+    "tools": ["reflection_log_friction"],
+  }]
+  before = surface["digest"]
+  app = db.query(models.App).filter_by(slug="reflection").one()
+  app.capability_contract = _contract(({**LOG_TOOL, "description": "Changed."},))
+  db.commit()
+  after = client.get("/api/apps/tool-surface", headers=auth).json()
+  assert after["digest"] != before and after["apps"][0]["tool_revision"] == 2
+  history = client.get(f"/api/apps/{app.id}/tool-revisions", headers=auth).json()
+  assert [row["revision"] for row in history] == [2, 1]
+  assert history[0]["changes"]["changed"] == {"reflection_log_friction": ["description"]}
+
+
+def test_boot_records_contracts_written_outside_the_orm(db):
+  from sqlalchemy import text
+  from app import app_tool_revisions
+
+  app_id = _app(db).id
+  db.execute(text("DELETE FROM app_tool_revisions"))
+  db.commit()
+  db.expunge_all()  # boot reads with a fresh session
+  assert app_tool_revisions.reconcile_all(db) == 1
+  assert app_tool_revisions.latest_revision(db, app_id).revision == 1
+  assert app_tool_revisions.reconcile_all(db) == 0
+
+
+def test_an_always_loaded_tool_is_offered_directly_and_still_reachable_through_app_tool(
+  db, monkeypatch,
+):
+  """Memory's remember is always_load: a run that reaches other app tools
+  through app_tool still lists it on its own, and either path runs it."""
+  import importlib.util
+  import json
+  from pathlib import Path
+
+  remember = {"name": "remember", "description": "Save one durable fact.",
+              "input_schema": {"type": "object", "properties": {"fact": {"type": "string"}},
+                               "required": ["fact"]}, "always_load": True}
+  search = {"name": "search", "description": "Search Memory.",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}
+  _app(db, "memory", contract=_contract((search, remember)))
+  listings = [tool.listing() for tool in app_tools.live_app_tools(db)]
+
+  path = Path(__file__).resolve().parents[1] / "scripts" / "mobius_control_mcp.py"
+  spec = importlib.util.spec_from_file_location("control_always_load", path)
+  control = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(control)
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  monkeypatch.setenv("MOBIUS_APP_TOOLS_ON_DEMAND", "1")
+  calls = []
+
+  def api(method, path, payload=None, **_kwargs):
+    if method == "GET":
+      return {"tools": listings}
+    calls.append(payload["name"])
+    return {"result": "saved"}
+
+  monkeypatch.setattr(control, "_agent_api_call", api)
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  assert listed["memory_remember"]["_meta"] == {"anthropic/alwaysLoad": True}
+  assert listed["app_tool"]["inputSchema"]["properties"]["tool"]["enum"] == ["memory_search"]
+  assert "memory_search" not in listed
+  for call in ({"name": "memory_remember", "arguments": {"fact": "Short replies"}},
+               {"name": "app_tool", "arguments": {"tool": "memory_remember",
+                                                  "arguments": {"fact": "Short replies"}}}):
+    assert control._call_tool(call)["isError"] is False
+  assert calls == ["memory_remember", "memory_remember"]
+  # Read alone through app_tool, it answers with its instructions.
+  read = control._call_tool({"name": "app_tool", "arguments": {"tool": "memory_remember"}})
+  assert json.loads(read["content"][0]["text"])["name"] == "memory_remember"

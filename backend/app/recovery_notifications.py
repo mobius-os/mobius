@@ -146,12 +146,18 @@ def validate_recovery_action(
   resource_id: str,
   resource_generation: str,
   deleted_at: datetime | None,
+  link_access: str | None = None,
 ) -> datetime | None:
   """Validate a receipt against the current tombstone under its lifecycle lock.
 
   A resource id can be deleted, purged, and reused. The row generation rejects
   that successor before completion retries can run any post-commit cleanup;
   the tombstone timestamp then selects one deletion of the matching row.
+
+  ``link_access`` is the choice this request makes about people who joined a
+  project by link. A receipt completed with another choice refuses it (the
+  same question may be open in two tabs) and says which one was applied; the
+  same choice again is a retry.
   """
   _, _, action = _find_recovery_action(
     db,
@@ -168,6 +174,16 @@ def validate_recovery_action(
       "message": "This Undo belongs to an earlier deletion. Use the latest receipt.",
     })
   if action.completed_at is not None:
+    if link_access is not None and link_access != action.link_access:
+      applied = {
+        "keep": "with the people who joined by link",
+        "end": "without the people who joined by link",
+      }.get(action.link_access)
+      raise HTTPException(409, detail={
+        "code": "link_access_settled",
+        "message": f"Already restored, {applied}." if applied else "Already restored.",
+        "link_access": action.link_access,
+      })
     return action.completed_at
   if now_naive_utc() >= action.expires_at.astimezone(UTC).replace(tzinfo=None):
     raise HTTPException(410, detail="Recovery window has expired.")
@@ -187,8 +203,10 @@ def complete_recovery_action(
   resource_type: RecoveryResource,
   resource_id: str,
   resource_generation: str,
+  link_access: str | None = None,
 ) -> datetime:
-  """Stage completion of the exact receipt in the restore transaction."""
+  """Stage completion of the exact receipt in the restore transaction, with
+  the choice it applied (``validate_recovery_action``)."""
   notification, index, action = _find_recovery_action(
     db,
     owner_id=owner_id,
@@ -202,6 +220,7 @@ def complete_recovery_action(
   actions[index] = {
     **action.model_dump(mode="json", exclude_none=True),
     "completed_at": completed_at.isoformat(),
+    **({"link_access": link_access} if link_access is not None else {}),
   }
   notification.actions = actions
   flag_modified(notification, "actions")

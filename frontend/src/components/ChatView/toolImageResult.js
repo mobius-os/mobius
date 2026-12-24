@@ -14,6 +14,13 @@ const INLINE_IMAGE_TYPES = new Set([
 ])
 const MAX_INLINE_RESULT_CHARS = 32 * 1024 * 1024
 
+/** The path comes from a tool call and becomes part of a request address, where
+ * the browser resolves `.` and `..` even when they are encoded separately. Only
+ * a path that names a file below its folder may become one. */
+function staysInFolder(path) {
+  return path.split('/').every(segment => segment && segment !== '.' && segment !== '..')
+}
+
 /** Claude's Read activity carries a bare path; Codex dynamic tools carry their
  * arguments as a JSON string. Collapse both into the same path contract. */
 export function imagePathFromInput(input) {
@@ -35,7 +42,7 @@ export function imagePathFromInput(input) {
  * and keeps the browser URL behind the existing short-lived media token. */
 export function chatImageReference(input) {
   const match = imagePathFromInput(input).match(CHAT_IMAGE_PATH)
-  if (!match) return null
+  if (!match || !staysInFolder(match[3])) return null
   return {
     kind: 'chat',
     chatId: match[1],
@@ -80,11 +87,14 @@ export function generatedImageReference(input, chatId, {
   }
 }
 
-/** Agent scratch is per-chat and expires; this previews its current file only. */
+/** A scratch path names whatever the agent last wrote there: it may not exist
+ * yet while the step runs, and a later step often reuses the name. Only a
+ * finished step with no recorded picture of its own previews it (see
+ * storedImageReference). */
 export function scratchImageReference(input, chatId) {
   if (!chatId) return null
   const match = imagePathFromInput(input).match(SCRATCH_IMAGE_PATH)
-  if (!match || match[1] !== chatId) return null
+  if (!match || match[1] !== chatId || !staysInFolder(match[2])) return null
   return { kind: 'scratch', chatId, filename: match[2] }
 }
 
@@ -111,13 +121,27 @@ export function servedImageReference(input, chatId, step = {}) {
   return savedStepImageReference(step.savedImage, chatId)
     || viewedSnapshotReference(chatId, step.viewedMedia)
     || chatImageReference(input)
-    || scratchImageReference(input, chatId)
     || generatedImageReference(input, chatId, step)
 }
 
-/** Fallback for image tools that viewed a path outside chat media. This work
- * happens only after the owner expands that activity and the full sidecar has
- * loaded; ordinary transcript rendering never parses the image payload. */
+/** The picture a finished step holds by itself, for a viewed file this chat
+ * cannot serve or that has since been deleted. Claude's Read keeps the exact
+ * picture the agent saw in its stored result; it expires with the chat's other
+ * full tool outputs. Codex keeps none, so until its snapshot is bound a
+ * scratch view shows the file itself. */
+export function storedImageReference(step, chatId) {
+  if (step?.status !== 'done') return null
+  if (!step.output && !step.output_truncated) return scratchImageReference(step.input, chatId)
+  if (!step.output_truncated) return inlineImageReference(step.output)
+  if (!chatId || !step.tool_use_id) return null
+  // A saved chat loads without the inline excerpt; one that is present must
+  // open as an image result.
+  if (step.output && !/^\{"type": ?"image"/.test(step.output)) return null
+  return { kind: 'stored', chatId, filename: step.tool_use_id }
+}
+
+/** The picture inside an image tool's complete result. Callers load that
+ * result only for a step whose picture has no smaller served file. */
 export function inlineImageReference(output) {
   if (
     typeof output !== 'string'
@@ -149,9 +173,4 @@ export function sameImageReference(a, b) {
   if (a === b) return true
   if (!a || !b) return false
   return IMAGE_REFERENCE_FIELDS.every(field => a[field] === b[field])
-}
-
-export function toolImageReference(input, output, chatId, step = {}) {
-  return servedImageReference(input, chatId, step)
-    || inlineImageReference(output)
 }

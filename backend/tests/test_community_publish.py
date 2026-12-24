@@ -61,6 +61,7 @@ def test_listing_art_is_direct_versioned_source_not_a_runtime_asset():
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "hero": "static/store/hero.png",
       "screenshots": [{
         "src": "static/store/screen.png",
@@ -96,6 +97,7 @@ def test_preview_asset_reads_the_accepted_tree_not_the_editable_worktree(tmp_pat
   manifest["store"] = {
     "tagline": "Small and exact.",
     "description": "A calm list for the things that matter.",
+    "category": "productivity",
     "screenshots": [{
       "src": "static/store/screen.png",
       "alt": "Pocket List showing three items.",
@@ -147,6 +149,7 @@ def test_incomplete_listing_cannot_make_other_source_public(tmp_path):
   manifest = json.loads((repo / "mobius.json").read_text())
   manifest["store"] = {
     "tagline": "Draft", "description": "Incomplete draft",
+    "category": "productivity",
     "hero": "private-notes.txt",
     "screenshots": [{"src": "static/store/screen.png", "alt": "Screen"}],
   }
@@ -205,6 +208,7 @@ def test_app_git_accepts_store_art_but_excludes_runtime_static_assets(tmp_path):
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{
         "src": "static/store/screen.png",
         "alt": "Pocket List showing three items.",
@@ -255,6 +259,7 @@ def test_listing_art_must_use_the_existing_local_static_route():
     "store": {
       "tagline": "Small and exact.",
       "description": "A calm list for the things that matter.",
+      "category": "productivity",
       "screenshots": [{"src": "listing/screen.png", "alt": "Pocket List"}],
     },
   }

@@ -807,6 +807,42 @@ def list_uninstalled_apps(
   ]
 
 
+@router.get("/tool-surface")
+def app_tool_surface(
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> dict:
+  """The exact app tool set live runs are offered, beside Möbius's own
+  contract revision: what a run or training example names as its tools."""
+  from app.app_tool_revisions import app_tool_set
+  return app_tool_set(db)
+
+
+@router.get("/{app_id}/tool-revisions")
+def app_tool_revisions(
+  app_id: int,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> list[dict]:
+  """Every recorded revision of one app's agent tools, newest first: what
+  changed, from which app version, with the full surface agents saw."""
+  rows = (
+    db.query(models.AppToolRevision)
+    .filter(models.AppToolRevision.app_id == app_id)
+    .order_by(models.AppToolRevision.revision.desc())
+    .all()
+  )
+  return [
+    {
+      "revision": row.revision, "digest": row.digest, "app_slug": row.app_slug,
+      "app_version": row.app_version, "source_commit": row.source_commit,
+      "changes": row.changes, "tools": row.tools,
+      "created_at": row.created_at.replace(tzinfo=UTC).isoformat() if row.created_at else None,
+    }
+    for row in rows
+  ]
+
+
 def _icon_data_url(png: bytes | None) -> str | None:
   if not png:
     return None
@@ -2443,6 +2479,9 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
+  # A changed agent tool surface is recorded, never held (app_tool_revisions).
+  from app.app_tool_revisions import describe, recorded_for
+  warnings += [describe(row) for row in recorded_for(db, result.app.id)]
   if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
@@ -3960,6 +3999,9 @@ async def delete_app_data(
     app.updated_at = now_naive_utc()
     db.commit()
 
+  # The owner's chosen models were in the erased storage.
+  if providers.chosen_models_file(app.capability_contract):
+    await providers.refresh_app_model_providers(data_dir, force=True)
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).
   get_system_broadcast().publish(

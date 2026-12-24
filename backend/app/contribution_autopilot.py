@@ -563,7 +563,8 @@ def complete_round(
   ``replied``; ``handled`` is reserved for an exact no-change review.
   ``prepared`` settles an ask-mode round only when the caller proved
   (``prepared_update``) that the record now waits as a prepared update. Returns
-  ``{"status": "ok"|"stale", "escalate": bool}``.
+  ``{"status": "ok"|"stale", "escalate": bool, "productive": bool}``, plus the round's
+  ``attention_key`` when it settled.
   """
   row = get_row(db, app_id, record_id)
   if not verify_claim(row, run_id):
@@ -612,6 +613,7 @@ def complete_round(
     return {"status": "stale", "escalate": False, "productive": False}
   return {
     "status": "ok", "escalate": escalate, "productive": productive,
+    "attention_key": entry["attention_key"],
   }
 
 
@@ -771,6 +773,9 @@ def escalate(db: Session, app_id: int, record_id: str) -> bool:
     )
     .values({
       **_release_values(),
+      # A head this round pushed through the server-mediated /update is public and proven;
+      # keep the grant covering it, as complete_round does.
+      **({"granted_head_sha": row.round_head_sha} if row.round_head_sha else {}),
       # Keep the exact interrupted event so recovery can settle it without
       # replaying the same warning. Its run_id is still irrevocably released.
       "attention_key": row.attention_key,
@@ -887,11 +892,13 @@ async def set_ledger_attention(
 
 async def clear_ledger_attention(
   app_id: int, record_id: str, flags: list[str], *, untyped: bool = False, shown_only: bool = False,
+  key: str | None = None,
 ) -> bool:
   """Clear only the named attention flags from the ledger record; every other flag stays.
 
-  The owner's Resume answers an escalation, a finished round answers GitHub's feedback: neither
-  may wipe what the other owns. Writes nothing when no named flag is there.
+  The owner's Resume answers an escalation, a finished round answers the GitHub reason it
+  claimed (`key`): neither may wipe what the other owns, and a round never clears a reason it
+  did not handle. Writes nothing when no named flag is there.
   """
   def _write() -> bool:
     record_path, _ = record_paths(app_id, record_id)
@@ -899,7 +906,9 @@ async def clear_ledger_attention(
       record = read_record(record_path)
     except Exception:
       return False
-    if not contribution_attention.clear_flags(record, flags, untyped=untyped, shown_only=shown_only):
+    if not contribution_attention.clear_flags(
+      record, flags, untyped=untyped, shown_only=shown_only, key=key,
+    ):
       return False
     record["updated_at"] = now_iso()
     try:
