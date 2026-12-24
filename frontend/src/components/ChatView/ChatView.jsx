@@ -1443,6 +1443,7 @@ export default function ChatView({
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
+    readSendIntent,
     captureSendIntent,
     commitSendIntent,
     cancelQuestionSubmission,
@@ -5689,7 +5690,7 @@ export default function ChatView({
   // durable rows stay in pendingQueue until the backend commits the transcript
   // cut; only their tray presentation is hidden in that window. A rejected
   // request releases the reservation and shows the unchanged queue again.
-  async function steerRows(steerRowsList) {
+  async function steerRows(steerRowsList, { pressIntent = null } = {}) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
     // The steered rows leave the tray on the live stream's split event, which
@@ -5699,10 +5700,24 @@ export default function ChatView({
       setSendFailure(latestFailure)
       return
     }
-    await steerRowsImpl(steerRowsList)
+    await steerRowsImpl(steerRowsList, pressIntent)
   }
 
-  async function steerRowsImpl(steerRowsList) {
+  // Where the reader was when they pressed Fast-forward decides whether the
+  // steered row goes to the top. Read it before any wait: a live reply keeps
+  // growing under a held view while the queued row's save settles.
+  function readSteerPressIntent(cid) {
+    if (!cid) return null
+    return {
+      cid,
+      intent: readSendIntent({
+        isFirstUserMsg: isFirstVisibleUserMessage(),
+        previousIntent: sendIntentByCidRef.current.get(cid) || null,
+      }),
+    }
+  }
+
+  async function steerRowsImpl(steerRowsList, pressIntent = null) {
     const steerTexts = steerRowsList
       .map(m => (m.content || '').trim())
       .filter(Boolean)
@@ -5726,11 +5741,14 @@ export default function ChatView({
     let previousSendIntent = null
     try {
       previousSendIntent = sendIntentByCidRef.current.get(steerCid) || null
-      // Preserve queue-time intent through tray reflow. The controller replaces
-      // it after real reader movement and retires any older gesture settlement.
+      // Preserve the press-time (else queue-time) intent through the waits and
+      // tray reflow. The controller replaces it after real reader movement and
+      // retires any older gesture settlement.
       explicitSteerIntent = captureSendIntent({
         isFirstUserMsg: isFirstVisibleUserMessage(),
-        previousIntent: previousSendIntent,
+        previousIntent: pressIntent?.cid === steerCid
+          ? pressIntent.intent
+          : previousSendIntent,
       })
       cancelOlderPage()
       rememberSendIntent(steerCid, explicitSteerIntent)
@@ -5822,6 +5840,9 @@ export default function ChatView({
   // the cut until their live handle settles delivery.
   async function handleSteer() {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(
+      cidOf(pendingQueue.getSteerCandidates()[0] || {}),
+    )
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5858,7 +5879,7 @@ export default function ChatView({
         m => typeof m.ts === 'number' && m.serverTs === true,
       )
       if (!allServerConfirmed) return
-      await steerRows(confirmedSnapshot)
+      await steerRows(confirmedSnapshot, { pressIntent })
     } finally {
       handlingSteerRef.current = false
       setSteerBusy(false)
@@ -5875,6 +5896,7 @@ export default function ChatView({
   // a stale mounted client whose local confirmation flag lagged the server.
   async function handleSteerOne(cid) {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(cid)
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5891,7 +5913,7 @@ export default function ChatView({
           row = findRow()
         }
         if (!row || !(typeof row.ts === 'number' && row.serverTs === true)) return
-        await steerRows([row])
+        await steerRows([row], { pressIntent })
       })
     } finally {
       handlingSteerRef.current = false
