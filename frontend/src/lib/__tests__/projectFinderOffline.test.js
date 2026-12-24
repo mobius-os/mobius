@@ -40,7 +40,7 @@ const revisionOf = async text => Array.from(
 
 // The project on its server. `away`: how a save fails without an answer,
 // after it landed ('lost') or before it arrived ('unreachable', 'host').
-// While away, nothing else is answered either. `log`: the changes made there; `pruned`: how many of them it has dropped.
+// While away, nothing else is answered either. `answers`: keeps the answers to the next saves that land on their way. `log`: the changes made there; `pruned`: how many of them it has dropped.
 let server
 // An app's source keeps no log of changes and no versions handed to it.
 const appSource = () => ({ ...fileSource(), changes: undefined, keepVersion: undefined, liveSync: false })
@@ -78,6 +78,7 @@ function fileSource() {
       own.landed.add(saveId)
       own.log.push({ path, txn_id: saveId })
       if (own.away === 'lost') throw new TypeError('Failed to fetch')
+      await own.answers.shift()
       return json({ ok: true, revision: await revisionOf(content) })
     },
     invalidate: async () => {},
@@ -87,7 +88,7 @@ function fileSource() {
 beforeEach(() => {
   intervals.clear()
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 }
-  server = { files: { 'notes.txt': 'one\n' }, landed: new Set(), log: [], pruned: 0, binary: false, tries: 0, away: null }
+  server = { files: { 'notes.txt': 'one\n' }, landed: new Set(), log: [], pruned: 0, binary: false, tries: 0, away: null, answers: [] }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
 })
 
@@ -98,13 +99,14 @@ async function until(reached, ms = 3000) {
 }
 const textOf = node => [node?.props?.children].flat(9).map(child => (typeof child === 'string' ? child : child?.props ? textOf(child) : '')).join('')
 
-async function typeWhileAway(away, typed, { source = fileSource(), promise = /saves by itself when the connection is back/ } = {}) {
+function openNotes(source = fileSource()) {
   const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
   const view = renderHook(next => ProjectFinder(next), props)
   const all = () => elementsOf(view.result.current)
   const finder = {
     view,
     props,
+    show: file => view.rerender({ ...props, file, openFiles: ['notes.txt', 'other.txt'] }),
     type: text => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt').props.onChange(text),
     text: () => all().find(element => element.props.label === 'Edit notes.txt')?.props.value,
     edit: async () => {
@@ -116,6 +118,11 @@ async function typeWhileAway(away, typed, { source = fileSource(), promise = /sa
     warning: () => textOf(all().find(element => element.props.className === 'projects-error' && element.props.role === 'alert')),
     button: label => all().find(element => (element.type === 'button' || element.type?.name === 'ToolbarButton') && textOf(element).trim() === label),
   }
+  return finder
+}
+
+async function typeWhileAway(away, typed, { source, promise = /saves by itself when the connection is back/ } = {}) {
+  const finder = openNotes(source)
   try {
     await finder.edit()
     server.away = away
@@ -125,7 +132,7 @@ async function typeWhileAway(away, typed, { source = fileSource(), promise = /sa
     assert.match(finder.warning(), promise)
     return finder
   } catch (cause) {
-    view.unmount()
+    finder.view.unmount()
     throw cause
   }
 }
@@ -237,12 +244,11 @@ test('nothing saves a file that waits for a choice: not Done, not another tab, n
     const { tries } = server
     finder.button('Done').props.onClick()
     await quiet()
-    const show = file => finder.view.rerender({ ...finder.props, file, openFiles: ['notes.txt', 'other.txt'] })
-    show('other.txt')
+    finder.show('other.txt')
     await settle()
     await quiet()
     assert.equal(finder.button('Load latest'), undefined, 'the choice is about the other file')
-    show('notes.txt')
+    finder.show('notes.txt')
     assert.ok(await until(() => finder.button('Load latest')), 'the choice comes back with the file')
     await quiet()
     assert.equal(server.tries, tries)
@@ -372,3 +378,57 @@ test('typing added while a copy is made goes on in the copy', async () => {
     assert.equal(server.files['notes.txt'], 'theirs\n')
   } finally { finder.view.unmount() }
 })
+
+// A file left while its save is on its way is saved again at once. The first
+// save lands, the second never arrives.
+for (const ends of ['is lost last', 'is lost first', 'is answered', 'is lost only after the file is shown again']) {
+  for (const now of ['theirs\n', 'one\n']) {
+    test(`a second save that never arrives does not hide the one that landed, which ${ends}: ${now === 'one\n' ? 'an undo' : 'a newer edit'} stays`, async () => {
+      server.files['other.txt'] = 'other\n'
+      const finder = openNotes()
+      const { writeFile } = finder.props.fileSource
+      let failSecond
+      try {
+        await finder.edit()
+        let answer
+        let lose
+        server.answers.push(new Promise((resolve, reject) => { answer = resolve; lose = () => reject(new TypeError('Failed to fetch')) }))
+        finder.type('mine\n')
+        assert.ok(await until(() => server.files['notes.txt'] === 'mine\n'))
+        const second = new Promise(resolve => {
+          finder.props.fileSource.writeFile = async () => {
+            resolve()
+            await new Promise((_, reject) => { failSecond = () => reject(new TypeError('Failed to fetch')) })
+          }
+        })
+        finder.show('other.txt')
+        await second
+        server.away = 'unreachable'
+        const secondFails = ends === 'is lost last' || ends.includes('shown again')
+        if (secondFails) failSecond()
+        await settle()
+        if (ends === 'is answered') answer()
+        else if (!ends.includes('shown again')) lose()
+        await settle()
+        if (!secondFails) failSecond()
+        await settle()
+        server.files['notes.txt'] = now
+        server.log.push({ path: 'notes.txt', txn_id: 'theirs' })
+        finder.props.fileSource.writeFile = writeFile
+        server.away = null
+        const { tries } = server
+        finder.show('notes.txt')
+        if (ends.includes('shown again')) {
+          await quiet()
+          assert.equal(server.files['notes.txt'], now)
+          lose()
+          assert.ok(await until(() => waiting().length === 1))
+          retryNow()
+        }
+        assert.ok(await until(() => finder.text() === now && finder.status() === 'Saved'), `the editor shows ${finder.text()}`)
+        assert.equal(server.files['notes.txt'], now)
+        assert.equal(server.tries, tries, 'nothing is sent again')
+      } finally { finder.view.unmount() }
+    })
+  }
+}

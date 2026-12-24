@@ -12,6 +12,9 @@
 // first looks for that name in the project's changes since (`savedBefore`).
 // Found, typing goes on from what the file holds now; not there, the same
 // save is sent again, unless another file has taken this name meanwhile.
+// Several saves of a file can be on their way at once (leaving a file saves
+// its newest typing without waiting), and their answers come, or fail to, in
+// any order. So a file keeps all of them until they are settled (`openSaves`).
 // Where the changes cannot say (that stretch of the log
 // is gone), only the person typing can: the file's text alone cannot tell a
 // save that never landed from one somebody has undone since.
@@ -65,13 +68,33 @@ function needsChoice(choice) {
   return error
 }
 
-function movedTo(path, unanswered) {
+function movedTo(path) {
   const error = new Error('This file was renamed.')
   error.code = 'file_moved'
   error.movedTo = path
-  // Whether it landed is settled at the file's new name.
-  error.unanswered = unanswered
   return error
+}
+
+/**
+ * The saves of one file's typing that the typing has not taken in yet, oldest
+ * first. One stays, whatever became of others, until it is refused or a later
+ * one is known to have landed. Each is marked `landed`, or `lost` when no
+ * answer to it came; neither mark: it is still on its way.
+ */
+export function openSaves() {
+  let saves = []
+  return {
+    all: () => [...saves],
+    /** Whether the next save must first find out what the file holds of these. */
+    get unsettled() { return saves.some(save => save.lost || save.landed) },
+    sent(save) { if (!saves.includes(save)) saves.push(save) },
+    lost(save) { save.lost = true },
+    landed(save) {
+      Object.assign(save, { landed: true, lost: false })
+      if (saves.includes(save)) saves = saves.slice(saves.indexOf(save))
+    },
+    refused(save) { saves = saves.filter(other => other !== save) },
+  }
 }
 
 /** The server (this Möbius, or a shared project's host behind it) gave no
@@ -80,8 +103,8 @@ function gaveNoAnswer(cause) {
   return cause instanceof TypeError || cause?.brokeOff === true || [502, 503, 504].includes(cause?.status)
 }
 
-/** Send one save, exactly as it is named. Resolves to { saved, revision }:
- * the text the file holds now and its revision. */
+/** Send one save, exactly as it is named. Resolves to { save, saved,
+ * revision }: the text the file holds now and its revision. */
 async function send(source, path, save) {
   let response
   let saved
@@ -91,14 +114,13 @@ async function send(source, path, save) {
   } catch (cause) {
     // An answer that broke off on its way here is no answer either.
     if (response?.ok) cause.brokeOff = true
-    if (gaveNoAnswer(cause)) cause.unanswered = save
     throw cause
   }
   // It landed before, and the file has since become something else.
   if (saved.not_text) throw needsChoice({ notText: true })
   // The server combines a save with edits it did not include and
   // answers with the combined text.
-  return { saved: typeof saved.content === 'string' ? saved.content : save.text, revision: saved.revision || null }
+  return { save, saved: typeof saved.content === 'string' ? saved.content : save.text, revision: saved.revision || null }
 }
 
 /** The file as it is now: { content, revision }. */
@@ -113,62 +135,66 @@ async function readText(source, path) {
 }
 
 /**
- * What the project's changes since `save` was first sent say about it.
- * Two answers, neither of which gives the other:
- * `landed`: true, false, or null (they cannot say). A host that does not
- *   recognize a save sent again still names every save in its changes.
+ * What the project's changes since the oldest of `saves` was first sent say
+ * about them. Two answers, neither of which gives the other:
+ * `landed`: the newest that landed, false (none did), or null (they cannot
+ *   say). A host that does not recognize a save sent again still names every
+ *   save in its changes.
  * `at`: where the file the typing is in is now; null once it was deleted, or
- *   when the changes cannot tell which file that is. The save's own change
- *   says which file it landed in. One that never landed has only the name its
+ *   when the changes cannot tell which file that is. A save's own change says
+ *   which file it landed in. Saves that never landed have only the name their
  *   file was opened under: if that file moved away or was deleted and another
  *   took the name, the typing may have started in either.
  */
-async function savedBefore(source, save) {
-  if (!source.changes || save.since == null) return { landed: null, at: save.path }
+async function savedBefore(source, path, saves) {
+  // Without the changes: one still on its way says nothing against going on,
+  // but one that was lost may have landed after any that did.
+  const known = () => (saves.some(save => save.lost) ? null : saves.findLast(save => save.landed) || false)
+  const [oldest] = saves
+  if (!source.changes || oldest.since == null) return { landed: known(), at: path }
   let landed = null
-  let at = save.path
+  let complete = false
+  let at = oldest.path
   let reused = false
-  let after = save.since
+  let after = oldest.since
   for (let page = null; !page || page.truncated;) {
     const next = await jsonOrThrow(await source.changes(after), 'Project refresh failed:')
     const rows = next.changes || []
     // Only the first page can start after a stretch the log no longer keeps
     // (`truncated`, which also says there is more to read).
-    if (!page && !next.truncated) landed = false
-    for (const { txn_id: name, kind, path, prior_path: prior } of rows) {
-      if (name === save.id) {
-        landed = true
-        at = path
-      } else if (!path) continue
-      else if (at && kind === 'path_deleted' && isAtOrUnder(at, path)) at = null
-      else if (at && kind === 'path_moved' && prior && isAtOrUnder(at, prior)) at = movedPath(at, prior, path)
-      else if (at !== save.path && (path === save.path || (kind === 'path_moved' && isAtOrUnder(save.path, path)))) reused = true
+    if (!page && !next.truncated) complete = true
+    for (const { txn_id: name, kind, path: changed, prior_path: prior } of rows) {
+      const own = saves.find(save => save.id === name)
+      if (own) {
+        landed = own
+        at = changed
+      } else if (!changed) continue
+      else if (at && kind === 'path_deleted' && isAtOrUnder(at, changed)) at = null
+      else if (at && kind === 'path_moved' && prior && isAtOrUnder(at, prior)) at = movedPath(at, prior, changed)
+      else if (at !== oldest.path && (changed === oldest.path || (kind === 'path_moved' && isAtOrUnder(oldest.path, changed)))) reused = true
     }
     if (!rows.length || !(next.cursor > after)) break
     after = next.cursor
     page = next
   }
+  landed ||= complete ? false : known()
   return { landed, at: reused && !landed ? null : at }
 }
 
-/** Settle a save no answer came to, without sending it. Resolves to
- * { saved, revision } (what the file holds now) if it landed, or null if it
- * never did. */
-async function settle(source, path, save) {
-  try {
-    const { landed, at } = await savedBefore(source, save)
-    if (at && at !== path) throw movedTo(at, save)
-    if (landed === false && at) return null
-    const now = await readText(source, path)
-    // Whatever has this name now is not known to be the file typed in.
-    if (!at) throw needsChoice({ ...now, replaced: true })
-    // The file holds the save's own text: nothing to choose either way.
-    if (!landed && now.content !== save.text) throw needsChoice({ ...now, unsure: true })
-    return { saved: now.content, revision: now.revision }
-  } catch (cause) {
-    if (!cause.choice) cause.unanswered = save  // still to be settled the next time
-    throw cause
-  }
+/** Settle earlier saves, without sending any. Resolves to { save, saved,
+ * revision } (the newest that landed, and what the file holds now), or null
+ * if none did. */
+async function settle(source, path, saves) {
+  const { landed, at } = await savedBefore(source, path, saves)
+  if (at && at !== path) throw movedTo(at)
+  if (landed === false && at) return null
+  const now = await readText(source, path)
+  // Whatever has this name now is not known to be the file typed in.
+  if (!at) throw needsChoice({ ...now, replaced: true })
+  // The file holds a save's own text: nothing to choose either way.
+  const save = landed || saves.findLast(each => each.text === now.content)
+  if (!save) throw needsChoice({ ...now, unsure: true })
+  return { save, saved: now.content, revision: now.revision }
 }
 
 // The save each file's typing began last, on this page.
@@ -190,26 +216,32 @@ const newSaveId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b
  * readFile(path), changes?(after), keepVersion?(revision, text) }.
  * `typedFrom`: { revision, text } the typing started from, or null for a new
  * file. `since`: the newest project change known here (its cursor), or null.
- * `unanswered`: this file's last save when no answer to it came (the
- * rejection's `unanswered`), settled first. Resolves to { saved, revision }:
+ * `saves`: this file's earlier saves (openSaves), settled first; this one is
+ * noted there too, whatever becomes of it. Resolves to { saved, revision }:
  * the text the file holds now and its revision. Rejects with a `choice` (see
  * needsChoice) when only the person typing can go on: the file is gone or no
  * longer text, the typing and a newer edit changed the same lines on a source
- * whose server does not check combined saves, or nothing can say whether
- * `unanswered` landed. `overtaken()` says a later save of the file began: this
+ * whose server does not check combined saves, or nothing can say whether an
+ * earlier save landed. `overtaken()` says a later save of the file began: this
  * one then never goes on top of what it finds there, nor asks about it, and
  * rejects with `overtaken`.
  */
-export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, since = null, unanswered = null, overtaken = () => false }) {
+export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, since = null, saves = openSaves(), overtaken = () => false }) {
   const stillLast = () => {
     if (overtaken()) throw Object.assign(new Error('Newer typing in this file is being saved.'), { code: 'overtaken' })
+  }
+  const settleEarlier = async earlier => {
+    const found = await settle(source, path, earlier).finally(stillLast)
+    if (found) saves.landed(found.save)
+    return found
   }
   let mine = text
   let from = base
   let expected = baseRevision
   let opened = typedFrom
-  let again = unanswered
-  let landed = again && await settle(source, path, again).finally(stillLast)
+  let landed = saves.unsettled ? await settleEarlier(saves.all()) : null
+  // None landed: the newest that got no answer is sent again.
+  let again = landed ? null : saves.all().findLast(save => save.lost)
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     // `typed`: the editor's text this save stands for; `text`: that text
@@ -217,12 +249,23 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
     // `since`: where the changes that tell what became of it start.
     const save = again || { id: newSaveId(), path, since, typed: text, text: mine, from, expected, opened }
     if (!landed) {
+      const earlier = saves.all()
+      saves.sent(save)
       try {
         landed = await send(source, path, save)
+        saves.landed(save)
       } catch (cause) {
+        if (gaveNoAnswer(cause)) {
+          saves.lost(save)
+          throw cause
+        }
+        const conflict = cause?.code === 'file_revision_conflict'
+        const handOver = cause?.code === 'opened_revision_unavailable' && !handedOver && save.opened && source.keepVersion
+        // One sent before may have arrived the first time all the same.
+        if (!again || !(conflict || handOver)) saves.refused(save)
         // The server does not hold what this typing started from: hand it
         // over once, then save the same text again.
-        if (cause?.code === 'opened_revision_unavailable' && !handedOver && save.opened && source.keepVersion) {
+        if (handOver) {
           handedOver = true
           const kept = await source.keepVersion(save.opened.revision, save.opened.text)
           // Refused for room (413) or by a full disk (507): that is what to say.
@@ -230,20 +273,23 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
           if (!kept.ok) throw cause
           continue
         }
-        if (cause?.code !== 'file_revision_conflict') throw cause
-        if (cause.detail?.current_path) throw movedTo(cause.detail.current_path, again)
-        // The first sending may have arrived only now, just before this one.
-        if (again) landed = await settle(source, path, again).finally(stillLast)
+        if (!conflict) throw cause
+        if (cause.detail?.current_path) throw movedTo(cause.detail.current_path)
+        // What it ran into may be an earlier save, or its own first sending,
+        // that arrived only now.
+        if (earlier.length) landed = await settleEarlier(earlier)
+        if (again && !landed) saves.refused(again)
       }
     }
     if (landed) {
-      if (save.typed === text) return landed
+      const typed = landed.save.typed
+      if (typed === text) return { saved: landed.saved, revision: landed.revision }
       // Typed on since: that typing goes on from what the file holds now.
       stillLast()
-      const combined = takeInNewerText(source, { text, base: save.typed }, landed.saved)
+      const combined = takeInNewerText(source, { text, base: typed }, landed.saved)
       if (!combined) throw needsChoice({ content: landed.saved, revision: landed.revision })
       opened = combined.clashed
-        ? { revision: await textRevision(save.text), text: save.text }
+        ? { revision: await textRevision(landed.save.text), text: landed.save.text }
         : { revision: landed.revision, text: landed.saved }
       mine = combined.text
       from = landed.saved

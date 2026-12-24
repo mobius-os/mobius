@@ -25,7 +25,7 @@ import {
   writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { beginSave, saveFailure, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { beginSave, openSaves, saveFailure, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
@@ -219,13 +219,14 @@ export default function ProjectFinder({
   // (lib/typingCopies.js), and `leaving`, the files whose editor closed on
   // co-edited typing not yet confirmed, which its session sends for a moment
   // longer: path -> { draft, stop }.
-  // Per file, too: `unanswered`, the last save when no answer to it came. It
-  // may have landed, so the next save settles it before anything newer is
-  // merged with this typing (lib/projectTextSave.js). And `choices`, where
+  // Per file, too: `saves`, those this typing has not taken in yet. One that
+  // got no answer may have landed, so the next save settles them before
+  // anything newer is merged with this typing (lib/projectTextSave.js). The
+  // text here is not saved until that is done. And `choices`, where
   // only a choice can go on (a save's `choice`): nothing saves that file, by
   // itself, on Done or on leaving it, until the choice is made.
   const stay = useMemo(() => ({
-    copies: typingCopies(source.id), leaving: new Map(), unanswered: {}, choices: {}, open: true,
+    copies: typingCopies(source.id), leaving: new Map(), saves: {}, choices: {}, open: true,
   }), [source.id])
   const { copies } = stay
   // That typing is shown or saved here again: it goes on from here alone.
@@ -299,8 +300,8 @@ export default function ProjectFinder({
     }))
     if (live?.dirty && isAtOrUnder(live.selected, from)) settledRef.current = live.selected
     heldRef.current.moved(from, to)
-    stay.unanswered = Object.fromEntries(Object.entries(stay.unanswered)
-      .map(([path, save]) => [movedPath(path, from, to), save]))
+    stay.saves = Object.fromEntries(Object.entries(stay.saves)
+      .map(([path, saves]) => [movedPath(path, from, to), saves]))
     stay.choices = Object.fromEntries(Object.entries(stay.choices)
       .map(([path, card]) => [movedPath(path, from, to), card]))
     endLeaving(from)
@@ -315,7 +316,7 @@ export default function ProjectFinder({
   // What is known of the saves of a file's typing, or of all in a folder.
   const forgetSaves = useCallback(path => {
     for (const left of Object.keys(stay.choices)) if (isAtOrUnder(left, path)) liveOffRef.current.delete(left)
-    for (const known of [stay.unanswered, stay.choices, typedFromRef.current]) {
+    for (const known of [stay.saves, stay.choices, typedFromRef.current]) {
       for (const left of Object.keys(known)) if (isAtOrUnder(left, path)) delete known[left]
     }
   }, [stay])
@@ -465,7 +466,7 @@ export default function ProjectFinder({
   const loadedFileRef = useRef(null)
   const loaded = !!selected && loadedFileRef.current === selected
   // Text put back as it was is not saved either while a save of it has no answer.
-  const dirty = fileKind === 'text' && loaded && (content !== baseline || !!stay.unanswered[selected])
+  const dirty = fileKind === 'text' && loaded && (content !== baseline || !!stay.saves[selected]?.unsettled)
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
   // The save of the shown file under way: { path, text }.
   const savingRef = useRef(null)
@@ -487,7 +488,7 @@ export default function ProjectFinder({
   const changesCursorRef = useRef(null)
   const askChoice = useCallback((path, card) => {
     stay.choices[path] = card
-    delete stay.unanswered[path]
+    delete stay.saves[path]
     setNotSaved(current => (current?.held ? current : null))
     setRemoteChange(card)
   }, [stay])
@@ -515,6 +516,7 @@ export default function ProjectFinder({
       if (stay.choices[path]) throw Object.assign(new Error('This file waits for a choice.'), { choice: stay.choices[path] })
       endLeaving(path)
       const overtaken = beginSave(source, path)
+      const saves = stay.saves[path] ??= openSaves()
       try {
         // Text a co-editing session handed back comes without its revision.
         const revision = baseRevision || await textRevision(base)
@@ -522,17 +524,17 @@ export default function ProjectFinder({
         const typedFrom = noted ? { text: noted.text, revision: noted.revision || await textRevision(noted.text) } : { revision, text: base }
         const result = await saveTypedText(source, {
           path, text, base, baseRevision: revision, typedFrom, overtaken,
-          since: changesCursorRef.current, unanswered: stay.unanswered[path],
+          since: changesCursorRef.current, saves,
         })
         if (noted && typedFromRef.current[path] === noted) delete typedFromRef.current[path]
-        if (!overtaken()) delete stay.unanswered[path]
+        // The typing goes on from what the file holds now. A later save's does so itself.
+        if (!overtaken()) delete stay.saves[path]
         return result
       } catch (cause) {
-        // What became of the file's typing is a later save's to say.
-        if (!overtaken()) {
-          if (cause?.unanswered) stay.unanswered[path] = cause.unanswered
-          else delete stay.unanswered[path]
-          if (cause?.choice) stay.choices[path] = cause.choice
+        // What to ask about the file's typing is a later save's to say.
+        if (!overtaken() && cause?.choice) {
+          delete stay.saves[path]
+          stay.choices[path] = cause.choice
         }
         throw cause
       }
@@ -576,7 +578,7 @@ export default function ProjectFinder({
     // The page or the file can go before this renders.
     copies.note(shownRef.current.selected, text)
     if (liveUpRef.current && liveUpRef.current === liveFileRef.current?.selected) setBaseline(text)
-    else shownRef.current = { ...shownRef.current, content: text, dirty: text !== shownRef.current.baseline || !!stay.unanswered[shownRef.current.selected] }
+    else shownRef.current = { ...shownRef.current, content: text, dirty: text !== shownRef.current.baseline || !!stay.saves[shownRef.current.selected]?.unsettled }
   }, [copies, stay])
   // Co-editing ended. Typing it could not get confirmed goes the ordinary
   // way, which combines it with the file line by line (typing the server did
@@ -654,7 +656,7 @@ export default function ProjectFinder({
           liveUpRef.current = selected
           beginSave(source, selected)
           heldRef.current.release(selected)
-          delete stay.unanswered[selected]
+          delete stay.saves[selected]
           if (liveFileRef.current?.selected !== selected) return
           delete stay.choices[selected]
           setContent(text); setBaseline(text); setRemoteChange(null); setNotSaved(null)
@@ -843,7 +845,7 @@ export default function ProjectFinder({
       return undefined
     }
     // Opened as the file is now: nothing typed here is waiting to be saved.
-    delete stay.unanswered[selected]
+    delete stay.saves[selected]
     delete stay.choices[selected]
     const controller = new AbortController()
     let active = true
@@ -972,7 +974,7 @@ export default function ProjectFinder({
       if (!force && savingRef.current) return
       // What this read found may be this editor's own save, with or without
       // someone's edit on top: settle that save before merging anything.
-      if (!force && stay.unanswered[selectedAtStart]) {
+      if (!force && stay.saves[selectedAtStart]?.unsettled) {
         void saveFileRef.current?.()
         return
       }
