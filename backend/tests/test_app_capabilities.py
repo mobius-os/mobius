@@ -62,6 +62,7 @@ def test_legacy_closed_defaults_do_not_manufacture_capability_changes():
     "identity_manage",
     "credits_manage",
     "railway_manage",
+    "store_review",
     "helper_activity_read",
   ):
     legacy["data"].pop(field)
@@ -110,6 +111,7 @@ def test_legacy_public_storage_closed_shapes_equal_current_default(legacy_public
     (("data", "identity_manage"), True),
     (("data", "credits_manage"), True),
     (("data", "railway_manage"), True),
+    (("data", "store_review"), True),
     (("data", "helper_activity_read"), True),
     (("data", "spend_credits"), ["ana/prompts"]),
     (("data", "check_credits_charges"), ["prompts"]),
@@ -123,7 +125,7 @@ def test_legacy_receipt_still_reports_real_new_grants(path, value):
   installed.pop("public")
   for field in (
     "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-    "helper_activity_read",
+    "store_review", "helper_activity_read",
   ):
     installed["data"].pop(field)
   candidate = json.loads(json.dumps(installed))
@@ -1784,6 +1786,7 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
 @pytest.mark.parametrize(
   ("grant", "value"),
   [
+    ("store_review", True),
     ("helper_activity_read", True),
     ("location_history_read", True),
     ("identity_manage", True),
