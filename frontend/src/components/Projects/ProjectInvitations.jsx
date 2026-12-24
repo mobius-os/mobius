@@ -4,7 +4,7 @@ import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
-import ProjectTypeIcon from './ProjectTypeIcon.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './ProjectInvitations.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -91,7 +91,7 @@ export default function ProjectInvitations({ onOpenRemote }) {
         <div className="project-invitations__list">
           {pending.map(row => (
             <div className="project-invitations__invite" key={row.id}>
-              <span className="project-invitations__icon"><ProjectTypeIcon value={row.project_type} size={20} aria-hidden="true" /></span>
+              <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
               <span className="projects-collection__copy">
                 <strong>{row.project_name}</strong>
                 <small>{row.expired ? `@${row.from_handle}’s invitation expired` : `@${row.from_handle} invited you · ${roleLabel(row.role)}`}</small>
@@ -115,7 +115,7 @@ export default function ProjectInvitations({ onOpenRemote }) {
           {shared.map(row => (
             <div className="projects-collection__row" key={row.id}>
               <button type="button" className="projects-collection__main" disabled={!!busy || row.access_expired} onClick={() => void open(row)}>
-                <span className="project-invitations__icon"><ProjectTypeIcon value={row.project_type} size={20} aria-hidden="true" /></span>
+                <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
                 <span className="projects-collection__copy">
                   <strong>{row.project_name}</strong>
                   <small>{row.access_expired ? `Access expired · ask @${row.from_handle} to invite you again` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>

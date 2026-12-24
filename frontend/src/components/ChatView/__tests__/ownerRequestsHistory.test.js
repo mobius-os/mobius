@@ -25,7 +25,8 @@ const vite = await createSsrRenderServer({
   }],
 })
 after(() => vite.close())
-const { AnsweredBlock, AsideTrace } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { AnsweredBlock, AsideTrace, MessageApprovalRecord } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { isAnswerRecord, isMessageApproval, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
@@ -61,12 +62,12 @@ test('an answer leaves the block read-only with no duplicate unanswered trace', 
   assert.equal((html.match(/qcard__submit/g) || []).length, 1)
 })
 
-test('a Restart now pressed from the block shows in its record as it stands: requested, then restarted', () => {
+test('a Restart now pressed from the block shows in its record as it stands: requested, then restarted or refused', () => {
   const asked = { id: 'r-restart', kind: 'restart', prompt: 'Restart Möbius now?', options: [] }
-  const record = status => renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
+  const record = (status, reason) => renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'pick', kind: 'question', prompt: 'Which one?', selected: ['A'], chosen: ['0'],
       asked: { id: 'r-pick', kind: 'question', prompt: 'Which one?', options: [{ id: '0', label: 'A' }] } },
-    { key: 'restart', kind: 'restart', prompt: asked.prompt, restart: status, asked },
+    { key: 'restart', kind: 'restart', prompt: asked.prompt, restart: status, restart_reason: reason, asked },
   ] }))
   const requested = record('restart_requested')
   assert.match(requested, /Restart now/)
@@ -76,6 +77,11 @@ test('a Restart now pressed from the block shows in its record as it stands: req
   assert.match(restarted, /Möbius restarted/)
   assert.doesNotMatch(restarted, /Requested\. Restarts once work finishes|not answered here/)
   assert.equal((restarted.match(/aria-checked="true"/g) || []).length, 2, 'A and Restart now')
+  // Refused after it was accepted: never "restarted", and why when it is known.
+  const locked = record('restart_refused', 'platform_source_locked')
+  assert.match(locked, /Not restarted: Git had Möbius’s own source locked/)
+  assert.match(record('restart_refused'), /Not restarted; nothing was stopped/)
+  assert.doesNotMatch(locked, /Möbius restarted|Requested\. Restarts/)
 })
 
 test('a record saved before answers kept their request shows its picks and text in the block layout', () => {
@@ -94,6 +100,23 @@ test('a record saved before answers kept their request shows its picks and text 
   // foot with a lone "Submitted" under one reply.
   assert.match(html, /owner-requests--record-bare/)
   assert.doesNotMatch(html, /owner-requests__foot|Submitted/)
+})
+
+test('an approval the owner gave in a message they typed shows its action and their words, never a tapped card', () => {
+  // The record the server writes (owner_input_requests.stage_owner_message_record).
+  const record = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_message_approval',
+    cid: 'owner-message-approval:r-1', content: '', owner_answers: [
+      { key: 'pr-status-abc', kind: 'approval', prompt: 'Merge example/project#7 at aaaaaaa',
+        selected: ['Approved in your message'], text: '\u201cYes, merge it once the review is all clear.\u201d' },
+    ] }
+  assert.equal(isAnswerRecord(record), true)
+  assert.deepEqual(recordedSettlementIds([record]), [], 'it settles no request the block draws')
+  assert.equal(isMessageApproval(record), true)
+  assert.equal(isMessageApproval({ ...record, continuation_reason: 'question_answer' }), false)
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: record.owner_answers }))
+  assert.match(html, /You approved: Merge example\/project#7 at aaaaaaa/)
+  assert.match(html, /hidden="">In your message: \u201cYes, merge it once the review is all clear\.\u201d/)
+  assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
 })
 
 test('an answer another participant gave is not credited to the owner', () => {
@@ -130,7 +153,7 @@ test('an owner_input row says what was asked, by kind, and a stretch counts them
     [{ op: 'update', key: 'tone', prompt: 'How formal now?' }, 'Updated a question', 'Updating a question'],
     [{ op: 'update', key: 'p', kind: 'approval' }, 'Updated an approval request', 'Updating an approval request'],
     [{ op: 'withdraw', key: 'tone', reason: 'Moot' }, 'Withdrew a question', 'Withdrawing a question'],
-    [{ op: 'resolve', key: 'tone', answer: 'Plain' }, 'Marked a question answered', 'Marking a question answered'],
+    [{ op: 'resolve', key: 'tone', answer: 'Plain' }, 'Recorded an answer', 'Recording an answer'],
     [{ op: 'list' }, 'Checked open questions', 'Checking open questions'],
   ]
   for (const [input, past, present] of cases) {
@@ -152,6 +175,7 @@ const askJson = JSON.stringify({
 
 test('what an owner_input call asked is read from JSON or key=value input', () => {
   assert.deepEqual(ownerInputAsked({ tool: 'mcp__mobius_control__owner_input', input: askJson }), {
+    count: 1, failed: false, error: '', answer: '', source: '', reason: '',
     op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
     options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now', description: '' }],
   })
@@ -180,8 +204,41 @@ test('a request closed without an answer uses the same quiet trace, not an empty
   const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
   // Its record draws nothing where it was closed; its trace stands for it.
   assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [] })), '')
-  const trace = renderToStaticMarkup(createElement(AsideTrace, { asked: [closed, { ...closed, id: 'r-tone' }] }))
+  const render = () => renderToStaticMarkup(createElement(AsideTrace, {
+    chatId: 'old', rowKey: 'mark', asked: [closed, { ...closed, id: 'r-tone' }],
+  }))
+  assert.match(render(), /aria-expanded="false"[\s\S]*trace-list" hidden/)
+  persistDisclosureOpen('old', 'mark', true)
+  const trace = render()
+  assert.match(trace, /aria-expanded="true"/)
+  assert.doesNotMatch(trace, /trace-list" hidden/)
   assert.match(trace, /What is it called\?/)
   assert.equal((trace.match(/<li title="What is it called\?"/g) || []).length, 2)
-  assert.doesNotMatch(trace, /<button|aria-expanded|qcard|Submitted/)
+  assert.doesNotMatch(trace, /<input|<textarea|qcard|Submitted/)
+})
+
+test('a refused attempt and a recorded answer stay distinct live and on compact reload', () => {
+  const base = { type: 'tool', tool: 'mobius_control:owner_input', status: 'done' }
+  const input = JSON.stringify({ op: 'resolve', key: 'format', source: 'owner_message', answer: 'Plain text' })
+  const saved = { ...base, input, resolution_prompt: 'Which format?' }
+  const failed = { ...base, input, output: JSON.stringify({ content: [
+    { type: 'text', text: JSON.stringify({ error: { code: 'refused', message: 'A reason is required.' } }) },
+  ] }) }
+  const compact = (failed, count = 1) => ({ ...base, request_summary: { op: 'resolve', kind: 'question', failed, count } })
+  assert.equal(toolCallLabel({ ...saved, observation: { outcome: 'failed' } }), 'Could not record an answer')
+  assert.equal(toolCallLabel({ ...saved, output_exit_code: 1 }), 'Could not record an answer')
+  const rejected = { ...base, input, output: JSON.stringify({ isError: true, content: [{ text: 'Invalid request' }] }) }
+  assert.equal(toolCallLabel(rejected), 'Could not record an answer')
+  assert.equal(toolGroupPastSummary([failed, rejected]), '2 failed attempts to record an answer')
+  assert.equal(toolGroupPastSummary([failed, saved]), 'Could not record an answer, recorded an answer')
+  assert.equal(toolGroupPastSummary([compact(true), compact(false)]), toolGroupPastSummary([failed, saved]))
+  assert.equal(toolGroupPastSummary([compact(false, 4)]), 'Recorded 4 answers')
+  assert.equal(toolGroupPastSummary([base]), 'Question activity')
+  persistDisclosureOpen('ch', 'answer', true)
+  const render = t => renderToStaticMarkup(createElement(ToolBlock, { t, chatId: 'ch', disclosureKey: 'answer' }))
+  assert.match(render(saved), /Which format\?[\s\S]*From your message[\s\S]*Plain text/)
+  assert.match(render(failed), /Could not record an answer[\s\S]*A reason is required/)
+  assert.doesNotMatch(render(failed), /Plain text|From your message/)
+  assert.match(render({ ...base, input: 'op=resolve, source=found, answer=Markdown, reason=Export settings' }),
+    /Found by the agent[\s\S]*Markdown[\s\S]*Export settings/)
 })

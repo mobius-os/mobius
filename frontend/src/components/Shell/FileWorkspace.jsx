@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
 import { workspaceFileName } from '../../lib/workspaceFile.js'
-import ProjectPdfPreview from '../Projects/ProjectPdfPreview.jsx'
+import ProjectPdfPreview, { PdfPages, PdfZoom, pdfZoomActions, usePdfView } from '../Projects/ProjectPdfPreview.jsx'
+import ProjectToolbar, { ToolbarActions } from '../Projects/ProjectToolbar.jsx'
 import '../Projects/Projects.css'
 import './FileWorkspace.css'
 
@@ -37,6 +38,7 @@ export default function FileWorkspace({ path, onBack }) {
   const [view, setView] = useState(null)
   const [downloadError, setDownloadError] = useState('')
   const [downloading, setDownloading] = useState(false)
+  const pdfView = usePdfView()
   const current = view?.revision === revision ? view : null
 
   useEffect(() => {
@@ -122,7 +124,16 @@ export default function FileWorkspace({ path, onBack }) {
           kind: 'no-preview', text: 'This image couldn’t be displayed.', url: current.url, revision: current.revision,
         })} />
       </div>}
-      {current?.kind === 'pdf' && <ProjectPdfPreview title={name} data={current.data} />}
+      {current?.kind === 'pdf' && <>
+        {pdfView.shown && <ProjectToolbar>
+          <PdfPages view={pdfView} />
+          <PdfZoom view={pdfView} />
+          <div className="project-toolbar__end">
+            <ToolbarActions actions={pdfZoomActions(pdfView).map(action => ({ ...action, inMenu: true }))} />
+          </div>
+        </ProjectToolbar>}
+        <ProjectPdfPreview title={name} data={current.data} view={pdfView} />
+      </>}
     </section>
   )
 }

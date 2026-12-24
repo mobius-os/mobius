@@ -537,6 +537,35 @@ async def test_usage_refusal_holds_last_reading_and_backs_off_before_probing(
 
 
 @pytest.mark.asyncio
+async def test_an_unavailable_answer_says_whether_the_provider_refused(
+  monkeypatch, tmp_path,
+):
+  from app import provider_usage
+
+  refused = provider_usage.ProviderUsageRefused(
+    "claude", provider_usage._PROVIDER_USAGE_STALE_SECONDS * 2,
+  )
+  clock, probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path,
+    [refused, refused, provider_usage._unavailable()],
+  )
+  await read()
+  clock[0] += provider_usage._PROVIDER_USAGE_FRESH_SECONDS
+  assert (await read())["stale"]
+  # The old reading expires inside the backoff, then a new probe is refused.
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS + 1
+  expired = await read()
+  assert expired["state"] == "unavailable" and expired["refused"] is True
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS
+  assert (await read())["refused"] is True
+  assert (await read())["refused"] is True
+  assert len(probes) == 3
+  # Nothing to read is not a refusal.
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS * 2
+  assert not (await read()).get("refused")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("header", ["inf", "1e309"])
 async def test_unusable_retry_after_does_not_stop_future_usage_probes(
   monkeypatch, tmp_path, header,
@@ -2713,3 +2742,24 @@ async def test_a_disconnect_and_a_later_failing_probe_cannot_revive_the_old_read
   assert (await disconnecting)["state"] == "disconnected"
   assert (await failing)["state"] == "unavailable"
   assert not provider_usage._last_reading_path(data_dir, "codex").exists()
+
+
+@pytest.mark.parametrize(("window_id", "model", "expected"), [
+  ("seven_day", "claude-opus-5-5", False),
+  ("extra_usage", "claude-opus-5-5", True),
+  ("seven_day_oauth_apps", "claude-opus-5-5", True),
+  ("seven_day_sonnet", "claude-opus-5-5", True),
+  ("seven_day_opus", "claude-opus-5-5", False),
+  ("seven_day_opus", None, False),
+  ("a_new_window", "claude-opus-5-5", False),
+])
+def test_only_windows_that_limit_the_model_block_an_allowance(
+  window_id, model, expected,
+):
+  from app import provider_usage
+
+  snapshot = provider_usage.normalize_claude_usage({
+    "five_hour": {"utilization": 6},
+    window_id: {"utilization": 100},
+  })
+  assert provider_usage.usage_confirms_allowance(snapshot, model) is expected

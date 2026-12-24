@@ -4,7 +4,6 @@
 // changing the same glyph's weight or opacity on its own.
 import { createElement } from 'react'
 import {
-  Chat,
   ComposeEditSquare,
   Grid,
   Folder,
@@ -22,7 +21,6 @@ function navigationIcon(Icon) {
   }
 }
 
-export const ChatNavIcon = navigationIcon(Chat)
 export const NewChatNavIcon = navigationIcon(ComposeEditSquare)
 export const AppsNavIcon = navigationIcon(Grid)
 export const ProjectsNavIcon = navigationIcon(Folder)

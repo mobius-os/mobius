@@ -60,10 +60,12 @@ const hooks = shimHooksFor({
 const vite = await createSsrRenderServer({ plugins: [stubs, hooks] })
 const { default: MemberProject } = await vite.ssrLoadModule('/src/components/Projects/MemberProject.jsx')
 const { GuestChatList } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx')
+const { default: ProjectChatList } = await vite.ssrLoadModule('/src/components/Projects/ProjectChatList.jsx')
 const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModule('/src/lib/chatEmbed.js')
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
+const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
 const { inviteDigest } = await vite.ssrLoadModule('/src/lib/projectGuestSession.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
@@ -180,6 +182,20 @@ test('untouched blanks stay off a member’s list, except the one open now', () 
   )), /Nothing yet/)
 })
 
+test('a member’s chat row is the owner’s project chat row, without the status column', () => {
+  const chat = { id: 'c1', title: '', mine: true, shared: true, has_messages: true }
+  const inClient = element => renderToStaticMarkup(React.createElement(QueryClientProvider, { client: new QueryClient() }, element))
+  const member = inClient(React.createElement(GuestChatList, { projectId: 'project-9', chats: [chat], activeChatId: 'c1', onOpenChat() {} }))
+  const owner = inClient(React.createElement(ProjectChatList, {
+    chats: [chat], pinnedChatIds: new Set(), chatActions: {}, activeChatId: 'c1', onOpenChat() {},
+  }))
+  const row = markup => markup.match(/<button[^]*?<\/button>/)[0]
+  // Same row, same untitled fallback and status word; only the owner's list
+  // carries the sidebar's marker column.
+  assert.equal(row(member), row(owner).replace(/<span class="drawer__status-slot">[^]*?<\/span><\/button>$/, '</button>'))
+  assert.match(row(member), /class="drawer__item project-chat-row drawer__item--active" aria-current="page" data-chat-id="c1"><span class="drawer__item-text">New chat<\/span><small class="project-chat-row__status">Shared<\/small><\/button>/)
+})
+
 test('a project’s chat opens as a project’s, so its frame greets and reads at the owner’s size; an app’s stays bare', async () => {
   assert.equal(isProjectChatInstance(`${PROJECT_CHAT_EMBED_ID}:3:1700000000000`), true)
   assert.equal(isProjectChatInstance('42:3:1700000000000'), false)
@@ -281,7 +297,8 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
       },
     },
     addEventListener: (type, fn) => listeners.set(type, fn),
-    removeEventListener: type => listeners.delete(type),
+    // As a browser does: one listener's going leaves another of its type.
+    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type) },
     setTimeout() {},
     setInterval: (fn, ms) => { const handle = timers.size + 1; timers.set(handle, { fn, ms }); return handle },
     clearInterval: handle => timers.delete(handle),
@@ -446,6 +463,17 @@ test('joining keeps the pass for this browser, with only a digest of the spent i
     assert.deepEqual(page.kept(), { token: 'member-pass', invite: await inviteDigest(secret) })
     assert.equal(page.values.get(SESSION_KEY).includes(secret), false)
     assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+  } finally {
+    page.close()
+  }
+})
+
+test('the invitation screen promises no role: every member is a full collaborator', async () => {
+  const page = openSharePage({ path: '/project-invite', hash: '#invitation-secret-0123456789abcdef' })
+  try {
+    await settle(() => page.all().some(element => element.type === 'input'))
+    const intro = page.all().find(element => element.type === 'span' && typeof element.props.children === 'string' && element.props.children.startsWith('Your access'))
+    assert.equal(intro.props.children, 'Your access is limited to the project in this invitation. The owner can remove your access at any time.')
   } finally {
     page.close()
   }
@@ -984,6 +1012,37 @@ test('unsaved Knowledge text is held by file, replaced on each report, and forgo
   assert.deepEqual(unsavedKnowledgeSnapshot(), [])
 })
 
+test('leaving with unsaved Settings text offers it to copy and keeps nothing behind; staying keeps it', async () => {
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
+  const drafts = projectDraftStore('project-9')
+  try {
+    await flush()
+    drafts.update('AGENTS.md', { text: 'my rules', revision: 'r1', base: '' })
+    reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my rules' }])
+    const exit = page.workspace().props.exit
+    // Cancelled, then not confirmed by the server: still here, still kept.
+    await exit.onClick()
+    page.share.leave = async () => ({ ok: false, status: 503 })
+    page.share.answers.push(true, false)
+    await exit.onClick()
+    await flush()
+    assert.ok(page.workspace())
+    assert.equal(drafts.get()['AGENTS.md'].text, 'my rules')
+
+    page.share.leave = async () => ({ ok: true, status: 204 })
+    page.share.answers.push(true)
+    await exit.onClick()
+    await flush()
+    assert.ok(page.leftScreen())
+    assert.deepEqual(page.all().find(element => element.type === UnsavedTextToCopy).props.drafts.map(entry => entry.text), ['my rules'])
+    assert.deepEqual(drafts.get(), {}, 'the browser no longer asks for a project they left')
+  } finally {
+    reportUnsavedKnowledge('guest-editor', [])
+    drafts.clear()
+    page.close()
+  }
+})
+
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
   const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
   try {
@@ -992,8 +1051,10 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
     const { all, listeners, view } = page
     assert.ok(page.workspace())
+    projectDraftStore('project-9').update('AGENTS.md', { text: 'my unsaved rules', revision: 'r1', base: '' })
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
+    assert.deepEqual(projectDraftStore('project-9').get(), {})
     // The workspace goes, and with it the editor's report.
     reportUnsavedKnowledge('guest-editor', [])
     view.rerender()

@@ -26,38 +26,6 @@
   margin: 0 auto 14px;
 }
 
-.setup__progress {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  margin-bottom: 18px;
-  color: var(--muted);
-}
-
-.setup__progress-text {
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-}
-
-.setup__progress-track {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.setup__progress-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--border);
-}
-
-.setup__progress-dot--active {
-  background: var(--accent);
-}
-
 .setup__title {
   font-size: 22px;
   font-weight: 700;
@@ -107,8 +75,7 @@
 }
 
 .setup__input:focus,
-.setup__input:focus-visible,
-.setup__select:focus-visible {
+.setup__input:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-dim);
 }
@@ -116,13 +83,6 @@
 .setup__error {
   color: var(--danger);
   font-size: 13px;
-}
-
-.setup__success {
-  margin: 14px 0 0;
-  color: var(--text);
-  font-size: 13px;
-  text-align: center;
 }
 
 .setup__hint {
@@ -142,19 +102,6 @@
   cursor: pointer;
 }
 
-.setup__btn--full {
-  width: 100%;
-}
-
-/* "Sign in with Claude" sits directly in the card, not in a form —
-   center it and let it size to its content. */
-.setup__card > .setup__btn:not(.setup__btn--full) {
-  display: block;
-  margin: 0 auto;
-  width: fit-content;
-  padding: 10px 24px;
-}
-
 .setup__btn:hover:not(:disabled) {
   background: var(--accent-fill-hover, var(--accent-hover));
 }
@@ -165,173 +112,9 @@
 }
 
 .setup__btn:focus-visible,
-.setup__skip:focus-visible,
-.setup__subtitle a:focus-visible,
-.setup__auth-msg a:focus-visible {
+.setup__subtitle a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-.setup__auth-pending {
-  text-align: center;
-  padding: 16px 0;
-}
-
-.setup__auth-msg {
-  font-size: 14px;
-  color: var(--muted);
-  margin-bottom: 8px;
-}
-
-.setup__auth-msg a {
-  color: inherit;
-  text-underline-offset: 2px;
-  text-decoration: underline;
-}
-
-.setup__auth-waiting {
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.setup__auth-done {
-  text-align: center;
-  padding: 8px 0;
-}
-
-.setup__auth-success {
-  font-size: 14px;
-  color: var(--text);
-  margin-bottom: 16px;
-}
-
-.setup__badge {
-  display: inline-block;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 10px;
-  margin-left: 8px;
-  text-transform: capitalize;
-}
-
-/* Provider list in the connect-AI step uses the shared
-   .settings__providers + .provider-row styles from ProviderAuth.css. */
-.setup__card .settings__providers {
-  margin-bottom: 16px;
-}
-
-.setup__provider-status {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.setup__provider-error {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 0 0 16px;
-  color: var(--danger);
-  font-size: 13px;
-}
-
-.setup__provider-error button {
-  flex: none;
-  min-height: 32px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.setup__provider-error button:hover {
-  background: var(--accent-dim);
-}
-
-.setup__provider-error button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.setup__select {
-  width: 100%;
-  min-height: 38px;
-  box-sizing: border-box;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--text);
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 13px;
-  outline: none;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-
-.setup__select:disabled {
-  opacity: 0.62;
-  cursor: not-allowed;
-}
-
-.setup__skip-warn {
-  margin-top: 16px;
-  font-size: 12px;
-  color: var(--text);
-  text-align: center;
-}
-
-.setup__skip {
-  display: block;
-  width: 100%;
-  margin-top: 16px;
-  padding: 8px;
-  background: none;
-  border: none;
-  color: var(--muted);
-  font-size: 13px;
-  cursor: pointer;
-  text-align: center;
-  border-radius: 6px;
-}
-
-.setup__skip:hover {
-  color: var(--text);
-}
-
-.setup__auth-help {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 12px 14px;
-  font-size: 13px;
-  color: var(--muted);
-  margin-top: 10px;
-}
-
-.setup__auth-help p {
-  margin-bottom: 6px;
-}
-
-.setup__auth-help p:last-of-type {
-  margin-bottom: 8px;
-}
-
-.setup__auth-help-cmd {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-all;
-  margin: 0;
 }
 
 @media (max-width: 520px), (max-height: 720px) {

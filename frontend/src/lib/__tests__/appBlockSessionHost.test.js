@@ -60,6 +60,9 @@ test('an owner event is posted once, only to the generation it was dispatched fo
   const event = { sessionId: 's', generation: 2, key: 'send:a', event: 'confirm', nonce: 'n1', extra: 'dropped' }
   assert.deepEqual(blockEventDelivery({ session, event, document, sentNonce: null }),
     { type: 'moebius:app-block-action', sessionId: 's', generation: 2, key: 'send:a', event: 'confirm', nonce: 'n1' })
+  const confirmation = [{ title: 'Shown', facts: [] }]
+  const delivered = blockEventDelivery({ session, event: { ...event, confirmation, label: 'Send 2' }, document, sentNonce: null })
+  assert.deepEqual([delivered.confirmation, delivered.label], [confirmation, 'Send 2'], 'a confirm names what was on screen')
   assert.equal(blockEventDelivery({ session, event, document, sentNonce: 'n1' }), null, 'never replayed')
   assert.equal(blockEventDelivery({ session, event, document: { generation: 3, supported: true }, sentNonce: null }), null,
     'a promoted or reloaded document never receives the previous document event')

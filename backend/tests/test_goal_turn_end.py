@@ -327,31 +327,35 @@ async def test_second_unhanded_ending_preserves_goal_and_records_durable_recover
 
 
 def test_resource_and_restart_recovery_cannot_reset_the_settlement_budget(db, chat):
-  from app.continuations import recovery_attempted
+  from app.continuations import goal_follow_up_allowed
   _add_goal_run(db, chat)
   first = get_writer().submit(PromotePending(
     chat_id=chat.id, run_token="provisional", ending_run_token="goal-run",
   )).result(timeout=5)
   token = first["promoted"]["_run_token"]
   db.expire_all()
-  db.get(models.ChatRun, token).status = "completed"
+  settlement = db.get(models.ChatRun, token)
+  settlement.status = "completed"
+  goal = db.get(models.ChatGoal, "goal-run")
+  # StartContinuation copies the follow-up's mark onto its physical retry.
   recovered = models.ChatRun(id="resource-recovery", chat_id=chat.id, goal_id="goal-run",
-    status="running", continuation_json={"reason": "restart", "supersedes_run_token": token})
+    status="running", continuation_json={"reason": "restart", "supersedes_run_token": token,
+      "goal_follow_up": settlement.continuation_json["goal_follow_up"]})
   db.add(recovered)
   db.commit()
-  assert recovery_attempted(db, recovered, reason="goal_settlement") is True
+  assert goal_follow_up_allowed(db, recovered, goal) is False
   recovered.continuation_json = {"reason": "manual", "supersedes_run_token": token}
   db.commit()
-  assert recovery_attempted(db, recovered, reason="goal_settlement") is False
+  assert goal_follow_up_allowed(db, recovered, goal) is True
 
 
-def test_unknown_recovery_history_stays_closed_without_claiming_an_attempt(db, chat):
-  from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
+def test_a_follow_up_from_before_progress_marks_stays_spent(db, chat):
+  from app.continuations import goal_follow_up_allowed, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
   _add_goal_run(db, chat)
   run = db.get(models.ChatRun, "goal-run")
-  run.continuation_json = {"reason": "restart", "supersedes_run_token": "missing"}
+  run.continuation_json = {"reason": "goal_settlement", "goal_id": "goal-run"}
   db.commit()
-  assert recovery_attempted(db, run, reason="goal_settlement") is True
+  assert goal_follow_up_allowed(db, run, db.get(models.ChatGoal, "goal-run")) is False
   assert "after one recovery attempt" not in GOAL_SETTLEMENT_UNFINISHED_MESSAGE
   assert "This Goal is unfinished. Resume to continue." in GOAL_SETTLEMENT_UNFINISHED_MESSAGE
 
@@ -597,7 +601,7 @@ def test_stop_retires_a_legacy_goal_handoff_and_holds_owner_text(db, chat):
 def test_successor_goal_gets_its_own_settlement_after_prior_goal_settled_in_same_turn(db, chat):
   from app.chat_writer import PromoteRunToGoal
   from app.goals import update_goal_record
-  from app.continuations import recovery_attempted
+  from app.continuations import goal_follow_up_allowed
   _add_goal_run(db, chat, plan=None)
   first = get_writer().submit(PromotePending(
     chat_id=chat.id, run_token="first-settlement", ending_run_token="goal-run",
@@ -616,7 +620,8 @@ def test_successor_goal_gets_its_own_settlement_after_prior_goal_settled_in_same
   run = db.get(models.ChatRun, token_a)
   assert run.goal_id == promoted["goal_id"] != goal_a.id
   assert run.continuation_json["goal_id"] == goal_a.id
-  assert recovery_attempted(db, run, reason="goal_settlement") is False
+  goal_b = db.get(models.ChatGoal, promoted["goal_id"])
+  assert goal_follow_up_allowed(db, run, goal_b) is True
   second = get_writer().submit(PromotePending(
     chat_id=chat.id, run_token="second-settlement", ending_run_token=token_a,
   )).result(timeout=5)
@@ -625,23 +630,26 @@ def test_successor_goal_gets_its_own_settlement_after_prior_goal_settled_in_same
   db.expire_all()
   settlement_b = db.get(models.ChatRun, token_b)
   assert settlement_b.goal_id == promoted["goal_id"]
-  assert recovery_attempted(db, settlement_b, reason="goal_settlement") is True
+  goal_b = db.get(models.ChatGoal, promoted["goal_id"])
+  assert goal_follow_up_allowed(db, settlement_b, goal_b) is False
   # Restart and resource recovery of B do not create another B allowance.
   for reason in ("restart", "clean_recovery"):
     recovered = models.ChatRun(id="b-" + reason, chat_id=chat.id,
       status="running", goal_id=settlement_b.goal_id,
       continuation_json={"reason": reason, "goal_id": settlement_b.goal_id,
-                         "supersedes_run_token": token_b})
+                         "supersedes_run_token": token_b,
+                         "goal_follow_up": settlement_b.continuation_json["goal_follow_up"]})
     db.add(recovered); db.flush()
-    assert recovery_attempted(db, recovered, reason="goal_settlement") is True
+    assert goal_follow_up_allowed(db, recovered, goal_b) is False
 
 
 @pytest.mark.parametrize("old_status", ["open", "stopped", "missing", "foreign"])
 def test_unproven_goal_change_never_resets_settlement_budget(db, chat, old_status):
-  from app.continuations import recovery_attempted
+  from app.continuations import goal_follow_up_allowed
   current = models.ChatGoal(id="B", chat_id=chat.id, objective="B")
   run = models.ChatRun(id="rebound", chat_id=chat.id, status="running", goal_id="B",
-    continuation_json={"reason": "goal_settlement", "goal_id": "A"})
+    continuation_json={"reason": "goal_settlement", "goal_id": "A",
+                       "goal_follow_up": {"goal_id": "A", "completed_tasks": 0}})
   db.add_all([current, run])
   if old_status != "missing":
     parent_chat = chat.id
@@ -651,33 +659,17 @@ def test_unproven_goal_change_never_resets_settlement_budget(db, chat, old_statu
     db.add(models.ChatGoal(id="A", chat_id=parent_chat, objective="A",
       status="completed" if old_status == "foreign" else old_status))
   db.commit()
-  assert recovery_attempted(db, run, reason="goal_settlement") is True
+  assert goal_follow_up_allowed(db, run, current) is False
 
 
 @pytest.mark.parametrize("reason", ["restart", "clean_recovery", "manual"])
 def test_explicit_goalless_continuation_cannot_spend_new_goals_settlement(db, chat, reason):
-  from app.continuations import recovery_attempted
+  from app.continuations import goal_follow_up_allowed
   goal = models.ChatGoal(id="new", chat_id=chat.id, objective="New work")
   run = models.ChatRun(id="promoted-goalless", chat_id=chat.id, status="running", goal_id=goal.id,
     continuation_json={"reason": reason, "goal_id": None})
   db.add_all([goal, run]); db.commit()
-  assert recovery_attempted(db, run, reason="goal_settlement") is False
-
-
-@pytest.mark.parametrize("predecessor", ["same-goal", "missing", "goalless"])
-def test_null_recovery_snapshot_cannot_hide_same_goal_or_broken_settlement_history(db, chat, predecessor):
-  from app.continuations import recovery_attempted
-  goal = models.ChatGoal(id="B", chat_id=chat.id, objective="B")
-  run = models.ChatRun(id="current", chat_id=chat.id, goal_id=goal.id,
-    continuation_json={"reason": "restart", "goal_id": None, "supersedes_run_token": "prior"})
-  db.add_all([goal, run])
-  if predecessor != "missing":
-    db.add(models.ChatRun(id="prior", chat_id=chat.id,
-      goal_id=goal.id if predecessor == "same-goal" else None,
-      continuation_json={"reason": "goal_settlement", "goal_id": goal.id}
-                        if predecessor == "same-goal" else None))
-  db.commit()
-  assert recovery_attempted(db, run, reason="goal_settlement") is (predecessor != "goalless")
+  assert goal_follow_up_allowed(db, run, goal) is True
 
 
 @pytest.mark.parametrize("follow_kind", ["held_by_peer", "transferred_recovery"])

@@ -24,7 +24,7 @@
 .file-workspace__identity p { margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-workspace__identity h2 { font-size: 15px; }
 .file-workspace__identity p { color: var(--muted); font: 11px/1.5 var(--mono); }
-.file-workspace button {
+:is(.file-workspace__header, .file-workspace__status) button {
   min-height: 36px;
   padding: 4px 10px;
   border: 1px solid var(--border);
@@ -35,8 +35,8 @@
   font-size: 12px;
   cursor: pointer;
 }
-.file-workspace button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.file-workspace button:disabled { opacity: .6; cursor: default; }
+:is(.file-workspace__header, .file-workspace__status) button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.file-workspace__header, .file-workspace__status) button:disabled { opacity: .6; cursor: default; }
 .file-workspace__status { padding: 12px 16px; margin: 0; color: var(--muted); }
 .file-workspace__status p { margin: 0 0 12px; }
 
@@ -60,3 +60,7 @@
   place-items: center;
 }
 .file-workspace__image img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+/* A zoomed-in page is wider than the pane and scrolls, as in an artifact's viewer. */
+.file-workspace .project-pdf__viewport { justify-content: flex-start; }
+.file-workspace .project-pdf__viewport canvas { max-width: none; margin: 0 auto; }

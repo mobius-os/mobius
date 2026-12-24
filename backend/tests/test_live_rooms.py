@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import anyio
 import anyio.from_thread
@@ -263,9 +263,20 @@ def test_an_expiring_bearer_closes_its_socket(live, auth, monkeypatch):
   _recv(host)
   with SessionLocal() as db:
     nonce = db.get(models.App, app["id"]).public_token_nonce
-  short = token_auth.create_public_app_token(app["id"], nonce, expires_delta=timedelta(seconds=1))
+  short = token_auth.create_public_app_token(
+    app["id"], nonce, expires_delta=timedelta(minutes=10),
+  )
   guest = _connect(live, app["id"], "lobby", short, public=True)
   _recv(guest)
+
+  # The bearer expires only once the guest is in: token checks then read a
+  # clock past its expiry, so no real wait can race the join.
+  class Later(datetime):
+    @classmethod
+    def now(cls, tz=None):
+      return datetime.now(tz) + timedelta(minutes=11)
+
+  monkeypatch.setattr("jwt.api_jwt.datetime", Later)
   assert _closed_with(guest) == CLOSE_UNAUTHORIZED
   _leave(host)
 
