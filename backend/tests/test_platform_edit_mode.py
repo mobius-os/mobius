@@ -4,7 +4,8 @@ No record means on, so an existing instance keeps working as it did; creating
 the first owner writes it off, so a new install starts off. Only the owner's
 own input turns it on (Settings, or Turn on on an edit_mode request). While
 it is off an owner's own typed message asking for a Möbius change allows it
-in that chat and its helpers only. Each turn says it is off, and Claude's
+in that chat and its helpers only, until they pick Not now there or turn the
+switch off again. Each turn says it is off, and Claude's
 file tools refuse to write the platform tree; its .git folder, the update
 resolver chat and every path outside the tree stay writable.
 """
@@ -44,7 +45,7 @@ def test_an_instance_without_a_record_keeps_the_agent_changing_mobius():
 def test_the_switch_reads_what_was_saved_and_an_unreadable_record_reads_off():
   _off()
   assert platform_edit_mode.agent_may_change_mobius() is False
-  assert json.loads(platform_edit_mode.state_path().read_text()) == {"agent_may_change_mobius": False}
+  assert json.loads(platform_edit_mode.state_path().read_text())["agent_may_change_mobius"] is False
   platform_edit_mode.set_agent_may_change_mobius(True)
   assert platform_edit_mode.agent_may_change_mobius() is True
   platform_edit_mode.state_path().write_text("{not json")
@@ -518,6 +519,61 @@ def test_a_later_not_now_withdraws_what_an_earlier_message_allowed(client, auth,
                       reason=REASON, owner_message=cite)
   assert again.status_code == 422, again.text
   assert "Not now" in again.text
+
+
+def test_turning_the_switch_off_withdraws_what_an_earlier_message_allowed(client, auth, db):
+  _off()
+  chat_id = _new_chat(client, auth, "Sidebar")
+  helper = _new_chat(client, auth, "Helper")
+  _helper_of(db, chat_id, helper)
+  agent = _typed_chat(db, chat_id, "typed-run")
+  cite = {"chat_id": chat_id, "cid": "asked"}
+  allowed = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                        reason=REASON, owner_message=cite)
+  assert allowed.status_code == 200, allowed.text
+  assert platform_edit_mode.chat_may_change_mobius(db, helper)
+
+  for choice in (True, False):
+    saved = client.put("/api/platform/edit-mode", headers=auth, json={"agent_may_change_mobius": choice})
+    assert saved.status_code == 200, saved.text
+
+  db.expire_all()
+  assert not platform_edit_mode.chat_may_change_mobius(db, chat_id)
+  assert not platform_edit_mode.chat_may_change_mobius(db, helper)
+  assert platform_edit_mode.turn_context(chat_id) == platform_edit_mode.TURN_CONTEXT
+  target = _platform("frontend", "src", "Sidebar.jsx")
+  assert platform_edit_mode.platform_write_refusal(chat_id, target) == platform_edit_mode.WRITE_REFUSAL
+  # Citing the same message again is not a retry any more: Off is newer.
+  again = inputs.edit(client, chat_id, agent, op="add", key="owner-asked-again", kind="edit_mode",
+                      reason=REASON, owner_message=cite)
+  assert again.status_code == 422, again.text
+  assert "turned the switch off" in again.text
+
+
+def test_a_message_typed_while_the_switch_was_on_allows_nothing_after_off(client, auth, db):
+  chat_id = _new_chat(client, auth, "Sidebar")
+  agent = _typed_chat(db, chat_id, "typed-run")
+  _off()
+
+  response = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                         reason=REASON, owner_message={"chat_id": chat_id, "cid": "asked"})
+
+  assert response.status_code == 422, response.text
+  db.expire_all()
+  assert not platform_edit_mode.chat_may_change_mobius(db, chat_id)
+
+
+def test_a_switch_saved_off_without_a_time_keeps_what_a_message_allowed(client, auth, db):
+  platform_edit_mode.state_path().write_text('{"agent_may_change_mobius": false}')
+  chat_id = _new_chat(client, auth, "Sidebar")
+  agent = _typed_chat(db, chat_id, "typed-run")
+
+  response = inputs.edit(client, chat_id, agent, op="add", key="owner-asked", kind="edit_mode",
+                         reason=REASON, owner_message={"chat_id": chat_id, "cid": "asked"})
+
+  assert response.status_code == 200, response.text
+  db.expire_all()
+  assert platform_edit_mode.chat_may_change_mobius(db, chat_id)
 
 
 def test_a_retried_owner_message_call_returns_the_record_it_made(client, auth, db):

@@ -86,7 +86,8 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an
   `edit_mode` request; an owner's typed message asking for a Möbius change
-  allows it in that chat and its helpers only. While it is off, each turn
+  allows it in that chat and its helpers only, until they pick Not now there
+  or turn the switch off again. While it is off, each turn
   says so and Claude's file tools refuse to write the tree; Bash and Codex
   get the turn's words only. Platform-owned writers stay outside it: the
   updater runs as server code, and the chat an update binds to merge its
