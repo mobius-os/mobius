@@ -1,8 +1,85 @@
 import logging
+import os
 import signal
+import subprocess
+import sys
 from uuid import uuid4
 
-from app import process_groups
+import pytest
+
+from app import local_metrics, process_groups
+
+
+@pytest.fixture(autouse=True)
+def cpu_quota(monkeypatch):
+  """No quota unless a test sets one: some tests name made-up process ids,
+  which must never reach a real process's processor settings."""
+  def set_quota(cores):
+    monkeypatch.setattr(local_metrics, "cpu_quota_cores", lambda: cores)
+    process_groups.agent_cpus.cache_clear()
+
+  set_quota(None)
+  yield set_quota
+  process_groups.agent_cpus.cache_clear()
+
+
+def test_agents_leave_one_core_of_the_quota_to_the_server(cpu_quota, monkeypatch):
+  monkeypatch.setattr(process_groups.os, "sched_getaffinity", lambda _pid: set(range(48)))
+
+  sizes = {}
+  for quota in (8.0, 4.0, 2.0, 1.5):
+    cpu_quota(quota)
+    sizes[quota] = len(process_groups.agent_cpus())
+
+  assert sizes == {8.0: 7, 4.0: 3, 2.0: 1, 1.5: 1}
+
+
+def test_agents_share_one_processor_set(cpu_quota, monkeypatch):
+  """Separate sets would add up past the quota and starve the server again."""
+  monkeypatch.setattr(process_groups.os, "sched_getaffinity", lambda _pid: set(range(48)))
+  cpu_quota(4.0)
+
+  assert process_groups.agent_cpus() == process_groups.agent_cpus()
+
+
+@pytest.mark.parametrize("quota", [None, 1.0, 0.5])
+def test_agents_are_unrestricted_when_there_is_no_core_to_spare(cpu_quota, quota):
+  """Tying them to one processor would slow them and free nothing."""
+  cpu_quota(quota)
+
+  assert process_groups.agent_cpus() is None
+
+
+@pytest.mark.skipif(
+  not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2,
+  reason="needs two processors whose use Linux can limit",
+)
+def test_a_command_started_by_any_agent_thread_stays_on_the_background_processors(cpu_quota):
+  """The limit is kept per thread, and a command inherits its starter's."""
+  cpu_quota(2.0)
+  agent = subprocess.Popen(
+    [sys.executable, "-c", (
+      "import subprocess, sys, threading\n"
+      "go = threading.Event()\n"
+      "worker = threading.Thread(target=lambda: (go.wait(), subprocess.run(['nproc'])))\n"
+      "worker.start()\n"
+      "print('ready', flush=True)\n"
+      "sys.stdin.readline()\n"
+      "go.set()\n"
+      "worker.join()\n"
+    )],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
+  )
+  try:
+    assert agent.stdout.readline() == "ready\n"
+    assert process_groups.lower_process_group_priority(
+      agent.pid, logger=logging.getLogger(__name__), label="test",
+    ) is True
+    output, _ = agent.communicate("go\n", timeout=20)
+    assert output == "1\n"
+  finally:
+    agent.kill()
+    agent.wait()
 
 
 def test_isolated_process_group_id_refuses_shared_group(monkeypatch):

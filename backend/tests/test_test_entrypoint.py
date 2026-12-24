@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -279,3 +280,35 @@ def test_host_runner_still_refuses_when_no_tree_can_run_the_backend_node_tools(t
   result = _run_host_runner_in_worktree(tmp_path, break_acorn=True)
   assert result.returncode == 1, result.stdout + result.stderr
   assert "no verified backend Node dependencies match this worktree" in result.stderr
+
+
+def _direct_pytest(*args, **env):
+  """Collect one small file the way an agent's shell would, past the runner."""
+  inherited = {
+    key: value for key, value in os.environ.items()
+    if key not in ("MOBIUS_TEST_ADMITTED", "MOBIUS_RUN_MARKER") and not key.startswith("PYTEST_")
+  }
+  return subprocess.run(
+    [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q",
+     "tests/test_settled.py", *args],
+    cwd=Path(__file__).parents[1], env={**inherited, **env}, capture_output=True, text=True, timeout=120,
+  )
+
+
+def test_a_wide_agent_run_that_bypasses_the_runner_is_refused():
+  """24 workers started directly filled the container and stalled every chat."""
+  result = _direct_pytest("-n", "3", MOBIUS_RUN_MARKER="run")
+
+  assert result.returncode == 4
+  assert "scripts/wt-pytest.sh" in result.stderr
+
+
+@pytest.mark.parametrize("args,env", [
+  pytest.param(("-n", "2"), {"MOBIUS_RUN_MARKER": "run"}, id="a-narrow-agent-run"),
+  pytest.param(("-n", "3"), {"MOBIUS_RUN_MARKER": "run", "MOBIUS_TEST_ADMITTED": "1"}, id="admitted-by-the-runner"),
+  pytest.param(("-n", "3"), {}, id="not-an-agent"),
+])
+def test_other_direct_runs_still_start(args, env):
+  result = _direct_pytest(*args, **env)
+
+  assert result.returncode == 0, result.stderr
