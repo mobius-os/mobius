@@ -33,6 +33,19 @@ test('a read that started before the hold cannot release it', () => {
   assert.equal(held.settle('notes.md', null, held.readStarts('notes.md')), 'released')
 })
 
+test('a read that answers after a newer one ended the hold is out of date', () => {
+  const held = heldTyping()
+  held.hold('notes.md', 'No room.')
+  const older = held.readStarts('notes.md')
+  const newer = held.readStarts('notes.md')
+  // The newer read answers first: the hold has ended.
+  assert.equal(held.settle('notes.md', null, newer), 'released')
+  // The older one still says held, from before; it must not be taken in.
+  assert.equal(held.settle('notes.md', STORAGE_LOW, older), 'outdated')
+  assert.equal(held.settle('notes.md', null, older), 'outdated')
+  assert.doesNotThrow(() => held.check('notes.md'))
+})
+
 test('overlapping reads: one refreshing the hold\'s message leaves the other free to release it', () => {
   const held = heldTyping()
   held.hold('notes.md', 'No room.')
