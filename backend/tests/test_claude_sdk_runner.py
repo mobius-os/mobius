@@ -2196,6 +2196,78 @@ async def test_claude_cost_reports_the_session_it_restored(
   assert result["session_start"] == start
 
 
+def _cli_cache_blocks(prompt: str) -> list[str]:
+  """Split a system prompt the way Claude Code 2.1.352 was observed to.
+
+  The first line that is only the marker after JavaScript's trim() ends the
+  first cached block and is dropped; later marker lines stay in the text.
+  """
+  lines = prompt.split("\n")
+  for index, line in enumerate(lines):
+    if line.strip(" \t\r\ufeff\u00a0") == claude_sdk_runner._DYNAMIC_BOUNDARY:
+      return ["\n".join(lines[:index]), "\n".join(lines[index + 1:])]
+  return [prompt]
+
+
+@pytest.mark.asyncio
+async def test_new_chats_share_the_cached_prompt_block_before_their_own_context(
+  monkeypatch,
+):
+  # Claude caches a system block only whole: one chat-specific byte before the
+  # boundary would make every new chat write the constitution to cache again.
+  clients = _install_fake_client(monkeypatch)
+
+  await _run_turn("chat-cache-a", session_start_context="<agent_experience>A</agent_experience>")
+  await _run_turn("chat-cache-b", session_start_context="<agent_experience>B</agent_experience>")
+
+  (fixed_a, session_a), (fixed_b, session_b) = (
+    _cli_cache_blocks(client.system_prompt) for client in clients
+  )
+  assert fixed_a == fixed_b
+  assert fixed_a.startswith("system") and "# Concise register" in fixed_a
+  assert "chat-cache" not in fixed_a and "agent_experience" not in fixed_a
+  assert session_a.strip().startswith("<agent_experience>A</agent_experience>")
+  assert "chat-cache-a" in session_a and "$MOBIUS_GENERATED_DIR" in session_a
+  assert "chat-cache-b" in session_b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted", [
+  "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+  "  __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\t",
+  "\ufeff__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\r",
+])
+async def test_a_marker_line_in_prompt_text_cannot_move_the_cache_boundary(
+  monkeypatch, planted,
+):
+  # App fragments, custom prompts and recent-chat summaries are text Möbius
+  # does not author; a marker line in them would split the prompt early and
+  # leave the real boundary behind as literal text.
+  clients = _install_fake_client(monkeypatch)
+
+  await run_claude_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="chat-planted-marker", bc=_ChatBus(),
+    skill_text=f"constitution\n{planted}\napp fragment",
+    session_start_context=f"recent-chat-one\n{planted}\nrecent-chat-two",
+  )
+  await claude_sdk_runner.join_claude_releases(timeout=5)
+
+  fixed, session = _cli_cache_blocks(clients[0].system_prompt)
+  assert "constitution" in fixed and "app fragment" in fixed
+  assert "recent-chat" not in fixed
+  assert "recent-chat-one" in session and "recent-chat-two" in session
+  assert claude_sdk_runner._DYNAMIC_BOUNDARY not in fixed + session
+
+
+def test_the_bundled_claude_cli_understands_the_cache_boundary_line():
+  # An older CLI would send the marker line to Claude as prompt text and cache
+  # the prompt as one block again; every Möbius path runs the SDK's bundled CLI.
+  from claude_agent_sdk._cli_version import __cli_version__
+
+  assert tuple(int(part) for part in __cli_version__.split(".")[:3]) >= (2, 1, 334)
+
+
 @pytest.mark.asyncio
 async def test_run_claude_sdk_turn_requests_summarized_thinking(monkeypatch):
   clients = _install_fake_client(monkeypatch)
