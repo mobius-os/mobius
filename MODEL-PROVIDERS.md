@@ -169,6 +169,39 @@ inherited by new chats. Restoring the same installation keeps that choice.
 A different installation, or a legacy app choice with no installation,
 requires a fresh pick before sending. Neither changes the saved conversation.
 
+### Usage
+
+A vault-key declaration may add `usage` when its provider reports how much of
+the key's limit is spent. **Settings › AI providers** then shows the provider
+the same usage bar as the built-in ones, and a Usage section on its page:
+
+```json
+"usage": {
+  "path": "/api/v1/key",
+  "limit": "/data/limit",
+  "remaining": "/data/limit_remaining",
+  "resets": "/data/limit_reset",
+  "currency": "USD"
+}
+```
+
+- `path` (required) — read with `GET` on `base_url`'s host. It is the whole
+  path, not one under `base_url`, and takes no query.
+- `limit` (required), and either `used` or `remaining` — JSON Pointers (RFC
+  6901) into the JSON answer, each to a number or a string holding one.
+- `resets` (optional) — a pointer to `daily`, `weekly` or `monthly` (at 00:00
+  UTC, weeks from Monday) or to a time: ISO 8601 or a Unix time.
+- `currency` (optional) — the three-letter code of the amounts. Without it they
+  are shown as plain numbers.
+
+The platform reads it when an owner opens Settings, through the key vault as
+the app, so the app's own key request must also ask for `GET` on that path;
+until the owner allows it there is no bar. There is none either when the
+answer has no limit (OpenRouter sends `null` for a key without one). A
+provider that reports only a balance has nothing to fill a bar with and is not
+supported. Like `runtime_models`, `usage` asks no new permission in an update
+review. A Möbius version from before `usage` refuses a manifest that has it.
+
 ### Models an app adds at runtime
 
 A declaration with `"runtime_models": true` (vault-key providers only) lets

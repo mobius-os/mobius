@@ -282,6 +282,36 @@ def test_app_provider_sync_reads_only_the_contract_not_app_source_or_icons(db):
     assert "capability_contract" in sql or "runtime_models" in sql, sql
 
 
+# Usage (MODEL-PROVIDERS.md, Usage)
+
+def _usage_manifest(**changes):
+  manifest = _manifest()
+  usage = {"path": "/v1/key", "limit": "/data/limit", "remaining": "/data/left",
+           "resets": "/data/reset", "currency": "USD", **changes}
+  manifest["model_provider"]["usage"] = {k: v for k, v in usage.items() if v is not None}
+  return manifest
+
+
+@pytest.mark.parametrize("changes", [
+  {}, {"resets": None, "currency": None}, {"remaining": None, "used": "/items/0/a~1b"},
+])
+def test_usage_is_part_of_the_frozen_declaration(changes):
+  manifest = _usage_manifest(**changes)
+  validate_manifest_contract(manifest)
+  assert contract_from_manifest(manifest)["model_provider"]["usage"] == manifest["model_provider"]["usage"]
+
+
+@pytest.mark.parametrize("changes", [
+  {"path": None}, {"limit": None}, {"remaining": None}, {"used": "/data/used"}, {"extra": "/x"},
+  {"path": "v1/key"}, {"path": "/v1/../admin"}, {"path": "/v1/key?all=1"}, {"path": "/v1//key"},
+  {"path": "//evil.example/key"}, {"path": "/v1/%2e%2e/key"}, {"path": "/v1/key\n"},
+  {"limit": "data.limit"}, {"limit": ""}, {"limit": "/a~2b"}, {"resets": 7}, {"currency": "$"},
+])
+def test_usage_rejects_what_it_cannot_read(changes):
+  with pytest.raises(ManifestContractError, match="model_provider.usage"):
+    validate_manifest_contract(_usage_manifest(**changes))
+
+
 # Owner-chosen models (MODEL-PROVIDERS.md, Owner-chosen models)
 
 def _write_chosen(data_dir: str, app_id: int, body) -> None:

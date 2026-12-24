@@ -262,12 +262,21 @@ export function usageTone(percent) {
 }
 
 // The overview row shows the allowance people plan around: the week when the
-// plan has one, otherwise the 5-hour window, otherwise prepaid credit.
+// plan has one, otherwise the 5-hour window, otherwise prepaid credit or the
+// limit an app provider reports for its key.
 const ROW_USAGE = [
   { kind: 'weekly', label: 'Week', noun: 'weekly usage' },
   { kind: 'five_hour', label: '5 h', noun: '5-hour usage' },
   { kind: 'api_credits', label: 'Credit', noun: 'of credit used' },
+  { kind: 'limit', label: 'Limit', noun: 'of limit used' },
 ]
+
+/** "$12.50 of $50.00 used" for a window that reports amounts, otherwise empty. */
+export function formatUsageAmounts({ used, limit, currency } = {}) {
+  if (!Number.isFinite(used) || !Number.isFinite(limit)) return ''
+  const format = new Intl.NumberFormat('en-US', currency ? { style: 'currency', currency } : { maximumFractionDigits: 2 })
+  return `${format.format(used)} of ${format.format(limit)} used`
+}
 
 /** The single usage figure for a provider's top-level Settings row, or null. */
 export function rowUsage(snapshot, now = new Date()) {

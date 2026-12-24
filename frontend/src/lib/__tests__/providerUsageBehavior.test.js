@@ -470,3 +470,34 @@ test('only a provider whose context limit can be set names it in the section tit
   assert.equal(title(null), 'Usage')
   assert.equal(title('row'), 'Usage and context')
 })
+
+// An app provider's Settings row, with whatever its usage read returned.
+function appRow(usage) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  try {
+    client.setQueryData(['settings'], { background_agents: { providers: [{ provider: 'app-34', enabled: true }] } })
+    client.setQueryData(['auth', 'providers', 'status'], { 'app-34': { name: 'OpenRouter', configured: true } })
+    client.setQueryData(['models', 'registry'], { 'app-34': [] })
+    if (usage) client.setQueryData(settingsQueries.providerUsage.keyFor('app-34'), usage)
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(SettingsView, { active: true })))
+    const start = html.search(/class="settings-provider-summary"[^>]*aria-label="(?:OpenRouter|app-34)[^"]*"/)
+    assert.ok(start >= 0, 'the app provider row is rendered')
+    return html.slice(start, html.indexOf('</button>', start))
+  } finally {
+    client.clear()
+  }
+}
+
+test('an app provider shows its limit in Settings, and no bar when it reports none', () => {
+  const window = { id: 'limit', kind: 'limit', label: 'Weekly spending limit', used_percent: 20, resets_at: inDays(3), used: 10, limit: 50, currency: 'USD' }
+  const snapshot = { state: 'ready', windows: [window] }
+  assert.match(appRow(snapshot), /<span>Limit<\/span><span class="settings-meter__value">20%</)
+  for (const none of [null, { state: 'unavailable', windows: [] }]) assert.doesNotMatch(appRow(none), /settings-meter/)
+
+  const page = renderToStaticMarkup(createElement(ProviderUsage, { id: 'provider-usage-app-34', snapshot }))
+  assert.match(page, /Weekly spending limit/)
+  assert.match(page, /\$10\.00 of \$50\.00 used · Resets /)
+  const plain = { ...window, label: 'Limit', used: 1500, limit: 7500, currency: null }
+  const plainPage = renderToStaticMarkup(createElement(ProviderUsage, { id: 'provider-usage-app-34', snapshot: { state: 'ready', windows: [plain] } }))
+  assert.match(plainPage, /1,500 of 7,500 used · Resets /)
+})

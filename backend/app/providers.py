@@ -1740,6 +1740,10 @@ class AppModelProvider(BaseProvider):
     # everything on every request.
     return self.read_relay_key(data_dir, authorize=False).unavailable
 
+  def current_install(self) -> str | None:
+    """The installation this provider serves now; None once its consent changed."""
+    return _usable_app_model_install(self.app_id, self.accepted_declaration, self.consent_scope)
+
   def read_relay_key(
     self, data_dir: str, *, authorize: bool = True, endpoint: str | None = None,
   ) -> RelayKeyRead:
@@ -1754,7 +1758,7 @@ class AppModelProvider(BaseProvider):
       return RelayKeyRead(None, f"{self.name} is turned off in its app.")
     # The installation whose accepted declaration this provider serves: a
     # grant given to another installation that had the same id never counts.
-    install = _usable_app_model_install(self.app_id, self.accepted_declaration, self.consent_scope)
+    install = self.current_install()
     if install is None:
       return RelayKeyRead(None, f"{self.name} is unavailable until its app's model access is accepted.")
     from app import key_vault

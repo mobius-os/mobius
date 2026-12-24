@@ -419,6 +419,13 @@ export default function SettingsView({
     enabled: usageWanted('mobius'),
   })
   const usageQueries = { claude: claudeUsageQuery, codex: codexUsageQuery, mobius: mobiusUsageQuery }
+  // Few app providers report usage, so one is listed only once it has a figure:
+  // the others show neither a placeholder bar nor an empty Usage section.
+  const appProviders = [...configuredProviders].filter(provider => provider.startsWith('app-'))
+  const appUsageQueries = settingsQueries.providerUsage.useQueries(appProviders, usageWanted)
+  appProviders.forEach((provider, index) => {
+    if (rowUsage(appUsageQueries[index].data)) usageQueries[provider] = appUsageQueries[index]
+  })
   const [claudeExtraUsage, setClaudeExtraUsage] = useState({ busy: false, result: null })
   const [claudeResetRedeem, setClaudeResetRedeem] = useState({ busy: false, result: null })
   const handleRedeemClaudeReset = useCallback(async (creditId, expectedResetsLeft) => {

@@ -9,6 +9,7 @@ import {
   clampUsagePercent,
   formatCreditBalance,
   formatResetExpiry,
+  formatUsageAmounts,
   formatUsagePercent,
   formatUsageObservedAt,
   formatUsageReset,
@@ -257,7 +258,7 @@ export default function ProviderUsage({
         {ready ? windows.map(window => {
           const percent = clampUsagePercent(window.used_percent)
           const tone = usageTone(percent)
-          const reset = formatUsageReset(window.resets_at)
+          const note = [formatUsageAmounts(window), formatUsageReset(window.resets_at)].filter(Boolean).join(' · ')
           return (
             <div className="settings-item settings-item--block" key={window.id || window.label}>
               <div className={`settings-meter provider-usage__window${tone ? ` settings-meter--${tone}` : ''}`}>
@@ -275,7 +276,7 @@ export default function ProviderUsage({
                 >
                   <span className="settings-meter__fill" style={{ width: `${percent}%` }} />
                 </span>
-                {reset && <span className="settings-item__sub">{reset}</span>}
+                {note && <span className="settings-item__sub">{note}</span>}
               </div>
             </div>
           )

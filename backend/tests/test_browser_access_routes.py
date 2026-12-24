@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import pytest
-from app import auth as tokens, models
+from app import auth as tokens, models, providers
 from app.config import get_settings
 from app.database import SessionLocal
 from tests.browser_access_fixtures import link_grant
@@ -85,7 +85,7 @@ def test_guest_cannot_create_grants_or_launder_install_or_job_credentials(https,
   assert https.post("/api/admin/sign-out-everywhere", headers=guest).status_code == 403
 
 
-def test_guest_and_apps_working_for_them_cannot_use_the_owners_mobius_account(https, auth, db):
+def test_guest_and_apps_working_for_them_cannot_use_the_owners_mobius_account(https, auth, db, monkeypatch):
   _, token, _ = invite(https)
   guest = {"Authorization": "Bearer " + token}
   account_app = models.App(
@@ -116,11 +116,16 @@ def test_guest_and_apps_working_for_them_cannot_use_the_owners_mobius_account(ht
     no_picture = https.get("/api/identity/avatar", headers=headers)
     assert no_picture.status_code == 404, no_picture.text
 
-  # The Möbius credit meter is the account's too; other providers' usage and
-  # the public handle directory answer a guest exactly as they answer the owner.
-  usage = "/api/settings/provider-usage/mobius"
-  assert https.get(usage, headers=guest).status_code == 403
-  assert https.get(usage, headers=auth).status_code == 200
+  # The Möbius credit meter is the account's too, and an app provider's is
+  # spending on the owner's key; other providers' usage and the public handle
+  # directory answer a guest exactly as they answer the owner.
+  monkeypatch.setitem(providers.PROVIDERS, "app-9", providers.AppModelProvider(9, {
+    "name": "Router", "base_url": "https://api.example.com/v1", "secret_name": "router",
+    "default_model": "m", "models": [{"id": "m", "label": "M"}],
+  }))
+  for usage in ("/api/settings/provider-usage/mobius", "/api/settings/provider-usage/app-9"):
+    assert https.get(usage, headers=guest).status_code == 403, usage
+    assert https.get(usage, headers=auth).status_code == 200, usage
   for path in ("/api/settings/provider-usage/claude", "/api/identity/handles/someone"):
     owner_answer = https.get(path, headers=auth)
     guest_answer = https.get(path, headers=guest)

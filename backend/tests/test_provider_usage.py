@@ -225,6 +225,156 @@ def test_normalize_mobius_usage_keeps_an_exhausted_grant_measurable():
   assert snapshot["credit_balance"] is None
 
 
+_OPENROUTER_USAGE = {
+  "path": "/api/v1/key", "limit": "/data/limit", "remaining": "/data/limit_remaining",
+  "resets": "/data/limit_reset", "currency": "USD",
+}
+
+
+@pytest.mark.parametrize("period, label, resets_at", [
+  ("daily", "Daily spending limit", "2026-12-25T00:00:00+00:00"),
+  ("weekly", "Weekly spending limit", "2026-12-28T00:00:00+00:00"),
+  ("monthly", "Monthly spending limit", "2027-01-01T00:00:00+00:00"),
+  (None, "Spending limit", None),
+])
+def test_declared_usage_gauges_the_limit_and_its_calendar_reset(period, label, resets_at):
+  from app.provider_usage import normalize_declared_usage
+
+  snapshot = normalize_declared_usage({"data": {
+    "limit": 50, "limit_remaining": 37.5, "limit_reset": period, "usage": 400,
+  }}, _OPENROUTER_USAGE, now=datetime(2026, 12, 24, 15, tzinfo=UTC))
+
+  assert snapshot["state"] == "ready"
+  assert snapshot["windows"] == [{
+    "id": "limit", "kind": "limit", "label": label,
+    "used_percent": 25, "resets_at": resets_at,
+    "used": 12.5, "limit": 50, "currency": "USD",
+  }]
+
+
+def test_declared_usage_reads_another_providers_shape():
+  """A list, amounts sent as strings, `used`, a Unix reset and no currency."""
+  from app.provider_usage import normalize_declared_usage
+
+  snapshot = normalize_declared_usage(
+    {"quotas": [{"a/b": "200", "spent": "50", "ends": 1798761600}]},
+    {"path": "/quota", "limit": "/quotas/0/a~1b", "used": "/quotas/0/spent", "resets": "/quotas/0/ends"},
+  )
+
+  assert snapshot["windows"] == [{
+    "id": "limit", "kind": "limit", "label": "Limit",
+    "used_percent": 25, "resets_at": "2027-01-01T00:00:00+00:00",
+    "used": 50, "limit": 200, "currency": None,
+  }]
+
+
+def test_declared_usage_past_or_without_a_limit():
+  from app.provider_usage import normalize_declared_usage
+
+  def read(payload):
+    return normalize_declared_usage(payload, _OPENROUTER_USAGE)
+
+  assert read({"data": {"limit": 10, "limit_remaining": -1}})["windows"][0]["used_percent"] == 100
+  assert read({"data": {"limit": 0, "limit_remaining": 0}})["windows"][0]["used_percent"] == 100
+  for payload in (
+    {"data": {"limit": None, "limit_remaining": None, "usage": 3}},
+    {"data": {"limit": 10}}, {"data": {"limit": "nan", "limit_remaining": 1}},
+    {"data": {"limit": True, "limit_remaining": 0}}, {"data": []}, {}, None,
+  ):
+    assert read(payload)["state"] == "unavailable", payload
+
+
+def _app_provider(monkeypatch, usage=_OPENROUTER_USAGE, install="inst"):
+  """App 34's provider as the registry holds it, connected to its key."""
+  from app import provider_usage, providers
+
+  provider_usage._provider_usage_cache.clear()
+  provider_usage._provider_usage_locks.clear()
+  adapter = providers.AppModelProvider(34, {
+    "name": "Router", "base_url": "https://api.example.com/v1", "secret_name": "router",
+    "default_model": "m", "models": [{"id": "m", "label": "M"}],
+    **({"usage": usage} if usage else {}),
+  })
+  monkeypatch.setitem(providers.PROVIDERS, "app-34", adapter)
+  monkeypatch.setattr(adapter, "check_auth", lambda _data_dir: None)
+  monkeypatch.setattr(adapter, "current_install", lambda: install)
+
+
+def _vault(monkeypatch, status, body, install="inst"):
+  """A vault that holds the key for one installation; returns the uses it saw."""
+  from app import key_vault
+  uses = []
+
+  async def call(method, path, payload=None, **_kwargs):
+    assert (method, path) == ("GET", "/keys")
+    return {"keys": [{"name": "router", "grants": {"apps": [{"id": 34, "install": install}]}}]}
+
+  async def use(method, target, *, caller, headers, body):
+    uses.append((method, target, caller))
+    return httpx.Response(
+      status, json=answer, request=httpx.Request(method, "http://vault"),
+    ), httpx.AsyncClient()
+
+  answer = body
+  monkeypatch.setattr(key_vault, "vault_call", call)
+  monkeypatch.setattr(key_vault, "vault_use", use)
+  return uses
+
+
+@pytest.mark.asyncio
+async def test_app_usage_is_read_as_the_app_that_holds_the_key(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  _app_provider(monkeypatch)
+  uses = _vault(monkeypatch, 200, {"data": {"limit": 50, "limit_remaining": 40, "limit_reset": "weekly"}})
+  snapshot = await provider_usage.read_provider_usage("app-34", str(tmp_path))
+
+  assert snapshot["windows"][0]["used_percent"] == 20
+  assert uses == [("GET", "/use/router/api.example.com/api/v1/key", "app:34:inst")]
+
+
+@pytest.mark.asyncio
+async def test_app_usage_is_unavailable_when_the_vault_refuses(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  _app_provider(monkeypatch)
+  _vault(monkeypatch, 403, {"detail": "not allowed"})
+  snapshot = await provider_usage.read_provider_usage("app-34", str(tmp_path))
+
+  assert snapshot["state"] == "unavailable"
+  assert snapshot["plan_label"] is None
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_usage_answer_is_dropped(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  _app_provider(monkeypatch)
+  _vault(monkeypatch, 200, {"pad": "x" * provider_usage._APP_USAGE_MAX_BYTES, "data": {"limit": 50, "limit_remaining": 40}})
+  snapshot = await provider_usage.read_provider_usage("app-34", str(tmp_path))
+
+  assert snapshot["state"] == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage, install", [
+  (None, "inst"),   # an app that declares no usage
+  (_OPENROUTER_USAGE, None),   # consent withdrawn
+  (_OPENROUTER_USAGE, "reinstalled"),   # not the installation that was granted
+])
+async def test_app_providers_without_usage_or_a_usable_key_never_reach_the_site(
+  monkeypatch, tmp_path, usage, install,
+):
+  from app import provider_usage
+
+  _app_provider(monkeypatch, usage, install)
+  uses = _vault(monkeypatch, 200, {"data": {"limit": 50, "limit_remaining": 40}})
+  snapshot = await provider_usage.read_provider_usage("app-34", str(tmp_path))
+
+  assert snapshot["state"] == "unavailable"
+  assert uses == []
+
+
 def test_normalizers_report_unavailable_without_inventing_limits():
   from app.provider_usage import (
     normalize_claude_usage,
@@ -2763,3 +2913,14 @@ def test_only_windows_that_limit_the_model_block_an_allowance(
     window_id: {"utilization": 100},
   })
   assert provider_usage.usage_confirms_allowance(snapshot, model) is expected
+
+
+def test_room_in_an_app_providers_key_limit_does_not_confirm_a_turn_can_run():
+  """The provider may still refuse for its rate limit or the account's credit."""
+  from app import provider_usage
+
+  snapshot = provider_usage.normalize_declared_usage(
+    {"data": {"limit": 50, "limit_remaining": 40}}, _OPENROUTER_USAGE,
+  )
+  assert snapshot["state"] == "ready"
+  assert not provider_usage.usage_confirms_allowance(snapshot, "m")

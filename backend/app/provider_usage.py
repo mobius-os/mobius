@@ -24,14 +24,14 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 from starlette.concurrency import run_in_threadpool
 
-from app import providers
+from app import key_vault, providers
 from app.runtime_identity import broker_request
 from app.storage_io import atomic_write
 
@@ -51,6 +51,8 @@ _CLAUDE_RESET_URL = (
 )
 _CLAUDE_RESET_PROGRAM = "cedar_ember"
 _PROVIDER_TIMEOUT_SECONDS = 12.0
+# An app provider's usage answer is a few figures from a third party.
+_APP_USAGE_MAX_BYTES = 256 * 1024
 # Every open chat pane refreshes its provider's allowance when a turn ends, so
 # parallel chats and browsers converge on this read. Claude's usage service
 # rate-limits it; one reading per half minute is ample for a gauge.
@@ -1178,6 +1180,117 @@ async def _fetch_mobius_usage() -> dict[str, Any]:
   return normalize_mobius_usage(payload)
 
 
+def _next_calendar_reset(period: str, now: datetime) -> datetime | None:
+  """When a daily, weekly or monthly limit next resets: 00:00 UTC, weeks from Monday."""
+  today = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+  if period == "daily":
+    return today + timedelta(days=1)
+  if period == "weekly":
+    return today + timedelta(days=7 - today.weekday())
+  if period == "monthly":
+    return (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+  return None
+
+
+def _at_pointer(document: Any, pointer: str | None) -> Any:
+  """The value a JSON Pointer (RFC 6901) names, or None when there is none."""
+  if pointer is None:
+    return None
+  value = document
+  for token in pointer.split("/")[1:]:
+    token = token.replace("~1", "/").replace("~0", "~")
+    if isinstance(value, dict):
+      value = value.get(token)
+    elif isinstance(value, list) and token.isascii() and token.isdigit() and int(token) < len(value):
+      value = value[int(token)]
+    else:
+      return None
+  return value
+
+
+def _amount(raw: Any) -> float | None:
+  """A finite number, or a string holding one, as some providers send money."""
+  if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+    return None
+  try:
+    value = float(raw)
+  except (ValueError, OverflowError):
+    return None
+  return value if math.isfinite(value) else None
+
+
+def normalize_declared_usage(
+  payload: Any, usage: dict[str, Any], *, now: datetime | None = None,
+) -> dict[str, Any]:
+  """One gauge from a provider's own answer, read as its app declared it.
+
+  ``usage`` is the accepted ``model_provider.usage`` (MODEL-PROVIDERS.md,
+  Usage). An answer without a limit has nothing to gauge.
+  """
+  limit = _amount(_at_pointer(payload, usage["limit"]))
+  used = _amount(_at_pointer(payload, usage.get("used")))
+  remaining = _amount(_at_pointer(payload, usage.get("remaining")))
+  if used is None and limit is not None and remaining is not None:
+    used = limit - remaining
+  if limit is None or limit < 0 or used is None:
+    return _unavailable()
+  used = max(0.0, used)
+  resets = _at_pointer(payload, usage.get("resets"))
+  period = resets.strip().lower() if isinstance(resets, str) else ""
+  calendar = _next_calendar_reset(period, now or datetime.now(UTC))
+  currency = usage.get("currency")
+  name = "spending limit" if currency else "limit"
+  window = _window(
+    "limit", "limit", f"{period} {name}".capitalize() if calendar else name.capitalize(),
+    used / limit * 100 if limit else 100, calendar.isoformat() if calendar else resets,
+  )
+  if window is None:
+    return _unavailable()
+  return {
+    **_unavailable(),
+    "state": "ready",
+    "windows": [{**window, "used": used, "limit": limit, "currency": currency}],
+  }
+
+
+async def _fetch_app_usage(provider: providers.AppModelProvider) -> dict[str, Any]:
+  """Read the usage an app's accepted declaration describes, as that app.
+
+  The vault sends the key and applies the app's own grant on it: a declared
+  address the owner has not let the app read, or a paused app, shows no usage.
+  """
+  declaration = provider.accepted_declaration
+  usage = declaration.get("usage")
+  site = key_vault.provider_site(declaration["base_url"], provider.protocol)
+  install = await run_in_threadpool(provider.current_install) if usage and site else None
+  if install is None:
+    return _unavailable()
+  async with asyncio.timeout(_PROVIDER_TIMEOUT_SECONDS):
+    keys = (await key_vault.vault_call("GET", "/keys"))["keys"]
+    key = key_vault.resolve_key_in(keys, provider.app_id, install, declaration["secret_name"])
+    if key is None:
+      return _unavailable()
+    answer = await key_vault.vault_use(
+      "GET", f"/use/{key}/{site['host']}{usage['path']}",
+      caller=key_vault.app_caller(provider.app_id, install),
+      headers=[("Accept", "application/json"), ("Accept-Encoding", "identity")],
+      body=None,
+    )
+    try:
+      response = answer[0]
+      if response.status_code == 429:
+        raise ProviderUsageRefused(provider.provider_id, _retry_after_seconds(response))
+      response.raise_for_status()
+      body = bytearray()
+      async for piece in response.aiter_bytes():
+        body += piece
+        if len(body) > _APP_USAGE_MAX_BYTES:
+          raise ValueError("usage answer is too large")
+    finally:
+      await key_vault.close_use(answer)
+  return normalize_declared_usage(json.loads(body), usage)
+
+
 def _unavailable(plan_label: str | None = None) -> dict[str, Any]:
   return {
     "state": "unavailable",
@@ -1312,6 +1425,8 @@ async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
       return await _fetch_codex_usage(data_dir)
     if provider_id == "mobius":
       return await _fetch_mobius_usage()
+    if isinstance(provider, providers.AppModelProvider):
+      return await _fetch_app_usage(provider)
   except ProviderUsageRefused:
     raise
   except Exception as exc:  # best-effort read; Settings must still open
@@ -1323,6 +1438,8 @@ async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
 def _configured_plan_label(provider_id: str, data_dir: str) -> str | None:
   if provider_id == "mobius":
     return "Möbius"
+  if provider_id not in ("claude", "codex"):
+    return None
   subscription = (
     providers.claude_subscription_type(data_dir)
     if provider_id == "claude"
@@ -1450,10 +1567,11 @@ async def read_provider_usage(
     return unavailable
 
 
-# Windows that do not limit an ordinary turn on the plan: paid extra usage and
-# third-party apps signed in with the account.
+# Windows whose room does not show that an ordinary turn can run: paid extra
+# usage, third-party apps signed in with the account, and an app provider's key
+# limit, which says nothing of its rate limits or account credit.
 _NON_TURN_WINDOWS = frozenset({
-  "extra_usage", "seven_day_overage_included", "seven_day_oauth_apps",
+  "extra_usage", "seven_day_overage_included", "seven_day_oauth_apps", "limit",
 })
 # Windows that limit one model family only.
 _MODEL_FAMILY_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}

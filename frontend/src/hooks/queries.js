@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from 'react'
-import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { hashKey, useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
 import {
@@ -94,10 +94,12 @@ async function fetchProviderUsage(provider) {
   return jsonOrThrow(res, 'provider usage fetch failed:')
 }
 
-// The Möbius credit meter is the owner's account balance, so no surface
-// (Settings, the composer meter, a limit card) asks for it in a shared-browser
-// guest session.
-const ownerOnlyUsage = provider => provider === 'mobius' && isSharedBrowserAuth()
+// The Möbius credit meter is the owner's account balance and an app provider's
+// is spending on the owner's key, so no surface (Settings, the composer meter,
+// a limit card) asks for either in a shared-browser guest session.
+const ownerOnlyUsage = provider => (
+  (provider === 'mobius' || provider?.startsWith('app-')) && isSharedBrowserAuth()
+)
 
 // A provider can refuse its usage read for a few minutes. While it does, or an
 // older reading stands in, an open gauge asks again instead of staying blank
@@ -109,8 +111,8 @@ export function usageRecoveryInterval(snapshot) {
   return snapshot?.refused || snapshot?.stale ? USAGE_RECOVERY_INTERVAL_MS : false
 }
 
-function useProviderUsageQuery(provider, { enabled = true } = {}) {
-  return useQuery({
+function providerUsageOptions(provider, { enabled = true } = {}) {
+  return {
     queryKey: providerUsageKey(provider),
     queryFn: () => fetchProviderUsage(provider),
     enabled: enabled && Boolean(provider) && !ownerOnlyUsage(provider),
@@ -120,6 +122,17 @@ function useProviderUsageQuery(provider, { enabled = true } = {}) {
     refetchOnWindowFocus: true,
     refetchInterval: query => usageRecoveryInterval(query.state.data),
     retry: 0,
+  }
+}
+
+function useProviderUsageQuery(provider, options) {
+  return useQuery(providerUsageOptions(provider, options))
+}
+
+/** One usage query per provider in a list that can change, in its order. */
+function useProviderUsageQueries(providers, enabledFor) {
+  return useQueries({
+    queries: providers.map(provider => providerUsageOptions(provider, { enabled: enabledFor(provider) })),
   })
 }
 
@@ -819,6 +832,7 @@ export const settingsQueries = {
   providerUsage: {
     keyFor: providerUsageKey,
     useQuery: useProviderUsageQuery,
+    useQueries: useProviderUsageQueries,
     reset: (queryClient, provider) => queryClient.resetQueries({
       queryKey: provider ? providerUsageKey(provider) : providerUsageRootKey,
     }),

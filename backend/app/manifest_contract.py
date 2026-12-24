@@ -59,6 +59,9 @@ MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
 # (`model_provider.runtime_models`) have their own bound in
 # app.app_runtime_models and pass the same row rules (`validate_model_rows`).
 MANIFEST_MODELS_MAX = 32
+# `model_provider.usage`: an absolute path, and RFC 6901 pointers into its answer.
+PROVIDER_USAGE_PATH = re.compile(r"/[A-Za-z0-9._~/-]{1,200}")
+JSON_POINTER = re.compile(r"(?:/(?:[^~/\x00-\x1f]|~[01]){0,100}){1,10}")
 MANIFEST_MAX_BYTES = 64 * 1024
 # The one size bound for an app package: every file its manifest declares
 # (entry, job, source files, static assets, storage seeds, icon), summed per
@@ -764,6 +767,31 @@ def validate_provider_models(
     _fail("Manifest `model_provider.default_model` must name a declared model.")
 
 
+def _validate_provider_usage(usage: object) -> None:
+  """`model_provider.usage`: where the provider reports the key's own limit.
+
+  ``path`` is read on ``base_url``'s host with the app's key, inside the sites
+  the owner allowed it; the rest are JSON Pointers into that answer.
+  """
+  subject = "Manifest `model_provider.usage`"
+  if not isinstance(usage, Mapping):
+    _fail(f"{subject} must be an object.")
+  if not {"path", "limit"} <= set(usage) <= {"path", "limit", "used", "remaining", "resets", "currency"}:
+    _fail(f"{subject} needs `path` and `limit`, and takes only `used`, `remaining`, `resets` and `currency` besides.")
+  if ("used" in usage) == ("remaining" in usage):
+    _fail(f"{subject} must name either `used` or `remaining`.")
+  path = usage["path"]
+  if (not isinstance(path, str) or not PROVIDER_USAGE_PATH.fullmatch(path)
+      or any(part in {"", ".", ".."} for part in path[1:].split("/"))):
+    _fail(f"{subject}.path must be a plain absolute path without a query.")
+  for field in ("limit", "used", "remaining", "resets"):
+    if field in usage and (not isinstance(usage[field], str) or not JSON_POINTER.fullmatch(usage[field])):
+      _fail(f"{subject}.{field} must be a JSON Pointer such as `/data/{field}`.")
+  if "currency" in usage and (
+      not isinstance(usage["currency"], str) or not re.fullmatch(r"[A-Z]{3}", usage["currency"])):
+    _fail(f"{subject}.currency must be a three-letter code such as `USD`.")
+
+
 def canonical_model_row(entry: Mapping) -> dict:
   """A valid model row with each optional field given as ``null`` left out.
 
@@ -808,7 +836,8 @@ def validate_manifest_contract(manifest) -> None:
     # add and remove further models of this same provider while installed.
     # `chosen_models` names the app-storage file holding the owner's own pick
     # from the provider's catalogue (MODEL-PROVIDERS.md, Owner-chosen models).
-    optional = set() if broker else {"protocol", "runtime_models", "chosen_models"}
+    # `usage` says where the provider reports the key's limit (same file, Usage).
+    optional = set() if broker else {"protocol", "runtime_models", "chosen_models", "usage"}
     if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
     if not isinstance(model_provider.get("runtime_models", False), bool):
@@ -833,6 +862,8 @@ def validate_manifest_contract(manifest) -> None:
     chosen = model_provider.get("chosen_models")
     if chosen is not None and (not isinstance(chosen, str) or not CHOSEN_MODELS_FILE.fullmatch(chosen)):
       _fail("Manifest `model_provider.chosen_models` must name a `.json` file at the top of the app's storage.")
+    if "usage" in model_provider:
+      _validate_provider_usage(model_provider["usage"])
     validate_provider_models(
       model_provider["models"], model_provider["default_model"],
       model_provider.get("protocol", "responses"),

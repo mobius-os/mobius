@@ -311,11 +311,12 @@ async def get_provider_usage(
 ) -> dict:
   """Returns one connected provider's current plan allowance windows.
 
-  Möbius's allowance is the owner's own account credit, so a shared-browser
-  guest never reads it, as with the balance in providers/status."""
+  Möbius's allowance is the owner's own account credit, and an app provider's
+  is spending on the owner's own key, so a shared-browser guest never reads
+  either, as with the balance in providers/status."""
   if provider_id not in providers.PROVIDERS:
     raise HTTPException(status_code=404, detail="Unknown provider.")
-  if provider_id == "mobius":
+  if provider_id == "mobius" or provider_id.startswith("app-"):
     require_account_owner(principal)
   return await provider_usage.read_provider_usage(
     provider_id,
