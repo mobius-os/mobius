@@ -897,9 +897,7 @@ def _copy_project_sources(
 
   def ignored(path: Path) -> bool:
     rel = path.relative_to(root).as_posix()
-    # ``ignores`` treats every part but the last as a folder, so a folder is
-    # asked about through a child path.
-    return rules.ignores(f"{rel}/-" if path.is_dir() else rel)
+    return rules.ignores(rel, folder=path.is_dir())
 
   if output_dir.exists():
     shutil.rmtree(output_dir)
