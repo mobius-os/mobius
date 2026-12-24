@@ -20,9 +20,12 @@
 /* Double-buffered version swap. Both frames (the live one, plus a hidden
    incoming frame while a rebuild loads) are stacked absolutely so the incoming
    frame renders at full size off-screen and can post frame-mounted before it is
-   ever shown. Scoped to `.canvas-wrap >` so the top-level `.canvas--empty`
-   placeholder (not inside the wrap) keeps its own flex layout. */
-.canvas-wrap > .canvas {
+   ever shown. They share one stable branch that fills the wrap, so a dialog
+   over the app can hold every frame inert at once. Scoped to
+   `.canvas-frames >` so the top-level `.canvas--empty` placeholder (not inside
+   the wrap) keeps its own flex layout. */
+.canvas-frames,
+.canvas-frames > .canvas {
   position: absolute;
   inset: 0;
 }
@@ -178,7 +181,7 @@
 .canvas-file-export__actions .canvas-file-export__primary.canvas-owner-confirm__caution {
   border-color: var(--danger-fill, var(--danger));
   background: var(--danger-fill, var(--danger));
-  color: var(--accent-fg);
+  color: var(--danger-fg, var(--status-fg, var(--accent-fg)));
 }
 
 @media (max-width: 480px) {
@@ -520,19 +523,20 @@
   background: rgba(0, 0, 0, .6);
   backdrop-filter: blur(6px);
 }
+.canvas-credits:focus { outline: none; }
 .canvas-credits__sheet { gap: 14px; }
+.canvas-credits__recheck { flex: none; }
 .canvas-credits__amount { display: flex; align-items: baseline; gap: 8px; padding: 2px 2px 0; }
 .canvas-credits__figure { font-size: 34px; font-weight: 800; line-height: 1; letter-spacing: -.02em; }
 .canvas-credits__unit { color: var(--muted); font-size: 14px; font-weight: 600; }
 .canvas-credits .app-consent__actions .app-consent__btn { flex: 1 1 0; }
-.canvas-credits .app-consent__btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
 @media (max-width: 560px) {
   .canvas-credits { place-items: end stretch; padding: 0; }
   .canvas-credits__sheet {
     width: 100%;
     max-height: 92%;
     margin: 0;
-    border-radius: 20px 20px 0 0;
+    border-radius: var(--m-radius-sheet, 20px) var(--m-radius-sheet, 20px) 0 0;
     padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px));
   }
 }

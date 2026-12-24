@@ -34,7 +34,9 @@ def test_upload_limit_reports_reliable_effective_cap(client, auth, chat):
   from app.main import _MAX_REQUEST_BODY_BYTES
   res = client.get(f"/api/chats/{chat.id}/upload-limits", headers=auth)
   assert res.status_code == 200
-  assert res.json() == {"max_bytes": _MAX_UPLOAD_BYTES}
+  assert res.json() == {
+    "max_bytes": _MAX_UPLOAD_BYTES, "max_request_bytes": _MAX_REQUEST_BODY_BYTES,
+  }
   assert _MAX_UPLOAD_BYTES <= 50 * 1024 * 1024
   if "MAX_UPLOAD_MB" not in os.environ:
     assert _MAX_UPLOAD_BYTES == 50 * 1024 * 1024
@@ -53,7 +55,7 @@ def test_original_file_limit_is_inclusive(client, auth, chat, monkeypatch):
   if endpoint is not None:
     monkeypatch.setitem(endpoint.__globals__, "_MAX_UPLOAD_BYTES", 1024)
   advertised = client.get(f"/api/chats/{chat.id}/upload-limits", headers=auth)
-  assert advertised.json() == {"max_bytes": 1024}
+  assert advertised.json()["max_bytes"] == 1024
   fit = client.post(f"/api/chats/{chat.id}/uploads", headers=auth,
                     files=[("files", ("fit.png", io.BytesIO(b"x" * 1024), "image/png"))])
   assert fit.status_code == 200

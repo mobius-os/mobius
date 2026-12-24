@@ -9,8 +9,8 @@ let nativeSizingSupport
  * How much of the chat the reader can actually SEE, in CSS pixels.
  *
  * ChatView publishes this as `--composer-room` and `.chat__input` caps its
- * growth against half of it, so the composer can never swallow the
- * conversation it belongs to.
+ * growth against a share of it (`--composer-budget`), so the composer can
+ * never swallow the conversation it belongs to.
  *
  * The pane's own height is not that number on a phone. The shell is a fixed
  * layer on an unscrollable document, so `.chat` keeps reporting its full
@@ -112,24 +112,63 @@ export function resizeComposerTextarea(textarea, value = textarea?.value) {
 }
 
 /**
- * Grow an inline-editor textarea to fit its content, capped at `maxHeight`.
+ * Grow an inline-editor textarea to fit its content, capped at its
+ * stylesheet `max-height`.
  *
- * For the small inline editors (the Q&A custom answer, the queued-message
- * editor) that live outside the composer pill and want to reveal a longer
- * draft instead of scrolling a cramped fixed box. Browsers with native
- * `field-sizing: content` size from CSS, so this is a no-op there; this is the
- * measurement fallback for the rest. Shared so a new inline editor reuses one
- * sizing rule rather than copying the measure/cap/overflow dance.
+ * For the small inline editors (the Q&A custom answer) that live outside the
+ * composer pill and want to reveal a longer draft instead of scrolling a
+ * cramped fixed box. Browsers with native `field-sizing: content` size from
+ * CSS, so this is a no-op there; this is the measurement fallback for the
+ * rest. The stylesheet stays the one owner of the cap, and a border-box field
+ * counts its vertical borders, which `scrollHeight` leaves out.
  */
-export function autoGrowTextarea(textarea, maxHeight) {
+export function autoGrowTextarea(textarea, getStyle = globalThis.getComputedStyle) {
   if (!textarea?.style || textareaUsesNativeSizing()) return
   textarea.style.height = 'auto'
   const contentHeight = Number(textarea.scrollHeight) || 0
   // A display:none pane reports 0; leave the intrinsic height rather than
   // collapsing the field to nothing.
   if (contentHeight <= 0) return
-  textarea.style.height = `${Math.min(contentHeight, maxHeight)}px`
-  textarea.style.overflowY = contentHeight > maxHeight ? 'auto' : 'hidden'
+  const style = typeof getStyle === 'function' ? getStyle(textarea) : null
+  const borders = style?.boxSizing === 'border-box'
+    ? (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0)
+    : 0
+  const cap = Number.parseFloat(style?.maxHeight)
+  const height = contentHeight + borders
+  const overflows = Number.isFinite(cap) && height > cap
+  textarea.style.height = `${overflows ? cap : height}px`
+  textarea.style.overflowY = overflows ? 'auto' : 'hidden'
+}
+
+/**
+ * Keep a content-sized textarea from collapsing while an IME composition is
+ * open; it may still grow.
+ *
+ * Chromium applies each composition update by removing the whole composing
+ * text and inserting its replacement, with a layout in between. Voice typing
+ * (Android Gboard) rewrites the entire phrase on every interim result, so the
+ * field drops to its pre-composition height for that layout. A chat scroller
+ * resting at its bottom then clamps scrollTop down, and the chat's repair
+ * restores it a frame or two later: the transcript bounces on every update
+ * until the field reaches its cap. Raising the field's floor to its current
+ * height before each update keeps every layout the browser makes no shorter
+ * than the last. Call on compositionstart/compositionupdate (both precede the
+ * DOM change) and release on compositionend and blur, which size the field to
+ * its final text once.
+ */
+export function holdTextareaHeightForComposition(textarea) {
+  if (!textarea?.style) return
+  const height = Number(textarea.offsetHeight) || 0
+  // A display:none pane reports 0: nothing to hold.
+  if (height <= 0) return
+  if (height > (Number.parseFloat(textarea.style.minHeight) || 0)) {
+    textarea.style.minHeight = `${height}px`
+  }
+}
+
+/** End a composition's height hold; the stylesheet's floor applies again. */
+export function releaseTextareaCompositionHold(textarea) {
+  if (textarea?.style?.minHeight) textarea.style.minHeight = ''
 }
 
 /** Collapse immediately while React is still committing an empty value. */

@@ -42,6 +42,17 @@ USAGE_QUALITIES = ("final", "partial", "unknown", "missing")
 _AGGREGATE_CALCULATIONS = ("result_aggregate", "thread_delta")
 _LOWER_BOUND_CALCULATIONS = ("last_call_fallback", "helper_call_sum")
 
+# A run's ``usage_json["cost_estimate"]`` says how its ``cost_usd`` was
+# estimated rather than measured for that run alone; absent means measured.
+# - rate_card: priced from token counts at a published rate (Codex);
+# - host_share: a helper's share of what its shared Claude process reported.
+COST_ESTIMATES = ("rate_card", "host_share")
+
+
+def cost_is_estimate(usage: Any) -> bool:
+  """Whether a run's recorded cost is an estimate; see ``COST_ESTIMATES``."""
+  return isinstance(usage, dict) and usage.get("cost_estimate") in COST_ESTIMATES
+
 
 def run_usage_quality(usage: Any, status: str | None) -> str:
   """Classify one durable run's ``usage_json``; see ``USAGE_QUALITIES``.
@@ -305,14 +316,14 @@ def normalize_codex_usage(
   final_total = _codex_breakdown(_member(final_usage, "total"))
   final_last = _codex_breakdown(_member(final_usage, "last"))
 
-  # A cumulative provider counter must contain its own latest call and never
-  # move backwards between notifications. If an SDK/server reset violates
-  # either invariant, the only honest bounded fallback is the latest call;
+  # The thread total can increase across a reset but still leave less
+  # than the latest call once the pre-turn baseline is removed. If any
+  # counter is inconsistent, use the latest call as a lower bound;
   # retain the calculation label so benchmark consumers can exclude it.
   counter_reset = any(
     first_total[field] < first_last[field]
     or final_total[field] < first_total[field]
-    or final_total[field] < final_last[field]
+    or final_total[field] - baseline[field] < final_last[field]
     for field in _CODEX_FIELDS
   )
   if counter_reset:

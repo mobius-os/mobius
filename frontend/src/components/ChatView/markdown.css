@@ -170,10 +170,11 @@
   background: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
+/* Automatic width: the table fills the chat and its columns wrap to fit, so
+   only a table whose unbreakable content is wider than the chat scrolls. */
 .md-table {
   border-collapse: collapse;
   font-size: 13px;
-  width: max-content;
   min-width: 100%;
 }
 
@@ -188,13 +189,22 @@
 }
 
 .md-table-cell {
-  /* Bound prose without squeezing short columns or letting unbroken code
-     spill over its neighbours: min-content keeps those spans inside the cell. */
+  /* Shrink-to-fit: a prose column asks for at most 32ch, so long prose cannot
+     squeeze short columns, yet a narrow chat can still wrap it down to its
+     longest word. min-content keeps unbroken code inside its own cell, and
+     inline-block lets the cell's text-align place it. */
   display: inline-block;
   vertical-align: top;
-  width: max-content;
   max-width: 32ch;
   min-width: min-content;
+}
+
+/* A table that cannot fit even with its prose wrapped to the longest word
+   scrolls anyway, so its cells take their natural width up to the 32ch cap
+   rather than one or two words per line (useTableScrollbar sets the class). */
+.md-table-wrap--scrolls .md-table,
+.md-table-wrap--scrolls .md-table-cell {
+  width: max-content;
 }
 
 /* Prose wraps, but ids, versions and commands in code spans stay whole; a
@@ -278,10 +288,14 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   display: block;
   /* A definite preferred width participates in a short reply's intrinsic
      sizing; a percentage inside min() collapses until image bytes arrive. */
+  /* One height drives both the portrait fit and the hard cap. A missing
+     ratio invalidates the fit variable, leaving the permanent fallback. */
+  --md-image-cap: min(480px, calc(var(--keyboard-free-height, 100dvh) * 0.6));
+  --md-image-fit-width: clamp(120px, calc(var(--md-image-cap) * var(--md-image-ratio)), 520px);
   width: var(--md-image-fit-width, 520px);
   max-width: 100%;
   aspect-ratio: var(--md-image-ratio, 4 / 3);
-  max-height: min(60dvh, 480px);
+  max-height: var(--md-image-cap);
   border-radius: 8px;
   background: transparent;
   border: 0;
@@ -377,10 +391,10 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 /* Assistant rows use align-items:flex-start so ordinary prose stays only as
    wide as its contents. An image-only reply has no intrinsic text width,
-   though, and a percentage-sized rail would otherwise collapse to 0px (or to
-   the width of a short lead-in sentence). Stretch only gallery-bearing reply
-   blocks so the rail can use the transcript's available width. */
-.chat__text--assistant:has(.md-image-gallery) {
+   though, and a percentage-sized rail or scene would otherwise collapse to
+   0px (or to the width of a short lead-in sentence). Stretch only gallery-
+   and scene-bearing reply blocks so they can use the transcript's width. */
+.chat__text--assistant:has(.md-image-gallery, .md-orbit) {
   align-self: stretch;
   width: 100%;
 }
@@ -647,12 +661,75 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   .md-app-card__visual { height: 7.5rem; min-height: 7.5rem; }
 }
 
+.md-orbit {
+  position: relative;
+  min-width: 0;
+  margin: 0.125rem 0.5rem;
+  overflow: hidden;
+  border-radius: 0.875rem;
+  background: var(--surface);
+}
+.md-orbit canvas, .md-orbit--loading {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 1;
+  min-height: 12.5rem;
+  max-height: 21rem;
+  touch-action: pan-y;
+  cursor: grab;
+}
+.md-orbit canvas:active { cursor: grabbing; }
+.md-orbit__stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Scene backdrops can be fixed colours, so a notice brings its own surface. */
+.md-orbit__notice {
+  margin: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+}
+.md-orbit__notice--over {
+  position: absolute;
+  inset: auto 0 0;
+}
+.md-orbit__notice button {
+  margin-left: 0.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.md-orbit--tree {
+  background: radial-gradient(ellipse at 50% 42%, #182925, #080e13 76%);
+}
+.md-orbit--ball {
+  background: radial-gradient(ellipse at 50% 38%, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface) 72%);
+}
+.md-orbit--tree canvas, .md-orbit--tree.md-orbit--loading {
+  height: clamp(18rem, 55svh, 33rem);
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+}
+.md-orbit--ball canvas, .md-orbit--ball.md-orbit--loading {
+  height: clamp(16rem, 45svh, 26rem);
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+}
+
 /* Native generated pictures share Markdown's full-size viewer, not upload thumbs.
    They align with the prose column (.md-paragraph's inset) and sit as their
    own reading block under the step that made them. */
 .chat__generated-image { display: block; width: 100%; padding-left: 8px; }
 .chat__attach-images:has(.chat__generated-image) { flex-direction: column; width: 100%; }
-.chat__tools + .chat__attachments:has(.chat__generated-image) {
+.chat__tools + .chat__attachments:has(.chat__generated-image),
+.chat__reply-fold-part + .chat__attachments:has(.chat__generated-image) {
   margin-top: var(--activity-row-gap, 4px);
 }
 .chat__attachments:has(.chat__generated-image) + * { margin-top: 0.75rem; }

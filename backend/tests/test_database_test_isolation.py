@@ -75,3 +75,22 @@ def test_isolated():
     capture_output=True, text=True, timeout=60,
   )
   assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_host_runner_disables_bytecode_writes(tmp_path):
+  """A .pyc write into the shared venv on /data trips the data write guard."""
+  probe = tmp_path / "test_bytecode_environment.py"
+  probe.write_text('''import os
+import sys
+
+def test_no_bytecode():
+  assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+  assert sys.dont_write_bytecode
+''')
+  root = Path(__file__).parents[2]
+  env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+  result = subprocess.run(
+    [str(root / "scripts/wt-pytest.sh"), "--noconftest", str(probe), "-q"],
+    cwd=root, env=env, capture_output=True, text=True, timeout=60,
+  )
+  assert result.returncode == 0, result.stdout + result.stderr

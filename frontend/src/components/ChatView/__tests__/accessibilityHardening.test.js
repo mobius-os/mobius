@@ -54,14 +54,14 @@ test('workspace-wide dialogs share one focus, inerting, and Escape contract', ()
     assert.match(source, /aria-modal="true"/)
   }
 
-  const imageViewer = read('../markdown/ImageLightbox.jsx')
+  const imageViewer = read('../markdown/ImageLightboxViewer.jsx')
   assert.match(imageViewer, /useDialogFocus\(\{/)
   assert.match(imageViewer, /inertBoundaryRef: paneBoundaryRef/)
   assert.match(imageViewer, /modal: false/)
   assert.match(imageViewer, /aria-modal="false"/)
 
   const updateReview = read('../../SettingsView/UpdateReviewModal.jsx')
-  assert.match(updateReview, /const inFlight = applying \|\| rebuilding \|\| resolving/)
+  assert.match(updateReview, /const inFlight = resolving \|\| parking/)
   assert.match(updateReview, /closeOnEscape: !inFlight/)
   assert.match(updateReview, /modal: false, lockScroll: false/)
   assert.match(updateReview, /aria-modal="false"/)
@@ -225,4 +225,29 @@ test('a revealed question card has no focus box while its controls retain keyboa
     const rule = css.slice(css.indexOf(`${selector}:focus-visible`)).split('}')[0]
     assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
   }
+})
+
+// focusRings.js marks a choice focused by a click data-quiet-focus, because
+// Chromium can start matching :focus-visible on it when Shift or Escape is
+// pressed. A row style that rings its choice from the wrapper must be silenced
+// by the same override, or a clicked choice grows a ring (Review Bot, PR #2785).
+test('every choice row that rings its choice from the wrapper stays quiet after a click', () => {
+  const sheets = read('../QuestionCard.css') + read('../OwnerRequestsPanel.css')
+  const rows = new Set([...sheets.matchAll(/(\.[\w-]+):has\(> \.qcard__opt-choice:focus-visible\)/g)].map(match => match[1]))
+  assert.ok(rows.has('.qcard__opt') && rows.has('.owner-requests__opt'), 'both row styles ring their choice from the wrapper')
+  const [, override] = read('../../../index.css').match(/\{([^{}]*)\{\s*outline-style:\s*none\s*!important;/)
+  const quiet = override.match(/:is\(([^)]*)\):has\(> \.qcard__opt-choice\[data-quiet-focus\]:focus-visible\)/)
+  assert.ok(quiet, 'the quiet-focus override silences choice rows by their wrapper')
+  const silenced = quiet[1].split(',').map(row => row.trim())
+  for (const row of rows) assert.ok(silenced.includes(row), `${row} stays quiet after a click`)
+})
+
+// With native sharing and unpublished edits the public row holds four large
+// buttons, wider than the card on a 360px phone: it wraps so Stop stays
+// whole and reachable (Review Bot, PR #2671).
+test('ShareAppSheet lets its action row wrap', () => {
+  const css = read('../../Drawer/ShareAppSheet.css')
+  const row = css.match(/(?:^|\n)\.sas__actions\s*\{([^}]*)\}/)
+  assert.ok(row, 'the action row rule exists')
+  assert.match(row[1], /flex-wrap:\s*wrap/)
 })

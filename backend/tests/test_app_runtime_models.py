@@ -1,8 +1,11 @@
 """An opted-in app adds and removes models of its accepted provider at runtime."""
 
 import asyncio
+import json
+import shutil
 import threading
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import update
@@ -96,6 +99,27 @@ def test_added_rows_pass_the_same_row_rules_as_declared_models(client, auth, db,
   assert refused.status_code == 422, refused.text
   db.refresh(app)
   assert app.runtime_models is None
+
+
+@pytest.mark.parametrize("bad", [None, {"label": "Missing id"}, _row(["not", "an", "id"])])
+def test_mixed_patch_rejects_bad_rows_without_changing_models(client, auth, db, lab, bad):
+  app = lab(stored=[_row("ft-old")])
+  refused = client.patch(URL.format(app.id), headers=auth, json={
+    "remove": ["ft-old"], "upsert": [_row("ft-first"), bad, _row("ft-last")],
+  })
+  assert refused.status_code == 422, refused.text
+  db.refresh(app)
+  assert app.runtime_models == [_row("ft-old")]
+
+
+def test_patch_keeps_replacements_in_place_and_appends_new_ids(client, auth, lab):
+  app = lab(stored=[_row("ft-a"), _row("ft-b"), _row("ft-c")])
+  result = client.patch(URL.format(app.id), headers=auth, json={
+    "remove": ["ft-b"],
+    "upsert": [_row("ft-new"), _row("ft-a", "Renamed"), _row("ft-new", "Final")],
+  })
+  assert result.status_code == 200, result.text
+  assert result.json()["models"] == [_row("ft-a", "Renamed"), _row("ft-c"), _row("ft-new", "Final")]
 
 
 def test_manifest_runtime_models_field_is_an_opt_in_flag_for_key_providers_only():
@@ -642,6 +666,43 @@ def test_unbound_legacy_app_choice_requires_a_new_pick(client, auth, db, chat, l
   assert created.json()["detail"]["effective_agent_settings"]["model"] is None
 
 
+def test_embed_can_reselect_an_unbound_app_model_before_resending(
+  client, owner_token, db, lab, offline_picker, monkeypatch,
+):
+  from app.routes import chats_stream
+  from tests.test_chat_embed_capability import _embed_headers, _session
+
+  async def no_paid_turn(*args, **kwargs):
+    pass
+
+  monkeypatch.setattr(chats_stream, "run_chat", no_paid_turn)
+  app = lab(_manifest(runtime_models=None))
+  _, _, chat_id, _, session = _session(client, owner_token)
+  headers = _embed_headers(session)
+  assert {"chat:settings", "models:read", "chat:send"} <= set(session["operations"])
+  chat = db.get(models.Chat, chat_id)
+  provider = f"app-{app.id}"
+  chat.provider = provider
+  chat.agent_settings_json = {"model": "ft-base"}
+  db.commit()
+
+  path = f"/api/chats/{chat_id}"
+  message = {"content": "Continue"}
+  refused = client.post(path + "/messages", headers=headers, json=message)
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "model_selection_required"
+  assert client.get("/api/owner/model-prefs", headers=headers).status_code == 200
+  row = client.get("/api/models", headers=headers).json()["providers"][provider][0]
+  picked = client.patch(path, headers=headers, json={
+    "provider": provider, "agent_settings_json": {"model": row["id"]},
+    "expected_model_installation": row["model_installation"],
+  })
+  assert picked.status_code == 200, picked.text
+  assert picked.json()["effective"]["model"] == "ft-base"
+  sent = client.post(path + "/messages", headers=headers, json=message)
+  assert sent.status_code == 202, sent.text
+
+
 def test_a_missing_app_cannot_supply_a_saved_model(client, auth, db, chat, lab):
   app = lab(stored=[_row("ft-gone")])
   chat.provider = f"app-{app.id}"
@@ -679,6 +740,58 @@ def test_hidden_runtime_id_is_reserved_until_removed(client, auth, db, lab, hidd
   assert removed.status_code == 200
   assert client.put(url, headers=auth, json=body).status_code == 200
   assert providers.provider_of_model("ft-held") == f"app-{second.id}"
+
+
+def _choose(app, *ids):
+  """Save the owner's pick for ``app``, as its storage write leaves it."""
+  folder = Path(get_settings().data_dir) / "apps" / str(app.id)
+  folder.mkdir(parents=True, exist_ok=True)
+  (folder / "chosen.json").write_text(json.dumps({"models": [_row(i) for i in ids]}))
+  providers.sync_app_model_providers("", force=True)
+
+
+@pytest.fixture
+def picking_and_adding(lab):
+  """App ``picker`` offers its owner's chosen list; app ``adder`` adds rows."""
+  manifest = _manifest(slug="picker", default="picker-base", runtime_models=None)
+  manifest["model_provider"]["chosen_models"] = "chosen.json"
+  picker, adder = lab(manifest), lab(_manifest(slug="adder", default="adder-base"))
+  yield picker, adder
+  shutil.rmtree(Path(get_settings().data_dir) / "apps" / str(picker.id), ignore_errors=True)
+
+
+def test_a_pick_never_takes_a_model_another_app_already_added(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  added = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("shared")]})
+  assert added.status_code == 200, added.text
+
+  _choose(picker, "shared", "picked")
+  # The added row keeps serving the chats pinned to it; the pick is set aside.
+  assert providers.provider_of_model("shared") == f"app-{adder.id}"
+  adapter = providers.PROVIDERS[f"app-{adder.id}"]
+  assert adapter.resolve_selection("shared", "high") == ("shared", "high")
+  assert providers.known_model_ids(f"app-{picker.id}") == ["picker-base"]
+
+  # Once that app removes it, the same pick applies.
+  assert client.put(URL.format(adder.id), headers=auth, json={"models": []}).status_code == 200
+  assert providers.known_model_ids(f"app-{picker.id}") == ["shared", "picked"]
+
+
+def test_an_added_model_never_takes_one_an_owner_already_picked(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  _choose(picker, "shared", "picked")
+  refused = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("shared")]})
+  assert refused.status_code == 409, refused.text
+  assert providers.provider_of_model("shared") == f"app-{picker.id}"
+
+
+def test_a_pick_the_registry_set_aside_holds_none_of_its_ids(client, auth, picking_and_adding):
+  picker, adder = picking_and_adding
+  _choose(picker, providers.KNOWN_MODELS["codex"][0], "free")
+  assert providers.known_model_ids(f"app-{picker.id}") == ["picker-base"]
+  added = client.put(URL.format(adder.id), headers=auth, json={"models": [_row("free")]})
+  assert added.status_code == 200, added.text
+  assert providers.provider_of_model("free") == f"app-{adder.id}"
 
 
 def test_inert_broker_does_not_reserve_ids_but_live_catalogue_does(client, auth, lab):

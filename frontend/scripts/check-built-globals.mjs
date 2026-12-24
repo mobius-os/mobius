@@ -51,8 +51,9 @@ const ALLOWED_GLOBALS = new Set([
   'Element', 'Event', 'EventSource', 'fetch', 'File', 'FileReader', 'FormData',
   'FontFace', 'getComputedStyle', 'GPUBufferUsage', 'Headers', 'history',
   'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLCanvasElement', 'HTMLElement',
-  'HTMLFormElement', 'HTMLInputElement', 'Image', 'ImageData', 'ImageDecoder',
-  'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
+  'HTMLFormElement', 'HTMLImageElement', 'HTMLInputElement', 'HTMLVideoElement',
+  'Image', 'ImageBitmap', 'ImageData', 'ImageDecoder',
+  'IDBKeyRange', 'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
   'MessageChannel', 'MessageEvent', 'MutationObserver', 'navigation',
   'navigator', 'Node', 'NodeFilter', 'Notification', 'OffscreenCanvas', 'Path2D',
   'performance',
@@ -64,14 +65,15 @@ const ALLOWED_GLOBALS = new Set([
   'screen', 'sessionStorage', 'setImmediate', 'setInterval', 'setTimeout',
   'Range', 'Sanitizer', 'ShadowRoot', 'TextDecoder', 'TextEncoder', 'URL',
   'URLSearchParams',
-  'WebSocket', 'Window', 'window', 'Worker', 'XMLHttpRequest',
+  'VideoFrame', 'WebGLRenderingContext', 'WebSocket', 'Window', 'window', 'Worker',
+  'XMLHttpRequest', 'XRWebGLBinding', 'XRWebGLLayer',
 
   // Service-worker globals and names emitted by Workbox's generated wrapper.
   'clients', 'ExtendableEvent', 'FetchEvent', 'registration', 'self', '_',
 
   // Optional globals probed by bundled dependencies. Their reads are guarded
   // (usually with typeof); the browser does not have to define them.
-  '__REACT_DEVTOOLS_GLOBAL_HOOK__', '__webpack_nonce__', 'arguments', 'Buffer',
+  '__REACT_DEVTOOLS_GLOBAL_HOOK__', '__THREE_DEVTOOLS__', '__webpack_nonce__', 'arguments', 'Buffer',
   'global', 'process',
 ])
 

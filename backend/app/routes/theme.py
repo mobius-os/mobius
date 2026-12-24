@@ -15,7 +15,7 @@ The frontend's `useTheme` hook fetches this rather than reading
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import models
 from app.broadcast import publish_system_event
@@ -23,6 +23,10 @@ from app.config import Settings, get_settings
 from app.deps import get_current_owner, reject_cross_site
 from app.theme import (
   UnreadableThemeCss, reset_theme_override, set_theme_mode, theme_with_toggle,
+)
+from app import theme_custom
+from app.theme import (
+  DEFAULT_THEME, _effective_css, _theme_bg, _theme_mode_for, _theme_source,
 )
 
 
@@ -83,3 +87,79 @@ def reset_theme(
   `{"reset": false, "reason": "no override"}`.
   """
   return reset_theme_override(settings.data_dir)
+
+
+class CustomizationBody(BaseModel):
+  accent: str | None = Field(default=None, max_length=16)
+  corners: Literal["sharp", "default", "round"] | None = None
+  sidebar: Literal["shown", "icons", "hidden", "auto"] | None = None
+  text: Literal["default", "large"] | None = None
+  density: Literal["comfortable", "compact"] | None = None
+  chat_width: Literal["normal", "wide"] | None = None
+  background: str | None = Field(default=None, max_length=16)
+  contrast: Literal["default", "high"] | None = None
+
+
+def _with_customization(settings: Settings) -> dict:
+  return {**theme_with_toggle(settings.data_dir),
+          "customization": theme_custom.read(settings.data_dir)}
+
+
+@router.get("/customization")
+def get_customization(
+  _: models.Owner = Depends(get_current_owner),
+  settings: Settings = Depends(get_settings),
+):
+  """Settings → Customization: the saved choices, what can be chosen, and the
+  accent the theme itself has, which is the default."""
+  source = _theme_source(settings.data_dir)
+  mode = _theme_mode_for(settings.data_dir, source)
+  base = source if source is not None else DEFAULT_THEME
+  return {"customization": theme_custom.read(settings.data_dir),
+          "theme_accent": theme_custom.theme_accent(base, mode), **theme_custom.choices()}
+
+
+@router.post("/customization/preview", dependencies=[Depends(reject_cross_site)])
+def preview_customization(
+  body: CustomizationBody,
+  _: models.Owner = Depends(get_current_owner),
+  settings: Settings = Depends(get_settings),
+):
+  """The theme as it would look with these choices, `{css, bg, mode}`.
+  Nothing is saved: the page paints it while the owner decides."""
+  try:
+    values = theme_custom.clean(body.model_dump())
+  except theme_custom.InvalidCustomization as exc:
+    raise HTTPException(422, detail=str(exc)) from None
+  source = _theme_source(settings.data_dir)
+  mode = _theme_mode_for(settings.data_dir, source)
+  base = source if source is not None else DEFAULT_THEME
+  css = _effective_css(source, theme_custom.css_for(values, base, mode) if values else "")
+  return {"css": css, "bg": _theme_bg(css), "mode": mode}
+
+
+@router.put("/customization", dependencies=[Depends(reject_cross_site)])
+def save_customization(
+  body: CustomizationBody,
+  _: models.Owner = Depends(get_current_owner),
+  settings: Settings = Depends(get_settings),
+):
+  """Saves the choices over every theme. Returns the new theme as
+  `GET /api/theme` does, with `customization`."""
+  try:
+    theme_custom.save(settings.data_dir, body.model_dump())
+  except theme_custom.InvalidCustomization as exc:
+    raise HTTPException(422, detail=str(exc)) from None
+  publish_system_event({"type": "theme_updated"})
+  return _with_customization(settings)
+
+
+@router.delete("/customization", dependencies=[Depends(reject_cross_site)])
+def reset_customization(
+  _: models.Owner = Depends(get_current_owner),
+  settings: Settings = Depends(get_settings),
+):
+  """Reset to default: drops the choices; the theme underneath stays."""
+  if theme_custom.clear(settings.data_dir):
+    publish_system_event({"type": "theme_updated"})
+  return _with_customization(settings)

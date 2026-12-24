@@ -10,7 +10,8 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
-import { waitForChatShell } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -700,6 +701,9 @@ test('held chat cover suppresses stale floating actions while the destination se
 
   const painted = page.locator('[data-chat-surface="painted"]')
   const jump = painted.locator('.chat__jump-latest')
+  // Activation settles by placing the reader again, so a scroll made before
+  // then is replaced. Leave the tail only once the chat accepts a send.
+  await waitForComposerSendable(painted)
   await painted.locator('.chat__scroll').evaluate(scroll => {
     scroll.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
     scroll.scrollTop = 0
@@ -837,58 +841,85 @@ test.describe('Touch navigation', () => {
     await expect(drawer).not.toHaveClass(/drawer--locked/)
   })
 
-  test('New chat keeps the visible blank and its complete draft', async ({ page }) => {
-    const blank = {
-      ...NAV_CHATS[0],
-      id: '10000000-0000-4000-8000-000000000098',
-      title: 'Visible blank',
-      has_messages: false,
-    }
-    await page.addInitScript(chatId => {
-      sessionStorage.setItem('new-chat-intent', JSON.stringify({
-        chatId,
-        status: 'materialized',
-      }))
-      sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
-        type: 'mobius-composer-draft',
-        version: 2,
-        updated_at: Date.now(),
-        input: 'Keep this unfinished thought',
-        attachments: [{
-          name: 'reference.txt', size: 12, mime_type: 'text/plain',
-        }],
-      }))
-    }, blank.id)
-    await setup(page, undefined, {
-      chats: [blank],
-      detailForChat: emptyChatDetail,
+  // The visible chat is the owner's own blank, already created ('materialized')
+  // and untouched. New chat only refocuses it, whether or not the drawer list
+  // has loaded: before it has, the list cannot vouch for the row, but the
+  // open intent does. A create here would be refused (500) and show an error.
+  for (const listState of ['loaded', 'still loading']) {
+    test(`New chat keeps the visible blank and its complete draft (list ${listState})`, async ({ page }) => {
+      const blank = {
+        ...NAV_CHATS[0],
+        id: '10000000-0000-4000-8000-000000000098',
+        title: 'Visible blank',
+        has_messages: false,
+      }
+      await page.addInitScript(chatId => {
+        sessionStorage.setItem('new-chat-intent', JSON.stringify({
+          chatId,
+          status: 'materialized',
+        }))
+        sessionStorage.setItem(`draft:${chatId}`, JSON.stringify({
+          type: 'mobius-composer-draft',
+          version: 2,
+          updated_at: Date.now(),
+          input: 'Keep this unfinished thought',
+          attachments: [{
+            name: 'reference.txt', size: 12, mime_type: 'text/plain',
+          }],
+        }))
+      }, blank.id)
+      const holdList = listState === 'still loading'
+      let releaseList
+      const listReleased = new Promise(resolve => { releaseList = resolve })
+      let listServed = false
+      await setup(page, undefined, {
+        chats: [blank],
+        detailForChat: emptyChatDetail,
+        chatListResponder: async route => {
+          if (holdList) await listReleased
+          listServed = true
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify([blank]),
+          }).catch(() => {})
+        },
+      })
+
+      const painted = page.locator('[data-chat-surface="painted"]')
+      const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+
+      let createRequests = 0
+      await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
+        if (route.request().method() !== 'POST') return route.fallback()
+        createRequests += 1
+        return route.fulfill({ status: 500, body: '{}' })
+      })
+      await openDrawer(page)
+      const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+      await expect(navigation).toBeFocused()
+      // Recents leaves an untouched blank out, so a loaded list shows as empty.
+      await expect(navigation.getByText(holdList ? 'Loading recents…' : 'Nothing recent yet'))
+        .toBeVisible()
+      await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
+
+      await expect(page.getByRole('button', { name: 'Toggle navigation' }))
+        .toHaveAttribute('aria-expanded', 'false')
+      await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
+        .toBe(blank.id)
+      await expect(composer).toBeFocused()
+      await expectComposerValue(composer, 'Keep this unfinished thought')
+      await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
+      expect(createRequests).toBe(0)
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('new-chat-intent'))))
+        .toEqual({ chatId: blank.id, status: 'materialized' })
+      await expect(painted.getByText('Couldn’t start a new chat', { exact: false })).toHaveCount(0)
+      expect(listServed).toBe(!holdList)
+      releaseList()
     })
-
-    const painted = page.locator('[data-chat-surface="painted"]')
-    const composer = painted.getByRole('textbox', { name: 'Message Möbius…' })
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-
-    let createRequests = 0
-    await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
-      if (route.request().method() !== 'POST') return route.fallback()
-      createRequests += 1
-      return route.fulfill({ status: 500, body: '{}' })
-    })
-    await openDrawer(page)
-    const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(navigation).toBeFocused()
-    await navigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    await expect(page.getByRole('button', { name: 'Toggle navigation' }))
-      .toHaveAttribute('aria-expanded', 'false')
-    await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
-      .toBe(blank.id)
-    expect(createRequests).toBe(0)
-    await expect(composer).toBeFocused()
-    await expectComposerValue(composer, 'Keep this unfinished thought')
-    await expect(painted.getByRole('button', { name: 'Remove reference.txt' })).toBeVisible()
-  })
+  }
 
   test('a saved New Chat draft outranks a different visible blank', async ({ page }) => {
     const blank = {
@@ -1463,9 +1494,7 @@ test.describe('Touch navigation', () => {
           paneModel.seedFromFlatTabs([{ kind: 'chat', id: NAV_CHATS[0].id }]),
           'panes',
         )
-        await page.addInitScript(([key, blob]) => {
-          localStorage.setItem(key, blob)
-        }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(ws)])
+        await seedWorkspace(page, ws)
       }
       await setup(page, { width: 1512, height: 911 }, { detailForChat: emptyChatDetail })
       let releaseCreation
@@ -1689,12 +1718,15 @@ test.describe('Touch navigation', () => {
     await setup(page)
     let createCount = 0
     let requestedId = null
+    let created = false
+    const createdIds = []
     let releaseRetry
     const retryGate = new Promise(resolve => { releaseRetry = resolve })
     await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
       if (route.request().method() !== 'POST') return route.fallback()
       createCount += 1
       const body = route.request().postDataJSON()
+      createdIds.push(body.id ?? null)
       requestedId ||= body.id
       expect(body.id).toBe(requestedId)
       if (createCount === 1) {
@@ -1705,11 +1737,21 @@ test.describe('Touch navigation', () => {
         })
       }
       await retryGate
+      created = true
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(createdChat(requestedId)),
       })
+    })
+    // Like the server: the id does not exist until its create commits, and
+    // then holds no messages. A chat that holds some is never resumed.
+    await page.route(/\/api\/chats\/([0-9a-f-]+)(?:\?.*)?$/, route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()
+      if (route.request().method() !== 'GET' || id !== requestedId) return route.fallback()
+      return created
+        ? route.fulfill({ status: 200, json: emptyChatDetail() })
+        : route.fulfill({ status: 404, json: { detail: 'Chat not found' } })
     })
 
     await openDrawer(page)
@@ -1733,18 +1775,16 @@ test.describe('Touch navigation', () => {
       draft: 'Survives retry and reload',
     })
 
+    // The chat was never created, so its 404 is not deletion: the reload keeps
+    // it on screen with its text, without taking focus, and asks once more to
+    // create the same id.
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.shell', { timeout: 10000 })
-    await openDrawer(page)
-    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(reloadedNavigation).toBeFocused()
-    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    const restored = newChatSurface(page)
+    const restored = newChatSurface(page, requestedId)
       .getByRole('textbox', { name: 'Message Möbius…' })
-    await expect.poll(() => createCount).toBe(2)
-    await expect(restored).toBeFocused()
     await expectComposerValue(restored, 'Survives retry and reload')
+    await expect.poll(() => createCount).toBe(2)
+    await expect(restored).not.toBeFocused()
     await expect.poll(() => page.evaluate(id => ({
       intent: JSON.parse(sessionStorage.getItem('new-chat-intent')),
       draft: JSON.parse(sessionStorage.getItem(`draft:${id}`))?.input,
@@ -1752,6 +1792,14 @@ test.describe('Touch navigation', () => {
       intent: { chatId: requestedId, status: 'allocating' },
       draft: 'Survives retry and reload',
     })
+
+    // New chat again resumes that same chat rather than starting another.
+    await openDrawer(page)
+    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
+    await expect(reloadedNavigation).toBeFocused()
+    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
+    await expect(restored).toBeFocused()
+    await expectComposerValue(restored, 'Survives retry and reload')
 
     releaseRetry()
     const paintedComposer = page.locator('[data-chat-surface="painted"] .chat__editor-content')
@@ -1762,6 +1810,7 @@ test.describe('Touch navigation', () => {
     await expect(page.getByRole('textbox', { name: 'Message Möbius…' })).toHaveCount(1)
     await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
       .toBe(requestedId)
+    expect(createdIds).toEqual([requestedId, requestedId])
   })
 })
 
@@ -1991,6 +2040,9 @@ test.describe('Desktop sidebar navigation', () => {
 
     await expect(alpha).toHaveAttribute('aria-current', 'page')
     await alpha.focus()
+    // The ring follows keyboard navigation, so arrive with real keys.
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     await expect(alpha).toBeFocused()
     await expect(alpha).toHaveCSS('outline-style', 'solid')
     expect(await alpha.evaluate(element => Number.parseFloat(
@@ -3373,12 +3425,7 @@ async function bootTwoAppPanes(page) {
   // Land on the origin, then seed the canonical workspace and re-navigate so
   // the shell boots the two-pane tree.
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  const blob = paneModel.serializeWorkspace(twoAppPanes())
-  await page.addInitScript(([wsKey, wsBlob]) => {
-    try {
-      localStorage.setItem(wsKey, wsBlob)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, twoAppPanes())
   await page.goto(`${BASE}/shell/?app=${PANE_APP_A}`, { waitUntil: 'domcontentloaded' })
   await expect(page.locator('.workspace__chrome')).toHaveCount(1, { timeout: 8000 })
   await page.evaluate(() => new Promise(r =>

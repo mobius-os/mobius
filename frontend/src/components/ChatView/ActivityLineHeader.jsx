@@ -1,16 +1,35 @@
 import { forwardRef } from 'react'
 import {
   Agent,
+  Bell,
+  Brain,
+  Calendar,
+  CheckCircle,
+  CircleQuestion,
+  Clock,
+  ConnectApps,
   Dot,
   EditPencil,
   FileDocument,
+  Folder,
   Globe,
   ImageSquare,
+  Mail,
+  Reload,
   Search,
   Sparkle,
   Tasks,
   Terminal,
 } from '@openai/apps-sdk-ui/components/Icon'
+
+// A finished reply's one line: three lines of work, the last one shorter.
+function WorkLines(props) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" {...props}>
+      <path d="M3 4.5h10M3 8h10M3 11.5h6" />
+    </svg>
+  )
+}
 
 // Every activity line uses the same fixed-width glyph lane. Tool kinds select
 // their matching glyph; reasoning has its own mark so a thinking-only stretch
@@ -27,6 +46,17 @@ const ACTIVITY_ICONS = {
   skill: Sparkle,
   sparkle: Sparkle,
   agents: Agent,
+  ask: CircleQuestion,
+  approved: CheckCircle,
+  restart: Reload,
+  notify: Bell,
+  wait: Clock,
+  memory: Brain,
+  mail: Mail,
+  calendar: Calendar,
+  drive: Folder,
+  connector: ConnectApps,
+  work: WorkLines,
 }
 
 export function ActivityTypeIcon({ kind }) {

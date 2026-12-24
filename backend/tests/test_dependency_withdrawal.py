@@ -53,7 +53,7 @@ def test_owner_route_withdraws_one_edge_and_keeps_source_goal_and_saved_outcome(
   assert client.post(path, headers=auth).status_code == 200
   db.expire_all()
   assert row.withdrawn_at == when
-  assert not goal_handoffs(db, goal).prevents_settlement
+  assert not goal_handoffs(db, goal).next_step_owner.owned
   presentation = serialize_goal(db, db.get(models.ChatRun, 'dependent-run'), goal)
   assert presentation['resumable'] and presentation['status'] == 'paused'
   assert presentation['dependency_history'][0]['disposition'] == 'withdrawn'
@@ -306,7 +306,7 @@ def test_other_follow_of_same_goal_remains_automatic(db, chat):
   assert _withdraw(chat.id, first.id) == 'withdrawn'
   db.expire_all()
   handoff = goal_handoffs(db, db.get(models.ChatGoal, first.waiting_goal_id))
-  assert handoff.prevents_settlement
+  assert handoff.next_step_owner.owned
   assert [d.id for d in handoff.dependencies] == [second.id]
   assert handoff.dependencies[0].automatic
   assert second.result_disposition is None

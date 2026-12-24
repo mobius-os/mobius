@@ -12,15 +12,34 @@ import { guestChatsKey, memberChatsKey } from './projectGuestChats.js'
 
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
-// Close codes that mean this access ended: following stops.
-const ACCESS_ENDED = new Set([4403])
+// Close codes (routes/project_change_stream): the access a connection said
+// hello with ended, or a hello was refused.
+const ACCESS_ENDED = 4403
+const HELLO_REFUSED = 4401
 
 // Read again, so that the read that lands starts after what was observed.
 // TanStack would reuse a read already in flight that has no data yet, and
 // that read may have taken its snapshot before the change: it is cancelled
-// and started over instead.
+// and started over instead. Hints that arrive while one of these reads is in
+// flight do not cancel it (a steady stream of them would keep any read from
+// ever landing): they wait for it and then share one more read, which starts
+// after all of them.
+const rereads = new WeakMap()
+
 function readAfter(queryClient, filter) {
-  void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
+  let running = rereads.get(queryClient)
+  if (!running) rereads.set(queryClient, running = new Map())
+  const key = JSON.stringify([filter.queryKey, !!filter.exact])
+  const current = running.get(key)
+  if (current) { current.again = true; return }
+  const read = { again: false }
+  running.set(key, read)
+  void queryClient.cancelQueries(filter)
+    .then(() => queryClient.invalidateQueries(filter))
+    .finally(() => {
+      running.delete(key)
+      if (read.again) readAfter(queryClient, filter)
+    })
 }
 
 function topicFilters(id, topic) {
@@ -32,14 +51,15 @@ function topicFilters(id, topic) {
     ]
   }
   if (topic === 'members') return [{ queryKey: ['projects', 'collaboration', id] }]
+  if (topic === 'history') return [{ queryKey: ['projects', 'history', id] }]
   if (topic === 'results') return [{ queryKey: projectQueries.keys.artifacts(id) }]
   return []
 }
 
 // What a stream cannot replay: only files have a durable cursor.
-const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
+const UNVERSIONED_TOPICS = ['chats', 'history', 'members', 'results']
 
-// Read again what `topics` name ('chats', 'members', 'results').
+// Read again what `topics` name (backend project_feed.TOPICS).
 export function refreshProjectTopics(queryClient, projectId, topics) {
   const id = String(projectId)
   for (const topic of Array.isArray(topics) ? topics : []) {
@@ -102,7 +122,11 @@ export function projectFeedUrl(projectId, location = globalThis.location, base =
 
 // Follow a project as a member until `stop()`: reconnects after a drop (files
 // from the last cursor, chats, members and Results read again, so nothing is
-// missed), and stops for good once access ended. The owner's own screens use the system event stream instead.
+// missed), and stops for good once access ended. A connection holds the pass
+// it said hello with, so when that pass runs out after the page renewed it
+// (ProjectShare), it follows on at once with the current one from the same
+// cursor; only that pass being refused too means access ended. The owner's own
+// screens use the system event stream instead.
 export function followProject(projectId, queryClient, {
   WebSocketImpl = globalThis.WebSocket,
   token = getToken,
@@ -138,28 +162,40 @@ export function followProject(projectId, queryClient, {
     } else if (frame.type === 'touched') {
       refreshProjectTopics(queryClient, projectId, frame.topics)
     } else if (frame.type === 'ended') {
-      stopped = true
+      connection.ended = true
     }
   }
 
-  const connect = () => {
+  const currentBearer = async () => {
+    try { return await token() } catch { return null }
+  }
+
+  // `renewing`: this connection follows on from one whose pass ran out.
+  const connect = (renewing = false) => {
     if (stopped) return
     const current = new WebSocketImpl(url)
-    const connection = { answered: false }
+    const connection = { answered: false, ended: false, bearer: null }
     socket = current
     current.onopen = async () => {
-      let bearer = null
-      try { bearer = await token() } catch { /* closed below */ }
+      const bearer = await currentBearer()
       if (socket !== current) return
       if (!bearer) { current.close(); return }
+      connection.bearer = bearer
       current.send(JSON.stringify({ type: 'hello', token: bearer, after: cursor }))
     }
     current.onmessage = event => { if (socket === current) onFrame(event.data, connection) }
-    current.onclose = event => {
+    current.onclose = async event => {
       if (socket !== current) return
       socket = null
-      if (stopped || ACCESS_ENDED.has(event?.code)) { stopped = true; return }
-      timer = setTimer(connect, retryMs)
+      if (stopped) return
+      if (renewing && !connection.answered && event?.code === HELLO_REFUSED) { stopped = true; return }
+      if (connection.ended || event?.code === ACCESS_ENDED) {
+        const bearer = await currentBearer()
+        if (stopped || !bearer || bearer === connection.bearer) { stopped = true; return }
+        connect(true)
+        return
+      }
+      timer = setTimer(() => connect(), retryMs)
       retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
     }
   }

@@ -34,3 +34,14 @@ def is_credential_file(name: str) -> bool:
   """Whether one path segment is a conventional credential file name."""
   name = name.casefold()
   return name in _NAMES or name.startswith(".env.") or name.endswith(_SUFFIXES)
+
+
+def ignore_patterns() -> list[str]:
+  """The same rule as Git ignore patterns."""
+  return [in_any_case(name) for name in (*sorted(_NAMES), ".env.*", *(f"*{suffix}" for suffix in _SUFFIXES))]
+
+
+def in_any_case(pattern: str) -> str:
+  """A Git ignore pattern that matches its letters in either case, as the
+  name rules do; Git itself tells them apart."""
+  return "".join(f"[{char.lower()}{char.upper()}]" if char.isalpha() else char for char in pattern)

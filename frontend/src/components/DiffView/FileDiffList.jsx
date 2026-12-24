@@ -2,9 +2,9 @@
 // React and its own flat sibling modules. Styles ship as a JavaScript string
 // because the mini-app compiler rejects CSS side-output.
 
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import DiffView from './DiffView.jsx'
-import { decodeGitPath } from './parseUnifiedDiff.js'
+import { decodeGitPath, parseUnifiedDiff } from './parseUnifiedDiff.js'
 import { ensureDiffViewerStyles } from './styles.js'
 
 ensureDiffViewerStyles()
@@ -76,7 +76,12 @@ function takeQueuedIndex(queues, path, used) {
   return undefined
 }
 
-/** Build ordered rows, preserving summary counts and exact parsed-path bodies. */
+/**
+ * Build ordered rows, preserving summary counts and exact parsed-path bodies.
+ * A summary path is read as Git prints it (quoted when unusual) unless the
+ * summary is marked `literal`: a path taken from NUL-delimited output, whose
+ * name may itself begin and end with a quote or a space.
+ */
 export function buildFileRows(files, summaryOverrides) {
   const parsedFiles = Array.isArray(files) ? files : []
   if (!Array.isArray(summaryOverrides) || summaryOverrides.length === 0) {
@@ -92,7 +97,7 @@ export function buildFileRows(files, summaryOverrides) {
 
   const summaries = summaryOverrides.map((summary) => ({
     summary,
-    path: decodeGitPath(summary?.path) || 'Unknown file',
+    path: (summary?.literal ? summary.path : decodeGitPath(summary?.path)) || 'Unknown file',
   }))
   const exactQueues = new Map()
   parsedFiles.forEach((file, index) => {
@@ -167,33 +172,55 @@ export function filePreviewState(row, truncated, truncatedTail) {
   return 'empty'
 }
 
-function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle }) {
+/** The parsed body of one file's own diff, matched to its row's path. */
+export function fileFromOwnDiff(text, path) {
+  const parsed = parseUnifiedDiff(text)
+  return parsed.find(file => file?.path === path || file?.newPath === path) || parsed[0]
+}
+
+function FileRow({ row, open, panelId, truncated, truncatedTail, loaded, onToggle, renderPanel, renderActions }) {
   const kind = row.file?.binary
     ? 'bin'
     : KIND_LABELS[String(row.status || '').charAt(0).toUpperCase()]
-  const previewState = filePreviewState(row, truncated, truncatedTail)
+  // A file the combined diff left out (or cut) shows its own diff once loaded.
+  const shown = loaded?.status === 'done' ? { ...row, file: loaded.file } : row
+  const previewState = loaded?.status === 'loading' ? 'loading'
+    : loaded?.status === 'error' ? 'load-error'
+    : loaded?.status === 'done' ? filePreviewState(shown, loaded.truncated, loaded.truncated)
+    : filePreviewState(row, truncated, truncatedTail)
+  const tail = loaded?.status === 'done' ? loaded.truncated : truncatedTail
+  const actions = renderActions?.(row, open)
+  const toggle = (
+    <button
+      type="button"
+      className="file-diff-list__row"
+      aria-expanded={open}
+      aria-controls={open ? panelId : undefined}
+      onClick={onToggle}
+    >
+      <span className="file-diff-list__caret" aria-hidden="true" />
+      <FilePath path={row.path} />
+      <span className="file-diff-list__meta">
+        {kind ? <span className="file-diff-list__kind">{kind}</span> : null}
+        {row.file?.binary ? null : (
+          <FileStat insertions={row.insertions} deletions={row.deletions} />
+        )}
+      </span>
+    </button>
+  )
 
   return (
-    <li className="file-diff-list__item">
-      <button
-        type="button"
-        className="file-diff-list__row"
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        onClick={onToggle}
-      >
-        <span className="file-diff-list__caret" aria-hidden="true" />
-        <FilePath path={row.path} />
-        <span className="file-diff-list__meta">
-          {kind ? <span className="file-diff-list__kind">{kind}</span> : null}
-          {row.file?.binary ? null : (
-            <FileStat insertions={row.insertions} deletions={row.deletions} />
-          )}
-        </span>
-      </button>
+    <li className="file-diff-list__item" data-path={row.path}>
+      {actions ? <div className="file-diff-list__head">{toggle}{actions}</div> : toggle}
       {open ? (
         <div className="file-diff-list__panel" id={panelId}>
-          {previewState === 'truncated' ? (
+          {renderPanel ? renderPanel(row) : previewState === 'loading' ? (
+            <p className="file-diff-list__message" role="status">Loading this file’s changes…</p>
+          ) : previewState === 'load-error' ? (
+            <p className="file-diff-list__message">
+              Couldn’t load this file’s changes. Close and reopen it to try again.
+            </p>
+          ) : previewState === 'truncated' ? (
             <p className="file-diff-list__message">
               Diff not shown — this update is large; the full change still applies.
             </p>
@@ -203,8 +230,8 @@ function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle }) {
             </p>
           ) : (
             <>
-              <DiffView file={row.file} />
-              {truncatedTail ? (
+              <DiffView file={shown.file} />
+              {tail ? (
                 <p className="file-diff-list__note">
                   Diff truncated here — the full change still applies.
                 </p>
@@ -220,7 +247,11 @@ function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle }) {
 /**
  * Render parsed files with optional ordered per-path summary overrides.
  * Overrides supply authoritative counts and can represent files omitted from a
- * truncated diff; apps with only diff text can pass `files` alone.
+ * truncated diff; apps with only diff text can pass `files` alone. With
+ * `loadFileDiff(path)` (resolving to that file's raw unified diff), a file the
+ * truncated diff left out or cut loads its own diff when opened.
+ * `renderPanel(row)` draws an open file itself (one read only when opened, say)
+ * and `renderActions(row, open)` puts buttons at the end of its row.
  */
 export default function FileDiffList({
   files,
@@ -228,6 +259,9 @@ export default function FileDiffList({
   diffTruncated = false,
   expansionCommand = null,
   initiallyOpenFirst = false,
+  loadFileDiff = null,
+  renderPanel = null,
+  renderActions = null,
 }) {
   const parsedFiles = useMemo(() => (Array.isArray(files) ? files : []), [files])
   const rows = useMemo(
@@ -238,9 +272,40 @@ export default function FileDiffList({
     initiallyOpenFirst && rows[0] ? new Set([rows[0].key]) : new Set()
   ))
   const [showAll, setShowAll] = useState(false)
+  const [loadedFiles, setLoadedFiles] = useState(() => new Map())
   const listId = useId()
   const lastParsedFile = parsedFiles.at(-1)
   const { collapsed, visibleRows } = collapseFileRows(rows, showAll)
+
+  // New rows or a new loader start a new generation; a load still in flight
+  // from an earlier one must not settle into it (another update's file).
+  const loadGeneration = useRef(0)
+  useEffect(() => {
+    loadGeneration.current += 1
+    setLoadedFiles(new Map())
+  }, [rows, loadFileDiff])
+
+  function needsOwnDiff(row) {
+    // Left out of the combined diff, or the file the cut landed in.
+    if (!loadFileDiff || !diffTruncated) return false
+    return !row.file || row.file === lastParsedFile
+  }
+
+  async function loadOwnDiff(row) {
+    const current = loadedFiles.get(row.key)
+    if (current && current.status !== 'error') return
+    const generation = loadGeneration.current
+    const settle = value => {
+      if (loadGeneration.current === generation) setLoadedFiles(map => new Map(map).set(row.key, value))
+    }
+    settle({ status: 'loading' })
+    try {
+      const result = await loadFileDiff(row.path)
+      settle({ status: 'done', file: fileFromOwnDiff(result?.diff, row.path), truncated: !!result?.truncated })
+    } catch {
+      settle({ status: 'error' })
+    }
+  }
 
   useEffect(() => {
     if (!expansionCommand) return
@@ -253,7 +318,9 @@ export default function FileDiffList({
     setOpenFiles(current => current.size > 0 ? current : new Set([rows[0].key]))
   }, [initiallyOpenFirst, rows])
 
-  function toggleFile(key) {
+  function toggleFile(row) {
+    const key = row.key
+    if (!openFiles.has(key) && needsOwnDiff(row)) loadOwnDiff(row)
     setOpenFiles((current) => {
       const next = new Set(current)
       if (next.has(key)) next.delete(key)
@@ -277,7 +344,10 @@ export default function FileDiffList({
               panelId={panelId}
               truncated={diffTruncated}
               truncatedTail={diffTruncated && row.file === lastParsedFile}
-              onToggle={() => toggleFile(row.key)}
+              loaded={loadedFiles.get(row.key)}
+              onToggle={() => toggleFile(row)}
+              renderPanel={renderPanel}
+              renderActions={renderActions}
             />
           )
         })}

@@ -65,6 +65,21 @@ test('copy-link history presents UTC creation and expiry in the local timezone',
   }
 })
 
+test('the review names what a copy never includes, and says nothing when nothing is left out', async () => {
+  const { default: ProjectCopyPanel } = await import('../../components/Projects/ProjectCopyPanel.jsx')
+  const render = preview => {
+    const client = new QueryClient()
+    client.setQueryData(['project-copy', 'project', 'shares'], [])
+    client.setQueryData(['project-copy', 'project', 'preview'], { digest: 'd', files: [{ path: 'index.html', size: 10, selected: true }], ...preview })
+    try { return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ProjectCopyPanel, { project: { id: 'project' } }))) } finally { client.clear() }
+  }
+  const html = render({ left_out: ['.env', 'data/'], left_out_more: true })
+  assert.match(html, /Never included · 2\+/)
+  assert.match(html, /<li>\.env<\/li><li>data\/<\/li><li>and more<\/li>/)
+  assert.doesNotMatch(render({ left_out: [], left_out_more: false }), /Never included/)
+  assert.doesNotMatch(render({}), /Never included/)
+})
+
 test('public copy metadata sends the capability in a body without owner credentials', async () => {
   const originalFetch = globalThis.fetch
   let request
@@ -116,4 +131,21 @@ test('copy selection is empty while loading and never carries choices into a dif
   assert.deepEqual(selectedCopyPaths({digest:'old', paths:['other.bin']}, preview), ['README.md'])
   assert.deepEqual(selectedCopyPaths({digest:'new', paths:[]}, preview), [])
   assert.deepEqual(selectedCopyPaths({digest:'new', paths:['other.bin']}, preview), ['other.bin'])
+})
+
+test('the save dialog says Claude can still find a copy’s skills only while Claude’s own skill loading is on', async () => {
+  const { CopyBoundary } = await import('../../components/Projects/ProjectCopyImport.jsx')
+  const boundary = settings => {
+    const client = new QueryClient()
+    if (settings !== undefined) client.setQueryData(['settings'], settings)
+    try { return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(CopyBoundary))) } finally { client.clear() }
+  }
+  const promise = /Möbius won’t give agents any instructions or skills it has until you turn them on in its Settings\./
+  const onNote = /Claude’s own skill loading is on, so Claude can still find them in the files\. Read them before chatting\./
+  assert.match(boundary({ skills_enabled: true }), new RegExp(`${promise.source} ${onNote.source}</p>`))
+  for (const settings of [{ skills_enabled: false }, {}, undefined]) {
+    const plain = boundary(settings)
+    assert.match(plain, new RegExp(`${promise.source}</p>`))
+    assert.doesNotMatch(plain, onNote)
+  }
 })

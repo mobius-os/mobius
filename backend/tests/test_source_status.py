@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -243,10 +244,10 @@ def test_install_managed_app_deltas_do_not_look_like_customization(monkeypatch):
   real_git = source_status._git
   log_calls = []
 
-  def counted_git(target, *args):
+  def counted_git(target, *args, **kwargs):
     if args and args[0] == "log":
       log_calls.append(args)
-    return real_git(target, *args)
+    return real_git(target, *args, **kwargs)
 
   monkeypatch.setattr(source_status, "_git", counted_git)
 
@@ -557,8 +558,9 @@ def test_reconciliation_degrades_only_for_expected_runtime_failures(
     source_status._reconciliation_summary(repo, "main", "upstream")
 
 
-def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
-  repo = _repo("semantic-source-map")
+def _repo_with_landed_change(name: str = "semantic-source-map") -> Path:
+  """Local follow-up work over a reviewed change that a release also carries."""
+  repo = _repo(name)
   base = _git(repo, "rev-parse", "upstream")
 
   (repo / "index.jsx").write_text("export default 'shared'\n", encoding="utf-8")
@@ -594,8 +596,11 @@ def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
     repo, digest, upstream_sha=upstream,
   )
   assert landed
+  return repo
 
-  result = source_status.build_app_status(_app(repo))
+
+def test_reviewed_shared_change_is_removed_from_remaining_source_inventory():
+  result = source_status.build_app_status(_app(_repo_with_landed_change()))
 
   assert result is not None
   receipt = result["reconciliation"]
@@ -695,3 +700,185 @@ def test_source_commits_are_distinct_full_ids_and_bounded():
   shas = [f"{n:040x}" for n in range(100)]
   assert source_status.source_commits(shas + shas[:3]) == tuple(shas[:64])
   assert source_status.source_commits(["abc", "", None]) == ()
+
+
+def test_an_unmoved_repository_is_not_compared_again_but_its_edits_are_read(monkeypatch):
+  repo = _repo()
+  compared = []
+  real = source_status._compare_commits
+  monkeypatch.setattr(
+    source_status, "_compare_commits",
+    lambda target, **kwargs: compared.append(target) or real(target, **kwargs),
+  )
+  assert source_status.build_app_status(_app(repo))["state"] == "aligned"
+  (repo / "index.jsx").write_text("export default 2\n", encoding="utf-8")
+  edited = source_status.build_app_status(_app(repo))
+  assert (edited["state"], edited["working"]["files"]) == ("working", 1)
+  _git(repo, "branch", "another-chats-work")
+  source_status.build_app_status(_app(repo))
+  assert len(compared) == 1
+
+
+@pytest.mark.parametrize("move", [
+  lambda repo: _commit(repo, "local work", allow_empty=True),
+  lambda repo: _git(repo, "update-ref", "refs/heads/upstream", _commit(repo, "release", allow_empty=True)),
+  lambda repo: _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD"),
+  lambda repo: _git(repo, "remote", "add", "origin", "https://github.com/example/other.git"),
+  lambda repo: _git(repo, "checkout", "-q", "--detach"),
+], ids=["commit", "update source", "fetched ref", "remote", "detached"])
+def test_a_kept_comparison_equals_a_fresh_one_after_anything_moves(move):
+  repo = _repo()
+  source_status.build_app_status(_app(repo))
+  move(repo)
+  kept = source_status.build_app_status(_app(repo))
+  source_status._kept_comparisons.clear()
+  assert kept == source_status.build_app_status(_app(repo))
+
+
+def test_a_comparison_git_could_not_finish_is_asked_again(monkeypatch):
+  repo = _repo()
+  with monkeypatch.context() as broken:
+    broken.setattr(app_git, "endpoint_diff_paths", lambda *args, **kwargs: None)
+    assert not source_status.build_app_status(_app(repo))["reconciliation"]["available"]
+  assert source_status.build_app_status(_app(repo))["reconciliation"]["available"]
+
+
+def test_deepening_a_shallow_clone_is_compared_again_although_no_ref_moved(tmp_path):
+  repo = _repo()
+  _git(repo, "checkout", "-q", "upstream")
+  (repo / "index.jsx").write_text("export default 2\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "release")
+  _git(repo, "checkout", "-q", "main")
+  clone = Path(get_settings().data_dir) / "apps" / "shallow"
+  _git(tmp_path, "clone", "-q", "--depth=1", "--no-single-branch", f"file://{repo}", str(clone))
+  _git(clone, "branch", "upstream", "origin/upstream")
+  # Compare with the update source, not with an origin that has the same files.
+  _git(clone, "remote", "rename", "origin", "source")
+  app = _app(clone)
+  shallow = source_status.build_app_status(app)
+  refs = _git(clone, "for-each-ref")
+  _git(clone, "fetch", "-q", "--unshallow")
+  assert _git(clone, "for-each-ref") == refs
+  deepened = source_status.build_app_status(app)
+  source_status._kept_comparisons.clear()
+  assert deepened == source_status.build_app_status(app)
+  assert (shallow["state"], deepened["state"]) == ("conflict", "incoming")
+
+
+def _conflicting_repo() -> Path:
+  repo = _repo()
+  (repo / "index.jsx").write_text("export default 'mine'\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "local")
+  _git(repo, "checkout", "-q", "upstream")
+  (repo / "index.jsx").write_text("export default 'theirs'\n", encoding="utf-8")
+  _git(repo, "add", "index.jsx")
+  _commit(repo, "release")
+  _git(repo, "checkout", "-q", "main")
+  _git(repo, "remote", "add", "origin", "https://github.com/example/app.git")
+  _git(repo, "update-ref", "refs/remotes/origin/main", "upstream")
+  _git(repo, "remote", "add", "fork", "https://github.com/someone/app.git")
+  _git(repo, "update-ref", "refs/remotes/fork/main", "main")
+  return repo
+
+
+def _repo_with_resolved_change() -> Path:
+  """The owner resolved a reviewed change by hand; a release carries the original."""
+  repo = _repo("resolved-by-hand")
+  base = _git(repo, "rev-parse", "upstream")
+
+  def write(branch: str, form: str, **extra: str) -> str:
+    _git(repo, "checkout", "-q", branch)
+    (repo / "index.jsx").write_text(f"export default '{form}'\n", encoding="utf-8")
+    for name, text in extra.items():
+      (repo / f"{name}.js").write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    return _commit(repo, form)
+
+  _git(repo, "branch", "review")
+  reviewed = write("review", "published", shared="reviewed\n")
+  source = write("main", "adapted", shared="reviewed\n")
+  upstream = write("upstream", "published", shared="reviewed\n", incoming="new\n")
+  _git(repo, "checkout", "-q", "main")
+  digest = hashlib.sha256(app_git._canonical_diff(repo, base, reviewed)).hexdigest()
+  resolution = app_git.preview_source_resolution(
+    repo, base_sha=base, head_sha=reviewed, source_sha=source, diff_sha256=digest,
+  )
+  app_git._write_equivalence_anchor(
+    repo, prefix=app_git._EQUIVALENCE_LANDED_PREFIX, base_sha=base,
+    head_sha=reviewed, source_sha=source, diff_sha256=digest,
+    contribution_id="resolved", upstream_sha=upstream,
+    proof_mode="reviewed_source_resolution",
+    source_resolution_sha256=resolution.diff_sha256,
+    source_resolution_captured_sha=source,
+  )
+  return repo
+
+
+@pytest.mark.parametrize("build, breaks", [
+  (_conflicting_repo, "cannot start"), (_repo_with_landed_change, "exits early"),
+  (_repo_with_resolved_change, "cannot start"),
+])
+def test_no_answer_with_a_broken_git_step_outlives_one_read(monkeypatch, build, breaks):
+  app = _app(build())
+  source = (_git(Path(app["source_dir"]), "rev-parse", "HEAD~1"),)
+  read = lambda: source_status.build_app_status(app, since=source)
+  source_status._kept_comparisons.clear()
+  healthy = read()
+  assert source_status._kept_comparisons, "a healthy comparison is kept"
+
+  popen, started, broken = subprocess.Popen, [], None
+
+  def start(command, *args, **kwargs):
+    started.append(command)
+    if len(started) - 1 != broken:
+      return popen(command, *args, **kwargs)
+    if breaks == "cannot start":
+      raise OSError("no process available")
+    return popen(["sh", "-c", "exit 128"], *args, **kwargs)
+
+  monkeypatch.setattr(subprocess, "Popen", start)
+  source_status._kept_comparisons.clear()
+  read()
+  steps = len(started)
+  assert steps > 20
+  for broken in range(steps):
+    source_status._kept_comparisons.clear()
+    started.clear()
+    try:
+      read()
+    except (OSError, subprocess.SubprocessError):
+      pass
+    step = started[broken]
+    broken_step, broken = broken, None
+    assert read() == healthy, f"step {broken_step} stuck: {step}"
+
+
+@pytest.mark.parametrize("owner, name", [
+  (tempfile, "mkdtemp"), (Path, "write_text"),
+], ids=["temporary folder", "object list"])
+def test_a_proof_that_had_no_room_to_run_is_asked_again(monkeypatch, owner, name):
+  app = _app(_repo_with_resolved_change())
+  source_status._kept_comparisons.clear()
+  with monkeypatch.context() as full_disk:
+    def no_space(*_args, **_kwargs):
+      raise OSError("No space left on device")
+    full_disk.setattr(owner, name, no_space)
+    assert source_status.build_app_status(app)["state"] == "conflict"
+  healthy = source_status.build_app_status(app)
+  assert healthy["state"] == "diverged"
+  assert healthy["reconciliation"]["proven_present"] == ["resolved"]
+
+
+def test_a_merged_change_that_is_not_fetched_yet_does_not_stop_reuse():
+  repo = _repo_with_landed_change()
+  head = _git(repo, "rev-parse", "HEAD")
+  app_git._write_equivalence_anchor(
+    repo, prefix=app_git._EQUIVALENCE_LANDED_PREFIX, base_sha=f"{head}~1",
+    head_sha=head, source_sha=head, diff_sha256="a" * 64,
+    contribution_id="not-fetched", upstream_sha="f" * 40, proof_mode="exact_tree",
+  )
+  source_status._kept_comparisons.clear()
+  source_status.build_app_status(_app(repo))
+  assert repo in source_status._kept_comparisons

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
@@ -9,13 +9,16 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import { listedProjectChats } from '../../lib/projectChats.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
+// The page title and each row's name and line are Möbius Settings' own.
+import '../SettingsView/SettingsPage.css'
 import './Projects.css'
 
 const SORTS = [
-  { key: 'activity', label: 'Recent activity' },
   { key: 'name', label: 'Name' },
   { key: 'created', label: 'Date created' },
+  { key: 'activity', label: 'Recent activity' },
 ]
 const SORT_STORAGE_KEY = 'mobius.projects.sort'
 
@@ -57,10 +60,14 @@ function directorySections(projects, sort) {
 // sort and creation controls. `liveStates` maps a project id to 'needs' or
 // 'working', built in the shell from the drawer's own chat rows so the live
 // line reads one fresh source rather than the projects list's chats, which is
-// not refetched when a chat is created in another tab.
+// not refetched when a chat is created in another tab. For the same reason
+// each row counts its chats as the project's sidebar lists them, with the
+// drawer's live rows (`liveChatById`) and pins (`pinnedChatIds`) over them.
 export default function ProjectsDirectory({
   projects,
   liveStates = null,
+  liveChatById = null,
+  pinnedChatIds = null,
   templates,
   status,
   onRetry,
@@ -96,7 +103,7 @@ export default function ProjectsDirectory({
         <div className="projects-directory__page">
           <header className="projects-directory__header">
             <div className="projects-directory__heading">
-              <h1>Projects</h1>
+              <h1 className="settings-subhead__title">Projects</h1>
               <p>Everything you're making or keeping, with its chats, files and people.</p>
             </div>
             <div className="projects-directory__actions">
@@ -119,7 +126,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
@@ -149,6 +156,7 @@ export default function ProjectsDirectory({
                       project={project}
                       sort={sort}
                       live={liveStates?.get(String(project.id)) ?? null}
+                      chatCount={listedProjectChats(project.chats, liveChatById, pinnedChatIds).length}
                       onOpen={onOpen}
                       onRename={onRename}
                       onColor={onColor}
@@ -191,18 +199,22 @@ function ProjectSortMenu({ sort, onChange }) {
   )
 }
 
-// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that way).
-function projectSummary(project, sort) {
-  const chats = Array.isArray(project.chats) ? project.chats.length : 0
+// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that
+// way). A phone's row keeps only what fits calmly: "26 chats · 3 Nov 2026".
+function projectSummary(project, sort, chats) {
   const when = formatProjectDate(sort === 'created' ? project.created_at : project.updated_at)
-  return [
-    project.template?.name,
+  const rest = [
     chats ? `${chats} chat${chats === 1 ? '' : 's'}` : '',
-    when ? `${sort === 'created' ? 'created' : 'edited'} ${when}` : '',
-  ].filter(Boolean).join(' · ')
+    when ? <Fragment key="when"><span className="projects-collection__more">{sort === 'created' ? 'created ' : 'edited '}</span>{when}</Fragment> : '',
+  ].filter(Boolean)
+  const type = project.template?.name
+  return <>
+    {type && <span className="projects-collection__more">{type}{rest.length > 0 && ' · '}</span>}
+    {rest[0]}{rest.length > 1 && <> · {rest[1]}</>}
+  </>
 }
 
-function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onColor, onPin, onDelete }) {
+function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen, onRename, onColor, onPin, onDelete }) {
   const [renaming, setRenaming] = useState(false)
   const [value, setValue] = useState(project.name)
   const [busy, setBusy] = useState(false)
@@ -263,13 +275,13 @@ function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onC
         <button type="button" className="projects-collection__main" onClick={() => onOpen(project)}>
           <ProjectIdentityIcon project={project} size={44} />
           <span className="projects-collection__copy">
-            <span className="projects-collection__title"><strong>{project.name}</strong></span>
+            <span className="projects-collection__title"><strong className="settings-item__title">{project.name}</strong></span>
             {live === 'working' ? (
-              <small className="projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
             ) : live === 'needs' ? (
-              <small className="projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
             ) : (
-              <small>{projectSummary(project, sort)}</small>
+              <small className="settings-item__sub">{projectSummary(project, sort, chatCount)}</small>
             )}
           </span>
         </button>

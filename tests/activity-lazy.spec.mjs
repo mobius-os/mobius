@@ -9,6 +9,7 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
+import { installControlledChatStream } from './_controlledChatStream.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -25,6 +26,10 @@ test('the first thinking event becomes interactive without moving the row', asyn
     route.fulfill({ status: 200, body: '{}' }))
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route =>
     route.fulfill({ status: 204, body: '' }))
+  // The turn must stay live while the thought arrives: a body that ends, with
+  // `done` or at EOF, ends the run, and a finished reply folds its work into
+  // one line (#2829), so the live handoff under test would never be seen.
+  const stream = await installControlledChatStream(page, null)
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await waitForChatShell(page, { painted: false })
@@ -34,33 +39,16 @@ test('the first thinking event becomes interactive without moving the row', asyn
   })
   await expect(page.locator('[data-chat-surface="painted"] .chat__empty-wrap')).toBeVisible({ timeout: 8000 })
 
-  // The empty chat opens one terminal stream before a turn starts. Install
-  // the gated handler only after that mount so the delayed response belongs to
-  // the message below, leaving the real placeholder observable first.
-  let releaseThinking
-  const thinkingGate = new Promise(resolve => { releaseThinking = resolve })
-  let streamCount = 0
-  await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, async route => {
-    streamCount += 1
-    if (streamCount > 1) return route.fulfill({ status: 204, body: '' })
-    await thinkingGate
-    return route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
-      body: [
-        `data: ${JSON.stringify({
-          type: 'thinking',
-          content: 'Checking the handoff.',
-          ts: 1700000001000,
-        })}\n\n`,
-        'data: {"type":"done"}\n\n',
-      ].join(''),
-    })
-  })
+  // The empty chat opens one terminal stream before a turn starts. Arm the
+  // open stream only after that mount so it belongs to the message below and
+  // carries nothing until the thought, leaving the real placeholder
+  // observable first.
+  await stream.arm()
 
   await page.getByRole('textbox', { name: 'Message Möbius…' }).fill('Think about this')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.locator('[data-chat-surface="painted"] .chat__msg--user')).toBeVisible()
+  await expect.poll(async () => (await stream.state()).open).toBe(true)
 
   const placeholder = page.locator('[data-chat-surface="painted"] .chat__thinking .chat__activity-header')
   await expect(placeholder).toBeVisible()
@@ -68,7 +56,7 @@ test('the first thinking event becomes interactive without moving the row', asyn
   const before = await placeholder.boundingBox()
   expect(before).not.toBeNull()
 
-  releaseThinking()
+  await stream.emit({ type: 'thinking', content: 'Checking the handoff.', ts: 1700000001000 })
   const thought = page.locator(
     '[data-chat-surface="painted"] .chat__activity--direct-thought > .chat__activity-header[aria-expanded]',
   )
@@ -148,9 +136,11 @@ test('cold historical activity reveals once at its final height', async ({ page 
 
   let markDetailRequested
   let releaseDetail
+  let detailRequests = 0
   const detailRequested = new Promise(resolve => { markDetailRequested = resolve })
   const detailGate = new Promise(resolve => { releaseDetail = resolve })
   await page.route(new RegExp(`/api/chats/${chat.id}/activity-detail\\?.*`), async route => {
+    detailRequests += 1
     markDetailRequested()
     await detailGate
     return route.fulfill({
@@ -187,8 +177,16 @@ test('cold historical activity reveals once at its final height', async ({ page 
   })
   const painted = page.locator('[data-chat-surface="painted"]')
   await expect(painted.getByText('Saved answer after the activity.')).toBeVisible()
-  const activity = painted.locator('.chat__activity')
+  // A finished reply's work sits behind its one line (#2829). Opening the
+  // line shows the saved compact stretch; only opening that stretch reads its
+  // detail, and that is the reveal under test.
+  const line = painted.locator('.chat__reply-fold .chat__activity-header')
+  await line.click()
+  await expect(line).toHaveAttribute('aria-expanded', 'true')
+  const activity = painted.locator('.chat__reply-fold-body .chat__activity')
   const toggle = activity.locator('.chat__activity-header')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(detailRequests).toBe(0)
   const timeline = activity.locator('.chat__activity-timeline')
   await timeline.evaluate(element => {
     window.__coldActivityHeights = []
@@ -283,12 +281,20 @@ test('a lone activity is direct and sources render as safe compact pills', async
   })
   await expect(page.locator('[data-chat-surface="painted"]').getByText('One command should not create two disclosures.')).toBeVisible()
 
-  const tools = page.locator('[data-chat-surface="painted"] .chat__tools')
-  await expect(tools.locator('.chat__activity')).toHaveCount(0)
-  await expect(tools.locator(':scope > .chat__tool')).toHaveCount(1)
+  // A finished reply's work folds into one closed line (#2829). Opened, the
+  // lone command shows directly on the line's rail: no second summary row
+  // wraps it, so one command still has exactly one disclosure of its own.
+  const line = page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
+  await expect(line).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.locator('[data-chat-surface="painted"] .chat__tool')).toHaveCount(0)
+  await line.click()
+  await expect(line).toHaveAttribute('aria-expanded', 'true')
+  const tools = page.locator('[data-chat-surface="painted"] .chat__reply-fold-body')
+  await expect(tools.locator('.chat__activity-header')).toHaveCount(0)
+  await expect(tools.locator('.chat__tool')).toHaveCount(1)
   const toolToggle = tools.locator('.chat__tool-header')
   await expect(toolToggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(tools.locator('.chat__chevron')).toHaveCount(0)
+  await expect(page.locator('[data-chat-surface="painted"] .chat__reply .chat__chevron')).toHaveCount(0)
   await toolToggle.click()
   await expect(tools.getByText('/workspace/mobius')).toBeVisible()
 
@@ -469,13 +475,16 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   })
   await expect(page.locator('[data-chat-surface="painted"]').getByText('The answer stays visually primary.')).toBeVisible()
 
-  const activity = page.locator('[data-chat-surface="painted"] .chat__activity')
-  const activityHeader = activity.locator('.chat__activity-header')
+  // A finished reply's thought and command fold into its one line (#2829).
+  // That line is the outer disclosure now, and its body is the rail the steps
+  // sit on, unheaded. The line carries no aria-controls: its steps sit in
+  // place among the reply's rows, not in one element it could name.
+  const activity = page.locator('[data-chat-surface="painted"] .chat__reply')
+  const activityHeader = activity.locator('.chat__reply-fold .chat__activity-header')
   await expect(activityHeader).toHaveAttribute('aria-expanded', 'false')
-  const timeline = activity.locator('.chat__activity-timeline')
+  const timeline = activity.locator('.chat__reply-fold-body')
+  await expect(timeline).toHaveCount(1)
   await expect(timeline).toBeHidden()
-  const timelineId = await activityHeader.getAttribute('aria-controls')
-  await expect(activity.locator(`[id="${timelineId}"]`)).toHaveCount(1)
   await page.waitForTimeout(250)
   expect(thinkingRequests).toBe(0)
   expect(toolPreviewRequests).toBe(0)
@@ -483,7 +492,6 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
 
   await activityHeader.click()
   await expect(activityHeader).toHaveAttribute('aria-expanded', 'true')
-  await expect(activityHeader).toHaveAttribute('aria-controls', /.+/)
   const thoughtToggle = activity.locator('.chat__activity-think-toggle')
   const toolToggle = activity.locator('.chat__tool-header')
   await expect(thoughtToggle).toHaveAttribute('aria-expanded', 'false')
@@ -502,10 +510,11 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   // The rail and leading type icons communicate hierarchy; activity rows carry
   // no trailing disclosure chevrons.
   await expect(activity.locator('.chat__chevron')).toHaveCount(0)
-  expect(await activity.locator('svg').count()).toBeGreaterThanOrEqual(3)
+  expect(await activity.locator('.chat__reply-fold svg').count()
+    + await timeline.locator('svg').count()).toBeGreaterThanOrEqual(3)
   const [activityBox, timelineBox, toolBox] = await Promise.all([
     activityHeader.boundingBox(),
-    activity.locator('.chat__activity-timeline').boundingBox(),
+    timeline.boundingBox(),
     toolToggle.boundingBox(),
   ])
   expect(activityBox).not.toBeNull()
@@ -513,7 +522,8 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   expect(toolBox.x).toBeGreaterThan(timelineBox.x + 8)
   const thoughtToggleBox = await thoughtToggle.boundingBox()
   const toolToggleBox = await toolToggle.boundingBox()
-  expect(activityBox.height).toBe(32)
+  // The reply's line is a full touch target on a coarse pointer (hasTouch).
+  expect(activityBox.height).toBe(44)
   for (const box of [thoughtToggleBox, toolToggleBox]) {
     expect(box.height).toBeGreaterThanOrEqual(27)
     expect(box.height).toBeLessThan(33)
@@ -586,14 +596,15 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   expect(thinkingRequests).toBe(4)
   await thoughtToggle.click()
 
-  // Closing the outer stretch unmounts every nested payload. Reopening restores
+  // Closing the reply's line unmounts every nested payload. Reopening restores
   // each deliberate disclosure state: the thought was closed, while the tool
   // was open. The restored visible tool starts one fresh bounded preview fetch;
   // its previously loaded payload was released rather than retained offscreen.
   await activityHeader.click()
-  await expect(activity.locator('.chat__activity-timeline')).toBeHidden()
+  await expect(timeline).toBeHidden()
+  await expect(activity.locator('.chat__tool')).toHaveCount(0)
   await activityHeader.click()
-  await expect(activity.locator('.chat__activity-timeline')).toBeVisible()
+  await expect(timeline).toBeVisible()
   await expect(activity.locator('.chat__activity-think-toggle')).toHaveAttribute('aria-expanded', 'false')
   await expect(activity.locator('.chat__tool-header')).toHaveAttribute('aria-expanded', 'true')
   await expect(page.locator('[data-chat-surface="painted"]').getByText(fullOutput)).toBeVisible()

@@ -44,7 +44,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import build_confinement, project_git, workspace_files
+from app import build_confinement, project_git, project_member_storage, workspace_files
 from app.agent_roles import FENCE_SCRIPT
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
@@ -67,6 +67,21 @@ BUILTIN_ARTIFACT_TYPES: dict[str, dict[str, Any]] = {
 
 # A provider build that has not finished in this many seconds is killed.
 _BUILD_TIMEOUT_SECS = 180
+
+# The most results a project member may bring a project to. Every result is
+# rebuilt after a change (``project_autobuild``) and keeps its own output, and
+# each has at most one build queued, so this also bounds the builds a
+# member's edits can queue in one project.
+MEMBER_RESULTS_MAX = 20
+
+# A shared project's build (``confined``) is held to the free-space reserve
+# members' writes are (``project_member_storage.has_room_for``): it does not
+# start, and is stopped, while less than the reserve is free, and its output
+# is not kept if it took the volume there. A member may have written what it
+# builds, so its output must not fill the owner's disk.
+_ROOM_CHECK_SECS = 2.0
+# Logged as "Build failed: ..." to the owner and members alike.
+LOW_DISK_BUILD = "this Möbius is low on disk space. Once some space is free, build again."
 
 # The on-disk build.log is capped so a pathologically chatty build cannot fill
 # the volume. The log-read endpoint tails a smaller window on top of this.
@@ -187,9 +202,11 @@ def resolve_artifact_type(project, builder: str) -> dict[str, Any] | None:
 def output_entry(artifact_type: dict[str, Any], source: str) -> str | None:
   """Render and confine one provider-declared output entry template."""
   source_path = Path(source.lstrip("/"))
-  rendered = str(artifact_type.get("output") or "").replace(
-    "{source}", source_path.as_posix(),
-  ).replace("{stem}", source_path.stem)
+  values = {"{source}": source_path.as_posix(), "{stem}": source_path.stem}
+  # Expand the template once: a literal token in the filename is just text.
+  rendered = re.sub(
+    r"\{(?:source|stem)\}", lambda m: values[m[0]], str(artifact_type.get("output") or ""),
+  )
   candidate = Path(rendered)
   if (
     not rendered
@@ -335,23 +352,35 @@ def source_fingerprint(root: Path) -> str | None:
   is out of date. It covers the whole tree, not one entry file, because a
   build also reads styles, images, and included files. The reserved
   ``artifacts/`` area and Git metadata are not source. ``None`` means the
-  tree could not be fingerprinted cheaply, and callers then report nothing.
+  tree could not be fingerprinted completely and cheaply (too many files, or
+  a folder or file that could not be read): its freshness is unknown.
   """
   digest = hashlib.sha256()
   count = 0
-  for dirpath, dirnames, filenames in os.walk(root):
-    base = Path(dirpath)
-    dirnames[:] = sorted(
-      name for name in dirnames
-      if name not in workspace_files.GIT_METADATA_NAMES
-      and not (base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs)
+  complete = True
+
+  def unreadable(_error: OSError) -> None:
+    nonlocal complete
+    complete = False
+
+  def excluded(base: Path, name: str) -> bool:
+    return name in workspace_files.GIT_METADATA_NAMES or (
+      base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs
     )
+
+  for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
+    base = Path(dirpath)
+    dirnames[:] = sorted(name for name in dirnames if not excluded(base, name))
     for name in sorted(filenames):
       path = base / name
       try:
         info = path.lstat()
       except OSError:
-        continue
+        return None
+      if stat.S_ISDIR(info.st_mode) and not excluded(base, name):
+        # os.walk lists a folder it could not classify as a file, without
+        # calling onerror; skipping it would leave out its whole subtree.
+        return None
       if not stat.S_ISREG(info.st_mode):
         continue
       count += 1
@@ -362,13 +391,32 @@ def source_fingerprint(root: Path) -> str | None:
       # surrogate escapes. Hash those original bytes, just like UTF-8 names.
       digest.update(os.fsencode(rel))
       digest.update(f"\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
-  return digest.hexdigest()
+  return digest.hexdigest() if complete else None
 
 
 def is_out_of_date(entry: dict[str, Any], current: str | None) -> bool:
   """Whether a built result predates the current source tree."""
   built = entry.get("built_fingerprint")
   return isinstance(built, str) and current is not None and built != current
+
+
+def freshness_unknown(
+  entry: dict[str, Any], current: str | None, *, scanned: bool,
+) -> bool:
+  """Whether a built result's freshness cannot be told.
+
+  ``current`` is this scan of the tree (``None`` when it was incomplete), and
+  ``scanned`` says whether the tree was scanned at all. A build that could not
+  fingerprint the tree it read records an explicit ``None``: no later scan can
+  say what it read. A known build fingerprint cannot be compared with an
+  incomplete scan. A result built before fingerprints (no field at all) is
+  reported as built, as it always was.
+  """
+  if "built_fingerprint" not in entry:
+    return False
+  if not isinstance(entry["built_fingerprint"], str):
+    return True
+  return scanned and current is None
 
 
 def read_artifacts(project) -> list[dict[str, Any]]:
@@ -428,6 +476,43 @@ def effective_status(project_id: str, entry: dict[str, Any]) -> str:
   return "idle"
 
 
+# What an agent is shown of failed builds: the newest few, each log's end.
+_FAILED_BUILDS_SHOWN = 3
+_FAILED_BUILD_LOG_BYTES = 2000
+
+
+def failed_builds(project, root: Path) -> list[dict[str, Any]]:
+  """The project's newest failed builds with the end of each build log.
+
+  An agent in a shared project works in a copy without ``artifacts``, so this
+  is the only way it can learn why a build failed.
+  """
+  failed = sorted(
+    (e for e in read_artifacts(project) if effective_status(project.id, e) == "error"),
+    key=lambda entry: str(entry.get("updated_at") or ""), reverse=True,
+  )
+  shown = []
+  for entry in failed[:_FAILED_BUILDS_SHOWN]:
+    try:
+      log_fd = open_project_file(root, "artifacts", entry["id"], "build.log")
+    except OSError:
+      tail = b""
+    else:
+      try:
+        size = os.fstat(log_fd).st_size
+        tail = os.pread(log_fd, _FAILED_BUILD_LOG_BYTES, max(0, size - _FAILED_BUILD_LOG_BYTES))
+      finally:
+        os.close(log_fd)
+    shown.append({
+      "artifact": str(entry.get("name") or entry["id"])[:200],
+      "source": str(entry.get("source") or "")[:500],
+      # Still stored as building: the server stopped before it could finish.
+      "interrupted": entry.get("status") == "building",
+      "log_end": strip_terminal_noise(tail.decode("utf-8", errors="replace")).strip(),
+    })
+  return shown
+
+
 def start_build(project_id: str, artifact_id: str) -> asyncio.Task:
   """Schedule ``run_build`` and register it in the live task registry.
 
@@ -454,7 +539,7 @@ def start_build(project_id: str, artifact_id: str) -> asyncio.Task:
 
 def _write_status(
   project_id: str, artifact_id: str, *, status: str, duration_ms: int | None,
-  built_fingerprint: str | None = None,
+  built_fingerprint: str | None = None, output_rel: str | None = None,
 ) -> None:
   """Read-update-commit one artifact's status on ``Project.artifacts_json``.
 
@@ -484,11 +569,13 @@ def _write_status(
         if duration_ms is not None:
           entry["duration_ms"] = duration_ms
         if status == "ok":
-          # Only a successful build says what its output was made from.
-          if built_fingerprint is None:
-            entry.pop("built_fingerprint", None)
-          else:
-            entry["built_fingerprint"] = built_fingerprint
+          # Refresh the entry path with the published output, including
+          # results registered with a previously misrendered filename.
+          if output_rel is not None:
+            entry["output_rel"] = output_rel
+          # Only a successful build says what its output was made from;
+          # ``None`` records that it read a tree it could not fingerprint.
+          entry["built_fingerprint"] = built_fingerprint
         changed = True
         break
     if not changed:
@@ -550,7 +637,7 @@ def _build_context(
 def _write_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(text, encoding="utf-8")
+    log_path.write_text(text, encoding="utf-8", errors="backslashreplace")
   except OSError:
     log.warning("Could not write build log at %s", log_path)
 
@@ -558,7 +645,7 @@ def _write_log(log_path: Path, text: str) -> None:
 def _append_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as handle:
+    with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
       handle.write(text)
   except OSError:
     log.warning("Could not append build log at %s", log_path)
@@ -576,16 +663,42 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
     chunk = await stream.read(_LOG_CHUNK)
     if not chunk:
       break
-    if written >= _LOG_MAX_BYTES:
+    if truncated:
       continue
     remaining = _LOG_MAX_BYTES - written
     log_file.write(chunk[:remaining])
     log_file.flush()
     written += min(remaining, len(chunk))
-    if written >= _LOG_MAX_BYTES and not truncated:
+    if len(chunk) > remaining:
       truncated = True
       log_file.write(b"\n...build log truncated...\n")
       log_file.flush()
+
+
+class _OutOfRoom(Exception):
+  """Less than the free-space reserve was left during a shared build."""
+
+
+def _disk_has_room() -> bool:
+  return project_member_storage.has_room_for(0)
+
+
+async def _watched(work: Any, *, watch_disk: bool) -> Any:
+  """Await ``work``; with ``watch_disk``, raise ``_OutOfRoom`` (and cancel
+  it) once less than the free-space reserve is left."""
+  task = asyncio.ensure_future(work)
+  try:
+    while watch_disk:
+      done, _pending = await asyncio.wait({task}, timeout=_ROOM_CHECK_SECS)
+      if done:
+        break
+      if not await asyncio.to_thread(_disk_has_room):
+        raise _OutOfRoom
+    return await task
+  finally:
+    if not task.done():
+      task.cancel()
+      await asyncio.gather(task, return_exceptions=True)
 
 
 async def _run_provider_script(
@@ -628,17 +741,19 @@ async def _run_provider_script(
   # unconfined server later reads and writes there, so a link the build
   # could plant beside ``output`` or ``build.log`` would redirect it.
   read_write = [output_dir.parent, cache, build_tmp]
-  if confined:
-    cmd = await asyncio.to_thread(
-      _room_command, ["bash", str(script)], env=env, root=root,
-      read_only=read_only, read_write=read_write, home=build_tmp,
-    )
-  else:
-    cmd = build_confinement.confined_command(
-      ["bash", str(script)], read_only=read_only, read_write=read_write,
-    )
   try:
-    await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
+    if confined:
+      cmd = await asyncio.to_thread(
+        _room_command, ["bash", str(script)], env=env, root=root,
+        read_only=read_only, read_write=read_write, home=build_tmp,
+      )
+    else:
+      cmd = build_confinement.confined_command(
+        ["bash", str(script)], read_only=read_only, read_write=read_write,
+      )
+    await _run_confined(
+      cmd, script=script, root=root, env=env, log_path=log_path, watch_disk=confined,
+    )
   finally:
     shutil.rmtree(build_tmp, ignore_errors=True)
 
@@ -690,6 +805,7 @@ def _room_command(
 
 async def _run_confined(
   cmd: list[str], *, script: Path, root: Path, env: dict[str, str], log_path: Path,
+  watch_disk: bool = False,
 ) -> None:
   with open(log_path, "wb") as log_file:
     log_file.write(f"$ {script.name}\n".encode())
@@ -704,16 +820,18 @@ async def _run_confined(
       start_new_session=True,
     )
     try:
-      await asyncio.wait_for(
-        _drain_to_log(proc.stdout, log_file), timeout=_BUILD_TIMEOUT_SECS,
-      )
-      await asyncio.wait_for(proc.wait(), timeout=_BUILD_TIMEOUT_SECS)
+      async with asyncio.timeout(_BUILD_TIMEOUT_SECS):
+        await _watched(_drain_to_log(proc.stdout, log_file), watch_disk=watch_disk)
+        await _watched(proc.wait(), watch_disk=watch_disk)
     except asyncio.TimeoutError:
       await _stop(proc)
       raise RuntimeError(
         f"project builder timed out after {_BUILD_TIMEOUT_SECS}s",
       )
-    except asyncio.CancelledError:
+    except _OutOfRoom:
+      await _stop(proc)
+      raise RuntimeError(LOW_DISK_BUILD) from None
+    except (asyncio.CancelledError, OSError):
       await _stop(proc)
       raise
   if proc.returncode:
@@ -723,6 +841,13 @@ async def _run_confined(
 async def _stop(proc: asyncio.subprocess.Process) -> None:
   with contextlib.suppress(ProcessLookupError):
     os.killpg(proc.pid, signal.SIGKILL)
+  # Nothing is logged after a stop, so close our end of the output pipe
+  # instead of waiting for its EOF: a process that left the group can hold
+  # the pipe open, and after a failed log write it may be full. ``wait()``
+  # only returns once every pipe is closed.
+  output = proc._transport.get_pipe_transport(1)
+  if output is not None:
+    output.close()
   await proc.wait()
 
 
@@ -744,24 +869,35 @@ def _provider_script_env(
 
 
 def _copy_project_sources(
-  root: Path, output_dir: Path, *, excluded_dirs: frozenset[str] = frozenset(),
+  root: Path, output_dir: Path, *, excluded_dirs: frozenset[str] = frozenset(), room: int | None = None,
 ) -> int:
   """Copy preview assets without repository metadata, prior outputs, symlink
   targets or anything the project's ``.gitignore`` leaves out.
 
   The output is served to everyone who may open the result, members
   included, so a git-ignored folder (a project's held-back answers, local
-  secrets) must never ride along into it.
+  secrets) must never ride along into it. With ``room``, a file that would
+  take the copy past that many bytes stops it before it is written.
   """
   from app.project_scan import IgnoreRules
 
   rules = IgnoreRules.for_root(root)
+  left = room
+
+  def take(source) -> None:
+    nonlocal left
+    if left is not None:
+      left -= os.lstat(source).st_size
+      if left < 0:
+        raise RuntimeError(LOW_DISK_BUILD)
+
+  def copy(source, dest, *, follow_symlinks=True):
+    take(source)
+    return shutil.copy2(source, dest, follow_symlinks=follow_symlinks)
 
   def ignored(path: Path) -> bool:
     rel = path.relative_to(root).as_posix()
-    # ``ignores`` treats every part but the last as a folder, so a folder is
-    # asked about through a child path.
-    return rules.ignores(f"{rel}/-" if path.is_dir() else rel)
+    return rules.ignores(rel, folder=path.is_dir())
 
   if output_dir.exists():
     shutil.rmtree(output_dir)
@@ -782,6 +918,7 @@ def _copy_project_sources(
         child,
         dest,
         symlinks=True,
+        copy_function=copy,
         ignore=lambda directory, names: [
           name for name in names
           if (
@@ -793,18 +930,21 @@ def _copy_project_sources(
         ],
       )
     else:
+      take(child)
       shutil.copyfile(child, dest, follow_symlinks=False)
     copied += 1
   return copied
 
 
 async def build_app(
-  *, root: Path, source: str, output_dir: Path, log_path: Path,
+  *, root: Path, source: str, output_dir: Path, log_path: Path, room: int | None = None,
 ) -> None:
-  """Build an inert app-source preview with the same compiler as installed apps."""
+  """Build an inert app-source preview with the same compiler as installed
+  apps. ``room``: the bytes its copy of the project may take (a shared
+  project's build, held to the free-space reserve)."""
   from app.compiler import CompileError, compile_jsx
 
-  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}))
+  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}), room=room)
   _write_log(log_path, f"Building App: copied {copied} source entries for preview.\n")
   # Compile from the confined copy, never from a symlink back into owner data.
   fd, entry_name = tempfile.mkstemp(prefix="mobius-preview-", suffix=".jsx", dir=output_dir)
@@ -937,7 +1077,12 @@ def _publish_build_output(staged: Path, artifact_fd: int) -> None:
     if exists("output-previous") and not exists("output"):
       move("output-previous", "output")
     raise
-  remove_entry(artifact_fd, "output-previous")
+  try:
+    remove_entry(artifact_fd, "output-previous")
+  except OSError:
+    # The new output is already served. The next build retries cleanup
+    # before moving it aside.
+    log.warning("Could not remove previous build output", exc_info=True)
 
 
 async def run_build(project_id: str, artifact_id: str) -> None:
@@ -992,6 +1137,8 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       ):
         _write_log(log_path, f"Source file is missing: {source or '(none)'}\n")
       else:
+        if confined and not await asyncio.to_thread(_disk_has_room):  # unsettled: read-only (free disk space)
+          raise RuntimeError(LOW_DISK_BUILD)
         build_dir = _new_build_dir()
         staged = build_dir / "output"
         staged.mkdir()
@@ -1021,8 +1168,14 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           builder = BUILDERS.get(builder_name)
           if builder is None:
             raise RuntimeError(f"unknown builder: {builder_name}")
+          # A shared project's in-process build writes no more than the room
+          # above the reserve (``project_member_storage``); the checks
+          # around it stay as a second line.
+          bounded = {}
+          if confined:
+            bounded["room"] = await asyncio.to_thread(project_member_storage.room_above_reserve)  # unsettled: read-only (free disk space)
           await builder(
-            root=root, source=source, output_dir=staged, log_path=log_path,
+            root=root, source=source, output_dir=staged, log_path=log_path, **bounded,
           )
         # A process the build left running keeps its write grant on the
         # wrapper, so it could swap ``output`` for a link after any check made
@@ -1038,6 +1191,9 @@ async def run_build(project_id: str, artifact_id: str) -> None:
         entry = output_entry(artifact_type, source)
         if entry is None or not (moved / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
+        # Its output is already on the volume: kept only while there is room.
+        if confined and not await asyncio.to_thread(_disk_has_room):  # unsettled: read-only (free disk space)
+          raise RuntimeError(LOW_DISK_BUILD)
         _publish_build_output(moved, artifact_fd)
         status = "ok"
     except asyncio.CancelledError:
@@ -1066,6 +1222,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     _write_status(
       project_id, artifact_id, status=status, duration_ms=duration_ms,
       built_fingerprint=built_fingerprint,
+      output_rel=default_output_rel(artifact_id, source, artifact_type) if status == "ok" else None,
     )
   _publish_build_event(project_id, artifact_id, status)
 

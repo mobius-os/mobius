@@ -84,6 +84,19 @@ export function artifactTypeName(artifact) {
   return artifact?.builder === 'app' ? 'App' : 'Artifact'
 }
 
+// Results can share a name: draft/main.tex and final/main.tex both build
+// "main". By id, for those only, what tells each from the others of its name:
+// its source file, else its type.
+export function resultQualifiers(artifacts) {
+  const nameOf = artifact => artifact.name || artifact.id
+  return new Map(artifacts.flatMap(artifact => {
+    const others = artifacts.filter(row => row !== artifact && nameOf(row) === nameOf(artifact))
+    if (!others.length) return []
+    const own = [row => row.source, artifactTypeName].find(of => of(artifact) && others.every(row => of(row) !== of(artifact)))
+    return [[artifact.id, own ? own(artifact) : artifact.id]]
+  }))
+}
+
 // Where a result stands alone (a tab, a Recents row) it is named for its
 // project, so two "Document" results from different projects stay distinct.
 // A project's only result reads by its type ("Thesis · PDF"); several results
@@ -96,22 +109,15 @@ export function resultDisplayName(project, artifact) {
   return project?.name ? `${project.name} · ${result}` : (artifact?.name || result)
 }
 
-// What a freshly opened project shows first: its main result when one has been
-// built, otherwise that result's source file. The main result is the first
-// declared preview that is registered, in declaration order, else the first
-// result. A project with no results opens on its overview.
-export function projectEntryTarget(project) {
-  const artifacts = Array.isArray(project?.artifacts) ? project.artifacts : []
-  if (!artifacts.length) return null
-  const byId = new Map(artifacts.map(row => [row?.id, row]))
-  const main = (project?.template?.previews || [])
+// A project's main result, which its new-chat landing keeps one tap away: the
+// first declared preview that is registered, in declaration order, else the
+// first result. Null for a project with no results.
+export function projectMainArtifact(template, artifacts) {
+  const rows = Array.isArray(artifacts) ? artifacts : []
+  const byId = new Map(rows.map(row => [row?.id, row]))
+  return (template?.previews || [])
     .map(preview => byId.get(preview?.id))
-    .find(Boolean) || artifacts[0]
-  if (main?.has_output) return { kind: 'result', artifactId: main.id }
-  if (typeof main?.source === 'string' && main.source && !main.source_missing) {
-    return { kind: 'file', path: main.source }
-  }
-  return null
+    .find(Boolean) || rows[0] || null
 }
 
 // Any source change can leave a built result out of date, whichever surface
@@ -143,7 +149,11 @@ export function artifactVisualKind(artifact) {
 // `building` covers the moment between pressing Build and the server's first
 // status. `justBuilt` marks a build this view watched finish, which earns a
 // direct "PDF ready · Open" until the result is opened. A result whose source
-// changed after its build is out of date, whatever its last build did.
+// changed after its build is out of date, whatever its last build did. One
+// whose freshness the server could not verify (`freshness_unknown`: the tree
+// could not be fully fingerprinted) may be out of date even right after a
+// watched build: the warning outranks "ready", while the card still opens the
+// result and offers Rebuild, which settles it.
 // A sidebar row's quiet status: App, Building, Build failed, Not built, or
 // when it was last built ("Built 2h ago" within a week, then a plain date).
 export function artifactRowStatus(artifact, now = Date.now()) {
@@ -153,6 +163,7 @@ export function artifactRowStatus(artifact, now = Date.now()) {
   if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
   if (status === 'idle') return { tone: '', text: 'Not built' }
   if (artifact?.out_of_date) return { tone: '', text: 'Out of date' }
+  if (artifact?.freshness_unknown) return { tone: '', text: 'May be out of date' }
   const relative = formatRelativeTime(artifact.updated_at, now)
   const when = /ago$|^now$/.test(relative) ? relative : formatProjectDate(artifact.updated_at, now)
   if (!when) return null
@@ -165,6 +176,7 @@ export function artifactStatusPill(artifact, { building = false, justBuilt = fal
     case 'building': return { label: 'Building…', variant: 'building' }
     case 'ok':
       if (artifact?.out_of_date) return { label: 'Out of date', variant: 'stale' }
+      if (artifact?.freshness_unknown) return { label: 'May be out of date', variant: 'stale' }
       if (justBuilt) return { label: `${artifactTypeName(artifact)} ready · Open`, variant: 'ready' }
       return { label: 'Built', variant: 'ok' }
     case 'error': return { label: 'Build failed', variant: 'error' }

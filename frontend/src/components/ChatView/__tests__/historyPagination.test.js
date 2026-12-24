@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   HISTORY_PREFETCH_VIEWPORTS,
+  newerHistoryShouldLoad,
   olderHistoryRetryDelayMs,
   olderHistoryShouldLoad,
   paginationViewportCompensationAllowed,
@@ -48,4 +49,23 @@ test('failed pagination retries quietly with a capped backoff instead of a retry
   assert.equal(olderHistoryRetryDelayMs(4), 30000)
   assert.equal(olderHistoryRetryDelayMs(50), 30000,
     'a reader waiting at the top keeps getting a steady, bounded retry cadence')
+})
+
+test('a detached window prefetches newer history only toward its bottom', () => {
+  const nearBottom = scrollEl({
+    scrollHeight: 8000,
+    scrollTop: 8000 - 800 - 800 * HISTORY_PREFETCH_VIEWPORTS,
+    clientHeight: 800,
+  })
+  assert.equal(newerHistoryShouldLoad(nearBottom, { userDriven: true }), true)
+  assert.equal(newerHistoryShouldLoad(nearBottom), false,
+    'layout and programmatic scrolls never page forward by themselves')
+  assert.equal(newerHistoryShouldLoad(scrollEl({
+    scrollHeight: 8000,
+    scrollTop: 8000 - 800 - 800 * HISTORY_PREFETCH_VIEWPORTS - 1,
+    clientHeight: 800,
+  }), { userDriven: true }), false)
+  assert.equal(newerHistoryShouldLoad(scrollEl({
+    scrollHeight: 800, scrollTop: 0, clientHeight: 800,
+  })), true, 'a page with no scroll range fills, like older history')
 })

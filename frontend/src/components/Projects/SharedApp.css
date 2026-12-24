@@ -30,8 +30,8 @@
   display: block;
   margin-bottom: 2px;
   color: inherit;
-  font-size: 10px;
-  font-weight: 850;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: .12em;
   text-transform: uppercase;
 }
@@ -53,7 +53,7 @@
   border-radius: 999px;
   color: var(--muted);
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 600;
 }
 
 .shared-app__icon-button {
@@ -106,7 +106,7 @@
   color: var(--text);
   font: inherit;
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 600;
   cursor: pointer;
 }
 .shared-app button:disabled { opacity: .55; cursor: not-allowed; }
@@ -135,7 +135,7 @@
 .shared-app__access > summary {
   color: var(--text);
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 600;
   cursor: pointer;
 }
 .shared-app__access-row {
@@ -150,7 +150,7 @@
 .shared-app__access-row select { min-height: 34px; padding-inline: 9px; }
 .shared-app__access-row button { min-height: 34px; padding-inline: 10px; }
 .shared-app button.shared-app__quiet { background: var(--surface-2); color: var(--text); }
-.shared-app button.shared-app__danger { background: var(--danger-fill); color: var(--accent-fg); }
+.shared-app button.shared-app__danger { background: var(--danger-fill); color: var(--danger-fg, var(--status-fg, var(--accent-fg))); }
 
 .shared-app__surface { position: relative; flex: 1; min-height: 0; background: var(--bg); }
 .shared-app__frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--bg); }
@@ -180,15 +180,15 @@
 .shared-app__join > p {
   margin: 20px 0 5px;
   color: inherit;
-  font-size: 11px;
-  font-weight: 850;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: .1em;
   text-transform: uppercase;
 }
 .shared-app__join h1 { margin: 0 0 10px; font-size: 28px; letter-spacing: -.04em; }
 .shared-app__join > span:not(.shared-app__join-mark) { color: var(--muted); line-height: 1.55; }
 .shared-app__join form { margin-top: 24px; display: grid; gap: 9px; }
-.shared-app__join label { font-size: 12px; font-weight: 750; color: var(--text); }
+.shared-app__join label { font-size: 13px; font-weight: 600; color: var(--text); }
 .shared-app__join button { margin-top: 4px; }
 .shared-app__join .shared-app__error { margin-top: 12px; border-radius: 10px; }
 
