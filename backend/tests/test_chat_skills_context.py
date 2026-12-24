@@ -358,7 +358,8 @@ def test_goal_routing_rechecks_phase_transitions_and_prefers_platform_tool():
   assert "first-class `promote_goal(objective:" in planning_normalized
   assert "Use the script only when the tool is absent" in planning_normalized
   assert "A refusal is an answer; do not retry it through the script" in planning_normalized
-  assert "one targeted settlement continuation in the existing runner" in planning_normalized
+  assert "gets a targeted settlement continuation in the existing runner" in planning_normalized
+  assert "Another follows only after that pass completed a checklist task" in planning_normalized
   assert "Terminal settlement" not in planning_normalized
   assert "turns are not a budget" in planning_normalized
   assert "With no arguments it returns the full plan" in planning_normalized

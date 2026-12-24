@@ -46,6 +46,10 @@ Design choices:
 - That custom prompt reaches the CLI through `--system-prompt-file`, never as
   a `--system-prompt` argument: Linux refuses to start a process with any
   single argument of 128 KiB or more, so a long prompt would stop every turn.
+- The prompt is the chat's snapshot and register, Claude Code's dynamic
+  boundary line, then the session's startup context and deliverables path
+  (`_claude_system_prompt`). Claude caches each side of the boundary as its own
+  block, so new chats reuse the fixed part instead of writing it again.
 - A top-level owner turn's connected client may be kept for the same chat's
   next turn, which then skips starting the CLI and its control server
   (`claude_warm`). Such a process holds no turn's identity: each turn's
@@ -344,6 +348,32 @@ def _system_prompt_with_register(skill_text: str) -> str:
   if not register:
     return skill_text
   return skill_text.rstrip() + "\n\n" + register + "\n"
+
+
+# Claude Code splits a `--system-prompt(-file)` at the first line that is only
+# this marker, after trimming whitespace, into two system blocks that are
+# cached separately, and drops that line (Claude Code 2.1.275, or 2.1.334
+# through a gateway). Any later marker line stays in the text. Claude caches a
+# block only whole, so everything before the marker must be identical for every
+# chat with the same constitution and installed apps; then a new chat reads it
+# from the cache instead of writing it again.
+_DYNAMIC_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+_BOUNDARY_LINE = re.compile(
+  rf"^(?:[^\S\n]|\ufeff)*{_DYNAMIC_BOUNDARY}(?:[^\S\n]|\ufeff)*$", re.MULTILINE,
+)
+
+
+def _claude_system_prompt(skill_text: str, *per_session: str) -> str:
+  """The chat's fixed prompt, then the cache boundary, then this session's parts.
+
+  A marker line inside any part (an app fragment, a custom prompt, a recent
+  chat summary) is blanked, so only the boundary placed here splits the prompt.
+  """
+  fixed = _BOUNDARY_LINE.sub("", _system_prompt_with_register(skill_text))
+  session = "\n\n".join(
+    _BOUNDARY_LINE.sub("", part).strip() for part in per_session if part.strip()
+  )
+  return f"{fixed.rstrip()}\n\n{_DYNAMIC_BOUNDARY}\n\n{session}\n"
 
 
 @contextmanager
@@ -1644,7 +1674,8 @@ async def run_claude_sdk_turn(
     skill_text: Möbius skill/system prompt text, passed as the system
       prompt on every turn (including resumes).
     session_start_context: One-time context for a fresh session's first
-      turn (chat.py's startup context), appended to the system prompt. The
+      turn (chat.py's startup context), placed after the system prompt's
+      cache boundary (`_claude_system_prompt`). The
       session's next turn resumes without it, which a process started with
       it cannot do, so such a process is never kept (claude_warm).
     run_generation: The chat run generation this turn was admitted for. A
@@ -2204,12 +2235,9 @@ async def run_claude_sdk_turn(
     )
     options_kwargs = {
       # A room reaches the chat's deliverables inbox too (Room.outbox).
-      "system_prompt": (
-        _system_prompt_with_register(
-          f"{skill_text}\n\n{session_start_context}" if session_start_context
-          else skill_text
-        ).rstrip()
-        + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
+      "system_prompt": _claude_system_prompt(
+        skill_text, session_start_context,
+        generated_files.delivery_instruction(generated_dir),
       ),
       "resume": session_id if session_id is not None else None,
       "cwd": cwd,

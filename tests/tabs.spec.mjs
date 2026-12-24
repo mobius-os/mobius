@@ -19,6 +19,7 @@ import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAccepte
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { settledBox } from './_geometry.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const APP_ID = 990001
@@ -203,12 +204,7 @@ async function seedTabs(page, tabs, { viewMode = 'panes' } = {}) {
   // single-mode strip contract left to seed.
   let ws = paneModel.seedFromFlatTabs(tabs)
   ws = paneModel.setViewMode(ws, viewMode)
-  const workspace = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([workspaceKey, workspaceRaw]) => {
-    try {
-      localStorage.setItem(workspaceKey, workspaceRaw)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, workspace])
+  await seedWorkspace(page, ws)
 }
 
 // Single-SCREEN workspace holding just `chatId`. A valid blob remains
@@ -217,12 +213,7 @@ async function seedTabs(page, tabs, { viewMode = 'panes' } = {}) {
 async function seedSingleModeChat(page, chatId) {
   const ws = paneModel.setViewMode(
     paneModel.seedFromFlatTabs([{ kind: 'chat', id: chatId }]), 'single')
-  const workspace = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([workspaceKey, workspaceRaw]) => {
-    try {
-      localStorage.setItem(workspaceKey, workspaceRaw)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, workspace])
+  await seedWorkspace(page, ws)
 }
 
 async function mouseDrag(page, sourceLocator, toX, toY) {

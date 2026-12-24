@@ -608,6 +608,30 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   return moved if moved and _exists(root, moved) else change.path
 
 
+def already_landed(
+  *, project_id: str, path: str, actor_key: str, txn_id: str, base_revision: str | None, revision: str,
+) -> bool:
+  """Whether this exact save of the file now at ``path`` landed before: its
+  answer was lost, and its writer sends it again. The log names every save's
+  transaction, so whoever changed the file since keeps their edit, which
+  comparing the texts alone could not tell from a newer one. The caller
+  holds the project's source lock."""
+  from app import models, project_files
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    saves = db.query(models.ProjectChange).filter(
+      models.ProjectChange.txn_id == txn_id, models.ProjectChange.project_id == project_id,
+      models.ProjectChange.actor_key == actor_key, models.ProjectChange.kind == "file_saved",
+      models.ProjectChange.base_revision == base_revision,
+    )
+    return any(
+      # A save typed on an older version lands combined with what came since.
+      (save.revision == revision or save.opened_revision not in (None, save.base_revision))
+      and (project_files.follow(db, project_id, save.path, [save.revision]) or save.path) == path
+      for save in saves
+    )
+
+
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,

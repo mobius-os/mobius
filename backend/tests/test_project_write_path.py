@@ -2784,6 +2784,117 @@ def test_a_member_change_that_fails_counts_only_the_versions_it_kept(client, aut
   assert _versions_counted(project_id) == 0
 
 
+# ── A save whose answer was lost, sent again ────────────────────────────────
+
+def _send(client, headers, project_id, path, content, expected, txn, opened=None):
+  return client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers={**headers, "X-Mobius-Transaction": txn},
+    json={"content": content, "expected_revision": expected, **({"opened_revision": opened} if opened else {})},
+  )
+
+
+def test_a_save_sent_again_after_it_landed_leaves_a_newer_edit_of_its_lines(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, member, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  _save(client, auth, project, "notes.md", "three\n", _rev("two\n"))
+  rows = len(_rows(db, project))
+  # The member never heard back, and sends the same save again.
+  again = _send(client, member, project, "notes.md", "two\n", first, "save-0001")
+  assert again.status_code == 200, again.text
+  assert (again.json()["revision"], again.json()["content"]) == (_rev("three\n"), "three\n")
+  assert (_root(db, project) / "notes.md").read_text() == "three\n"
+  assert len(_rows(db, project)) == rows
+  # Even when the newer edit put back exactly what the save replaced.
+  _save(client, auth, project, "notes.md", "one\n", _rev("three\n"))
+  undone = _send(client, member, project, "notes.md", "two\n", first, "save-0001")
+  assert undone.json()["content"] == "one\n"
+  assert (_root(db, project) / "notes.md").read_text() == "one\n"
+
+
+def test_only_the_same_save_by_the_same_person_counts_as_landed(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, member, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  _save(client, auth, project, "notes.md", "three\n", _rev("two\n"))
+  for headers, content, expected in (
+    (auth, "two\n", first), (member, "other\n", first), (member, "two\n", _rev("two\n")),
+  ):
+    refused = _send(client, headers, project, "notes.md", content, expected, "save-0001")
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "file_revision_conflict")
+  # One that never landed is an ordinary save.
+  assert _send(client, member, project, "notes.md", "four\n", _rev("three\n"), "save-0002").status_code == 200
+  assert (_root(db, project) / "notes.md").read_text() == "four\n"
+
+
+def test_a_landed_save_is_recognized_at_the_files_new_name_and_never_at_another_file(client, auth, db):
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  moved = client.post(f"/api/projects/{project}/move", headers=auth, json={"from_path": "notes.md", "to_path": "plan.md"})
+  assert moved.status_code == 200
+  _save(client, auth, project, "plan.md", "three\n", _rev("two\n"))
+  _save(client, auth, project, "notes.md", "someone else's\n", None)
+  old = _send(client, auth, project, "notes.md", "two\n", first, "save-0001")
+  assert (old.status_code, old.json()["detail"]["current_path"]) == (409, "plan.md")
+  there = _send(client, auth, project, "plan.md", "two\n", first, "save-0001")
+  assert there.json()["content"] == "three\n"
+  assert (_root(db, project) / "notes.md").read_text() == "someone else's\n"
+
+
+def test_a_save_sent_again_after_the_file_stopped_being_text_says_so(client, auth, db):
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  binary = b"\xff\xfe\x00"
+  client.put(
+    f"/api/projects/{project}/file-bytes?path=notes.md", content=binary,
+    headers={**auth, "Content-Type": "application/octet-stream", "If-Match": f'"{_rev("two\n")}"'},
+  ).raise_for_status()
+  again = _send(client, auth, project, "notes.md", "two\n", first, "save-0001").json()
+  assert again["not_text"] is True and "content" not in again
+  assert (_root(db, project) / "notes.md").read_bytes() == binary
+
+
+def test_a_json_file_that_is_not_text_is_not_served_as_an_answer_with_text(client, auth, db):
+  project = _project(client, auth)
+  _save(client, auth, project, "data.json", "{}\n", None)
+  path = f"/api/projects/{project}/file?path=data.json"
+  assert client.get(path, headers=auth).json()["content"] == "{}\n"
+  (_root(db, project) / "data.json").write_bytes(b"\xff\xfe{}")
+  raw = client.get(path, headers=auth)
+  assert (raw.headers["content-type"], raw.content) == ("application/octet-stream", b"\xff\xfe{}")
+
+
+def test_a_save_is_named_in_the_projects_changes(client, auth, db):
+  """What an editor that never heard back looks for (projectTextSave.js)."""
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  since = client.get(f"/api/projects/{project}/changes", headers=auth).json()["cursor"]
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  client.post(
+    f"/api/projects/{project}/move", headers=auth, json={"from_path": "notes.md", "to_path": "plan.md"},
+  ).raise_for_status()
+  page = client.get(f"/api/projects/{project}/changes?after={since}", headers=auth).json()
+  assert page["truncated"] is False
+  assert [(row["kind"], row["txn_id"] == "save-0001") for row in page["changes"]] == [("file_saved", True), ("path_moved", False)]
+  assert (page["changes"][1]["prior_path"], page["changes"][1]["path"]) == ("notes.md", "plan.md")
+
+
+def test_a_combined_save_sent_again_is_recognized_too(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  opened = _save(client, auth, project, "notes.md", "a\nb\nc\n", None)
+  newer = _save(client, auth, project, "notes.md", "A\nb\nc\n", opened)
+  # Typed on the first version, with the owner's line taken in.
+  assert _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened).status_code == 200
+  _save(client, auth, project, "notes.md", "A\nb\nlast\n", _rev("A\nb\nC\n"))
+  again = _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened)
+  assert again.json()["content"] == "A\nb\nlast\n"
+
+
 # -- the replaced person's note -----------------------------------------------------
 
 def _save_over(client, headers, project_id, path, content, *, current, opened):
