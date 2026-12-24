@@ -79,9 +79,17 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
-from app.storage_io import ParentIsFile, atomic_write
+from app.project_names import NameRefused
+from app.storage_io import (
+  MAX_REQUEST_BODY_BYTES as _MAX_REQUEST_BODY_BYTES,
+  ParentFolderMissing,
+  ParentIsFile,
+  SourceChanged,
+  atomic_write,
+)
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
-from app import activity, launcher_side, models, stall_recorder, tracing
+from app import activity, launcher_side, models, request_body_limits, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
 # lifespan with try/except so a SyntaxError in either doesn't prevent
 # uvicorn boot. See the
@@ -107,7 +115,7 @@ from app.routes import (
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router, standing_pull_grants_router,
+  contribution_reviews_router, owner_grants_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
@@ -258,6 +266,19 @@ def _install_pm_commit_launcher(source: Path, target: Path) -> bool:
   return True
 
 
+def _record_app_tool_surfaces() -> None:
+  """Record app tool surfaces written outside the ORM or before the check
+  existed (app_tool_revisions.py). Never blocks boot."""
+  from app.app_tool_revisions import reconcile_all
+  from app.database import SessionLocal
+
+  try:
+    with SessionLocal() as db:
+      reconcile_all(db)
+  except Exception as exc:  # noqa: BLE001 - a record is never a boot dependency
+    print(f"WARNING: could not record app tool surfaces: {exc}")
+
+
 def _init_db():
   """Create missing tables, then migrate existing ones, with retries.
 
@@ -274,6 +295,7 @@ def _init_db():
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
       ensure_transcript_triggers(engine)
+      _record_app_tool_surfaces()
       gaps = mapped_schema_gaps(engine)
       if gaps:
         # A mapped column with no migration fails at first query, not at
@@ -430,6 +452,13 @@ async def lifespan(app):
       await helper_hosts.MANAGER.close_all()
     except Exception as exc:
       _log.error("helper host shutdown failed: %s", exc, exc_info=True)
+    try:
+      from app import claude_warm
+      kept = claude_warm.POOL.evict_all("shutdown")
+      if kept:
+        await asyncio.wait(kept, timeout=10)
+    except Exception as exc:
+      _log.error("kept Claude process shutdown failed: %s", exc, exc_info=True)
     # Supervisors stop before the persistence actor they monitor.
     await supervisors.stop()
     # Do not leave a stopped owner published after lifespan exits. Re-entering
@@ -492,69 +521,164 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   )
 
 
-# Global request-body backstop. Endpoints that read raw bodies stream-cap
-# themselves (storage PUT 50 MB, icon 12 MB via storage_io.read_capped_body),
-# but FastAPI buffers the WHOLE body for Pydantic-parsed endpoints (e.g. a
-# create with a huge jsx_source) before validation — an unbounded body there
-# could OOM the memory-tight host (Codex review round-9 #4, round-10 #5). The
-# cap sits ABOVE legitimate route limits (including chat uploads at 50 MiB) so
-# it only ever stops abuse.
-_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+@app.exception_handler(NameRefused)
+async def _name_refused_handler(_request: Request, exc: NameRefused):
+  return JSONResponse(
+    status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}},
+  )
 
 
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset that could not be wholly undone: every file not put
+  # back is named, and its earlier version is kept. Something new in a
+  # file's place stays; a full disk still says so.
+  from app.routes.projects import DISK_FULL, is_disk_full
+  kept = "The earlier version is kept on the server for 7 days."
+  if is_disk_full(exc.cause):
+    return JSONResponse(status_code=507, content={"detail": {
+      "code": "disk_full",
+      "message": f"{DISK_FULL} {', '.join(exc.paths)} could not be put back as it was. {kept}",
+      "paths": exc.paths,
+    }})
+  changed = [path for path in exc.paths if path in exc.taken_over]
+  lost = [path for path in exc.paths if path not in exc.taken_over]
+  parts = ([f"{', '.join(changed)} changed meanwhile"] if changed else []) + (
+    [f"{', '.join(lost)} could not be put back"] if lost else [])
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {'; '.join(parts)}. {kept}",
+      "paths": exc.paths,
+    }},
+  )
+
+
+@app.exception_handler(ParentFolderMissing)
+async def _parent_folder_missing_handler(_request: Request, exc: ParentFolderMissing):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "parent_folder_missing", "message": str(exc), "source": exc.source}},
+  )
+
+
+@app.exception_handler(SourceChanged)
+async def _source_changed_handler(_request: Request, exc: SourceChanged):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "source_changed", "message": str(exc)}},
+  )
+
+
+# Request-body limits. FastAPI buffers the WHOLE body of a Pydantic or
+# multipart route and parses it before that route's login dependency runs, so
+# the limit must be decided from the path and headers alone. Endpoints that
+# read raw bodies stream-cap themselves too (storage PUT 50 MB, icon 12 MB via
+# storage_io.read_capped_body). Every path gets 1 MiB unless
+# request_body_limits.BODY_RULES lists it; the 64 MiB ceiling stays only for
+# the routes that really take big bodies (chat uploads, storage writes, app
+# services, model relays...). Codex review round-9 #4, round-10 #5.
 class _BodySizeLimitMiddleware:
   """ASGI middleware that bounds the request body — including chunked bodies
-  with no Content-Length.
+  with no Content-Length — by path (see request_body_limits).
 
-  A declared Content-Length over the cap is rejected with 413 before the app
-  runs. Otherwise the body stream is wrapped with a running byte counter; once
-  it crosses the cap we stop feeding the app and signal `http.disconnect`, so
-  the app aborts (a Pydantic endpoint sees a truncated body and 422s) rather
-  than buffering an unbounded body into memory. Pure ASGI (not
-  BaseHTTPMiddleware) so it never itself buffers the body.
+  A declared Content-Length over the path's limit is rejected before the app
+  runs: 413, or 401 when a bigger limit exists for the route but the request
+  carries no usable login. Otherwise the body stream is wrapped with a running
+  byte counter; once it crosses the limit we stop feeding the app and signal
+  `http.disconnect`, so the app aborts rather than buffering an unbounded body
+  into memory, and the client gets the same 413 (or 401) as a declared length,
+  not the app's "error parsing the body". Pure ASGI (not BaseHTTPMiddleware)
+  so it never itself buffers the body.
   """
 
-  def __init__(self, app, max_bytes: int):
+  def __init__(self, app):
     self.app = app
-    self.max_bytes = max_bytes
 
   async def __call__(self, scope, receive, send):
     if scope["type"] != "http":
       return await self.app(scope, receive, send)
-    for name, value in scope.get("headers") or []:
-      if name == b"content-length":
-        try:
-          if int(value) > self.max_bytes:
-            return await self._reject(send)
-        except ValueError:
-          pass
-        break
+    declared, authorization = self._request_headers(scope)
+    limit = request_body_limits.body_limit(
+      scope["method"], scope["path"], authorization, declared,
+    )
+    if declared is not None and declared > limit.max_bytes:
+      return await self._reject(send, limit)
     received = 0
-    disconnected = False
+    exceeded = False
+    response_started = False
 
     async def limited_receive():
-      nonlocal received, disconnected
-      if disconnected:
+      nonlocal received, exceeded
+      if exceeded:
         return {"type": "http.disconnect"}
       message = await receive()
       if message["type"] == "http.request":
         received += len(message.get("body", b""))
-        if received > self.max_bytes:
-          disconnected = True
+        if received > limit.max_bytes:
+          exceeded = True
           return {"type": "http.disconnect"}
       return message
 
-    return await self.app(scope, limited_receive, send)
+    async def limited_send(message):
+      # The app saw a disconnect and answers it with its own error (FastAPI:
+      # 400 "error parsing the body"). Hide that: the real reason is the size.
+      nonlocal response_started
+      if exceeded and not response_started:
+        return
+      response_started = response_started or message["type"] == "http.response.start"
+      await send(message)
 
-  async def _reject(self, send):
+    try:
+      await self.app(scope, limited_receive, limited_send)
+    except Exception:
+      # A route that reads the raw stream may raise on our disconnect instead
+      # of answering; the size is still the reason to report.
+      if not (exceeded and not response_started):
+        raise
+    if exceeded and not response_started:
+      await self._reject(send, limit)
+
+  @staticmethod
+  def _request_headers(scope) -> tuple[int | None, str | None]:
+    """The declared Content-Length (None when absent or unreadable) and the
+    Authorization header."""
+    declared = None
+    authorization = None
+    for name, value in scope.get("headers") or []:
+      if name == b"content-length" and declared is None:
+        try:
+          declared = int(value)
+        except ValueError:
+          pass
+      elif name == b"authorization":
+        authorization = value.decode("latin-1")
+    return declared, authorization
+
+  async def _reject(self, send, limit):
+    status, detail, extra = (
+      (401, "Not authenticated", [(b"www-authenticate", b"Bearer")])
+      if limit.signed_out else (413, "Request body too large.", [])
+    )
     await send({
       "type": "http.response.start",
-      "status": 413,
-      "headers": [(b"content-type", b"application/json")],
+      "status": status,
+      "headers": [(b"content-type", b"application/json"), *extra],
     })
     await send({
       "type": "http.response.body",
-      "body": b'{"detail":"Request body too large."}',
+      "body": json.dumps({"detail": detail}, separators=(",", ":")).encode(),
     })
 
 
@@ -576,9 +700,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -690,25 +811,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
-_ARTIFACT_OUTPUT_CSP = (
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -755,7 +857,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -776,8 +877,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {
@@ -1023,7 +1122,7 @@ class _DatabaseServiceabilityMiddleware:
     return await self.app(scope, receive, send)
 
 
-app.add_middleware(_BodySizeLimitMiddleware, max_bytes=_MAX_REQUEST_BODY_BYTES)
+app.add_middleware(_BodySizeLimitMiddleware)
 
 app.add_middleware(
   CORSMiddleware,
@@ -1276,7 +1375,6 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
-app.include_router(standing_pull_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)

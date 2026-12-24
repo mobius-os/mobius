@@ -4,6 +4,10 @@
 # Usage:
 #   START_SHA="$(git -C /data rev-parse HEAD)"   # capture before editing
 #   pm-commit --from "$START_SHA" "message" -- path [path ...]
+#
+# Whole files are committed: after the commit it lists each file's added and
+# removed lines so the caller can spot another chat's unsaved edits that rode
+# along (display-only; it never blocks).
 
 set -euo pipefail
 # Fix the helper's own path before leaving the caller's directory: the
@@ -29,6 +33,9 @@ Usage:
 
 Commits in /data by default. To commit platform work, set the repository root:
   PM_COMMIT_ROOT=/data/platform pm-commit --from <starting-sha> ...
+
+Commits whole files, then lists each one's changed lines: check they are all
+this task's, since another chat's unsaved edits in a declared file ride along.
 EOF
   exit 2
 }
@@ -109,3 +116,14 @@ cleanup_index() { git reset HEAD -- "${PATHS[@]}" >/dev/null 2>&1 || true; }
 trap cleanup_index EXIT
 git commit --only -m "$MESSAGE" -- "${PATHS[@]}"
 trap - EXIT
+
+# Display-only, like the restart card's note about unsaved edits: Git commits
+# whole files, so another chat's unsaved edit in a declared file rides along
+# and no check here can tell whose lines are whose. Name what each file
+# carried, so the caller compares it with what this task changed. Never
+# changes the outcome of a commit that already succeeded.
+{
+  echo "pm-commit: whole files were committed, so another chat's unsaved edits in them ride along too."
+  echo "pm-commit: check every change is this task's (git -C $PWD show HEAD -- <path>):"
+  git show --numstat --format= HEAD -- "${PATHS[@]}" | awk -F'\t' '{ printf "  +%s -%s  %s\n", $1, $2, $3 }'
+} >&2 || :

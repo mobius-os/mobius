@@ -297,6 +297,7 @@ def get_settings_view(
       data_dir, provider
     ),
     "skills_enabled": providers.skills_enabled(data_dir),
+    "claude_compact_window": providers.claude_compact_window(data_dir),
     "claude_version": _format_cli_version(_cli_version("claude")),
     "codex_version": _format_cli_version(_cli_version("codex")),
     "provider_plans": provider_usage.configured_plan_labels(data_dir),
@@ -472,8 +473,10 @@ def update_settings(
   # Owner model is frozen / chmod 444), so it's persisted outside the
   # DB transaction. Merge into the existing file so we don't clobber
   # model/effort defaults the picker wrote there.
+  sets_compact_window = "claude_compact_window" in body.model_fields_set
   if (
     body.skills_enabled is not None
+    or sets_compact_window
     or body.background_agents is not None
     or body.agent_settings is not None
   ):
@@ -487,12 +490,19 @@ def update_settings(
     def merge_settings(current: dict) -> dict:
       if body.skills_enabled is not None:
         current["skills_enabled"] = bool(body.skills_enabled)
+      if sets_compact_window:
+        current["claude_compact_window"] = body.claude_compact_window
       if body.agent_settings is not None:
         current.update(_agent_settings_payload(body.agent_settings))
         if body.provider in providers.PROVIDERS:
           # Legacy owner settings still submit provider + model together. Keep
           # that picker choice atomic for live model ids outside KNOWN_MODELS.
           current["provider"] = body.provider
+        if "model" in body.agent_settings.model_fields_set:
+          current.pop("model_installation", None)
+          installation = providers.model_installation(current.get("provider"))
+          if current.get("model") and installation:
+            current["model_installation"] = installation
       if body.background_agents is not None:
         current["background_agents"] = _keep_unselectable_background_rows(
           data_dir,
@@ -550,17 +560,13 @@ async def list_model_registry(
   the model-picker preference projection is also read-only for apps.
   """
   data_dir = get_app_settings().data_dir
-  registry = await providers.list_models(data_dir, force_refresh=refresh)
-  defaults = {pid: model for pid, model in providers.DEFAULT_BACKGROUND_MODELS.items()
-              if pid in registry and model and pid != "mobius"}
-  replacements = {}
-  if "mobius" in registry:
-    snapshot = providers.PROVIDERS["mobius"].registry_snapshot()
-    registry["mobius"] = snapshot["models"]
-    if snapshot["default"]:
-      defaults["mobius"] = snapshot["default"]
-    replacements["mobius"] = snapshot["replacements"]
-  return ModelRegistryResponse(providers=registry, defaults=defaults, replacements=replacements)
+  registry = await providers.model_registry_snapshot(data_dir, force_refresh=refresh)
+  if not registry.app_models_current:
+    # Let the picker's bounded read retry run instead of caching stale rows.
+    raise HTTPException(503, "The model list could not be refreshed. Please retry.")
+  return ModelRegistryResponse(
+    providers=registry.models, defaults=registry.defaults, replacements=registry.replacements,
+  )
 
 
 owner_router = APIRouter(prefix="/api/owner", tags=["owner"])
@@ -582,6 +588,11 @@ def get_model_prefs(
   # Apps can seed a job picker without reading unrelated owner settings.
   selected = ({"provider": provider, "model": settings["model"],
                "effort": settings["effort"]} if settings.get("model") else None)
+  # A New Chat shows this agent before its row exists, and a pick made there
+  # writes the whole effort memory back, so it needs the saved one.
+  for key in ("effort_by_provider", "model_installation"):
+    if selected and settings.get(key):
+      selected[key] = settings[key]
   return {
     "hidden_ids": providers.hidden_model_ids(owner.model_prefs_json),
     "recent_ids": providers.recent_model_ids(owner.model_prefs_json),

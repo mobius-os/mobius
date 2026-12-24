@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
+import { shellPreload } from './scripts/shell-preload.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
 
@@ -86,6 +87,10 @@ export default defineConfig({
     // SW-precached shell can rotate the app-frame cache key (see the
     // stampFrameRev definition above).
     stampFrameRev(),
+    // Signed-in shell loads fetch the Shell route's first-paint chunks from the
+    // HTML instead of after the entry runs (scripts/shell-preload.mjs). It
+    // writes index.html before VitePWA computes the precache revision.
+    shellPreload(),
     // Tailwind v4 — required by @openai/apps-sdk-ui so its
     // `@theme static {}` token blocks resolve. Without this plugin
     // SDK design tokens (--radius-full, --color-ring, etc.) parse
@@ -177,6 +182,15 @@ export default defineConfig({
   ],
   build: {
     rolldownOptions: {
+      // The SDK's icons come from one index that re-exports every icon, and
+      // its package.json does not say they are free of side effects. Without
+      // this, each icon used anywhere (Settings, Projects) lands in the chunk
+      // the first screen downloads; with it, an icon ships with its users.
+      treeshake: {
+        moduleSideEffects: [
+          { test: /[\\/]apps-sdk-ui[\\/]dist[\\/]es[\\/]components[\\/]Icon[\\/]/, sideEffects: false },
+        ],
+      },
       output: {
         codeSplitting: {
           groups: [
@@ -189,6 +203,13 @@ export default defineConfig({
             {
               name: 'codemirror',
               test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
+            },
+            // Recents preferences are shared with lazy Settings, but the
+            // drawer needs them on first paint. Keep them with their eager
+            // consumer rather than fragmenting the first download.
+            {
+              name: 'drawer',
+              test: /[\\/]src[\\/]components[\\/]Drawer[\\/](?:Drawer\.jsx|recentsByDate\.js|drawerInformationArchitecture\.js)$/,
             },
             // How peer notes read (PeerNoteBody) and their card model are
             // shared by several first-paint chunks and a few lazy ones. Left

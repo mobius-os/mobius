@@ -1,5 +1,5 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
@@ -23,7 +23,10 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
+import ListRow from '../ui/ListRow.jsx'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
+import UpdateWaitingDot from './UpdateWaitingDot.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
@@ -35,7 +38,6 @@ import {
 } from './pinnedReorder.js'
 import {
   drawerCloseWatchdogMs,
-  drawerWidthFromPointerDelta,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -44,8 +46,6 @@ import {
   settleDrawerSwipe,
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
-import InstallSheet from './InstallSheet.jsx'
-import AppsDirectory from './AppsDirectory.jsx'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
@@ -55,7 +55,8 @@ import {
   filterInstalledApps,
   findDrawerMenuItem,
 } from './drawerInformationArchitecture.js'
-import ShareAppSheet from './ShareAppSheet.jsx'
+import RecentsDateHeading from './RecentsDateHeading.jsx'
+import { useRecentsByDate } from './recentsByDate.js'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
@@ -63,16 +64,14 @@ import {
   drawerListMinHeight,
   drawerRowSpacerHeights,
   drawerRowWindow,
+  onDrawerRowHeightChange,
   drawerRowWindowForIndex,
   drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
 import {
-  clampDesktopSidebarWidth,
   DESKTOP_SIDEBAR_DEFAULT_WIDTH,
-  DESKTOP_SIDEBAR_MAX_WIDTH,
-  DESKTOP_SIDEBAR_MIN_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
@@ -80,6 +79,13 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
 import { drawerRowUnread } from './appBadge.js'
 import './Drawer.css'
+
+// The Apps pane and the install and share sheets open on request, so their code
+// downloads then rather than with the drawer every launch needs. Each sits in
+// its own LazySurface: a failed download stays inside that pane or sheet.
+const AppsDirectory = lazy(() => import('./AppsDirectory.jsx'))
+const InstallSheet = lazy(() => import('./InstallSheet.jsx'))
+const ShareAppSheet = lazy(() => import('./ShareAppSheet.jsx'))
 
 const LIST_TABS = ['recents', 'archived']
 const LIST_TAB_KEY = 'mobius:drawer:list-tab'
@@ -179,6 +185,10 @@ export default function Drawer({
   // Truthy when local provider credentials are missing or their status could
   // not be checked. Drives a small warning dot on Settings.
   settingsWarning,
+  // Truthy when the last automatic update left the owner a step to take.
+  // Drives an amber dot on Settings, in the chats' status column. The row
+  // shows one dot: this one outranks the provider dot.
+  updateNeedsOwner,
   // Shared flag raised while a row is being dragged into the workspace. The
   // swipe-to-close handlers stand down for that same pointer stream.
   dragActiveRef,
@@ -199,6 +209,7 @@ export default function Drawer({
   const projectsActive = activeView === 'projects'
     || activeView === 'project'
     || Boolean(activeProjectChatProjectId)
+  const projectsById = useMemo(() => new Map(projects.map(project => [String(project.id), project])), [projects])
   // One source of truth for which row the focused pane is showing, so a chat
   // and an app are selected by the same rule wherever the row is rendered.
   const isRowActive = ({ kind, item }) => (
@@ -237,7 +248,11 @@ export default function Drawer({
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
-  const listItems = showingArchived ? archivedItems : allRecents
+  // Recents may be grouped by date (a Settings choice, on by default). The
+  // headings are list entries of one row height, so windowing stays exact; a
+  // collapsed group's rows are left out of the list, not hidden in place.
+  const { items: groupedRecents, toggle: toggleRecentsGroup } = useRecentsByDate(allRecents, activeChatId)
+  const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -322,6 +337,14 @@ export default function Drawer({
       sameDrawerRowWindow(current, next) ? current : next
     ))
   }, [listItems.length])
+
+  // A change of pointer type changes the row height: re-measure so the window
+  // and spacers follow it at once.
+  const [, setRowHeightTick] = useState(0)
+  useEffect(() => onDrawerRowHeightChange(() => {
+    setRowHeightTick(tick => tick + 1)
+    measureListWindow()
+  }), [measureListWindow])
 
   // Measure once before an opened drawer paints, then update the small row
   // window at most once per animation frame while it scrolls. The scroll path
@@ -725,12 +748,11 @@ export default function Drawer({
         if (generation !== pinnedReorderGenerationRef.current) return false
         // Cancel reads started before the transaction committed; a stale response
         // must not overwrite the coherent ranks below.
-        await Promise.all([
-          queryClient.cancelQueries({ queryKey: chatKey }),
-          queryClient.cancelQueries({ queryKey: appKey }),
-          queryClient.cancelQueries({ queryKey: projectKey }),
-        ])
-        if (generation !== pinnedReorderGenerationRef.current) return false
+        const restartListReads = await pins.stopListReads(['chat', 'app', 'project'])
+        if (generation !== pinnedReorderGenerationRef.current) {
+          restartListReads()
+          return false
+        }
         const applyRank = kind => list => (list || []).map(item => {
           const pinnedAt = rank.get(`${kind}:${item.id}`)
           return pinnedAt ? { ...item, pinned_at: pinnedAt } : item
@@ -738,6 +760,7 @@ export default function Drawer({
         queryClient.setQueryData(chatKey, applyRank('chat'))
         queryClient.setQueryData(appKey, applyRank('app'))
         queryClient.setQueryData(projectKey, applyRank('project'))
+        restartListReads()
         setPinnedOrderHandoff(current => (
           current?.generation === generation
             ? {
@@ -1116,7 +1139,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label">
+                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1126,6 +1149,7 @@ export default function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1215,7 +1239,7 @@ export default function Drawer({
                         {tab === 'recents'
                           ? <Clock className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                           : <Archive className="drawer__section-icon" width={16} height={16} aria-hidden="true" />}
-                        {tab === 'recents' ? 'Recents' : 'Archived'}
+                        <span className="drawer__tab-name">{tab === 'recents' ? 'Recents' : 'Archived'}</span>
                         {tab === 'archived' && archivedItems.some(({ item }) => (
                           ownerInputSet.has(item.id) || failedSet.has(item.id)
                         )) && (
@@ -1243,11 +1267,19 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => (
+                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
+                    <RecentsDateHeading
+                      key={`heading:${item.id}`}
+                      label={item.label}
+                      collapsed={item.collapsed}
+                      onToggle={() => toggleRecentsGroup(item)}
+                    />
+                  ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
+                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1311,6 +1343,7 @@ export default function Drawer({
             <button
               className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
+              aria-describedby={updateNeedsOwner ? 'drawer-update-waiting' : undefined}
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
                 resetAppsSurfaceUi({ restoreFocus: false })
@@ -1325,12 +1358,17 @@ export default function Drawer({
                   longer valid. No banner, no modal: just a quiet dot
                   that says "look here." Settings already owns the
                   reconnect UI. */}
-              {settingsWarning && (
+              {settingsWarning && !updateNeedsOwner && (
                 <span
                   className="drawer__settings-warning-dot"
                   aria-label="A provider needs attention"
                   title="A provider needs attention"
                 />
+              )}
+              {updateNeedsOwner && (
+                <span className="drawer__status-slot">
+                  <UpdateWaitingDot id="drawer-update-waiting" />
+                </span>
               )}
             </button>
           </div>
@@ -1341,6 +1379,7 @@ export default function Drawer({
         // Portaled from the drawer, so the Apps pane's own host is provided
         // here rather than inherited from the workspace tree.
         <PaneHostProvider hostRef={appsHostRef}>
+        <LazySurface label="apps-directory">
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1368,6 +1407,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </LazySurface>
         </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
@@ -1378,20 +1418,24 @@ export default function Drawer({
         restoreFocusRef={menuRestoreFocusRef}
       />
       {installingApp && (
-        <InstallSheet
-          app={installingApp}
-          onClose={() => setInstallingApp(null)}
-        />
+        <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
+          <InstallSheet
+            app={installingApp}
+            onClose={() => setInstallingApp(null)}
+          />
+        </LazySurface>
       )}
       {sharingApp && (
-        <ShareAppSheet
-          app={sharingApp}
-          apps={apps}
-          onOpenApp={onApp}
-          onPublish={publishHostedApp}
-          onStop={stopHostedApp}
-          onClose={() => setSharingApp(null)}
-        />
+        <LazySurface label="share-app-sheet" onDismiss={() => setSharingApp(null)}>
+          <ShareAppSheet
+            app={sharingApp}
+            apps={apps}
+            onOpenApp={onApp}
+            onPublish={publishHostedApp}
+            onStop={stopHostedApp}
+            onClose={() => setSharingApp(null)}
+          />
+        </LazySurface>
       )}
     </>
   )
@@ -1457,6 +1501,8 @@ function NowPlaying({ session, app, onOpen, onControl }) {
 const DrawerRow = memo(function DrawerRow({
   kind,
   item,
+  // Chat rows only: the full record of the chat's project, for its icon.
+  project,
   variant = 'row',
   surface = 'drawer',
   active,
@@ -1495,7 +1541,6 @@ const DrawerRow = memo(function DrawerRow({
           : item.handoff?.reason === 'delegation_barrier'
             ? 'Delegation no longer owns automatic recovery'
             : 'Manual recovery needed'
-  const slug = item.slug
   const wrapRef = useRef(null)
   const itemButtonRef = useRef(null)
   const suppressRowClickRef = useRef(false)
@@ -1810,11 +1855,27 @@ const DrawerRow = memo(function DrawerRow({
 
   return (
     <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
-      <button
+      <ListRow
         ref={itemButtonRef}
-        type="button"
-        className={`drawer__item ${active ? 'drawer__item--active' : ''}`}
-        aria-current={active ? 'page' : undefined}
+        active={active}
+        label={label}
+        labelClassName={badgeLabel ? 'drawer__item-text--unread' : ''}
+        leading={kind === 'app' && (
+          <AppIcon item={item} label={label} className="drawer__app-icon" />
+        )}
+        trailing={badgeLabel && (
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+            {badgeLabel}
+          </span>
+        )}
+        // The status column trails the title at a fixed width, so every title
+        // starts at the same edge and markers line up in one column.
+        // aria-label on the marker exposes the state.
+        status={(
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        )}
         // One shared controller resolves a held row only after intent is clear:
         // staying still opens actions, vertical movement reorders a pin, and
         // outward movement places it in the workspace.
@@ -1838,25 +1899,7 @@ const DrawerRow = memo(function DrawerRow({
           suppressRowClickRef.current = false
           openMenuFromKey(event)
         }}
-      >
-        {kind === 'app' && (
-          <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
-        {badgeLabel && (
-          // The app's own count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
-            {badgeLabel}
-          </span>
-        )}
-        {/* Status marker trails the title in a fixed-width slot, so every
-            title starts at the same edge and markers line up in one column.
-            aria-label on the marker exposes the state. */}
-        <span className="drawer__status-slot">
-          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
-        </span>
-      </button>
+      />
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
         // invalid). Opens the chat's owning project.
@@ -1871,9 +1914,8 @@ const DrawerRow = memo(function DrawerRow({
           }}
         >
           <ProjectIdentityIcon
-            project={{ id: projectChip.id, name: projectChip.name }}
+            project={project || projectChip}
             size={16}
-            label=""
           />
           <span>{projectChip.name}</span>
         </button>

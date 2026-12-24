@@ -143,6 +143,41 @@ def test_normalize_sources_bounds_and_validates():
 _SRC = {"label": "Test Source", "repo": "o/r", "path": "skills", "ref": "main"}
 
 
+@pytest.mark.parametrize(("path", "encoded"), [
+  ("notes/Skill.md", "notes/Skill.md"),
+  ("C#/SKILL.md", "C%23/SKILL.md"),
+  ("nested/why? 50%/SKILL.md", "nested/why%3F%2050%25/SKILL.md"),
+])
+def test_scan_fetches_the_actual_skill_filename(monkeypatch, path, encoded):
+  monkeypatch.setattr(ci.install, "_http_get", _fake_fetch({
+    "https://api.github.com/repos/o/r/git/trees/main%3Askills?recursive=1":
+      json.dumps({"tree": [{"path": path, "type": "blob"}]}).encode(),
+    f"https://raw.githubusercontent.com/o/r/main/skills/{encoded}":
+      b"---\ndescription: Found it.\n---\n",
+  }))
+  entry = asyncio.run(ci._scan_source(None, _SRC))
+  assert entry["skills"] == [{
+    "dir": "skills/" + path.rsplit("/", 1)[0],
+    "name": path.split("/")[-2],
+    "description": "Found it.",
+  }]
+
+
+def test_scan_omits_directories_and_ambiguous_entry_files(monkeypatch):
+  tree = {"tree": [
+    {"path": "empty/SKILL.md", "type": "tree"},
+    {"path": "duplicate/skill.md", "type": "blob"},
+    {"path": "duplicate/SKILL.md", "type": "blob"},
+  ]}
+  monkeypatch.setattr(ci.install, "_http_get", _fake_fetch({
+    "https://api.github.com/repos/o/r/git/trees/main%3Askills?recursive=1":
+      json.dumps(tree).encode(),
+  }))
+  entry = asyncio.run(ci._scan_source(None, _SRC))
+  assert entry["skills"] == []
+  assert entry["error"] is None
+
+
 def _canned(monkeypatch):
   tree = {"tree": [
     {"path": "pdf/SKILL.md", "type": "blob"},
@@ -212,6 +247,39 @@ def test_refresh_malformed_override_falls_back_to_defaults(skills_dir, monkeypat
   assert out["refreshed"] is True
   # One tree fetch per DEFAULT source — the malformed override was discarded.
   assert len(seen) == len(ci.normalize_sources(ci.CATALOG_SOURCES))
+
+
+def test_overlapping_refreshes_share_the_fresh_result_then_apply_changed_sources(
+  skills_dir, monkeypatch,
+):
+  scanned = []
+  changed = {**_SRC, "repo": "o/updated"}
+
+  async def scenario():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def scan(client, source):
+      scanned.append(source["repo"])
+      if len(scanned) == 1:
+        started.set()
+        await release.wait()
+      return {"source": source, "skills": [], "error": None}
+
+    monkeypatch.setattr(ci, "_scan_source", scan)
+    first = asyncio.create_task(ci.refresh(sources=[_SRC]))
+    await started.wait()
+    again = asyncio.create_task(ci.refresh(sources=[_SRC]))
+    updated = asyncio.create_task(ci.refresh(sources=[changed]))
+    # Queue both requests before letting the original scan finish.
+    release.set()
+    return await asyncio.gather(first, again, updated)
+
+  results = asyncio.run(scenario())
+  target = skills_dir / ci.INDEX_FILENAME
+  assert ci.is_fresh(target, ci.source_fingerprint([changed]))
+  assert scanned == ["o/r", "o/updated"]
+  assert [r["refreshed"] for r in results] == [True, False, True]
 
 
 def test_refresh_survives_a_failing_source(skills_dir, monkeypatch):

@@ -32,10 +32,6 @@ export function isAmbiguousSendFailure(error) {
     || error?.name === 'AbortError'
 }
 
-export function shouldConfirmAmbiguousSend(error) {
-  return isAmbiguousSendFailure(error) && !error?.outboxRetained
-}
-
 // A send that made it into the durable outbox must remain owned by that
 // outbox, not be put back in the composer: the shell drain replays the exact
 // cid after the restart/reconnect. The outbox write happens before transport

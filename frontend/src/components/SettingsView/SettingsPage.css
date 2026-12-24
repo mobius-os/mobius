@@ -14,10 +14,11 @@
 
 .settings-group__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
-  margin: 0 2px 10px;
+  gap: 8px 12px;
+  margin: 0 0 10px;
 }
 .settings-group__heading { min-width: 0; }
 .settings-group__title {
@@ -58,15 +59,19 @@
 .settings-link:hover { text-decoration: underline; }
 
 /* ── Grouped list ─────────────────────────────────────────────────────── */
+/* --settings-list-fill is the one fill for a grouped list and the rows that
+   paint their own background inside it. Dark sits on the page colour: the 1px
+   border and row lines draw the box, so no second surface is stacked on the
+   black page. Light keeps the card surface, so the list still reads as a
+   raised card on the white page. */
 .settings-list {
+  --settings-list-fill: var(--surface);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
+  background: var(--settings-list-fill);
 }
-[data-theme="light"] .settings-list {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
-}
+[data-theme="dark"] .settings-list { --settings-list-fill: var(--bg); }
 /* :not(:first-child) outranks a row's own `border: 0`. */
 .settings-list > :not(:first-child) { border-top: 1px solid var(--border); }
 
@@ -77,9 +82,6 @@
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
-}
-[data-theme="light"] .settings-card {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
 }
 
 /* ── Rows ─────────────────────────────────────────────────────────────── */
@@ -118,6 +120,14 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   display: block;
 }
 .settings-item--top { align-items: flex-start; }
+/* A one-line row with a leading icon keeps the height of the two-line ones
+   (Keys, Shared folders): 66px on the phone; on desktop the 0.9 density step
+   turns 71px into the 64px those rows measure there. */
+.settings-item--icon-row { min-height: 66px; }
+@media (min-width: 1024px) { .settings-item--icon-row { min-height: 71px; } }
+/* A compact list (Updates): short actions stay beside their text at every
+   width, so its rows are only as tall as their text and icon need. */
+.settings-list--compact .settings-item--icon-row { min-height: 54px; padding-block: 10px; }
 
 .settings-item__icon {
   box-sizing: border-box;
@@ -181,6 +191,15 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 [aria-expanded="true"] > .settings-item__chevron,
 [aria-expanded="true"] .settings-item__chevron { transform: rotate(180deg); }
 
+/* A fold row ("Show 6 older models") is quieter than the rows it hides; the
+   rows it reveals open under it and keep the list's dividers. */
+.settings-item--fold { min-height: 48px; }
+.settings-item--fold .settings-item__title { color: var(--muted); font-weight: 400; }
+@media (hover: hover) and (pointer: fine) {
+  .settings-item--fold:hover .settings-item__title { color: var(--text); }
+}
+.settings-fold-panel > :not(:first-child) { border-top: 1px solid var(--border); }
+
 /* A panel attached under its row (GitHub's disclosure, confirmations). */
 .settings-item-panel {
   padding: 4px 16px 16px;
@@ -238,21 +257,15 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .settings-github__panel .settings-item-panel__text { margin: 0; }
 .settings-github__check {
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  justify-self: start;
+  align-items: flex-start;
+  gap: 10px;
   color: var(--text);
   font-size: 13px;
   cursor: pointer;
 }
-.settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
-.settings-github__standing {
-  display: grid;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.settings-github__standing .settings-input { flex: 1 1 14ch; min-width: 0; }
-.settings-github__standing-uses { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+.settings-github__check input { flex: 0 0 auto; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--text); }
+.settings-github__check small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
 .settings-github__permission-guide {
   display: grid;
   gap: 10px;
@@ -324,21 +337,41 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
-.settings-google__style-form { display: grid; gap: 12px; }
-.settings-google__style-form .settings-input { max-width: 12ch; }
-.settings-google__style {
-  max-height: 320px;
-  margin: 0;
-  overflow: auto;
-  padding: 12px;
+/* The saved guide: one bordered row that opens the formatted guide under it. */
+.settings-google__guide {
+  overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
+}
+.settings-google__guide-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px 0 14px;
+  border: 0;
+  background: none;
   color: var(--text);
-  font-family: var(--mono);
-  font-size: 12px;
-  font-variant-ligatures: none;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.settings-google__guide-toggle:focus-visible,
+.settings-google__guide-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-google__guide-body {
+  max-height: min(60vh, 520px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 14px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: 14px;
   line-height: 1.5;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .settings-google__fallback summary { width: fit-content; color: var(--muted); font-size: 13px; cursor: pointer; }
@@ -357,9 +390,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   justify-items: start;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 40%, var(--border));
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 8%, transparent);
 }
 .settings-github__panel .settings-google__locked { margin-bottom: 12px; }
 .settings-github__panel a.settings__btn { gap: 6px; text-decoration: none; }
@@ -395,9 +428,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   color: var(--green-text, var(--green));
 }
 .settings-badge--warning {
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent);
   color: var(--warning-text, var(--warning));
 }
+/* The dot is a marker, so it takes the fill amber, not the darker label. */
+.settings-badge--warning::before { background: var(--warning-fill, var(--warning)); }
 .settings-badge--danger {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger-text, var(--danger));
@@ -447,9 +482,24 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-/* Compact meter in a top-level row: label under a short bar. */
-.settings-meter--compact { width: 92px; }
-.settings-meter--compact .settings-meter__label { justify-content: flex-end; }
+/* Compact meter in a top-level row: under the row's text, a bar that grows
+   with the label to its right. */
+.settings-meter--compact { display: contents; }
+.settings-meter--compact .settings-meter__label { grid-column: 3; grid-row: 2; align-self: baseline; justify-self: end; gap: 4px; font-size: 13px; }
+.settings-meter--compact .settings-meter__value { color: inherit; font-size: inherit; font-weight: 600; }
+.settings-meter--danger.settings-meter--compact .settings-meter__value { color: var(--danger-text, var(--danger)); }
+.settings-meter--compact .settings-meter__track { grid-column: 2 / 4; grid-row: 3; margin-top: 10px; }
+/* A phone is too narrow to share the Background line with the figure without
+   cutting the model name, so there the figure sits under the Background line,
+   left-aligned with it, and the bar follows. Desktop keeps it on the right. */
+@container settings (max-width: 480px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
+}
+@media (max-width: 767.98px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
+}
 
 /* A full usage window on a provider page: name and figure, bar, reset time. */
 .provider-usage__window { gap: 8px; }
@@ -465,76 +515,116 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-.provider-usage__window .settings-meter__track { height: 8px; }
+.provider-usage__window .settings-meter__track { height: 6px; }
 .provider-usage__msg { margin: 4px 0 0; }
-
-/* ── Sub-page header ──────────────────────────────────────────────────── */
-.settings-subhead {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-bottom: 26px;
+/* The arrow is drawn here: the native one ignores padding and hugs the edge. */
+.provider-usage__limit-field { position: relative; flex: none; }
+.provider-usage__limit-chevron {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  color: var(--text);
+  pointer-events: none;
 }
-.settings-subhead__back {
-  position: relative;
+.provider-usage__limit-select {
+  display: block;
+  appearance: none;
   box-sizing: border-box;
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border: 1px solid var(--border-light, var(--border));
-  border-radius: 10px;
+  /* Fixed, so choosing a longer label never moves the text beside it. */
+  width: 104px;
+  min-height: 34px;
+  padding: 4px 30px 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--m-radius-control, 8px);
   background: var(--surface);
   color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.provider-usage__limit-select option { background: var(--surface); color: var(--text); }
+.provider-usage__limit-select:disabled { opacity: var(--m-disabled-opacity, 0.6); }
+.provider-usage__limit-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Touch size; 16px text so iOS never zooms on focus. */
+@media (max-width: 520px) { .provider-usage__limit-select { min-height: 44px; font-size: 16px; } }
+
+/* A native label makes the whole row activate its switch. */
+.settings-item--toggle { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+@media (pointer: coarse) {
+  .settings-item--toggle button[role="switch"] { position: relative; }
+  .settings-item--toggle button[role="switch"]::after {
+    content: "";
+    position: absolute;
+    width: 44px;
+    height: 44px;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* ── Sub-page header ────────────────────────────────────────────────────
+   Every sub-page opens with a link back, named after the page it returns to,
+   above its own large title. The link stays put while the page scrolls. */
+.settings-back {
+  position: sticky;
+  /* A sticky box stops inside the scroller's padding, so cancel that padding. */
+  top: calc(-1 * var(--settings-top));
+  z-index: 5;
+  display: flex;
+  margin-top: -14px;
+  border-bottom: 1px solid transparent;
+  background: var(--bg);
+}
+/* The line under the link appears only once content is passing beneath it. */
+@supports (animation-timeline: scroll()) {
+  .settings-back {
+    animation: settings-back-line linear both;
+    animation-timeline: scroll();
+    animation-range: calc(var(--settings-top) - 14px) calc(var(--settings-top) + 2px);
+  }
+}
+@keyframes settings-back-line { to { border-bottom-color: var(--border); } }
+/* Focus and deep links stop below the link instead of under it. */
+.settings:has(.settings-back) { scroll-padding-top: 56px; }
+.settings-back__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 44px;
+  /* The chevron itself, not its box, lines up with the content's edge. */
+  margin-left: -6px;
+  padding: 0 10px 0 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 15px;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-/* 44px touch target around the 36px visual button. */
-.settings-subhead__back::before {
-  content: '';
-  position: absolute;
-  inset: -4px;
-}
+.settings-back__link:active { color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
-  .settings-subhead__back:hover { background: var(--surface-2); }
+  .settings-back__link:hover { color: var(--text); }
 }
-.settings-subhead__back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.settings-subhead__mark {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 40px;
-  height: 40px;
-  overflow: hidden;
-  border-radius: 11px;
-  background: var(--surface-2);
-  color: var(--text);
-}
-.settings-subhead__mark--round { border-radius: 50%; }
-.settings-subhead__mark img { width: 100%; height: 100%; object-fit: cover; }
-.settings-subhead__mark svg { width: 22px; height: 22px; }
-.settings-subhead__copy { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.settings-back__link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-subhead { margin: 2px 0 24px; }
 .settings-subhead__title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   margin: 0;
-  overflow: hidden;
-  font-size: 22px;
+  font-size: 28px;
   font-weight: 600;
   line-height: 1.2;
-  letter-spacing: -0.01em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
 }
-.settings-subhead__sub {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin: 0;
-  color: var(--muted);
-  font-size: 13px;
-}
+.settings-subhead__logo { display: grid; flex: none; }
+/* Logos are sized for small rows; draw them at title size here. */
+.settings-subhead .settings-subhead__logo > * { width: 28px; height: 28px; }
+.settings-subhead__status { margin-top: 6px; color: var(--muted); font-size: 14px; line-height: 1.4; }
 
 /* ── Buttons that only Settings sub-pages need ────────────────────────── */
 /* Doubled class: this sheet can load before SettingsView.css, whose
@@ -562,6 +652,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
    A labelled field (label, input, hint) and the controls Settings forms
    share: a text input, a segmented choice and a switch with its label. */
 .settings-field { display: grid; gap: 6px; min-width: 0; }
+.settings-item--block > .settings-field { margin-bottom: 12px; }
 .settings-field__label { color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.3; }
 .settings-field__optional { margin-left: 4px; color: var(--muted); font-weight: 400; }
 .settings-field__hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
@@ -602,14 +693,32 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   line-height: 1.45;
 }
 .settings-message--error { color: var(--danger-text, var(--danger)); }
+.gemini-foot-link { display: inline-flex; align-items: center; gap: 4px; font-size: inherit; }
 
 @container settings (max-width: 400px) {
   .settings-item { padding: 12px 14px; }
   .settings-item-panel { padding: 4px 14px 14px; }
   .settings-group { margin-top: 26px; }
-  .settings-subhead { gap: 12px; margin-bottom: 22px; }
-  .settings-subhead__mark { width: 36px; height: 36px; }
-  .settings-subhead__title { font-size: 20px; }
+  /* One phone rule for the actions in Settings: the text keeps the full
+     width and each button gets its own full-width 44px line, so no button
+     sits squeezed beside text. A compact list opts out: its labels are short
+     enough to fit there. */
+  .settings-item:where(:not(.settings-list--compact *)):has(> .settings__btn, > .settings-item__trail > .settings__btn) { flex-wrap: wrap; }
+  .settings-item:where(:not(.settings-list--compact *)):has(> .settings__btn, > .settings-item__trail > .settings__btn) > .settings-item__body { flex: 1 1 60%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail:has(> .settings__btn) { flex: 1 1 100%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings__btn { flex: 1 1 100%; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail > .settings__btn { flex: 1 1 auto; }
+  .settings-item:where(:not(.settings-list--compact *)) > .settings__btn,
+  .settings-item:where(:not(.settings-list--compact *)) > .settings-item__trail > .settings__btn,
+  .settings-actions > .settings__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-height: 44px;
+  }
+  .settings-actions { flex-direction: column; align-items: stretch; }
+  .settings-actions.settings-actions > .settings__btn { flex: none; width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

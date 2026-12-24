@@ -16,14 +16,17 @@ const hooks = shimHooksFor({
     '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
       export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
     '../../api/projectFiles.js': 'export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }',
+    // The owner's settings are read only for a pending review, which these hook tests never show.
+    '../../hooks/queries.js': 'export const settingsQueries = { owner: { useQuery: () => ({ data: undefined }) } }',
   },
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
-const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
 
@@ -117,6 +120,35 @@ test('typing during a save stays unsaved, and the next save builds on the saved 
     assert.equal(view.save().props.disabled, true)
   } finally { view.view.unmount() }
 })
+
+// Settings closed with Discard while a save was still being sent, then typed in
+// again: the late answer is about the discarded text, not the new draft.
+for (const outcome of ['success', 'refusal']) {
+  test(`a save that ends in ${outcome} after its draft was discarded leaves a newer draft alone`, async () => {
+    const store = projectDraftStore(`late-${outcome}`)
+    const kept = () => store.get()[PATH] ?? null
+    const open = () => editor({ draft: kept(), onDraft: update => store.update(PATH, update) })
+    store.update(PATH, { text: 'same text', revision: 'r1', base: 'v1' })
+    let finish
+    server.write = content => new Promise(resolve => {
+      finish = () => resolve(outcome === 'success' ? { body: accept(content) } : { error: Object.assign(new Error('Too large'), { status: 413 }) })
+    })
+    const first = open()
+    first.save().props.onClick()
+    await settle()
+    assert.ok(kept().pending)
+    first.view.unmount()
+    store.clear()
+    // The new draft happens to say the same, on a newer version of the file,
+    // and is itself being saved.
+    const fresh = { text: 'same text', revision: 'r7', base: 'theirs', tried: true, pending: 'its own save' }
+    store.update(PATH, fresh)
+    finish()
+    await settle(); await settle()
+    assert.deepEqual(kept(), fresh)
+    store.clear()
+  })
+}
 
 test('typing back to the original text during a save keeps it, and the next save sends it', async () => {
   const view = editor()
@@ -324,24 +356,27 @@ test('saving a kept Instructions draft writes its original file, then follows th
   }
   globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'my edit', revision: 'c2' } })
   globalThis.__knowledge.knowledge = async () => ({ body: KNOWLEDGE })
-  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  const open = () => renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  let view = open()
   const instructions = () => elementsOf(view.result.current).find(element => element.type === FileEditor && element.props.label === 'Instructions')
   try {
     instructions().props.onDraft(current => editDraft(current, 'my edit', { content: 'old rules', revision: 'c1' }))
     client.setQueryData(knowledgeKey, KNOWLEDGE)
     await settle()
     assert.equal(instructions().props.path, 'CLAUDE.md')
-    // Saving through the kept draft, as the editor's Save does.
-    const editorView = renderHook(() => FileEditor({ ...instructions().props }))
+    // Saving through the kept draft, as the editor's Save does. The harness
+    // holds one component's state at a time, so the page closes meanwhile; its
+    // draft is the project's own and stays.
+    const props = instructions().props
+    view.unmount()
+    const editorView = renderHook(() => FileEditor({ ...props }))
     const save = elementsOf(editorView.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary')
     save.props.onClick()
     await settle(); await settle()
     editorView.unmount()
     assert.deepEqual(writes, [{ path: 'CLAUDE.md', content: 'my edit', expectedRevision: 'c1' }])
-    // The harness re-renders only the last-rendered hook on a state change.
-    view.rerender()
+    view = open()
     await settle()
-    view.rerender()
     assert.equal(instructions().props.draft, null)
     assert.equal(instructions().props.path, 'AGENTS.md')
   } finally { view.unmount() }
@@ -770,7 +805,7 @@ function knowledgeFor(role) {
   seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
   const membership = { role, members: [] }
   return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
-    React.createElement(ProjectSettingsCard, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'knowledge', membership, onSection() {}, onClose() {} })))
+    React.createElement(ProjectSettings, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'instructions', membership, onSection() {} })))
 }
 
 test('Knowledge follows the member’s role: a viewer reads it, an editor edits it', () => {
@@ -780,5 +815,32 @@ test('Knowledge follows the member’s role: a viewer reads it, an editor edits 
   assert.match(viewer, /deploy/)
   const editorView = knowledgeFor('editor')
   assert.doesNotMatch(editorView, /readOnly=""/i)
-  assert.match(editorView, />Save<[^]*>Add skill</)
+  // Save draws in the page's header once it is on screen (projectSettings.test.js).
+  assert.match(editorView, />Add skill</)
+})
+
+// The pending-review banner of a saved copy, as the owner or a member sees it,
+// with the owner's settings as loaded (`undefined`: not loaded yet).
+function pendingReviewFor({ membership = null, settings } = {}) {
+  const seeded = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  seeded.setQueryData(['projects', 'knowledge', PROJECT_ID], { ...KNOWLEDGE, review_pending: true })
+  seeded.setQueryData(fileKey(PATH), { content: 'Be kind.', revision: 'r1' })
+  seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
+  if (settings !== undefined) seeded.setQueryData(['settings'], settings)
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
+    React.createElement(ProjectSettings, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'instructions', membership, onSection() {} })))
+}
+
+test('a saved copy’s pending review says Claude can still find its skills only while Claude’s own skill loading is on', () => {
+  const onNote = /Claude’s own skill loading is on, so Claude can still find them in the files\./
+  const on = pendingReviewFor({ settings: { skills_enabled: true } })
+  assert.match(on, /You can read them in Files first\. Claude’s own skill loading is on/)
+  for (const settings of [{ skills_enabled: false }, {}, undefined]) {
+    const plain = pendingReviewFor({ settings })
+    assert.match(plain, /Möbius doesn’t give them to agents until you turn them on, because someone else wrote them\. You can read them in Files first\.</)
+    assert.doesNotMatch(plain, onNote)
+  }
+  const member = pendingReviewFor({ membership: { role: 'editor', members: [] }, settings: { skills_enabled: true } })
+  assert.match(member, /Möbius doesn’t give them to agents until the project owner turns them on\.</)
+  assert.doesNotMatch(member, onNote)
 })

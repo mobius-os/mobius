@@ -836,9 +836,25 @@ async def _bind_operation(
         "Another request to finish this update is already under way.",
         status_code=409,
       ) from exc
+    if str(exc) in platform_update.SOURCE_REFUSAL_MESSAGES:
+      raise DeploymentControlError(
+        str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
+        status_code=409,
+      ) from exc
     raise DeploymentControlError(
       "update_plan_stale",
       "Möbius changed since this preview. Refresh and review the update again.",
+      status_code=409,
+    ) from exc
+
+
+def _require_swappable_source() -> None:
+  """Refuse a replacement whose swap could not run on the served checkout."""
+  try:
+    platform_update.wait_for_swappable_source()
+  except platform_update.PlatformUpdateError as exc:
+    raise DeploymentControlError(
+      str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
       status_code=409,
     ) from exc
 
@@ -1188,6 +1204,7 @@ async def _request_reviewed_rebuild_transaction(
         "finish_update_first": (
           "Another update is not finished yet. Finish it in Settings before starting a new one."
         ),
+        **platform_update.SOURCE_REFUSAL_MESSAGES,
       }
       raise DeploymentControlError(
         code,
@@ -1229,9 +1246,10 @@ async def _request_reviewed_rebuild_transaction(
 
   final_check: Callable[[], None]
   if resolver_prepared:
-    # A resolver already prepared and checked this exact release.
+    # A resolver already prepared and checked this exact release. Only the
+    # checkout can have changed since: its swap still has to run there.
     started.set()
-    final_check = lambda: None  # noqa: E731
+    final_check = _require_swappable_source
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())

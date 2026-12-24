@@ -1,16 +1,19 @@
 /* IntegratedChatPanel is the one surface for reading a background chat (a
    helper's own chat, a provider subagent's conversation) beside the chat that
    started it. A wide host gives it a docked column; a narrow host, a phone
-   included, gets a bottom sheet over that host alone. Either way the parent's
-   transcript and composer keep their place, the preview is read-only, and
-   "Open chat" is the separate way into the full conversation. The transcript
-   itself is `children`. */
+   included, gets a bottom sheet over that host alone. A row in the card above
+   the composer instead raises it out of that card (`rise`), at any width: the
+   row stays in view and closes it again. Either way the parent's transcript
+   and composer keep their place, the preview is read-only, and "Open chat" is
+   the separate way into the full conversation. The transcript itself is
+   `children`. */
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowUpRight, X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import useIntegratedChatLayout from './hooks/useIntegratedChatLayout.js'
+import useRiseFromFoot from './hooks/useRiseFromFoot.js'
 import MsgContent from './MsgContent.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 import { isPlainLeftClick } from './internalLink.js'
@@ -130,34 +133,47 @@ export function PreviewTranscript({
    (a ref) is the row that opened it, which gets focus back on close. When that
    row has gone (a preview outlives its row), focus goes to `composerRef`, the
    chat's composer, except on a touch device or from a sheet, where that would
-   raise a keyboard the reader never asked for. `openChat` is `{ href, onOpen }`. */
+   raise a keyboard the reader never asked for. `openChat` is `{ href, onOpen }`.
+   A `rise` preview is a disclosure of its row, not a dialog: it takes no focus
+   and blocks nothing but the transcript it covers. The reader closing it calls
+   `onDismiss`, whose owner answers with `closing`, which slides it away and then
+   calls `onClose`; without `onDismiss` it does both itself. `closable` false
+   drops its Close button while the row does that job; `enter` false skips the
+   entrance when it replaces another risen preview. */
 export default function IntegratedChatPanel({
-  host, hostRef, composerRef, opener, title, status, openChat = null, onClose, children,
-  contentKey, contentStart = 0,
+  host, hostRef, composerRef, opener, title, status, openChat = null, onDismiss, onClose, children,
+  contentKey, contentStart = 0, rise = false, closing = false, closable = true, enter = true,
 }) {
-  const layout = useIntegratedChatLayout(host)
+  const hostLayout = useIntegratedChatLayout(host)
+  const layout = rise ? 'rise' : hostLayout
   const sheet = layout === 'sheet'
+  const slides = layout !== 'dock'
   const sheetRef = useRef(sheet)
   sheetRef.current = sheet
   const [leaving, setLeaving] = useState(false)
   const layerRef = useRef(null)
   const panelRef = useRef(null)
+  const wellRef = useRef(null)
   const closeRef = useRef(null)
   const scrollRef = useRef(null)
   const titleId = useId()
   const onScroll = useTailFollow(scrollRef, contentKey, contentStart)
 
-  // A sheet slides away before it unmounts; a docked column simply closes.
-  const requestClose = useCallback(() => {
-    if (!sheet || prefersReducedMotion()) { onClose(); return }
+  useRiseFromFoot(host, wellRef, rise)
+
+  // A sheet or a risen preview slides away before it unmounts; a docked column simply closes.
+  const slideAway = useCallback(() => {
+    if (!slides || prefersReducedMotion()) { onClose(); return }
     setLeaving(true)
-  }, [sheet, onClose])
+  }, [slides, onClose])
+  useEffect(() => { if (closing) slideAway() }, [closing, slideAway])
+  const requestClose = onDismiss || slideAway
   useEffect(() => {
     if (!leaving) return undefined
     const timer = setTimeout(onClose, SHEET_EXIT_MS)
     return () => clearTimeout(timer)
   }, [leaving, onClose])
-  const drag = useSheetDrag(panelRef, sheet, requestClose)
+  const drag = useSheetDrag(panelRef, slides, requestClose)
 
   // Docked, the parent chat stays fully usable. As a sheet the preview covers
   // its host, so only the host's own content goes inert: sibling workspace
@@ -172,18 +188,47 @@ export default function IntegratedChatPanel({
     if (!isTouchPrimary() && !sheetRef.current) composerRef?.current?.focus({ preventScroll: true })
     return false
   }, [opener, composerRef])
-  useDialogFocus({ containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
+  useDialogFocus({ open: !rise, containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
     onClose: requestClose, modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
 
-  const layerClass = `integrated-chat-layer integrated-chat-layer--${layout}${leaving ? ' integrated-chat-layer--leaving' : ''}`
+  // Risen, focus stays where the reader had it. Escape closes the preview from
+  // inside it, its row, the message box, or with nothing focused; closing
+  // returns only focus the preview held.
+  useEffect(() => {
+    if (!rise) return undefined
+    const onKeyDown = event => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      const { target } = event
+      if (target !== document.body && target !== opener?.current
+        && !layerRef.current?.contains(target) && !composerRef?.current?.contains(target)) return
+      event.preventDefault()
+      requestClose()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [rise, opener, composerRef, requestClose])
+  useLayoutEffect(() => {
+    if (!rise) return undefined
+    const layer = layerRef.current
+    return () => {
+      const active = document.activeElement
+      if (!active || active === document.body || (active.isConnected && !layer?.contains(active))) return
+      const row = opener?.current
+      if (row?.isConnected) row.focus({ preventScroll: true })
+      else if (!isTouchPrimary()) composerRef?.current?.focus({ preventScroll: true })
+    }
+  }, [rise, opener, composerRef])
+
+  const layerClass = `integrated-chat-layer integrated-chat-layer--${layout}${leaving ? ' integrated-chat-layer--leaving' : ''}${enter ? '' : ' integrated-chat-layer--swapped'}`
+  const placed = panel => rise ? <div ref={wellRef} className="integrated-chat__well">{panel}</div> : panel
   return createPortal(
     <div ref={layerRef} className={layerClass}>
-      {sheet && <div className="integrated-chat__scrim" aria-hidden="true" onClick={requestClose} />}
+      {slides && <div className="integrated-chat__scrim" aria-hidden="true" onClick={requestClose} />}
       {/* Focusable but not a tab stop: a click on the transcript keeps focus
           inside, so Escape still closes this non-modal preview. */}
-      <section ref={panelRef} className="integrated-chat" role="dialog" aria-labelledby={titleId} tabIndex={-1}>
+      {placed(<section ref={panelRef} className="integrated-chat" role="dialog" aria-labelledby={titleId} tabIndex={-1}>
         <div className="integrated-chat__top" {...drag}>
-          {sheet && <div className="integrated-chat__grabber" aria-hidden="true" />}
+          {slides && <div className="integrated-chat__grabber" aria-hidden="true" />}
           <header className="integrated-chat__header">
             <div className="integrated-chat__heading">
               <h2 id={titleId} title={title}>{title}</h2>
@@ -195,8 +240,8 @@ export default function IntegratedChatPanel({
               onClose()
               openChat.onOpen()
             }}>Open chat <ArrowUpRight width={14} height={14} aria-hidden="true" /></a>}
-            <button ref={closeRef} type="button" className="integrated-chat__close"
-              aria-label="Close conversation preview" onClick={requestClose}><X width={18} height={18} /></button>
+            {closable && <button ref={closeRef} type="button" className="integrated-chat__close"
+              aria-label="Close conversation preview" onClick={requestClose}><X width={18} height={18} /></button>}
           </header>
         </div>
         {/* Focusable so a click on the transcript keeps keyboard scrolling
@@ -205,7 +250,7 @@ export default function IntegratedChatPanel({
           tabIndex={0} role="region" aria-label="Conversation transcript">
           {children}
         </div>
-      </section>
+      </section>)}
     </div>,
     host,
   )

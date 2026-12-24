@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import threading
 import uuid
+import weakref
 
 from app import chat_search, chat_writer, models, transcript_rows
 from sqlalchemy import text as sql
@@ -429,6 +430,40 @@ def test_long_matching_chat_cannot_crowd_other_chats_out_before_grouping(db):
   assert ids == {long_chat.id, short_a.id, short_b.id}
 
 
+def test_ranker_releases_completed_bodies_while_keeping_their_snippets():
+  class Body(str):
+    pass
+
+  def rows():
+    first = Body("lynx " * 2000)
+    ref = weakref.ref(first)
+    yield ("a", 0, 1, "user", first, "A", "2026-08-03", False)
+    del first
+    yield ("b", 0, 2, "user", "lynx", "B", "2026-08-02", False)
+    # Both chats qualify. The heap needs the first excerpt, not its source.
+    assert ref() is None
+
+  hits = chat_search._rank_results(rows(), ["lynx"], limit=2)
+  assert [hit["id"] for hit in hits] == ["a", "b"]
+  assert hits[0]["anchor_key"] == "user-1"
+  assert hits[0]["snippet"].startswith("\ue000lynx\ue001")
+
+
+def test_visibility_only_holds_the_current_group():
+  class ChatId(str):
+    pass
+
+  def rows():
+    first = ChatId("a")
+    ref = weakref.ref(first)
+    yield (first, 0, 1, "user", b"lynx", "A", "", False, None, None)
+    del first
+    yield ("b", 0, 2, "user", b"lynx", "B", "", False, None, None)
+    assert ref() is None
+
+  assert [row[4] for row in chat_search._visible_rows(rows())] == ["lynx", "lynx"]
+
+
 def test_streaming_ranker_keeps_complete_recent_top_k_when_newest_arrives_last():
   rows = iter((
     ("chat-a", 0, 1, "user", "one lynx", "A", "2026-08-01", False),
@@ -498,7 +533,7 @@ def test_search_endpoint_requires_owner_and_returns_hits(client, auth, db):
   assert client.get("/api/chats/search?q=", headers=auth).json() == []
 
 
-def test_search_anchor_opens_one_authoritative_window_through_the_tail(client, auth, db):
+def test_search_anchor_opens_one_authoritative_window_around_the_hit(client, auth, db):
   c = _make_chat(db, "Window", ["before", "the searchable narwhal", "after"])
   hit = next(
     result for result in client.get(
@@ -514,6 +549,17 @@ def test_search_anchor_opens_one_authoritative_window_through_the_tail(client, a
   assert [row["content"] for row in detail["messages"]] == [
     "before", "the searchable narwhal", "after",
   ]
+  # A bounded anchor window stops short of the tail; `after` pages newer rows.
+  bounded = client.get(
+    f"/api/chats/{c.id}?anchor={hit['anchor_key']}&limit=1&compact=1",
+    headers=auth,
+  ).json()
+  assert (bounded["offset"], len(bounded["messages"]), bounded["total"]) == (0, 2, 3)
+  newer = client.get(
+    f"/api/chats/{c.id}?after=2&limit=20&compact=1", headers=auth,
+  ).json()
+  assert newer["offset"] == 2
+  assert [row["content"] for row in newer["messages"]] == ["after"]
 
 
 def test_new_and_changed_chats_are_searchable_in_their_own_transaction(db):

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { DRAWER_ROW_HEIGHT } from '../../Drawer/drawerRowWindow.js'
+import { DRAWER_ROW_HEIGHT, DRAWER_ROW_HEIGHT_COMPACT, DRAWER_ROW_HEIGHT_TOUCH } from '../../Drawer/drawerRowWindow.js'
 
 const drawerCss = readFileSync(new URL('../../Drawer/Drawer.css', import.meta.url), 'utf8')
 const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
@@ -47,7 +47,7 @@ test('the expanded desktop drawer edge continues through its header', () => {
 
   assert.match(
     desktopDrawerHeader,
-    /border-right:\s*1px solid var\(--border-light\);/,
+    /border-right:\s*1px solid var\(--sidebar-edge\);/,
   )
 })
 
@@ -86,4 +86,53 @@ test('the docked notifications panel covers the drawer content column', () => {
     new RegExp(`width:\\s*calc\\(var\\(--desktop-sidebar-width\\) - ${gutter * 2}px\\)`),
   )
   assert.doesNotMatch(panel, /max-width/)
+})
+
+test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () => {
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT)
+  const touch = drawerCss.slice(drawerCss.lastIndexOf('@media (pointer: coarse) {'))
+  assert.equal(px(ruleBody(touch, '.drawer__item,\n  .drawer__item--new'), 'min-height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(DRAWER_ROW_HEIGHT_TOUCH, 44)
+  assert.doesNotMatch(drawerCss, /date-toggle::after/)
+})
+
+test('a date heading chevron turns with the group it opens and collapses', () => {
+  const jsx = readFileSync(new URL('../../Drawer/RecentsDateHeading.jsx', import.meta.url), 'utf8')
+  assert.match(jsx, /className="drawer__date-toggle"\s+aria-expanded=\{!collapsed\}/)
+  assert.match(jsx, /className="drawer__date-chevron"/)
+  assert.match(ruleBody(drawerCss, '.drawer__date-toggle[aria-expanded="true"] .drawer__date-chevron'), /transform: rotate\(180deg\);/)
+})
+
+test('Updates small actions have a 44px touch target and note buttons never touch', () => {
+  // In a row the 32px button keeps its height and an unseen 44px target
+  // surrounds it: 30px inside its border plus 7px on each side.
+  const button = readFileSync(new URL('../../ui/Button.css', import.meta.url), 'utf8')
+  assert.equal(px(ruleBody(button, '.m-btn:where([data-size="sm"]),\n.settings__btn--sm'), 'min-height'), 32)
+  assert.match(button.slice(button.indexOf('@media (pointer: coarse)')), /\.settings__btn--sm::after\s*\{[^}]*content: "";/)
+  const version = readFileSync(new URL('../../SettingsView/VersionRows.css', import.meta.url), 'utf8')
+  assert.equal(px(ruleBody(version, '.release-channel__option'), 'min-height'), 28)
+  assert.match(version.slice(version.indexOf('@media (pointer: coarse)')), /\.release-channel__option::after\s*\{[^}]*inset:\s*-8px 0;/)
+  const css = readFileSync(new URL('../../SettingsView/PlatformUpdates.css', import.meta.url), 'utf8')
+  const at = css.indexOf('@media (pointer: coarse)')
+  assert.ok(at > 0 && !css.slice(0, at).includes('min-height: 44px'))
+  assert.match(css.slice(at), /\.settings-item__trail > \.settings__btn--sm::after\s*\{\s*inset:\s*-7px 0;/)
+  assert.match(css.slice(at), /\.platform-updates__description > \.settings__btn--sm\s*\{\s*min-height:\s*44px/)
+  assert.match(css, /\.platform-updates__description > \.settings__btn\s*\{\s*margin:\s*0 8px 8px 0/)
+})
+
+
+test('Customization: compact rows only with a fine pointer, and the windowing spacer matches', () => {
+  const compact = drawerCss.slice(drawerCss.lastIndexOf('@media (pointer: fine)'))
+  assert.match(compact, /html\[data-m-density="compact"\] \.drawer__row \{ height: 34px; \}/)
+  assert.equal(DRAWER_ROW_HEIGHT_COMPACT, 34)
+})
+
+test('Customization: Hidden and Auto sidebars drop the rail and keep a way back', () => {
+  assert.match(shellCss, /\.shell--rail-hidden \{\s*--desktop-rail-width: 0px;/)
+  // A peek lays the sidebar over the content and never reserves its width.
+  assert.match(shellCss, /\.shell--drawer-peek > \.shell__content \{\s*margin-left: 0;/)
+  assert.match(shellCss, /\.shell__sidebar-handle \{/)
 })

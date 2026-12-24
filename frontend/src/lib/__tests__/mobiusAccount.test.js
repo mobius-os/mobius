@@ -19,6 +19,7 @@ import {
   mergeDeployments,
   mobiusAccessRequest,
   parseDeploymentMetrics,
+  deploymentMeterPercent,
   parseIdentity,
   parseRailway,
   railwayAccountChanged,
@@ -294,4 +295,15 @@ test('deployments in flight are followed live, and only running ones can be open
   assert.deepEqual(deploymentPresentation({ status: 'ready', current_step: 'Ready' }), { label: 'Active', detail: '', tone: 'success' })
   assert.equal(deploymentPresentation({ status: 'error' }).detail, 'This deployment needs your attention.')
   assert.equal(deploymentPresentation({ status: 'paused' }).label, 'paused')
+})
+
+
+test('deployment meters require a known positive capacity and measured percentage', () => {
+  assert.equal(deploymentMeterPercent('55%', '4 GB'), 55)
+  assert.equal(deploymentMeterPercent('0%', '2 vCPU'), 0)
+  assert.equal(deploymentMeterPercent('150%', '4 GB'), 100)
+  assert.equal(deploymentMeterPercent('55%', ''), null)
+  assert.equal(deploymentMeterPercent('55%', '0 GB'), null)
+  assert.equal(deploymentMeterPercent('', '4 GB'), null)
+  assert.equal(deploymentMeterPercent('unknown', '4 GB'), null)
 })

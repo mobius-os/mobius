@@ -9,6 +9,7 @@ import FileDiffList, {
   buildFileRows,
   collapseFileRows,
   expandedFileKeys,
+  fileFromOwnDiff,
   filePreviewState,
   splitPath,
 } from '../FileDiffList.jsx'
@@ -133,6 +134,18 @@ test('row building reserves exact paths before using rename/copy aliases', () =>
     { path: 'old.txt', status: 'R' },
   ])
   assert.equal(aliasFallback.file, rename)
+})
+
+test('a literal summary path keeps the quotes and spaces of its name', () => {
+  const quoted = { path: '"x.py"', status: 'A', hunks: [{ header: 'quoted body', lines: [] }] }
+  const leading = { path: ' lead.py', status: 'A', hunks: [{ header: 'lead body', lines: [] }] }
+  const rows = buildFileRows([quoted, leading], [
+    { path: '"x.py"', literal: true },
+    { path: ' lead.py', literal: true },
+  ])
+  assert.deepEqual(rows.map(row => [row.path, row.file]), [['"x.py"', quoted], [' lead.py', leading]])
+  // Unmarked, a summary path is read as Git prints it.
+  assert.equal(buildFileRows([quoted], [{ path: '"\\"x.py\\""' }])[0].file, quoted)
 })
 
 test('preview state distinguishes unavailable bodies from real empty entries', () => {
@@ -272,4 +285,26 @@ test('a hunk missing its lines renders instead of throwing', () => {
     }),
   )
   assert.match(html, /@@ -1 \+1 @@/, 'the hunk header still renders')
+})
+
+test('a file loaded on its own matches its row and renders as a diff', () => {
+  const own = [
+    'diff --git a/src/b.js b/src/b.js',
+    '--- a/src/b.js',
+    '+++ b/src/b.js',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    '',
+  ].join('\n')
+  const file = fileFromOwnDiff(own, 'src/b.js')
+  assert.equal(file.path, 'src/b.js')
+  assert.equal(filePreviewState({ file }, false, false), 'diff')
+  assert.equal(fileFromOwnDiff('', 'src/b.js'), undefined)
+})
+
+test('file rows stay compact for a mouse and give any touch input a 44px target', () => {
+  assert.match(DIFF_VIEWER_STYLES, /\.file-diff-list__row \{[^}]*min-height: 30px;/)
+  const touch = DIFF_VIEWER_STYLES.match(/@media \(any-pointer: coarse\) \{([\s\S]*?)\n\}/)?.[1] || ''
+  assert.match(touch, /\.file-diff-list__row,\s*\.file-diff-list__more \{\s*min-height: 44px;/)
 })

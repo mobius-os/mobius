@@ -40,11 +40,32 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
+- **The served clone stays on `main`.** `/data/platform` is the running
+  source, and updates start only from `main`: they refuse while another branch
+  is checked out. Do branch work (contribution branches, reviews,
+  experiments) in a separate worktree (`git -C /data/platform worktree add
+  <dir> <branch>`) or the checkouts `scripts/upstream-prep.sh` and Contribute
+  create, and remove it when done. Never `git checkout` or `git switch`
+  another branch in the served clone itself, and never check `main` out in
+  another worktree: the updater can then no longer put the served clone back
+  on it. If an update refuses because `main` is open elsewhere, free it in
+  that worktree without discarding its changes and leave a detached served
+  clone as it is; the updater reattaches it and keeps its commits.
+  Several chats may edit the served clone at once, so its uncommitted changes
+  may be another chat's: never stash, hard-reset, clean or check files out
+  over them. To compare or test without your change, use a separate worktree.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner
   settles an approval, restart or secret. Do not add a second answer role or
   token hierarchy.
+- **Owner-typed provenance.** A message counts as the owner's own words
+  (citable as their approval of a guarded GitHub action) only through the
+  `_owner_typed` stamp the chat writer puts on the stored row when the send
+  passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
+  owner and the exact words (`owner_typed_messages.py`). Only the writer
+  stamps; it strips any stamp a caller supplies, and a whole-transcript
+  replacement keeps only stamps already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the
@@ -119,7 +140,9 @@ reason to hide or skip validation. Inside Möbius:
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
-  plans run only focused tests, never a full suite or coverage;
+  plans run only focused tests, never a full suite or coverage. When the
+  browser test dependencies are installed, `wt-npm.sh` uses the image's
+  managed Chromium unless you set `CHROME_BIN` yourself;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -132,7 +155,9 @@ reason to hide or skip validation. Inside Möbius:
   `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
   A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
   report, not retry harder; never detach a run with `nohup` or `setsid` to
-  outlive a stop. A component test that
+  outlive a stop. Stop only processes you started, by exact PID: a broad
+  `pkill -f` pattern such as `pytest`, `node` or `vite` also kills other
+  chats' runs in the same container. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;
@@ -141,7 +166,11 @@ reason to hide or skip validation. Inside Möbius:
   lock-matched environment or hosted checks for that contract. When it refuses
   because the checkout locks different backend Node tools, set
   `MOBIUS_WT_PYTEST_NODE_DRIFT=1` only for tests that never compile an app, and
-  say so in the PR text; and
+  say so in the PR text;
+- when a test or probe runs a provider CLI (`claude`, `codex`), point it at
+  scratch state: `CLAUDE_CONFIG_DIR="$(mktemp -d)" CODEX_HOME="$(mktemp -d)"
+  <command>`. The inherited values are the live sign-in every chat uses, and a
+  probe can rewrite or sign out of it; and
 - for concurrency or ordering, persistence, auth or security, migrations,
   provider protocols, dependency/runtime changes, or broad cross-cutting work,
   explicitly recommend opening or updating a **Draft PR** through Contribute,

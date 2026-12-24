@@ -262,6 +262,16 @@ export TMPDIR="$command_scratch" NODE_COMPILE_CACHE="$command_scratch/node-compi
 # another checkout or to the read-only image, so this command's cache stays in
 # its own scratch (frontend/vite.config.js reads this variable).
 export MOBIUS_VITE_CACHE="$command_scratch/vite-cache"
+# Mounted browser tests skip without CHROME_BIN or a Playwright download. The
+# image names its managed Chromium in the agent-browser config, so use that
+# unless the caller chose one.
+if [ -z "${CHROME_BIN:-}" ] && [ -r /app/agent-browser-config.json ]; then
+  managed_chrome="$(sed -n 's/.*"executablePath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    /app/agent-browser-config.json | head -n 1)"
+  if [ -n "$managed_chrome" ] && [ -x "$managed_chrome" ]; then
+    export CHROME_BIN="$managed_chrome"
+  fi
+fi
 
 cd "$FRONTEND" || exit 1
 # Descendants must not inherit the lock. A package script may intentionally

@@ -9,6 +9,7 @@ import { api } from '../../api/client.js'
 import { appQueries } from '../../hooks/queries.js'
 import AppIcon from '../AppIcon.jsx'
 import AppConsentAgents from './AppConsentAgents.jsx'
+import Button from '../ui/Button.jsx'
 import './AppConsentPanel.css'
 
 export default function AppConsentPanel({ appId, appName, request }) {
@@ -24,6 +25,9 @@ export default function AppConsentPanel({ appId, appName, request }) {
   const agentRow = rows.find(row => row.group === 'agent')
   const otherRows = rows.filter(row => row.group !== 'agent')
   const isUpdate = Boolean(request?.is_update)
+  // The credits service could not confirm the creators this app may pay: the
+  // review still shows, but cannot be allowed until they can be checked.
+  const blocked = request?.blocked
   const icon = <AppIcon className="app-consent__icon" item={app || { slug: appId }} label={name} size={null} />
 
   async function allow() {
@@ -31,13 +35,17 @@ export default function AppConsentPanel({ appId, appName, request }) {
     setError('')
     try {
       const res = await api.apps.acceptConsent(appId, request.digest)
-      if (res.status === 409) {
-        // The app changed after this was shown: ask again with the new request.
+      if (!res.ok) {
+        const detail = (await res.json().catch(() => ({})))?.detail
+        const credits = detail?.message && detail.code !== 'consent_changed' ? detail.message : ''
+        if (res.status !== 409 && !credits) throw new Error(String(res.status))
+        // Ask again with the request as it is now. A credits refusal says why
+        // the creators could not be confirmed; anything else means the app
+        // changed after this was shown.
         await appQueries.consent.invalidate(queryClient, appId)
-        setError('The app’s request changed. Review it again.')
+        setError(credits || 'The app’s request changed. Review it again.')
         return
       }
-      if (!res.ok) throw new Error(String(res.status))
       await appQueries.consent.changed(queryClient, appId)
       await appQueries.token.invalidate(queryClient, appId)
       await appQueries.list.invalidate(queryClient)
@@ -54,7 +62,7 @@ export default function AppConsentPanel({ appId, appName, request }) {
       <h2 className="app-consent__title">Access not granted</h2>
       <p className="app-consent__detail">{name} stays closed until you review and allow the access it requests. No changes were made.</p>
       <div className="app-consent__actions">
-        <button type="button" className="app-consent__btn app-consent__btn--primary" onClick={() => setDeclined(false)}>Review access</button>
+        <Button size="lg" className="app-consent__btn" onClick={() => setDeclined(false)}>Review access</Button>
       </div>
     </section></div>
   }
@@ -83,10 +91,13 @@ export default function AppConsentPanel({ appId, appName, request }) {
       </ul>}
     </div>
     <p className="app-consent__meta">{request?.baseline}</p>
+    {blocked && <p className="app-consent__error" role="alert">{blocked.message} Allow access is unavailable until the creators can be checked.</p>}
     {error && <p className="app-consent__error" role="alert">{error}</p>}
     <div className="app-consent__actions">
-      <button type="button" className="app-consent__btn" onClick={() => setDeclined(true)} disabled={busy}>Not now</button>
-      <button type="button" className="app-consent__btn app-consent__btn--primary" onClick={allow} disabled={busy}>{busy ? 'Saving…' : 'Allow access'}</button>
+      <Button variant="outline" size="lg" className="app-consent__btn" onClick={() => setDeclined(true)} disabled={busy}>Not now</Button>
+      {blocked
+        ? <Button size="lg" className="app-consent__btn" onClick={() => { setError(''); void appQueries.consent.invalidate(queryClient, appId) }}>Try again</Button>
+        : <Button size="lg" className="app-consent__btn" onClick={allow} disabled={busy}>{busy ? 'Saving…' : 'Allow access'}</Button>}
     </div>
   </section></div>
 }

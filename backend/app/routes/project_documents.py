@@ -25,7 +25,11 @@
   arrives, leaves or moves: ``{"type": "peers", "version", "peers": [{"id",
   "actor", "name", "anchor"?, "head"?}]}``, positions at ``version``. The
   ``doc`` frame carries the editor's own ``id`` (``you``) and person
-  (``actor``), so an editor leaves out the same person's other tabs.
+  (``actor``), so an editor leaves out the same person's other tabs;
+- server, to every open editor, and before ``doc`` to one joining: ``{"type":
+  "held", "code", "message"}`` while the session holds typing the write path
+  refuses (``text_sessions._hold``). Editors stop editing together, and a
+  push meanwhile answers ``refused: "held"`` with the same ``message``.
 
 Access ends a connection at once (close ``CLOSE_ACCESS_ENDED``, after an
 ``ended`` frame): routes that change access call ``recheck_access``, every
@@ -33,6 +37,9 @@ connection re-checks every ``ACCESS_RECHECK_S`` regardless, and every push
 checks again. An editor that falls too far behind (``CLOSE_BEHIND``) or
 whose session ended (``CLOSE_SESSION_ENDED``) is closed with a code the
 browser reconnects after, keeping its unconfirmed typing.
+
+``POST /api/projects/{id}/document/save?path=`` is the owner's way out of
+``held``: she writes what the session holds as her own save.
 """
 
 from __future__ import annotations
@@ -43,13 +50,16 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
+from sqlalchemy.orm import Session
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from app import auth, text_sessions
 from app.agent_roles import AgentKey
-from app.database import SessionLocal
-from app.deps import resolve_project_principal
+from app.database import SessionLocal, get_db
+from app.deps import (
+  ProjectPrincipal, get_project_principal, reject_cross_site, resolve_project_principal,
+)
 from app.routes.project_change_stream import (
   CLOSE_ACCESS_ENDED, CLOSE_TOO_MANY, CLOSE_UNAUTHORIZED, HELLO_TIMEOUT_S, _origin_allowed,
 )
@@ -194,6 +204,31 @@ def clean_updates(raw) -> list[dict] | None:
   return updates
 
 
+@router.post("/{project_id}/document/save", dependencies=[Depends(reject_cross_site)])
+async def save_held_document(
+  project_id: str,
+  path: str = Query(min_length=1, max_length=2048),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The owner writes typing a file's co-editing session holds for want of
+  members' room (``text_sessions.save_held``). ``held``: what is still held."""
+  from app.routes.projects import _change_actor, _project_for, _resolve_project_path, _storage_refusals
+  project = _project_for(db, project_id, principal, "editor")
+  if not principal.is_owner:
+    raise HTTPException(403, "Only the project owner can save this for everyone.")
+  root, target = _resolve_project_path(project, path)
+  actor, by = _change_actor(principal)
+  try:
+    with _storage_refusals():
+      held = await text_sessions.save_held(str(project.id), root, target.relative_to(root).as_posix(), actor, by)
+  except text_sessions.SessionUnavailable as exc:
+    raise HTTPException(409, str(exc)) from None
+  except text_sessions.SessionClosed:
+    raise HTTPException(409, "This file is just being closed. Try again.") from None
+  return {"held": held}
+
+
 @router.websocket("/{project_id}/document")
 async def document_stream(websocket: WebSocket, project_id: str) -> None:
   await websocket.accept()
@@ -231,6 +266,10 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
   close_code = None
   try:
     async with session.lock:
+      if session.held is not None:
+        # Before the text, so the editor does not join a session holding
+        # typing it has not written (``held`` above).
+        await websocket.send_text(json.dumps(session.held))
       await websocket.send_text(json.dumps({
         "type": "doc", "version": session.version, "text": session.text, "line_break": session.line_break,
         "you": listener.id, "actor": listener.actor,
@@ -335,6 +374,8 @@ async def _receive(
       answer = {"type": "push-result", "ok": result.accepted, "version": result.version}
       if result.refused:
         answer["refused"] = result.refused
+      if result.refused == "held" and session.held is not None:
+        answer["message"] = session.held["message"]
       await websocket.send_text(json.dumps(answer))
     elif kind == "pull":
       version = message.get("version")

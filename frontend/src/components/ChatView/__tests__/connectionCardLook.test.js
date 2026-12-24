@@ -39,6 +39,20 @@ test('a connected service’s card reads as an owner-requests entry', () => {
   assert.match(byClass(view, 'md-blockquote')[0].textContent, /To: Sam/)
 })
 
+test('a connected service’s choices are the block’s rows, never chips its stacked list would stretch', () => {
+  const open = mount(h(QuestionCard, { chatId: 'c', questionId: 'q', questions: HELD, onAnswer: () => {} }))
+  assert.equal(byClass(open, 'owner-requests__opt').length, 2)
+  assert.equal(byClass(open, 'qcard__opt').length, 0)
+  // Answered, the block's row states mark the pick and fade the rest.
+  const answered = mount(h(QuestionCard, { chatId: 'c', questionId: 'q2', questions: HELD, answeredMap: { [HELD[0].question]: 'Allow once' } }))
+  assert.deepEqual(
+    byClass(answered, 'owner-requests__opt').map(row => [classes(row).includes('owner-requests__opt--on'), classes(row).includes('owner-requests__opt--dim')]),
+    [[true, false], [false, true]],
+  )
+  const ordinary = mount(h(QuestionCard, { chatId: 'c', questionId: 'q3', questions: [{ ...HELD[0], owner_only: undefined }], onAnswer: () => {} }))
+  assert.equal(byClass(ordinary, 'qcard__opt').length, 2)
+})
+
 test('an ordinary question card keeps its own look', () => {
   const view = mount(h(QuestionCard, { chatId: 'c', questionId: 'q', questions: [{ ...HELD[0], owner_only: undefined }], onAnswer: () => {} }))
   assert.ok(!classes(byClass(view, 'qcard')[0]).includes('owner-requests'))

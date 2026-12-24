@@ -5,6 +5,7 @@ import {
   gallerySwipeTarget,
   groupMarkdownImages,
   projectResolvedGalleryItems,
+  imageDownloadName,
 } from '../markdown/imageGallery.js'
 
 const gallerySource = readFileSync(
@@ -12,7 +13,7 @@ const gallerySource = readFileSync(
   'utf8',
 )
 const lightboxSource = readFileSync(
-  new URL('../markdown/ImageLightbox.jsx', import.meta.url),
+  new URL('../markdown/ImageLightboxViewer.jsx', import.meta.url),
   'utf8',
 )
 const markdownCss = readFileSync(
@@ -109,7 +110,7 @@ test('the rail scrolls freely with native touch and mouse or pen grabbing', () =
 test('an image-only assistant reply stretches the gallery instead of collapsing', () => {
   assert.match(
     markdownCss,
-    /\.chat__text--assistant:has\(\.md-image-gallery\)\s*\{[^}]*align-self:\s*stretch;[^}]*width:\s*100%;[^}]*\}/s,
+    /\.chat__text--assistant:has\([^)]*\.md-image-gallery\b[^)]*\)\s*\{[^}]*align-self:\s*stretch;[^}]*width:\s*100%;[^}]*\}/s,
   )
 })
 
@@ -285,4 +286,11 @@ test('the compact strip names the gallery without adding cards or pagination dot
   assert.doesNotMatch(itemRule, /\bborder\s*:/)
   assert.doesNotMatch(itemRule, /\bbox-shadow\s*:/)
   assert.match(itemRule, /border-radius:\s*10px/)
+})
+
+test('a saved picture is named after its file, also from a local preview', () => {
+  const origin = 'https://example.test'
+  assert.equal(imageDownloadName('/api/chats/c/uploads/garden.png?token=t', 'Garden', origin), 'garden.png')
+  assert.equal(imageDownloadName(`blob:${origin}/3f0c8a52-0000-4000-8000-000000000000`, 'garden.png', origin), 'garden.png')
+  assert.equal(imageDownloadName(`blob:${origin}/3f0c8a52-0000-4000-8000-000000000000`, '', origin), 'image.png')
 })

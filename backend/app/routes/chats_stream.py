@@ -62,12 +62,13 @@ from app.chat_steering import (
 )
 from app.chat_visibility import coerce_agent_settings
 from app.providers import (
+  CHAT_MODEL_KEYS,
   PROVIDERS,
   _fetch_model_entries,
   _load_agent_settings,
   effective_agent_settings,
   owner_default_provider,
-  provider_of_model,
+  saved_chat_provider,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -80,7 +81,7 @@ from app.deps import (
   Principal, get_chat_view_principal, get_owner_or_chat_embed_principal,
   get_current_owner, reject_cross_site,
   chat_embed_session_is_active, require_chat_embed_operation,
-  is_owner_input_principal, require_nondelegated_owner_control,
+  is_owner_input_principal, is_owner_typed_principal, require_nondelegated_owner_control,
   revocable_browser_stream,
 )
 from app.resource_access import (
@@ -496,7 +497,7 @@ def _next_execution_provider(db: Session, chat: models.Chat) -> str:
   chat_settings = coerce_agent_settings(chat.agent_settings_json) or {}
   model = chat_settings.get("model")
   if isinstance(model, str) and model.strip():
-    return provider_of_model(model, preferred=provider) or provider
+    return saved_chat_provider(model, provider)
   # StartTurn alone re-reads the owner's latest provider for a pristine owner
   # chat. Queued, draining, app-owned, and already-started chats keep their
   # durable provider, so the model check must evaluate against that same value.
@@ -568,13 +569,15 @@ def _sse(data: dict) -> str:
 
 def _content_with_uploads(
   chat: models.Chat, content: str, attachments: list[dict] | None = None,
+  *, exclude: set[str] = frozenset(),
 ) -> str:
   """Returns message content with the session upload notice appended.
 
   It lists the files already sent in this chat plus this message's own
   `attachments`, which it marks, so the agent can tell what a message or
   answer refers to. Unsent drafts (another card's or the composer's) stay out
-  until a message carrying them is admitted.
+  until a message carrying them is admitted, and so do names in `exclude`:
+  files this edit takes off the message, which are drafts again once it saves.
   """
   # Force-steer resends the exact canonical pending-message content. Pending
   # rows already include this hidden upload manifest; appending it again makes
@@ -587,7 +590,7 @@ def _content_with_uploads(
     own = attachment_names(attachments)
     safe_entries = []
     for f in chat.uploads:
-      if is_draft(f) and f.get("name") not in own:
+      if f.get("name") not in own and (is_draft(f) or f.get("name") in exclude):
         continue
       safe = upload_file(chat.id, f.get('name'))
       if safe is not None:
@@ -657,9 +660,20 @@ def _canonical_question_attachments(
   return list(canonical.values())
 
 
+def _owner_typed_by(principal: Principal) -> int | None:
+  """The owner's id when this send is the owner typing in their own session.
+
+  The writer stamps such messages as citable approvals
+  (owner_typed_messages); every other sender gets None.
+  """
+  owner = principal.owner
+  return owner.id if owner is not None and is_owner_typed_principal(principal) else None
+
+
 async def _append_to_pending(
   chat: models.Chat, body: schemas.SendMessage, db: Session,
   *, initiated_by_app_id: int | None = None, owner_input: bool = False,
+  owner_typed_by: int | None = None,
   browser_grant_id: str | None = None,
   front: bool = False,
   require_answer_match: bool = False,
@@ -689,7 +703,7 @@ async def _append_to_pending(
       selected_options=body.selected_options, question_id=body.question_id,
       initiated_by_app_id=initiated_by_app_id,
       browser_grant_id=browser_grant_id,
-      owner_input=owner_input,
+      owner_input=owner_input, owner_typed_by=owner_typed_by,
       front=front, require_answer_match=require_answer_match,
       restore_archived=restore_archived,
       scoped_start=body._scoped_start,
@@ -1294,6 +1308,7 @@ async def _send_message_impl(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
           front=True, require_answer_match=True,
         )
         from app.chat_event_sink import get_active_sink
@@ -1437,6 +1452,7 @@ async def _send_message_impl(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
           front=True,
           require_answer_match=True,
         )
@@ -1649,6 +1665,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     db.expire(chat)
     return _queued_response(
@@ -1720,6 +1737,7 @@ async def _send_message_locked(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
         )
         db.expire(chat)
         reserved_cid = cid_of(reserved)
@@ -1789,6 +1807,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     started_message = None
 
@@ -1873,6 +1892,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     return _queued_response(
       new_msg, len(chat.pending_messages), chat.pending_revision,
@@ -1917,7 +1937,7 @@ async def _send_message_locked(
     if not manual_resume and not _coerce_chat_settings(chat).get("model"):
       initial_agent_settings = {
         key: selected_settings[key]
-        for key in ("model", "effort", "effort_by_provider")
+        for key in CHAT_MODEL_KEYS
         if key in selected_settings
       }
 
@@ -1934,6 +1954,7 @@ async def _send_message_locked(
         browser_grant_id=principal.browser_grant_id,
         restore_archived=restore_archived,
         owner_input=is_owner_input_principal(principal),
+        owner_typed_by=_owner_typed_by(principal),
         resume_run_id=body.resume_run_id,
         resume_goal_id=body.resume_goal_id,
         resume_goal_revision=body.resume_goal_revision,
@@ -2159,6 +2180,9 @@ async def press_restart_request(
   if not is_owner_input_principal(principal):
     raise HTTPException(403, detail="Only the owner can restart Möbius.")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  from app.restart_util import wait_for_restart_source
+  # Before the chat's locks and the writer, whose own check never waits.
+  await asyncio.to_thread(wait_for_restart_source)
   async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
     try:
       result = await await_ack(get_writer().submit(PressRestartRequest(
@@ -2183,8 +2207,11 @@ async def press_restart_request(
   background = None
   if result["dispatch"]:
     async def execute_restart() -> None:
+      from app.chat_waits import settle_refused_restart
       from app.restart_util import restart_this_worker
-      await restart_this_worker()
+      refusal = await restart_this_worker()
+      if refusal is not None:
+        await settle_refused_restart(request_id, refusal)
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
     "status": result["status"], **_owner_projection_now(db, chat),
@@ -2279,10 +2306,12 @@ async def update_pending_message(
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
-  """Edit text and add uploaded files to a still-queued row, in place.
+  """Edit a still-queued row's text and attached files, in place.
 
   Text and canonical attachment references commit together under the same
-  lock as upload/discard and message admission. Existing files are kept.
+  lock as upload/discard and message admission. Existing files are kept unless
+  `remove_attachments` names them; a name no longer attached is ignored, so a
+  retried edit is safe.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -2302,7 +2331,9 @@ async def update_pending_message(
         "pending_revision": chat.pending_revision,
       }
     content = body.content.strip()
-    attachments = list(row.get("attachments") or [])
+    saved = list(row.get("attachments") or [])
+    removing = set(body.remove_attachments)
+    attachments = [item for item in saved if item.get("name") not in removing]
     existing = attachment_names(attachments)
     uploads = {item.get("name"): item for item in (chat.uploads or [])}
     for name in dict.fromkeys(body.add_attachments):
@@ -2313,15 +2344,19 @@ async def update_pending_message(
         attachments.append({key: upload[key] for key in ("name", "size", "mime_type")})
     if not content and not attachments:
       raise HTTPException(status_code=422, detail="Queued message cannot be empty.")
-    content = _content_with_uploads(chat, content, attachments)
+    content = _content_with_uploads(
+      chat, content, attachments,
+      exclude=attachment_names(saved) - attachment_names(attachments),
+    )
     result = await await_ack(get_writer().submit(
       UpdatePending(
         chat_id=chat_id, run_token="", cid=cid, content=content,
-        attachments=attachments if body.add_attachments else None,
+        attachments=attachments if body.add_attachments or removing else None,
         # A guest's rewrite cannot run as the owner's input either.
         owner_input=(
           is_owner_input_principal(principal) and principal.browser is None
         ),
+        owner_typed_by=_owner_typed_by(principal),
         browser_grant_id=principal.browser_grant_id,
       )
     ))

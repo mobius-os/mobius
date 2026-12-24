@@ -1,23 +1,63 @@
-/* Simple update rows keep source/container identity and restart directly visible. */
-.platform-updates { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; align-items: center; }
-.platform-updates > * { grid-column: 1 / -1; min-width: 0; }
-.platform-updates__heading { grid-column: 1; }
-.platform-updates > .platform-updates__actions { grid-column: 2; align-items: center; justify-content: flex-end; }
-.platform-updates__status { margin: 0; color: var(--text); font-size: 14px; font-weight: 500; }
+/* Updates is a grouped list like the other Settings sections: the update row
+   (status, code and container versions, the one next action) and the restart
+   row (Restart). Each row's notes sit in an attached panel under it. */
+/* Selectors carry the .platform-updates scope so they win over SettingsPage.css
+   (.settings-item, .settings-item__trail) whichever stylesheet loads first. */
+/* The status needs room to read: it keeps at least 160px beside the actions,
+   and when two actions or a long label leave less, the actions wrap onto
+   their own line under it instead of squeezing it. The actions themselves
+   can shrink and wrap, so the row is never wider than the list. Only the
+   update row needs this: Restart is one word, so arming its confirmation
+   must not push the button onto a second line. */
+.platform-updates__row { flex-wrap: wrap; row-gap: 10px; }
+.platform-updates__row > .settings-item__body { flex: 1 1 160px; }
+.platform-updates .platform-updates__actions { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+/* In the narrowest Settings pane that row stacks, its actions start-aligned
+   under the status. */
+@container settings (max-width: 300px) {
+  .platform-updates .platform-updates__row { flex-direction: column; align-items: stretch; }
+  .platform-updates__row > .settings-item__body { flex-basis: auto; }
+  .platform-updates .platform-updates__actions { justify-content: flex-start; }
+}
+/* A version's date and sha read as one value: a narrow row breaks after the
+   label, never between the date and the sha. */
+.platform-updates__version { white-space: nowrap; }
+.platform-updates .settings__btn { margin: 0; white-space: nowrap; }
+/* Buttons that follow a note (Resume, Retry, Cancel and update to latest) sit
+   on the 8px grid, never touching. */
+.platform-updates .platform-updates__description > .settings__btn { margin: 0 8px 8px 0; }
+/* Touch: a row's small action keeps its 32px height inside a 44px target. The
+   target is measured inside the 1px border, so it reaches 7px past it, and
+   wrapped actions sit far enough apart for two targets not to meet. Buttons
+   inside a note follow text, so they are 44px tall themselves. */
+@media (pointer: coarse) {
+  .platform-updates__failure summary { min-height: 44px; align-content: center; }
+  .platform-updates .settings-item__trail > .settings__btn--sm::after { inset: -7px 0; }
+  .platform-updates .platform-updates__description > .settings__btn--sm { min-height: 44px; }
+  .platform-updates .platform-updates__actions { row-gap: 14px; }
+}
+.platform-updates__notes { display: grid; gap: 8px; }
+.platform-updates__notes:empty { display: none; }
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
-.platform-updates__actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.platform-updates .settings__btn { margin: 0; white-space: nowrap; }
-/* Code, Container and the automatic update rows share one label column; a
-   row action (Schedule) sits in the third column. */
-.platform-updates__version-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 16px; row-gap: 4px; align-items: center; }
-.platform-updates__versions { grid-column: 1 / 3; display: grid; grid-template-columns: subgrid; row-gap: 4px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-.platform-updates__rule { grid-column: 1 / -1; width: 100%; height: 1px; margin: 6px 0; border: 0; background: var(--border); }
-.platform-updates__versions dt { color: var(--text); }
-.platform-updates__versions dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.platform-updates code { font-family: var(--mono); font-size: 12px; }
-.platform-updates__versions code { margin-inline-start: 6px; color: var(--green); }
-@container settings (max-width: 340px) {
-  .platform-updates { grid-template-columns: minmax(0, 1fr); }
-  .platform-updates > .platform-updates__actions { grid-column: 1; align-items: center; justify-content: flex-start; }
-}
+/* What the attempt reported, folded under the plain repair reason. */
+.platform-updates__failure summary { color: var(--text); cursor: pointer; }
+.platform-updates__failure[open] summary { margin-bottom: 8px; }
+.platform-updates__failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* A status dot on an icon tile: accent for a waiting update, green when
+   automatic updates are on, red when they are off, amber while the last
+   automatic run waits for the owner. */
+.settings-item__icon--dot { position: relative; }
+.settings-item__icon--dot::after { content: ""; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; color: var(--m-dot-accent, var(--accent)); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface-2)); }
+.settings-item__icon--dot-on::after { color: var(--m-dot-green, var(--green)); }
+.settings-item__icon--dot-off::after { color: var(--m-dot-danger, var(--danger)); }
+.settings-item__icon--dot-waiting::after { color: var(--m-dot-warning, var(--warning)); }
+
+/* The short actions share one width with centred text, so Review, Restart
+   and Edit line up down the right edge. */
+.platform-updates .settings-item__trail > .settings__btn { min-width: 74px; justify-content: center; text-align: center; }
+
+/* The status line takes focus when Apply hands the run to this row; it is
+   text, not a control, so it shows no focus ring. */
+.platform-updates__status:focus { outline: none; }

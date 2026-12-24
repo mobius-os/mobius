@@ -45,16 +45,21 @@
   height: 8px;
   border-radius: 50%;
   background: var(--muted);
+  color: var(--muted);
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 .chat__subagent-dot--running {
+  color: var(--muted);
   background: var(--muted); /* CONTRACT: calm, in-progress — motion lives on the label, not here */
 }
 .chat__subagent-dot--done {
-  background: var(--green); /* CONTRACT: settled OK */
+  color: var(--m-dot-green, var(--green));
+  background: currentColor; /* CONTRACT: settled OK (marker role: 3:1 on a light page too) */
 }
 .chat__subagent-dot--failed {
-  background: var(--danger); /* CONTRACT: vivid danger — the helper failed or was stopped */
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor; /* CONTRACT: vivid danger — the helper failed or was stopped */
 }
 
 .chat__subagent-body {

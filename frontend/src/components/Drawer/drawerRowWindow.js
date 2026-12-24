@@ -1,11 +1,32 @@
 /* Constant-size drawer windowing for the mixed Recent list. */
 
 import { dpx } from '../../lib/desktopDensity.js'
+import { customizationPrefs, onCustomizationPrefsChange } from '../../lib/customizationPrefs.js'
 
 export const DRAWER_ROW_HEIGHT = 40
-// The on-screen row height: the CSS row is 40px, or its whole-pixel desktop
-// density copy (36px) inside the dense shell. Spacers must match it exactly.
-export const drawerRowHeight = () => dpx(DRAWER_ROW_HEIGHT, { even: true })
+export const DRAWER_ROW_HEIGHT_TOUCH = 44
+// Settings → Customization "Compact" (Drawer.css, fine pointer only).
+export const DRAWER_ROW_HEIGHT_COMPACT = 34
+export const DRAWER_ROW_TOUCH_QUERY = '(pointer: coarse)'
+const touchRows = typeof matchMedia === 'function' ? matchMedia(DRAWER_ROW_TOUCH_QUERY) : null
+// The on-screen row height: the CSS row is 40px (44px when the pointer is
+// coarse), or its whole-pixel desktop density copy inside the dense shell
+// (36px; the same rounding scales the touch 44px). Read live: the pointer
+// type can change while the page is open. Spacers must match it exactly.
+export const drawerRowHeight = () => dpx(
+  touchRows?.matches ? DRAWER_ROW_HEIGHT_TOUCH
+    : customizationPrefs().density === 'compact' ? DRAWER_ROW_HEIGHT_COMPACT
+      : DRAWER_ROW_HEIGHT,
+  { even: true },
+)
+/** Call `onChange` when the row height may have changed (pointer type or
+ * density breakpoint). Returns the unsubscribe. */
+export function onDrawerRowHeightChange(onChange) {
+  const offDensity = onCustomizationPrefsChange(onChange)
+  if (!touchRows?.addEventListener) return offDensity
+  touchRows.addEventListener('change', onChange)
+  return () => { touchRows.removeEventListener('change', onChange); offDensity() }
+}
 export const DRAWER_ROW_OVERSCAN = 8
 export const DRAWER_INITIAL_WINDOW_ROWS = 48
 // The chat list is paged; ask for more while this many loaded rows remain
@@ -62,7 +83,7 @@ export function drawerRowWindow({
     Math.max(drawerRowHeight(), Number(viewportHeight) || 0) / drawerRowHeight(),
   )
   // Move the React window in overscan-sized buckets instead of replacing one
-  // row at every 40px boundary. The bucket still retains a full overscan band
+  // row at every row boundary. The bucket still retains a full overscan band
   // around every viewport position it represents, but native momentum now gets
   // several uninterrupted frames between DOM swaps.
   const bucketStart = Math.floor(visibleStart / DRAWER_ROW_OVERSCAN)

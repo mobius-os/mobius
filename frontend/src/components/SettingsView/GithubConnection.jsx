@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import useAuthedImageUrl from '../../hooks/useAuthedImageUrl.js'
-import GithubStandingGrant from './LazyGithubStandingGrant.jsx'
 import {
   cancelGithubSignIn,
   disconnectGithub,
@@ -14,6 +13,7 @@ import {
   unknownGithubStatus,
   waitForGithubSignIn,
 } from '../../lib/githubConnection.js'
+import Button from '../ui/Button.jsx'
 
 function SignInCode({ attempt, retrying, cancelling, unconfirmed, message, onCancel }) {
   const [copied, setCopied] = useState(false)
@@ -24,17 +24,17 @@ function SignInCode({ attempt, retrying, cancelling, unconfirmed, message, onCan
       <div className="codex-auth__device">
         <span className="codex-auth__code-copy">
           <code className="codex-auth__code" aria-label="GitHub device code" onClick={copy}>{attempt.userCode}</code>
-          <button type="button" className="pa__btn pa__btn--sm codex-auth__copy-btn" onClick={copy}>
+          <Button variant="outline" size="sm" className="pa__btn codex-auth__copy-btn" onClick={copy}>
             {copied ? 'Copied' : 'Copy code'}
-          </button>
+          </Button>
         </span>
       </div>
       <div className="codex-auth__pending-actions">
         <p className="pa__muted codex-auth__waiting" role="status" aria-live="polite">
           {cancelling ? 'Cancelling GitHub sign-in…' : unconfirmed ? 'Sign-in status is unknown. Retry Cancel to check again.' : retrying ? 'GitHub is not responding. Retrying…' : 'Waiting for sign-in to complete…'}
         </p>
-        <a className="pa__btn pa__btn--sm" href={attempt.verificationUri} target="_blank" rel="noopener noreferrer">Open GitHub</a>
-        <button type="button" className="pa__btn pa__btn--sm" disabled={cancelling} onClick={onCancel}>Cancel</button>
+        <Button variant="outline" size="sm" className="pa__btn" href={attempt.verificationUri} target="_blank" rel="noopener noreferrer">Open GitHub</Button>
+        <Button variant="outline" size="sm" className="pa__btn" disabled={cancelling} onClick={onCancel}>Cancel</Button>
       </div>
       {message ? <p className="pa__error" role="status">{message}</p> : null}
     </div>
@@ -198,15 +198,14 @@ export default function GithubConnection({ active = true, focusRef, attention = 
   } else if (!connected) {
     panel = conn.signInAvailable ? (
       <div className="settings-github__panel">
-        <p className="settings-item-panel__text">Used to send changes, open pull requests, and follow reviews as you.</p>
+        <p className="settings-item-panel__text">Sign in to open pull requests, share changes, and follow reviews as you.</p>
         <label className="settings-github__check">
           <input type="checkbox" checked={includePrivate} onChange={event => setIncludePrivate(event.target.checked)} />
-          Include private repositories
+          <span>Include private repositories <small>Applies to all private repositories you can access.</small></span>
         </label>
         <div className="settings-actions">
-          <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Connect GitHub</button>
+          <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Get sign-in code</button>
         </div>
-        <GithubStandingGrant connected={false} />
         {note}
       </div>
     ) : <p className="settings-item-panel__text">GitHub sign-in is not configured for this Möbius instance.</p>
@@ -241,7 +240,6 @@ export default function GithubConnection({ active = true, focusRef, attention = 
             {button('Cancel', () => setRemovePrivateOpen(false))}
           </div>
         </div> : null}
-        <GithubStandingGrant />
         {note}
       </div>
     )
@@ -261,7 +259,7 @@ export default function GithubConnection({ active = true, focusRef, attention = 
     : conn.state === 'unknown'
       ? <span className="settings-badge settings-badge--warning">Unavailable</span>
       : conn.state === 'disconnected' && conn.signInAvailable && !signIn
-        ? <span className="settings-badge settings-badge--accent settings-badge--plain">Connect</span>
+        ? <Button as="span" variant="outline" size="sm" className="settings-item__cta">Connect</Button>
         : null
   const subtitle = connected
     ? conn.login

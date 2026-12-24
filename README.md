@@ -111,6 +111,7 @@ git clone https://github.com/mobius-os/mobius.git
 cd mobius
 cp .env.example .env
 sed -i 's/^DOMAIN=.*/DOMAIN=mobius.example.com/' .env
+sed -i "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" .env
 BUILD_SHA="$(git rev-parse HEAD)" \
 BUILD_DATE="$(git show -s --format=%cs HEAD)" \
 docker compose up -d --build

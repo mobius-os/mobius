@@ -23,6 +23,8 @@
 .project-copy__files small { flex:0 0 auto; margin:0; font-variant-numeric:tabular-nums; }
 .project-copy__boundary,.project-copy__warning { padding:12px; background:var(--surface); border-radius:10px; }
 .project-copy__error { color:var(--danger); }
+.project-copy__left-out p { margin:6px 0; color:var(--muted); font-size:13px; }
+.project-copy__left-out ul { margin:0; padding-left:18px; max-height:160px; overflow:auto; overflow-wrap:anywhere; font-size:13px; }
 .project-copy__result { display:grid; gap:8px; }
 .project-copy__result p { margin:0; }
 .project-copy__result button { justify-self:start; }
@@ -36,7 +38,9 @@
 .project-copy form p { margin:0; }
 .project-copy form details { margin:5px 0; }
 .project-copy-overlay { position:fixed; inset:0; z-index:330; display:flex; align-items:center; justify-content:center; padding:20px; background:rgba(10,12,11,.34); }
-.project-copy-dialog { width:min(520px,100%); max-height:calc(100dvh - 40px); overflow:auto; overscroll-behavior:contain; box-sizing:border-box; padding:24px; border:1px solid var(--border); border-radius:14px; background:var(--surface); box-shadow:0 18px 60px rgba(0,0,0,.2); }
+.project-copy-dialog {
+  --own-dialog-radius:14px;
+  --own-dialog-shadow:0 18px 60px rgba(0,0,0,.2); width:min(520px,100%); max-height:calc(100dvh - 40px); overflow:auto; overscroll-behavior:contain; box-sizing:border-box; padding:24px; }
 .project-copy-dialog > header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .project-copy-dialog > header h2 { margin:0; }
 .project-copy-dialog > header button { padding:8px; flex:0 0 auto; border:0; background:transparent; }
