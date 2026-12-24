@@ -38,7 +38,6 @@ export default function ProjectCreateMenu({
   onImportFiles,
   className = '',
   label = 'Create project',
-  showLabel = false,
 }) {
   // The New project dialog is a document-wide modal, like the drawer's install sheet.
   const windowHost = useOverlayHost('window').host
@@ -381,10 +380,9 @@ export default function ProjectCreateMenu({
 
   return (
     <div className={`project-create-menu ${className}`.trim()}>
-      <button
+      <Button
         ref={triggerRef}
-        type="button"
-        className={`project-create-menu__trigger${showLabel ? ' project-create-menu__trigger--label' : ''}`}
+        size="lg"
         data-project-create-trigger=""
         aria-label={label}
         title={label}
@@ -392,8 +390,8 @@ export default function ProjectCreateMenu({
         aria-expanded={open}
         onClick={openDialog}
       >
-        <Plus width={20} height={20} aria-hidden="true" />{showLabel && <span>New project</span>}
-      </button>
+        <Plus width={20} height={20} aria-hidden="true" /><span>New project</span>
+      </Button>
       {open && createPortal(
         <div className="project-new__overlay" onPointerDown={event => { if (event.target === event.currentTarget) closeDialog() }}>
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>

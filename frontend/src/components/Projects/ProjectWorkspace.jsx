@@ -747,7 +747,7 @@ export default function ProjectWorkspace({
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
               <div className="project-workspace__results">
-                <h2>Artifacts</h2>
+                <h2 className="settings-subhead__title">Artifacts</h2>
                 <ProjectArtifacts
                   projectId={project.id}
                   linkedApp={linkedApp}
