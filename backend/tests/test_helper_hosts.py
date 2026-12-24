@@ -1,6 +1,7 @@
 """Shared helper hosts: identity isolation, host lifecycle, and Claude dispatch."""
 
 import asyncio
+import dataclasses
 import os
 import stat
 
@@ -1050,25 +1051,72 @@ def test_connector_capabilities_do_not_change_the_host_key(monkeypatch):
   assert first == second
 
 
-def test_a_new_compaction_limit_gives_claude_helpers_a_new_host(monkeypatch):
-  import types
-  from app import chat as chat_mod
+def test_a_new_compaction_limit_replaces_an_idle_claude_host_and_keeps_its_session(
+  tmp_path, monkeypatch,
+):
+  monkeypatch.setattr(helper_hosts, "HOST_IDLE_SECONDS", 60)
+  manager = helper_hosts.HostManager()
+  resumed = []
 
-  query = types.SimpleNamespace(first=lambda: ("parent-1",))
-  query.filter = lambda *_a: query
-  db = types.SimpleNamespace(query=lambda *_a: query)
-  policy = types.SimpleNamespace(delegation_id="d", cwd="/data", model="m")
+  class _Host(claude_host.ClaudeHelperHost):
+    async def start(self):
+      resumed.append(self._saved_session())
 
-  def keys(limit):
-    monkeypatch.setattr(chat_mod, "claude_compact_window", lambda _data_dir: limit)
-    return [
-      chat_mod._helper_host_key(db, policy, provider_id=pid, connector_plan=None)
-      for pid in ("claude", "codex")
-    ]
+    async def close(self):
+      self._closed = True
 
-  (claude_before, codex_before), (claude_after, codex_after) = keys(None), keys(1_000_000)
-  assert claude_before != claude_after
-  assert codex_before == codex_after
+    @property
+    def alive(self):
+      return not self._closed
+
+  def lease(limit):
+    key = dataclasses.replace(_key(), launch_config=limit)
+    return manager.lease(key, lambda: _Host(
+      key, options_factory=None, session_file=tmp_path / "host.json",
+    ))
+
+  async def scenario():
+    async with lease(None) as busy:
+      busy._save_session("host-session")
+      async with lease("700000") as joined:
+        assert joined is busy  # Running helpers are never cut off.
+    async with lease("700000") as replaced:
+      pass
+    async with lease("700000") as same:
+      pass
+    await manager.close_all()
+    return busy, replaced, same
+
+  busy, replaced, same = asyncio.run(scenario())
+  assert replaced is not busy and not busy.alive and same is replaced
+  assert resumed == [None, "host-session"]
+
+
+def test_a_hosted_claude_helpers_limit_is_not_part_of_its_hosts_identity(
+  tmp_path, monkeypatch,
+):
+  import contextlib
+
+  leased = []
+
+  class _Manager:
+    @contextlib.asynccontextmanager
+    async def lease(self, key, _factory):
+      leased.append(key)
+      raise claude_host.HelperHostStartError("stop here")
+      yield
+
+  monkeypatch.setattr(helper_hosts, "MANAGER", _Manager())
+  for env in ({}, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "700000"}):
+    asyncio.run(claude_host.run_claude_host_turn(
+      user_message="go", session_id=None,
+      base_env={**env, "TMPDIR": str(tmp_path)}, chat_id="child",
+      skill_text="", bc=None, agent_settings=None, skills_enabled=False,
+      run_policy=None, connector_plan=None, helper_host_key=_key(),
+      data_dir=str(tmp_path),
+    ))
+  assert [key.launch_config for key in leased] == [None, "700000"]
+  assert leased[0] == leased[1] and leased[0].digest == leased[1].digest
 
 
 @pytest.mark.parametrize("supports_effort", [True, False])

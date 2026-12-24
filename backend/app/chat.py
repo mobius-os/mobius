@@ -156,7 +156,6 @@ from app.providers import (
   AppModelProvider,
   BaseProvider,
   authenticated_provider_ids,
-  claude_compact_window,
   effective_agent_settings,
   get_skill_path,
   provider_runtime_kind,
@@ -6427,9 +6426,6 @@ def _helper_host_key(db, run_policy, *, provider_id: str, connector_plan):
   claude = provider_runtime_kind(provider) == "claude_sdk"
   model = run_policy.model if claude else None
   setup = [connectors, model]
-  if provider_id == "claude":
-    # A host keeps the compaction limit it started with.
-    setup.append(claude_compact_window(get_settings().data_dir))
   if isinstance(provider, AppModelProvider):
     # A host holds the app's relay token, which a new acceptance replaces.
     setup.append(provider.consent_scope)
