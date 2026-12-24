@@ -40,7 +40,7 @@ test('built viewer exposes project navigation and respects read-only rebuild per
   }])
   const render = readOnly => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ArtifactWorkspace, { projectId: 'p', artifactId: 'paper', readOnly, onOpenProject() {} })))
-  assert.match(render(false), /Back to project/)
+  assert.match(render(false), /class="back-link" aria-label="Back to Project"/)
   assert.match(render(false), /aria-label="Rebuild"/)
   assert.doesNotMatch(render(true), /Rebuild/)
 })

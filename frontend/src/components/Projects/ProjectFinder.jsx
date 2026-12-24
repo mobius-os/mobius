@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import DOMPurify from 'dompurify'
 import { Marked } from 'marked'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
@@ -30,6 +29,7 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
+import { BackLink } from './BackLink.jsx'
 import CodeEditor from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -1764,7 +1764,7 @@ export default function ProjectFinder({
             <>
               <ProjectToolbar>
                 {!inProject && <>
-                  <ToolbarButton label="Back to files" Icon={ArrowLeft} action className="project-finder__pane-back" onClick={closeFileView} />
+                  <BackLink to="Files" className="project-finder__pane-back" onClick={closeFileView} />
                   <strong className="project-toolbar__title" title={selected}>{selectedName}</strong>
                 </>}
                 {(viewCount > 1 || fileView === 'changes') && <div className="project-toolbar__group" role="group" aria-label="File view">

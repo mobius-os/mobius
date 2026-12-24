@@ -407,8 +407,6 @@
   border-bottom: 1px solid var(--border-light);
 }
 .project-workspace__bar .project-nav__icon { width: 44px; height: 44px; color: var(--text); }
-/* A link guest has nowhere further back than the project's list. */
-.project-workspace__bar .project-nav__name:first-child { padding-left: 12px; }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
 .project-workspace__rename input {
   width: 100%;
@@ -926,7 +924,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 /* Where the tree and the open file take turns, the file's bar starts with the
    way back to the tree. */
 @container project-finder (min-width: 680px) {
-  .project-finder .project-finder__pane-back { display: none; }
+  .project-finder .back-link.project-finder__pane-back { display: none; }
 }
 .project-finder__surface { flex: 1; min-height: 0; display: flex; }
 .project-finder__surface textarea {

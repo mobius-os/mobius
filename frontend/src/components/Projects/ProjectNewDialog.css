@@ -22,7 +22,10 @@
 @keyframes project-new-in { from { transform: translateY(8px) scale(.985); opacity: 0; } }
 .project-new:focus { outline: none; }
 .project-new__head { display: flex; align-items: center; gap: 12px; padding: 18px 20px 6px; }
-.project-new__head h2 { flex: 1; margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+/* On a later screen the link back stands above the title. */
+.project-new__heading { flex: 1; min-width: 0; }
+.project-new__head:has(.back-link) { align-items: flex-start; padding-top: 12px; }
+.project-new__head h2 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
 .project-new__close {
   width: 34px; height: 34px; display: grid; place-items: center; padding: 0;
   border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;

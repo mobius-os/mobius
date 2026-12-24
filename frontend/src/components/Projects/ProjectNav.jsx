@@ -5,10 +5,9 @@
    steps in one level at a time (`sub`: Files, then Changes). Its header is one row the
    height of the Möbius bar (Back, the project's name and its search), so
    New chat sits where it does in the Möbius sidebar. Header and bottom row stay
-   on every level; a level in starts with one row naming it, which steps back
-   (on a phone the bar's Back does). */
+   on every level; one level in, the header names it and its Back steps out (on
+   a phone the bar's does, and the level carries its own title). */
 import { useContext, useRef } from 'react'
-import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
 import './ProjectNav.css'
@@ -35,8 +34,8 @@ function NavRow({ item }) {
 
 export default function ProjectNav({
   project,
-  // The row at the top: Back, the project's name and its search. A phone's stands in
-  // the bar above the drawer instead.
+  // The top: Back, the project's name and its search. A phone's stands in the
+  // bar above the drawer instead.
   header = null,
   // The bottom row, where the Möbius sidebar keeps Settings.
   footer = null,
@@ -50,8 +49,8 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
-  // One level in: { title, onBack, aside, items, content }; `inside` shows it.
-  // `items` are rows above the content, and `aside` ends the title's row.
+  // One level in: { title, aside, items, content }; `inside` shows it. `items`
+  // are rows above the content, and `aside` ends the title's row on a phone.
   sub = null,
   inside = false,
   // A phone's drawer: { open }.
@@ -89,16 +88,8 @@ export default function ProjectNav({
           </div>
         </div>
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
-          <div className="project-nav__subtitle">
-            <h2>
-              {overlay ? sub?.title : (
-                <button type="button" className="project-nav__back" title="Back" aria-label={`${sub?.title || ''}, back`} onClick={sub?.onBack}>
-                  <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.title || ''}</span>
-                </button>
-              )}
-            </h2>
-            {sub?.aside}
-          </div>
+          {/* On desktop the header above names this level and steps back. */}
+          {overlay && <div className="project-nav__subtitle"><h2>{sub?.title}</h2>{sub?.aside}</div>}
           {sub?.items?.map(item => <NavRow key={item.id} item={item} />)}
           <div className="project-nav__sub">{sub?.content}</div>
         </div>

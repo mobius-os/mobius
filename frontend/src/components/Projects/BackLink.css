@@ -1,0 +1,56 @@
+/* BackLink — the link back, and a header's link above its title (BackLink.jsx).
+   Doubled classes outrank the button resets of the screens it sits in. */
+.back-link.back-link {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 28px;
+  /* The chevron itself, not its box, lines up with what is below. */
+  margin: 0 0 0 -6px;
+  padding: 0 8px 0 0;
+  border: 0;
+  border-radius: 8px;
+  color: var(--muted);
+  background: none;
+  font: 400 14px/20px var(--font);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.back-link > svg { flex: none; }
+.back-link > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.back-link.back-link:active { color: var(--text); }
+.back-link.back-link:disabled { opacity: .5; cursor: default; }
+@media (hover: hover) and (pointer: fine) { .back-link.back-link:hover:not(:disabled) { color: var(--text); } }
+@media (pointer: coarse) { .back-link.back-link { min-height: 44px; } }
+
+.back-title {
+  --back-title-inset: 24px;
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  margin-right: auto;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+}
+.back-title > * { max-width: 100%; }
+.back-title > :not(.back-link, form) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.back-title:has(> .back-link) { padding-left: var(--back-title-inset); }
+/* The chevron stands beside both lines, and all of it goes back. */
+.back-title > .back-link.back-link { position: static; min-height: 0; margin: 0; padding: 0; border-radius: 0; font: 400 12px/16px var(--font); }
+.back-title > .back-link.back-link:only-child { font: 400 15px/20px var(--font); }
+.back-title > .back-link > svg { position: absolute; left: 0; top: 50%; transform: translateY(-50%); }
+/* Without its name the link is the whole box, so it takes no line of its own. */
+.back-title > .back-link.back-link:not(:has(> span)) { position: absolute; inset: 0; }
+/* Beside a title that is a control too (its name, or the box it is renamed in),
+   only the chevron's part of it. */
+.back-title:has(> button:not(.back-link), > form) > .back-link.back-link:not(:has(> span)) { right: auto; width: var(--back-title-inset); }
+.back-title > .back-link::before { content: ''; position: absolute; inset: 0; }
+.back-title > .back-link:focus-visible { outline: 0; }
+.back-title > .back-link:focus-visible::before { border-radius: 8px; outline: 2px solid var(--accent); outline-offset: -2px; }
+/* A title that is a control of its own (the project's name renames it). */
+.back-title > button:not(.back-link) { position: relative; }
+.back-title:has(> form) { flex: 1; }

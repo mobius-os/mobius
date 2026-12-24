@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
@@ -11,6 +10,7 @@ import {
   setEphemeralAuthSession,
 } from '../../api/client.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
+import { BackLink } from './BackLink.jsx'
 import SharedAppFrame from './SharedAppFrame.jsx'
 import './SharedApp.css'
 
@@ -239,7 +239,7 @@ export default function SharedApp() {
   const isOwner = instance.role === 'owner'
   return <main className="shared-app" data-mobius-visual-state="settled">
     <header className="shared-app__header">
-      {isOwner && instance.project_id && <button type="button" className="shared-app__icon-button" aria-label="Back to project" onClick={() => window.location.assign(`${BASE}/shell/?project=${encodeURIComponent(instance.project_id)}`)}><ArrowLeft size={19} /></button>}
+      {isOwner && instance.project_id && <BackLink to="Project" onClick={() => window.location.assign(`${BASE}/shell/?project=${encodeURIComponent(instance.project_id)}`)} />}
       <div className="shared-app__identity"><span>Live shared app</span><h1>{instance.name}</h1></div>
       <span className="shared-app__people"><Users size={15} />{people.length || 1}</span>
       {isOwner && <button type="button" className="shared-app__publish" disabled={publishing} onClick={publishLatest}><RefreshCw size={15} />{publishing ? 'Publishing…' : 'Publish latest'}</button>}

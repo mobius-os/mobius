@@ -26,13 +26,13 @@ test('each screen takes focus, and Back returns to the choice that opened it', {
   assert.equal(await focused(), 'Name')
   await page.getByRole('button', { name: 'Start from GitHub or files…' }).press('Enter')
   assert.equal(await focused(), 'From GitHub')
-  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'Back']]) {
+  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'Back to Start from something you have']]) {
     await page.getByRole('button', { name: choice }).press('Enter')
     assert.equal(await focused(), first)
-    await page.getByRole('button', { name: 'Back', exact: true }).press('Enter')
+    await page.getByRole('button', { name: 'Back to Start from something you have' }).press('Enter')
     assert.equal(await focused(), choice)
   }
-  await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Back to New project' }).press('Enter')
   assert.equal(await focused(), 'Start from GitHub or files…')
   await page.keyboard.press('Escape')
   assert.equal(await focused(), 'Create project')
@@ -42,7 +42,7 @@ test('Back brings what it focuses into view', { skip }, async () => {
   const { page, focused } = await open({ height: 440 })
   await page.getByRole('switch', { name: /Invite collaborators/ }).click()
   await page.getByRole('button', { name: 'Start from GitHub or files…' }).click()
-  await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Back to New project' }).press('Enter')
   assert.equal(await focused(), 'Start from GitHub or files…')
   assert.ok(await page.evaluate(() => {
     const box = document.activeElement.getBoundingClientRect(), body = document.querySelector('.project-new__body').getBoundingClientRect()
@@ -56,7 +56,7 @@ test('an import under way keeps its own screen until it is answered', { skip }, 
   await page.getByRole('button', { name: 'From GitHub' }).click()
   await page.getByLabel('Repository').fill('garden/beds')
   await page.getByRole('button', { name: 'Import repository' }).click()
-  const back = page.getByRole('button', { name: 'Back', exact: true })
+  const back = page.getByRole('button', { name: 'Back to Start from something you have' })
   assert.ok(await back.isDisabled())
   await page.evaluate(() => window.refuseImport())
   await page.getByText('GitHub refused.').waitFor()
