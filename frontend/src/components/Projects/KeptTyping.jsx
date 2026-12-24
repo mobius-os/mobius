@@ -11,6 +11,7 @@ const SETTLE_MS = 3000
    just as the page went) is forgotten without asking. `onKeep(copy)` saves
    one as a new file; without it (a viewer) that is not offered. */
 export default function KeptTyping({ source, busy, onKeep }) {
+  const scope = source.typingScope ?? source.id
   const [left, setLeft] = useState([])
   const [copied, setCopied] = useState(null)
   const [error, setError] = useState('')
@@ -19,7 +20,7 @@ export default function KeptTyping({ source, busy, onKeep }) {
     let timer = null
     const look = async () => {
       clearTimeout(timer)
-      const found = leftTyping(source.id)
+      const found = leftTyping(scope)
       const settled = found.filter(copy => Date.now() - copy.at >= SETTLE_MS)
       if (settled.length < found.length) timer = setTimeout(look, SETTLE_MS)
       const kept = await Promise.all(settled.map(async copy => {
@@ -31,12 +32,12 @@ export default function KeptTyping({ source, busy, onKeep }) {
         return null
       }))
       // Only what is still there now that the files are read.
-      if (active) setLeft(leftTyping(source.id).filter(copy => kept.includes(copy.key)))
+      if (active) setLeft(leftTyping(scope).filter(copy => kept.includes(copy.key)))
     }
     const stop = onLeftTyping(look)
     void look()
     return () => { active = false; clearTimeout(timer); stop() }
-  }, [source])
+  }, [source, scope])
   const attempt = async work => {
     setError('')
     try { await work() } catch (cause) { setError(cause?.message || 'That did not work. The text is still here.') }

@@ -4,11 +4,13 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
+import { writeClipboardText } from '../../runtime/clipboard.js'
 import { cancelConfirmDialog, confirmDialog } from '../../lib/confirmDialog.js'
 import {
   adoptRenewedToken, enterGuestSession, forgetGuestSession, guestSession, inviteDigest, openGuestSession,
-  projectForInvite, RENEW_CHECK_MS, renewalDue,
+  passMember, projectForInvite, RENEW_CHECK_MS, renewalDue,
 } from '../../lib/projectGuestSession.js'
+import { forgetLeftTyping, guestTyping } from '../../lib/typingCopies.js'
 import { forgetDrafts } from '../../lib/projectDraftStore.js'
 import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
@@ -24,6 +26,10 @@ function routeProjectId() {
   } catch {
     return ''
   }
+}
+
+function secretInAddress() {
+  return window.location.hash.replace(/^#/, '')
 }
 
 // A member's own Möbius opens their accepted project as
@@ -78,9 +84,10 @@ async function leaveOutcome(pass) {
 
 // The pass a tab works with: it renews, forgets or leaves only that one.
 // `renewedAt` is when it was issued or last renewed (0: not known), and
-// `triedAt` when renewing it was last attempted.
+// `triedAt` when renewing it was last attempted. `memberId` stays known once
+// the pass is gone: it says whose unsaved typing is left.
 function holdPass(pass, projectId, token, renewedAt = 0) {
-  pass.current = { projectId, token, renewedAt, triedAt: 0 }
+  pass.current = { projectId, token, renewedAt, triedAt: 0, memberId: passMember(token) }
   setEphemeralAuthSession(token, null)
 }
 
@@ -109,22 +116,38 @@ function releaseSplash() {
   window.setTimeout(() => splash.remove(), 400)
 }
 
+// What a link opens, asked before anything is: `{ name }`, the member it is
+// a new link for ('' for someone new), or `{ problem }` when it opens nothing:
+// it was used or ran out (410), or its project was deleted (404). No answer in
+// time leaves the ordinary form, which asks again on joining.
+async function inviteOpens(secret) {
+  if (!secret) return { name: '' }
+  try {
+    const response = await api.projects.checkInvite(secret)
+    if (response.status === 404) return { problem: 'The project it was for has been deleted.' }
+    if (response.status === 410) return { problem: (await response.json())?.detail || 'Ask the project owner for a new one.' }
+    return { name: response.ok ? (await response.json())?.member_name || '' : '' }
+  } catch {
+    return { name: '' }
+  }
+}
+
 // The text a guest had not saved when their session ended, to copy before it
 // is gone. Read-only: nothing here reads or writes the project.
 export function UnsavedTextToCopy({ drafts, onDone }) {
   const [copied, setCopied] = useState('')
   async function copy(entry) {
-    try { await navigator.clipboard.writeText(entry.text); setCopied(entry.path) } catch { setCopied('') }
+    try { await writeClipboardText(entry.text); setCopied(entry.key) } catch { setCopied('') }
   }
   return (
     <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
       <h2 id="project-share-unsaved-title">Your unsaved text</h2>
-      <p>This wasn’t saved before your access ended. Copy anything you want to keep: it’s gone once you leave this page.</p>
-      {drafts.map(entry => (
-        <div key={entry.path} className="project-share__unsaved-item">
-          <label htmlFor={`unsaved-${entry.path}`}>{entry.label} <code>{entry.path}</code></label>
-          <textarea id={`unsaved-${entry.path}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
-          <button type="button" onClick={() => void copy(entry)}>{copied === entry.path ? 'Copied' : 'Copy'}</button>
+      <p>This wasn’t saved before your access ended. Copy anything you want to keep before you leave this page.</p>
+      {drafts.map(entry => ({ ...entry, key: entry.key || entry.path })).map(entry => (
+        <div key={entry.key} className="project-share__unsaved-item">
+          <label htmlFor={`unsaved-${entry.key}`}>{entry.label} <code>{entry.path}</code></label>
+          <textarea id={`unsaved-${entry.key}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
+          <button type="button" onClick={() => void copy(entry)}>{copied === entry.key ? 'Copied' : 'Copy'}</button>
         </div>
       ))}
       <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
@@ -135,14 +158,18 @@ export function UnsavedTextToCopy({ drafts, onDone }) {
 export default function ProjectShare() {
   // Read once: the page rewrites its own address as it opens a project.
   const [initialProjectId] = useState(routeProjectId)
+  // The invitation this page is about, from the address.
+  const [secret, setSecret] = useState(() => (initialProjectId ? '' : secretInAddress()))
   const [phase, setPhase] = useState('boot')
   const [projectId, setProjectId] = useState(initialProjectId)
   const [projectSeed, setProjectSeed] = useState(null)
   const [displayName, setDisplayName] = useState('')
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
-  // Unsaved Knowledge text the guest had typed when their session ended:
-  // the end screen shows it to copy, with no project data or access.
+  // Who the link is for, when it is a member's own new link.
+  const [returningAs, setReturningAs] = useState('')
+  // Text the guest had typed and not saved when their session ended: the end
+  // screen shows it to copy, with no project data or access.
   const [leftBehind, setLeftBehind] = useState([])
   // The pass this tab works with (`holdPass`).
   const pass = useRef({ projectId: '', token: '', renewedAt: 0, triedAt: 0 })
@@ -158,16 +185,23 @@ export default function ProjectShare() {
       } else {
         // The invitation works once: opened again in the browser that
         // used it, it returns to its project.
-        const secret = window.location.hash.replace(/^#/, '')
         id = secret ? projectForInvite(await inviteDigest(secret)) : ''
         if (cancelled) return
-        if (!id) { setPhase('invite'); return }
+        if (!id) {
+          const { name = '', problem = '' } = await inviteOpens(secret)
+          if (cancelled) return
+          setReturningAs(name); setError(problem)
+          setPhase(problem ? 'unusable' : 'invite')
+          return
+        }
         window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(id)}`)
         setProjectId(id)
         chosen = guestSession(id)?.token || ''
       }
       const token = openGuestSession(id, chosen)
-      if (!token) { setPhase('expired'); return }
+      // No pass is left here (a browser that cleared it, or an end screen
+      // opened again): what was typed and never saved may still be.
+      if (!token) { pass.current.projectId = id; endWorkspace('expired'); return }
       holdPass(pass, id, token)
       if (await renewHeldPass(pass) || cancelled) return
       setPhase('workspace')
@@ -175,7 +209,23 @@ export default function ProjectShare() {
     void open()
     releaseSplash()
     return () => { cancelled = true }
-  }, [initialProjectId])
+  }, [initialProjectId, secret])
+
+  // Another link opened in this tab changes only the end of the address, so
+  // the browser doesn't load the page again: the page starts over with that
+  // one, unless it is just joining with the one it has.
+  useEffect(() => {
+    if ((phase !== 'invite' && phase !== 'unusable') || joining) return undefined
+    function follow() {
+      const opened = secretInAddress()
+      if (opened === secret) return
+      setPhase('boot')
+      setSecret(opened)
+    }
+    follow() // opened while the page was busy
+    window.addEventListener('hashchange', follow)
+    return () => window.removeEventListener('hashchange', follow)
+  }, [phase, joining, secret])
 
   useEffect(() => {
     if (phase !== 'workspace') return undefined
@@ -207,17 +257,28 @@ export default function ProjectShare() {
   }, [])
 
   // The project's screen is over, by leaving or by its session ending: what the
-  // guest had not saved goes to the end screen to copy, and nothing stays kept
-  // for a project they can't reach. Every request that meets an ended session
-  // reports it, so a later call finds no text and keeps what is there.
+  // guest had not saved goes to the end screen to copy. Typing in files is
+  // kept in this browser until they are done with it, so a phone discarding
+  // the page doesn't lose it, and a new link offers it again in the project.
+  // Every request that meets an ended session reports it, so a later call
+  // keeps what is there.
   function endWorkspace(next) {
-    const unsaved = unsavedKnowledgeSnapshot()
+    const { projectId: ended, memberId } = pass.current
+    const unsaved = [
+      ...unsavedKnowledgeSnapshot(),
+      ...guestTyping(ended, memberId).map(copy => ({ ...copy, label: 'File', typed: true })),
+    ]
     setLeftBehind(current => (current.length ? current : unsaved))
     forgetDrafts(pass.current.projectId)
     setPhase(next)
   }
 
-  // The unsaved text lives only in this tab now: closing or reloading it asks.
+  function doneWithText() {
+    leftBehind.filter(entry => entry.typed).forEach(forgetLeftTyping)
+    setLeftBehind([])
+  }
+
+  // The unsaved text may live only in this tab now: closing or reloading it asks.
   const holdingText = leftBehind.length > 0
   useEffect(() => {
     if (!holdingText) return undefined
@@ -229,12 +290,11 @@ export default function ProjectShare() {
   async function join(event) {
     event.preventDefault()
     const name = displayName.trim()
-    const secret = window.location.hash.replace(/^#/, '')
-    if (!name || !secret || joining) return
+    if ((!name && !returningAs) || !secret || joining) return
     setJoining(true); setError('')
     try {
       const payload = await jsonOrThrow(await api.projects.redeemInvite({
-        invite: secret, display_name: name,
+        invite: secret, ...(returningAs ? {} : { display_name: name }),
       }), 'Invitation failed:')
       enterGuestSession(payload.project.id, { token: payload.access_token, invite: await inviteDigest(secret) })
       holdPass(pass, payload.project.id, payload.access_token, Date.now())
@@ -288,15 +348,28 @@ export default function ProjectShare() {
     <main className="project-share project-share--center">
       <section className="project-share__join" aria-labelledby="project-share-join-title">
         <span className="project-share__mark"><Users size={22} /></span>
-        <p>Private project invitation</p>
-        <h1 id="project-share-join-title">Work together, right here</h1>
-        <span>Your access is limited to the project in this invitation. The owner can remove your access at any time.</span>
-        <form onSubmit={join}>
+        <p>{returningAs ? 'Your new project link' : 'Private project invitation'}</p>
+        <h1 id="project-share-join-title">{returningAs ? `Welcome back, ${returningAs}` : 'Work together, right here'}</h1>
+        <span>{returningAs
+          ? `This link opens the project as ${returningAs}, with your chats and your place in it as you left them.`
+          : 'Your access is limited to the project in this invitation. The owner can remove your access at any time.'}</span>
+        {returningAs ? <form onSubmit={join}>
+          <button type="submit" disabled={joining}>{joining ? 'Opening…' : 'Open project'}</button>
+        </form> : <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
           <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />
-          <button type="submit" disabled={joining || !displayName.trim() || !window.location.hash}>{joining ? 'Joining…' : 'Join project'}</button>
-        </form>
+          <button type="submit" disabled={joining || !displayName.trim() || !secret}>{joining ? 'Joining…' : 'Join project'}</button>
+        </form>}
         {error && <div className="project-share__error" role="alert">{error}</div>}
+      </section>
+    </main>
+  )
+  if (phase === 'unusable') return (
+    <main className="project-share project-share--center">
+      <section className="project-share__join" role="alert">
+        <span className="project-share__mark"><Users size={22} /></span>
+        <p>Project access</p><h1>This link doesn’t work any more</h1>
+        <span>{error}</span>
       </section>
     </main>
   )
@@ -305,9 +378,11 @@ export default function ProjectShare() {
       <section className="project-share__join" role="alert">
         <span className="project-share__mark"><Users size={22} /></span>
         <p>Project access</p><h1>{phase === 'left' ? 'You left this project' : 'This session has ended'}</h1>
-        <span>Ask the project owner for a new invitation if you still need access.</span>
+        <span>{phase === 'left'
+          ? 'Ask the project owner for a new invitation if you want to come back.'
+          : 'Ask the project owner for a new link if you still need access. If you’re still listed in the project’s Settings › People, the link they make beside your name brings back your chats too.'}</span>
       </section>
-      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => setLeftBehind([])} />}
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={doneWithText} />}
     </main>
   )
 
