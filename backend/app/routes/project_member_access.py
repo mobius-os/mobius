@@ -88,5 +88,5 @@ def leave_project(
   project = db.get(models.Project, project_id)
   owner = db.query(models.Owner).first()
   if project is not None and owner is not None:
-    notify_member_change(db, owner, project, member, joined=False)
+    notify_member_change(db, owner, project, member, change="left")
   return Response(status_code=204)

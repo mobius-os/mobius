@@ -1481,6 +1481,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // What a link opens, without spending it: { member_name } when it is a
+    // new link for someone already in the project.
+    checkInvite: (invite) => apiFetch('/projects/invites/check', {
+      method: 'POST', body: JSON.stringify({ invite }),
+    }),
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
@@ -1524,6 +1529,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/invites`, {
         method: 'POST', body: JSON.stringify(payload),
       },
+    ),
+    // A new one-use link for someone who joined by link (routes/projects create_member_link).
+    createMemberLink: (projectId, memberId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/link`,
+      { method: 'POST' },
     ),
     revokeInvite: (projectId, inviteId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,

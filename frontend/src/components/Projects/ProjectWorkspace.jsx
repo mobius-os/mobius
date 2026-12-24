@@ -202,8 +202,8 @@ export default function ProjectWorkspace({
   const artifactsQuery = useQuery(projectArtifactsQuery(project.id))
   const artifacts = artifactsQuery.data || []
   const fileSource = useMemo(
-    () => (member ? memberFileSource(project.id, membership.role) : undefined),
-    [member, project.id, membership?.role],
+    () => (member ? memberFileSource(project.id, membership.role, membership.memberId) : undefined),
+    [member, project.id, membership?.role, membership?.memberId],
   )
   // What the finder reads: the member's source, or the project's own files.
   const searchSource = useMemo(() => fileSource || {
