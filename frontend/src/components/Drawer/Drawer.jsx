@@ -37,7 +37,6 @@ import {
 } from './pinnedReorder.js'
 import {
   drawerCloseWatchdogMs,
-  drawerWidthFromPointerDelta,
   isHorizontalDrawerSwipe,
   restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
@@ -71,10 +70,7 @@ import {
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
 import {
-  clampDesktopSidebarWidth,
   DESKTOP_SIDEBAR_DEFAULT_WIDTH,
-  DESKTOP_SIDEBAR_MAX_WIDTH,
-  DESKTOP_SIDEBAR_MIN_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
@@ -1534,7 +1530,6 @@ const DrawerRow = memo(function DrawerRow({
           : item.handoff?.reason === 'delegation_barrier'
             ? 'Delegation no longer owns automatic recovery'
             : 'Manual recovery needed'
-  const slug = item.slug
   const wrapRef = useRef(null)
   const itemButtonRef = useRef(null)
   const suppressRowClickRef = useRef(false)

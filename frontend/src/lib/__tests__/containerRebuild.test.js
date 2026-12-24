@@ -4,7 +4,6 @@ import test from 'node:test'
 import {
   rebuildAwaitingHostHelper,
   rebuildIsActive,
-  rebuildPollShouldContinue,
   rebuildProgressMessage,
   rebuildRequestOutcome,
   rebuildStartedAgo,
@@ -46,13 +45,7 @@ test('reviewed no-change is completion while standalone no-change stays informat
   )
 })
 
-test('container rebuild polling survives transient status failures', () => {
-  assert.equal(rebuildPollShouldContinue(null), true)
-  assert.equal(rebuildPollShouldContinue({ state: 'replacing' }), true)
-  assert.equal(rebuildPollShouldContinue({ state: 'succeeded' }), false)
-  assert.equal(rebuildPollShouldContinue({ state: 'failed' }), false)
-  // Unresolved host ownership is not a running phase: do not spin forever.
-  assert.equal(rebuildPollShouldContinue({ state: 'needs_recovery' }), false)
+test('a rebuild that needs recovery is a final failure', () => {
   assert.equal(rebuildRequestOutcome({ state: 'needs_recovery' }).terminalFailure, true)
 })
 

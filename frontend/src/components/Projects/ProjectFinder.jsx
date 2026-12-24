@@ -17,7 +17,7 @@ import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
-import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
+import ProjectFileTree, { CODE_EXTS, ProjectNameRow, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import {
@@ -47,7 +47,6 @@ import {
   canInitializeProjectGit,
   gitChangeCount,
   gitIdentityLabel,
-  gitStatusPresentation,
   onlyUntrackedSharedFiles,
 } from '../../lib/projectGit.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
