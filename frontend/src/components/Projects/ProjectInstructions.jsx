@@ -15,7 +15,7 @@ import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
-import { lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
+import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
 import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { saveTypedText } from '../../lib/projectTextSave.js'
 import { mergeText } from '../../lib/textMerge.js'
@@ -85,6 +85,17 @@ export function draftIsDirty(draft) {
   return draft != null
 }
 
+// Lines both sides add at one place are both kept: these files are prose.
+const combine = (base, mine, theirs) => mergeText(base, mine, theirs, { keepBothAdditions: true }).text
+
+// `draft` with what was typed after `text` (typed on `base`) put on top of
+// the file as it is now.
+function draftOnTop(draft, { text, base }, { content, revision }) {
+  const typed = combine(fromTextarea(text, base), fromTextarea(draft.text, base), content)
+  const { unconfirmed: _unconfirmed, began: _began, ...rest } = draft
+  return { ...rest, text: toTextarea(typed), base: content, revision }
+}
+
 // After `sent` was saved (acknowledged by the server) and the file holds
 // `saved` as `revision`: nothing is left when the text is still what was
 // sent. Typing that came meanwhile stays unsaved, now on top of the saved
@@ -92,30 +103,47 @@ export function draftIsDirty(draft) {
 export function draftAfterSave(draft, saveId, sent, { saved, revision }) {
   if (draft?.pending !== saveId) return draft
   if (draft.text === sent.text) return null
-  const style = lineBreakOf(sent.base)
-  const merged = mergeText(toFileText(sent.text, style), toFileText(draft.text, style), saved, { keepBothAdditions: true })
-  return { ...draftSaving(draft, null), text: toEditorText(merged.text, style), base: saved, revision, error: null }
+  return { ...draftOnTop(draftSaving(draft, null), sent, { content: saved, revision }), error: null }
 }
 
 // After a save was refused, or its answer never came, with `message`: the
 // draft stays, no longer sending, and carries the reason, so a skill closed
 // meanwhile still shows why when it is opened again. Nothing was confirmed,
-// so the text is kept whatever it says.
-export function draftAfterRefusal(draft, saveId, message) {
-  return draft?.pending === saveId ? { ...draftSaving(draft, null), error: message } : draft
+// so the text is kept whatever it says. `unconfirmed` is what was sent, if
+// anything: it may be in the file all the same (draftOnFile).
+export function draftAfterRefusal(draft, saveId, message, unconfirmed = null) {
+  if (draft?.pending !== saveId) return draft
+  return { ...draftSaving(draft, null), error: message, ...(unconfirmed && { unconfirmed }) }
 }
 
 export const UNCONFIRMED_MESSAGE = 'The connection dropped, so this may not be saved. Your text is still here: press Save again.'
+export const KEPT_CHANGING_MESSAGE = 'This file kept changing while saving. Your text is still here: press Save again.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
+// `began` is what it was typed on, should that very file come back.
 export function draftAsNewFile(draft) {
-  return draft == null ? draft : { ...draftSaving(draft, null), revision: null, base: '', error: null }
+  if (draft == null) return draft
+  const { unconfirmed: _unconfirmed, ...rest } = draftSaving(draft, null)
+  return { ...rest, revision: null, base: '', error: null, began: { revision: draft.revision, base: draft.base } }
+}
+
+// A draft whose starting point may be out of date, checked against the file
+// as it is now. Text of a failed save that turns out to be in the file (its
+// answer was lost) is what the typing continues from: counted from the older
+// version, it would be the person's own text added a second time. And a
+// removed file that came back as it was is the file the draft was typed on.
+export function draftOnFile(draft, file) {
+  if (draft == null) return draft
+  const { unconfirmed, began, ...rest } = draft
+  if (began && began.revision === file.revision) return { ...rest, ...began }
+  if (!unconfirmed || file.revision == null) return draft
+  const landed = combine(unconfirmed.base, fromTextarea(unconfirmed.text, unconfirmed.base), file.content) === file.content
+  return landed ? draftOnTop(draft, unconfirmed, file) : draft
 }
 
 // How a file's text reaches the project: as typing in Files does, except that
-// lines two people (or an agent) both add at one place are both kept, because
-// these files are prose.
+// lines added at one place are combined as above.
 const fileSource = projectId => ({
   readFile: path => api.projects.readFile(projectId, path),
   writeFile: (path, text, revision, options) => writeProjectFile(projectId, path, text, revision, options),
@@ -172,14 +200,31 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 
   async function save() {
     if (!dirty || saving || removed) return
-    const sent = draftSaving(draft, null)
+    let sent = draftSaving(draft, null)
+    let sending = false
     const saveId = ++lastSaveId
+    // Settings can close with Discard while a save is sent. If that save is
+    // then refused, the discarded text must not go in again. (An editor that
+    // keeps its own draft cannot discard while saving.)
+    const discarded = () => {
+      if (!onDraft) return false
+      let kept = false
+      onDraft(current => { kept = current?.pending === saveId; return current })
+      return !kept
+    }
     setBusy(true); setStatus('')
     setDraft(current => draftSaving(current, saveId))
     try {
+      if (sent.unconfirmed || sent.began) {
+        const file = await readText(projectId, path)
+        sent = draftOnFile(sent, file)
+        setDraft(current => (current?.pending === saveId ? draftOnFile(current, file) : current))
+      }
+      sending = true
       const result = await saveTypedText(fileSource(projectId), {
-        path, text: toFileText(sent.text, lineBreakOf(sent.base)), base: sent.base, baseRevision: sent.revision,
+        path, text: fromTextarea(sent.text, sent.base), base: sent.base, baseRevision: sent.revision,
         typedFrom: sent.revision && { revision: sent.revision, text: sent.base },
+        overtaken: discarded,
       })
       await fileQuery.refetch()
       const left = draftAfterSave(draftRef.current, saveId, sent, result)
@@ -189,8 +234,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     } catch (error) {
       // No answer at all (the connection dropped): the save may or may not
       // have landed, so the text stays and says so.
-      const message = error.status == null && !error.code ? UNCONFIRMED_MESSAGE : error.message
-      setDraft(current => draftAfterRefusal(current, saveId, message))
+      const lost = error.status == null && !error.code
+      const message = lost ? UNCONFIRMED_MESSAGE : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE : error.message
+      setDraft(current => draftAfterRefusal(current, saveId, message, sending ? { text: sent.text, base: sent.base } : null))
       // The file is gone: the refreshed read offers saving it as a new one.
       if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
     } finally {

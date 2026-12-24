@@ -31,7 +31,7 @@ const hooks = shimHooksFor({
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
-const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE, KEPT_CHANGING_MESSAGE } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -70,7 +70,7 @@ beforeEach(() => {
 const conflict = () => ({ error: Object.assign(new Error('Conflict'), { status: 409, detail: { code: 'file_revision_conflict' } }) })
 
 function accept(content) {
-  const revision = `r${Number(server.file.revision.slice(1)) + 1}`
+  const revision = `r${Number(server.file.revision?.slice(1) ?? 0) + 1}`
   server.file = { content, revision }
   return { ok: true, path: PATH, revision }
 }
@@ -120,6 +120,92 @@ test('lines both sides added at the same place are both kept', async () => {
 test('on the same line the newer save stands, and names the version it was typed on so the other person is told', async () => {
   assert.equal(await saveOver({ base: 'one\ntwo\n', mine: 'one\nmine\n', theirs: 'one\ntheirs\n' }), 'one\nmine\n')
   assert.equal(server.opened, 'r1')
+})
+
+test('in a file that mixes line breaks, only the lines someone typed count as theirs', async () => {
+  const mixed = 'one\r\ntwo\r\nthree\r\nadded by agent\n'
+  assert.equal(
+    await saveOver({ base: mixed, mine: 'one\ntwo\nthree\nadded by agent!\n', theirs: mixed.replace('two', 'TWO') }),
+    'one\r\nTWO\r\nthree\r\nadded by agent!\n',
+  )
+})
+
+// A save of `sent` lands, its answer is lost, and the person goes on to
+// `edited` and saves again.
+async function saveAfterLostAnswer({ base, sent, edited, meanwhile = text => text }) {
+  server.file = { content: base, revision: base ? 'r1' : null }
+  const view = editor()
+  try {
+    view.type(sent)
+    server.write = async content => { accept(content); return { error: new TypeError('Failed to fetch') } }
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(view.status(), UNCONFIRMED_MESSAGE)
+    server.write = null
+    if (meanwhile(server.file.content) !== server.file.content) accept(meanwhile(server.file.content))
+    view.type(edited)
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(view.status(), 'Saved')
+    assert.equal(view.textarea().props.value, server.file.content)
+    return server.file.content
+  } finally { view.view.unmount() }
+}
+
+test('text saved without an answer is not added again once it is edited', async () => {
+  assert.equal(await saveAfterLostAnswer({ base: 'one', sent: 'one\nI like te', edited: 'one\nI like tea' }), 'one\nI like tea')
+  assert.equal(await saveAfterLostAnswer({ base: '', sent: 'My rlues\nTwo', edited: 'My rules\nTwo' }), 'My rules\nTwo')
+  // Also when someone else saved in between.
+  assert.equal(await saveAfterLostAnswer({
+    base: 'one', sent: 'one\nI like te', edited: 'one\nI like tea', meanwhile: text => `${text}\ntheirs`,
+  }), 'one\nI like tea\ntheirs')
+})
+
+test('a save that failed and did not land still combines from where the typing began', async () => {
+  server.file = { content: 'one\ntwo', revision: 'r1' }
+  const view = editor()
+  try {
+    view.type('ONE\ntwo')
+    server.write = async () => unavailable()
+    view.save().props.onClick()
+    await settle(); await settle()
+    server.write = null
+    accept('one\nTWO')
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(server.file.content, 'ONE\nTWO')
+  } finally { view.view.unmount() }
+})
+
+test('a save whose draft was discarded never goes on top of a newer one', async () => {
+  const store = projectDraftStore('discarded-save')
+  const kept = () => store.get()[PATH] ?? null
+  store.update(PATH, { text: 'v1\nDISCARDED', revision: 'r1', base: 'v1' })
+  let refuse
+  server.write = () => new Promise(resolve => { refuse = () => resolve(conflict()) })
+  const first = editor({ draft: kept(), onDraft: update => store.update(PATH, update) })
+  first.save().props.onClick()
+  await settle()
+  // Settings closes with Discard; something new is typed and saved.
+  first.view.unmount()
+  store.clear()
+  server.write = null
+  accept('v1\nNEW')
+  refuse()
+  await settle(); await settle()
+  assert.equal(server.file.content, 'v1\nNEW')
+  assert.equal(kept(), null)
+})
+
+test('a file that keeps changing is not called a dropped connection', async () => {
+  const view = editor()
+  try {
+    view.type('mine')
+    server.write = async () => conflict()
+    view.save().props.onClick()
+    await settle(); await settle()
+    assert.equal(view.status(), KEPT_CHANGING_MESSAGE)
+  } finally { view.view.unmount() }
 })
 
 test('typing during a combined save goes on top of the combined text', async () => {
@@ -531,6 +617,22 @@ test('a draft whose file was removed can only be saved as a new file, never over
     await settle(); await settle()
     assert.deepEqual(server.writes[0], { content: 'my rules', expectedRevision: null })
     assert.equal(server.file.content, 'their rules\nmy rules')
+  } finally { view.unmount() }
+})
+
+test('a removed file that came back as it was is saved over, not added to', async () => {
+  server.file = { content: 'old\nrules', revision: 'r1' }
+  client.setQueryData(fileKey(PATH), { content: '', revision: null })
+  let kept = { text: 'old\nmy rules', revision: 'r1', base: 'old\nrules' }
+  const props = () => ({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: update => { kept = typeof update === 'function' ? update(kept) : update } })
+  const view = renderHook(() => FileEditor(props()))
+  try {
+    const all = () => elementsOf(view.result.current)
+    all().find(element => element.type === 'button' && element.props.children === 'Save as a new file here').props.onClick()
+    view.rerender()
+    all().find(element => element.props.className === 'knowledge__primary').props.onClick()
+    await settle(); await settle()
+    assert.equal(server.file.content, 'old\nmy rules')
   } finally { view.unmount() }
 })
 

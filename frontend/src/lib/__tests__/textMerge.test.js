@@ -38,6 +38,7 @@ test('for prose, lines both sides added at one place are both kept, theirs first
   // Also when the last line had no line break yet, which mine still has not.
   assert.deepEqual(both('a', 'a\nmine', 'a\ntheirs'), { text: 'a\ntheirs\nmine', clashes: [] })
   assert.deepEqual(both('', 'mine', 'theirs'), { text: 'theirs\nmine', clashes: [] })
+  assert.equal(both('a\r\nb', 'a\r\nb\r\nmine', 'a\r\nb\r\ntheirs').text, 'a\r\nb\r\ntheirs\r\nmine')
   // My own addition, already there with theirs after it, is not added again.
   assert.equal(both(base, `${base}mine\n`, `${base}mine\ntheirs\n`).text, `${base}mine\ntheirs\n`)
   assert.equal(both(base, `${base}in\n`, `${base}begin\n`).text, `${base}begin\nin\n`)

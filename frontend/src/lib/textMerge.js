@@ -145,7 +145,8 @@ export function mergeText(base, mine, theirs, { keepBothAdditions = false } = {}
   if (keepBothAdditions && ![base, mine, theirs].every(endsLine)) {
     // A last line without its break would otherwise count as changed by
     // whoever adds a line after it.
-    const [b, m, t] = [base, mine, theirs].map(text => (endsLine(text) ? text : `${text}\n`))
+    const lineBreak = [base, mine, theirs].some(text => text.includes('\r\n')) ? '\r\n' : '\n'
+    const [b, m, t] = [base, mine, theirs].map(text => (endsLine(text) ? text : text + lineBreak))
     const merged = mergeText(b, m, t, { keepBothAdditions })
     return endsLine(mine) ? merged : { ...merged, text: merged.text.replace(/\r?\n$/, '') }
   }

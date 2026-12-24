@@ -110,5 +110,5 @@
 /* On a page, Save stays in view as the text scrolls, and so does what it says:
    right under that line (.settings-back, a 44px link and its border). */
 .knowledge__notes:empty { display: none; }
-.knowledge__editor--page > .knowledge__notes { position: sticky; top: calc(46px - var(--settings-top)); z-index: 4; background: var(--bg); }
+.knowledge__editor--page > .knowledge__notes { position: sticky; top: calc(45px - var(--settings-top)); z-index: 4; background: var(--bg); }
 .knowledge__skill--orphan small:first-of-type { font-style: italic; }

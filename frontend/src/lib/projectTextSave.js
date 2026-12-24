@@ -133,7 +133,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
     from = data.content
     expected = data.revision || null
   }
-  throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
+  const busy = new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
+  busy.code = 'kept_changing'
+  throw busy
 }
 
 /**
