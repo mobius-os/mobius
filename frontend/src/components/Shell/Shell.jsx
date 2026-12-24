@@ -125,6 +125,7 @@ import {
 import {
   addCreatedChatToList,
   cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -398,7 +399,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo, recordChatNavigation, navigateBackward, navigateForward,
     tabRevealRevision, applyModeDestination, dismissSettings,
     backFiredRef, drawerPushedRef, navStackRef, navigationEpochRef,
-    activeViewRef, activeChatIdRef, activeAppIdRef,
+    activeViewRef, activeChatIdRef,
     drawerOpenRef,
     appNavPush, appNavPop, appNavReset, appNavForwardResult,
     retireAppHistory, tombstoneRoute,
@@ -908,7 +909,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const newChatAllocationPromisesRef = useRef(new Map())
   const settleDraftFirstNewChatRef = useRef(null)
   const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
     const next = {
       chatId: String(intent.chatId),
@@ -1119,6 +1119,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // instead so we always demote to the current most-recent chat.
   const chatsRef = useRef(chats)
   useEffect(() => { chatsRef.current = chats }, [chats])
+  // Whether a live list read has landed since mount. Until then a chat the
+  // list lacks may only be unlisted yet, not gone (see the demotion below).
+  // A later failed read does not undo it.
+  const chatListLiveRef = useRef(false)
+  if (chatsQuery.isSuccess && chatsQuery.isFetchedAfterMount) chatListLiveRef.current = true
   // Always-current apps, read by the STABLE handleAppError callback (below) so
   // it can stay `useCallback([])` — required to keep AppCanvas's message
   // listener registered once per appId mount (it lists onAppError in its deps).
@@ -1784,28 +1789,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
       resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
-    })
-  }
-
-  function openAppSource(app) {
-    if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
-  }
-
-  // Open a project artifact on its own (website iframe / latex pdf preview).
-  // Mirrors openProject: Standard's one screen, or a focused Builder tab.
-  function openArtifact(project, artifactId) {
-    const projectId = typeof project === 'object' ? project?.id : project
-    if (projectId == null || artifactId == null) return
-    const sourceApp = sourceAppByWorkspaceId.get(String(projectId))
-    if (sourceApp) {
-      openAppSource(sourceApp)
-      return
-    }
-    navTo('artifact', { projectId, artifactId })
-    const artifactRef = tabModel.artifactTabId(projectId, artifactId)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: current => paneModel.revealInBuilder(current, tabModel.makeTab('artifact', artifactRef)),
     })
   }
 
@@ -4401,6 +4384,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
           holdsMessages,
+          listLoaded: chatListLiveRef.current,
+          intent: openIntent,
+          showsBlank: id => cachedDetailShowsBlank(
+            queryClient.getQueryData(chatMessagesQueryKey(id)),
+          ),
         })
       : null
     if (visibleBlank) {

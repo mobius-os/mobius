@@ -16,6 +16,7 @@ from app import contribution_runtime, github_contributions
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
 from app.routes import github as github_routes
+from tests.publication_confirmation import post_confirmed
 from test_app_fixtures import create_local_app
 
 APP_ID = 41
@@ -198,6 +199,7 @@ def write_sendable(app_id, route):
 
 
 def send(client, token, app_id, route, record_ids=("one", "two"), confirmed=None):
+  """Send ``confirmed``, or by default what the ledger holds right now."""
   path, stack, _action = ROUTES[route]
   if stack:
     body = {"record_ids": list(record_ids)}
@@ -205,8 +207,8 @@ def send(client, token, app_id, route, record_ids=("one", "two"), confirmed=None
       body["expected_records"] = confirmed
   else:
     body = {} if confirmed is None else {"expected_record": confirmed[0]}
-  return client.post(
-    f"/api/github/contributions/{path.format(app_id=app_id)}",
+  return post_confirmed(
+    client, f"/api/github/contributions/{path.format(app_id=app_id)}",
     headers={"Authorization": f"Bearer {token}"}, json=body,
   )
 
@@ -245,6 +247,25 @@ def test_publish_routes_confirm_before_they_retire_an_attempt(
     assert reads == [("octocat/app-demo", "fix/demo")] and not receipt.exists()
 
 
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_send_without_a_confirmation_retires_nothing(
+  client, owner_token, monkeypatch, route,
+):
+  monkeypatch.setattr(github_routes._limiter, "enabled", False)
+  app_id, token = app_token(client, owner_token)
+  _records, receipt = write_sendable(app_id, route)
+  reads = remote_tip(monkeypatch, None)
+  path, stack, _action = ROUTES[route]
+  response = client.post(
+    f"/api/github/contributions/{path.format(app_id=app_id)}",
+    headers={"Authorization": f"Bearer {token}"},
+    json={"record_ids": ["one", "two"]} if stack else {},
+  )
+  assert response.status_code == 400, response.text
+  assert response.json()["detail"]["code"] == "confirmation_required"
+  assert reads == [] and receipt.exists()
+
+
 REFUSALS = [
   (route, refusal)
   for route, (_path, stack, _action) in ROUTES.items()
@@ -253,11 +274,10 @@ REFUSALS = [
 
 
 @pytest.mark.parametrize(("route", "refusal"), REFUSALS)
-def test_a_refused_send_without_a_confirmation_retires_nothing(
+def test_a_refused_confirmed_send_retires_nothing(
   client, owner_token, monkeypatch, route, refusal,
 ):
-  # Legacy callers omit the confirmed records, so the claim's own checks are
-  # the only ones left, and they too run before any receipt is retired.
+  # The claim's own checks also run before any receipt is retired.
   monkeypatch.setattr(github_routes._limiter, "enabled", False)
   app_id, token = app_token(client, owner_token)
   records, receipt = write_sendable(app_id, route)

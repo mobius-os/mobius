@@ -9,7 +9,6 @@ import {
   anchorModeFromScroll,
   contentHoldModeFromScroll,
   isQuestionSubmissionMode,
-  physicalBottomAnchorModeFromScroll,
 } from './geometry.js'
 import { PIN_OFFSET } from '../chatContract.js'
 import { dpx, dpxTolerance } from '../../../lib/desktopDensity.js'

@@ -2742,3 +2742,24 @@ async def test_a_disconnect_and_a_later_failing_probe_cannot_revive_the_old_read
   assert (await disconnecting)["state"] == "disconnected"
   assert (await failing)["state"] == "unavailable"
   assert not provider_usage._last_reading_path(data_dir, "codex").exists()
+
+
+@pytest.mark.parametrize(("window_id", "model", "expected"), [
+  ("seven_day", "claude-opus-5-5", False),
+  ("extra_usage", "claude-opus-5-5", True),
+  ("seven_day_oauth_apps", "claude-opus-5-5", True),
+  ("seven_day_sonnet", "claude-opus-5-5", True),
+  ("seven_day_opus", "claude-opus-5-5", False),
+  ("seven_day_opus", None, False),
+  ("a_new_window", "claude-opus-5-5", False),
+])
+def test_only_windows_that_limit_the_model_block_an_allowance(
+  window_id, model, expected,
+):
+  from app import provider_usage
+
+  snapshot = provider_usage.normalize_claude_usage({
+    "five_hour": {"utilization": 6},
+    window_id: {"utilization": 100},
+  })
+  assert provider_usage.usage_confirms_allowance(snapshot, model) is expected

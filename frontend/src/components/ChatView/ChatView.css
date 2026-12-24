@@ -2421,9 +2421,13 @@
 
 .chat__viewed-thumb--placeholder {
   width: 56px;
+  flex-direction: column;
+  gap: 3px;
   align-items: center;
   justify-content: center;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
 }
 
 .chat__viewed-thumb--loading {
@@ -2432,6 +2436,7 @@
 
 .chat__viewed-thumb-button {
   display: block;
+  flex: 1 0 auto;
   height: 100%;
   padding: 0;
   border: 0;
@@ -2448,9 +2453,20 @@
 .chat__viewed-thumb-image {
   display: block;
   width: auto;
+  /* A tall phone capture is narrower than its tile: fill it, from the top. */
+  min-width: 100%;
   height: 100%;
   max-width: 160px;
   object-fit: cover;
+  object-position: top;
+}
+
+.chat__viewed-path {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .chat__activity-timeline {
@@ -2463,10 +2479,11 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
-/* A finished reply's one line (activityGrouping.foldFinishedReply). Closed,
-   each folded step keeps its slot at zero height, so the reader's place holds;
-   opened, the steps sit on the timeline rail where they happened, and what
-   stayed on screen (Memory, pictures, agent messages) keeps its place. */
+/* A reply's one line (activityGrouping.foldFinishedReply), at the top of the
+   reply. Closed, each folded step keeps its slot at zero height, so the
+   reader's place holds; opened, the steps sit on the timeline rail where they
+   happened, and what stayed on screen (Memory, pictures, agent messages, the
+   running step) keeps its place. */
 .chat__reply-fold-part {
   display: flex;
   flex-direction: column;
@@ -2474,10 +2491,13 @@
   min-width: 0;
 }
 .chat__reply-fold-part:has(> .chat__tools):not(:first-child),
-.chat__reply-fold-part ~ .chat__tools {
+.chat__reply-fold-part > .chat__tools ~ .chat__tools,
+.chat__reply-fold-part + .chat__tools {
   margin-top: var(--activity-row-gap, 4px);
 }
-.chat__reply-fold-part ~ .chat__text--assistant {
+.chat__text + .chat__reply-fold-part:has(> .chat__tools),
+.chat__text + .chat__reply-fold-part:not(:has(> :not([hidden]))) + .chat__tools,
+.chat__reply-fold-part + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
 .chat__reply-fold-body {

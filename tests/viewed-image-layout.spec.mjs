@@ -52,6 +52,17 @@ async function verifyColdImageLayout(page, viewport) {
           output: '',
           status: 'done',
           tool_use_id: 'cold-viewed-image',
+        }, {
+          type: 'text',
+          content: 'Now a capture of the page.',
+        }, {
+          type: 'tool',
+          tool: 'mcp__mobius_control__screenshot',
+          input: 'route=/shell/',
+          output: 'Saved.',
+          saved_image: 'cold.png',
+          status: 'done',
+          tool_use_id: 'cold-screenshot',
         }],
       },
     ]
@@ -94,7 +105,7 @@ async function verifyColdImageLayout(page, viewport) {
   })
   const painted = page.locator('[data-chat-surface="painted"]')
   // The picture sits in a strip under its activity line and loads without a
-  // tap (#2569); the exact step is one level down, behind the line.
+  // tap (#2569); opening the line adds only its path.
   const line = painted.getByRole('button', { name: 'Viewed an image', exact: true })
   await expect(line).toBeVisible({ timeout: 10_000 })
   const strip = painted.locator('.chat__viewed-strip')
@@ -113,9 +124,17 @@ async function verifyColdImageLayout(page, viewport) {
   const stripBefore = await strip.boundingBox()
 
   await line.click()
-  const toggle = painted.getByRole('button', { name: /Viewed .*cold\.png/ })
+  await expect(painted.getByText(`/data/chats/${CHAT_ID}/media/cold.png`, { exact: true })).toBeVisible()
+
+  // A screenshot step has no tile, so it opens onto its picture. A finished
+  // reply keeps it behind its one line.
+  const fold = painted.locator('.chat__reply-fold .chat__activity-header')
+  await fold.click()
+  await expect(fold).toHaveAttribute('aria-expanded', 'true')
+  const step = painted.locator('.chat__reply-fold-body .chat__tool--image')
+  const toggle = step.locator('.chat__tool-header')
   await expect(toggle).toBeVisible()
-  const detail = painted.locator('.chat__tool--image .chat__tool-detail')
+  const detail = step.locator('.chat__tool-detail')
   await detail.evaluate(element => {
     window.__viewedImageHeights = []
     window.__viewedImageObserver = new ResizeObserver(entries => {

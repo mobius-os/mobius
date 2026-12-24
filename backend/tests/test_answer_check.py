@@ -401,6 +401,8 @@ def test_answer_check_after_a_step_flags_only_words_written_as_extra_thinking():
   assert note is not None
   assert note.startswith("Möbius check after this step.")
   assert "verbatim: «Checking the preview build.»" in note
+  assert "no visible text reached them" not in note
+  assert "were in thinking, so they were not shown" in note
   assert _DRAFT not in note and "Same failure" not in note
   # Ordinary mid-reply shapes are left alone: one thinking part, even long or
   # with a closing paragraph, and an extra part the agent then said.

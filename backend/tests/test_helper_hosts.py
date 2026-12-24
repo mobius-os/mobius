@@ -3,6 +3,8 @@
 import asyncio
 import os
 import stat
+import time
+from pathlib import Path
 
 import pytest
 
@@ -1090,10 +1092,19 @@ def test_boot_ends_only_hosts_whose_server_is_gone(monkeypatch, real_end_orphane
   gone.wait()
 
   def host(marker):
-    return subprocess.Popen(
+    proc = subprocess.Popen(
       ["sleep", "60"], start_new_session=True,
       env=dict(os.environ, **{helper_hosts.HOST_MARKER_ENV: marker}),
     )
+    # Popen returns once the child is committed to exec, before the new
+    # program's environment is readable in /proc; until then the scan cannot
+    # see the marker and skips the process (#1864).
+    needle = f"{helper_hosts.HOST_MARKER_ENV}={marker}".encode()
+    deadline = time.monotonic() + 5
+    while needle not in Path(f"/proc/{proc.pid}/environ").read_bytes():
+      assert time.monotonic() < deadline, f"staged host {proc.pid} never finished exec"
+      time.sleep(0.001)
+    return proc
 
   orphan = host(f"{gone.pid}:1:host-digest")
   unowned = host("host-digest")  # marker from before owners were recorded

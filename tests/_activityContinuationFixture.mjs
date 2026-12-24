@@ -85,17 +85,32 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
   expect(detailReads).toBe(readsBeforeAppend)
   await page.evaluate(() => window.__emitActivityFixture({ type: 'text', content: 'Verified, with every step preserved.', text_item_id: 'result' }))
   await expect(surface.getByText('Verified, with every step preserved.', { exact: true })).toBeVisible()
-  await expect(headers).not.toHaveAttribute('aria-label', /in progress/)
+  // The reply's first text folds its finished steps into one line, counting
+  // each step once on both sides of the hidden cut. The stretch the reader
+  // opened stays the same open row, in place below that line, here and once
+  // the run has ended.
+  const line = surface.locator('.chat__reply-fold > .chat__activity > .chat__activity-header')
+  const opened = surface.locator('.chat__reply-fold-part > .chat__tools > .chat__activity > .chat__activity-header')
+  const checkOpened = async label => {
+    await expect(line).toHaveCount(1)
+    await expect(line).toHaveAttribute('aria-label', label)
+    await expect(line).toHaveAttribute('aria-expanded', 'false')
+    await expect(opened).toHaveCount(1)
+    await expect(opened).toHaveAttribute('aria-expanded', 'true')
+    await expect(opened).not.toHaveAttribute('aria-label', /in progress/)
+    expect(await opened.evaluate(element => element === window.__activityHeader)).toBe(true)
+    await expect(surface.locator('.chat__tool', { hasText: 'echo verify' })).toHaveCount(1)
+  }
+  await checkOpened(/^Working · 4 steps$/)
   expect(detailReads).toBe(readsBeforeAppend)
   messages.at(-1).blocks.push({ type: 'text', content: 'Verified, with every step preserved.' })
   runtime = { ...runtime, running: false, run_status: 'completed', runtime_revision: runtime.runtime_revision + 1 }
   await page.evaluate(() => window.__emitActivityFixture({ type: 'done' }))
-  // Once the run has ended, the reply's work on both sides of the hidden cut
-  // folds into one line (#2829), counting each step once.
-  const line = surface.locator('.chat__reply-fold > .chat__activity > .chat__activity-header')
-  await expect(headers).toHaveCount(1)
-  await expect(line).toHaveCount(1)
-  await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
+  await checkOpened(/^Worked.* · 4 steps$/)
+  // Closed, the stretch goes behind the line with the rest once the reply is
+  // drawn again.
+  await opened.click()
+  await expect(opened).toHaveAttribute('aria-expanded', 'false')
   const openLine = async () => {
     if (await line.getAttribute('aria-expanded') !== 'true') await line.click()
     await expect(line).toHaveAttribute('aria-expanded', 'true')
@@ -112,9 +127,9 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
     const [continued, verified] = await Promise.all([step('continue').boundingBox(), step('verify').boundingBox()])
     expect(verified.y).toBeGreaterThan(continued.y)
   }
-  await openLine()
   await page.reload({ waitUntil: 'domcontentloaded' })
   await expect(line).toHaveCount(1)
+  await expect(opened).toHaveCount(0)
   await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
   await openLine()
   return { headers, surface, detailReads }

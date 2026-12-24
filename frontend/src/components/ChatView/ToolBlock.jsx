@@ -27,7 +27,6 @@ import {
   savedStepImageReference,
   servedImageReference,
   storedImageReference,
-  toolImageReference,
 } from './toolImageResult.js'
 import {
   pointerSelectionChangedWithin,
@@ -132,8 +131,7 @@ function GenericToolBlock({
   // Expansion normally fetches only the renderer-sized preview. The exact full
   // output is fetched on explicit copy and never stored in component state, so
   // a huge Read or shell result cannot inflate the transcript or retained JS
-  // heap. The one exception is an image viewed outside chat-owned media: its
-  // complete base64 envelope is required to build the visual fallback.
+  // heap. Viewed images load through useToolImagePreview instead.
   const [previewOutput, setPreviewOutput] = useState(null)
   const [previewComplete, setPreviewComplete] = useState(true)
   const [loadingPreview, setLoadingPreview] = useState(false)
@@ -194,6 +192,9 @@ function GenericToolBlock({
   const servedImage = useMemo(() => (
     savedScreenshot || (isImageTool ? servedImageReference(t.input, chatId, stepImage) : null)
   ), [savedScreenshot, isImageTool, t.input, chatId, stepImage])
+  const storedImage = useMemo(() => (
+    isImageTool ? storedImageReference(t, chatId) : null
+  ), [isImageTool, t, chatId])
   // `t.sources` is NOT rendered here: the turn's sources surface once at the
   // end of the message (MessageSources), where they belong to the answer
   // rather than to the one search that found them. They deliberately do not
@@ -211,7 +212,7 @@ function GenericToolBlock({
     // cleanup, and mark the in-flight request cancelled before the response
     // could be accepted. Closing the disclosure resets the visible loading
     // state; reopening starts a fresh request if the first one was abandoned.
-    if (!prepareRequested) {
+    if (!prepareRequested || isImageTool) {
       setLoadingPreview(false)
       return
     }
@@ -220,20 +221,13 @@ function GenericToolBlock({
     // barrier then guarantees the final queued stash wins the query.
     if (t.status === 'running') return
     if (!t.output_truncated || previewOutput !== null || missingOutput) return
-    // Protected chat media (including a screenshot's recorded file) and view
-    // snapshots render through narrow routes, avoiding the image tool's much
-    // larger base64 sidecar. An image viewed elsewhere needs the complete
-    // result (not the ordinary 20k text preview) so the fallback data URL is
-    // valid.
-    if (isImageTool && servedImage) return
     if (!chatId) return
     // Contract rule 6: a reduced block carries a stable tool_use_id and fetches
     // its full text from the side-table endpoint. Every large block is tagged
     // (card-221 migrated all history), so a block without an id has no fetchable
     // full text — leave the inline excerpt.
     if (!t.tool_use_id) return
-    const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}`
-      + (isImageTool ? '' : '?preview=1')
+    const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}?preview=1`
     const controller = new AbortController()
     let cancelled = false
     setLoadingPreview(true)
@@ -243,9 +237,8 @@ function GenericToolBlock({
         if (!cancelled) {
           setLoadingPreview(false)
           // A text preview is the last missing layout input for an ordinary
-          // tool. Viewed images still need to decode before their body can be
-          // revealed, so their image-preparation hook owns that boundary.
-          if (!isImageTool) revealBeforeReady()
+          // tool; the image-preparation hook owns that boundary for pictures.
+          revealBeforeReady()
           setPreviewOutput(text)
           setPreviewComplete(response.headers.get('X-Tool-Output-Complete') !== '0')
         }
@@ -254,11 +247,11 @@ function GenericToolBlock({
         if (cancelled) return
         if (error?.status === 404) {
           setLoadingPreview(false)
-          if (!isImageTool) revealBeforeReady()
+          revealBeforeReady()
           setMissingOutput(true)
         } else if (error?.name !== 'AbortError') {
           setLoadingPreview(false)
-          if (!isImageTool) revealBeforeReady()
+          revealBeforeReady()
           setLoadError(true)
         }
       })
@@ -276,7 +269,6 @@ function GenericToolBlock({
     chatId,
     loadAttempt,
     isImageTool,
-    servedImage,
   ])
 
   // Show the larger bounded preview once it lands; until then the inline
@@ -297,10 +289,7 @@ function GenericToolBlock({
   const hasOutput = !!shownOutput
     || !!t.output_truncated
     || (t.status !== 'running' && shownOutput === '')
-  const imageReference = useStableImageReference(useMemo(
-    () => (isImageTool ? toolImageReference(t.input, shownOutput, chatId, stepImage) : null),
-    [isImageTool, shownOutput, t.input, chatId, stepImage],
-  ))
+  const imageReference = useStableImageReference(servedImage || storedImage)
   const r = useMemo(
     () => (hasOutput && !isImageTool
       ? formatToolResult(shownOutput ?? '', { terminal: isShell })
@@ -310,7 +299,7 @@ function GenericToolBlock({
   const waitsForPreview = !!(
     t.output_truncated
     && t.status !== 'running'
-    && !servedImage
+    && !isImageTool
     && previewOutput === null
     && !missingOutput
     && !loadError
@@ -319,14 +308,14 @@ function GenericToolBlock({
   )
   const previewReady = !waitsForPreview
   const imagePreview = useToolImagePreview(imageReference, {
-    enabled: isImageTool && wantsPreparation && previewReady,
-    fallback: servedImage ? storedImageReference(t, chatId) : null,
+    enabled: isImageTool && wantsPreparation,
+    fallback: servedImage ? storedImage : null,
     onSettled: revealBeforeReady,
   })
   const imageReady = !isImageTool || (
     imageReference
       ? imagePreview.status === 'ready' || imagePreview.status === 'failed'
-      : previewReady
+      : t.status !== 'running'
   )
   const detailReady = previewReady && imageReady && !waitsForEditViewer
   const open = desiredOpen && detailReady
@@ -443,7 +432,7 @@ function GenericToolBlock({
     setLoadAttempt(value => value + 1)
   }
 
-  const showLazyStatus = !!t.output_truncated && !servedImage && (
+  const showLazyStatus = !!t.output_truncated && !isImageTool && (
     t.status === 'running'
     || loadingPreview
     || missingOutput
@@ -643,7 +632,7 @@ function GenericToolBlock({
                     preview={imagePreview}
                   />
                 )
-                : isImageTool && !showLazyStatus
+                : isImageTool
                   ? (
                     <span className="chat__tool-image-status" role="status">
                       {generatedCapturePending && generatedInboxImageName(t.input, chatId)

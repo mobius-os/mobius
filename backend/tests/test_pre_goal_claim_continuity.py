@@ -254,7 +254,7 @@ def test_stall_handoff_evidence_is_bounded_without_losing_counts():
   assert len(evidence["waits"]["sample"]) == 8
   assert evidence["waits"]["sample"][0] == {
     "wait_id": "wait-0", "kind": "timer", "delivery_pending": True, "resume_blocker": "manual_resume"}
-  assert evidence["progress_owned"] is False
+  assert evidence["next_step_owner"] == {"kind": "manual_park", "reason": "manual_resume"}
 
 
 @pytest.mark.parametrize("target_status", ["open", "stopped"])
