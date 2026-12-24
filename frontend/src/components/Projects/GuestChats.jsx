@@ -76,7 +76,7 @@ export function ProjectChatTabs({ tab, onTab, extra = null, id }) {
               onClick={() => onTab(key)}
             >
               <Icon className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
-              {label}
+              <span className="drawer__tab-name">{label}</span>
             </button>
           </Fragment>
         ))}

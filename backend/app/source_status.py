@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from app.config import get_settings
 
 _GIT_TIMEOUT = 8
 _DIFF_PREVIEW_BYTES = 800_000
+_PLATFORM_REPO = "mobius-os/mobius"
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Filenames and numstat counts are safe metadata (never source contents). Keep
 # a generous ceiling so Contribute can offer a truthful "Show all files" for
@@ -73,6 +75,7 @@ def _git_env(repo: Path, overlay: Mapping[str, str] | None = None) -> dict[str, 
   return env
 
 
+@app_git.reports_failure
 def _git(
   repo: Path, *args: str, stdin: str | None = None,
   env: Mapping[str, str] | None = None,
@@ -85,12 +88,12 @@ def _git(
     )
   except (OSError, subprocess.TimeoutExpired) as exc:
     return subprocess.CompletedProcess(
-      ["git", "-C", str(repo), *args], 1, "", str(exc),
+      ["git", "-C", str(repo), *args], -1, "", str(exc),
     )
 
 
 def _rev(repo: Path, ref: str) -> str | None:
-  proc = _git(repo, "rev-parse", "--verify", ref)
+  proc = _git(repo, "rev-parse", "--verify", "--quiet", ref)
   value = proc.stdout.strip()
   return value if proc.returncode == 0 and value else None
 
@@ -270,33 +273,40 @@ def source_commits(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...
   return tuple(result)
 
 
-def _local_paths_changed_since(
-  repo: Path, local: str, since: tuple[str, ...], paths: list[str],
-) -> dict[str, list[str]]:
-  """Name which local-only paths differ between each source commit and now.
+def _known_commits(repo: Path, since: tuple[str, ...]) -> tuple[str, ...]:
+  """The commits this repository has, in order.
 
-  A proposal staged from an earlier live source still covers a path whose
-  bytes are unchanged since then. Platform updates rewrite the live history,
-  so this compares trees rather than requiring ancestry. Unknown commits are
-  omitted, which callers must treat as "not proven covered".
+  Most recorded sources belong to other projects, so they are checked with a
+  single batch query instead of one process per commit.
   """
-  if not since or not paths:
-    return {}
-  # Most recorded sources belong to other projects, so check them all with a
-  # single batch query instead of one process per commit.
+  if not since:
+    return ()
   check = _git(
     repo, "cat-file", "--batch-check=%(objecttype)",
     stdin="".join(f"{sha}^{{commit}}\n" for sha in since),
   )
   if check.returncode != 0:
-    return {}
-  found = [
+    return ()
+  return tuple(
     sha for sha, kind in zip(since, check.stdout.splitlines())
     if kind == "commit"
-  ]
+  )
+
+
+def _local_paths_changed_since(
+  repo: Path, local: str, known: tuple[str, ...], paths: list[str],
+) -> dict[str, list[str]]:
+  """Name which local-only paths differ between each source commit and now.
+
+  A proposal staged from an earlier live source still covers a path whose
+  bytes are unchanged since then. Platform updates rewrite the live history,
+  so this compares trees rather than requiring ancestry. Commits this
+  repository does not have are omitted (`_known_commits`), which callers must
+  treat as "not proven covered".
+  """
   wanted = set(paths)
   result: dict[str, list[str]] = {}
-  for sha in found:
+  for sha in known if wanted else ():
     proc = _git(repo, "diff", "--no-renames", "--name-only", "-z", sha, local)
     if proc.returncode != 0:
       continue
@@ -310,7 +320,7 @@ def _reconciliation_summary(
   upstream: str,
   *,
   managed_paths: set[str] | None = None,
-  since: tuple[str, ...] = (),
+  known: tuple[str, ...] = (),
 ) -> dict[str, Any]:
   """Bound the shared semantic receipt for Contribute's read-only source map."""
   empty = {
@@ -367,7 +377,7 @@ def _reconciliation_summary(
     "unresolved_conflict_paths": conflict_paths[:_PATH_PREVIEW],
     "unresolved_conflict_count": len(conflict_paths),
     "local_changed_since": _local_paths_changed_since(
-      repo, local, since, local_paths[:_PATH_PREVIEW],
+      repo, local, known, local_paths[:_PATH_PREVIEW],
     ),
     "truncated": truncated,
   }
@@ -565,11 +575,6 @@ class WorkingTreeSnapshot:
   # snapshot leaves them out and names them, rather than failing.
   left_out: tuple[str, ...] = ()
 
-  @property
-  def index(self) -> Path:
-    """The private index the tree was written from; it is removed on exit."""
-    return Path(self.env["GIT_INDEX_FILE"])
-
   def inventory(self, left: str) -> dict[str, Any]:
     """``left`` against the snapshot, in ``_diff_inventory``'s bounded shape."""
     return _diff_inventory(self.repo, left, self.tree, env=self.env)[0]
@@ -582,9 +587,7 @@ class WorkingTreeSnapshot:
 
 
 @contextmanager
-def working_tree_snapshot(
-  repo: Path, *, objects_into: Path | None = None,
-) -> Iterator[WorkingTreeSnapshot | None]:
+def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
   """Freeze the working tree, staged, unstaged and untracked files included, as
   one Git tree, or None when Git cannot read it.
 
@@ -602,10 +605,6 @@ def working_tree_snapshot(
   index ("racily clean"); a copy stamped later would hide a same-size rewrite
   made in the index's tick, and the tree would name bytes no longer on disk.
 
-  ``objects_into`` keeps the new objects in that store instead (the
-  repository's own, or an ``app_git.quarantined_objects`` store), for a
-  caller that goes on to use the tree.
-
   A nested checkout with no commit yet cannot be staged; it is left out and
   named in ``left_out`` so the rest of the tree is still read.
   """
@@ -616,16 +615,16 @@ def working_tree_snapshot(
     return
   index, objects = (repo / path for path in paths)
   with tempfile.TemporaryDirectory(prefix="mobius-tree-") as scratch:
+    store = Path(scratch, "objects")
+    store.mkdir()
     private_index = Path(scratch, "index")
     if index.is_file():
       shutil.copy2(index, private_index)
-    env = {"GIT_INDEX_FILE": str(private_index)}
-    if objects_into is None:
-      objects_into = Path(scratch, "objects")
-      objects_into.mkdir()
-    if objects_into.resolve() != objects.resolve():
-      env["GIT_OBJECT_DIRECTORY"] = str(objects_into)
-      env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects.resolve())
+    env = {
+      "GIT_INDEX_FILE": str(private_index),
+      "GIT_OBJECT_DIRECTORY": str(store),
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects.resolve()),
+    }
     private = ("-c", "core.splitIndex=false", "-c", "core.fsmonitor=false")
     left_out: tuple[str, ...] = ()
     staged = _git(repo, *private, "add", "--all", "--", ".", env=env)
@@ -736,51 +735,102 @@ def build_project_diff(
   }
 
 
-def _project_status(
-  *, repo: Path, kind: str, key: str, name: str, slug: str | None,
-  version: str | None, manifest_url: str | None,
-  since: tuple[str, ...] = (),
-) -> dict[str, Any]:
-  response: dict[str, Any] = {
-    "key": key,
-    "kind": kind,
-    "name": name,
-    "slug": slug,
-    "version": version,
-    "available": False,
-    "canonical_repo": "mobius-os/mobius" if kind == "platform" else None,
-    "origin": None,
-    "forks": [],
-    "branch": None,
-    "head_sha": None,
-    "base_ref": "origin/main" if kind == "platform" else "upstream",
-    "base_sha": None,
-    "comparison_ref": None,
-    "comparison_sha": None,
-    "ahead": None,
-    "behind": None,
-    "tree": None,
-    "reconciliation": None,
-    "working": None,
-    "state": "unavailable",
-  }
-  if not repo.is_dir() or not (repo / ".git").exists():
-    return response
+def _base_ref(kind: str) -> str:
+  """The update source a project is compared with."""
+  return "origin/main" if kind == "platform" else "upstream"
 
+
+@dataclass(frozen=True)
+class _KeptComparison:
+  position: tuple[Any, ...]
+  kept_at: float
+  facts: dict[str, Any]
+
+
+# The last committed comparison of each repository. Working-tree edits are never
+# in it, so it is reused exactly while no ref it reads, HEAD or remote moved.
+_kept_comparisons: dict[Path, _KeptComparison] = {}
+# What the position cannot see (edited attributes) is asked again after this long.
+_KEEP_SECONDS = 86_400
+# The refs a comparison reads. Other local branches are left out: agents create
+# them all day, and none of them changes the answer.
+_COMPARED_REFS = (
+  "refs/heads/main", "refs/heads/upstream", "refs/remotes", "refs/mobius",
+)
+
+
+def _position(repo: Path) -> tuple[str, ...] | None:
+  """Everything a comparison of commits depends on, or None when Git cannot say."""
+  answers = [
+    _git(
+      repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+      *_COMPARED_REFS,
+    ),
+    _git(
+      repo, "rev-parse", "--git-path", "shallow",
+      "HEAD", "--symbolic-full-name", "HEAD",
+    ),
+    _git(repo, "config", "--local", "--list"),
+  ]
+  if any(answer.returncode != 0 for answer in answers):
+    return None
+  # Deepening a shallow clone adds history without moving a ref.
+  shallow = repo / answers[1].stdout.splitlines()[0]
+  try:
+    boundary = shallow.read_text(encoding="utf-8")
+  except FileNotFoundError:
+    boundary = ""
+  except OSError:
+    return None
+  return (*(answer.stdout for answer in answers), boundary)
+
+
+def _committed_status(
+  repo: Path, *, kind: str, manifest_url: str | None, since: tuple[str, ...],
+) -> dict[str, Any]:
+  """The project's committed facts, compared again only after something moved."""
+  known = _known_commits(repo, since)
+  refs = _position(repo)
+  position = refs and (refs, kind, manifest_url, known)
+  kept = _kept_comparisons.get(repo)
+  if (
+    position and kept and kept.position == position
+    and time.monotonic() - kept.kept_at < _KEEP_SECONDS
+  ):
+    return kept.facts
+  with app_git.collect_failures() as failures:
+    facts = _compare_commits(
+      repo, kind=kind, manifest_url=manifest_url, known=known,
+    )
+  # An answer with a step that could not finish is not kept: the next read asks
+  # again.
+  whole = (
+    not failures
+    and (facts.get("tree") or {}).get("available")
+    and (facts.get("reconciliation") or {}).get("available")
+  )
+  if position and whole:
+    _kept_comparisons[repo] = _KeptComparison(position, time.monotonic(), facts)
+  return facts
+
+
+def _compare_commits(
+  repo: Path, *, kind: str, manifest_url: str | None, known: tuple[str, ...],
+) -> dict[str, Any]:
+  """Compare HEAD with the update source and the last-fetched remotes."""
+  base_ref = _base_ref(kind)
   branch_proc = _git(repo, "branch", "--show-current")
   branch = branch_proc.stdout.strip() or None
   head = _rev(repo, "HEAD")
-  base_ref = response["base_ref"]
   base = _rev(repo, base_ref)
   origin_proc = _git(repo, "remote", "get-url", "origin")
   origin_url = origin_proc.stdout.strip() if origin_proc.returncode == 0 else None
-  if kind != "platform":
-    response["canonical_repo"] = (
-      _canonical_repo(origin_url) or _canonical_repo(manifest_url)
-    )
+  canonical_repo = _PLATFORM_REPO if kind == "platform" else (
+    _canonical_repo(origin_url) or _canonical_repo(manifest_url)
+  )
   origin, forks = _remote_topology(
     repo,
-    response["canonical_repo"],
+    canonical_repo,
     compare_local=(kind == "platform"),
     classify_install=(kind == "app"),
   )
@@ -793,23 +843,19 @@ def _project_status(
     origin["head_tree_matches_origin"] = app_git.ref_trees_equal(
       repo, origin["ref"], "HEAD",
     )
-  response.update({"origin": origin, "forks": forks})
-
-  response.update({
+  facts: dict[str, Any] = {
+    "canonical_repo": canonical_repo,
+    "origin": origin,
+    "forks": forks,
     "available": bool(head),
     "branch": branch,
     "detached": bool(head and not branch),
     "head_sha": head,
     "base_sha": base,
     "has_update_source": bool(base),
-  })
-  working = _working_summary(repo)
-  response["working"] = working
-  if not head:
-    return response
-  if not base:
-    response["state"] = "local_only"
-    return response
+  }
+  if not head or not base:
+    return facts
 
   ahead, behind = _comparison_counts(repo, base_ref, "HEAD")
   comparison_ref = (
@@ -818,25 +864,35 @@ def _project_status(
     else base_ref
   )
   comparison_sha = _rev(repo, comparison_ref)
-  tree, managed_paths = _diff_inventory(
-    repo, comparison_ref, "HEAD", classify_install=(kind == "app"),
-  )
+  if kind == "platform" and origin["ref"] == comparison_ref and origin["local_tree"]:
+    # The remote topology has just made this same comparison.
+    tree, managed_paths = origin["local_tree"], set()
+  else:
+    tree, managed_paths = _diff_inventory(
+      repo, comparison_ref, "HEAD", classify_install=(kind == "app"),
+    )
   reconciliation = _reconciliation_summary(
     repo,
     "HEAD",
     comparison_ref,
     managed_paths=managed_paths,
-    since=since,
+    known=known,
   )
-  response.update({
+  return facts | {
     "behind": behind,
     "ahead": ahead,
     "comparison_ref": comparison_ref,
     "comparison_sha": comparison_sha,
     "tree": tree,
     "reconciliation": reconciliation,
-  })
+  }
 
+
+def _source_state(
+  working: dict[str, Any], tree: dict[str, Any],
+  reconciliation: dict[str, Any], behind: int | None,
+) -> str:
+  """Name where the project stands, from its edits and its committed facts."""
   has_working = bool(working.get("files"))
   semantic = reconciliation.get("available")
   has_conflict = bool(
@@ -865,20 +921,62 @@ def _project_status(
   )
   has_managed = bool(tree.get("managed_files"))
   if has_conflict:
-    state = "conflict"
-  elif has_working:
-    state = "working"
-  elif has_incoming and has_local:
-    state = "diverged"
-  elif has_incoming:
-    state = "incoming"
-  elif has_local:
-    state = "customized"
-  elif has_managed:
-    state = "adapted"
-  else:
-    state = "aligned"
-  response["state"] = state
+    return "conflict"
+  if has_working:
+    return "working"
+  if has_incoming and has_local:
+    return "diverged"
+  if has_incoming:
+    return "incoming"
+  if has_local:
+    return "customized"
+  return "adapted" if has_managed else "aligned"
+
+
+def _project_status(
+  *, repo: Path, kind: str, key: str, name: str, slug: str | None,
+  version: str | None, manifest_url: str | None,
+  since: tuple[str, ...] = (),
+) -> dict[str, Any]:
+  response: dict[str, Any] = {
+    "key": key,
+    "kind": kind,
+    "name": name,
+    "slug": slug,
+    "version": version,
+    "available": False,
+    "canonical_repo": _PLATFORM_REPO if kind == "platform" else None,
+    "origin": None,
+    "forks": [],
+    "branch": None,
+    "head_sha": None,
+    "base_ref": _base_ref(kind),
+    "base_sha": None,
+    "comparison_ref": None,
+    "comparison_sha": None,
+    "ahead": None,
+    "behind": None,
+    "tree": None,
+    "reconciliation": None,
+    "working": None,
+    "state": "unavailable",
+  }
+  if not repo.is_dir() or not (repo / ".git").exists():
+    return response
+
+  response.update(_committed_status(
+    repo, kind=kind, manifest_url=manifest_url, since=since,
+  ))
+  working = _working_summary(repo)
+  response["working"] = working
+  if not response["available"]:
+    return response
+  if not response["has_update_source"]:
+    response["state"] = "local_only"
+    return response
+  response["state"] = _source_state(
+    working, response["tree"], response["reconciliation"], response["behind"],
+  )
   return response
 
 

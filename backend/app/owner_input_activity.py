@@ -22,7 +22,7 @@ def _request_args(block: dict) -> dict:
       return {}
   # Old Claude summaries use comma-separated key=value pairs.
   args = {}
-  for name, value in re.findall(r"(?:^|, )(op|kind)=([a-z_]+)(?=, |$)", raw):
+  for name, value in re.findall(r"(?:^|, )(op|kind|key)=([a-z0-9._-]+)(?=, |$)", raw):
     args.setdefault(name, value)
   return args
 
@@ -61,6 +61,12 @@ def request_action(block: dict) -> tuple[str, str, bool] | None:
   if kind not in ("approval", "secret", "restart"):
     kind = "question"
   return op, kind, _request_failed(block)
+
+
+def request_key(block: dict) -> str | None:
+  """The request key an owner request call names, when its input shows it."""
+  key = _request_args(block).get("key")
+  return key if isinstance(key, str) else None
 
 
 def with_resolution_prompts(messages: list[dict], *, db: Session, chat_id: str) -> list[dict]:

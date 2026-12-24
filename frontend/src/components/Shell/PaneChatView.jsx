@@ -27,6 +27,7 @@ function PaneChatView({
   paneId,
   newChatSession = null,
   onNewChatSubmit,
+  onNewChatChoice,
   onNewChatRetry,
   onNewChatCommand,
   onBranchChat,
@@ -161,6 +162,7 @@ function PaneChatView({
         chatId={chatId}
         newChatSession={newChatSession}
         onNewChatSubmit={onNewChatSubmit}
+        onNewChatChoice={onNewChatChoice}
         onNewChatRetry={onNewChatRetry}
         onNewChatCommand={onNewChatCommand}
         onBranchChat={onBranchChat}

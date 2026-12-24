@@ -58,8 +58,9 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 TIMEOUT_S = 60.0
 # If-Match / If-None-Match carry a raw-body save's revision check (the host
-# refuses a member's file-bytes save without one).
-_REQUEST_HEADERS = ("content-type", "accept", "if-match", "if-none-match")
+# refuses a member's file-bytes save without one). X-Mobius-Transaction names a
+# save, so the host recognizes one sent again after its answer was lost.
+_REQUEST_HEADERS = ("content-type", "accept", "if-match", "if-none-match", "x-mobius-transaction")
 _RESPONSE_HEADERS = ("content-type", "content-disposition", "cache-control", "etag", "last-modified")
 _PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
 

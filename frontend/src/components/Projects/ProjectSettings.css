@@ -1,114 +1,46 @@
-/* A project's settings: a window with its sections down the side. */
-.project-settings__overlay {
-  position: fixed; z-index: 330; inset: 0;
-  display: flex; align-items: center; justify-content: center;
-  padding: 20px;
-  background: rgba(8, 9, 10, .55);
-  animation: project-settings-fade 140ms ease-out both;
-}
-@keyframes project-settings-fade { from { opacity: 0; } }
+/* A project's settings, drawn by Möbius's own Settings styles
+   (SettingsView/SettingsPage.css); this file only places them in a project's
+   tab. The query container is what makes a phone or a narrow pane get the
+   compact rows, as Shell.css does for Möbius's Settings. */
 .project-settings {
-  width: min(880px, 100%);
-  height: min(780px, calc(100dvh - 48px));
-  display: grid;
-  grid-template-columns: 236px minmax(0, 1fr);
-  overflow: hidden;
+  container: settings / inline-size;
+  min-height: 0;
   color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, .6);
-  font-size: 14px;
-  animation: project-settings-in 200ms cubic-bezier(.16, 1, .3, 1) both;
+  background: var(--bg);
 }
-@keyframes project-settings-in { from { transform: translateY(8px) scale(.985); opacity: 0; } }
-.project-settings:focus { outline: none; }
+.project-settings [hidden] { display: none; }
+/* A text box takes Settings' own focus edge, not a button's ring. */
+.project-settings__name { flex: 1 1 220px; width: auto; }
+.project-settings .project-settings__name:focus-visible { outline: none; }
+@container settings (max-width: 400px) {
+  .settings-actions > .project-settings__name { flex: none; width: 100%; min-height: 44px; font-size: 16px; }
+}
 
-.project-settings__nav {
-  display: flex; flex-direction: column; gap: 4px;
-  padding: 22px 12px;
-  border-right: 1px solid var(--border-light);
-}
-.project-settings__nav-title {
-  padding: 0 12px 14px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--muted); font-size: 13.5px;
-}
-.project-settings__nav-item {
-  min-height: 40px; display: flex; align-items: center; gap: 12px;
-  padding: 0 12px; border: 0; border-radius: 10px;
-  color: var(--text); background: transparent;
-  font: inherit; font-size: 14.5px; text-align: start; cursor: pointer;
-}
-.project-settings__nav-item > svg { flex: none; color: var(--muted); }
-.project-settings__nav-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-settings__nav-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-.project-settings__nav-item[aria-current="page"] { background: color-mix(in srgb, var(--text) 8%, transparent); }
-.project-settings__nav-item[aria-current="page"] > svg { color: var(--text); }
-
-/* Safari draws the dim behind the window lighter and greyer while this pane
-   has nothing to scroll (General), and darker once a long section (Version
-   control) scrolls and gets its own layer. A permanent layer keeps the dim the
-   same in every section. */
-.project-settings__pane { min-width: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 32px 36px; scrollbar-width: thin; will-change: transform; }
-/* The section's title and close button stay in view while a long section scrolls. */
-.project-settings__head {
-  position: sticky; top: 0; z-index: 2;
-  display: flex; align-items: flex-start; gap: 12px;
-  margin-bottom: 4px; padding: 26px 0 14px;
-  background: var(--surface);
-}
-.project-settings__head > div { flex: 1; min-width: 0; }
-.project-settings__head h2 { margin: 0 0 4px; font-size: 22px; font-weight: 650; letter-spacing: -.015em; }
-.project-settings__head p { margin: 0; color: var(--muted); line-height: 1.5; }
-.project-settings__close {
-  flex: none; width: 34px; height: 34px; display: grid; place-items: center; padding: 0;
-  border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;
-}
-.project-settings__close:hover { color: var(--text); background: color-mix(in srgb, var(--text) 7%, transparent); }
-
-.project-settings__field { display: grid; gap: 6px; }
-.project-settings__field > span { color: var(--muted); font-size: 13px; }
-.project-settings__field input {
-  min-width: 0; min-height: 46px; box-sizing: border-box; padding: 0 14px;
-  border: 1px solid var(--border); border-radius: 12px;
-  color: var(--text); background: transparent; font: inherit; font-size: 15px;
-}
-.project-settings__field input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-settings__field > small { color: var(--muted); font-size: 12.5px; }
-
-.project-settings__danger-label { margin: 24px 0 8px; color: var(--danger); font-size: 13.5px; font-weight: 600; }
-.project-settings__danger {
-  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
-  border-radius: 12px;
-}
-.project-settings__row { display: flex; align-items: center; gap: 16px; padding: 14px 16px; }
-.project-settings__row + .project-settings__row { border-top: 1px solid color-mix(in srgb, var(--danger) 25%, var(--border-light)); }
-.project-settings__row > span:first-child { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.project-settings__row strong { font-size: 14.5px; font-weight: 550; }
-.project-settings__row small { color: var(--muted); font-size: 13px; line-height: 1.45; }
-.project-settings__confirm { flex: none; display: flex; gap: 8px; }
-/* The row's actions are ui/Button; a row never squeezes them. */
-.project-settings__button { flex: none; }
-.project-settings button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-/* Narrow screens: the window fills the screen and its sections become tabs. */
-@media (max-width: 700px) {
-  .project-settings__overlay { padding: 0; align-items: stretch; }
-  .project-settings {
-    width: 100%; height: 100%;
-    grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr);
-    border: 0; border-radius: 0;
+/* Instructions and Memory are one document each: Save sits at the end of the
+   link back's line, which stays in view while a long one scrolls. */
+.project-settings__actions { display: flex; align-items: center; margin-left: auto; }
+.project-settings__actions:empty { display: none; }
+.project-settings__actions .knowledge__actions { flex-wrap: nowrap; }
+.project-settings__actions .knowledge__status { white-space: nowrap; }
+/* A narrow line has room for the buttons only: Save and Discard already say
+   there is something unsaved. */
+@container settings (max-width: 480px) {
+  .project-settings__actions .knowledge__actions:has(button:nth-of-type(2)) .knowledge__status {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
   }
-  .project-settings__nav {
-    flex-direction: row; overflow-x: auto; gap: 4px;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 8px 8px;
-    border-right: 0; border-bottom: 1px solid var(--border-light); scrollbar-width: none;
-  }
-  .project-settings__nav-title { display: none; }
-  .project-settings__nav-item { flex: 0 0 auto; min-height: 44px; }
-  .project-settings__pane { padding: 0 16px calc(32px + env(safe-area-inset-bottom, 0px)); }
-  .project-settings__head { padding-top: 20px; }
-  .project-settings__row { flex-wrap: wrap; }
-  .project-settings__button { min-height: 44px; }
 }
+
+/* On a phone the project's bar above holds the one way back, so this line is
+   there only for Save, and shares the title's line where both fit. */
+.project-workspace--compact .settings-back__link,
+.project-workspace--compact .settings-back:not(:has(.knowledge__actions)) { display: none; }
+.project-workspace--compact .settings-back { min-height: 45px; }
+@container settings (min-width: 370px) {
+  .project-workspace--compact .settings-back {
+    width: fit-content;
+    margin: -3px 0 -42px auto;
+    /* Only a corner of the page: no line under it. */
+    animation: none;
+  }
+}
+.project-settings > .settings:focus { outline: none; }

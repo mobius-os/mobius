@@ -13,7 +13,6 @@ import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
-import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
@@ -26,6 +25,8 @@ import { useOverlayHost } from '../ui/PaneHost.jsx'
 const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
 // Only an open bell tray needs its history UI; the bell and counts stay eager.
 const NotificationsView = lazy(() => import('../NotificationsView/NotificationsView.jsx'))
+// Never visible on first paint: fetch the shortcuts dialog only when opened.
+const KeyboardShortcutsDialog = lazy(() => import('../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -182,10 +183,15 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         )
       )}
       {shortcutsOpen && (
-        <KeyboardShortcutsDialog
-          commands={commands}
-          onClose={() => setShortcutsOpen(false)}
-        />
+        createPortal(
+          <LazySurface label="keyboard-shortcuts" onDismiss={() => setShortcutsOpen(false)}>
+            <KeyboardShortcutsDialog
+              commands={commands}
+              onClose={() => setShortcutsOpen(false)}
+            />
+          </LazySurface>,
+          windowHost,
+        )
       )}
     </div>
   )

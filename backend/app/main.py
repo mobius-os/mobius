@@ -80,10 +80,16 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.project_names import NameRefused
-from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.storage_io import (
+  MAX_REQUEST_BODY_BYTES as _MAX_REQUEST_BODY_BYTES,
+  ParentFolderMissing,
+  ParentIsFile,
+  SourceChanged,
+  atomic_write,
+)
 from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
-from app import activity, launcher_side, models, stall_recorder, tracing
+from app import activity, launcher_side, models, request_body_limits, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
 # lifespan with try/except so a SyntaxError in either doesn't prevent
 # uvicorn boot. See the
@@ -575,69 +581,104 @@ async def _source_changed_handler(_request: Request, exc: SourceChanged):
   )
 
 
-# Global request-body backstop. Endpoints that read raw bodies stream-cap
-# themselves (storage PUT 50 MB, icon 12 MB via storage_io.read_capped_body),
-# but FastAPI buffers the WHOLE body for Pydantic-parsed endpoints (e.g. a
-# create with a huge jsx_source) before validation — an unbounded body there
-# could OOM the memory-tight host (Codex review round-9 #4, round-10 #5). The
-# cap sits ABOVE legitimate route limits (including chat uploads at 50 MiB) so
-# it only ever stops abuse.
-_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
-
-
+# Request-body limits. FastAPI buffers the WHOLE body of a Pydantic or
+# multipart route and parses it before that route's login dependency runs, so
+# the limit must be decided from the path and headers alone. Endpoints that
+# read raw bodies stream-cap themselves too (storage PUT 50 MB, icon 12 MB via
+# storage_io.read_capped_body). Every path gets 1 MiB unless
+# request_body_limits.BODY_RULES lists it; the 64 MiB ceiling stays only for
+# the routes that really take big bodies (chat uploads, storage writes, app
+# services, model relays...). Codex review round-9 #4, round-10 #5.
 class _BodySizeLimitMiddleware:
   """ASGI middleware that bounds the request body — including chunked bodies
-  with no Content-Length.
+  with no Content-Length — by path (see request_body_limits).
 
-  A declared Content-Length over the cap is rejected with 413 before the app
-  runs. Otherwise the body stream is wrapped with a running byte counter; once
-  it crosses the cap we stop feeding the app and signal `http.disconnect`, so
-  the app aborts (a Pydantic endpoint sees a truncated body and 422s) rather
-  than buffering an unbounded body into memory. Pure ASGI (not
-  BaseHTTPMiddleware) so it never itself buffers the body.
+  A declared Content-Length over the path's limit is rejected before the app
+  runs: 413, or 401 when a bigger limit exists for the route but the request
+  carries no usable login. Otherwise the body stream is wrapped with a running
+  byte counter; once it crosses the limit we stop feeding the app and signal
+  `http.disconnect`, so the app aborts rather than buffering an unbounded body
+  into memory, and the client gets the same 413 (or 401) as a declared length,
+  not the app's "error parsing the body". Pure ASGI (not BaseHTTPMiddleware)
+  so it never itself buffers the body.
   """
 
-  def __init__(self, app, max_bytes: int):
+  def __init__(self, app):
     self.app = app
-    self.max_bytes = max_bytes
 
   async def __call__(self, scope, receive, send):
     if scope["type"] != "http":
       return await self.app(scope, receive, send)
-    for name, value in scope.get("headers") or []:
-      if name == b"content-length":
-        try:
-          if int(value) > self.max_bytes:
-            return await self._reject(send)
-        except ValueError:
-          pass
-        break
+    declared, authorization = self._request_headers(scope)
+    limit = request_body_limits.body_limit(
+      scope["method"], scope["path"], authorization, declared,
+    )
+    if declared is not None and declared > limit.max_bytes:
+      return await self._reject(send, limit)
     received = 0
-    disconnected = False
+    exceeded = False
+    response_started = False
 
     async def limited_receive():
-      nonlocal received, disconnected
-      if disconnected:
+      nonlocal received, exceeded
+      if exceeded:
         return {"type": "http.disconnect"}
       message = await receive()
       if message["type"] == "http.request":
         received += len(message.get("body", b""))
-        if received > self.max_bytes:
-          disconnected = True
+        if received > limit.max_bytes:
+          exceeded = True
           return {"type": "http.disconnect"}
       return message
 
-    return await self.app(scope, limited_receive, send)
+    async def limited_send(message):
+      # The app saw a disconnect and answers it with its own error (FastAPI:
+      # 400 "error parsing the body"). Hide that: the real reason is the size.
+      nonlocal response_started
+      if exceeded and not response_started:
+        return
+      response_started = response_started or message["type"] == "http.response.start"
+      await send(message)
 
-  async def _reject(self, send):
+    try:
+      await self.app(scope, limited_receive, limited_send)
+    except Exception:
+      # A route that reads the raw stream may raise on our disconnect instead
+      # of answering; the size is still the reason to report.
+      if not (exceeded and not response_started):
+        raise
+    if exceeded and not response_started:
+      await self._reject(send, limit)
+
+  @staticmethod
+  def _request_headers(scope) -> tuple[int | None, str | None]:
+    """The declared Content-Length (None when absent or unreadable) and the
+    Authorization header."""
+    declared = None
+    authorization = None
+    for name, value in scope.get("headers") or []:
+      if name == b"content-length" and declared is None:
+        try:
+          declared = int(value)
+        except ValueError:
+          pass
+      elif name == b"authorization":
+        authorization = value.decode("latin-1")
+    return declared, authorization
+
+  async def _reject(self, send, limit):
+    status, detail, extra = (
+      (401, "Not authenticated", [(b"www-authenticate", b"Bearer")])
+      if limit.signed_out else (413, "Request body too large.", [])
+    )
     await send({
       "type": "http.response.start",
-      "status": 413,
-      "headers": [(b"content-type", b"application/json")],
+      "status": status,
+      "headers": [(b"content-type", b"application/json"), *extra],
     })
     await send({
       "type": "http.response.body",
-      "body": b'{"detail":"Request body too large."}',
+      "body": json.dumps({"detail": detail}, separators=(",", ":")).encode(),
     })
 
 
@@ -1081,7 +1122,7 @@ class _DatabaseServiceabilityMiddleware:
     return await self.app(scope, receive, send)
 
 
-app.add_middleware(_BodySizeLimitMiddleware, max_bytes=_MAX_REQUEST_BODY_BYTES)
+app.add_middleware(_BodySizeLimitMiddleware)
 
 app.add_middleware(
   CORSMiddleware,

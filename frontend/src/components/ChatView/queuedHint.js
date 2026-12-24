@@ -1,5 +1,5 @@
 // Captions for a waiting owner message must state the REAL reason it waits.
-// The prior copy ("Will send after the current turn finishes") was hardcoded and
+// The first copy ("Will send after the current turn finishes") was hardcoded and
 // rendered even when no turn was active — e.g. a message queued while Möbius was
 // restarting — which read as "stuck". Kept pure and separate so this contract is
 // testable without a DOM, and so any future caller derives the same honest copy.
@@ -17,7 +17,14 @@ export function queuedHint({
     const waiting = `${held} waiting for ${sharedGuest ? 'the owner' : 'you'}`
     return turnActive ? `${waiting}; the rest send after this turn` : waiting
   }
-  if (turnActive) return 'Will send after the current turn finishes'
+  if (turnActive) return 'Sends after this turn'
   if (restarting || !online) return 'Will send when you reconnect'
   return 'Queued to send'
+}
+
+// Whether that reason must be on screen. A message that simply follows the
+// running turn needs no caption; one held for the owner or for a connection
+// does, or it reads as stuck.
+export function queuedHintMatters({ turnActive, online = true, restarting = false, held = 0 }) {
+  return held > 0 || (!turnActive && (restarting || !online))
 }

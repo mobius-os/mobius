@@ -15,6 +15,7 @@ import {
   textSelectionSnapshot,
 } from '../../lib/selectableTextControl.js'
 import { formatRelativeTime, iconKindForSource, mergeNotificationRows } from './notificationsModel.js'
+import ApprovalsScreen, { ApprovalsLine } from './ApprovalsScreen.jsx'
 import './NotificationsView.css'
 
 const ICONS = {
@@ -62,6 +63,8 @@ export default function NotificationsView({
   const [markAllError, setMarkAllError] = useState(false)
   const [dismissState, setDismissState] = useState({})
   const [recoveryState, setRecoveryState] = useState({})
+  // Null, or how the approvals screen was last opened or left: a key press moves focus with it.
+  const [approvals, setApprovals] = useState(null)
 
   // Relative labels are live information, not a one-time formatting pass.
   // Refreshing once a minute keeps an open preview from saying "now" forever.
@@ -112,6 +115,11 @@ export default function NotificationsView({
     setRecoveryState(current => ({ ...current, [notification.id]: 'working' }))
     try {
       const completed = await onRecoveryAction(notification.id, action)
+      if (completed?.cancelled) {
+        // The owner backed out of a question recovering asked: offer it again.
+        setRecoveryState(({ [notification.id]: _working, ...rest }) => rest)
+        return
+      }
       queryClient.setQueryData(notificationQueries.list.key, current => (
         completeNotificationRecovery(current, notification.id, completed.completedAt)
       ))
@@ -142,6 +150,15 @@ export default function NotificationsView({
     } finally {
       setIsMarkingAll(false)
     }
+  }
+
+  if (approvals?.open) {
+    return (
+      <section id="notification-preview" className="notifications notifications--approvals" aria-labelledby="notification-preview-title">
+        <ApprovalsScreen focusBack={approvals.byKey} onOpenTarget={onOpenTarget}
+          onBack={event => setApprovals({ open: false, byKey: event.detail === 0 })} />
+      </section>
+    )
   }
 
   return (
@@ -178,7 +195,8 @@ export default function NotificationsView({
           )}
         </span>
       </div>
-      <div className="notifications__content" ref={contentRef}>
+      <div className="notifications__content" ref={contentRef} aria-busy={isLoading || undefined}>
+        <ApprovalsLine focusLine={approvals?.byKey} onOpen={event => setApprovals({ open: true, byKey: event.detail === 0 })} />
         {confirmClear && (
           <div className="notifications__clear-confirm" role="group" aria-label="Confirm clear notifications">
             <div className="notifications__clear-confirm-copy">
@@ -194,9 +212,6 @@ export default function NotificationsView({
               </button>
             </div>
           </div>
-        )}
-        {isLoading && (
-          <p className="notifications__hint" role="status">Loading…</p>
         )}
         {isError && !historyRows.length && (
           <p className="notifications__hint" role="alert">
@@ -313,7 +328,11 @@ export default function NotificationsView({
                         <button
                           type="button"
                           className="notifications__recovery-action"
-                          disabled={!onRecoveryAction || recoveryStatus === 'working'}
+                          disabled={!onRecoveryAction}
+                          // Not `disabled`: that drops the focus a question
+                          // recovering asks returns here (handleRecovery
+                          // ignores further presses).
+                          aria-disabled={recoveryStatus === 'working' || undefined}
                           onClick={() => handleRecovery(n, recovery)}
                         >
                           {recoveryStatus === 'working' ? 'Restoring…' : recovery.title}
@@ -385,10 +404,7 @@ export default function NotificationsView({
           })}
         </ul>
         {hasNextPage && (
-          <div className="notifications__pagination" ref={paginationRef}>
-            {isFetchingNextPage && (
-              <p className="notifications__hint" role="status">Loading older notifications…</p>
-            )}
+          <div className="notifications__pagination" ref={paginationRef} aria-busy={isFetchingNextPage || undefined}>
             {isFetchNextPageError && (
               <div className="notifications__pagination-error" role="alert">
                 <span>Couldn’t load older notifications.</span>

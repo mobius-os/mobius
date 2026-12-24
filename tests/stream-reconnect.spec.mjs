@@ -22,6 +22,7 @@ import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { testChatAgentSettings, mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { mockLiveRuntime } from './_mockLiveRuntime.mjs'
 import { installControlledChatStream } from './_controlledChatStream.mjs'
+import { watchDeliveryReady } from './_connectivity.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -1226,6 +1227,10 @@ test.describe('Stream reconnection', () => {
     })
 
     await page.setViewportSize({ width: 412, height: 915 })
+    // An answer submitted before delivery is ready is queued on the device and
+    // reads "Confirming answer…" until the transcript records it. This case
+    // covers the direct answer, so Submit waits for the ready verdict.
+    const deliveryReady = await watchDeliveryReady(page)
     await page.goto(`${BASE}/shell/?chat=${CHAT_ID}`, {
       waitUntil: 'domcontentloaded',
     })
@@ -1256,6 +1261,7 @@ test.describe('Stream reconnection', () => {
 
     const submitBtn = page.getByRole('button', { name: 'Submit' })
     await expect(submitBtn).toBeEnabled()
+    await deliveryReady()
     await submitBtn.click()
 
     // The answer stays inside this same durable goal run. Even after this

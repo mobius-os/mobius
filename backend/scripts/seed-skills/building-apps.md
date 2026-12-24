@@ -207,11 +207,13 @@ of the app's source, so it is reviewed, versioned and published with the code:
   don't pick one for them. Never overwrite or
   delete license text that is already there: a remix must keep its
   upstream copyright notices.
-- `store.category` is optional and places the app on a Store shelf. It is a
-  category id from the Store's own list: lowercase letters, digits and
+- Publishing requires `store.category`, which places the app on a Store shelf.
+  It is a category id from the Store's own list: lowercase letters, digits and
   hyphens, at most 40 characters (`productivity`, not `Productivity`). The
   choice is the owner's, made in the Store editor's category picker, so don't
   pick one for them; the editor treats any other value as no category.
+- `store.keywords` is optional: a short list of words people may search for
+  that the name, tagline and description don't use (`["todo"]` for a planner).
 - Screenshots must be truthful and private: capture the app's real UI in an
   empty, demo, or fixture state, never the owner's own records, names,
   accounts, chats, or machines. Build a small demo state if the app has none.
@@ -394,6 +396,10 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **System packages and other installs.** Anything else the app needs installed
+  in the container, such as a Debian package or a global npm tool, is lost on
+  the next image unless `mobius.json` declares it under `"setup"`. The format
+  and the rule are in `platform-maintenance.md` ("Dependencies").
 - **A model provider (models in the picker for every chat and agent).**
   `"model_provider"` declares one HTTPS provider, its vault key and its models;
   the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
@@ -875,6 +881,8 @@ const { entries: records, complete: recordsComplete } =
 window.mobius.online                        // boolean
 await window.mobius.storage.pendingCount()  // unsynced writes — for sync logic only, never rendered as UI
 ```
+
+`set()`, `setText()`, `setBlob()` and `remove()` resolve `{ synced: true }` once the server accepted the write (removing a path that is already absent counts) and `{ queued: true }` when the server has not accepted it yet: it is saved on this device only and syncs later, or a newer write on the same path replaced it and reports its own outcome. A write the server refuses rejects with an error whose `code` is `'dead_letter'` (with its HTTP `status`), and the local copy returns to the server's value. Catch it where the person acted and tell them; never report a refused delete as done.
 
 Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path; where a lost edit would matter, either store one file per record (`items/<uuid>.json`) so concurrent edits to different records don't clobber, or compare-and-swap a genuinely shared file (below). In the default opaque shell frame, use `window.mobius.storage`: raw IndexedDB/OPFS cannot open under an opaque origin. A future reviewed high-capability/per-app-origin architecture may add those APIs without weakening the shell-origin default; do not restore `allow-same-origin` to get them today.
 

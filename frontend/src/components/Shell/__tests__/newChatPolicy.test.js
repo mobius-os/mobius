@@ -5,6 +5,8 @@ import { runInNewContext } from 'node:vm'
 
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   createdChatDetailCache,
   currentReusableEmptyChat,
   detailIsUntouchedEmptyChat,
@@ -12,6 +14,7 @@ import {
   clearNewChatIntent,
   mergeChatListWithCreatedGuards,
   mintNewChatIntentId,
+  nextNewChatIntent,
   newChatIsAllocating,
   newChatPresentationIsCurrent,
   resumedNewChatPresentation,
@@ -26,9 +29,11 @@ import {
   reusableProjectEmptyChat,
   startingChatReusesBlank,
   validNewChatIntentId,
+  withNewChatChoice,
   writeNewChatIntent,
 } from '../newChatPolicy.js'
 import { chatQueries } from '../../../hooks/queries.js'
+import { chatDetailCacheValue } from '../../../lib/chatDetailCache.js'
 
 const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
 const chatViewSource = readFileSync(
@@ -99,6 +104,19 @@ test('New chat resumes its open intent until the list shows that chat in use', (
   assert.equal(resumableNewChatIntent(intent, [blank], { recoveredChatIds: new Set([chatId]) }), null)
 })
 
+test('a chat whose cached transcript holds messages is used, whatever the list says', () => {
+  const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const intent = { chatId, status: 'materialized' }
+  const holdsMessages = id => id === chatId
+  assert.equal(resumableNewChatIntent(intent, [], { holdsMessages }), null, 'not listed yet')
+  assert.equal(resumableNewChatIntent(intent, [empty(chatId)], { holdsMessages }), null, 'listed as empty')
+  assert.equal(currentReusableEmptyChat([empty(chatId)], { activeChatId: chatId, holdsMessages }), null)
+  assert.equal(cachedDetailHoldsMessages(undefined), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [] }), false)
+  assert.equal(cachedDetailHoldsMessages({ messages: [{}] }), true)
+  assert.equal(cachedDetailHoldsMessages({ messages: [], pending_messages: [{}] }), true)
+})
+
 test('reconcileNewChatIntentCreate rotates only on authoritative conflicts', () => {
   const mint = () => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
   const id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -141,7 +159,7 @@ test('a superseded create waiter cannot rotate the reopened New Chat draft', () 
   const durableDraftRead = rotate.indexOf('await readComposerDraftAsync(intentId)')
   const draftCopy = rotate.indexOf('persistComposerDraft(')
   const pointerMove = rotate.indexOf(
-    "rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating' })",
+    "rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating', replaces: intentId })",
   )
 
   assert.ok(ownerCheck >= 0, 'rotation must claim the live presentation')
@@ -456,6 +474,67 @@ test('running, recovered, streaming, and populated active chats are rejected', (
   assert.equal(currentReusableEmptyChat([empty('active')], {
     ...options, streamingChatIds: new Set(['active']),
   }), null)
+})
+
+test('before the list loads, the active chat the open intent created is reused unlisted', () => {
+  const id = '10000000-0000-4000-8000-000000000098'
+  const intent = { chatId: id, status: 'materialized' }
+  const early = { activeChatId: id, listLoaded: false, intent, showsBlank: () => true }
+  assert.deepEqual(currentReusableEmptyChat([], early), { id })
+  assert.deepEqual(currentReusableEmptyChat(undefined, early), { id })
+  // Ids compare as the intent stores them (lowercased).
+  assert.deepEqual(currentReusableEmptyChat([], { ...early, activeChatId: id.toUpperCase() }),
+    { id: id.toUpperCase() })
+  // A listed row still decides, as it always did.
+  assert.equal(currentReusableEmptyChat([empty(id, { has_messages: true })], early), null)
+  const listed = empty(id)
+  assert.equal(currentReusableEmptyChat([listed], early), listed)
+})
+
+test('an unlisted active chat is otherwise never reused', () => {
+  const id = '10000000-0000-4000-8000-000000000098'
+  const intent = { chatId: id, status: 'materialized' }
+  const early = { activeChatId: id, listLoaded: false, intent, showsBlank: () => true }
+  // Its detail has not loaded, or does not show an untouched chat.
+  assert.equal(currentReusableEmptyChat([], { ...early, showsBlank: () => false }), null)
+  assert.equal(currentReusableEmptyChat([], { ...early, showsBlank: undefined }), null)
+  // Loaded without it: deleted elsewhere, or beyond the first page.
+  assert.equal(currentReusableEmptyChat([], { ...early, listLoaded: true }), null)
+  // The default is the loaded list, so existing callers are unchanged.
+  assert.equal(currentReusableEmptyChat([], { ...early, listLoaded: undefined }), null)
+  // No intent, or one not yet created (or failed): only the server row proves it exists.
+  assert.equal(currentReusableEmptyChat([], { ...early, intent: null }), null)
+  assert.equal(currentReusableEmptyChat([], { ...early, intent: { ...intent, status: 'allocating' } }), null)
+  assert.equal(currentReusableEmptyChat([], { ...early, intent: { ...intent, status: 'failed' } }), null)
+  // An intent for another chat.
+  assert.equal(currentReusableEmptyChat([], {
+    ...early, intent: { chatId: '10000000-0000-4000-8000-000000000099', status: 'materialized' },
+  }), null)
+  // Known to hold messages, streaming, or recovering.
+  assert.equal(currentReusableEmptyChat([], { ...early, holdsMessages: () => true }), null)
+  assert.equal(currentReusableEmptyChat([], { ...early, streamingChatIds: new Set([id]) }), null)
+  assert.equal(currentReusableEmptyChat([], { ...early, recoveredChatIds: new Set([id]) }), null)
+})
+
+test('only a complete, untouched cached detail shows a blank', () => {
+  const blank = chatDetailCacheValue({
+    messages: [], total: 0, offset: 0, pending_messages: [], provider: 'codex',
+    created_by_app_id: null, session_id: null,
+  })
+  assert.equal(cachedDetailShowsBlank(blank), true)
+  for (const detail of [
+    undefined,
+    null,
+    {},
+    chatDetailCacheValue({}),
+    { ...blank, messages: [{}], total: 1 },
+    { ...blank, total: 1 },
+    { ...blank, pending_messages: [{}] },
+    { ...blank, running: true },
+    { ...blank, pending_question_id: 'q' },
+    { ...blank, chatInfo: { ...blank.chatInfo, session_id: 's' } },
+    { ...blank, chatInfo: { ...blank.chatInfo, created_by_app_id: 4 } },
+  ]) assert.equal(cachedDetailShowsBlank(detail), false)
 })
 
 test('id comparison is stable across numeric and string representations', () => {
@@ -976,4 +1055,84 @@ test('the restore deletion probe defers to New Chat before probing and before cl
   const close = effect.indexOf("type: 'CLOSE_TAB'")
   assert.ok(guardBeforeProbe >= 0 && guardBeforeProbe < probe)
   assert.ok(probe < guardAfterProbe && guardAfterProbe < close)
+})
+
+const pickOf = model => ({ provider: 'codex', agent_settings_json: { model } })
+const savedPick = pick => Response.json({
+  provider: pick.provider, agent_settings_json: pick.agent_settings_json, effective: pick.agent_settings_json,
+})
+
+test('a model picked before the chat row exists becomes the created chat, last pick winning', async () => {
+  const created = { ...empty('early-pick'), detail: { provider: 'claude', messages: [] } }
+  let choice = pickOf('first')
+  const saves = []
+  const chat = await withNewChatChoice(created, () => choice, async pick => {
+    saves.push(pick.agent_settings_json.model)
+    // Another tap lands while the first pick is being saved.
+    if (saves.length === 1) choice = pickOf('second')
+    return savedPick(pick)
+  })
+  assert.deepEqual(saves, ['first', 'second'])
+  assert.equal(chat.provider, 'codex')
+  assert.deepEqual(chat.detail.effective_agent_settings, { model: 'second' })
+  assert.deepEqual(chat.detail.messages, [])
+})
+
+test('creating a chat without a pick saves nothing', async () => {
+  const created = empty('no-pick')
+  assert.equal(await withNewChatChoice(created, () => null, () => assert.fail('saved')), created)
+})
+
+test('only 409 and 422 refuse a pick; sign-in, timeout, rate and server errors keep it', async () => {
+  const choice = pickOf('gone')
+  const failWith = status => withNewChatChoice(
+    empty('refused'), () => choice, async () => new Response('', { status }),
+  )
+  for (const status of [409, 422]) await assert.rejects(failWith(status), { refused: true })
+  for (const status of [401, 408, 429, 500, 503]) {
+    await assert.rejects(failWith(status), { refused: false })
+  }
+})
+
+test('refusing a pick the owner has already replaced saves the newer one instead', async () => {
+  let choice = pickOf('first')
+  const chat = await withNewChatChoice(empty('superseded'), () => choice, async pick => {
+    if (pick.agent_settings_json.model !== 'first') return savedPick(pick)
+    choice = pickOf('second')
+    return new Response('', { status: 409 })
+  })
+  assert.deepEqual(chat.detail.effective_agent_settings, { model: 'second' })
+})
+
+test('a pick survives a reload, a status change and an id rotation with its creation', () => {
+  const storage = new MemoryStorage()
+  const first = '99999999-9999-4999-8999-999999999999'
+  const rotated = '88888888-8888-4888-8888-888888888888'
+  const choice = pickOf('early')
+
+  let intent = nextNewChatIntent(null, { chatId: first, status: 'allocating' })
+  intent = nextNewChatIntent(intent, { ...intent, choice })
+  writeNewChatIntent(intent, storage)
+  intent = readNewChatIntent(storage)
+  assert.deepEqual(intent.choice, choice)
+
+  intent = nextNewChatIntent(intent, { chatId: first, status: 'failed' })
+  intent = nextNewChatIntent(intent, { chatId: rotated, status: 'allocating', replaces: first })
+  assert.deepEqual(intent, { chatId: rotated, status: 'allocating', choice })
+})
+
+test('a pick never reaches another New Chat or outlives the created chat', () => {
+  const previous = { chatId: 'mine', status: 'failed', choice: pickOf('early') }
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'other', status: 'allocating' }),
+    { chatId: 'other', status: 'allocating' },
+  )
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'mine', status: 'materialized' }),
+    { chatId: 'mine', status: 'materialized' },
+  )
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'mine', status: 'failed', choice: null }),
+    { chatId: 'mine', status: 'failed' },
+  )
 })

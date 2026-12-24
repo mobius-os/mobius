@@ -445,6 +445,43 @@ def effective_status(project_id: str, entry: dict[str, Any]) -> str:
   return "idle"
 
 
+# What an agent is shown of failed builds: the newest few, each log's end.
+_FAILED_BUILDS_SHOWN = 3
+_FAILED_BUILD_LOG_BYTES = 2000
+
+
+def failed_builds(project, root: Path) -> list[dict[str, Any]]:
+  """The project's newest failed builds with the end of each build log.
+
+  An agent in a shared project works in a copy without ``artifacts``, so this
+  is the only way it can learn why a build failed.
+  """
+  failed = sorted(
+    (e for e in read_artifacts(project) if effective_status(project.id, e) == "error"),
+    key=lambda entry: str(entry.get("updated_at") or ""), reverse=True,
+  )
+  shown = []
+  for entry in failed[:_FAILED_BUILDS_SHOWN]:
+    try:
+      log_fd = open_project_file(root, "artifacts", entry["id"], "build.log")
+    except OSError:
+      tail = b""
+    else:
+      try:
+        size = os.fstat(log_fd).st_size
+        tail = os.pread(log_fd, _FAILED_BUILD_LOG_BYTES, max(0, size - _FAILED_BUILD_LOG_BYTES))
+      finally:
+        os.close(log_fd)
+    shown.append({
+      "artifact": str(entry.get("name") or entry["id"])[:200],
+      "source": str(entry.get("source") or "")[:500],
+      # Still stored as building: the server stopped before it could finish.
+      "interrupted": entry.get("status") == "building",
+      "log_end": strip_terminal_noise(tail.decode("utf-8", errors="replace")).strip(),
+    })
+  return shown
+
+
 def start_build(project_id: str, artifact_id: str) -> asyncio.Task:
   """Schedule ``run_build`` and register it in the live task registry.
 

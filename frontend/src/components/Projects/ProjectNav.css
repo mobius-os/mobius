@@ -33,38 +33,30 @@
   flex-direction: column;
   padding: 0 8px 8px;
 }
-.project-nav__level--in { padding-top: 10px; }
-.project-nav__top {
-  display: flex;
-  align-items: center;
-  min-height: 40px;
-}
+/* One level in starts with its name, which steps back; its end holds what that
+   level adds (Add to Files, or what changed in all). */
+.project-nav__subtitle { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; }
+.project-nav__subtitle h2 { min-width: 0; margin: 0; }
 /* Prefixed so these outrank the workspace's `button { font: inherit }`. */
 .project-nav .project-nav__back {
-  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 10px;
   min-height: 36px;
-  padding: 0 10px 0 6px;
+  padding: 0 12px 0 11px;
   border: 0;
   border-radius: 10px;
-  color: var(--muted);
+  color: var(--text);
   background: transparent;
-  font: 400 14px/20px var(--font);
+  font: 600 15px/20px var(--font);
   cursor: pointer;
 }
+.project-nav__back > svg { flex: none; color: var(--muted); }
 .project-nav__back span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-nav__back:hover { color: var(--text); background: var(--surface); }
-.project-nav__subtitle {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  margin: 4px 0 6px;
-  padding: 0 12px;
-}
-.project-nav__subtitle h2 { margin: 0; color: var(--text); font: 600 17px/22px var(--font); }
+@media (hover: hover) { .project-nav__back:hover { background: color-mix(in srgb, var(--text) 5%, transparent); } }
+.project-nav__aside { flex: none; display: flex; align-items: center; padding-right: 4px; }
+.project-finder__totals { display: inline-flex; align-items: center; gap: 6px; padding-right: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .project-nav__sub { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
 
 .project-nav__icon {
@@ -90,27 +82,20 @@
   gap: 8px;
   height: 58px;
   margin-bottom: 8px;
-  padding: 0 2px 0 0;
+  padding: 0 10px 0 9px;
 }
-.project-nav__header .project-identity-icon { flex: 0 0 auto; }
-.project-nav__home { margin-right: -2px; }
-.project-nav__name { flex: 1; min-width: 0; display: grid; }
-/* Prefixed so these outrank the workspace's `button { font: inherit }`. */
-.project-nav .project-nav__title {
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  overflow: hidden;
-  color: var(--text);
-  background: transparent;
-  font: 600 17px/22px var(--font);
-  letter-spacing: 0;
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.project-nav button.project-nav__title { cursor: text; }
-.project-nav__name .project-workspace__rename input { width: 100%; font: 600 17px/22px var(--font); letter-spacing: 0; }
+/* Back and the name line up with the rows' icons and labels below. */
+.project-nav__header .project-nav__home { margin-right: -9px; }
+/* Also a phone's bar (.project-workspace__bar). */
+.project-nav__home { color: var(--text); }
+.project-nav__name { flex: 1; min-width: 0; display: grid; justify-items: start; }
+.project-nav__name > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Prefixed so it outranks the workspace's `button { font: inherit }`. */
+.project-nav__name .project-nav__title { padding: 0; border: 0; color: var(--text); background: transparent; font: 600 17px/21px var(--font); text-align: left; }
+.project-nav__name button.project-nav__title { cursor: text; }
+.project-nav__in-front { color: var(--muted); font: 400 12px/15px var(--font); }
+.project-nav__name .project-workspace__rename { width: 100%; max-width: none; }
+.project-nav__name .project-workspace__rename input { width: 100%; font: 600 17px/22px var(--font); }
 .project-nav__scroll {
   flex: 1;
   min-height: 0;
@@ -123,33 +108,15 @@
 }
 .project-nav__scroll::-webkit-scrollbar { display: none; }
 .project-nav__row:disabled { opacity: .5; cursor: default; }
-.project-nav__row .drawer__item-count { font-size: 12px; }
+.project-nav__row .drawer__item-count { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; font-size: 12px; }
 .project-nav__group { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
-/* An open item on a phone: its row (the Möbius sidebar's .drawer__row), and
-   a close button the row's height. */
-.project-nav .project-nav__close {
-  flex: 0 0 auto;
-  width: 44px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: 10px;
-  color: var(--muted);
-  background: transparent;
-  height: 100%;
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .project-nav__close:hover { color: var(--text); background: var(--surface); }
-}
-
 /* Artifacts: the Möbius sidebar's Apps carousel (Drawer.css .drawer__apps-card,
    ui/IconStrip.css). */
 .project-nav__artifacts { flex: none; }
 
 /* The project's chats: the Möbius sidebar's own rows under a Chats label. */
 .project-nav__chats { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
+.project-nav__chats[hidden] { display: none; }
 .project-nav__chats .project-chats__list { display: flex; flex-direction: column; gap: 1px; }
 .project-chat-row__status { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 /* Chat titles share the Möbius sidebar's desktop chat-row line height. */
@@ -159,38 +126,24 @@
 .project-nav__empty { margin: 4px 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .project-nav :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-/* ── A phone's drawer: the same navigation over the project ─────────────── */
-.project-nav-overlay { position: absolute; inset: 0; z-index: 40; pointer-events: none; }
+/* ── A phone's drawer: the same navigation as a screen of its own ────────── */
+/* It covers the project's page under the bar: one screen at a time. */
+.project-nav-overlay { position: absolute; inset: var(--project-bar-height) 0 0; overflow: hidden; z-index: 40; pointer-events: none; }
 .project-nav-overlay.is-open { pointer-events: auto; }
-.project-nav-overlay__scrim {
-  position: absolute;
-  inset: 0;
-  padding: 0;
-  border: 0;
-  background: rgba(0, 0, 0, .45);
-  opacity: 0;
-  transition: opacity .2s ease;
-  cursor: default;
-}
-.project-nav-overlay.is-open .project-nav-overlay__scrim { opacity: 1; }
 .project-nav--overlay {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: min(340px, 86%);
+  inset: 0;
   border-right: 0;
   transform: translateX(-102%);
   transition: transform .22s cubic-bezier(0.2, 0, 0, 1);
 }
-.project-nav-overlay.is-open .project-nav--overlay { transform: none; box-shadow: 0 0 40px rgba(0, 0, 0, .3); }
-.project-nav--overlay .project-nav__level { padding: 0 10px max(16px, env(safe-area-inset-bottom)); }
-.project-nav--overlay .project-nav__level--in { padding-top: 4px; }
-.project-nav--overlay .project-nav__top { min-height: 52px; }
-.project-nav--overlay .project-nav__back { min-height: 44px; }
+.project-nav-overlay.is-open .project-nav--overlay { transform: none; }
+/* The levels' and the bottom row's edges on a phone. */
+.project-nav--overlay .project-nav__level { padding: 10px 10px 8px; }
+.project-nav--overlay .drawer__group--bottom { margin: 0 10px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+.project-nav--overlay .project-nav__subtitle h2 { padding: 0 12px; font: 600 15px/20px var(--font); }
 .project-nav--overlay .project-nav__icon { width: 44px; height: 44px; }
 @media (prefers-reduced-motion: reduce) {
-  .project-nav-overlay__scrim,
   .project-nav--overlay { transition: none; }
 }
 
@@ -200,18 +153,12 @@
 .project-finder-side { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .project-finder-side .project-finder__explorer-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
 .project-finder-side .project-finder__explorer-scroll::-webkit-scrollbar { display: none; }
-.project-finder-side .project-finder__bar { padding: 0 2px 0 4px; border: 0; }
 .project-finder-side .project-tree__row { min-height: 34px; border-radius: 8px; }
 @media (hover: none) { .project-finder-side .project-tree__row { min-height: 44px; } }
 /* The open file reads in medium weight; its name keeps a changed file's
    status colour, and is plain text otherwise. */
 .project-finder-side .project-tree__row--active .project-tree__name { font-weight: 500; }
 .project-finder-side .project-tree__row--active .project-tree__name:not([class*="project-tree__name--"]) { color: var(--text); }
-/* The filter's focus marks the whole pill with the neutral edge, as the name
-   row does, instead of the accent ring hugging (and clipping) the bare input. */
-.project-finder-side .project-finder__search { padding: 0 8px 0 4px; border-radius: 8px; }
-.project-finder-side .project-finder__search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-nav .project-finder-side .project-finder__search input:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
 /* Move…: the item's name before the destination field. */
 .project-name-row__prefix { flex: 0 1 auto; max-width: 45%; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 .project-finder-side .project-tree__main { padding-left: calc(8px + var(--tree-depth, 0) * 14px); font-size: 14px; }
@@ -228,23 +175,8 @@
 }
 .project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
 
-/* Changes, one level in: branch and line counts on one row, every line on
-   the same 12px edge as the "Changes" title above. */
-.project-finder__changes-view .project-finder__git-controls { flex-wrap: nowrap; padding: 4px 12px 12px; }
-.project-finder__changes-view .project-finder__git-controls .project-finder__diff-total { margin-left: auto; }
-.project-finder__changes-view .project-finder__git-controls .project-finder__git-summary { margin-right: 0; }
-.project-finder__changes-view .project-finder__commit { border-bottom: 0; }
-.project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; padding: 0 4px; }
-/* "1 changed" beside the Files title: small and quiet, like the Files row's
-   own count. Prefixed to outrank the workspace's `button { font: inherit }`. */
-.project-nav .project-nav__subtitle .project-changes-count { margin-left: auto; color: var(--muted); font: 500 12.5px/1 var(--font); }
-.project-nav .project-nav__subtitle .project-changes-count:hover { color: var(--text); }
-/* The workspace's `button { font: inherit }` would give these the sidebar's
-   15px; keep the Finder's own sizes. */
-.project-nav .project-finder-side .project-finder__version-action { font-size: 11px; font-weight: 650; }
-.project-nav .project-finder-side .project-finder__commit input { min-height: 34px; font-size: 13px; }
-.project-nav .project-finder-side .project-finder__commit button { min-height: 34px; font-size: 11px; font-weight: 700; }
-
+/* Changes, one level in: every row on the same edges as the tree's. */
+.project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; max-height: none; padding: 0; }
 /* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle,
    and at its end the owner's "add an existing chat" button. */
 .project-nav__chats-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-right: 6px; }
@@ -258,7 +190,8 @@
 .project-nav__viewport { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .project-nav--resizing,
 .project-nav--resizing * { cursor: col-resize !important; user-select: none !important; }
-.project-nav__level--home .drawer__group--bottom { flex: none; }
+.project-nav .drawer__group--bottom { flex: none; }
+.project-nav:not(.project-nav--overlay) .drawer__group--bottom { margin: 0 8px; padding-bottom: 8px; }
 @media (min-width: 1024px) {
-  .project-nav:not(.project-nav--overlay) .project-nav__level { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .project-nav:not(.project-nav--overlay) .drawer__group--bottom { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }

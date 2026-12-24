@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now, parse_time, pending_step,
-  read_state, record_run, update_state,
+  KEEPS_OWNER_STEP, OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now,
+  owner_step, parse_time, pending_step, read_state, record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -80,8 +80,17 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   applied: dict = {}
 
   def commit(state: dict) -> None:
+    if was_restarting and state.get("pending") != snapshot["pending"]:
+      # Its restart was refused while this tick watched it, and that already
+      # settled this attempt (``_settle_refused_restart``).
+      applied["result"] = RunResult(None)
+      return
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
+    if snapshot.get("pending") and state.get("pending") != snapshot["pending"]:
+      # The owner cancelled that step while this tick was looking at it.
+      applied["result"] = RunResult(None)
+      return
     res = result
     if (res.pending and not state["schedule"].enabled
         and (res.pending["stage"] in ("restart", "agent")
@@ -90,8 +99,15 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
     state["pending"] = res.pending
+    step = owner_step(state)
+    if res.outcome == "skipped_unfinished" and step and step == state.get("last_run"):
+      # The earlier line still names the owner's step. A skip would bury it
+      # and send a second notice, so the record stays as that run left it.
+      applied["result"] = RunResult(None)
+      return
     # A postponed restart stays owed to its release until the next run retries it.
-    state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
+    if res.outcome not in KEEPS_OWNER_STEP:
+      state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
     if res.outcome is not None:
       record_run(state, res.outcome, target_sha=res.target_sha,
                  chat_id=res.chat_id, detail=res.detail)
@@ -102,7 +118,29 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   if result.outcome is not None and OUTCOMES[result.outcome].title:
     await _notify(session_factory, state["last_run"])
   if result.pending and result.pending["stage"] == "restarting" and not was_restarting:
-    _start_restart()
+    _start_restart(session_factory, result.pending)
+
+
+async def _settle_refused_restart(
+  session_factory, attempt: PendingStep, refusal: restart_util.RestartSourceInvalid,
+) -> None:
+  """End exactly the attempt whose restart the last check refused, as the
+  check before it does (``_await_quiet``). The update stays ready: the next
+  run or Settings' own Restart starts a fresh attempt."""
+  settled = False
+
+  def commit(state: dict) -> None:
+    nonlocal settled
+    if state.get("pending") != attempt:
+      return
+    state["pending"] = None
+    record_run(state, "needs_help", target_sha=attempt["target_sha"],
+               chat_id=attempt["chat_id"], detail=str(refusal))
+    settled = True
+
+  state = await asyncio.to_thread(update_state, commit)
+  if settled:
+    await _notify(session_factory, state["last_run"])
 
 
 async def _notify(session_factory, run: dict) -> None:
@@ -120,12 +158,18 @@ async def _notify(session_factory, run: dict) -> None:
     )
 
 
-def _start_restart() -> None:
+def _start_restart(session_factory, attempt: PendingStep) -> None:
   """Restart outside the supervisor task: the drain stops supervisors, and it
   must not cancel the restart it is part of."""
   global _restart_task
+
+  async def restart() -> None:
+    refusal = await restart_util.restart_this_worker()
+    if refusal is not None:
+      await _settle_refused_restart(session_factory, attempt, refusal)
+
   _restart_task = asyncio.create_task(
-    restart_util.restart_this_worker(), name="mobius:platform-auto-update-restart",
+    restart(), name="mobius:platform-auto-update-restart",
   )
 
 
@@ -284,21 +328,45 @@ async def _catch_up_finished(state: dict) -> None:
   Last run says Updated (at the run's own time) instead of asking for a step
   that no longer exists."""
   last = state.get("last_run")
-  if not last or last["outcome"] not in WAITS_FOR_OWNER:
+  line = last if last and last["outcome"] in WAITS_FOR_OWNER else None
+  # A step kept through a later failed check is watched under that newer line.
+  waiting = line or owner_step(state)
+  if not waiting:
     return
   try:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
     return
-  if not await asyncio.to_thread(_installed, status, last["target_sha"]):
+  if not await asyncio.to_thread(_installed, status, waiting["target_sha"]):
+    await _stand_down(state, status)
     return
 
   def mutate(fresh: dict) -> None:
     if fresh.get("pending") or fresh.get("last_run") != last:
       return
+    if not line:
+      fresh["owner_step"] = None
+      return
     record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
     fresh["last_run"]["at"] = last["at"]
+
+  await asyncio.to_thread(update_state, mutate)
+
+
+async def _stand_down(state: dict, status: dict) -> None:
+  """With the schedule off no later run looks at the update again, so the
+  owner's step is dropped once nothing is half-done: they cancelled or
+  declined it, and Settings offers it again by itself."""
+  step = owner_step(state)
+  if state["schedule"].enabled or not step:
+    return
+  if await asyncio.to_thread(_half_done, status, step["target_sha"]):
+    return
+
+  def mutate(fresh: dict) -> None:
+    if owner_step(fresh) == step and not fresh["schedule"].enabled:
+      fresh["owner_step"] = None
 
   await asyncio.to_thread(update_state, mutate)
 
@@ -330,6 +398,20 @@ def _installed(status: dict, target: str | None) -> bool:
   )
 
 
+def _half_done(status: dict, target: str | None) -> bool:
+  """The run's release is parked, prepared, or installed and waiting for its
+  restart, itself or inside a newer one. Another release's update does not count."""
+  unfinished = status["unfinished_update"]
+  if unfinished is None and status["state"] == "conflict":
+    return True
+  if unfinished and platform_update.release_contains(target, unfinished["target_sha"]):
+    return True
+  return bool(
+    status["needs_restart"]
+    and platform_update.release_contains(target, status["installed_release_sha"])
+  )
+
+
 def _ended(pending: PendingStep, status: dict) -> RunResult:
   """The outcome once nothing more is happening for this update."""
   target, chat_id = pending["target_sha"], pending["chat_id"]
@@ -356,6 +438,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
       return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
   try:
+    await asyncio.to_thread(restart_util.wait_for_restart_source)
     await asyncio.to_thread(restart_util.validate_restart_source)
   except restart_util.RestartSourceInvalid as exc:
     return RunResult("needs_help", target, chat_id, detail=str(exc))

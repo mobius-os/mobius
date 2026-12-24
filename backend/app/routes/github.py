@@ -1162,7 +1162,9 @@ class ContributionStackSubmitRequest(BaseModel):
   record_ids: list[str]
   publication_stage: Literal["draft", "ready"] = "draft"
   # The frozen records the owner confirmed, one per record id, including the
-  # chain's public and deferred context. Omitted only by legacy callers.
+  # chain's public and deferred context. Publication refuses missing or
+  # changed records before its first write (confirmed_publication_records);
+  # the field is optional only so a missing one is a plain 400, not a 422.
   expected_records: list[dict] | None = None
 
 
@@ -1178,8 +1180,8 @@ class ContributionSubmitBody(BaseModel):
   # A ready PR requests review immediately; draft remains the compatibility
   # default for callers that have not yet added that explicit approval copy.
   publication_stage: Literal["draft", "ready"] = "draft"
-  # The frozen record the owner confirmed. Publication refuses any changed
-  # proposal before its first write; omitted only by legacy callers.
+  # The frozen record the owner confirmed. Publication refuses a missing or
+  # changed proposal before its first write (confirmed_publication_records).
   expected_record: dict | None = None
 
 
@@ -1196,7 +1198,7 @@ def _assert_confirmed_publication(
   app_id: int,
   expected_nonce: str | None,
   record_ids: list[str],
-  confirmed: dict[str, dict] | None,
+  confirmed: dict[str, dict],
   stack: bool,
   phase_actions: frozenset[str],
   submitter: str,
@@ -1206,8 +1208,6 @@ def _assert_confirmed_publication(
   ``phase_actions`` and ``submitter`` are exactly the values the caller's
   claim uses, so a refusal certifies the same write phase it would claim.
   """
-  if confirmed is None:
-    return
   if stack and not 2 <= len(record_ids) <= 12:
     raise HTTPException(
       status_code=400,

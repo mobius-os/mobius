@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 3
+CONTRACT_REVISION = 4
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -205,8 +205,10 @@ TOOL_DEFINITIONS = {
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
         },
         "task": {"type": "string", "minLength": 1},
+        # The control server lists the run's live providers as this enum
+        # (MOBIUS_HELPER_PROVIDERS): apps register providers at runtime.
         "provider": {
-          "type": "string", "enum": ["claude", "codex", "mobius"],
+          "type": "string",
           "description": "Omit to use this chat's provider.",
         },
         "model": {"type": "string", "description": "Exact live model id or supported alias. Omit for this turn's model or an explicit owner preference."},
@@ -1125,4 +1127,5 @@ REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
   3: "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
+  4: "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
 }

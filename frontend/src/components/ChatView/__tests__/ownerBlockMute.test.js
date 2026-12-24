@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { FOLLOW_STICK_BAND_PX } from '../scroll/policy.js'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted mute test')
@@ -40,6 +41,70 @@ const blockFacts = page => block(page).evaluate(row => {
     picked: [...row.querySelectorAll('[aria-checked="true"]')].map(node => node.textContent),
     top: Math.round(box.top), height: Math.round(box.height),
   }
+})
+
+test('phone arrow yields to a visible final owner Submit, but returns for clipping and newer rows', { skip }, async () => {
+  const [, viewport, mobile] = SIZES[0]
+  await withPage(viewport, mobile, '&readable=1', async page => {
+    const submit = block(page).locator('.owner-requests__foot .qcard__submit')
+    const arrow = page.locator('.chat__jump-latest')
+    await submit.waitFor()
+    await settled(page)
+    // Submit sits just above the composer with only the reply's footer row
+    // left below: the reader is far enough up that the arrow would show, on a
+    // page whose one control is already in reach.
+    const away = await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true }))
+      scroller.scrollTop += node.getBoundingClientRect().bottom
+        - document.querySelector('.chat__foot').getBoundingClientRect().top + 4
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+    })
+    assert.ok(away > FOLLOW_STICK_BAND_PX, `the reader is away from the latest row: ${away}`)
+    await settled(page)
+    const geometry = () => submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      const target = node.getBoundingClientRect()
+      return { top: target.top, bottom: target.bottom,
+        scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight,
+        viewportTop: scroller.getBoundingClientRect().top,
+        footTop: document.querySelector('.chat__foot').getBoundingClientRect().top }
+    })
+    const visible = await geometry()
+    assert.ok(visible.top >= visible.viewportTop && visible.bottom < visible.footTop,
+      `Submit should fit above composer: ${JSON.stringify(visible)}`)
+    assert.equal(await arrow.count(), 0, 'visible final Submit owns the phone footer')
+    if (process.env.QA_SHOTS_DIR) {
+      await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-visible.png') })
+    }
+
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -140, bubbles: true }))
+      scroller.scrollTop -= 140
+    })
+    const clipped = await geometry()
+    assert.ok(clipped.bottom > clipped.footTop, `Submit should be clipped: ${JSON.stringify(clipped)}`)
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-clipped.png') })
+    }
+
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 140, bubbles: true }))
+      scroller.scrollTop += 140
+      const newer = document.createElement('li')
+      newer.className = 'chat__msg'
+      newer.textContent = 'Newer transcript row'
+      node.closest('.chat__list').append(newer)
+    })
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-newer-row.png') })
+    }
+  })
 })
 
 for (const [device, viewport, mobile] of SIZES) {

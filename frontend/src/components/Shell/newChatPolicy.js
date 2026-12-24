@@ -15,9 +15,13 @@ export function stageVerifiedNewChatHandoff(chatId, input, {
   return readHandoff(chatId)?.autoSendDraft === text
 }
 
+// 'queue' has no request to repeat. After 'refused' only the owner goes on: a
+// reconnect must not send their message on a model they did not choose.
+const OWNER_ONLY_FAILURES = new Set(['queue', 'refused'])
+
 /** A failed allocation retries only after the shared owner proves recovery. */
 export function shouldRetryNewChatAllocation(presentation, recoveryGeneration) {
-  if (!presentation?.failure || presentation.failure === 'queue') return false
+  if (!presentation?.failure || OWNER_ONLY_FAILURES.has(presentation.failure)) return false
   if (presentation.materialized) return false
   return recoveryGeneration > (presentation.failedAtRecoveryGeneration ?? 0)
 }
@@ -26,7 +30,7 @@ export function shouldRetryNewChatAllocation(presentation, recoveryGeneration) {
 export function failedNewChatPresentation(current, verdict, recoveryGeneration) {
   return {
     ...current,
-    failure: verdict === 'offline' ? 'offline' : 'error',
+    failure: verdict === 'offline' || verdict === 'refused' ? verdict : 'error',
     failedAtRecoveryGeneration: recoveryGeneration,
   }
 }
@@ -131,47 +135,81 @@ export function enteredEmptySingleScreen(previous, next) {
  * different: keeping an already-open blank open is the intended no-op that
  * prevents repeated taps from manufacturing duplicate blanks. Deferred
  * navigation may also capture this identity, but validates it before routing.
+ *
+ * Until the first live list read lands (`listLoaded` false), the active chat
+ * may simply not be listed yet. If it is the open New Chat `intent` the server
+ * already created ('materialized') and its loaded detail `showsBlank`, it
+ * stands in for its row and the same rule applies to it. Without both, or once
+ * the list has loaded without the row (deleted elsewhere, or past the first
+ * page), an unlisted chat is never reused.
  */
 export function currentReusableEmptyChat(chats, {
   activeChatId,
   recoveredChatIds = new Set(),
   streamingChatIds = new Set(),
+  holdsMessages,
+  listLoaded = true,
+  intent = null,
+  showsBlank = () => false,
 } = {}) {
   if (activeChatId == null) return null
 
   const activeId = normalizedId(activeChatId)
-  const chat = (chats || []).find(row => normalizedId(row?.id) === activeId)
-  const isReusableBlank = reusableBlankRule({ recoveredChatIds, streamingChatIds })
+  const listed = (chats || []).find(row => normalizedId(row?.id) === activeId)
+  const ownCreatedBlank = !listLoaded
+    && intent?.status === 'materialized'
+    && normalizedId(intent.chatId)?.toLowerCase() === activeId.toLowerCase()
+    && showsBlank(activeId)
+  const chat = listed || (ownCreatedBlank ? { id: activeId } : null)
+  const isReusableBlank = reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages })
   return isReusableBlank(chat) ? chat : null
 }
 
+/** Whether a cached chat detail (ChatView's cache shape) holds any message. */
+export function cachedDetailHoldsMessages(detail) {
+  return !!(detail?.messages?.length || detail?.pending_messages?.length)
+}
+
+/** Whether a cached chat detail proves the chat exists untouched. One not
+ * loaded, or partial, proves nothing. The cache keeps some of the server's
+ * fields under `chatInfo`. */
+export function cachedDetailShowsBlank(detail) {
+  return detailIsUntouchedEmptyChat(detail && { ...detail, ...detail.chatInfo })
+}
+
 /**
- * The list-level rule both New chat paths share: the row has no messages, no
- * run, and this browser is neither streaming into it nor recovering it.
+ * The rule both New chat paths share: the row has no messages, no run, and
+ * this browser is neither streaming into it nor recovering it. The drawer list
+ * can lag the chat itself, so a chat whose cached transcript `holdsMessages`
+ * is used whatever its row says.
  */
-function reusableBlankRule({ recoveredChatIds, streamingChatIds }) {
+function reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages = () => false }) {
   const busyIds = new Set([...recoveredChatIds, ...streamingChatIds].map(normalizedId))
   return chat => {
     const id = normalizedId(chat?.id)
     return id != null && !chat.has_messages && !chat.running && !busyIds.has(id)
+      && !holdsMessages(id)
   }
 }
 
 /**
- * The open New Chat intent, unless the drawer list shows its chat in use. The
- * first message normally retires the intent, but one sent just before the page
- * reloaded, or from another window, leaves it behind; resuming it would show
- * that conversation until the server's create verdict rotated the id. A chat
- * the list does not hold may simply not exist yet, so it stays resumable.
+ * The open New Chat intent, unless its chat is already in use. The first
+ * message normally retires the intent, but not while its reply from the server
+ * is outstanding, nor when it was sent just before the page reloaded or from
+ * another window; resuming it would show that conversation until the server's
+ * create verdict rotated the id. A chat the list does not hold may simply not
+ * exist yet, so it stays resumable unless its cached transcript
+ * `holdsMessages`: that transcript is exactly what would be shown.
  */
 export function resumableNewChatIntent(intent, chats, {
   recoveredChatIds = new Set(),
   streamingChatIds = new Set(),
+  holdsMessages,
 } = {}) {
   if (!intent) return null
   const id = normalizedId(intent.chatId)
-  const chat = (chats || []).find(row => normalizedId(row?.id) === id)
-  return !chat || reusableBlankRule({ recoveredChatIds, streamingChatIds })(chat)
+  const chat = (chats || []).find(row => normalizedId(row?.id) === id) || { id }
+  return reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages })(chat)
     ? intent
     : null
 }
@@ -300,6 +338,40 @@ export function createdChatDetailCache(created) {
       auto_resume_on_limit: !!detail.auto_resume_on_limit,
     },
   }
+}
+
+// The statuses with which the server turns a pick down. Any other failure
+// (sign-in, timeout, rate limit, outage) leaves the pick worth saving again.
+const REFUSED_CHOICE_STATUSES = new Set([409, 422])
+
+/**
+ * Save the agent picked while the chat was still being created, and return the
+ * create response as it now stands. `choiceNow()` is read again after each
+ * save, so a pick made meanwhile is saved too, even when the one before it
+ * failed. Throws when the current pick cannot be saved; `refused` on the error
+ * says the server turned that pick down.
+ */
+export async function withNewChatChoice(created, choiceNow, save) {
+  let chat = created
+  let saved = null
+  for (let choice = choiceNow(); choice && choice !== saved; choice = choiceNow()) {
+    const response = await save(choice)
+    if (!response.ok) {
+      const newer = choiceNow()
+      if (newer && newer !== choice) continue
+      throw Object.assign(new Error('New chat choice was not saved'), {
+        refused: REFUSED_CHOICE_STATUSES.has(response.status),
+      })
+    }
+    const { provider, agent_settings_json, effective } = await response.json()
+    chat = {
+      ...chat,
+      provider,
+      detail: { ...chat.detail, provider, agent_settings_json, effective_agent_settings: effective },
+    }
+    saved = choice
+  }
+  return chat
 }
 
 /** Publish the narrow POST /chats response into the list cache immediately.
@@ -498,7 +570,12 @@ export function readNewChatIntent(storage) {
     const parsed = JSON.parse(target.getItem(NEW_CHAT_INTENT_KEY) || 'null')
     if (!validNewChatIntentId(parsed?.chatId)) return null
     if (!['allocating', 'failed', 'materialized'].includes(parsed?.status)) return null
-    return { chatId: String(parsed.chatId).toLowerCase(), status: parsed.status }
+    const choice = typeof parsed.choice?.agent_settings_json === 'object' ? parsed.choice : null
+    return {
+      chatId: String(parsed.chatId).toLowerCase(),
+      status: parsed.status,
+      ...(choice && { choice }),
+    }
   } catch {
     return null
   }
@@ -514,11 +591,23 @@ export function writeNewChatIntent(intent, storage) {
     target.setItem(NEW_CHAT_INTENT_KEY, JSON.stringify({
       chatId: String(intent.chatId).toLowerCase(),
       status,
+      ...(intent.choice && { choice: intent.choice }),
     }))
     return true
   } catch {
     return false
   }
+}
+
+/**
+ * The pointer after a change. A model picked before the chat row exists stays
+ * with that creation through status changes and, when `replaces` names the id
+ * it rotated from, under the new id. A created chat holds its pick itself.
+ */
+export function nextNewChatIntent(previous, { chatId, status, choice, replaces = chatId }) {
+  const carried = normalizedId(previous?.chatId) === normalizedId(replaces) ? previous.choice : null
+  const kept = status === 'materialized' ? null : (choice === undefined ? carried : choice)
+  return { chatId: String(chatId), status, ...(kept && { choice: kept }) }
 }
 
 /** Clear only the pointer still owned by this chat; a newer intent always wins. */
