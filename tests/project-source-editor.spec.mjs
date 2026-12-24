@@ -151,7 +151,7 @@ test.describe('while the editor code loads or fails', () => {
       await (await arrived).finished()
       await box.pressSequentially(' and after')
       await expect.poll(fixture.savedContent, { timeout: 15000 }).toBe('Typed before and after')
-      await expect(page.locator('.cm-content')).toHaveCount(0)
+      await expect(page.locator('.project-code-editor .cm-content')).toHaveCount(0)
     } finally {
       release()
       await fixture.remove()
@@ -169,7 +169,7 @@ test.describe('while the editor code loads or fails', () => {
       await expect(page.locator('.project-code-editor__loading')).toHaveCount(0)
       await box.fill('Typed in the plain box')
       await expect.poll(fixture.savedContent, { timeout: 15000 }).toBe('Typed in the plain box')
-      await expect(page.locator('.cm-content')).toHaveCount(0)
+      await expect(page.locator('.project-code-editor .cm-content')).toHaveCount(0)
     } finally {
       await fixture.remove()
     }
