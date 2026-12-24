@@ -3550,7 +3550,9 @@ async def connect_project_git_remote(
   def connect() -> dict:
     # The owner's choice, kept outside the project's folder: a confined
     # project's fetch and push reach only this repository.
-    project.github_repository = project_git.connect_github_remote(root, body.repository)
+    project.github_repository = project_git.connect_github_remote(
+      root, body.repository, _member_edits(db, project),
+    )
     db.commit()
     return project_git.project_remote_status(root)
 

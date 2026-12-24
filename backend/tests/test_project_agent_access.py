@@ -1274,6 +1274,21 @@ def test_a_shared_projects_commit_is_the_owners_and_names_the_members_it_carries
 
 
 @_needs_rooms
+def test_connecting_a_shared_project_to_github_names_members_in_its_first_commit(client, auth, db):
+  from app.routes.projects import _project_root
+  project_id = _project(client, auth)["id"]
+  mia = _join_as(client, auth, project_id, "Mia")
+  saved = client.put(f"/api/projects/{project_id}/file?path=a.txt", headers=mia,
+                     json={"content": "Hers", "expected_revision": None})
+  assert saved.status_code == 200, saved.text
+  connected = client.post(f"/api/projects/{project_id}/git/remote", headers=auth, json={"repository": "octo/garden"})
+  assert connected.status_code == 200, connected.text
+  message = subprocess.run(["git", "-C", str(_project_root(db.get(models.Project, project_id))), "log", "--format=%B"],
+                           capture_output=True, text=True, check=True).stdout
+  assert message.strip() == "Start project\n\nEdited-by: Mia"
+
+
+@_needs_rooms
 def test_settings_in_a_shared_repository_change_neither_who_commits_nor_who_is_named(tmp_path, monkeypatch):
   from app import github_auth
   monkeypatch.setattr(github_auth, "read_state", lambda: {"login": "octo", "user_id": 7, "token": "t"})

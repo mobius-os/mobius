@@ -466,7 +466,7 @@ def _github_repository(remote_url: str) -> str | None:
   return repository if _GITHUB_REPOSITORY_RE.fullmatch(repository) else None
 
 
-def connect_github_remote(root: Path, repository: str) -> str:
+def connect_github_remote(root: Path, repository: str, member_edits: Sequence[MemberEdit] = ()) -> str:
   """Attach one validated GitHub origin and return its ``owner/name``. A
   private project's existing remote is the owner's and is never replaced; a
   confined project's origin is whatever its room wrote, so the owner's choice
@@ -479,7 +479,7 @@ def connect_github_remote(root: Path, repository: str) -> str:
     # Nothing to press first: the project as it is now becomes the first
     # commit to send. What Möbius saved by itself until here stays in its own
     # history (``project_history``).
-    initialize_project(root)
+    initialize_project(root, member_edits)
   context = _owned_context(root)
   origin = _origin_url(context)
   if origin and not _untrusted.get():
