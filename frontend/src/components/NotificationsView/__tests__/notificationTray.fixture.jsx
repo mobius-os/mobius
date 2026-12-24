@@ -25,6 +25,7 @@ function Fixture() {
         center.current.onCreated()
       },
       unseen: () => unseenWhatsNew().length,
+      openDialog: name => center.current[name](),
       arrivalSeen: false,
     }
   }, [])

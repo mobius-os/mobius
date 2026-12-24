@@ -201,7 +201,7 @@ export default function ProviderPage({
         </div>
       </div>
       <div className="settings-list">
-        <ChatModelsList provider={provider} />
+        <ChatModelsList provider={provider} backgroundModel={enabled ? model : ''} />
       </div>
       {provider === 'gemini' && (
         <p className="settings-group__foot">

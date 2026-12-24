@@ -111,24 +111,97 @@ test('JSON control details preserve the same wording as summarized inputs', () =
 test('app and screenshot tools name their target', () => {
   assert.equal(
     toolCallLabel(tool('mobius_control:screenshot', 'route=/shell/?app=4, content_only=True')),
-    'Took a screenshot of /shell/?app=4',
+    'Took a screenshot of an app',
   )
   assert.equal(toolCallLabel(tool('mcp__mobius_control__apply_app', 'source_dir=/data/apps/notes')), 'Applied app notes')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__notify_owner', 'title=Ready, body=Built')), 'Notified you: Ready')
   assert.equal(toolActivityIcon(effectiveToolName(tool('mcp__mobius_control__screenshot', ''))), 'image')
 })
 
-test('a screenshot taken by app id names the app instead of ending at "of"', () => {
-  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9')), 'Took a screenshot of app 9')
-  assert.equal(toolCallLabel(tool('mobius_control:screenshot', JSON.stringify({ app_id: 15 }))), 'Took a screenshot of app 15')
-  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9', 'running')), 'Taking a screenshot of app 9')
+test('a screenshot names what it captured, never a raw address', () => {
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9')), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mobius_control:screenshot', JSON.stringify({ app_id: 15 }))), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'app_id=9', 'running')), 'Taking a screenshot of an app')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', '')), 'Took a screenshot')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/shell/?chat=00000000-0000-4000…, content_only=True')), 'Took a screenshot of a chat')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/kanban-board/')), 'Took a screenshot of Kanban board')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/')), 'Took a screenshot of Möbius')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/settings/very/long')), 'Took a screenshot of a page')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/settings/very/long/route-that-the-summary-cut-short-abcdef…')), 'Took a screenshot of a page')
+})
+
+test('a screenshot route clipped by the summarizer reads "an app", never a crash or a cut name', () => {
+  // tool_summaries.summarize_tool_input's real output for long /apps/ routes:
+  // each value is clipped at 60 characters, here inside a percent escape.
+  const insideEscape = 'route=/apps/shared-notes-and-weekly-menu-planner-for-home-caf%C3%A…, content_only=True'
+  const atPercent = 'route=/apps/shared-notes-and-weekly-menu-planner-for-the-home-caf%…, content_only=True'
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', insideEscape)), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', atPercent)), 'Took a screenshot of an app')
+  // A slug cut short decodes, but is not the app's name.
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/weekly-meal-planner-for-the-whole-family-and-friends-t…')), 'Took a screenshot of an app')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/bad%E0%A4%A/')), 'Took a screenshot of an app')
+  // A clip after the slug keeps its name.
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/caf%C3%A9-menu/?view=week-and-a-very-long-filter-list…')), 'Took a screenshot of Café menu')
 })
 
 test("an installed app's own tool reads as app work, not an identifier", () => {
-  const row = tool('mcp__mobius_control__memory_search', 'prompt=launch plans, limit=5')
-  assert.equal(toolCallLabel(row), 'Memory search: launch plans')
+  const row = tool('mcp__mobius_control__notes_add_entry', 'title=Launch plans')
+  assert.equal(toolCallLabel(row), 'Notes add entry: Launch plans')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__search_search', 'query=foo')), 'Search: foo')
   assert.equal(toolGroupPastSummary([row]), 'Used app tools')
+})
+
+test('Memory, waits, the plan and friction notes read in plain words', () => {
+  const search = tool('mcp__mobius_control__memory_search', 'query=launch plans')
+  assert.equal(toolCallLabel(search), 'Searched Memory for launch plans')
+  assert.equal(toolCallLabel(tool('mobius_control:memory_read', JSON.stringify({ lookup_id: 'abc', selection: 'all' }))), 'Read Memory notes')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__memory_remember', 'fact=Prefers short replies')), 'Saved to Memory: Prefers short replies')
+  assert.equal(toolGroupPastSummary([search]), 'Used Memory')
+  assert.equal(toolActivityIcon(effectiveToolName(search)), 'memory')
+  assert.equal(toolCallLabel(tool('mobius_control:wait_for_decision', JSON.stringify({ chat_id: 'c', question_id: 'q' }))), 'Set a wait on another chat’s decision')
+  assert.equal(toolCallLabel(tool('mobius_control:read_goal', JSON.stringify({ task: 'build' }))), 'Read the plan')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__reflection_log_friction', 'friction=Slow tool')), 'Noted friction for Reflection')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__list_apps', '')), 'Checked apps')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__google_status', '')), 'Checked the Google connection')
+  assert.equal(toolCallLabel(tool('TaskStop', 'task_id=b1')), 'Stopped background work')
+})
+
+test('a helper call names the helper, never its id or raw arguments', () => {
+  assert.equal(toolCallLabel(tool('mobius_control:message_agent', '3b436196-4077-4d8e-b012-79b4f8b1e2eb')), 'Messaged a helper')
+  // Both providers summarize spawn_agent to the helper's name (the Codex
+  // event's input is 'review-x' here); an older saved JSON row reads the same.
+  assert.equal(toolCallLabel(tool('mobius_control:spawn_agent', 'review-x')), 'Started helper review-x')
+  assert.equal(toolCallLabel(tool('mobius_control:spawn_agent', JSON.stringify({ name: 'review-x', title: 'Reviewing the fix', task: 'long' }))), 'Started helper review-x')
+  assert.equal(toolCallLabel(tool('mobius_control:message_agent', JSON.stringify({ helper: 'review-x', message: 'hi' }))), 'Messaged helper review-x')
+})
+
+test('connected services read as the service, never an mcp__ identifier', () => {
+  const search = tool('mcp__mobius_connector_4_gmail__search_threads', 'query=subject:invoice newer_than:3d, view=THREAD_VIEW_MINIMAL')
+  assert.equal(toolCallLabel(search), 'Searched Gmail for subject:invoice newer_than:3d')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__send_message', 'draftId=r1')), 'Sent an email')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__create_draft', 'to=a, subject=Hello', 'running')), 'Drafting an email: Hello')
+  assert.equal(toolCallLabel(tool('mobius_connector_5_google_calendar:create_event', JSON.stringify({ summary: 'Dinner' }))), 'Added an event: Dinner')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_6_google_drive__search_files', 'query=budget')), 'Searched Drive for budget')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_1_mobbin__search_screens', 'query=onboarding')), 'Mobbin: search screens')
+  assert.equal(toolCallLabel(tool('mcp__context7__resolve_library_id', 'libraryName=react')), 'Context7: resolve library id')
+  assert.equal(toolGroupPastSummary([search, tool('Bash', 'ls')]), 'Used Gmail, ran a command')
+  assert.equal(toolGroupSummary([tool('mcp__mobius_connector_5_google_calendar__list_events', '', 'running')]), 'Using Google Calendar')
+  assert.equal(toolActivityIcon(effectiveToolName(search)), 'mail')
+  assert.equal(toolActivityIcon(effectiveToolName(tool('mcp__context7__x', ''))), 'connector')
+})
+
+test('a failed connector call says it failed, never the outcome it was after', () => {
+  // Claude marks a tool error with output_exit_code 1 (claude_events); Codex
+  // the same, or a failed status on older rows.
+  const failed = (name, input, extra = {}) => ({ ...tool(name, input), output_exit_code: 1, ...extra })
+  assert.equal(toolCallLabel(failed('mcp__mobius_connector_4_gmail__send_message', 'draftId=r1, subject=Hello')), 'Gmail: send message failed')
+  assert.equal(toolCallLabel(failed('mobius_connector_5_google_calendar:delete_event', JSON.stringify({ eventId: 'e1' }))), 'Google Calendar: delete event failed')
+  assert.equal(toolCallLabel(failed('mcp__mobius_connector_6_google_drive__share_file', 'fileId=f1')), 'Google Drive: share file failed')
+  assert.equal(toolCallLabel(failed('mcp__mobius_connector_1_mobbin__save_content', 'id=1')), 'Mobbin: save content failed')
+  assert.equal(toolCallLabel({ ...tool('mcp__mobius_connector_4_gmail__reply', 'x=1'), status: 'failed' }), 'Gmail: reply failed')
+  // Success and a still-running call keep their plain wording.
+  assert.equal(toolCallLabel({ ...tool('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello'), output_exit_code: 0 }), 'Sent an email: Hello')
+  assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello', 'running')), 'Sending an email: Hello')
 })
 
 test('an app tool reached through app_tool reads as that tool', () => {
@@ -138,4 +211,38 @@ test('an app tool reached through app_tool reads as that tool', () => {
   assert.equal(toolCallLabel(wrapped), toolCallLabel(direct))
   assert.equal(effectiveToolName(wrapped), effectiveToolName(direct))
   assert.equal(effectiveToolName(tool('mobius_control:app_tool', '')), 'AppTool')
+})
+
+test('a call that only read a tool on demand never claims the tool ran', () => {
+  const appTool = (args, status) => tool('mobius_control:app_tool', JSON.stringify(args), status)
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember' })), 'Read how to use Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember' }, 'running')), 'Reading how to use Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember', arguments: {} })), 'Memory remember')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__app_tool', 'tool=memory_remember, arguments={}')), 'Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember', arguments: { fact: 'Likes tea' } })), 'Saved to Memory: Likes tea')
+  assert.equal(toolCallLabel(tool('mobius_control:memory_search', '{}')), 'Searched Memory')
+
+  for (const input of ['', '{}']) {
+    assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:send_message', input)), 'Gmail: send message')
+    assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__create_draft', input)), 'Gmail: create draft')
+    assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:list_labels', input)), 'Checked Gmail labels')
+  }
+  assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:tool_instructions', '{"tools":["reply"]}')), 'Read Gmail tool instructions')
+  // Compact history keeps no input, which is not an empty call.
+  assert.equal(toolCallLabel({ type: 'tool', status: 'done', tool: 'mcp__mobius_connector_4_gmail__send_message' }), 'Sent an email')
+})
+
+test('a failed control or app call says it failed, never the outcome it was after', () => {
+  const remember = JSON.stringify({ fact: 'Likes tea' })
+  const wrapped = JSON.stringify({ tool: 'memory_remember', arguments: { fact: 'Likes tea' } })
+  for (const failure of [{ status: 'failed' }, { output_exit_code: 1 }, { output: JSON.stringify({ isError: true }) }]) {
+    const failed = (name, input) => toolCallLabel({ ...tool(name, input), ...failure })
+    assert.equal(failed('mobius_control:memory_remember', remember), 'Saving to Memory failed')
+    assert.equal(failed('mobius_control:app_tool', wrapped), 'Saving to Memory failed')
+    assert.equal(failed('mobius_control:app_tool', JSON.stringify({ tool: 'memory_remember' })), 'Memory remember failed')
+    assert.equal(failed('mcp__mobius_control__memory_search', 'query=launch'), 'Searching Memory failed')
+    assert.equal(failed('mcp__mobius_control__screenshot', 'route=/'), 'Taking a screenshot failed')
+    assert.equal(failed('mcp__mobius_control__notes_add_entry', 'title=Plans'), 'Notes add entry failed')
+    assert.equal(failed('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello'), 'Gmail: send message failed')
+  }
 })

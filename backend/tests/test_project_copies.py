@@ -41,6 +41,89 @@ def test_review_excludes_credentials_runtime_data_and_symlinks(client, auth):
   assert 'content' not in response.json()['files'][0]
 
 
+def test_review_names_what_a_copy_leaves_out(client, auth, monkeypatch):
+  project, root = fixture_project(client, auth)
+  (root / '.env').write_text('SECRET=private')
+  (root / 'Data').mkdir()
+  (root / 'Data' / 'customer.json').write_text('{}')
+  (root / 'app' / 'node_modules' / 'pkg').mkdir(parents=True)
+  (root / 'app' / 'node_modules' / 'pkg' / 'index.js').write_text('')
+  (root / 'app' / 'main.js').write_text('')
+  (root / 'notes.sqlite').write_text('')
+  (root / 'linked.txt').symlink_to(root / 'index.html')
+  (root / 'app' / 'linked-folder').symlink_to(root / 'Data')
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  shared = {row['path'] for row in review['files']}
+  for path in ('.env', 'Data/', 'app/node_modules/', 'notes.sqlite', 'linked.txt', 'app/linked-folder'):
+    assert path in review['left_out'], (path, review['left_out'])
+  assert 'app/main.js' in shared and 'app/main.js' not in review['left_out']
+  # Everything left out is named once, not each file inside a folder.
+  assert not any(path.startswith('app/node_modules/pkg') for path in review['left_out'])
+  assert review['left_out_more'] is False
+  monkeypatch.setattr(copies, 'LEFT_OUT_SHOWN', 2)
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  assert len(review['left_out']) == 2 and review['left_out_more'] is True
+
+
+def test_a_left_out_name_that_is_not_utf8_is_shown_escaped(client, auth):
+  import os
+  project, root = fixture_project(client, auth)
+  with open(os.path.join(os.fsencode(root), b'caf\xe9.sqlite'), 'wb'):
+    pass
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth)
+  assert review.status_code == 200, review.text
+  assert review.json()['left_out'] == ['caf\\xe9.sqlite']
+
+
+def test_names_that_look_alike_once_escaped_are_both_shown(client, auth):
+  import os
+  project, root = fixture_project(client, auth)
+  for name in (b'caf\xe9.sqlite', b'caf\\xe9.sqlite', b'a\n.db', b'a\\x0a.db'):
+    with open(os.path.join(os.fsencode(root), name), 'wb'):
+      pass
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  assert sorted(review['left_out']) == sorted(['caf\\xe9.sqlite', 'caf\\\\xe9.sqlite', 'a\\x0a.db', 'a\\\\x0a.db'])
+
+
+@pytest.mark.parametrize('holding', ['nothing', 'only skipped folders', 'many links', 'files'])
+def test_a_left_out_folder_is_named_once_whatever_it_holds(client, auth, holding):
+  project, root = fixture_project(client, auth)
+  look = lambda: client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  before = look()
+  folder = root / 'app' / 'Data'
+  folder.mkdir(parents=True)
+  if holding == 'only skipped folders':
+    (folder / 'node_modules' / 'pkg').mkdir(parents=True)
+    (folder / 'inner' / 'data').mkdir(parents=True)
+  elif holding == 'many links':
+    for n in range(24):
+      (folder / f'link{n}').symlink_to(root)
+  elif holding == 'files':
+    (folder / 'inner').mkdir()
+    (folder / 'inner' / 'users.json').write_text('{}')
+  (root / 'empty').mkdir()  # a folder that keeps nothing out is not named
+  review = look()
+  assert (review['left_out'], review['left_out_more']) == (['app/Data/'], False)
+  assert review['digest'] == before['digest'], 'what is shared is the same'
+
+
+def test_a_project_too_large_to_look_through_is_refused_without_a_partial_list(client, auth, monkeypatch):
+  import os
+  from app import workspace_files
+  project, root = fixture_project(client, auth)
+  for n in range(12):
+    (root / f'folder{n}' / 'inner').mkdir(parents=True)
+  (root / '.env').write_text('SECRET=private')
+  monkeypatch.setattr(workspace_files, 'LIST_SCAN_LIMIT', 5)
+  looked = []
+  original = workspace_files.Path.iterdir
+  monkeypatch.setattr(workspace_files.Path, 'iterdir', lambda self: looked.append(self) or original(self))
+  monkeypatch.setattr(os, 'walk', lambda *a, **k: pytest.fail('looked past the limit'))
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth)
+  assert review.status_code == 413 and 'left_out' not in review.json()
+  assert len(looked) == 1
+
+
 def test_snapshot_is_review_bound_immutable_revocable_and_hash_only(client, auth, db):
   project, root = fixture_project(client, auth)
   base = '/api/project-copies/projects/' + project['id']

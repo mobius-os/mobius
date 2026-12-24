@@ -251,6 +251,8 @@
    smaller than the rows and in the quietest ink, so they label the lists
    without competing with them. */
 .drawer__label {
+  box-sizing: border-box;
+  min-height: 32px;
   display: flex;
   align-items: center;
   font-size: 13px;
@@ -624,6 +626,20 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
 
+/* A label sits level with its icon: centred on its capitals rather than on the
+   font's line box, which rides about a pixel higher and by a different amount
+   in every font. The padding keeps descenders and accents inside the clip.
+   Browsers without text-box keep plain line centring. */
+@supports (text-box: trim-both cap alphabetic) {
+  .drawer__item-text,
+  .drawer__apps-card-name,
+  .drawer__label > span,
+  .drawer__tab-name {
+    text-box: trim-both cap alphabetic;
+    padding-block: 5px;
+  }
+}
+
 /* Trailing status column: one fixed width so markers of different shapes
    centre on the same vertical line. Collapses when there is no marker. */
 .drawer__status-slot {
@@ -699,13 +715,20 @@
   background: transparent;
 }
 
-/* The selected row reads as bold so the current chat is easy to spot. A
-   stroke over the regular glyphs thickens them like a semibold face while
-   keeping every glyph advance, so no letter moves when selection changes.
-   The fixed primary actions keep their one weight as the current view. */
-.drawer__item--active:not(.drawer__item--projects, .drawer__item--settings) .drawer__item-text,
-.drawer__row--active .drawer__item-text {
+/* The selected row reads as bold so the current destination is easy to spot:
+   chats, Projects, Apps and Settings alike. A stroke over the
+   regular glyphs thickens them like a semibold face while keeping every glyph
+   advance, so no letter moves when selection changes. The row's own icon
+   thickens with its label; the Apps count beside its name does not. */
+.drawer__item--active .drawer__item-text,
+.drawer__row--active .drawer__item-text,
+.drawer__apps-card-open[aria-current="page"] {
   -webkit-text-stroke: 0.6px currentColor;
+}
+.drawer__apps-card-open .icon-strip__count { -webkit-text-stroke: 0; }
+.drawer__item--active,
+.drawer__apps-card-open[aria-current="page"] {
+  --nav-icon-stroke: 0.75px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -749,7 +772,7 @@
   cursor: pointer;
 }
 .drawer__project-chip .project-identity-icon { flex: 0 0 16px; }
-.drawer__project-chip span {
+.drawer__project-chip > span:last-child {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -990,8 +1013,7 @@
   border-top: 1px solid var(--shell-divider);
 }
 
-/* The fixed primary actions keep full-contrast ink and one weight whether or
-   not they are the current destination. */
+/* The fixed primary actions share full-contrast ink and one weight. */
 .drawer__item--new,
 .drawer__item--projects,
 .drawer__item--settings {
@@ -1004,11 +1026,6 @@
    the same readable 15px scale at every width; section labels retain their own
    desktop treatment below. */
 @media (min-width: 1024px) {
-  .drawer__item--new,
-  .drawer__item--projects,
-  .drawer__item--settings {
-    font-weight: 500;
-  }
   .drawer__row .drawer__item-text { line-height: calc(20 / 14); }
   /* 58px drawer header + 8px body inset matches the collapsed rail's 66px
      action start; the shared 40px row height keeps Apps aligned too. */
@@ -1029,6 +1046,10 @@
     letter-spacing: -0.015em;
   }
   .drawer__tab { letter-spacing: inherit; }
+  /* The rows' 11px inset, for the headings too. */
+  .drawer__label,
+  .drawer__apps-card .icon-strip__header { padding-inline-start: 11px; }
+  .drawer__label.drawer__tabs { padding-inline-start: 5px; }
   .drawer__item-icon {
     width: 20px;
     height: 20px;
@@ -1194,7 +1215,7 @@
 .drawer__tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   min-height: 32px;
   padding: 6px;
   border: 0;
@@ -1291,10 +1312,13 @@
 }
 .drawer__apps-card-rename .drawer__rename-input { flex: 1; min-width: 0; }
 
+/* A block-level heading, so no baseline gap lifts it off its row's centre. */
+.drawer__apps-card .icon-strip__title { display: flex; }
+
 /* The Apps heading opens the full Apps screen. */
 .drawer__apps-card-open {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   padding: 0;
   border: none;
   background: none;
@@ -1303,8 +1327,6 @@
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-/* The open Apps screen is marked by weight, not colour. */
-.drawer__apps-card-open--active { color: var(--text); font-weight: 700; }
 @media (hover: hover) and (pointer: fine) {
   .drawer__apps-card-open:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
@@ -1318,15 +1340,17 @@
   font-size: 13px;
 }
 
-/* Small leading icon on each sidebar section heading (Pinned, Recents,
+/* Small leading icon on each sidebar section heading (Apps, Pinned, Recents,
    Archived), in the ink of its label. */
 .drawer__section-icon {
   flex: none;
   align-self: center;
-  margin-right: 6px;
+  /* A 16px glyph centred in the menu's 18px icon column, then its 8px gap, so
+     every icon and every label shares one line down the drawer. */
+  margin-inline: 1px 9px;
   color: currentColor;
 }
-.drawer__tab .drawer__section-icon { margin-right: 0; }
+.drawer__tab .drawer__section-icon { margin-inline-end: 1px; }
 
 /* Touch: every Recents row (headings, chats, pinned) is 44px, so each is its
    own 44px target and neighbours never share or steal one. Last in the file so

@@ -12252,3 +12252,134 @@ def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
   assert detail["code"] == "platform_main_held_elsewhere"
   assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
   assert "free main" in detail["message"] and "switch" not in detail["message"]
+
+
+# ── A Git checkout made inside Möbius's code is never removed whole ─────────
+
+def _make_checkout(path: Path, committed: bool) -> dict:
+  """A Git checkout at ``path``, with or without a commit, and every file in
+  it, its own Git directory included."""
+  path.mkdir(parents=True)
+  _git(path, "init", "-q")
+  (path / "idea.txt").write_text("not committed yet\n")
+  if committed:
+    _git(path, "add", "idea.txt")
+    _git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "idea")
+    (path / "idea.txt").write_text("edited, not committed\n")
+  return _all_files(path)
+
+
+def _all_files(path: Path) -> dict:
+  return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("action", ["finish", "cancel"])
+@pytest.mark.parametrize("place", ["experiments", "frontend/dist/experiments"], ids=["beside the source", "ignored"])
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_a_parked_update_never_removes_a_checkout_made_in_its_resolver_copy(
+  clone_env, committed, place, action,
+):
+  """Finishing or cancelling removes the resolver's copy whole, which would
+  delete a checkout inside it with its history and uncommitted files, and no
+  snapshot holds those. Both refuse and leave it all parked."""
+  origin, platform = clone_env
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'"),
+  })
+  _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'"),
+  })
+  assert pu.reconcile_clone(platform).status == "conflict"
+  served = _served_sha(platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  kept = _make_checkout(worktree / place, committed)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
+    if action == "finish":
+      pu.continue_platform_overlay_update(platform)
+    else:
+      pu.cancel_unfinished_update(platform)
+
+  assert _all_files(worktree / place) == kept
+  assert _served_sha(platform) == served
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_an_image_revert_stops_rather_than_remove_a_checkout_in_the_resolver_copy(
+  clone_env, tmp_path, committed,
+):
+  """Boot's revert of an image that failed its startup check removes the
+  late-edit resolver's copy. With a checkout inside it boot stops, journal
+  kept, until that checkout is moved out."""
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  kept = _make_checkout(resolver / "experiments", committed)
+  _boot_image(record["snapshot"])
+
+  with pytest.raises(pu.BootTransactionError):
+    pu.settle_prepared_update_for_this_image(platform)
+
+  assert _all_files(resolver / "experiments") == kept
+  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
+  shutil.move(resolver / "experiments", tmp_path / "experiments")
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  assert not resolver.exists()
+  assert _all_files(tmp_path / "experiments") == kept
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_boot_stops_before_removing_a_checkout_where_a_file_returns(
+  clone_env, tmp_path, monkeypatch, committed,
+):
+  """An interrupted update removed the tracked file ``box``; a checkout then
+  appeared at ``box/nested/``. Putting the previous source back writes
+  ``box`` over it, and a forced checkout would delete it whole. Boot stops
+  first, journal kept, and recovers once the checkout is moved out."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"box": "a tracked file\n"})
+  assert pu.reconcile_clone(platform).status == "updated"
+  previous = _served_sha(platform)
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'update'\n"}, deletes=["box"])
+
+  def died(*_args, **_kwargs):
+    raise RuntimeError("stopped before the update was proven")
+
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", died)
+    assert pu.reconcile_clone(platform).status == "error"
+  assert pu.RECONCILE_PRE_FLAG.exists() and not (platform / "box").exists()
+  marked = pu._read_reconcile_pre()
+  kept = _make_checkout(platform / "box/nested", committed)
+
+  with pytest.raises(Exception):
+    pu.boot_guard_clean_served_tree(platform)
+
+  assert pu._read_reconcile_pre() == marked
+  assert _all_files(platform / "box/nested") == kept
+  shutil.move(platform / "box", tmp_path / "box")
+  pu.boot_guard_clean_served_tree(platform)
+  assert _served_sha(platform) == previous
+  assert (platform / "box").read_text() == "a tracked file\n"
+  assert _all_files(tmp_path / "box/nested") == kept
+
+
+def test_changes_saved_by_an_earlier_version_stay_reachable_through_updates(clone_env):
+  """Möbius once kept local changes under ``saved-*`` refs. Nothing makes or
+  restores them now, but an update never drops one, and status names it."""
+  origin, platform = clone_env
+  served = _served_sha(platform)
+  saved = _local_commit(platform, edits={"backend/app/mine.py": "MINE = 1\n"})
+  _git(platform, "reset", "-q", "--hard", served)
+  ref = f"{pu._SET_ASIDE_PREFIX}/saved-20261222T201500000000Z-main-{served[:8]}"
+  _git(platform, "update-ref", ref, saved)
+
+  for turn in range(5):
+    _local_commit(platform, edits={f"local{turn}.txt": f"{turn}\n"})
+    _advance_origin(origin, edits={"upstream.txt": f"{turn}\n"})
+    assert pu.reconcile_clone(platform).status == "updated"
+
+  assert _git(platform, "rev-parse", ref).stdout.strip() == saved
+  assert ref in pu.platform_status(platform)["recovery_refs"]

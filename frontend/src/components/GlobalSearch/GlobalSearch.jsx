@@ -115,11 +115,7 @@ function GlobalSearchResult({
     const project = row.value
     return (
       <button {...sharedProps}>
-        <ProjectIdentityIcon
-          project={project}
-          size={30}
-          className="global-search__result-icon"
-        />
+        <ProjectIdentityIcon project={project} size={34} />
         <span className="global-search__result-main">
           <span className="global-search__result-title">
             {project.name || 'Untitled project'}

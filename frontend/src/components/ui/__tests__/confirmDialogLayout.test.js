@@ -150,3 +150,43 @@ test('long details scroll below the question, which keeps its height, and a keyb
     await context.close()
   }
 })
+
+test('a question with several actions answers the one chosen, and dismissing it answers none', { skip }, async () => {
+  const context = await shell.browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' })
+  const page = await context.newPage()
+  try {
+    await page.goto(`${shell.origin}/shell/`)
+    await page.waitForFunction(() => typeof window.choose === 'function')
+    const question = {
+      title: 'Bring back people who joined by link?',
+      message: 'Before you deleted this project, 2 people joined by link.',
+      choices: [
+        { value: 'end', label: 'Recover without them', tone: 'danger' },
+        { value: 'keep', label: 'Bring them back' },
+      ],
+    }
+    const open = async () => {
+      await page.evaluate(asked => window.choose(asked), question)
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel')
+    }
+    await open()
+    const shown = await layout(page)
+    assert.equal(shown.buttons.length, 3)
+    assertAnswersOnScreen(shown, 844)
+    await page.getByRole('button', { name: 'Recover without them' }).click()
+    await open()
+    await page.getByRole('button', { name: 'Bring them back' }).click()
+    await open()
+    await page.keyboard.press('Escape')
+    await open()
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    // A plain confirmation still answers false when dismissed.
+    await page.evaluate(() => window.ask({ title: 'Delete “notes.md”?' }))
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Cancel')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => window.answers.length === 5)
+    assert.deepEqual(await page.evaluate(() => window.answers), ['end', 'keep', null, null, false])
+  } finally {
+    await context.close()
+  }
+})

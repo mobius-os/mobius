@@ -47,6 +47,7 @@ from app.routes.github import _limiter as _github_limiter
 from app.routes.github_access import _limiter as _github_access_limiter
 from app.routes import github as github_routes
 from app.routes import github_access as github_access_routes
+from tests.publication_confirmation import confirmed_record, post_confirmed
 
 _github_limiter.enabled = False
 _github_access_limiter.enabled = False
@@ -3159,7 +3160,7 @@ def test_send_rejects_abbreviated_review_oids_before_claim(
     lambda *_args, **_kwargs: pytest.fail("abbreviated review must not publish"),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "draft"},
@@ -3261,7 +3262,7 @@ def test_submit_requires_source_provenance_without_a_prior_status_read(
     lambda *_args, **_kwargs: pytest.fail("missing provenance must never publish"),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "draft"},
@@ -3307,7 +3308,7 @@ def test_ordinary_send_survives_a_source_divergence_after_ready(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers=headers,
     json={"publication_stage": "draft"},
@@ -3382,7 +3383,7 @@ def test_a_sent_draft_marks_ready_after_its_checkout_is_released(
     github_routes, "_record_pending_equivalence_locked",
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
-  sent = client.post(
+  sent = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers=headers, json={"publication_stage": "draft"},
   )
@@ -3445,7 +3446,7 @@ def test_owner_contribute_button_publishes_a_diverged_ordinary_review(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"submitter": "contribute-button", "publication_stage": "draft"},
@@ -3480,7 +3481,7 @@ def test_owner_can_publish_an_uninstalled_ordinary_review(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={
@@ -3554,7 +3555,7 @@ def test_app_token_publishes_an_uninstalled_ordinary_review(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={
@@ -3589,7 +3590,7 @@ def test_dirty_installed_source_no_longer_blocks_an_ordinary_send(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "draft"},
@@ -4843,7 +4844,7 @@ def test_stack_cleanup_precedes_complete_receipt_action_comparison(
     raise HTTPException(status_code=418, detail="cleanup observed")
 
   monkeypatch.setattr(github_routes, "_claim_stack_records", observe_cleanup)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"record_ids": record_ids, "publication_stage": "draft"},
@@ -4968,7 +4969,7 @@ def test_submit_route_resumes_signed_public_phase_without_republishing(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", reconcile)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -5046,7 +5047,7 @@ def test_submit_route_resumes_a_receipt_recorded_before_the_chat_card_retired(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", reconcile)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -5107,7 +5108,7 @@ def test_submit_route_armed_receipt_does_not_bypass_reverted_source(
   monkeypatch.setattr(
     github_routes, "_submit_prepared_pr", lambda *_a, **_k: called.append(True),
   )
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -5174,7 +5175,7 @@ def test_update_route_resumes_signed_branch_without_repeating_publication(
     return record["url"], record["number"], patch
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", reconcile)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -5241,7 +5242,7 @@ def test_submit_stack_rejects_forged_receipt_for_submitting_layer(
   monkeypatch.setattr(
     github_routes, "_preflight_prepared_stack", lambda *_a, **_k: called.append(True),
   )
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"record_ids": ids, "publication_stage": "draft"},
@@ -5357,7 +5358,7 @@ def test_rejected_push_journal_cannot_bypass_source_recheck_on_retry(
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", reject)
   headers = {"Authorization": f"Bearer {app_token}"}
-  first = client.post(
+  first = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers=headers,
     json={"publication_stage": "draft"},
@@ -5369,7 +5370,7 @@ def test_rejected_push_journal_cannot_bypass_source_recheck_on_retry(
   assert "last_submit_stage" not in first.json()["detail"]["record"]
 
   _remove_reviewed_change_from_source(record)
-  second = client.post(
+  second = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/submit",
     headers=headers,
     json={"publication_stage": "draft"},
@@ -5431,7 +5432,7 @@ def test_existing_pr_update_publishes_an_uninstalled_ordinary_review(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -5521,7 +5522,7 @@ def test_owner_can_update_an_uninstalled_ordinary_review(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record['id']}/update-existing",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"submitter": "contribute-update-button"},
@@ -8127,7 +8128,7 @@ def test_submit_contribution_keeps_accepted_ready_pr_on_label_transport_failure(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "ready"},
@@ -8321,7 +8322,7 @@ def test_submit_contribution_recovers_ambiguous_create_by_exact_pushed_head(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
   )
@@ -8726,7 +8727,7 @@ def test_submit_contribution_normalizes_fallback_author_before_push(
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
   monkeypatch.setattr("app.github_contribution_git._run_cmd", fake_run_cmd)
 
-  first = client.post(
+  first = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -8742,7 +8743,7 @@ def test_submit_contribution_normalizes_fallback_author_before_push(
   assert json.loads(record_path.read_text())["plan"]["head_sha"] == old_head
 
   mismatched_head = True
-  rejected = client.post(
+  rejected = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -8751,7 +8752,7 @@ def test_submit_contribution_normalizes_fallback_author_before_push(
     record_path, app_id=app_id, record_id=record_id,
   )["phase"] == "normalizing"
   mismatched_head = False
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -9088,7 +9089,7 @@ def test_submit_contribution_replaces_stale_fork_remote_before_push(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -9135,7 +9136,7 @@ def test_stack_layer_cannot_be_sent_through_standalone_endpoint(
     called = True
 
   monkeypatch.setattr("app.routes.github._submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
   )
@@ -9252,7 +9253,7 @@ def test_submit_contribution_stack_opens_ordered_incremental_prs(
 
   monkeypatch.setattr("app.routes.github._submit_prepared_pr", fake_submit)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "publication_stage": "ready"},
@@ -9362,7 +9363,7 @@ def test_submit_contribution_stack_preserves_open_parent_when_child_fails(
     raise ContributionSubmitError("Child PR could not be opened.")
 
   monkeypatch.setattr("app.routes.github._submit_prepared_pr", fake_submit)
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -9426,7 +9427,7 @@ def test_submit_contribution_stack_publishes_uninstalled_layers(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "publication_stage": "draft"},
@@ -9477,7 +9478,7 @@ def test_submit_contribution_stack_publishes_a_child_absent_from_source(
     lambda *_args, **_kwargs: asyncio.sleep(0),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "publication_stage": "draft"},
@@ -9669,7 +9670,7 @@ def test_submit_contribution_stack_rejects_broken_parent_link_before_claim(
     called = True
 
   monkeypatch.setattr("app.routes.github._preflight_prepared_stack", fake_preflight)
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"record_ids": record_ids},
@@ -12130,7 +12131,7 @@ def test_submit_contribution_rejects_branch_diff_mismatch(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", lambda *args, **kwargs: _cp(""))
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -12221,7 +12222,7 @@ def test_submit_contribution_rejects_overlap_when_reviewed_base_left_upstream(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", lambda *args, **kwargs: _cp(""))
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -12320,7 +12321,7 @@ def test_submit_contribution_records_public_branch_after_pr_create_failure(
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   monkeypatch.setattr("app.github_contribution_git._gh", fake_gh)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -12361,7 +12362,7 @@ def test_submit_contribution_rejects_other_app_scoped_token(
   }
   _write_contribution(app_id, record_id, record)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {other_app_token}"},
   )
@@ -12401,7 +12402,7 @@ def test_submit_contribution_rejects_app_without_github_access(
   }
   _write_contribution(app_id, record_id, record)
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
   )
@@ -12434,7 +12435,7 @@ def test_submit_contribution_rolls_back_unready_record(
   _write_contribution(app_id, record_id, record)
   monkeypatch.setattr("app.github_contributions.shutil.which", lambda name: f"/bin/{name}")
 
-  r = client.post(
+  r = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -12634,7 +12635,7 @@ def test_existing_pr_stack_update_fast_forwards_complete_chain_parent_first(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -12713,7 +12714,7 @@ def test_existing_pr_stack_update_restacks_child_with_recorded_head_lease(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -12768,7 +12769,7 @@ def test_existing_pr_stack_update_rejects_moved_parent_tip_before_child_push(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -12829,7 +12830,7 @@ def test_existing_pr_stack_update_stops_when_parent_tip_cannot_be_verified(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -12861,7 +12862,7 @@ def test_update_stack_outer_preflight_failure_settles_every_armed_claim(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -12959,7 +12960,7 @@ def test_stack_update_never_acquires_app_lock_inside_source_lock(
   )
 
   started = time.monotonic()
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13019,7 +13020,7 @@ def test_existing_pr_stack_update_accepts_unchanged_public_create_parent(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13084,7 +13085,7 @@ def test_existing_pr_stack_update_defers_unpublished_child_for_next_phase(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13125,7 +13126,7 @@ def test_existing_pr_stack_update_never_claims_private_create_layer(
     lambda _rows, **_kwargs: pytest.fail("an unapproved create layer must not reach preflight"),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13179,7 +13180,7 @@ def test_new_stack_phase_accepts_settled_existing_pr_update_parent(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "publication_stage": "ready"},
@@ -13231,7 +13232,7 @@ def test_existing_pr_stack_update_rejects_newer_live_head_before_any_push(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13302,7 +13303,7 @@ def test_existing_pr_stack_update_never_rewrites_when_ancestry_check_fails(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13355,7 +13356,7 @@ def test_existing_pr_stack_update_preserves_parent_when_child_fails(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids},
@@ -13475,7 +13476,7 @@ def test_existing_pr_update_uses_owner_approved_exact_target(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13559,7 +13560,7 @@ def test_existing_pr_update_routes_detached_successor_through_state_machine(
     )
 
   monkeypatch.setattr(github_routes, "_advance_merged_parent_successor", advance)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13630,7 +13631,7 @@ def test_existing_pr_successor_never_settles_while_public_base_is_old(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13730,7 +13731,7 @@ def test_existing_pr_successor_resumes_its_exact_submitting_claim(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13775,7 +13776,7 @@ def test_existing_pr_successor_preserves_ambiguous_public_claim(
     )
 
   monkeypatch.setattr(github_routes, "_advance_merged_parent_successor", unconfirmed)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13802,7 +13803,7 @@ def test_existing_pr_successor_preserves_claim_after_unexpected_failure(
     lambda *_args: (_ for _ in ()).throw(RuntimeError("unexpected read failure")),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13834,7 +13835,7 @@ def test_existing_pr_successor_rejects_residual_stack_before_public_work(
     lambda *_args, **_kwargs: pytest.fail("a stacked successor must not mutate"),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13886,7 +13887,7 @@ def test_existing_pr_update_stays_successful_if_followup_metadata_fails(
     fail_metadata,
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13920,7 +13921,7 @@ def test_existing_pr_update_rechecks_target_before_any_push(
     lambda *_args, **_kwargs: pushed.append(True),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -13995,7 +13996,7 @@ def test_existing_pr_update_never_edits_mismatched_public_text(
     ),
   )
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={},
@@ -14014,7 +14015,7 @@ def test_existing_pr_update_is_distinct_from_new_pr_send(
   record_id = "existing-pr-wrong-action"
   _prepared_existing_pr_update(app_id, record_id)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
   )
@@ -14435,7 +14436,7 @@ def test_submit_records_where_the_owner_pressed_send(
   app_id, _ = _app_token(client, owner_token, github_access=True)
   _prepared_for_chat(app_id, "provenance", "chat-a")
 
-  invalid = client.post(
+  invalid = post_confirmed(client,
     f"/api/github/contributions/{app_id}/provenance/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"autopilot": False, "submitter": "not-a-real-surface"},
@@ -14443,7 +14444,7 @@ def test_submit_records_where_the_owner_pressed_send(
   # An unknown surface is rejected by the schema rather than stored. The
   # retired chat review card is no longer a publication surface.
   assert invalid.status_code == 422, invalid.text
-  retired = client.post(
+  retired = post_confirmed(client,
     f"/api/github/contributions/{app_id}/provenance/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"autopilot": False, "submitter": "chat-review-card"},
@@ -14455,7 +14456,7 @@ def test_submit_records_where_the_owner_pressed_send(
     return "https://github.com/mobius-os/app-demo/pull/17", 17, {}
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", fake_submit)
-  submitted = client.post(
+  submitted = post_confirmed(client,
     f"/api/github/contributions/{app_id}/provenance/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"autopilot": False, "submitter": "contribute-button"},
@@ -14485,7 +14486,7 @@ def test_submit_persists_precise_upstream_fetch_failure(
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", fail_submit)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/fetch-diagnosis/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -15925,8 +15926,11 @@ def test_cancelled_stack_submit_holds_source_locks_through_its_preflight(
   worker = BlockedWorker()
   monkeypatch.setattr(routes, "_preflight_prepared_stack", worker)
 
+  monkeypatch.setattr(routes, "_assert_confirmed_publication", lambda *a, **k: None)
   _cancel_under_source_lock(repo, lambda: routes.submit_contribution_stack(
-    None, 1, routes.ContributionStackSubmitRequest(record_ids=["layer-1"]), db, None,
+    None, 1, routes.ContributionStackSubmitRequest(
+      record_ids=["layer-1"], expected_records=[rows[0]["record"]],
+    ), db, None,
   ), worker)
 
 
@@ -15979,8 +15983,10 @@ def test_a_cancelled_submit_publishes_nothing(db, monkeypatch):
   worker = BlockedWorker()
   monkeypatch.setattr(routes, "_assert_personal_publication_source", worker)
 
+  monkeypatch.setattr(routes, "_assert_confirmed_publication", lambda *a, **k: None)
+  body = routes.ContributionSubmitBody(expected_record=rows[0]["record"])
   _cancel_under_source_lock(
-    repo, lambda: routes.submit_contribution(None, 1, "layer-1", None, db, None), worker,
+    repo, lambda: routes.submit_contribution(None, 1, "layer-1", body, db, None), worker,
   )
   assert not published
 
@@ -16047,7 +16053,9 @@ def test_a_cancel_just_after_the_pr_opens_is_recovered_from_its_receipt(
 
   async def cancelled_send():
     task = asyncio.create_task(
-      github_routes.submit_contribution(None, app_id, record_id, None, db, principal),
+      github_routes.submit_contribution(None, app_id, record_id, github_routes.ContributionSubmitBody(
+        expected_record=confirmed_record(app_id, record_id),
+      ), db, principal),
     )
     assert await asyncio.to_thread(opened.wait, 5)
     task.cancel()
@@ -16068,7 +16076,7 @@ def test_a_cancel_just_after_the_pr_opens_is_recovered_from_its_receipt(
   assert json.loads(record_path.read_text())["status"] == "submitting"
   assert receipt_path.exists()
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
@@ -16228,7 +16236,7 @@ def test_submit_refuses_a_restaged_head_and_diff_before_any_write(
   before = _record_bytes(app_id, [record_id])
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "ready", "expected_record": confirmed},
@@ -16272,7 +16280,7 @@ def test_submit_refuses_a_restage_that_won_the_storage_lock_first(
   )
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "ready", "expected_record": confirmed},
@@ -16319,7 +16327,7 @@ def test_update_existing_refuses_unchanged_head_with_changed_proposal(
   before = _record_bytes(app_id, [record_id])
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/update-existing",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_record": confirmed},
@@ -16363,7 +16371,7 @@ def test_submit_publishes_the_confirmed_proposal_despite_transient_ledger_fields
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"publication_stage": "ready", "expected_record": confirmed},
@@ -16385,7 +16393,7 @@ def test_submit_rejects_a_confirmation_for_another_record(
   before = _record_bytes(app_id, [record_id])
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_record": confirmed},
@@ -16458,7 +16466,7 @@ def test_submit_stack_refuses_a_changed_later_layer_without_partial_write(
   before = _record_bytes(app_id, record_ids)
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={
@@ -16498,7 +16506,7 @@ def test_submit_stack_refuses_relinked_parent_with_unchanged_heads(
   before = _record_bytes(app_id, record_ids)
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "expected_records": confirmed},
@@ -16536,7 +16544,7 @@ def test_submit_stack_claim_rechecks_every_layer_before_its_first_write(
   )
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "expected_records": confirmed},
@@ -16562,7 +16570,7 @@ def test_submit_stack_requires_one_confirmed_record_per_requested_layer(
     [_frozen(records[0])],
     [_frozen(records[0]), _frozen(records[0])],
   ):
-    response = client.post(
+    response = post_confirmed(client,
       f"/api/github/contributions/{app_id}/submit-stack",
       headers={"Authorization": f"Bearer {app_token}"},
       json={"record_ids": record_ids, "expected_records": expected},
@@ -16570,7 +16578,7 @@ def test_submit_stack_requires_one_confirmed_record_per_requested_layer(
     assert response.status_code == 400, response.text
 
   oversized = [f"frozen-oversized-{index}" for index in range(13)]
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={
@@ -16605,7 +16613,7 @@ def test_submit_stack_publishes_matching_confirmed_chain(
     )
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", submit)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/submit-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "expected_records": confirmed},
@@ -16631,7 +16639,7 @@ def test_update_stack_refuses_a_changed_child_target_before_any_claim(
   before = _record_bytes(app_id, record_ids)
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/update-stack",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"record_ids": record_ids, "expected_records": confirmed},
@@ -16694,7 +16702,7 @@ def test_unknown_publication_is_never_certified_unsent_on_mismatch(
   before = (_record_bytes(app_id, [record_id]), receipt_path.read_bytes())
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"expected_record": stale},
@@ -16728,7 +16736,7 @@ def test_unknown_publication_resumes_under_its_confirmed_proposal(
 
   monkeypatch.setattr(github_routes, "_submit_prepared_pr", reconcile)
   # The owner confirmed the prepared card; the claim only changed lifecycle.
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {owner_token}"},
     json={"expected_record": prepared},
@@ -16758,7 +16766,7 @@ def test_already_published_confirmation_is_not_certified_unsent(
   before = _record_bytes(app_id, [record_id])
   calls = _forbid_publication_work(monkeypatch)
 
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/{record_id}/submit",
     headers={"Authorization": f"Bearer {app_token}"},
     json={"expected_record": confirmed},

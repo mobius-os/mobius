@@ -37,8 +37,9 @@ function openHelper(container) {
 }
 const flush = () => act(async () => {})
 const closeButton = () => dialog().querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close conversation preview')
-// The chat view: its preview owner around the foot tray, in a wide chat so
-// the preview docks and Close takes effect at once.
+// The chat view: its preview owner around the foot tray, with reduced motion so
+// closing takes effect at once.
+window.matchMedia = query => ({ matches: query.includes('reduce') })
 const hostRef = { current: null }
 const setHost = node => {
   if (node) node.clientWidth = 1200
@@ -91,7 +92,10 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
       status = initialStatus
       openHelper(view.container)
       await flush()
-      if (action === 'close') click(closeButton())
+      if (action === 'close') {
+        assert.equal(closeButton(), undefined, 'the row itself closes what it raised')
+        openHelper(view.container)
+      }
       else view.rerender(chatView({ chatId: 'another-parent', helpers: [] }))
       assert.equal(dialog(), null)
       const before = reads.length

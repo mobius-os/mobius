@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { attachCleanup, createTaggedChat } from './_chatTracker.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 attachCleanup()
@@ -16,8 +17,8 @@ test('returning to a retained hidden chat settles a missed terminal stream event
   ]), 'panes')
   ws = paneModel.moveTab(ws, `chat:${b.id}`, { root: true, edge: 'right' })
   ws = paneModel.focusPane(ws, 'p0')
-  await page.addInitScript(({ key, workspace, chatId }) => {
-    localStorage.setItem(key, workspace)
+  await seedWorkspace(page, ws)
+  await page.addInitScript(({ chatId }) => {
     const realFetch = window.fetch.bind(window)
     const encoder = new TextEncoder()
     window.fetch = (input, init) => {
@@ -37,7 +38,7 @@ test('returning to a retained hidden chat settles a missed terminal stream event
       }
       return realFetch(input, init)
     }
-  }, { key: paneModel.STORAGE_KEY, workspace: paneModel.serializeWorkspace(ws), chatId: a.id })
+  }, { chatId: a.id })
 
   let running = true
   let messages = [{

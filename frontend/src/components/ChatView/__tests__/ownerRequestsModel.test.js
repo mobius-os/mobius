@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
-  closedAwaitingRecord, traceRequests, withoutRecorded,
-  approvalChecklist, approvingOption, canTick, checklistNote,
+  closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts,
+  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -158,11 +158,27 @@ test('a lost submission is held back from rescue only while its outcome is unkno
   let local = run([{ type: 'type', request: tone, text: 'Casual' }])
   local = reduce(local, submitting(all, local))
   const unknown = reduce(local, { type: 'submit_refused', code: 'failed' })
-  assert.deepEqual(Object.keys(unknown.unsent), [tone.id], 'unknown: most likely landed, not rescued unchanged')
+  assert.deepEqual(rescuedDrafts([tone.id], unknown.drafts, []).ids, [], 'unknown: most likely landed, not rescued unchanged')
+  const edited = reduce(unknown, { type: 'type', request: tone, text: 'Formal' })
+  assert.deepEqual(rescuedDrafts([tone.id], edited.drafts, []).ids, [tone.id], 'edited after: a new answer, rescued')
   const notSaved = reduce(local, { type: 'submit_refused', code: 'failed', notRecorded: true })
-  assert.deepEqual(notSaved.unsent, {}, 'read as not saved: a closed request\'s draft is rescued as any')
+  assert.deepEqual(rescuedDrafts([tone.id], notSaved.drafts, []).ids, [tone.id], 'read as not saved: a closed request\'s draft is rescued as any')
   assert.equal(notSaved.cid, 'cid-1', 'a retry is still the same answers')
   assert.equal(notSaved.drafts[tone.id].text, 'Casual')
+})
+
+test('a submitted answer saved before its response is never rescued by a panel mounted again', () => {
+  // The chat opened again (or its copy in the other workspace world mounted)
+  // while the answer was on its way: the new panel starts from the saved
+  // drafts alone, with no record of the send, and the request has closed
+  // because it was answered.
+  let local = run([{ type: 'type', request: tone, text: 'Formal' }])
+  local = reduce(local, submitting(all, local))
+  const remounted = initialOwnerRequestsLocal(JSON.parse(JSON.stringify(local.drafts)))
+  assert.deepEqual(rescuedDrafts([tone.id], remounted.drafts, []), { ids: [], text: '', files: [], waiting: [] })
+  // Typing it again in that panel is a new answer, rescued if it then closes.
+  const retyped = reduce(remounted, { type: 'type', request: tone, text: 'Still missing' })
+  assert.equal(rescuedDrafts([tone.id], retyped.drafts, []).text, 'Still missing')
 })
 
 test('Submit counts what it sends against every open answerable entry', () => {
@@ -436,4 +452,19 @@ test('Select all leaves a decline or a reply alone, and an old tick never covers
   const reordered = { ...one, revision: 2, options: [{ id: '0', label: 'Not now' }, { id: '1', label: 'Merge it' }] }
   assert.equal(canTick(view([reordered, two], local).entries[0]), false, 'a decline of the older wording never turns into a yes')
   assert.equal(canTick(view([one, two], run([])).entries[0]), true)
+})
+
+test('a pull request the prompt names is linked in it, and every other link is left to list', () => {
+  const pull = (repo, number) => ({ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` })
+  const doc = { label: 'The plan', url: 'https://example.com/plan' }
+  assert.deepEqual(linkedPrompt({ prompt: 'Squash and merge acme/notes.app#12', links: [pull('acme/notes.app', 12), doc] }),
+    { prompt: 'Squash and merge [acme/notes.app#12](https://github.com/acme/notes.app/pull/12)', links: [doc] })
+  assert.deepEqual(linkedPrompt({ prompt: 'Close acme/notes#123?', links: [pull('acme/notes', 12)] }).links, [pull('acme/notes', 12)], 'never part of a longer number')
+  assert.deepEqual(linkedPrompt({ prompt: 'Merge Acme/Notes#1 and acme/notes#2', links: [pull('acme/notes', 1), pull('acme/notes', 2)] }).links, [])
+  // A label never decides where a title leads: only the address does.
+  const posing = { label: 'acme/notes#12', url: 'https://example.com/acme/notes/pull/12' }
+  assert.deepEqual(linkedPrompt({ prompt: 'Merge acme/notes#12', links: [posing] }), { prompt: 'Merge acme/notes#12', links: [posing] })
+  const code = { prompt: 'Run `gh pr merge acme/notes#12`?', links: [pull('acme/notes', 12)] }
+  assert.deepEqual(linkedPrompt(code), code)
+  assert.deepEqual(linkedPrompt({}), { prompt: '', links: [] })
 })

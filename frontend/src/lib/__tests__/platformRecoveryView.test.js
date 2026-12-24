@@ -39,7 +39,7 @@ for (const state of ['finish', 'settling', 'conflict', 'restart']) {
     assert.match(html, /<button[^>]*>Ask Möbius<\/button>/)
     assert.match(html, /<button[^>]*>Check recovery status<\/button>/)
     assert.match(html, /<button class="settings__btn settings__btn--outline settings__btn--sm">Restart<\/button>/)
-    assert.doesNotMatch(html, />(?:Finish update|Finish in chat|Review update|Cancel update|Keep this version|Withdraw request|Updating…|Checking…)</)
+    assert.doesNotMatch(html, />(?:Finish update|Finish in chat|Review|Cancel update|Keep this version|Withdraw request|Updating…|Checking…)</)
     assert.doesNotMatch(html, /The update is still running|Confirming the new container/)
     assert.doesNotMatch(html, /Your changes are ready|Restart to finish/)
   })
@@ -54,7 +54,7 @@ test('the recovery status control is disabled while checking', () => {
     },
   }))
   assert.match(html, /<button[^>]*disabled=""[^>]*>Checking recovery status…<\/button>/)
-  assert.doesNotMatch(html, />(?:Review update|Cancel update|Keep this version|Withdraw request|Updating…)</)
+  assert.doesNotMatch(html, />(?:Review|Cancel update|Keep this version|Withdraw request|Updating…)</)
 })
 
 test('a stalled update offers Resume and Retry beside Cancel', () => {
@@ -179,7 +179,7 @@ test('an update refused for a Git lock keeps its own action and says why', () =>
   const refusal = 'Git has Möbius\'s own source locked, so this update can\'t install yet. Nothing was changed. Try again in a minute.'
   const prepared = { stage: 'finish', cancellable: true, target_sha: target }
   for (const [label, platform] of [
-    ['Review update', { available: true }],
+    ['Review', { available: true }],
     ['Finish update', { unfinished_update: { ...prepared, action: 'replace' } }],
     ['Restart to finish', { unfinished_update: { ...prepared, action: 'restart' } }],
   ]) {
@@ -189,8 +189,26 @@ test('an update refused for a Git lock keeps its own action and says why', () =>
       reconnecting: false, error: refusal, errorCode: 'platform_source_locked', checkResult: '',
     }
     const html = renderToStaticMarkup(createElement(PlatformUpdatesView, { update, onOpenChat: () => {} }))
-    assert.match(html, new RegExp(`<button class="settings__btn settings__btn--sm[^"]*">${label}</button>`))
+    assert.match(html, new RegExp(`<button class="settings__btn settings__btn--sm[^"]*"[^>]*>${label}</button>`))
     assert.match(html, /Nothing was changed\. Try again in a minute\./)
     assert.doesNotMatch(html, /Ask Möbius/)
   }
+})
+
+test('the update row always names the code and container versions, matching or not', () => {
+  const view = version => renderToStaticMarkup(createElement(PlatformUpdatesView, {
+    update: {
+      platform: { state: 'available', available: true, contained_upstream_sha: target,
+        contained_upstream_committed_at: '2026-12-22T10:00:00Z', current_build_committed_at: '2026-12-22T10:00:00Z' },
+      cachedPlatform: null, rebuild: null, version, phase: 'idle', busy: false, reconnecting: false,
+      error: '', errorCode: '', checkResult: '',
+    },
+  }))
+  const same = view({ sha: target })
+  assert.match(same, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(same, /Container <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(same, /<button[^>]*aria-label="Review update"[^>]*>Review<\/button>/)
+  const differ = view({ sha: 'd'.repeat(40) })
+  assert.match(differ, /Code <span class="platform-updates__version">[^<]* · ccccccc<\/span>/)
+  assert.match(differ, /Container <span class="platform-updates__version">[^<]* · ddddddd<\/span>/)
 })
