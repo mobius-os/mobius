@@ -39,6 +39,11 @@ def _project(client, auth_headers, name="Shared project"):
 
 def _share(client, auth_headers, project_id):
   """Invite someone and have them join; returns their member id."""
+  return _join(client, auth_headers, project_id)["member_id"]
+
+
+def _join(client, auth_headers, project_id):
+  """Invite someone and have them join; returns their session."""
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth_headers,
     json={"invitee_name": "Sam"},
@@ -49,7 +54,7 @@ def _share(client, auth_headers, project_id):
     "/api/projects/invites/redeem", json={"invite": secret, "display_name": "Sam"},
   )
   assert joined.status_code == 200, joined.text
-  return joined.json()["member_id"]
+  return joined.json()
 
 
 def _unshare(client, auth_headers, project_id, member_id):
@@ -325,6 +330,11 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation", True),
     (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation/q1/settle", True),
     (_pkey("edit"), "POST", "/api/chats/other/deletion-confirmation", False),
+    # It says which file it is working on, in its own project only.
+    (_pkey("edit"), "PUT", "/api/projects/p1/work-claim", True),
+    (_pkey("edit"), "DELETE", "/api/projects/p1/work-claim", True),
+    (_pkey("edit"), "PUT", "/api/projects/p2/work-claim", False),
+    (_pkey("read"), "PUT", "/api/projects/p1/work-claim", False),
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
@@ -887,6 +897,85 @@ def test_a_shared_project_on_an_apps_source_reads_it_only(client, auth, db):
   assert project_agent_access.role_for(db, row) == SHARED_APP_SOURCE_ROLE
   assert SHARED_APP_SOURCE_ROLE.spec.data == "read"
 
+
+
+def _guest_room_key(client, auth, db, project):
+  """A new member, Sam: the key of their own chat's running agent, the chat,
+  and the session they opened the project with."""
+  from app import project_guest_chats
+  joined = _join(client, auth, project)
+  member = db.get(models.ProjectMember, joined["member_id"])
+  chat = project_guest_chats.create(db, db.get(models.Project, project), member)
+  chat.title = "Sam's private idea"
+  run = models.ChatRun(
+    id=str(uuid.uuid4()), root_run_id="r", chat_id=chat.id, status="running", provider="claude",
+  )
+  run.root_run_id = run.id
+  db.add(run)
+  db.commit()
+  owner = db.query(models.Owner).first()
+  key = tokens.create_agent_token(
+    chat.id, owner.username, owner.token_epoch, run_id=run.id,
+    grant=AgentKey.claims_for(SHARED_ROLE, "claude", project=project),
+  )
+  return {"Authorization": f"Bearer {key}"}, chat, {"Authorization": f"Bearer {joined['access_token']}"}
+
+
+def test_shared_project_agents_claim_work_only_as_themselves(client, auth, db):
+  project = _project(client, auth)["id"]
+  guest, guest_chat, _ = _guest_room_key(client, auth, db, project)
+  key, chat, _ = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  owners = {"Authorization": f"Bearer {key}"}
+  path = f"/api/projects/{project}/work-claim"
+
+  for headers, own, other in ((owners, chat, guest_chat), (guest, guest_chat, chat)):
+    claimed = client.put(path, headers=headers, json={
+      "chat_id": own.id, "path": "index.html", "summary": "Header colours",
+    })
+    assert claimed.status_code == 200, claimed.text
+    assert claimed.json()["actor_key"] == f"agent:{own.id}"
+    # Neither as another agent nor, by naming no chat, as the owner.
+    for impersonated in ({"chat_id": other.id}, {}):
+      assert client.put(
+        path, headers=headers, json={**impersonated, "summary": "x"},
+      ).status_code == 403
+      assert client.delete(path, headers=headers, params=impersonated).status_code == 403
+  assert db.query(models.ProjectWorkClaim).count() == 2
+
+  assert client.delete(path, headers=guest, params={"chat_id": guest_chat.id}).status_code == 204
+  left = db.query(models.ProjectWorkClaim).all()
+  assert [claim.chat_id for claim in left] == [chat.id]
+
+
+def test_a_work_claim_never_reveals_an_unshared_chats_name(client, auth, db):
+  from app.agent_coordination import build_coordination_context
+  project = _project(client, auth)["id"]
+  guest, guest_chat, sam = _guest_room_key(client, auth, db, project)
+  key, chat, run = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  chat.title = "Owner's private plan"
+  db.commit()
+  for headers, own in (({"Authorization": f"Bearer {key}"}, chat), (guest, guest_chat)):
+    assert client.put(f"/api/projects/{project}/work-claim", headers=headers, json={
+      "chat_id": own.id, "path": "index.html", "summary": "Header colours",
+    }).status_code == 200
+
+  owner_reads = build_coordination_context(db, chat.id, run.id)
+  guest_run = db.query(models.ChatRun).filter_by(chat_id=guest_chat.id).one()
+  guest_reads = build_coordination_context(db, guest_chat.id, guest_run.id)
+  assert "Header colours" in owner_reads and "Header colours" in guest_reads
+  assert "private idea" not in owner_reads and "an agent of member Sam" in owner_reads
+  assert "private plan" not in guest_reads and "an agent of the owner" in guest_reads
+
+  def names(reader):
+    listed = client.get(f"/api/projects/{project}/work-claims", headers=reader).json()["claims"]
+    return {row["chat_id"]: row["display_name"] for row in listed}
+
+  assert names(auth) == {chat.id: "Owner's private plan", guest_chat.id: "an agent of member Sam"}
+  assert names(sam) == {chat.id: "an agent of the owner", guest_chat.id: "Sam's private idea"}
+  # Shared, it is named like any other chat.
+  db.get(models.ProjectGuestChat, guest_chat.id).shared_at = guest_run.started_at
+  db.commit()
+  assert "private idea" in build_coordination_context(db, chat.id, run.id)
 
 
 def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client, auth, db):
