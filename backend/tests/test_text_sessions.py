@@ -509,7 +509,7 @@ def test_a_file_read_says_whether_shared_typing_is_held_until_it_lands(live, aut
   session open (after a restart, a recovery that could not write it), and
   no longer once it lands, also when it lands combined with an edit made
   elsewhere meanwhile. An editor goes by this, whatever view it shows."""
-  from app import project_member_storage
+  from app import project_member_storage, workspace_files
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
   monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
   client = live
@@ -546,7 +546,20 @@ def test_a_file_read_says_whether_shared_typing_is_held_until_it_lands(live, aut
   assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
                     json={"content": "one\ntwo\nTHREE\n", "expected_revision": _rev("one\ntwo\nthree\n")}).status_code == 200
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
-  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  read_file = workspace_files.read_file
+
+  def lands_meanwhile(*args):
+    before = read_file(*args)
+    assert client.portal.call(text_sessions.recover_unsaved) == 1
+    return before
+
+  # It lands just after a read took the file: that answer, without the
+  # typing, must not say that nothing is held any more.
+  with monkeypatch.context() as during:
+    during.setattr(workspace_files, "read_file", lands_meanwhile)
+    before = read()
+  assert before["content"] == "one\ntwo\nTHREE\n"
+  assert before["held"] is not None
   landed = read()
   assert landed["content"] == "one\nTWO\nTHREE\n"
   assert landed["held"] is None
