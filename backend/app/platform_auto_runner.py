@@ -80,6 +80,11 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   applied: dict = {}
 
   def commit(state: dict) -> None:
+    if was_restarting and state.get("pending") != snapshot["pending"]:
+      # Its restart was refused while this tick watched it, and that already
+      # settled this attempt (``_settle_refused_restart``).
+      applied["result"] = RunResult(None)
+      return
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
     if snapshot.get("pending") and state.get("pending") != snapshot["pending"]:
@@ -113,7 +118,29 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   if result.outcome is not None and OUTCOMES[result.outcome].title:
     await _notify(session_factory, state["last_run"])
   if result.pending and result.pending["stage"] == "restarting" and not was_restarting:
-    _start_restart()
+    _start_restart(session_factory, result.pending)
+
+
+async def _settle_refused_restart(
+  session_factory, attempt: PendingStep, refusal: restart_util.RestartSourceInvalid,
+) -> None:
+  """End exactly the attempt whose restart the last check refused, as the
+  check before it does (``_await_quiet``). The update stays ready: the next
+  run or Settings' own Restart starts a fresh attempt."""
+  settled = False
+
+  def commit(state: dict) -> None:
+    nonlocal settled
+    if state.get("pending") != attempt:
+      return
+    state["pending"] = None
+    record_run(state, "needs_help", target_sha=attempt["target_sha"],
+               chat_id=attempt["chat_id"], detail=str(refusal))
+    settled = True
+
+  state = await asyncio.to_thread(update_state, commit)
+  if settled:
+    await _notify(session_factory, state["last_run"])
 
 
 async def _notify(session_factory, run: dict) -> None:
@@ -131,12 +158,18 @@ async def _notify(session_factory, run: dict) -> None:
     )
 
 
-def _start_restart() -> None:
+def _start_restart(session_factory, attempt: PendingStep) -> None:
   """Restart outside the supervisor task: the drain stops supervisors, and it
   must not cancel the restart it is part of."""
   global _restart_task
+
+  async def restart() -> None:
+    refusal = await restart_util.restart_this_worker()
+    if refusal is not None:
+      await _settle_refused_restart(session_factory, attempt, refusal)
+
   _restart_task = asyncio.create_task(
-    restart_util.restart_this_worker(), name="mobius:platform-auto-update-restart",
+    restart(), name="mobius:platform-auto-update-restart",
   )
 
 
@@ -405,6 +438,7 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
       return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
   try:
+    await asyncio.to_thread(restart_util.wait_for_restart_source)
     await asyncio.to_thread(restart_util.validate_restart_source)
   except restart_util.RestartSourceInvalid as exc:
     return RunResult("needs_help", target, chat_id, detail=str(exc))

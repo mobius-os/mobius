@@ -49,7 +49,11 @@ def checkout_gc_scope(db) -> dict[str, set[str]]:
         if not isinstance(path, str):
           continue
         state = attempt.get("state")
-        if state == "pushed":
+        # Stop is permanent and a merged item needs no repair: nothing can push
+        # this proposal any more, so its checkout need not wait for a decision.
+        spent = (state == reviews.REPAIR_PROPOSED and not active_editor
+                 and (stopped or outcome.get("state") == "merged"))
+        if state == "pushed" or spent:
           terminal.add(path)
         elif state not in reviews.REPAIR_NON_EFFECTS:
           protected.add(path)

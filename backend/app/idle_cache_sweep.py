@@ -62,8 +62,6 @@ from app.resource_pressure import MIB
 
 log = logging.getLogger(__name__)
 
-# Below this a file is not worth an open and a syscall per pass.
-SWEEP_MIN_FILE_BYTES = 64 * 1024
 # Walking the data volume visits hundreds of thousands of entries, or over a
 # million, so a child process rebuilds the list of large files once an hour;
 # each pass in between advises the remembered files, which costs one open and
@@ -205,7 +203,7 @@ class IdleCacheSweeper:
       or now - self._listed_at >= CANDIDATE_REFRESH_SECONDS
     ):
       roots = sweep_roots(self._data_dir)
-      listed = file_cache.files_at_least_in_child(roots, SWEEP_MIN_FILE_BYTES)
+      listed = file_cache.files_at_least_in_child(roots, file_cache.WORTH_ADVISING_BYTES)
       # A failed walk keeps the last list and waits for the next hour like a good one.
       self._candidates = listed or self._candidates or {group: [] for group in roots}
       self._listed_at = now

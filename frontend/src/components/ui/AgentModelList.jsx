@@ -14,6 +14,7 @@
  * Callers own what a pick means. The list owns how models are found, ordered
  * and shown, including the loading, failed and unverified states.
  */
+import { useState } from 'react'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { orderPickerModels } from '../../lib/modelPickerOrder.js'
@@ -25,7 +26,7 @@ import {
 } from '../../lib/providerAvailability.js'
 import { providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import ModelOption from './ModelOption.jsx'
-import Spinner from './Spinner.jsx'
+import ModelRowsSkeleton from './ModelRowsSkeleton.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './AgentModelList.css'
 
@@ -194,9 +195,14 @@ export default function AgentModelList({
 }) {
   const { registry, prefs, statuses, availability, dataReady } = catalog
   const configuredProviders = availability.configuredProviders
+  // Rows keep the order they first appeared in: a pick, or a newer list from
+  // the server, must not reorder them under the pointer.
+  const [openedOrder, setOpenedOrder] = useState(null)
+  const recentIds = openedOrder ?? prefs?.recent_ids ?? []
+  if (dataReady && !openedOrder) setOpenedOrder(recentIds)
   // A few dozen catalog rows at most: cheaper to derive than to memoize.
   const orderedRows = agentModelRows({
-    registry, prefs, configuredProviders, selection, active, onlyProvider, revealHidden,
+    registry, prefs: { ...prefs, recent_ids: recentIds }, configuredProviders, selection, active, onlyProvider, revealHidden,
   })
 
   return (
@@ -210,20 +216,7 @@ export default function AgentModelList({
                 Retry
               </button>
             </div>
-          ) : (
-            <div className="csp__loading" role="status" aria-live="polite">
-              {catalog.loading && <Spinner size={14} tone="accent" />}
-              <span>Loading models…</span>
-            </div>
-          )}
-          {!catalog.loadFailed && (
-            // Two placeholder rows mirror the typical visible count without
-            // committing to a list that preferences may mostly hide.
-            <div className="csp__skeleton" aria-hidden="true">
-              <div className="csp__skeleton-row" />
-              <div className="csp__skeleton-row" />
-            </div>
-          )}
+          ) : <ModelRowsSkeleton />}
         </>
       )}
       {dataReady && availability.phase === PROVIDER_AVAILABILITY_PHASE.ERROR && (

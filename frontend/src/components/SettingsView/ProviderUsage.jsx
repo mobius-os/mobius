@@ -206,7 +206,8 @@ function ClaudeExtraUsage({ extra, onToggle, busy = false, result = null }) {
   )
 }
 
-/** The Usage section of a provider page: each allowance window, then account actions. */
+/** The Usage section of a provider page: each allowance window, account
+ * actions, then `contextLimit`, the row of a provider whose limit can be set. */
 export default function ProviderUsage({
   id,
   snapshot,
@@ -223,6 +224,7 @@ export default function ProviderUsage({
   onToggleExtraUsage = null,
   extraUsageBusy = false,
   extraUsageResult = null,
+  contextLimit = null,
 }) {
   const checkedAt = formatUsageObservedAt(snapshot?.observed_at)
   const freshnessLabel = loading && !snapshot
@@ -244,7 +246,7 @@ export default function ProviderUsage({
     <section id={id} className="settings-group provider-usage" aria-labelledby={`${id}-title`}>
       <div className="settings-group__head">
         <div className="settings-group__heading">
-          <h2 className="settings-group__title" id={`${id}-title`}>Usage</h2>
+          <h2 className="settings-group__title" id={`${id}-title`}>{contextLimit ? 'Usage and context' : 'Usage'}</h2>
         </div>
         <div className="settings-group__aside">
           <span>{freshnessLabel}</span>
@@ -313,6 +315,7 @@ export default function ProviderUsage({
           busy={extraUsageBusy}
           result={extraUsageResult}
         />
+        {contextLimit}
       </div>
     </section>
   )

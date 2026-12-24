@@ -1,6 +1,6 @@
 {
- "revision": 3,
- "digest": "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
+ "revision": 4,
+ "digest": "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
  "tools": [
   {
    "name": "spawn_agent",
@@ -19,11 +19,6 @@
      },
      "provider": {
       "type": "string",
-      "enum": [
-       "claude",
-       "codex",
-       "mobius"
-      ],
       "description": "Omit to use this chat's provider."
      },
      "model": {
