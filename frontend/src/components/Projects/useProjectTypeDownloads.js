@@ -26,7 +26,7 @@ const WEBSITE = {
      and its types or access are still being read);
    - `appId` and `request`: what it asks for, while it needs access;
    - `error`: what kept it from getting ready;
-   - `get`: installs it, or reads its access again when that failed.
+   - `get`: installs it, or reads its access or types again when that failed.
    A download leaves the list once its own type is in `templates`. */
 export function useProjectTypeDownloads(templates) {
   const { data: apps } = appQueries.list.useQuery()
@@ -81,14 +81,21 @@ function useDownload(type, apps, templates) {
   }
 
   if (!Array.isArray(apps) || provided) return null
-  const download = { ...type, key: keyOf(type), error, get }
-  if (!app) return { ...download, state: installing ? 'installing' : 'missing' }
+  const download = { ...type, key: keyOf(type), get }
+  // An install can land although its answer was lost, so its error is only
+  // about an app that is still missing.
+  if (!app) return { ...download, state: installing ? 'installing' : 'missing', error }
   if (consent.data?.status === 'required') {
     return { ...download, state: 'needs-access', appId: String(app.id), request: consent.data }
   }
   if (consent.isError) {
     return { ...download, state: 'missing', error: `${type.source_app_name} is installed, but its access could not be checked. Try again.`, get: consent.refetch }
   }
+  if (installing || consent.isPending || templatesLoading) return { ...download, state: 'checking' }
+  if (queryClient.getQueryState(projectQueries.templates.key)?.status === 'error') {
+    const loadTypes = () => queryClient.invalidateQueries({ queryKey: projectQueries.templates.key })
+    return { ...download, state: 'missing', error: `${type.source_app_name} is allowed, but its project types could not be loaded. Try again.`, get: loadTypes }
+  }
   // Allowed, but offering no type of its own: nothing to download or answer.
-  return installing || consent.isPending || templatesLoading ? { ...download, state: 'checking' } : null
+  return null
 }

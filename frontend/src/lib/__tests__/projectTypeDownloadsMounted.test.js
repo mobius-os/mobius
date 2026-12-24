@@ -72,6 +72,37 @@ test('an installed app whose access cannot be read stays chosen and can be tried
   assert.deepEqual(await page.evaluate(() => window.server.installs), ['latex'])
 })
 
+test('an allowed app whose types cannot be read stays chosen, never swapped for Blank', { skip }, async () => {
+  const page = await open({ installed: 'latex' })
+  await page.getByRole('radio', { name: 'LaTeX document · LaTeX' }).click()
+  await page.getByLabel('Name').fill('Thesis')
+  await button(page, 'Review access').click()
+  await page.evaluate(() => { window.server.failTemplates = true })
+  await button(page, 'Allow access').click()
+  await page.getByText('LaTeX is allowed, but its project types could not be loaded. Try again.').waitFor()
+  assert.equal(await page.getByRole('radio', { name: /^LaTeX document/ }).getAttribute('aria-checked'), 'true')
+  await page.getByLabel('Name').press('Enter')
+  await button(page, 'Try again').waitFor()
+  await page.evaluate(() => { window.server.failTemplates = false })
+  await button(page, 'Try again').click()
+  await page.getByText('Ready to use · Compile a PDF.').waitFor()
+  await button(page, 'Create project').click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  assert.deepEqual(await page.evaluate(() => [window.server.installs, window.server.created]), [[], [['latex:document', 'Thesis']]])
+})
+
+test('an install whose answer was lost shows no error once the app is there', { skip }, async () => {
+  const page = await open()
+  await page.evaluate(() => { window.server.loseInstallAnswer = true })
+  await page.getByRole('radio', { name: LATEX_MISSING }).click()
+  await button(page, 'Get LaTeX').click()
+  await page.getByText('LaTeX could not be installed. Check your connection and try again.').waitFor()
+  await page.evaluate(() => window.refreshApps())
+  await button(page, 'Not now').click()
+  await page.getByText('LaTeX is installed. Allow its access to start projects with it.').waitFor()
+  assert.equal(await page.getByRole('alert').count(), 0)
+})
+
 test('an install under way never blocks the window or another type', { skip }, async () => {
   const page = await open()
   await page.evaluate(() => { window.server.holdInstall = new Promise(done => { window.finishInstall = done }) })
