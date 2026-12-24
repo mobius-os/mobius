@@ -16,6 +16,14 @@ from app.database import SessionLocal, checked_out_connections
 from app.routes import connect as connect_routes, connect_offers
 
 
+@pytest.fixture(autouse=True)
+def _fresh_pairing_limit():
+  """Pairings made by other tests must not count towards the limit here."""
+  connect_routes._pair_limiter.reset()
+  yield
+  connect_routes._pair_limiter.reset()
+
+
 def _line(caplog) -> str:
   return next(
     record.getMessage() for record in reversed(caplog.records)
@@ -92,7 +100,6 @@ def test_waiting_on_another_machine_holds_no_connection(
   client, auth, monkeypatch, method, path, body,
 ):
   host_id = None
-  # Only where a machine is needed: pairing is limited to 10 a minute.
   if "{host}" in path:
     pairing = client.post("/api/connect/hosts", headers=auth, json={"name": "Laptop"}).json()
     host_id = client.post(

@@ -13,6 +13,14 @@ from app.routes import connect as connect_routes, storage as storage_routes
 from test_app_fixtures import create_local_app
 
 
+@pytest.fixture(autouse=True)
+def _fresh_pairing_limit():
+  """Pairings made by other tests must not count towards the limit here."""
+  connect_routes._pair_limiter.reset()
+  yield
+  connect_routes._pair_limiter.reset()
+
+
 @pytest.fixture
 def saves(monkeypatch):
   """Which saves ran, and whether each was made on an event loop."""
