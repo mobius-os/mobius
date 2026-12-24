@@ -27,6 +27,7 @@
 //   window.mobius.storage.getBlob(path)           -> Blob | null        (offline, cache-first)
 //   window.mobius.fileExport.save(path, name?)    -> Promise<boolean> (shell-confirmed own-file download)
 //   window.mobius.ownerGrant.request(action, scope?, body?) -> Promise<boolean> (shell-confirmed; false = cancelled)
+//   window.mobius.modelControls.open()           -> Promise<boolean>; the shell's sheet of the owner's controls for the models this app provides (picker visibility, background tasks). Resolves when it closes; re-read what you show then
 //   window.mobius.keys.showRequestIn(element, key) -> unmark fn; Möbius draws its own card for the app's request for `key` there instead of in a dialog (keySpots.js)
 //   window.mobius.storage.setBlob(path, blob, opts?)-> {synced} | {queued}  opts.contentType; <=25 MiB
 //   window.mobius.storage.remove(path)            -> {synced} | {queued}   (removing an absent path is synced)
@@ -122,6 +123,7 @@ import { makeImmersive } from './immersive.js'
 import { makeClipboard } from './clipboard.js'
 import { makeFileExport } from './fileExport.js'
 import { makeOwnerGrant } from './ownerGrant.js'
+import { makeModelControls } from './modelControls.js'
 import { makeKeys } from './keySpots.js'
 import { makeProjects } from './projects.js'
 import { makeVisibility } from './visibility.js'
@@ -225,6 +227,7 @@ export const runtimeFeatures = Object.freeze({
   immersiveMenu: true,
   idleDocument: true,
   liveRooms: true,
+  modelControls: true,
   navLocation: true,
   projects: true,
 })
@@ -251,6 +254,7 @@ export function init({
     _runtimeContext.chat?._destroy?.()
     _runtimeContext.fileExport?._destroy?.()
     _runtimeContext.ownerGrant?._destroy?.()
+    _runtimeContext.modelControls?._destroy?.()
     _runtimeContext.keys?._destroy?.()
     _runtimeContext.live?._destroy?.()
   }
@@ -283,6 +287,7 @@ export function init({
   const chat = makeChat({ appId, getToken: scopedToken, storage })
   const fileExport = makeFileExport()
   const ownerGrant = makeOwnerGrant()
+  const modelControls = makeModelControls()
   const keys = makeKeys()
   const api = {
     appId,
@@ -327,12 +332,13 @@ export function init({
     clipboard: makeClipboard(),
     fileExport,
     ownerGrant,
+    modelControls,
     keys,
     projects,
     live,
   }
   window.mobius = api
-  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, keys, live, api }
+  _runtimeContext = { identityKey, tokenRef, storage, signal, capabilities, projects, chat, fileExport, ownerGrant, modelControls, keys, live, api }
   storage._drain()    // flush anything left from a previous offline session
   storage._drainSignals() // independently flush retained telemetry
   // Ask for durable storage so the offline mirror + queued blob writes survive

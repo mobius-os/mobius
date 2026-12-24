@@ -176,6 +176,11 @@ export function providerSetupTarget(id) {
   return app ? { kind: 'app', appId: Number(app[1]) } : null
 }
 
+/** Whether an installed app provides these models; the app also manages them, so Settings does not. */
+export function isAppProvider(id) {
+  return providerSetupTarget(id)?.kind === 'app'
+}
+
 /** An app provider's mark is its app's own icon, with the app's initials
  *  while the icon loads, when it has none, or before the shell's reconciled
  *  apps list is cached. It only reads that list, never fetches it. */

@@ -149,6 +149,30 @@ them. The registry reads at most 64 KiB, from a plain file only, and re-parses
 it only when it changes. `model_providers_changed` without a `provider` means
 only model lists changed: pickers and Settings refresh, account usage stays.
 
+### The owner's controls for an app's models
+
+Settings › AI providers lists only the built-in providers. An app's models are
+managed in the app: the picker's provider mark opens it, and the app opens the
+owner's controls from its own screen:
+
+```js
+if (typeof window.mobius.modelControls?.open === 'function') {
+  await window.mobius.modelControls.open()   // resolves when the sheet closes
+}
+```
+
+The shell draws that sheet over the app (`AppCanvas/AppModelControls.jsx`). It
+holds what a built-in provider's Settings page does: which models the chat
+picker shows, and whether one runs background tasks, with its effort and order.
+The app only asks for the sheet. Every change is the owner's own tap, saved with
+the owner's session, so an app can neither hide models nor send the owner's
+background work to itself. It opens only for the visible app that declares a
+`model_provider`, in the owner's own shell; a standalone app page or a shared
+browser gets an error the app can show. After it closes, the app can re-read
+`GET /api/models` and `GET /api/owner/model-prefs` (`hidden_ids`) with its own
+token. On an older Möbius the function is missing, and Settings still lists the
+provider there.
+
 The other required `mobius.json` fields (`id`, `name`, `version`,
 `description`, `entry`) are omitted above. The app also needs an actual setup
 screen that asks for its `api_key` key and shows whether it is approved; the

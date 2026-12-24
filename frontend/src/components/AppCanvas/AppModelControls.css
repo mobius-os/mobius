@@ -1,0 +1,54 @@
+/* The controls for an app's own models (AppModelControls.jsx), over the app like the canvas's other dialogs (.canvas-file-export). */
+/* It takes focus when it opens; its controls keep their own rings. */
+.app-model-controls:focus { outline: none; }
+
+.app-model-controls__card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 520px);
+  max-height: 100%;
+  overflow: hidden;
+  color: var(--text);
+}
+
+.app-model-controls__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 10px 4px 20px;
+}
+.app-model-controls__head h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+
+.app-model-controls__body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 20px 20px;
+}
+
+.app-model-controls__close,
+.app-model-controls__move {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.app-model-controls__move:disabled { opacity: .35; cursor: default; }
+@media (hover: hover) and (pointer: fine) {
+  .app-model-controls__close:hover,
+  .app-model-controls__move:hover:not(:disabled) { background: var(--hover-wash, var(--surface-2)); }
+}
+.app-model-controls__close:focus-visible,
+.app-model-controls__move:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+@media (max-width: 600px) {
+  .app-model-controls { place-items: end center; padding: 18px 0 0; }
+  .app-model-controls__card { border-radius: var(--m-radius-sheet, 18px) var(--m-radius-sheet, 18px) 0 0; }
+}

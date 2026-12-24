@@ -4920,10 +4920,12 @@ function makeFileExport() {
 	};
 }
 
-// src/runtime/ownerGrant.js
+// src/runtime/shellSheet.js
 const ACK_TIMEOUT_MS = 3e3;
 const UNANSWERED = "Möbius did not answer. Reload Möbius, then try again.";
-function makeOwnerGrant() {
+/** `{ ask(fields), _destroy() }`. `ask` resolves true when the owner finished
+*  the sheet and false when it was cancelled or taken away. */
+function makeShellSheet({ name, unansweredCode, failure }) {
 	const pending = /* @__PURE__ */ new Map();
 	function settleWith(requestId, finish) {
 		const settle = pending.get(requestId);
@@ -4935,24 +4937,23 @@ function makeOwnerGrant() {
 	function onMessage(event) {
 		if (event.source !== window.parent || event.origin !== window.location.origin) return;
 		const message = event.data;
-		if (message?.type === "moebius:owner-grant-ack") {
+		if (message?.type === `moebius:${name}-ack`) {
 			clearTimeout(pending.get(message.requestId)?.timer);
 			return;
 		}
-		if (message?.type !== "moebius:owner-grant-result") return;
+		if (message?.type !== `moebius:${name}-result`) return;
 		settleWith(message.requestId, (settle) => {
 			if (message.ok) settle.resolve(true);
 			else if (message.cancelled) settle.resolve(false);
-			else settle.reject(Object.assign(new Error(message.error || "Confirmation failed."), message.code ? { code: message.code } : {}));
+			else settle.reject(Object.assign(new Error(message.error || failure), message.code ? { code: message.code } : {}));
 		});
 	}
 	window.addEventListener("message", onMessage);
 	return {
-		request(action, scope = {}, body = {}) {
-			if (typeof action !== "string" || !action) return Promise.reject(/* @__PURE__ */ new Error("Action is required."));
-			const requestId = globalThis.crypto?.randomUUID?.() || `owner-grant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+		ask(fields = {}) {
+			const requestId = globalThis.crypto?.randomUUID?.() || `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 			return new Promise((resolve, reject) => {
-				const timer = setTimeout(() => settleWith(requestId, () => reject(Object.assign(/* @__PURE__ */ new Error(UNANSWERED), { code: "owner_grant_unanswered" }))), ACK_TIMEOUT_MS);
+				const timer = setTimeout(() => settleWith(requestId, () => reject(Object.assign(/* @__PURE__ */ new Error(UNANSWERED), { code: unansweredCode }))), ACK_TIMEOUT_MS);
 				pending.set(requestId, {
 					resolve,
 					reject,
@@ -4960,11 +4961,9 @@ function makeOwnerGrant() {
 				});
 				try {
 					window.parent.postMessage({
-						type: "moebius:owner-grant",
-						requestId,
-						action,
-						scope,
-						body
+						...fields,
+						type: `moebius:${name}`,
+						requestId
 					}, "*");
 				} catch (error) {
 					settleWith(requestId, () => reject(error));
@@ -4979,6 +4978,39 @@ function makeOwnerGrant() {
 			}
 			pending.clear();
 		}
+	};
+}
+
+// src/runtime/ownerGrant.js
+function makeOwnerGrant() {
+	const sheet = makeShellSheet({
+		name: "owner-grant",
+		unansweredCode: "owner_grant_unanswered",
+		failure: "Confirmation failed."
+	});
+	return {
+		request(action, scope = {}, body = {}) {
+			if (typeof action !== "string" || !action) return Promise.reject(/* @__PURE__ */ new Error("Action is required."));
+			return sheet.ask({
+				action,
+				scope,
+				body
+			});
+		},
+		_destroy: sheet._destroy
+	};
+}
+
+// src/runtime/modelControls.js
+function makeModelControls() {
+	const sheet = makeShellSheet({
+		name: "model-controls",
+		unansweredCode: "model_controls_unanswered",
+		failure: "Could not open the model controls."
+	});
+	return {
+		open: () => sheet.ask(),
+		_destroy: sheet._destroy
 	};
 }
 
@@ -5585,6 +5617,7 @@ const runtimeFeatures = Object.freeze({
 	immersiveMenu: true,
 	idleDocument: true,
 	liveRooms: true,
+	modelControls: true,
 	navLocation: true,
 	projects: true
 });
@@ -5604,6 +5637,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		_runtimeContext.chat?._destroy?.();
 		_runtimeContext.fileExport?._destroy?.();
 		_runtimeContext.ownerGrant?._destroy?.();
+		_runtimeContext.modelControls?._destroy?.();
 		_runtimeContext.keys?._destroy?.();
 		_runtimeContext.live?._destroy?.();
 	}
@@ -5639,6 +5673,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 	});
 	const fileExport = makeFileExport();
 	const ownerGrant = makeOwnerGrant();
+	const modelControls = makeModelControls();
 	const keys = makeKeys();
 	const api = {
 		appId,
@@ -5679,6 +5714,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		clipboard: makeClipboard(),
 		fileExport,
 		ownerGrant,
+		modelControls,
 		keys,
 		projects,
 		live
@@ -5694,6 +5730,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		chat,
 		fileExport,
 		ownerGrant,
+		modelControls,
 		keys,
 		live,
 		api

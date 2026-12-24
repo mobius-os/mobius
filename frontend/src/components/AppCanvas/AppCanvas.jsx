@@ -50,8 +50,10 @@ import {
   confirmAppOwnerGrant,
   navPushOutcome,
   retireStaleAppFileExport,
+  retireStaleAppModelControls,
   retireStaleAppOwnerGrant,
   serveAppFileExportRequest,
+  serveAppModelControlsRequest,
   serveAppOwnerGrantRequest,
   serveClipboardWrite,
   serveModuleRequest,
@@ -67,6 +69,7 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { answerRefusalSheet, paysWithCredits } from '../../lib/creditsPayment.js'
 import { fileExportInk, finishAppFileExport } from '../../lib/appFileExport.js'
 import { closeAppOwnerGrant } from '../../lib/appOwnerGrant.js'
+import { finishAppModelControls } from '../../lib/appModelControls.js'
 import OwnerConfirmSheet from './OwnerConfirmSheet.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import {
@@ -76,6 +79,8 @@ import { GlobeOffRealTimeSearch } from '@openai/apps-sdk-ui/components/Icon'
 import Spinner from '../ui/Spinner.jsx'
 import './AppCanvas.css'
 
+// The owner's controls for the app's own models, loaded only when an app opens them.
+const AppModelControls = lazy(() => import('./AppModelControls.jsx'))
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
 
 function appFrameRequestUrl(appId, version, frameRev) {
@@ -169,6 +174,10 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 //      short-lived grant minted with the owner's bearer; result is
 //      owner-grant-result {ok | cancelled | error, code?}. No app id, no grant id.
 //
+//   Model controls: {type:'moebius:model-controls', requestId}
+//      live visible frame → parent, acked at once and answered by
+//      moebius:model-controls-result when the shell's own sheet closes. Only
+//      an app that provides models, in the owner's shell, may open it.
 //   2. {type: 'moebius:frame-mounted', appId, supportsAppBlocks} frame → parent
 //      Fired by the frame AFTER its first render COMMITS (MountSignal's
 //      stable DOM ref in app-frame.html — NOT right after
@@ -550,9 +559,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   // is the screen's, so the runtime turns an edge swipe into Back
   // (edgeSwipeBack.js). No host sets it yet: see hostEdgeSwipeBack.
   edgeSwipeBack = false,
-  // Whether this canvas asks its app's key requests over it
-  // (AppKeyRequestCard): only the owner's own shell does.
-  keyRequests = false,
+  // Whether this is the owner's own shell: only there does this canvas ask its
+  // app's key requests (AppKeyRequestCard) and open its model controls.
+  ownerShell = false,
   // Whether this canvas's live frame is the app's shell navigation target:
   // `data-app-id` (below) and the app's saved shell location. An embedded
   // transcript view of the same app neither restores nor overwrites that place.
@@ -578,6 +587,10 @@ const AppCanvas = forwardRef(function AppCanvas({
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
   const pendingOwnerGrantRef = useRef(null)
+  const [pendingModelControls, setPendingModelControls] = useState(null)
+  const pendingModelControlsRef = useRef(null)
+  const ownerShellRef = useRef(ownerShell)
+  ownerShellRef.current = ownerShell
   // A charge waiting for the owner's Pay (see AppCreditsPaymentDialog). Only
   // an app whose contract may spend credits can raise one, so no other app's
   // opening reads the waiting payments.
@@ -866,6 +879,7 @@ const AppCanvas = forwardRef(function AppCanvas({
             finishFileExport(pendingExport, { cancelled: true })
           }
           if (pendingOwnerGrantRef.current?.source === detachedSource) cancelOwnerGrant()
+          if (pendingModelControlsRef.current?.source === detachedSource) closeModelControls({ cancelled: true })
           capabilityHostRef.current?.detachSource?.(
             detachedSource,
           )
@@ -956,6 +970,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   }
   function cancelOwnerGrant() {
     closeAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant })
+  }
+  function closeModelControls(result = { ok: true }) {
+    finishAppModelControls({ pendingRef: pendingModelControlsRef, setPending: setPendingModelControls, result })
   }
   function confirmOwnerGrant() {
     return confirmAppOwnerGrant({ pendingRef: pendingOwnerGrantRef, setPending: setPendingOwnerGrant,
@@ -1195,6 +1212,11 @@ const AppCanvas = forwardRef(function AppCanvas({
         frames: framesRef.current, liveVersion: liveVersionRef.current,
         visible: visibleRef.current, pendingRef: pendingOwnerGrantRef,
         setPending: setPendingOwnerGrant, appId })) return
+      if (serveAppModelControlsRequest({ message: msg, source: e.source,
+        frames: framesRef.current, liveVersion: liveVersionRef.current,
+        visible: visibleRef.current, ownerShell: ownerShellRef.current,
+        providesModels: Boolean(capabilityContractRef.current?.model_provider),
+        pendingRef: pendingModelControlsRef, setPending: setPendingModelControls })) return
       // ATTRIBUTE the message to the exact frame that sent it. Two frames are
       // alive during a swap, so we must NOT assume a single contentWindow —
       // compare e.source to each mounted frame's window and recover its version.
@@ -1632,11 +1654,14 @@ const AppCanvas = forwardRef(function AppCanvas({
     retireStaleAppOwnerGrant({ pendingRef: pendingOwnerGrantRef,
       setPending: setPendingOwnerGrant, appId, visible,
       liveVersion: swap.liveVersion, frames: framesRef.current })
+    retireStaleAppModelControls({ pendingRef: pendingModelControlsRef,
+      setPending: setPendingModelControls, visible, liveVersion: swap.liveVersion })
   }, [appId, visible, swap.liveVersion])
   useEffect(() => () => {
     const request = pendingFileExportRef.current
     if (request) finishFileExport(request, { cancelled: true })
     cancelOwnerGrant()
+    closeModelControls({ cancelled: true })
   }, [appId])
 
   // Capabilities belong to a visible workspace pane, not merely the focused
@@ -2261,7 +2286,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // dialogs, or a loading or intent cover. A shell question asked over the app
   // (a key request, a call prompt) stays out of sight meanwhile and waits again
   // once revealed.
-  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment || pendingModelControls
     || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
@@ -2334,6 +2359,11 @@ const AppCanvas = forwardRef(function AppCanvas({
         <OwnerConfirmSheet appName={appName} themeColor={themeColor} request={pendingOwnerGrant}
           onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} />
       )}
+      {pendingModelControls && visible && !pendingFileExport && !pendingOwnerGrant && (
+        <Suspense fallback={null}>
+          <AppModelControls appId={appId} onClose={() => closeModelControls()} />
+        </Suspense>
+      )}
       {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && (
         <AppCreditsPaymentDialog key={`${shownPayment.id}:${paymentRefusal ? 'refused' : 'waiting'}`}
           appId={appId} appName={appName} payment={shownPayment}
@@ -2341,7 +2371,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
           onClose={() => setPaymentRefusal(null)} onAddCredits={onAddCredits} />
       )}
-      {keyRequests && visible && (
+      {ownerShell && visible && (
         <Suspense fallback={null}>
           <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotMessage={postToKeySpot} />
         </Suspense>
