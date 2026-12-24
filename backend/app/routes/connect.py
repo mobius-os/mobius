@@ -80,6 +80,7 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.deps import (
   Principal,
+  get_connect_manager_before_a_wait,
   get_principal,
   get_owner_or_app_with_connect_manage,
   reject_cross_site,
@@ -765,7 +766,7 @@ async def list_outbound_access(
 )
 async def create_outbound_access(
   body: CreateOutboundBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   try:
     return await connect_outbound.create_profile(
@@ -818,7 +819,7 @@ async def reconnect_outbound_access(
 )
 async def revoke_outbound_access(
   profile_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   # Access ends here whether or not the other Möbius can be told.
   try:
@@ -1126,7 +1127,7 @@ def _unpaired_host(host_id: str) -> dict:
 async def delete_host(
   host_id: str,
   force: bool = False,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   host = _load_host(host_id)
   if host is None:
@@ -1174,7 +1175,7 @@ def _command_grant_active(command: _ActiveCommand) -> bool:
 async def exec_on_host(
   host_id: str,
   body: ExecBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
   _principal: Principal = Depends(get_principal),
 ) -> dict:
   # get_principal already proved the guest's grant and session are live.
@@ -1304,7 +1305,7 @@ async def read_command_output(
   request_id: str,
   after: int = 0,
   wait: float = 0,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   """Return output chunks from sequence `after`, waiting up to `wait` seconds.
 

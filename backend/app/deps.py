@@ -1528,15 +1528,11 @@ def get_owner_or_app_with_connect_manage(
   """Owner JWT, or an app token granted external-machine management."""
   owner = principal.owner
   if principal.app_id is None:
-    # Routes behind this wait on another machine, for up to a command's whole
-    # run. Authorization is complete, so they hold no connection meanwhile.
-    db.close()
     return owner
   app = db.query(models.App).filter(models.App.id == principal.app_id).first()
   if not app:
     raise HTTPException(status_code=401, detail="App not found.")
   if bool(app.connect_manage):
-    db.close()
     return owner
   raise HTTPException(
     status_code=403,
@@ -1545,6 +1541,17 @@ def get_owner_or_app_with_connect_manage(
       "to manage paired machines on your behalf."
     ),
   )
+
+
+def get_connect_manager_before_a_wait(
+  owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The same check, for a route that then waits on another machine, for up to
+  a command's whole run, and holds no database connection meanwhile. ``owner``
+  leaves the session, so such a route must not use it there."""
+  db.close()
+  return owner
 
 
 def require_account_owner(principal: Principal = Depends(get_principal)) -> None:

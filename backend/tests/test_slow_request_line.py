@@ -10,10 +10,10 @@ import time
 import pytest
 from sqlalchemy import text
 
-from app import app_tools, database, deps, models
+from app import app_tools, connect_outbound, database, models
 from app.app_capabilities import contract_from_manifest
 from app.database import SessionLocal, checked_out_connections
-from app.deps import Principal
+from app.routes import connect as connect_routes, connect_offers
 
 
 def _line(caplog) -> str:
@@ -75,23 +75,62 @@ def test_the_line_leaves_out_waits_the_kernel_does_not_report(monkeypatch, caplo
   assert "container" not in line
 
 
-def _pinned_session():
-  session = SessionLocal()
-  session.execute(text("SELECT 1"))
-  return session
-
-
-def test_waiting_on_another_machine_holds_no_connection():
+@pytest.mark.parametrize("method, path, body", [
+  pytest.param("POST", "/hosts/{host}/exec", {"cmd": "true"}, id="run-a-command"),
+  pytest.param(
+    "GET", "/hosts/{host}/commands/waited/output?wait=0.2", None, id="read-output",
+  ),
+  pytest.param("DELETE", "/hosts/{host}", None, id="remove-a-machine"),
+  pytest.param(
+    "POST", "/outbound", {"label": "Peer", "command": "pair"}, id="share-access",
+  ),
+  pytest.param("DELETE", "/outbound/o_peer", None, id="revoke-access"),
+  pytest.param("POST", "/offers/received/o1/accept", None, id="accept-an-offer"),
+  pytest.param("DELETE", "/offers/sent/o1", None, id="withdraw-an-offer"),
+])
+def test_waiting_on_another_machine_holds_no_connection(
+  client, auth, monkeypatch, method, path, body,
+):
+  host_id = None
+  # Only where a machine is needed: pairing is limited to 10 a minute.
+  if "{host}" in path:
+    pairing = client.post("/api/connect/hosts", headers=auth, json={"name": "Laptop"}).json()
+    host_id = client.post(
+      "/api/connect/pair", json={"code": pairing["pairing_code"]},
+    ).json()["host_id"]
+    monkeypatch.setitem(connect_routes._channels, host_id, connect_routes._Channel())
   before = checked_out_connections()
-  session = _pinned_session()
-  try:
-    deps.get_owner_or_app_with_connect_manage(
-      principal=Principal(owner=models.Owner(username="test"), app_id=None, scope="owner"),
-      db=session,
-    )
-    assert checked_out_connections() == before
-  finally:
-    session.close()
+  held = []
+
+  def waits(answer):
+    async def wait(*_args, **_kwargs):
+      held.append(checked_out_connections() - before)
+      return answer
+    return wait
+
+  async def command_ends(command, _timeout):
+    held.append(checked_out_connections() - before)
+    command.finish({"exit_code": 0})
+
+  monkeypatch.setattr(connect_routes._ActiveCommand, "wait_for_change", command_ends)
+  monkeypatch.setattr(connect_routes, "_ask_runner_to_disconnect", waits("removed"))
+  monkeypatch.setattr(connect_outbound, "create_profile", waits({}))
+  monkeypatch.setattr(connect_outbound, "revoke_profile", waits(True))
+  monkeypatch.setattr(connect_outbound, "profile_status", lambda _profile: "active")
+  monkeypatch.setattr(connect_offers, "_load", lambda *_args: {
+    "status": "redeeming", "profile_id": "o_peer",
+  })
+  monkeypatch.setattr(connect_offers, "_delete", lambda *_args: None)
+  monkeypatch.setattr(connect_offers, "_accept", waits({}))
+  if "waited" in path:
+    connect_routes._host_commands(host_id)["waited"] = connect_routes._ActiveCommand("waited", 5)
+
+  response = client.request(
+    method, f"/api/connect{path.format(host=host_id)}", headers=auth, json=body,
+  )
+
+  assert response.status_code == 200, response.text
+  assert held and set(held) == {0}
 
 
 @pytest.mark.asyncio
