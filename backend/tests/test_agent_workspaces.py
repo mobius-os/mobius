@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import agent_workspaces, models, project_mutations as pm, project_versions, project_writes
+from app import agent_scratch, agent_workspaces, models, project_mutations as pm, project_versions, project_writes
 
 
 def _rev(text: str) -> str:
@@ -1853,6 +1853,24 @@ def test_a_members_copy_from_before_this_rule_loses_the_older_history_and_keeps_
   assert _git(again.folder, "log", "-1", "--format=%s") == "mine"
 
 
+def test_a_members_copy_from_before_both_rules_still_keeps_its_private_files_private(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  ws = _member_ws(db, project, "mo-oldest-copy")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project}))  # sharing rule 1
+  (ws.folder / "uploads").mkdir()
+  (ws.folder / "uploads/salary.csv").write_text("mo,1\n")
+  again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  report = _step(again)
+  assert report.kept_private == ["uploads/salary.csv"] and not (root / "uploads").exists()
+  # The copy is up to date from here on, and the file stays its own.
+  recorded = json.loads((ws.meta / "workspace.json").read_text())
+  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["since_joined"] is True
+  assert _step(asyncio.run(agent_workspaces.prepare(ws.chat_id))).kept_private == ["uploads/salary.csv"]
+  assert not (root / "uploads").exists()
+
+
 def test_a_member_of_a_project_without_commits_still_gets_a_copy(client, auth, db):
   project, _mo = _project(client, auth)
   _git(_root(db, project), "init", "-q", "-b", "main")
@@ -1880,6 +1898,11 @@ def test_an_agent_is_told_once_that_a_large_file_it_made_never_reaches_the_proje
   assert "film.mp4" in first and "never in the project" in first and "say in your reply" in first
   assert "big.csv" not in first and second is None
   assert not (_root(db, project) / "film.mp4").exists()
+  # One the project has too keeps its version there: only the change stayed behind.
+  (ws.folder / "data/big.csv").write_bytes(b"1" * 200)
+  third, fourth = _notes(ws, 2)
+  assert "your changes to them stay in your copy: data/big.csv" in third and "keeps its own version" in third
+  assert "never in the project" not in third and (fourth is None or "stay in your copy" not in fourth)
 
 
 def test_an_agent_is_told_of_the_file_cap_even_when_the_project_was_over_it_at_the_start(
@@ -1919,11 +1942,25 @@ def test_everyone_in_a_shared_project_hears_that_it_has_more_files_than_mobius_f
 
 # -- the room a member's agents are given --------------------------------------------------
 
-def _keeper(ws):
+def _keeper(ws, ended=None):
   from app import member_agent_storage
   stopped = []
-  keeper = member_agent_storage.RoomKeeper(ws, stop=lambda chat_id: stopped.append(chat_id) or 1)
+
+  async def end(chat_id):
+    ended.append(chat_id)
+
+  keeper = member_agent_storage.RoomKeeper(
+    ws.chat_id, ws.author_key.removeprefix("member:"), ws, stop=lambda chat_id: stopped.append(chat_id) or 1, end=end,
+  )
   return keeper, stopped
+
+
+def _fill_home(chat_id, mib):
+  """What an agent's package caches leave in its room's home."""
+  home = Path(os.environ["DATA_DIR"]) / "chats" / chat_id / "agent-rooms/edit.packages"
+  home.mkdir(parents=True, exist_ok=True)
+  (home / "cache").write_bytes(os.urandom(mib * 1024 * 1024))
+  return home
 
 
 def _fill(ws, name, mib):
@@ -1955,6 +1992,90 @@ def test_a_members_agent_filling_the_disk_is_stopped_and_can_still_make_room(cli
   big.unlink()
   asyncio.run(keeper.look())
   assert ws.over_room is None and _step(ws).note() is None
+
+
+def test_a_chat_that_grows_again_after_a_stop_has_its_turn_ended(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 2 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  ws, ended = _member_ws(db, project, "mo-goes-on"), []
+  keeper, stopped = _keeper(ws, ended)
+
+  async def look_after(name, mib):
+    _fill(ws, name, mib)
+    await keeper.look()
+    await asyncio.sleep(0)
+
+  async def run():
+    await keeper.look()
+    await look_after("a", 3)
+    assert len(stopped) == 1 and ended == []
+    (ws.folder / "node_modules/a").unlink()
+    await keeper.look()  # back within its room: it starts over
+    await look_after("b", 3)
+    assert len(stopped) == 2 and ended == []
+    await keeper.look()  # a pause between bursts is not being back within it
+    await look_after("c", 3)
+    assert len(stopped) == 3 and ended == [ws.chat_id]
+    await look_after("d", 3)
+    assert ended == [ws.chat_id]  # once per run
+
+  asyncio.run(run())
+
+
+def test_a_members_turn_ended_for_room_says_why_in_the_chat(monkeypatch):
+  from types import SimpleNamespace
+  from app import chat, chat_event_sink, member_agent_storage
+  said, stopped = [], []
+
+  async def stop(chat_id):
+    stopped.append((chat_id, list(said)))
+
+  monkeypatch.setattr(chat, "stop_chat_for", stop)
+  monkeypatch.setitem(chat_event_sink._active_sinks, "mo-chat", SimpleNamespace(publish=said.append))
+  asyncio.run(member_agent_storage._end_turn("mo-chat"))
+  assert stopped == [("mo-chat", said)] and "kept adding files" in said[0]["message"] and said[0]["resumable"]
+
+
+def test_what_a_reclaimed_copy_leaves_in_its_rooms_home_still_counts(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  over = []
+  for name in ("mo-one", "mo-two", "mo-three"):
+    ws = _member_ws(db, project, name)
+    _fill_home(ws.chat_id, 3)
+    asyncio.run(_keeper(ws)[0].look())
+    (ws.meta / "clean").write_text(str(agent_workspaces.SHARING_RULE))
+    over.append(ws.over_room is not None)
+  assert over == [False, True, True]
+
+
+def test_a_chat_nobody_has_measured_is_measured_not_taken_as_empty(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  older, ws = _member_ws(db, project, "mo-older"), _member_ws(db, project, "mo-newer")
+  _fill(older, "deps", 6)  # from before anything measured it, or since a restart
+  asyncio.run(_keeper(ws)[0].look())
+  assert "Your chats in this project hold" in ws.over_room
+
+
+def test_a_member_is_given_room_beyond_what_a_copy_starts_with_not_the_whole_folder(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 2 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  (root / "node_modules").mkdir()
+  (root / "node_modules/dep").write_bytes(os.urandom(8 * 1024 * 1024))
+  (root / "photo.png").write_bytes(os.urandom(3 * 1024 * 1024))
+  ws = _member_ws(db, project, "mo-allowance")
+  keeper, _stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  assert ws.over_room is None  # the project's own files in the copy are not the member's
+  _fill(ws, "deps", 3)
+  asyncio.run(keeper.look())
+  assert ws.over_room is not None
 
 
 def test_all_of_a_members_chats_count_and_their_idle_copies_go_first(client, auth, db, monkeypatch):
@@ -1993,7 +2114,7 @@ def test_stopping_a_members_commands_names_only_their_own_run(monkeypatch):
   from types import SimpleNamespace
   from app import chat_event_sink, member_agent_storage, process_groups
   stopped = []
-  monkeypatch.setattr(process_groups, "stop_agent_commands", lambda *, only_marker: stopped.append(only_marker) or 1)
+  monkeypatch.setattr(process_groups, "stop_room_commands", lambda marker: stopped.append(marker) or 1)
   monkeypatch.setitem(chat_event_sink._active_sinks, "mo-chat", SimpleNamespace(run_token="mos-run"))
   assert member_agent_storage._stop_commands("mo-chat") == 1
   assert stopped == [process_groups.run_marker("mos-run")]
@@ -2006,11 +2127,11 @@ def test_only_a_members_run_is_held_to_the_members_room(client, auth, db, monkey
   project, _mo = _project(client, auth)
   kept = []
 
-  async def keep(ws):
-    kept.append(ws.chat_id)
+  async def keep(keeper):
+    kept.append((keeper.chat_id, keeper.copy is not None))
     await asyncio.sleep(60)
 
-  monkeypatch.setattr(member_agent_storage, "keep_within_room", keep)
+  monkeypatch.setattr(member_agent_storage, "_keep", keep)
   owners, mos = f"owner-run-{project[:8]}", _member_ws(db, project, "mo-run").chat_id
   _agent_chat(db, project, owners, "Agent")
 
@@ -2020,7 +2141,13 @@ def test_only_a_members_run_is_held_to_the_members_room(client, auth, db, monkey
 
   asyncio.run(run(owners))
   asyncio.run(run(mos))
-  assert kept == [mos]
+  assert kept == [(mos, True)]
+  # A project on an app's source folder gives its chats no copy: a member's is held to the room all the same.
+  from app import project_agent_access
+  monkeypatch.setattr(project_agent_access, "_on_app_source", lambda _db, _project: True)
+  asyncio.run(run(owners))
+  asyncio.run(run(mos))
+  assert kept == [(mos, True), (mos, False)]
 
 
 def test_removing_a_member_deletes_their_agents_copies(client, auth, db):
@@ -2056,5 +2183,10 @@ def test_a_copy_a_run_is_still_using_goes_when_the_run_ends(client, auth, db):
 def test_a_member_deleting_their_chat_deletes_its_copy(client, auth, db):
   project, mo = _project(client, auth)
   ws = _member_ws(db, project, "mo-deletes")
+  home = _fill_home(ws.chat_id, 1)
+  scratch = agent_scratch.scratch_for_chat(ws.chat_id)
+  (scratch / "download").write_bytes(b"0" * 4096)
   assert client.delete(f"/api/projects/{project}/guest-chats/{ws.chat_id}", headers=mo).status_code == 204
   assert not ws.folder.parent.exists()
+  # So deleting a chat makes room: what its agent kept elsewhere goes too.
+  assert not home.exists() and not scratch.exists()

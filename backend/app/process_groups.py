@@ -317,11 +317,8 @@ def _agent_runtime_processes(marked: dict[int, _MarkedProcess]) -> set[int]:
   return runtime
 
 
-def stop_agent_commands(
-  *, spare_markers: frozenset[str] = frozenset(), only_marker: str | None = None,
-) -> int:
-  """Freeze, then kill, every command agent runs or app jobs started, or just
-  the run's whose marker is ``only_marker``.
+def stop_agent_commands(*, spare_markers: frozenset[str] = frozenset()) -> int:
+  """Freeze, then kill, every command agent runs or app jobs started.
 
   For a volume about to fill: the writer is almost always a command an agent
   started (an install, a download, a build) or a scheduled app job, and
@@ -342,7 +339,6 @@ def stop_agent_commands(
     (pid, proc.start_ticks)
     for pid, proc in marked.items()
     if proc.marker not in spare_markers
-    and (only_marker is None or proc.marker == only_marker)
     and pid not in runtime
     and proc.name not in spared_names
   ]
@@ -352,6 +348,68 @@ def stop_agent_commands(
     1 for pid, ticks in victims
     if _signal_same_process(pid, ticks, signal.SIGKILL)
   )
+
+
+def _processes() -> dict[int, tuple[int, int, int]]:
+  """Every live process: pid -> (parent, session, start_ticks)."""
+  found: dict[int, tuple[int, int, int]] = {}
+  for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+      continue
+    try:
+      with open(f"/proc/{entry}/stat", "rb") as handle:
+        fields = handle.read().rsplit(b") ", 1)[1].split()
+    except (OSError, IndexError):
+      continue
+    if fields[0] != b"Z":
+      found[int(entry)] = (int(fields[1]), int(fields[3]), int(fields[19]))
+  return found
+
+
+# Scans for what a command started between being found and being frozen.
+_STOP_ROUNDS = 5
+
+
+def stop_room_commands(marker: str) -> int:
+  """Freeze, then kill, every command one guest room's run started, whether
+  or not it still carries the run's marker (``env -i`` drops it).
+
+  They are found by position: a guest room's supervisor is its subreaper
+  (``mobius_fence --guest-limits``), so whatever the room starts stays below
+  it, and a command is what left the runtime's session
+  (:func:`_agent_runtime_processes`). Returns how many were killed.
+  """
+  server = os.getpid()
+  sessions = {
+    pid: proc.session for pid, proc in _marked_processes().items()
+    if proc.marker == marker and proc.parent == server
+  }
+  killed: set[tuple[int, int]] = set()
+  for _round in range(_STOP_ROUNDS):
+    processes = _processes()
+
+    def room_of(pid: int) -> int | None:
+      seen = set()
+      while pid in processes and pid not in seen:
+        if pid in sessions:
+          return pid
+        seen.add(pid)
+        pid = processes[pid][0]
+      return None
+
+    victims = [
+      (pid, ticks) for pid, (_parent, session, ticks) in processes.items()
+      if (pid, ticks) not in killed
+      and (root := room_of(pid)) is not None and session != sessions[root]
+    ]
+    if not victims:
+      break
+    for pid, ticks in victims:
+      _signal_same_process(pid, ticks, signal.SIGSTOP)
+    killed.update(
+      (pid, ticks) for pid, ticks in victims if _signal_same_process(pid, ticks, signal.SIGKILL)
+    )
+  return len(killed)
 
 
 def _signal_same_process(pid: int, ticks: int, sig: signal.Signals) -> bool:

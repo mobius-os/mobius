@@ -75,8 +75,8 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from app import (
-  line_merge, project_autobuild, project_member_storage, project_scan, project_versions, project_writes, settled,
-  storage_io,
+  line_merge, member_agent_storage, project_autobuild, project_member_storage, project_scan, project_versions,
+  project_writes, settled, storage_io,
 )
 from app.config import get_settings
 
@@ -118,6 +118,7 @@ class Workspace:
   held_deletions: list = field(default_factory=list)  # set by the last publish (mass removal)
   too_large: list = field(default_factory=list)  # published files grown past the size limit (last publish)
   never_published: list = field(default_factory=list)  # files made here over the size limit (last publish)
+  large_unsent: list = field(default_factory=list)  # changed here over it, where the project has its own version (last publish)
   unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   no_room: str | None = None  # why the last publish was refused for room (a member's chat)
@@ -149,8 +150,10 @@ class StepReport:
   removed_earlier: int = 0  # removals already published before the held ones
   # Files that publish but grew past the size limit: neither published nor removed.
   too_large: list[str] = field(default_factory=list)
-  # Files made in this copy over the size limit: the project never had them.
+  # Files made in this copy over the size limit: the project has none there.
   never_published: list[str] = field(default_factory=list)
+  # Files over it that this copy changed, where the project keeps its own version.
+  large_unsent: list[str] = field(default_factory=list)
   partial: bool = False  # the copy has more files than a scan follows
   # Not taken in: a link stands where the file or one of its folders should be.
   blocked: list[str] = field(default_factory=list)
@@ -229,6 +232,12 @@ class StepReport:
         f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so only in your copy and never in the "
         f"project: {_names(self.never_published)}. Nobody else can see or open it there. Make it smaller or split it "
         "if the project needs it, and say in your reply which files did not reach the project."
+      )
+    if self.large_unsent:
+      parts.append(
+        f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so your changes to them stay in your copy: "
+        f"{_names(self.large_unsent)}. The project keeps its own version, which is what everyone else sees. Say in "
+        "your reply which changes did not reach the project."
       )
     if self.over_room:
       parts.append(self.over_room)
@@ -527,6 +536,27 @@ def _tree_bytes(folder: Path) -> int:
   return total
 
 
+def disk_bytes(folder: Path) -> int:
+  """What a folder takes on the volume (a sparse file only what it holds)."""
+  total = 0
+  for current, _dirs, files in os.walk(folder, followlinks=False):
+    for name in files:
+      with contextlib.suppress(OSError):
+        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_blocks * 512
+  return total
+
+
+def starting_bytes(ws: Workspace) -> int:
+  """What a copy made now would start with on the volume: the project's files
+  that publish, and the Git this one was given (``_clone``)."""
+  paths, _size = _seed_files(ws.root, project_scan.IgnoreRules.for_root(ws.root))
+  total = int(_meta_json(ws, "git.json").get("bytes") or 0)
+  for path in paths:
+    with contextlib.suppress(OSError):
+      total += os.stat(ws.root / path, follow_symlinks=False).st_blocks * 512
+  return total
+
+
 def _make_room_for(needed: int) -> None:
   """Refuse a copy that would push the data volume into low space: the turn
   waits for storage like any other (``agent_admission``) instead of filling
@@ -605,6 +635,7 @@ def _clone(ws: Workspace, folder: Path) -> None:
   if _git(*recent, since, str(source), str(folder), check=False):  # no commit since
     _git(*recent, "--depth=1", str(source), str(folder))
   shutil.rmtree(source, ignore_errors=True)
+  _write_meta_json(ws, "git.json", {"bytes": disk_bytes(folder)})
 
 
 def _match_index(ws: Workspace) -> None:
@@ -627,7 +658,9 @@ def _forget_older_history(ws: Workspace) -> None:
     os.rename(fresh / ".git", held)
     shutil.rmtree(fresh, ignore_errors=True)
     _match_index(ws)
-  _write_identity(ws)
+  # Only this changed: under which sharing rule its files were judged stays as
+  # it was, so what an earlier rule kept private is still recognised.
+  storage_io.atomic_write(_identity_path(ws), json.dumps({**_recorded(ws), "since_joined": True}), mode=0o600)
 
 
 def _evidence(info: os.stat_result) -> list[int]:
@@ -917,9 +950,9 @@ def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[st
   return sorted(path for path in seen.unread if path in seen.unread_folders or _publishes(path, rules))
 
 
-def _never_published(ws: Workspace, seen: project_scan.Scan, bases: dict[str, str]) -> list[str]:
-  """Files over the size limit that this copy made (or changed since it
-  started with them): the project has them, if at all, as they were."""
+def _large_unsent(ws: Workspace, seen: project_scan.Scan, bases: dict[str, str]) -> list[str]:
+  """Files over the size limit that this copy made, or changed since it
+  started with them: the project has them, if at all, as they were."""
   copied = _meta_json(ws, "as-copied.json")
   return sorted(path for path in seen.oversized
                 if path not in bases and not _as_copied(ws, path, copied))
@@ -943,7 +976,9 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
-  ws.never_published = await asyncio.to_thread(_never_published, ws, seen, bases) if seen.oversized else []
+  unsent = await asyncio.to_thread(_large_unsent, ws, seen, bases) if seen.oversized else []
+  ws.large_unsent = [path for path in unsent if os.path.lexists(ws.root / path)]
+  ws.never_published = [path for path in unsent if path not in ws.large_unsent]
   ws.no_room = None
   ws.reused, ws.reused_moves = [], []
   ws.unread = _unread(seen, rules)
@@ -1363,7 +1398,8 @@ async def step(
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), list(ws.never_published), ws.partial, blocked, unread=list(ws.unread),
+                    list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked,
+                    unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
                     over_room=ws.over_room, reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
@@ -1388,6 +1424,7 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
     shadowing=_untold(ws, "shadowing", report.shadowing),
     large_behind=_untold(ws, "large_behind", report.large_behind),
     never_published=_untold(ws, "never_published", report.never_published),
+    large_unsent=_untold(ws, "large_unsent", report.large_unsent),
     partial=bool(report.partial and _untold(ws, "partial", [""])),
   ).note()
 
@@ -1439,22 +1476,20 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
   try:
     ws = await prepare(chat_id)
     if ws is None:
-      yield None
+      async with member_agent_storage.kept_within_room(chat_id, None):
+        yield None
       return
     _active[chat_id] = ws
     with contextlib.suppress(OSError):
       _clean_marker(ws).unlink(missing_ok=True)
-    watchers = [asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")]
-    if ws.author_key:
-      from app import member_agent_storage
-      watchers.append(asyncio.create_task(member_agent_storage.keep_within_room(ws), name=f"room-{chat_id}"))
+    watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
-      await step(ws)
-      yield ws
+      async with member_agent_storage.kept_within_room(chat_id, ws):
+        await step(ws)
+        yield ws
     finally:
-      for watcher in watchers:
-        watcher.cancel()
-      await asyncio.gather(*watchers, return_exceptions=True)
+      watcher.cancel()
+      await asyncio.gather(watcher, return_exceptions=True)
       try:
         # The turn's last publish rebuilds results; were it to publish
         # nothing, the turn's ``agent_run_completed`` row still does. Only
@@ -1536,16 +1571,20 @@ _discarding: set[str] = set()
 
 async def discard(chat_ids: Collection[str]) -> None:
   """Delete the copies of chats nobody can use any more (a member who is no
-  longer in the project, or deleted the chat), unpublished work included:
+  longer in the project, or deleted the chat), unpublished work included,
+  with what their agents kept beside them (``member_agent_storage.release``):
   right away, or when the run still ending has published its last."""
-  doomed = []
+  doomed, released = [], []
   for chat_id in chat_ids:
     if chat_id in _in_use:
       _discarding.add(chat_id)
       continue
     _discarding.discard(chat_id)
     doomed.append(_set_aside(workspaces_root() / chat_id))
+    released.append(chat_id)
   await asyncio.to_thread(_remove, [folder for folder in doomed if folder is not None])
+  for chat_id in released:
+    await member_agent_storage.release(chat_id)
 
 
 def _set_aside(folder: Path) -> Path | None:
@@ -1601,4 +1640,5 @@ async def reclaim_idle(idle_seconds: float, *, only: Collection[str] | None = No
     target = _set_aside(Path(entry.path))
     if target is not None:
       doomed.append(target)
+      member_agent_storage.forget(entry.name)
   return await asyncio.to_thread(_remove, doomed) if doomed else 0

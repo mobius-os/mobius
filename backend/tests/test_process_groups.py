@@ -2,6 +2,8 @@ import logging
 import signal
 from uuid import uuid4
 
+import pytest
+
 from app import process_groups
 
 
@@ -346,10 +348,11 @@ _SLEEP = "import time; time.sleep(60)"
 # ``node``, the runtime's own ``sys.executable`` resolves to that program.
 _RUNTIME = f"""
 import subprocess, sys, time
-command_name, python = sys.argv[1:]
+command_name, python, unmarked = sys.argv[1:]
 mcp = subprocess.Popen(["python3.12", "-c", {_SLEEP!r}], executable=python)
 command = subprocess.Popen(
   [command_name, "-c", {_SLEEP!r}], executable=python, start_new_session=True,
+  env={{"PATH": "/usr/bin"}} if unmarked else None,
 )
 print(mcp.pid, command.pid, flush=True)
 time.sleep(60)
@@ -360,7 +363,7 @@ class _Turn:
   """A runtime launched as ``runtime_name`` plus its MCP server and command."""
 
   def __init__(
-    self, marker, *, runtime_name="node", command_name="npm", own_session=True,
+    self, marker, *, runtime_name="node", command_name="npm", own_session=True, unmarked=False,
   ):
     import os
     import subprocess
@@ -370,14 +373,14 @@ class _Turn:
     # The Codex app-server is the npm ``#!/usr/bin/env node`` wrapper, so its
     # argv[0] is ``node``, not ``codex``.
     self.runtime = subprocess.Popen(
-      [runtime_name, "-c", _RUNTIME, command_name, sys.executable],
+      [runtime_name, "-c", _RUNTIME, command_name, sys.executable, "1" if unmarked else ""],
       executable=sys.executable, env=env, start_new_session=own_session,
       stdout=subprocess.PIPE, text=True,
     )
     self.mcp, self.command = map(int, self.runtime.stdout.readline().split())
     try:
       for pid in self.pids:
-        _await_exec(pid, marker)
+        _await_exec(pid, None if unmarked and pid == self.command else marker)
     except BaseException:
       self.close()
       raise
@@ -499,15 +502,15 @@ def test_storage_stop_spares_a_run_the_owner_continued(monkeypatch):
     other.close()
 
 
-def test_one_runs_commands_can_be_stopped_alone(monkeypatch):
-  filling = _Turn(f"filling-alone-{uuid4().hex}", command_name="curl")
+@pytest.mark.parametrize("unmarked", [False, True])
+def test_one_rooms_commands_are_stopped_alone_marked_or_not(unmarked):
+  filling = _Turn(f"filling-alone-{uuid4().hex}", command_name="curl", unmarked=unmarked)
   other = _Turn(f"other-alone-{uuid4().hex}", command_name="curl")
   try:
-    _scoped_to(monkeypatch, *filling.pids, *other.pids)
-
-    assert process_groups.stop_agent_commands(only_marker=filling.marker) == 1
+    assert process_groups.stop_room_commands(filling.marker) == 1
     assert _ended(filling.command)
-    assert filling.runtime.poll() is None and _alive(other.command)
+    assert filling.runtime.poll() is None and _alive(filling.mcp) and _alive(other.command)
+    assert process_groups.stop_room_commands(f"no-such-run-{uuid4().hex}") == 0
   finally:
     filling.close()
     other.close()
