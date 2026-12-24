@@ -28,7 +28,7 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
-import CodeEditor from './CodeEditor.jsx'
+import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -651,6 +651,11 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  // A text file open to read loads the editor's code, so Edit normally shows
+  // the editor at once; the project screen alone never downloads it.
+  useEffect(() => {
+    if (!readOnly && fileKind === 'text' && loaded) loadCodeEditor().catch(() => { /* Edit tries again */ })
+  }, [fileKind, loaded, readOnly])
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   // The copy of the shown file's typing follows it; typed back to what is
