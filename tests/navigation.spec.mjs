@@ -11,6 +11,7 @@ import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -1466,9 +1467,7 @@ test.describe('Touch navigation', () => {
           paneModel.seedFromFlatTabs([{ kind: 'chat', id: NAV_CHATS[0].id }]),
           'panes',
         )
-        await page.addInitScript(([key, blob]) => {
-          localStorage.setItem(key, blob)
-        }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(ws)])
+        await seedWorkspace(page, ws)
       }
       await setup(page, { width: 1512, height: 911 }, { detailForChat: emptyChatDetail })
       let releaseCreation
@@ -3396,12 +3395,7 @@ async function bootTwoAppPanes(page) {
   // Land on the origin, then seed the canonical workspace and re-navigate so
   // the shell boots the two-pane tree.
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  const blob = paneModel.serializeWorkspace(twoAppPanes())
-  await page.addInitScript(([wsKey, wsBlob]) => {
-    try {
-      localStorage.setItem(wsKey, wsBlob)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, twoAppPanes())
   await page.goto(`${BASE}/shell/?app=${PANE_APP_A}`, { waitUntil: 'domcontentloaded' })
   await expect(page.locator('.workspace__chrome')).toHaveCount(1, { timeout: 8000 })
   await page.evaluate(() => new Promise(r =>

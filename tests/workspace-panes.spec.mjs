@@ -25,6 +25,7 @@ import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { DRAG_HOLD_HAPTIC_MS, PRESS_MENU_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
 import { settledBox } from './_geometry.mjs'
 import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
@@ -180,19 +181,6 @@ async function mockApps(page, apps) {
   return state
 }
 
-/** Seed the canonical workspace before the shell bundle evaluates. */
-async function seedWorkspace(page, ws) {
-  const blob = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([wsKey, wsBlob]) => {
-    // Playwright also runs page init scripts in child frames. A same-origin
-    // mock app frame must not replay the shell's boot workspace after opening.
-    if (window !== window.top) return
-    try {
-      localStorage.setItem(wsKey, wsBlob)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
-}
-
 /** Seed one explicit Builder leaf. Fresh workspaces intentionally start in
  *  Standard, so this fixture owns the Builder state directly. */
 async function seedBuilderSingleLeaf(page, chatId) {
@@ -200,12 +188,7 @@ async function seedBuilderSingleLeaf(page, chatId) {
     paneModel.seedFromFlatTabs([{ kind: 'chat', id: chatId }]),
     'panes',
   )
-  const blob = paneModel.serializeWorkspace(ws)
-  await page.addInitScript(([workspaceKey, workspaceBlob]) => {
-    try {
-      localStorage.setItem(workspaceKey, workspaceBlob)
-    } catch { /* private mode */ }
-  }, [paneModel.STORAGE_KEY, blob])
+  await seedWorkspace(page, ws)
 }
 
 /** Two chat panes side by side: p0 = chatA (focused), p1 = chatB. */
@@ -1959,12 +1942,7 @@ test.describe('Workspace view-mode toggle', () => {
     const a = await createTaggedChat(page, 'killA')
     const b = await createTaggedChat(page, 'killB')
     await mockApps(page, [])
-    const blob = paneModel.serializeWorkspace(twoChatPanes(a.id, b.id)) // viewMode 'panes'
-    await page.addInitScript((wsBlob) => {
-      try {
-        localStorage.setItem('mobius-workspace', wsBlob)
-      } catch { /* private mode */ }
-    }, blob)
+    await seedWorkspace(page, twoChatPanes(a.id, b.id)) // viewMode 'panes'
     await page.goto(`${BASE}/shell/?chat=${a.id}`, { waitUntil: 'domcontentloaded' })
     await expect(page.locator('.workspace__chrome')).toHaveCount(1, { timeout: 8000 })
     expect((await readWs(page)).viewMode).toBe('panes')

@@ -14,6 +14,7 @@ import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { emptyChatPage, installMockProviderUsage, runtimeSnapshot, testChatAgentSettings } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const SAVED_AGENT = { provider: 'claude', model: 'saved-update-model', effort: 'medium' }
@@ -28,9 +29,7 @@ async function seedTwoPaneWorkspace(page, leftChatId, rightChatId) {
   ]), 'panes')
   workspace = paneModel.moveTab(workspace, `chat:${rightChatId}`, { root: true, edge: 'right' })
   workspace = paneModel.focusPane(workspace, 'p0')
-  await page.addInitScript(([key, value]) => {
-    localStorage.setItem(key, value)
-  }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(workspace)])
+  await seedWorkspace(page, workspace)
 }
 
 function platformStatus(state = 'available', overrides = {}) {
