@@ -3155,7 +3155,7 @@ class _HistoryReader:
     return {
       "id": version.id, "title": version.title, "at": version.at, "authors": authors,
       "first": version.first, "undoes": version.undoes, "undone_by": version.undone_by,
-      "file_count": len(version.files),
+      "file_count": len(version.files), "aside": list(version.aside[:3]), "aside_count": len(version.aside),
       "files": [dataclasses.asdict(file) for file in version.files[:project_history.FILES_LISTED]],
     }
 
@@ -3193,10 +3193,11 @@ async def get_project_history(
   db: Session = Depends(get_db),
 ):
   """The versions Möbius saved of this project by itself, newest first
-  (``project_history``); ``recorded`` is False for one it does not keep."""
+  (``project_history``); ``recorded`` is False for one it does not keep, and
+  ``paused`` says that new changes are not kept until there is room."""
   reader = await _history_reader(db, project_id, principal)
   if reader is None:
-    return {"recorded": False, "versions": [], "more": False}
+    return {"recorded": False, "paused": False, "versions": [], "more": False}
   page = 50
   try:
     found = await asyncio.to_thread(
@@ -3204,7 +3205,10 @@ async def get_project_history(
     )
   except project_history.NoSuchVersion:
     raise HTTPException(404, "That version is not in this project's history.") from None
-  return {"recorded": True, "versions": [reader.view(version) for version in found[:page]], "more": len(found) > page}
+  return {
+    "recorded": True, "paused": await asyncio.to_thread(project_history.paused, project_id),
+    "versions": [reader.view(version) for version in found[:page]], "more": len(found) > page,
+  }
 
 
 @router.get("/{project_id}/history/{version_id}")
@@ -3248,13 +3252,15 @@ async def undo_project_version(
   db: Session = Depends(get_db),
 ):
   """Take one version's changes back, or with an undo's own id put them back.
-  It lands through the project's write path as one changeset."""
+  It lands through the project's write path as one changeset. ``changed`` is 0
+  when there was nothing left to do; ``missed`` names files that could not be
+  changed after all."""
   reader = await _version_reader(db, project_id, principal, "editor")
   project = reader.project
   try:
     with _storage_refusals():
       async with fs_locks.source_dir_lock(str(project.root)):
-        version, outcomes = await settled.run_settled(
+        undone = await settled.run_settled(
           project_history.undo, project, version_id, project_history.Actor(*_change_actor(principal)),
           since=reader.since,
         )
@@ -3264,12 +3270,19 @@ async def undo_project_version(
     raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
   except project_history.ChangedSince as exc:
     raise HTTPException(409, {
-      "code": "changed_since", "paths": exc.paths, "titles": exc.titles,
-      "message": "Later changes are on the same lines, so nothing was undone.",
+      "code": "changed_since", "paths": exc.paths, "titles": exc.titles, "taken": exc.taken,
+      "message": "Later changes are in the way, so nothing was undone.",
     }) from None
-  _publish_landed(db, project.id, outcomes)
+  except project_history.NoRoom:
+    raise HTTPException(507, {
+      "code": "storage_low",
+      "message": "Möbius is low on storage, so nothing was undone. Free up some space and try again.",
+    }) from None
+  _publish_landed(db, project.id, undone.outcomes)
   project_history.announce(project.id)
-  return {"version": version, "changed": len(outcomes)}
+  return {
+    "version": undone.version, "changed": len(undone.outcomes) - len(undone.missed), "missed": undone.missed,
+  }
 
 
 @router.get("/{project_id}/git/status")

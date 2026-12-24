@@ -71,6 +71,8 @@ log = logging.getLogger(__name__)
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM = (
   "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked", "no_room",
 )
+# The results that leave the file without the change.
+NOT_MADE = frozenset({KEPT, REFUSED, BLOCKED, NO_ROOM})
 
 
 class BaseMissing(Exception):
@@ -579,12 +581,18 @@ def _reused_path(writes: list[project_writes.Write]) -> str | None:
 def _would_lose(root: Path, path: str) -> bool:
   """Whether writing a file at ``path`` would lose what stands there (see
   ``BLOCKED``)."""
-  folder = root.resolve()
-  for name in path.split("/")[:-1]:
+  return in_the_way(root, path) is not None
+
+
+def in_the_way(root: Path, path: str) -> str | None:
+  """What stands where a file at ``path`` goes: a file in place of one of its
+  folders, or a folder at the path itself."""
+  folder, parts = root.resolve(), path.split("/")
+  for depth, name in enumerate(parts[:-1], 1):
     folder = folder / name
     if os.path.lexists(folder) and not folder.is_dir():
-      return True
-  return (folder / path.split("/")[-1]).is_dir()
+      return "/".join(parts[:depth])
+  return path if (folder / parts[-1]).is_dir() else None
 
 
 def _exists(root: Path, path: str) -> bool:

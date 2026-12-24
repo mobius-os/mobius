@@ -230,7 +230,8 @@ def _leave_out_credentials(root: Path) -> None:
   so sending the project to GitHub cannot take it along."""
   from app import credential_files, project_scan
   patterns = [
-    *sorted(project_scan.EXCLUDED - {".git"}), *(f"*{end}" for end in project_scan.CREDENTIAL_SUFFIXES),
+    *map(credential_files.in_any_case, sorted(project_scan.EXCLUDED - {".git"})),
+    *(credential_files.in_any_case(f"*{end}") for end in project_scan.CREDENTIAL_SUFFIXES),
     *credential_files.ignore_patterns(),
   ]
   with (root / ".git" / "info" / "exclude").open("a", encoding="utf-8") as exclude:

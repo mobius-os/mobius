@@ -32,13 +32,14 @@
 .project-version__file-actions button:hover { color: var(--text); background: var(--surface-2); }
 .project-version__file-actions button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
 .project-version--undone .file-diff-list__panel { opacity: .5; }
-.project-version__refused { display: grid; gap: 10px; justify-items: start; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--surface); font-size: 13px; line-height: 1.5; }
-.project-version__refused p { margin: 0; }
-.project-version__refused button { min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-weight: 500; cursor: pointer; }
+.project-version__aside { overflow-wrap: anywhere; }
+.project-version__note { display: grid; gap: 10px; justify-items: start; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--surface); font-size: 13px; line-height: 1.5; }
+.project-version__note p { margin: 0; }
+.project-version__note button { min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-weight: 500; cursor: pointer; }
 /* A phone's bar already names the change. */
 .project-workspace--compact .project-version__title strong { display: none; }
 @media (hover: none) {
-  .project-version__refused button, .project-versions__more { min-height: 44px; }
+  .project-version__note button, .project-versions__more { min-height: 44px; }
   .project-version__file-actions button { width: 44px; height: 44px; }
 }
 

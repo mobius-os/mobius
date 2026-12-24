@@ -84,6 +84,8 @@ async def save_checkpoint(chat_id: str, run_token: str, body: CheckpointBody) ->
       raise CheckpointRefused(f"This run can no longer save this chat: {reason}.")
     if project_change:
       project_history.name_turn(chat_id, project_change)
+      if not (title or (body.chat_summary or "").strip() or (body.digest_entry or "").strip()):
+        return  # only the project's: a member's private chat gets no note among the owner's
     renamed = await settled.run_settled(
       _save_note, get_settings().data_dir, chat_id, body,
     )

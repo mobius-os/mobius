@@ -10,7 +10,8 @@ import Undo2 from 'lucide-react/dist/esm/icons/undo-2.mjs'
 import UnfoldVertical from 'lucide-react/dist/esm/icons/unfold-vertical.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import {
-  clashText, fileCountLabel, listedVersions, projectHistoryKey, versionAuthor, versionDetail, versionTotals,
+  asideText, clashText, fileCountLabel, listedVersions, projectHistoryKey, undoNote, versionAuthor, versionDetail,
+  versionTotals,
 } from '../../lib/projectHistory.js'
 import { formatRelativeTime } from '../../lib/relativeTime.js'
 import FileDiffList from '../DiffView/FileDiffList.jsx'
@@ -29,39 +30,46 @@ const SPLIT_WIDTH = 680
 const FILES_OPEN = 8
 const STATUS_LETTER = { added: 'A', deleted: 'D', modified: 'M' }
 
+const undoable = version => !version.first && version.file_count > 0
 const savedAt = version => new Date(version.at * 1000).toISOString()
 
-/** Undo a version, or put an undone one back. `refused` says why the last one
- *  did not happen, beside the version it was about. */
+/** Undo a version, or put an undone one back. `note` says why the last one did
+ *  not happen, or not wholly, beside the version it was about. */
 export function useVersionUndo(projectId) {
   const queryClient = useQueryClient()
   const [busy, setBusy] = useState('')
-  const [refused, setRefused] = useState(null) // { id, text }
+  const [note, setNote] = useState(null) // { id, text }
   async function toggle(version) {
     if (busy) return true
-    setBusy(version.id); setRefused(null)
+    setBusy(version.id); setNote(null)
     try {
-      await jsonOrThrow(await api.projects.undoVersion(projectId, version.undone_by || version.id), 'Undo failed:')
+      const done = await jsonOrThrow(await api.projects.undoVersion(projectId, version.undone_by || version.id), 'Undo failed:')
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: projectHistoryKey(projectId) }),
         queryClient.invalidateQueries({ queryKey: ['projects', 'files', projectId] }),
         queryClient.invalidateQueries({ queryKey: ['projects', 'git', projectId] }),
       ])
-      return true
+      const text = undoNote(version, done)
+      if (text) setNote({ id: version.id, text })
+      return !text
     } catch (cause) {
-      setRefused({ id: version.id, text: cause?.code === 'changed_since' ? clashText(cause.detail || {}) : cause?.message || 'Could not undo this change.' })
+      setNote({ id: version.id, text: cause?.code === 'changed_since' ? clashText(cause.detail || {}) : cause?.message || 'Could not undo this change.' })
       return false
     } finally { setBusy('') }
   }
-  return { busy, refused, toggle, dismiss: () => setRefused(null) }
+  return { busy, note, toggle, dismiss: () => setNote(null) }
 }
 
 // `working` are the project's chats whose agent is at work now: their change
 // is saved, and can be undone, once it is done.
 export function ProjectVersionList({ history, working = [], activeId, showFiles, undo, canUndo = true, onOpen }) {
   const versions = listedVersions(history.data?.pages)
+  const paused = !!history.data?.pages?.[0]?.paused
   return (
     <div className="project-tree project-versions" role="group" aria-label="Changes">
+      {paused && (
+        <p className="project-finder__hint project-versions__paused" role="status">Storage is low, so new changes aren’t being saved here right now. They will be once there is room.</p>
+      )}
       {working.map(chat => (
         <div key={chat.id} className="project-tree__row project-change-diff project-versions__row" style={{ '--tree-depth': 0 }}>
           <span className="project-tree__main">
@@ -81,14 +89,14 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
                 <span className="project-tree__name"><span className="project-versions__title">{version.title}</span><small>{versionDetail(version)}</small></span>
                 {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
               </button>
-              {canUndo && !version.first && (
+              {canUndo && undoable(version) && (
                 <button
                   type="button"
                   className="project-change-diff__undo"
                   disabled={!!undo.busy}
                   aria-label={`${action} ${version.title}`}
                   title={action}
-                  // What stands in the way is explained with the change itself.
+                  // What did not happen is explained with the change itself.
                   onClick={async () => { if (!(await undo.toggle(version))) onOpen(version.id) }}
                 >
                   {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />}
@@ -107,7 +115,7 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
           </Fragment>
         )
       })}
-      {history.isSuccess && versions.length === 0 && working.length === 0 && (
+      {history.isSuccess && versions.length === 0 && working.length === 0 && !paused && (
         <p className="project-finder__hint">Changes appear here by themselves, and each one can be undone.</p>
       )}
       {history.hasNextPage && <button type="button" className="project-versions__more" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? 'Loading…' : 'Show older changes'}</button>}
@@ -152,7 +160,8 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
   const undone = !!version.undone_by
   const Icon = undone ? Redo2 : Undo2
   const label = undone ? 'Put back' : 'Undo'
-  const refused = undo.refused?.id === version.id ? undo.refused : null
+  const note = undo.note?.id === version.id ? undo.note : null
+  const aside = asideText(version)
   const hidden = version.file_count - version.files.length
   const expanded = expansion?.expanded === true
   // How the files are read: buttons where there is room, in the bar's menu where there is not.
@@ -196,7 +205,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
           <div className="project-toolbar__group project-toolbar__wide" role="group" aria-label="Files view">
             {views.map(({ id, label: name, Icon: ViewIcon, checked, onClick }) => <ToolbarButton key={id} label={name} Icon={ViewIcon} aria-pressed={checked} onClick={onClick} />)}
           </div>
-          {canUndo && !version.first && (
+          {canUndo && undoable(version) && (
             <ToolbarButton action disabled={!!undo.busy} onClick={() => void undo.toggle(version)}>
               {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />} {label}
             </ToolbarButton>
@@ -205,9 +214,9 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
         </div>
       </ProjectToolbar>
       <div className="project-version__files">
-        {refused && (
-          <div className="project-version__refused" role="alert">
-            <p>{refused.text}</p>
+        {note && (
+          <div className="project-version__note" role="alert">
+            <p>{note.text}</p>
             <button type="button" onClick={undo.dismiss}>OK</button>
           </div>
         )}
@@ -219,6 +228,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
           renderPanel={({ path }) => <VersionFile projectId={projectId} versionId={version.id} path={path} layout={layout} showAll={whole.has(path)} onFoldable={folds => noteFoldable(path, folds)} />}
         />
         {hidden > 0 && <p className="project-finder__hint">{hidden} more files changed.</p>}
+        {aside && <p className="project-finder__hint project-version__aside">{aside}</p>}
       </div>
     </section>
   )

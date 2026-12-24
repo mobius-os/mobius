@@ -38,4 +38,10 @@ def is_credential_file(name: str) -> bool:
 
 def ignore_patterns() -> list[str]:
   """The same rule as Git ignore patterns."""
-  return [*sorted(_NAMES), ".env.*", *(f"*{suffix}" for suffix in _SUFFIXES)]
+  return [in_any_case(name) for name in (*sorted(_NAMES), ".env.*", *(f"*{suffix}" for suffix in _SUFFIXES))]
+
+
+def in_any_case(pattern: str) -> str:
+  """A Git ignore pattern that matches its letters in either case, as the
+  name rules do; Git itself tells them apart."""
+  return "".join(f"[{char.lower()}{char.upper()}]" if char.isalpha() else char for char in pattern)

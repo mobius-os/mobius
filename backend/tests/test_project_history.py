@@ -30,6 +30,14 @@ def project(client, auth, db):
   project_history.forget(pid)
 
 
+def _record(pid, root, by=YOU, title=None) -> str | None:
+  """What a private project's files hold now, as one version ``by``."""
+  project = project_history.Recorded(pid, root, YOU)
+  made = project_history.record(project, turn_of=by, fallback=by, title=title)
+  assert len(made) <= 1
+  return made[0] if made else None
+
+
 def _listed(client, auth, pid) -> list[dict]:
   answer = client.get(f"/api/projects/{pid}/history", headers=auth)
   assert answer.status_code == 200, answer.text
@@ -51,15 +59,15 @@ def _chat(db, pid, title="Order form") -> str:
 def test_a_version_names_what_changed_and_an_unchanged_project_gets_none(client, auth, project):
   pid, root = project
   (root / "index.html").write_text("one\n")
-  assert project_history.record(pid, root, YOU)
-  assert project_history.record(pid, root, YOU) is None
+  assert _record(pid, root, YOU)
+  assert _record(pid, root, YOU) is None
   (root / "index.html").write_text("two\nthree\n")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "index.html").rename(root / "home.html")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "a").write_text("a")
   (root / "b").write_text("b")
-  project_history.record(pid, root, Actor.agent("c1", "Order form"), title="Added\nan order\x00 form")
+  _record(pid, root, Actor.agent("c1", "Order form"), title="Added\nan order\x00 form")
   listed = _listed(client, auth, pid)
   assert [version["title"] for version in listed] == [
     "Added an order form", "Renamed index.html to home.html", "Edited index.html", "The project so far",
@@ -81,9 +89,9 @@ def test_a_versions_diff_holds_the_whole_file_unless_it_is_large(client, auth, p
   pid, root = project
   lines = [f"line {number}" for number in range(100)]
   (root / "a.txt").write_text("\n".join(lines))
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "a.txt").write_text("\n".join([*lines[:50], "new", *lines[50:]]))
-  version = project_history.record(pid, root, YOU)
+  version = _record(pid, root, YOU)
   whole = project_history.file_diff(pid, version, "a.txt")
   assert whole["whole"] and " line 0\n" in whole["patch"] and " line 98\n" in whole["patch"]
   monkeypatch.setattr(project_history, "WHOLE_FILE_MAX_BYTES", 100)
@@ -102,7 +110,7 @@ def test_versions_hold_no_credentials_and_leave_the_projects_own_git_alone(clien
   }.items():
     (root / path).parent.mkdir(exist_ok=True)
     (root / path).write_bytes(content)
-  first = project_history.record(pid, root, YOU)
+  first = _record(pid, root, YOU)
   version, = _listed(client, auth, pid)
   assert {file["path"] for file in version["files"]} == {
     ".gitattributes", ".gitignore", "notes.md", "logo.bin", "sub dir/ž.txt",
@@ -118,11 +126,11 @@ def test_undo_takes_back_every_file_of_one_version_and_keeps_later_work(client, 
   pid, root = project
   (root / "index.html").write_text("title\nmenu\nfooter\n")
   (root / "old.txt").write_text("old\n")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "index.html").write_text("title\nmenu\norder\nfooter\n")
   (root / "order.html").write_text("form\n")
   (root / "old.txt").unlink()
-  order = project_history.record(pid, root, Actor.agent("c", "Orders"), title="Added orders")
+  order = _record(pid, root, Actor.agent("c", "Orders"), title="Added orders")
   (root / "index.html").write_text("TITLE\nmenu\norder\nfooter\n")
   done = _undo(client, auth, pid, order)
   assert done.status_code == 200, done.text
@@ -143,15 +151,15 @@ def test_undo_changes_nothing_when_later_work_is_on_the_same_lines(client, auth,
   pid, root = project
   (root / "a.txt").write_text("a\n")
   (root / "b.txt").write_text("b\n-\n-\nend\n")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "a.txt").write_text("a2\n")
   (root / "b.txt").write_text("b2\n-\n-\nend\n")
-  both = project_history.record(pid, root, YOU, title="Changed both")
+  both = _record(pid, root, YOU, title="Changed both")
   # Of the later work on that file, only what is on the same lines is named.
   for text, title in (("b2\n-\n-\nEND\n", "Changed the end"), ("b3\n-\n-\nEND\n", "Changed b again"),
                       ("b3\n-\n-\nend\n", "Changed the end back")):
     (root / "b.txt").write_text(text)
-    project_history.record(pid, root, YOU, title=title)
+    _record(pid, root, YOU, title=title)
   refused = _undo(client, auth, pid, both)
   assert refused.status_code == 409
   assert refused.json()["detail"]["paths"] == ["b.txt"]
@@ -162,9 +170,9 @@ def test_undo_changes_nothing_when_later_work_is_on_the_same_lines(client, auth,
 def test_undoing_during_an_agents_turn_leaves_its_unfinished_work_credited_to_it(client, auth, db, project):
   pid, root = project
   (root / "a.txt").write_text("one\n")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   (root / "a.txt").write_text("two\n")
-  second = project_history.record(pid, root, YOU)
+  second = _record(pid, root, YOU)
   chat = _chat(db, pid)
 
   async def run():
@@ -175,14 +183,14 @@ def test_undoing_during_an_agents_turn_leaves_its_unfinished_work_credited_to_it
   asyncio.run(run())
   listed = _listed(client, auth, pid)
   assert [(version["title"], version["authors"][0]["agent"]) for version in listed[:2]] == [
-    ("Undid: Edited a.txt", False), ("Added b.txt", True),
+    ("Added b.txt", True), ("Undid: Edited a.txt", False),
   ]
 
 
 def test_undo_refuses_the_first_version_and_ids_that_are_not_versions(client, auth, project):
   pid, root = project
   (root / "a.txt").write_text("a\n")
-  first = project_history.record(pid, root, YOU)
+  first = _record(pid, root, YOU)
   for version in (first, "0" * 40, "main", "--help"):
     assert _undo(client, auth, pid, version).status_code == 404
   assert client.get(f"/api/projects/{pid}/history/{first}", headers=auth).json()["title"] == "The project so far"
@@ -339,9 +347,9 @@ def test_an_agents_turn_in_a_shared_project_holds_only_its_own_work(client, auth
 def test_a_member_sees_only_versions_made_since_they_joined(client, auth, db, project):
   pid, root = project
   (root / "a.txt").write_text("a\n")
-  first = project_history.record(pid, root, YOU)
+  first = _record(pid, root, YOU)
   (root / "a.txt").write_text("secret plan\n")
-  secret = project_history.record(pid, root, YOU, title="Wrote the secret plan")
+  secret = _record(pid, root, YOU, title="Wrote the secret plan")
   (root / "a.txt").write_text("a\nb\n")  # not kept yet when she joins
   mia = _join(client, auth, pid)
   assert _listed(client, _bearer(mia), pid) == []
@@ -472,7 +480,10 @@ def test_connecting_github_needs_no_versioning_step_and_sends_no_credentials(cli
   pid, root = project
   (root / "index.html").write_text("hi\n")
   (root / ".env").write_text("KEY=secret\n")
-  project_history.record(pid, root, YOU)
+  (root / "Secrets").mkdir()
+  for name in (".ENV", "Server.PEM", "prod.Key", "Credentials.json", "Secrets.json", ".Env.local", "Secrets/id_RSA"):
+    (root / name).write_text("secret\n")
+  _record(pid, root, YOU)
   refused = client.post(f"/api/projects/{pid}/git/remote", headers=auth, json={"repository": "not a repository"})
   assert refused.status_code in (409, 422) and not (root / ".git").exists()
   connected = client.post(f"/api/projects/{pid}/git/remote", headers=auth, json={"repository": "lea/bakery"})
@@ -498,9 +509,279 @@ def test_a_purged_project_takes_its_history_along(client, auth, db, project):
   from app.timeutil import SOFT_DELETE_TTL, now_naive_utc
   pid, root = project
   (root / "a.txt").write_text("a\n")
-  project_history.record(pid, root, YOU)
+  _record(pid, root, YOU)
   row = db.get(models.Project, pid)
   row.deleted_at = now_naive_utc() - SOFT_DELETE_TTL - timedelta(days=1)
   db.commit()
   assert purge_expired_project_tombstones(db) == [pid]
   assert not project_history.repository(pid).exists()
+
+
+# -- files that only began or stopped being kept ----------------------------------------
+
+def _version(client, auth, pid, version) -> dict:
+  return client.get(f"/api/projects/{pid}/history/{version}", headers=auth).json()
+
+
+def _files(version) -> dict:
+  return {file["path"]: file["status"] for file in version["files"]}
+
+
+def test_undoing_a_gitignore_change_leaves_the_files_it_took_in_or_left_out(client, auth, project):
+  pid, root = project
+  (root / "uploads").mkdir()
+  (root / "uploads" / "photo.txt").write_text("photo\n")
+  (root / ".gitignore").write_text("uploads/\n")
+  _record(pid, root)
+  (root / ".gitignore").write_text("build/\n")
+  taken_in = _record(pid, root, Actor.agent("c", "Orders"), title="Kept the uploads")
+  seen = _version(client, auth, pid, taken_in)
+  assert (_files(seen), seen["aside"], seen["aside_count"]) == ({".gitignore": "modified"}, ["uploads/photo.txt"], 1)
+  assert client.get(f"/api/projects/{pid}/history/{taken_in}/diff?path=uploads/photo.txt", headers=auth).status_code == 404
+  assert _undo(client, auth, pid, taken_in).status_code == 200
+  assert (root / ".gitignore").read_text() == "uploads/\n"
+  assert (root / "uploads" / "photo.txt").read_text() == "photo\n"
+  # Its own version says the same of the file, and nothing is left to keep.
+  undid = _listed(client, auth, pid)[0]
+  assert (_files(undid), undid["aside"]) == ({".gitignore": "modified"}, ["uploads/photo.txt"])
+  assert _record(pid, root) is None
+
+  # The other way round: ignored files stay on disk, and go on changing.
+  (root / ".gitignore").write_text("build/\n")
+  _record(pid, root)
+  (root / "uploads" / "photo.txt").write_text("photo 2\n")
+  edited = _record(pid, root)
+  (root / ".gitignore").write_text("uploads/\n")
+  left_out = _record(pid, root)
+  (root / "uploads" / "photo.txt").write_text("photo 3\n")
+  assert _files(_version(client, auth, pid, left_out)) == {".gitignore": "modified"}
+  refused = _undo(client, auth, pid, edited)
+  assert (refused.status_code, refused.json()["detail"]["titles"]) == (409, [])
+  assert _undo(client, auth, pid, left_out).status_code == 200
+  assert (root / "uploads" / "photo.txt").read_text() == "photo 3\n"
+
+
+def test_in_a_project_past_the_file_limit_undo_brings_back_and_never_removes(client, auth, project, monkeypatch):
+  from app import project_scan
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 20)
+  pid, root = project
+  for number in range(25):
+    (root / f"f{number:02}.txt").write_text(f"{number}\n")
+  _record(pid, root)
+  for number in range(10):
+    (root / f"f{number:02}.txt").unlink()
+  deleted = _record(pid, root, title="Deleted ten")
+  seen = _version(client, auth, pid, deleted)
+  assert _files(seen) == {f"f{number:02}.txt": "deleted" for number in range(10)}
+  assert (seen["aside_count"], seen["aside"]) == (5, ["f20.txt", "f21.txt", "f22.txt"])
+  assert _undo(client, auth, pid, deleted).status_code == 200
+  assert sorted(path.name for path in root.glob("f*.txt")) == [f"f{number:02}.txt" for number in range(25)]
+  # A rename past the limit: the old name comes back, and the new one stays.
+  _record(pid, root)
+  (root / "f00.txt").rename(root / "a00.txt")
+  renamed = _record(pid, root)
+  assert _undo(client, auth, pid, renamed).status_code == 200
+  assert (root / "f00.txt").read_text() == (root / "a00.txt").read_text() == "0\n"
+
+
+@pytest.mark.parametrize("before", ["too large", "a link", "unreadable"])
+def test_a_file_that_could_not_be_kept_before_is_left_alone_by_undo(client, auth, project, monkeypatch, before):
+  from app import project_scan
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 1000)
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  target = root / "big.csv"
+  if before == "a link":
+    target.symlink_to("index.html")
+  else:
+    target.write_text("x" * (1200 if before == "too large" else 12))
+  with monkeypatch.context() as patched:
+    if before == "unreadable":
+      real = project_scan.workspace_files.file_revision
+      patched.setattr(project_scan.workspace_files, "file_revision", lambda path: None if path.name == "big.csv" else real(path))
+    _record(pid, root)
+  target.unlink()
+  target.write_text("trimmed\n")
+  (root / "index.html").write_text("two\n")
+  version = _record(pid, root, Actor.agent("c", "Orders"))
+  seen = _version(client, auth, pid, version)
+  assert (_files(seen), seen["aside"]) == ({"index.html": "modified"}, ["big.csv"])
+  assert _undo(client, auth, pid, version).status_code == 200
+  assert target.read_text() == "trimmed\n" and (root / "index.html").read_text() == "one\n"
+  # A change of only such a file has nothing to undo.
+  (root / "big.csv").write_text("x" * 1200)
+  _record(pid, root)
+  target.write_text("trimmed again\n")
+  alone = _record(pid, root)
+  assert _version(client, auth, pid, alone)["title"] == "Changed which files are kept: big.csv"
+  assert _undo(client, auth, pid, alone).status_code == 404
+
+
+def test_losing_what_the_last_scan_saw_never_removes_a_file(client, auth, project):
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  _record(pid, root)
+  project_history._seen_file(pid).unlink()
+  (root / "a.txt").write_text("a2\n")
+  (root / "b.txt").write_text("b\n")
+  version = _record(pid, root)
+  assert _undo(client, auth, pid, version).status_code == 200
+  assert (root / "a.txt").read_text() == "a\n" and (root / "b.txt").exists()
+
+
+def test_what_a_members_gitignore_took_in_is_in_her_version(client, auth, project):
+  pid, root = project
+  (root / "photo.raw").write_text("photo\n")
+  (root / ".gitignore").write_text("*.raw\n")
+  mia = _join(client, auth, pid)
+  _save(client, mia, pid, ".gitignore", "*.tmp\n")
+  _quiet(pid)
+  hers, = _listed(client, _bearer(mia), pid)
+  assert (_by(hers), _files(hers), hers["aside"]) == (["you"], {".gitignore": "modified"}, ["photo.raw"])
+  assert _undo(client, _bearer(mia), pid, hers["id"]).status_code == 200
+  assert (root / "photo.raw").exists()
+
+
+# -- undo is whole, or says what it left ------------------------------------------------
+
+def test_undo_changes_nothing_when_something_else_has_the_name_of_a_file(client, auth, project):
+  pid, root = project
+  (root / "docs").mkdir()
+  (root / "docs" / "a.txt").write_text("a\n")
+  (root / "index.html").write_text("one\n")
+  _record(pid, root)
+  (root / "docs" / "a.txt").unlink()
+  (root / "docs").rmdir()
+  (root / "index.html").write_text("two\n")
+  version = _record(pid, root)
+  (root / "docs").write_text("a file now\n")
+  refused = _undo(client, auth, pid, version)
+  assert (refused.status_code, refused.json()["detail"]["taken"]) == (409, {"docs/a.txt": "docs"})
+  assert (root / "index.html").read_text() == "two\n" and (root / "docs").read_text() == "a file now\n"
+  assert _version(client, auth, pid, version)["undone_by"] is None
+
+
+def test_an_undo_that_could_not_write_every_file_names_them_and_is_not_done(client, auth, project, monkeypatch):
+  from dataclasses import replace
+  from app import project_mutations
+  pid, root = project
+  for name in ("a.txt", "b.txt"):
+    (root / name).write_text("one\n")
+  _record(pid, root)
+  for name in ("a.txt", "b.txt"):
+    (root / name).write_text("two\n")
+  version = _record(pid, root, title="Edited both")
+  real = project_mutations.apply_changes
+
+  def no_room_for_b(*, changes, **options):
+    txn, outcomes = real(changes=[change for change in changes if change.path != "b.txt"], **options)
+    return txn, [*outcomes, replace(outcomes[0], path="b.txt", result=project_mutations.NO_ROOM, change_id=None)]
+
+  with monkeypatch.context() as patched:
+    patched.setattr(project_mutations, "apply_changes", no_room_for_b)
+    partly = _undo(client, auth, pid, version)
+  assert (partly.status_code, partly.json()["changed"], partly.json()["missed"]) == (200, 1, ["b.txt"])
+  listed = _listed(client, auth, pid)
+  assert (listed[0]["title"], listed[0]["undoes"], listed[1]["undone_by"]) == ("Partly undid: Edited both", None, None)
+  # Trying again finishes it; once more finds nothing left to do.
+  assert _undo(client, auth, pid, version).json()["missed"] == []
+  assert (root / "a.txt").read_text() == (root / "b.txt").read_text() == "one\n"
+  assert _undo(client, auth, pid, version).json() == {"version": None, "changed": 0, "missed": []}
+
+
+# -- room -----------------------------------------------------------------------------
+
+def test_new_files_are_only_kept_when_they_fit_and_the_page_is_told(client, auth, project, monkeypatch):
+  from app import project_mutations, project_versions
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  _record(pid, root)
+  room = 1000
+  monkeypatch.setattr(project_versions, "room_to_copy", lambda size: size <= room)
+  (root / "big.bin").write_bytes(b"x" * 5000)
+  (root / "a.txt").write_text("a2\n")
+  before = project_history._size(project_history.repository(pid))
+  _quiet(pid)
+  page = client.get(f"/api/projects/{pid}/history", headers=auth).json()
+  assert (page["paused"], len(page["versions"])) == (True, 1)
+  assert project_history._size(project_history.repository(pid)) == before
+  assert _undo(client, auth, pid, page["versions"][0]["id"]).status_code == 404
+  room = 100_000
+  _quiet(pid)
+  page = client.get(f"/api/projects/{pid}/history", headers=auth).json()
+  assert (page["paused"], _files(page["versions"][0])) == (False, {"a.txt": "modified", "big.bin": "added"})
+  latest = page["versions"][0]["id"]
+  room = -1
+  refused = _undo(client, auth, pid, latest)
+  assert (refused.status_code, refused.json()["detail"]["code"]) == (507, "storage_low")
+  assert (root / "a.txt").read_text() == "a2\n"
+  # Room that runs out while the files are written: what was undone is said so.
+  room, real = 100_000, project_mutations.apply_changes
+
+  def fills_the_disk(**options):
+    nonlocal room
+    done = real(**options)
+    room = -1
+    return done
+
+  monkeypatch.setattr(project_mutations, "apply_changes", fills_the_disk)
+  assert _undo(client, auth, pid, latest).json() == {"version": None, "changed": 2, "missed": []}
+  assert (root / "a.txt").read_text() == "a\n"
+  room = 100_000
+  _quiet(pid)
+  assert _files(_listed(client, auth, pid)[0]) == {"a.txt": "modified", "big.bin": "deleted"}
+
+
+def test_a_history_past_its_limit_lets_its_oldest_versions_go(client, auth, db, project, monkeypatch):
+  pid, root = project
+  (root / "big.bin").write_bytes(os.urandom(20_000))
+  (root / "a.txt").write_text("0\n")
+  mia = _join(client, auth, pid)
+  _save(client, mia, pid, "hers.txt", "hers\n")
+  _quiet(pid)
+  whole = project_history.recorded_project(pid)
+  monkeypatch.setattr(project_history, "VERSIONS_KEPT", 3)
+  versions = []
+  for number in range(1, 7):
+    if number == 6:
+      monkeypatch.setattr(project_history, "HISTORY_MAX_BYTES", 50_000)
+    (root / "big.bin").write_bytes(os.urandom(20_000))
+    (root / "a.txt").write_text(f"{number}\n")
+    versions += project_history.record(whole)
+  assert project_history._size(project_history.repository(pid)) < 100_000
+  listed = _listed(client, auth, pid)
+  assert [version["id"] for version in listed] == versions[:1:-1]
+  assert [(version["first"], version["title"]) for version in listed][-1] == (True, "The project so far")
+  assert client.get(f"/api/projects/{pid}/history/{versions[0]}", headers=auth).status_code == 404
+  # What is left can be read and undone, also by someone who joined before all of it.
+  assert [version["id"] for version in _listed(client, _bearer(mia), pid)] == versions[:1:-1]
+  diff = client.get(f"/api/projects/{pid}/history/{versions[-1]}/diff?path=a.txt", headers=auth).json()
+  assert "-5" in diff["patch"] and "+6" in diff["patch"]
+  assert _undo(client, _bearer(mia), pid, versions[-1]).status_code == 200
+  assert (root / "a.txt").read_text() == "5\n"
+
+
+# -- a private project ------------------------------------------------------------------
+
+def test_what_the_owner_saves_during_an_agents_turn_is_her_own_version(client, auth, db, project):
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  (root / "both.txt").write_text("one\n")
+  chat = _chat(db, pid)
+
+  async def run():
+    async with project_history.turn(chat):
+      (root / "order.html").write_text("form\n")
+      (root / "both.txt").write_text("one\nagent\n")
+      await asyncio.to_thread(_save, client, auth, pid, "mine.txt", "mine\n")
+      await asyncio.to_thread(_save, client, auth, pid, "mine.txt", "mine 2\n")
+      await asyncio.to_thread(_save, client, auth, pid, "both.txt", "one\nagent\nmine\n")
+      project_history.name_turn(chat, "Added an order form")
+
+  asyncio.run(run())
+  assert _summary(_listed(client, auth, pid))[:2] == [
+    ("Added mine.txt", ["you"], ["mine.txt"]),
+    ("Added an order form", ["you's agent", "you"], ["both.txt", "order.html"]),
+  ]
+  assert _undo(client, auth, pid, _listed(client, auth, pid)[1]["id"]).status_code == 200
+  assert (root / "mine.txt").read_text() == "mine 2\n" and not (root / "order.html").exists()

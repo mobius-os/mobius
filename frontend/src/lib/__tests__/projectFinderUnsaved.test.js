@@ -13,6 +13,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/KeptTyping.jsx?hooks': {},

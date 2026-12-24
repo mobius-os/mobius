@@ -24,15 +24,25 @@ What a version holds is what counts as the project's files
 (``project_scan``): no credentials, dependencies, ignored files or anything
 over its size limit. A file a scan could not read keeps its last version.
 
+A file can begin or stop being kept while nobody touched it: ``.gitignore``
+changed, or it moved past a limit. That is no change to it, so the version it
+falls in sets it aside (``Version.aside``) and undoing that version leaves it
+alone. What the latest scan could not see is remembered for this (``_Seen``,
+``seen.json``): a file counts as new only when that scan would have seen it.
+Losing it only sets more aside.
+
+A history over ``HISTORY_MAX_BYTES`` lets its oldest versions go (``_trim``).
+
 An app's own project is not recorded; the app keeps its history.
 
-In a shared (or once shared, ``project_agent_access.is_confined``) project
-several people and agents work at the same time (``record_shared``). Its
-change log says who wrote each file, so a version holds one person's or one
-agent's files, never what someone else is in the middle of; a file more than
-one of them changed since its last version is in one version credited to all
-of them. A member's own agent's work is credited to that member, as in the
-change log.
+The project's change log says who wrote which file through Möbius, so a
+version holds one person's or one agent's files, never what someone else is
+in the middle of; a file more than one of them changed since its last version
+is in one version credited to all of them. A member's own agent's work is
+credited to that member, as in the change log. In a shared (or once shared,
+``project_agent_access.is_confined``) project agents write through Möbius
+too. In a private one they write the folder directly, so what the log does
+not account for is the work of the agent whose turn it is.
 
 A member sees the versions made since they joined, no earlier one: when
 someone joins, whatever is not kept yet becomes a version first, and theirs
@@ -40,7 +50,7 @@ start after it (``seen_from``). ``shared.json`` beside the repository holds
 where each member's start, and who wrote what is not kept yet. Losing it only
 starts them later.
 
-``record``, ``record_shared`` and ``undo`` run under the project's source lock.
+``record`` and ``undo`` run under the project's source lock.
 """
 
 from __future__ import annotations
@@ -53,12 +63,13 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import AsyncIterator
 
-from app import app_git, file_checks, fs_locks, project_scan, project_versions, settled
+from app import app_git, file_checks, fs_locks, project_scan, project_versions, settled, storage_io
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -69,11 +80,16 @@ QUIET_S = 60.0
 MAX_WAIT_S = 600.0
 ENABLED = os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
 TITLE_MAX = 120
+FIRST_TITLE = "The project so far"
 PATCH_MAX_BYTES = 1024 * 1024
 # A change to a text file no larger than this is sent with the whole file
 # around it, so the page can open the unchanged lines too.
 WHOLE_FILE_MAX_BYTES = 256 * 1024
 FILES_LISTED = 200
+# A history larger than this lets its older half go, unless that leaves fewer
+# than ``VERSIONS_KEPT`` (each may hold large files).
+HISTORY_MAX_BYTES = 256 * 1024 * 1024
+VERSIONS_KEPT = 20
 OWNER = "owner"
 _BRANCH = "refs/heads/main"
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
@@ -87,13 +103,19 @@ class NoSuchVersion(LookupError):
   """The id names no version of this project."""
 
 
-class ChangedSince(Exception):
-  """Undoing a version would replace later work on the same lines.
-  ``paths`` are those files, ``titles`` the later versions in the way."""
+class NoRoom(Exception):
+  """Keeping the project's changes would take the disk below its low-space
+  line."""
 
-  def __init__(self, paths: list[str], titles: list[str]):
-    super().__init__(", ".join(paths))
-    self.paths, self.titles = paths, titles
+
+class ChangedSince(Exception):
+  """Undoing a version would replace later work. ``paths`` are files changed
+  on the same lines and ``titles`` the later versions that did; ``taken``
+  maps a file to what now has its name, or that of a folder it was in."""
+
+  def __init__(self, paths: list[str], titles: list[str], taken: dict[str, str]):
+    super().__init__(", ".join([*paths, *taken]))
+    self.paths, self.titles, self.taken = paths, titles, taken
 
 
 @dataclass(frozen=True)
@@ -131,6 +153,8 @@ class Version:
   undoes: str | None
   others: tuple[Actor, ...] = ()  # who else changed its files
   undone_by: str | None = None  # the version whose undoing it still stands
+  # Files that began or stopped being kept with it, which is no change to them.
+  aside: tuple[str, ...] = ()
 
 
 # -- the repository ----------------------------------------------------------------
@@ -190,62 +214,180 @@ def _cache(project_id: str) -> project_scan.RevisionCache:
   return project_scan.RevisionCache()
 
 
+# -- what a scan saw -----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Seen:
+  """What the latest scan could not say about the project's files."""
+  complete: bool = False  # whether it reached every file
+  ignore: str = ""  # the ``.gitignore`` it went by
+  # Files it passed over (too large, unreadable, a link) or did not reach, and
+  # folders it could not list.
+  unseen: frozenset[str] = frozenset()
+  # Files found to begin or stop being kept that no version holds yet.
+  aside: frozenset[str] = frozenset()
+
+  def missed(self, paths, kept: set[str]) -> set[str]:
+    """Those of ``paths`` that scan may have missed; ``kept`` are the files
+    versions already followed then."""
+    rules = project_scan.IgnoreRules(self.ignore)
+    def unseen(path: str) -> bool:
+      parts = path.split("/")
+      return any("/".join(parts[:depth]) in self.unseen for depth in range(len(parts) + 1))
+    return {
+      path for path in paths
+      if unseen(path) or (path not in kept and (not self.complete or rules.ignores(path)))
+    }
+
+
+def _seen_file(project_id: str) -> Path:
+  return repository(project_id) / "seen.json"
+
+
+def _read_seen(project_id: str) -> _Seen:
+  try:
+    saved = json.loads(_seen_file(project_id).read_text(encoding="utf-8"))
+    return _Seen(saved["complete"], saved["ignore"], frozenset(saved["unseen"]), frozenset(saved["aside"]))
+  except (OSError, ValueError, KeyError, TypeError):
+    return _Seen()
+
+
+def _write_seen(project_id: str, seen: _Seen) -> None:
+  storage_io.atomic_write(_seen_file(project_id), json.dumps({
+    "complete": seen.complete, "ignore": seen.ignore, "unseen": sorted(seen.unseen), "aside": sorted(seen.aside),
+  }))
+
+
+def _absent(target: Path) -> bool:
+  """Whether no file is there, looked at directly: a scan that stopped early
+  says nothing about the files it did not reach."""
+  try:
+    return stat.S_ISDIR(os.lstat(target).st_mode)
+  except (FileNotFoundError, NotADirectoryError):
+    return True
+  except OSError:
+    return False
+
+
 # -- recording ----------------------------------------------------------------------
 
-def record(project_id: str, root: Path, actor: Actor, *, title: str | None = None,
-           undoes: str | None = None) -> str | None:
-  """Keep a private project's files as a new version by ``actor`` and return
-  its id, or None when nothing changed since the last one (or the disk is too
-  full: the next version then holds these changes too)."""
-  staged = _stage(project_id, root)
-  if staged is None:
-    return None
-  _shared_file(project_id).unlink(missing_ok=True)
-  repo, parent, tree = staged
-  if parent is not None and tree == _git(repo, "rev-parse", f"{parent}^{{tree}}").strip():
-    return None
-  version = _commit(repo, parent, tree, [actor], title=title, undoes=undoes)
-  app_git._run(repo, "gc", "--auto", "-q", check=False, timeout=300)
-  return version
+@dataclass(frozen=True)
+class _Staged:
+  """The project's files as they are now, ready to become versions."""
+  repo: Path
+  parent: str | None  # the last version
+  tree: str
+  files: dict[str, str]  # path: content revision (``project_scan``)
+  seen: _Seen
 
 
-def _stage(project_id: str, root: Path) -> tuple[Path, str | None, str] | None:
-  """The repository, its last version and the tree of the project's files
-  now; None when there is nothing to keep yet or no room for it."""
-  if not project_versions.room_to_copy(0):
-    log.warning("not enough free space to record project %s", project_id)
-    return None
-  seen = project_scan.scan(root, cache=_cache(project_id))
+# Projects whose latest changes there was no room to keep.
+_unsaved: set[str] = set()
+
+
+def paused(project_id: str) -> bool:
+  """Whether the project's changes are not being kept for want of room."""
+  return project_id in _unsaved or not project_versions.room_to_copy(0)
+
+
+def _stage(project_id: str, root: Path) -> _Staged | None:
+  """None when there is nothing to keep yet. Raises ``NoRoom``: the next
+  version then holds these changes too."""
+  def room_for(size: int) -> None:
+    if not project_versions.room_to_copy(size):
+      _unsaved.add(project_id)
+      raise NoRoom(project_id)
+  room_for(0)
+  rules = project_scan.IgnoreRules.for_root(root)
+  found = project_scan.scan(root, rules, cache=_cache(project_id))
   parent = _tip(repository(project_id))
-  if parent is None and not seen.files:
+  if parent is None and not found.files:
+    _unsaved.discard(project_id)
     return None
   repo = _prepare(project_id, root)
-  tracked = [path for path in _git(repo, "ls-files", "-z").split("\0") if path]
-  gone = [path for path in tracked if seen.gone(path)]
-  if gone:
-    _git(repo, "update-index", "--force-remove", "-z", "--stdin", input=_listed(gone))
-  _git(repo, "update-index", "--add", "--replace", "--remove", "-z", "--stdin", input=_listed(seen.files), timeout=300)
-  return repo, parent, _git(repo, "write-tree").strip()
+  tracked = {path for path in _git(repo, "ls-files", "-z").split("\0") if path}
+  reached = "" not in found.unread  # the project's folder itself could be listed
+  absent = {path for path in tracked - found.files.keys() if reached and _absent(root / path)}
+  stopped = {path for path in tracked - absent if found.gone(path)}
+  last = _read_seen(project_id)
+  began = last.missed(found.files, tracked) if parent else set()
+
+  if parent:
+    app_git._run(repo, "update-index", "-q", "--refresh", check=False, timeout=300)
+    edited = {path for path in _git(repo, "diff-files", "-z", "--name-only").split("\0") if path in found.files}
+  else:
+    edited = set()
+  size = 0
+  for path in edited | (found.files.keys() - tracked):
+    with contextlib.suppress(OSError):
+      size += (root / path).lstat().st_size
+  room_for(size)
+  _unsaved.discard(project_id)
+
+  # Written before the index moves on: cut short in between, the same files
+  # are found again.
+  left = tracked - absent - stopped - found.files.keys()
+  seen = _Seen(
+    found.complete, rules.text, found.oversized | found.unread | found.links | left, last.aside | began | stopped,
+  )
+  _write_seen(project_id, seen)
+  if absent or stopped:
+    _git(repo, "update-index", "--force-remove", "-z", "--stdin", input=_listed(absent | stopped))
+  _git(repo, "update-index", "--add", "--replace", "--remove", "-z", "--stdin", input=_listed(found.files), timeout=300)
+  return _Staged(repo, parent, _git(repo, "write-tree").strip(), found.files, seen)
 
 
 def _commit(repo: Path, parent: str | None, tree: str, actors: list[Actor], *, title: str | None = None,
-            undoes: str | None = None) -> str:
+            undoes: str | None = None, aside: set[str] | frozenset[str] = frozenset()) -> str:
   first, *others = [Actor(actor.key, _one_line(actor.name) or "Someone") for actor in actors]
   message = "\n".join([
-    _one_line(title) or _describe(repo, parent, tree), "",
+    _one_line(title) or _describe(repo, parent, tree, aside), "",
     f"Actor: {first.key}", f"Name: {first.name}", *(f"With: {other.key} {other.name}" for other in others),
-    *([f"Undoes: {undoes}"] if undoes else []),
+    *([f"Undoes: {undoes}"] if undoes else []), *([f"Aside: {len(aside)}"] if aside else []),
   ])
   version = _git(repo, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", message).strip()
+  if aside:
+    # Beside the repository's objects: there can be thousands of names.
+    storage_io.atomic_write(_aside_file(repo, version), json.dumps(sorted(aside)))
   _git(repo, "update-ref", _BRANCH, version, parent or "0" * 40)
   return version
 
 
-# -- recording a shared project -----------------------------------------------------
+def _aside_file(repo: Path, version: str) -> Path:
+  return repo / "aside" / f"{version}.json"
+
+
+def _tidy(repo: Path) -> None:
+  """After new versions: Git's own upkeep, and a bound on the history."""
+  app_git._run(repo, "gc", "--auto", "-q", check=False, timeout=300)
+  size = _size(repo)
+  if size > HISTORY_MAX_BYTES and project_versions.room_to_copy(size):  # Git packs what stays anew first
+    _trim(repo)
+
+
+def _size(repo: Path) -> int:
+  counts = dict(line.split(": ", 1) for line in _git(repo, "count-objects", "-v", read_only=True).splitlines())
+  return (int(counts["size"]) + int(counts["size-pack"])) * 1024
+
+
+def _trim(repo: Path) -> None:
+  """Let the older half of the versions go. The oldest one left becomes what
+  the project held when its history begins; each one left keeps its id."""
+  versions = _git(repo, "rev-list", _BRANCH, "--", read_only=True).split()
+  kept = versions[:len(versions) // 2]
+  if len(kept) < VERSIONS_KEPT:
+    return
+  storage_io.atomic_write(repo / "shallow", f"{kept[-1]}\n")
+  _git(repo, "reflog", "expire", "--expire=now", "--all")
+  app_git._run(repo, "gc", "--prune=now", "-q", check=False, timeout=600)
+  for saved in (repo / "aside").glob("*.json"):
+    if saved.stem not in kept[:-1]:
+      saved.unlink(missing_ok=True)
+
 
 @dataclass
 class _Shared:
-  """What a shared project's history remembers between versions."""
+  """Whose work the project's next versions hold, and who may see which."""
   cursor: int | None = None  # the change log is read up to here
   # Who wrote each file that no version holds yet.
   pending: dict[str, list[Actor]] = field(default_factory=dict)
@@ -281,24 +423,32 @@ def _write_shared(project_id: str, shared: _Shared) -> None:
   os.replace(temp, target)
 
 
-def record_shared(project: "Recorded", *, turn_of: Actor | None = None, title: str | None = None,
-                  busy: frozenset[str] = frozenset(), fallback: Actor | None = None, only: set[str] | None = None,
-                  undoes: str | None = None) -> list[str]:
-  """Keep what is not kept yet of a shared project, a version for each person
-  or agent, and return the new versions' ids.
+def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | None = None,
+           busy: frozenset[str] = frozenset(), fallback: Actor | None = None, only: set[str] | None = None,
+           undoes: str | None = None) -> list[str]:
+  """Keep what is not kept yet of the project, a version for each person or
+  agent, and return the new versions' ids.
 
-  With ``turn_of``, only what that one wrote (named ``title``); otherwise
-  everyone's but those of ``busy`` (the actors whose agents are at work).
-  ``only`` limits it to some files, whoever wrote them. A file nobody logged
-  is by ``fallback``, or the owner. When someone joined since the last
+  With ``turn_of``, what that one wrote is named ``title``. In a shared
+  project it is then the only one: others may be in the middle of theirs. In
+  a private one only people's work is logged, and it is never half done.
+  Without it, everyone's but those of ``busy`` (the actors whose agents are at
+  work). ``only`` limits it to some files, whoever wrote them. A file nobody
+  logged is by ``fallback``, or the owner. When someone joined since the last
   version, everything is kept first: their versions start after it."""
   staged = _stage(project.id, project.root)
-  if staged is None and (_tip(repository(project.id)) or not project_versions.room_to_copy(0)):
+  if staged is None and _tip(repository(project.id)):
     return []
   shared = _read_shared(project.id)
-  repo, parent, tree = staged or (repository(project.id), None, None)
+  repo, parent, tree = (staged.repo, staged.parent, staged.tree) if staged else (repository(project.id), None, None)
   changed = _changed(repo, parent, tree) if parent else {}
-  writers, shared.cursor = _writers(project, shared, changed, fallback or project.owner)
+  aside = staged.seen.aside & changed.keys() if staged else frozenset()
+  writers, shared.cursor = _writers(project, shared, staged, changed, fallback or project.owner)
+  if aside and ".gitignore" in writers:
+    # Who changed the rules also decided what they take in or leave out.
+    writers.update((path, writers[".gitignore"]) for path in aside)
+    if only is not None and ".gitignore" in only:
+      only = only | aside
   joined = [member for member in project.members if member not in shared.members] if only is None else []
 
   groups: list[tuple[list[Actor], list[str]]] = []
@@ -314,7 +464,7 @@ def record_shared(project: "Recorded", *, turn_of: Actor | None = None, title: s
 
   if turn_of is not None:
     take(turn_of)
-  if turn_of is None or joined:
+  if turn_of is None or joined or not project.shared:
     if not joined and only is None:
       left = {path: actors for path, actors in left.items() if not busy & {actor.key for actor in actors}}
     for actor in {actor.key: actor for actors in left.values() for actor in actors}.values():
@@ -327,7 +477,7 @@ def record_shared(project: "Recorded", *, turn_of: Actor | None = None, title: s
     named = turn_of is not None and actors[0].key == turn_of.key
     parent = _commit(
       repo, parent, _tree_with(repo, parent, {path: changed[path] for path in paths}), actors,
-      title=title if named else None, undoes=undoes if named else None,
+      title=title if named else None, undoes=undoes if named else None, aside=aside.intersection(paths),
     )
     made.append(parent)
     for path in paths:
@@ -338,8 +488,10 @@ def record_shared(project: "Recorded", *, turn_of: Actor | None = None, title: s
     if member in shared.members or member in joined
   }
   _write_shared(project.id, shared)
+  if staged and staged.seen.aside != (waiting := aside & writers.keys()):
+    _write_seen(project.id, replace(staged.seen, aside=waiting))
   if made:
-    app_git._run(repo, "gc", "--auto", "-q", check=False, timeout=300)
+    _tidy(repo)
   return made
 
 
@@ -349,7 +501,8 @@ def _changed(repo: Path, parent: str, tree: str) -> dict[str, tuple[str, str]]:
   return {path: tuple(entry.split(" ")[1:4:2]) for entry, path in zip(parts[::2], parts[1::2])}
 
 
-def _writers(project: "Recorded", shared: _Shared, changed: dict, unlogged: Actor) -> tuple[dict[str, list[Actor]], int]:
+def _writers(project: "Recorded", shared: _Shared, staged: _Staged | None, changed: dict,
+             unlogged: Actor) -> tuple[dict[str, list[Actor]], int]:
   """Who wrote each changed file since its last version, and how far the
   change log was read for it."""
   from app import models
@@ -377,10 +530,40 @@ def _writers(project: "Recorded", shared: _Shared, changed: dict, unlogged: Acto
     for path in at:
       if path in writers:
         writers[path].setdefault(actor.key, actor)
-  if wrote and cut:
+  if not project.shared:
+    if unlogged.is_agent:
+      for path in _written_unlogged(shared, staged, rows, changed):
+        writers[path].setdefault(unlogged.key, unlogged)
+  elif wrote and cut:
     # What the log dropped was this burst's.
     unlogged = wrote.most_common(1)[0][0]
   return {path: list(actors.values()) or [unlogged] for path, actors in writers.items()}, cursor
+
+
+def _written_unlogged(shared: _Shared, staged: _Staged | None, rows: list, changed: dict) -> list[str]:
+  """The files that saves in the log do not wholly account for: each names
+  the content it replaced, so a gap between them, or after the last, is
+  another writer's (an agent writing the folder directly)."""
+  saves: dict[str, list] = {}
+  for row in rows:
+    if row.path in changed:
+      saves.setdefault(row.path, []).append(row)
+  found = []
+  for path, logged in saves.items():
+    if any(row.kind != "file_saved" for row in logged):
+      continue  # moved or deleted through Möbius: whole
+    if path in shared.pending:
+      held = logged[0].base_revision  # its writers until then are known
+    else:
+      content = _held(staged.repo, staged.parent, path).content
+      held = None if content is None else project_scan.revision_of(content)
+    for row in logged:
+      if row.base_revision != held:
+        break
+      held = row.revision
+    if held != staged.files.get(path):
+      found.append(path)
+  return found
 
 
 def _tree_with(repo: Path, parent: str, files: dict[str, tuple[str, str]]) -> str:
@@ -414,15 +597,18 @@ def _one_line(text: str | None) -> str:
   return line if len(line) <= TITLE_MAX else line[:TITLE_MAX - 1].rstrip() + "…"
 
 
-def _describe(repo: Path, parent: str | None, tree: str) -> str:
+def _describe(repo: Path, parent: str | None, tree: str, aside: set[str] | frozenset[str]) -> str:
   """What a version did, by its files, when nobody named it."""
   if parent is None:
-    return "The project so far"
+    return FIRST_TITLE
   parts = _git(repo, "diff-tree", "-r", "-z", "--name-status", "-M100%", parent, tree).split("\0")
   changes = []
   while len(parts) > 1:
     status = parts.pop(0)
     changes.append((status[0], [parts.pop(0) for _ in range(2 if status[0] == "R" else 1)]))
+  if not (changes := [change for change in changes if not aside.issuperset(change[1])]):
+    name, *more = sorted(aside)
+    return _one_line(f"Changed which files are kept: {f'{len(aside)} files' if more else name}")
   verbs = {"A": "Added", "D": "Deleted", "R": "Renamed"}
   if len(changes) == 1:
     (status, names), = changes
@@ -436,7 +622,7 @@ def _describe(repo: Path, parent: str | None, tree: str) -> str:
 
 _FORMAT = "%x01" + "%x02".join([
   "%H", "%P", "%ct", "%s",
-  *(f"%(trailers:key={key},valueonly,separator=%x20)" for key in ("Actor", "Name", "Undoes")),
+  *(f"%(trailers:key={key},valueonly,separator=%x20)" for key in ("Actor", "Name", "Undoes", "Aside")),
   "%(trailers:key=With,valueonly,separator=%x03)",
 ]) + "%x02"
 _STATUS = {"A": "added", "D": "deleted"}
@@ -450,17 +636,18 @@ def versions(project_id: str, *, limit: int = 50, before: str | None = None, sin
   if tip is None:
     return []
   sight = _Sight(repo, since)
+  since = sight.since
   start = f"{sight.known(before)}^" if before else tip
   if before and app_git._run(repo, "rev-parse", "-q", "--verify", start, check=False, read_only=True).returncode:
     return []  # ``before`` is the first one
   out = _git(repo, "log", "-z", f"-n{limit}", f"--format={_FORMAT}", "--raw", "--numstat", "--no-renames", "--root",
              "--no-abbrev", start, *([f"^{since}"] if since else []), "--", read_only=True)
-  return [sight.of(_parse(entry)) for entry in out.split("\x01")[1:]]
+  return [sight.of(_parse(repo, entry)) for entry in out.split("\x01")[1:]]
 
 
-def _parse(entry: str) -> Version:
+def _parse(repo: Path, entry: str) -> Version:
   *fields, changed = entry.split("\x02")
-  version, parents, at, title, actor, name, undoes, others = fields
+  version, parents, at, title, actor, name, undoes, set_aside, others = fields
   statuses, counts = {}, {}
   parts = iter(changed.strip("\n").split("\0"))
   for part in parts:
@@ -470,11 +657,15 @@ def _parse(entry: str) -> Version:
     elif part.count("\t") >= 2:
       added, removed, path = part.split("\t", 2)
       counts[path] = (int(added), int(removed)) if added != "-" else (None, None)
+  first = not parents
+  aside = json.loads(_aside_file(repo, version).read_text(encoding="utf-8")) if set_aside.strip() and not first else []
   return Version(
-    id=version, title=title, actor=Actor(actor.strip(), name.strip()), at=int(at), first=not parents,
-    undoes=undoes.strip() or None,
+    id=version, title=FIRST_TITLE if first else title, actor=Actor(actor.strip(), name.strip()), at=int(at),
+    first=first, undoes=undoes.strip() or None,
     others=tuple(Actor(*other.strip().split(" ", 1)) for other in others.split("\x03") if other.strip()),
-    files=tuple(FileChange(path, status, *counts.get(path, (None, None))) for path, status in statuses.items()),
+    files=tuple(FileChange(path, status, *counts.get(path, (None, None))) for path, status in statuses.items()
+                if path not in aside),
+    aside=tuple(aside),
   )
 
 
@@ -490,6 +681,7 @@ class _Sight:
   (``since``), and which have been undone."""
 
   def __init__(self, repo: Path, since: str | None = None):
+    self.since = since
     self._undoes: dict[str, str] = {}  # version: the one it undid
     # The versions whose undoing still stands, with what undid each: undoing
     # an undo brings its version back.
@@ -505,12 +697,19 @@ class _Sight:
           self._undoes[version] = undoes
           if version not in self._undone:
             self._undone.setdefault(undoes, version)
-    self._seen = set(_git(repo, "rev-list", _BRANCH, f"^{since}", "--", read_only=True).split()) if since else self._all
+    if self.since not in self._all:
+      self.since = None  # older than every version left
+    self._seen = self._all
+    if self.since:
+      self._seen = set(_git(repo, "rev-list", _BRANCH, f"^{self.since}", "--", read_only=True).split())
 
   def known(self, version: str | None) -> str:
     if version not in self._seen:
       raise NoSuchVersion(version)
     return version
+
+  def __contains__(self, version: str | None) -> bool:
+    return version in self._all
 
   def title(self, version: str, title: str) -> str:
     """An undo is titled after the version it undid: not to someone who may
@@ -534,7 +733,7 @@ def file_diff(project_id: str, version: str, path: str, *, since: str | None = N
   every line of the file, not only those near a change."""
   repo = repository(project_id)
   # Of a file this version did not change, the newest older version that did.
-  entries = [_parse(part) for part in _git(
+  entries = [_parse(repo, part) for part in _git(
     repo, "log", "-z", "-n1", f"--format={_FORMAT}", "--raw", "--numstat", "--no-renames", "--root", "--no-abbrev",
     _Sight(repo, since).known(version), "--", path, read_only=True,
   ).split("\x01")[1:]]
@@ -577,60 +776,77 @@ def _held(repo: Path, commit: str, path: str) -> _Held:
   return _Held(app_git._run(repo, "cat-file", "blob", oid, text=False, read_only=True).stdout, mode == "100755")
 
 
-def undo(project: "Recorded", version_id: str, actor: Actor, *, since: str | None = None) -> tuple[str | None, list]:
+@dataclass(frozen=True)
+class Undone:
+  version: str | None  # the undo's own; None when nothing was left to undo, or room to keep it ran out meanwhile
+  outcomes: list  # what landed (``project_mutations.Outcome``)
+  missed: tuple[str, ...] = ()  # files that could not be taken back after all
+
+
+def undo(project: "Recorded", version_id: str, actor: Actor, *, since: str | None = None) -> Undone:
   """Take one version's changes back, all of its files or none, leaving
   everything later in place, and record that as a version of its own. Undoing
-  that one puts the changes back. Returns the new version and what landed
-  (``project_mutations.Outcome``).
+  that one puts the changes back.
 
-  Raises ``ChangedSince`` when later work replaced the same lines."""
+  Raises ``ChangedSince`` when later work is in the way, and ``NoRoom`` when
+  there is no room to keep the undo. Only what goes wrong while the files are written
+  leaves some of them out (``Undone.missed``); the version then does not count
+  as undone."""
   from app import project_mutations
   project_id, root, repo = project.id, project.root, repository(project.id)
   sight = _Sight(repo, since)
   version = _version(repo, sight.known(version_id))
-  if version.first:
+  if version.first or not version.files:
     raise NoSuchVersion(version_id)
   # What is not kept yet stays its own version: of the agent at work, if one is.
   paths = {file.path for file in version.files}
-  if project.shared:
-    record_shared(project, only=paths)
-  else:
-    working = next(iter(_working.get(project_id, {}).values()), None)
-    record(project_id, root, working.actor if working else actor)
-  changes, clashes = [], []
+  working = next(iter(_working.get(project_id, {}).values()), None)
+  unlogged = working.actor if working and not project.shared else None
+  record(project, only=paths, fallback=unlogged)
+  changes, clashes, taken = [], [], {}
   for file in version.files:
     before, after = _held(repo, f"{version.id}^", file.path), _held(repo, version.id, file.path)
     now = _now(root, file.path)
     if now is None:
-      clashes.append(file.path)
+      taken[file.path] = file.path
       continue
     wanted = _without(file.path, before, after, now)
-    if wanted is None:
+    if wanted is None or len(wanted.content or b"") > project_versions.MAX_VERSION_BYTES:
       clashes.append(file.path)
     elif wanted != now:
+      if wanted.content is not None and (blocker := project_mutations.in_the_way(root, file.path)):
+        taken[file.path] = blocker
+        continue
       changes.append(project_mutations.Change(
         path=file.path, content=wanted.content,
         base_revision=project_versions.keep(project_id, now.content) if now.content is not None else None,
         executable=wanted.executable if wanted.content is not None else None,
       ))
-  if clashes:
-    titles = (_in_the_way(repo, version.id, path, _Sight(repo, since)) for path in clashes)
-    raise ChangedSince(clashes, list(dict.fromkeys(filter(None, titles))))
+  if clashes or taken:
+    titles = (_in_the_way(repo, version.id, path, sight) for path in clashes)
+    raise ChangedSince(clashes, list(dict.fromkeys(filter(None, titles))), taken)
+  # Each file is written, and kept as part of the undo's version.
+  if not project_versions.room_to_copy(2 * sum(len(change.content or b"") for change in changes)):
+    raise NoRoom(project_id)
   outcomes = project_mutations.apply_changes(
     project_id=project_id, root=root, changes=changes, actor_key=actor.key, display_name=actor.name,
   )[1] if changes else []
-  if version.undoes:
-    title = f"Put back: {_version(repo, version.undoes).title}"
-  else:
-    title = f"Undid: {version.title}"
-  if project.shared:
-    made = record_shared(project, turn_of=actor, only=paths, title=title, undoes=version.id)
-    return (made[0] if made else None), outcomes
-  return record(project_id, root, actor, title=title, undoes=version.id), outcomes
+  missed = tuple(outcome.path for outcome in outcomes if outcome.result in project_mutations.NOT_MADE)
+  original = version.undoes if version.undoes in sight else None
+  title = f"Put back: {_version(repo, original).title}" if original else f"Undid: {version.title}"
+  if missed:
+    title = f"Partly {title[0].lower()}{title[1:]}"
+  try:
+    made = record(
+      project, turn_of=actor, fallback=unlogged, only=paths, title=title, undoes=None if missed else version.id,
+    )
+  except NoRoom:
+    made = []  # the files are undone all the same; the next version holds it
+  return Undone(made[0] if made else None, outcomes, missed)
 
 
 def _version(repo: Path, version_id: str) -> Version:
-  return _parse(_git(
+  return _parse(repo, _git(
     repo, "log", "-z", "-n1", f"--format={_FORMAT}", "--raw", "--numstat", "--no-renames", "--root", "--no-abbrev",
     version_id, "--", read_only=True,
   ).split("\x01")[1])
@@ -672,6 +888,8 @@ def _in_the_way(repo: Path, version_id: str, path: str, sight: _Sight) -> str | 
     later, _, title = line.partition(" ")
     if _without(path, before, after, _held(repo, later, path)) is not None:
       found = None
+    elif path in _version(repo, later).aside:
+      continue  # it only stopped keeping the file
     elif found is None:
       found = sight.title(later, title)
   return found
@@ -759,19 +977,21 @@ async def _record(project: Recorded, *, turn_of: Actor | None = None, title: str
       # Read under the lock: a turn counts as under way until its own version
       # is made, so nobody else's takes its work.
       working = list(_working.get(project.id, {}).values())
-      if project.shared:
-        # Shared in the middle of a turn that began when it was private:
-        # nothing logged what that agent wrote.
-        fallback = fallback or next((turn.actor for turn in working if not turn.shared), None)
-        made = await settled.run_settled(
-          record_shared, project, turn_of=turn_of, title=title, fallback=fallback,
-          busy=frozenset(turn.actor.key for turn in working),
-        )
-      elif turn_of is None and working:
+      if not project.shared and turn_of is None and working:
         return  # the turn's end records it
-      else:
-        made = await settled.run_settled(record, project.id, project.root, turn_of or project.owner, title=title)
-    if made:
+      # Nothing logged what an agent wrote in a private project, or in one
+      # shared in the middle of its turn.
+      fallback = fallback or next((turn.actor for turn in working if not turn.shared), None)
+      was_paused = project.id in _unsaved
+      try:
+        made = await settled.run_settled(
+          record, project, turn_of=turn_of, title=title, fallback=fallback,
+          busy=frozenset(turn.actor.key for turn in working) if project.shared else frozenset(),
+        )
+      except NoRoom:
+        log.warning("not enough free space to record project %s", project.id)
+        made = []
+    if made or was_paused != (project.id in _unsaved):
       announce(project.id)
   except Exception:
     log.exception("could not record a version of project %s", project.id)

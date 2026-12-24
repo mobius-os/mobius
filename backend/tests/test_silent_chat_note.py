@@ -628,5 +628,6 @@ async def test_a_shared_projects_agent_only_names_its_change(chat, db, monkeypat
   assert project_history._titles == {chat.id: "Added an order form"}
   assert _shown_text(bc).strip() == "Done."
   db.expire_all()
-  assert "From a guest" not in _note(chat)
+  # A member's private chat does not exist for the owner: not among her notes either.
+  assert not note_path(get_settings().data_dir, chat.id).exists()
   assert db.get(models.Chat, chat.id).title != "Taken over"

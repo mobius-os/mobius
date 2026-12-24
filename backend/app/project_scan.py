@@ -60,7 +60,8 @@ class Scan:
   list ("" for the root), which leaves every path under it unknown too.
   ``unread_folders`` are the unread paths that are (or, when not even their
   kind could be told, may be) folders, as the walk saw them. ``executable``
-  holds the included files with an execute bit set.
+  holds the included files with an execute bit set; ``links`` the symbolic
+  links passed over.
 
   Only a successful observation of absence makes a file gone (``gone``):
   a file the scan could not look at is unknown, never deleted."""
@@ -70,6 +71,7 @@ class Scan:
   unread: frozenset[str] = frozenset()
   unread_folders: frozenset[str] = frozenset()
   executable: frozenset[str] = frozenset()
+  links: frozenset[str] = frozenset()
 
   def unknown(self, path: str) -> bool:
     """Whether the scan could not look at ``path``: over the size limit,
@@ -96,6 +98,7 @@ class IgnoreRules:
   Nested ``.gitignore`` files are not read."""
 
   def __init__(self, text: str = ""):
+    self.text = text
     self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
     for raw in text.splitlines():
       line = raw.rstrip()
@@ -247,6 +250,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   unread: set[str] = set()
   unread_folders: set[str] = set()
   executable: set[str] = set()
+  links: set[str] = set()
   complete = True
   try:
     is_folder = root.is_dir()
@@ -271,6 +275,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
       path = Path(entry.path).relative_to(root).as_posix()
       try:
         if entry.is_symlink():
+          links.add(path)
           continue
         is_folder = entry.is_dir(follow_symlinks=False)
         is_file = not is_folder and entry.is_file(follow_symlinks=False)
@@ -314,4 +319,4 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
-              frozenset(executable))
+              frozenset(executable), frozenset(links))

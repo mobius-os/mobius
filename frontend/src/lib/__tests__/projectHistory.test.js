@@ -10,7 +10,7 @@ const vite = await createSsrRenderServer()
 const { ProjectVersionList, ProjectVersionView } = await vite.ssrLoadModule('/src/components/Projects/ProjectHistory.jsx')
 const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
-const { clashText, listedVersions, versionDetail } = await vite.ssrLoadModule('/src/lib/projectHistory.js')
+const { asideText, clashText, listedVersions, undoNote, versionDetail } = await vite.ssrLoadModule('/src/lib/projectHistory.js')
 
 after(() => vite.close())
 
@@ -24,7 +24,7 @@ const EDIT = version('b', { files: [file('index.html', 'modified', 1, 1)], undon
 const UNDID = version('c', { title: 'Undid: Edited index.html', undoes: 'b', files: [file('index.html')] })
 const FIRST = version('d', { title: 'The project so far', first: true, files: [file('index.html', 'added')] })
 const history = { data: { pages: [{ recorded: true, versions: [UNDID, ORDER, EDIT, FIRST], more: false }] }, isSuccess: true }
-const undo = { busy: '', refused: null, toggle() {}, dismiss() {} }
+const undo = { busy: '', note: null, toggle() {}, dismiss() {} }
 
 const render = (element, seed = () => {}) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -76,8 +76,12 @@ test('a refused undo names what stands in the way, beside its change', () => {
     clashText({ paths: ['index.html'], titles: ['Renamed the links'] }),
     '“Renamed the links” later changed the same lines in index.html, so nothing was undone. Undo the later change first, or ask your agent to undo only this one.',
   )
-  const view = refused => render(
-    React.createElement(ProjectVersionView, { projectId: 'p1', versionId: 'a', history, undo: { ...undo, refused }, onOpenFile() {} }),
+  // Later work that is no version of its own, or that took a file's place.
+  assert.equal(clashText({ paths: ['a.txt', 'b.txt'] }), 'The same lines in 2 files have changed since, so nothing was undone. Ask your agent to undo only this one.')
+  assert.equal(clashText({ taken: { 'docs/a.txt': 'docs' } }), '“docs” is now in the way of docs/a.txt, so nothing was undone. Move or rename it first.')
+  assert.equal(clashText({ taken: { 'a.txt': 'a.txt' } }), 'Something else is now at a.txt, so nothing was undone. Move or rename it first.')
+  const view = note => render(
+    React.createElement(ProjectVersionView, { projectId: 'p1', versionId: 'a', history, undo: { ...undo, note }, onOpenFile() {} }),
     client => {
       client.setQueryData(['projects', 'history', 'p1', 'version', 'a'], ORDER)
       client.setQueryData(['projects', 'version-diff', 'p1', 'a', 'index.html'], { patch: 'diff --git a/index.html b/index.html\n--- a/index.html\n+++ b/index.html\n@@ -1 +1 @@\n-one\n+two\n' })
@@ -92,6 +96,37 @@ test('a refused undo names what stands in the way, beside its change', () => {
   assert.match(markup, /file-diff-list__kind">new</)
   assert.match(markup, /aria-label="Open index.html"/)
   assert.doesNotMatch(markup, /@@/)
+})
+
+test('an undo says when nothing was left to do, and which files it could not change', () => {
+  assert.equal(undoNote(ORDER, { version: 'u', changed: 3, missed: [] }), '')
+  assert.equal(undoNote(ORDER, { version: null, changed: 0, missed: [] }), 'Already undone: the project’s files no longer have this change.')
+  assert.equal(undoNote(EDIT, { version: null, changed: 0, missed: [] }), 'Already put back: the project’s files have this change.')
+  assert.equal(undoNote(ORDER, { version: 'u', changed: 2, missed: ['a.txt'] }), 'a.txt couldn’t be changed, so this is only partly undone. Try again in a moment.')
+  assert.equal(undoNote(EDIT, { version: null, changed: 0, missed: ['a', 'b', 'c', 'd'] }), 'a, b and 2 more files couldn’t be changed, so nothing was put back. Try again in a moment.')
+})
+
+test('files that only began or stopped being kept are named apart, and alone leave nothing to undo', () => {
+  assert.equal(asideText(ORDER), '')
+  assert.equal(asideText({ aside: ['a', 'b', 'c'], aside_count: 5 }), 'Möbius started or stopped keeping changes to a, b, c and 2 more here. Undo leaves those files as they are.')
+  const alone = version('e', { title: 'Changed which files are kept: big.csv', files: [], aside: ['big.csv'], aside_count: 1 })
+  const list = { data: { pages: [{ recorded: true, versions: [alone], more: false }] }, isSuccess: true }
+  assert.doesNotMatch(render(React.createElement(ProjectVersionList, { history: list, undo, onOpen() {} })), /aria-label="Undo/)
+  const view = render(
+    React.createElement(ProjectVersionView, { projectId: 'p1', versionId: 'e', history: list, undo, onOpenFile() {} }),
+    client => client.setQueryData(['projects', 'history', 'p1', 'version', 'e'], alone),
+  )
+  assert.match(view, /changes to big.csv here. Undo leaves that file as it is/)
+  assert.doesNotMatch(view, /undo-2/)
+})
+
+test('the list says when low storage stops new changes from being saved', () => {
+  const list = paused => render(React.createElement(ProjectVersionList, {
+    history: { data: { pages: [{ recorded: true, paused, versions: [], more: false }] }, isSuccess: true }, undo, onOpen() {},
+  }))
+  assert.match(list(true), /Storage is low, so new changes aren’t being saved here right now/)
+  assert.doesNotMatch(list(true), /appear here by themselves/)
+  assert.match(list(false), /appear here by themselves/)
 })
 
 test('saved versions replace turning history on; a repository of its own adds what is not committed', () => {
