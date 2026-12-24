@@ -192,6 +192,17 @@ test('confirmQueued can replace optimistic content with the server canonical row
   assert.equal(list[0].position, 2)
 })
 
+test('confirming an edit that removed the last file clears the row\'s file list', () => {
+  const { result } = renderHook(usePendingQueue)
+  result.current.add(fixtureMsg({ cid: 'edited', attachments: [{ name: 'photo.png' }] }))
+  result.current.confirmQueued('edited', { ts: 5 })
+  assert.equal(result.current.pendingMessagesRef.current[0].attachments.length, 1, 'a bare acknowledgement keeps the files')
+  result.current.confirmQueued('edited', { serverMsg: { role: 'user', cid: 'edited', ts: 5, content: 'text only' } })
+  const [row] = result.current.pendingMessagesRef.current
+  assert.equal(row.attachments, undefined)
+  assert.equal(row.content, 'text only')
+})
+
 test('promoteByCid returns the matching entry and removes it', () => {
   const { result } = renderHook(usePendingQueue)
   result.current.add(fixtureMsg({ cid: 'a', ts: 1 }))
@@ -682,6 +693,32 @@ test('activation consumes grouped transcript identities but leaves provider-unac
   assert.deepEqual(hook.result.current.pendingMessages, [])
   assert.deepEqual(hook.result.current.steerReservedMessages, [])
   hook.unmount()
+})
+
+test('a live-turn refresh retires a steer its transcript committed, leaving other rows queued', () => {
+  // A reconnect can replay the steer cut instead of delivering it live; the
+  // forced refresh that follows keeps the local turn and skips the queue list.
+  // Its transcript alone must end the reservation, or the reserved row and the
+  // transcript row both render under the same cid.
+  const { result } = renderHook(usePendingQueue, [
+    fixtureMsg({ cid: 'steered', ts: 10 }),
+    fixtureMsg({ cid: 'later', ts: 20 }),
+  ])
+  result.current.reserveForSteer(['steered'])
+  assert.deepEqual(result.current.steerReservedMessages.map(m => m.cid), ['steered'])
+
+  result.current.completeFromTranscript([
+    { role: 'assistant', id: 'run:assistant:1', content: 'before' },
+    { role: 'user', cid: 'steered', ts: 10, steered: true },
+    { role: 'user', cid: 'local-only', ts: 30, optimistic: true },
+  ])
+
+  assert.deepEqual(result.current.steerReservedMessages, [])
+  assert.deepEqual(result.current.pendingMessages.map(m => m.cid), ['later'])
+  assert.deepEqual(result.current.visiblePendingMessages.map(m => m.cid), ['later'])
+  // Completion is terminal: a stale list still naming the row cannot restore it.
+  result.current.hydrate([fixtureMsg({ cid: 'steered', ts: 10 })], { revision: 0 })
+  assert.deepEqual(result.current.pendingMessages.map(m => m.cid), ['later'])
 })
 
 test('cancelled local intent disappears and cannot return on hydrate or remount', async () => {

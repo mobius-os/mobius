@@ -85,19 +85,53 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
   expect(detailReads).toBe(readsBeforeAppend)
   await page.evaluate(() => window.__emitActivityFixture({ type: 'text', content: 'Verified, with every step preserved.', text_item_id: 'result' }))
   await expect(surface.getByText('Verified, with every step preserved.', { exact: true })).toBeVisible()
-  await expect(headers).not.toHaveAttribute('aria-label', /in progress/)
+  // The reply's first text folds its finished steps into one line, counting
+  // each step once on both sides of the hidden cut. The stretch the reader
+  // opened stays the same open row, in place below that line, here and once
+  // the run has ended.
+  const line = surface.locator('.chat__reply-fold > .chat__activity > .chat__activity-header')
+  const opened = surface.locator('.chat__reply-fold-part > .chat__tools > .chat__activity > .chat__activity-header')
+  const checkOpened = async label => {
+    await expect(line).toHaveCount(1)
+    await expect(line).toHaveAttribute('aria-label', label)
+    await expect(line).toHaveAttribute('aria-expanded', 'false')
+    await expect(opened).toHaveCount(1)
+    await expect(opened).toHaveAttribute('aria-expanded', 'true')
+    await expect(opened).not.toHaveAttribute('aria-label', /in progress/)
+    expect(await opened.evaluate(element => element === window.__activityHeader)).toBe(true)
+    await expect(surface.locator('.chat__tool', { hasText: 'echo verify' })).toHaveCount(1)
+  }
+  await checkOpened(/^Working · 4 steps$/)
   expect(detailReads).toBe(readsBeforeAppend)
   messages.at(-1).blocks.push({ type: 'text', content: 'Verified, with every step preserved.' })
   runtime = { ...runtime, running: false, run_status: 'completed', runtime_revision: runtime.runtime_revision + 1 }
   await page.evaluate(() => window.__emitActivityFixture({ type: 'done' }))
-  await expect(headers).toHaveCount(1)
-  await expect(headers).toHaveAttribute('aria-expanded', 'true')
+  await checkOpened(/^Worked.* · 4 steps$/)
+  // Closed, the stretch goes behind the line with the rest once the reply is
+  // drawn again.
+  await opened.click()
+  await expect(opened).toHaveAttribute('aria-expanded', 'false')
+  const openLine = async () => {
+    if (await line.getAttribute('aria-expanded') !== 'true') await line.click()
+    await expect(line).toHaveAttribute('aria-expanded', 'true')
+    // A saved compact stretch keeps its own lazy disclosure inside the line,
+    // and the steps after the cut still join that one stretch.
+    const stretch = surface.locator('.chat__reply-fold-body .chat__activity-header[aria-expanded]')
+    await expect(stretch).toHaveCount(compact ? 1 : 0)
+    if (compact && await stretch.getAttribute('aria-expanded') !== 'true') await stretch.click()
+    if (compact) await expect(stretch).toHaveAttribute('aria-expanded', 'true')
+    // Opened, the steps after the cut show once each, in their order.
+    const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
+    await expect(step('continue')).toHaveCount(1)
+    await expect(step('verify')).toHaveCount(1)
+    const [continued, verified] = await Promise.all([step('continue').boundingBox(), step('verify').boundingBox()])
+    expect(verified.y).toBeGreaterThan(continued.y)
+  }
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await expect(headers).toHaveCount(1)
-  await expect(headers).not.toHaveAttribute('aria-label', /loading details/)
-  if (await headers.getAttribute('aria-expanded') !== 'true') await headers.click()
-  await expect(headers).toHaveAttribute('aria-expanded', 'true')
-  await expect(surface.getByText(/echo verify/, { exact: false }).first()).toBeVisible()
+  await expect(line).toHaveCount(1)
+  await expect(opened).toHaveCount(0)
+  await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
+  await openLine()
   return { headers, surface, detailReads }
 }
 
@@ -131,17 +165,28 @@ export async function checkActivityBoundaries(page, chat, base, { outcome = fals
   await page.route(`**/api/chats/${chat.id}/messages`, route => route.abort())
   await page.goto(`${base}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
   const surface = page.locator('[data-chat-surface="painted"]')
+  // The finished reply's six steps fold into one line at its first step
+  // (#2829); the wait card stays on screen.
   const headers = surface.locator('.chat__activity-header[aria-expanded]')
-  await expect(headers).toHaveCount(outcome ? 2 : 1)
+  await expect(headers).toHaveCount(1)
   const waitCard = surface.locator('.chat__wait-history')
   await expect(waitCard).toHaveCount(1)
-  const firstBox = await headers.first().boundingBox()
-  const waitBox = await waitCard.boundingBox()
   if (outcome) {
-    const lastBox = await headers.last().boundingBox()
-    expect(waitBox.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height)
-    expect(lastBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
+    // Opened, each step shows where it happened: the outcome trails the third
+    // and fourth steps, whose row it ends, and the fifth and sixth follow it.
+    await headers.click()
+    await expect(headers).toHaveAttribute('aria-expanded', 'true')
+    const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
+    await expect(step('sixth')).toBeVisible()
+    const [lineBox, fourthBox, waitBox, fifthBox] = await Promise.all([
+      headers.boundingBox(), step('fourth').boundingBox(), waitCard.boundingBox(), step('fifth').boundingBox(),
+    ])
+    expect(fourthBox.y).toBeGreaterThanOrEqual(lineBox.y + lineBox.height)
+    expect(waitBox.y).toBeGreaterThanOrEqual(fourthBox.y + fourthBox.height)
+    expect(fifthBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
   } else {
+    const firstBox = await headers.first().boundingBox()
+    const waitBox = await waitCard.boundingBox()
     expect(firstBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
   }
   // Empty source anchors must not accumulate visual gaps or obscure the rows.

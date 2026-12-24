@@ -8,8 +8,10 @@ Möbius's own Git in the project never starts a program the repository's
 settings name (project_git)."""
 
 import os
+import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +38,11 @@ def _project(client, auth_headers, name="Shared project"):
 
 def _share(client, auth_headers, project_id):
   """Invite someone and have them join; returns their member id."""
+  return _join(client, auth_headers, project_id)["member_id"]
+
+
+def _join(client, auth_headers, project_id):
+  """Invite someone and have them join; returns their session."""
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth_headers,
     json={"invitee_name": "Sam"},
@@ -46,7 +53,7 @@ def _share(client, auth_headers, project_id):
     "/api/projects/invites/redeem", json={"invite": secret, "display_name": "Sam"},
   )
   assert joined.status_code == 200, joined.text
-  return joined.json()["member_id"]
+  return joined.json()
 
 
 def _unshare(client, auth_headers, project_id, member_id):
@@ -322,6 +329,11 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation", True),
     (_pkey("edit"), "POST", "/api/chats/c/deletion-confirmation/q1/settle", True),
     (_pkey("edit"), "POST", "/api/chats/other/deletion-confirmation", False),
+    # It says which file it is working on, in its own project only.
+    (_pkey("edit"), "PUT", "/api/projects/p1/work-claim", True),
+    (_pkey("edit"), "DELETE", "/api/projects/p1/work-claim", True),
+    (_pkey("edit"), "PUT", "/api/projects/p2/work-claim", False),
+    (_pkey("read"), "PUT", "/api/projects/p1/work-claim", False),
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
@@ -886,6 +898,85 @@ def test_a_shared_project_on_an_apps_source_reads_it_only(client, auth, db):
 
 
 
+def _guest_room_key(client, auth, db, project):
+  """A new member, Sam: the key of their own chat's running agent, the chat,
+  and the session they opened the project with."""
+  from app import project_guest_chats
+  joined = _join(client, auth, project)
+  member = db.get(models.ProjectMember, joined["member_id"])
+  chat = project_guest_chats.create(db, db.get(models.Project, project), member)
+  chat.title = "Sam's private idea"
+  run = models.ChatRun(
+    id=str(uuid.uuid4()), root_run_id="r", chat_id=chat.id, status="running", provider="claude",
+  )
+  run.root_run_id = run.id
+  db.add(run)
+  db.commit()
+  owner = db.query(models.Owner).first()
+  key = tokens.create_agent_token(
+    chat.id, owner.username, owner.token_epoch, run_id=run.id,
+    grant=AgentKey.claims_for(SHARED_ROLE, "claude", project=project),
+  )
+  return {"Authorization": f"Bearer {key}"}, chat, {"Authorization": f"Bearer {joined['access_token']}"}
+
+
+def test_shared_project_agents_claim_work_only_as_themselves(client, auth, db):
+  project = _project(client, auth)["id"]
+  guest, guest_chat, _ = _guest_room_key(client, auth, db, project)
+  key, chat, _ = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  owners = {"Authorization": f"Bearer {key}"}
+  path = f"/api/projects/{project}/work-claim"
+
+  for headers, own, other in ((owners, chat, guest_chat), (guest, guest_chat, chat)):
+    claimed = client.put(path, headers=headers, json={
+      "chat_id": own.id, "path": "index.html", "summary": "Header colours",
+    })
+    assert claimed.status_code == 200, claimed.text
+    assert claimed.json()["actor_key"] == f"agent:{own.id}"
+    # Neither as another agent nor, by naming no chat, as the owner.
+    for impersonated in ({"chat_id": other.id}, {}):
+      assert client.put(
+        path, headers=headers, json={**impersonated, "summary": "x"},
+      ).status_code == 403
+      assert client.delete(path, headers=headers, params=impersonated).status_code == 403
+  assert db.query(models.ProjectWorkClaim).count() == 2
+
+  assert client.delete(path, headers=guest, params={"chat_id": guest_chat.id}).status_code == 204
+  left = db.query(models.ProjectWorkClaim).all()
+  assert [claim.chat_id for claim in left] == [chat.id]
+
+
+def test_a_work_claim_never_reveals_an_unshared_chats_name(client, auth, db):
+  from app.agent_coordination import build_coordination_context
+  project = _project(client, auth)["id"]
+  guest, guest_chat, sam = _guest_room_key(client, auth, db, project)
+  key, chat, run = _room_key(db, project, "edit", "ask", PACKAGES, "web")
+  chat.title = "Owner's private plan"
+  db.commit()
+  for headers, own in (({"Authorization": f"Bearer {key}"}, chat), (guest, guest_chat)):
+    assert client.put(f"/api/projects/{project}/work-claim", headers=headers, json={
+      "chat_id": own.id, "path": "index.html", "summary": "Header colours",
+    }).status_code == 200
+
+  owner_reads = build_coordination_context(db, chat.id, run.id)
+  guest_run = db.query(models.ChatRun).filter_by(chat_id=guest_chat.id).one()
+  guest_reads = build_coordination_context(db, guest_chat.id, guest_run.id)
+  assert "Header colours" in owner_reads and "Header colours" in guest_reads
+  assert "private idea" not in owner_reads and "an agent of member Sam" in owner_reads
+  assert "private plan" not in guest_reads and "an agent of the owner" in guest_reads
+
+  def names(reader):
+    listed = client.get(f"/api/projects/{project}/work-claims", headers=reader).json()["claims"]
+    return {row["chat_id"]: row["display_name"] for row in listed}
+
+  assert names(auth) == {chat.id: "Owner's private plan", guest_chat.id: "an agent of member Sam"}
+  assert names(sam) == {chat.id: "an agent of the owner", guest_chat.id: "Sam's private idea"}
+  # Shared, it is named like any other chat.
+  db.get(models.ProjectGuestChat, guest_chat.id).shared_at = guest_run.started_at
+  db.commit()
+  assert "private idea" in build_coordination_context(db, chat.id, run.id)
+
+
 def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client, auth, db):
   """A shared project's agent knows the project's other agents, never the
   owner's unrelated chats, and its direct notes stay inside the project."""
@@ -924,3 +1015,148 @@ def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client
     "recipients": [teammate.id], "kind": "note", "body": "hello",
   })
   assert sent.status_code == 200, sent.text
+
+
+def _save(client, headers, pid, path, content, expected=None):
+  saved = client.put(f"/api/projects/{pid}/file?path={path}", headers=headers, json={"content": content, "expected_revision": expected})
+  assert saved.status_code == 200, saved.text
+  return saved.json()["revision"]
+
+
+@pytest.mark.parametrize("room, followed", [("project edit", True), ("project read", False), ("app edit", False)])
+def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeypatch, room, followed):
+  from app import codex_sdk_runner
+  from tests.test_codex_goal_brief_hook import _run_turn
+  monkeypatch.setattr(codex_sdk_runner.shutil, "which", lambda _name: "/usr/bin/codex")
+  kind, role = room.split()
+  build = ProjectRoom.for_project if kind == "project" else Room.for_run
+  trusted = []
+
+  async def discovery(codex, sdk, cwd, config, hook_overrides, *, optional=()):
+    trusted.extend([*hook_overrides, *optional])
+    return config
+
+  result, captured = _run_turn(
+    monkeypatch, delegated=False, refresh=None, discovery=discovery,
+    app_room=build(
+      AgentRole(role, (), ""), chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+      storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+    ),
+  )
+  assert result["error"] is None
+  hook = [codex_sdk_runner._codex_owner_card_hook_override()] if followed else []
+  assert trusted == hook
+  launched = captured["config"].kwargs["launch_args_override"]
+  assert [arg for arg in launched if arg.startswith("hooks.")] == hook
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+@pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
+@pytest.mark.parametrize("step", ["answers", "refused", "slow"])
+def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth, db, tmp_path, monkeypatch, step):
+  """The installed Codex in a real room, against this server: what someone
+  else saves while one of its commands runs is there to read and edit with
+  the next. When the step between them is refused, or is still running when
+  its time ends, the agent is told, what its next command saves stands, and
+  a later step brings the rest."""
+  import asyncio
+  import json
+  import uvicorn
+  from app import agent_workspaces, codex_sdk_runner, project_versions
+  from app.main import app
+  from tests.test_codex_goal_brief_hook import _stream
+  from tests.test_codex_sdk_runner import _FakeBroadcast
+
+  for name in ("CHAT_ID", "AGENT_TOKEN", "BASH_ENV", "ENV"):
+    monkeypatch.delenv(name, raising=False)
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, "notes.md", "old\n1\n2\n")
+  key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
+  between = {"answers": [], "refused": ["cat notes.md"], "slow": ["cat notes.md && echo mine >> notes.md"]}[step]
+  commands = ["cat notes.md", *between, "cat notes.md plan.md && echo more >> plan.md"]
+  asked, steps, copies, keep = [], [], [], project_versions.keep
+
+  def paused(project_id, content):
+    # The step has found the agent's file untouched, and goes on to replace
+    # it only once the agent's next command has saved it.
+    if step == "slow" and copies and content == b"new\n1\n2\n":
+      notes, give_up = copies.pop() / "notes.md", time.monotonic() + 40
+      while "mine" not in notes.read_text() and time.monotonic() < give_up:
+        time.sleep(0.05)
+    return keep(project_id, content)
+
+  monkeypatch.setattr(project_versions, "keep", paused)
+
+  async def model(scope, receive, send):
+    body = b""
+    while True:
+      part = await receive()
+      body += part.get("body", b"")
+      if not part.get("more_body"):
+        break
+    asked.append(json.loads(body))
+    n = len(asked)
+    if n == 1:
+      # Someone saves while the agent's first command is on its way.
+      seen = (await asyncio.to_thread(client.get, f"/api/projects/{pid}/file?path=notes.md", headers=auth)).json()
+      await asyncio.to_thread(_save, client, auth, pid, "notes.md", "new\n1\n2\n", seen["revision"])
+      copies.append(agent_workspaces.active(chat.id).folder)
+      await asyncio.to_thread(_save, client, auth, pid, "plan.md", "the plan\n")
+    output = [{
+      "id": f"tool-{n}", "type": "function_call", "status": "completed", "call_id": f"call-{n}",
+      "name": "exec_command", "arguments": json.dumps({"cmd": commands[n - 1]}),
+    }] if n <= len(commands) else [{
+      "id": "reply", "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+      "content": [{"type": "output_text", "text": "Done.", "annotations": [], "logprobs": []}],
+    }]
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+    await send({"type": "http.response.body", "body": _stream(output, f"response-{n}", 10)})
+
+  async def served(scope, receive, send):
+    if scope["type"] == "http" and scope["path"].endswith("/notes"):
+      steps.append(scope["path"])
+      if step == "refused" and len(steps) == 1:
+        await send({"type": "http.response.start", "status": 503, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+        return
+    at_model = scope["type"] == "http" and scope["path"] == f"{agent_roles.GATEWAY_PATH}/v1/responses"
+    await (model if at_model else app)(scope, receive, send)
+
+  async def scenario():
+    server = uvicorn.Server(uvicorn.Config(served, host="0.0.0.0", port=0, lifespan="off", log_level="error"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+      await asyncio.sleep(0.02)
+    monkeypatch.setenv("PORT", str(server.servers[0].sockets[0].getsockname()[1]))
+    try:
+      async with agent_workspaces.session(chat.id) as workspace:
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        room = ProjectRoom.for_project(
+          SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+          storage_dir=workspace.folder, outbox=outbox,
+        )
+        return await codex_sdk_runner.run_codex_sdk_turn(
+          user_message="Add to the plan.", session_id=None, system_prompt="Work.",
+          base_env={"PATH": os.environ["PATH"], "CHAT_ID": chat.id, **room.env(key)},
+          cwd=str(room.cwd), chat_id=chat.id, bc=_FakeBroadcast(), pending_questions={}, db=None,
+          provider_config_overrides=[], app_room=room,
+        )
+    finally:
+      server.should_exit = True
+      await serving
+
+  result = asyncio.run(asyncio.wait_for(scenario(), timeout=90))
+  assert result["error"] is None
+  outputs = {
+    item["call_id"]: item["output"].split("Output:\n", 1)[1].splitlines()
+    for item in asked[-1]["input"] if item.get("type") == "function_call_output"
+  }
+  told = ["has not confirmed the step after this command" in json.dumps(request["input"]) for request in asked]
+  assert told[1] is bool(between)
+  if between:
+    assert outputs["call-2"] == ["old", "1", "2"]
+  mine = ["mine"] if step == "slow" else []
+  assert outputs[f"call-{len(commands)}"] == ["new", "1", "2", *mine, "the plan"]
+  assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"

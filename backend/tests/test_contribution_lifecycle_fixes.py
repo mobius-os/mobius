@@ -137,11 +137,11 @@ def test_resume_never_touches_the_flags_waiting_behind_the_one_on_show(desk, db)
   assert saved["waiting_attention"] == waiting
 
 
-def _complete(desk, db, outcome="handled", **fields) -> dict:
+def _complete(desk, db, outcome="handled", claimed="review:1", **fields) -> dict:
   record = {**_sent_record(), **fields}
   _write(desk.app_id, record)
   _grant(db, desk.app_id, record)
-  run_id = _claim(db, desk.app_id)
+  run_id = _claim(db, desk.app_id, attention_key=claimed)
   response = desk.client.post(
     f"/api/github/contributions/{desk.app_id}/rec1/complete",
     json={"run_id": run_id, "outcome": outcome, "summary": "Answered."}, headers=desk.owner,
@@ -159,6 +159,15 @@ def test_a_finished_round_clears_the_github_attention_it_answered_and_nothing_el
   )
   assert saved["attention"] is None and saved["needs_attention"] is False
   assert saved["waiting_attention"] == waiting and saved["outside_activity"] == parked
+
+
+def test_a_finished_round_leaves_a_reason_it_did_not_claim(desk, db):
+  """A comment that took the slot while a checks round ran is still owed its own round."""
+  comment = {"type": "github_activity", "key": "github_activity:2026-07-02T00:00:00Z"}
+  saved = _complete(
+    desk, db, claimed="checks_failed:FAILURE:aaa", needs_attention=True, attention=comment,
+  )
+  assert saved["attention"] == comment and saved["needs_attention"] is True
 
 
 def test_a_finished_round_never_clears_an_escalation(desk, db):

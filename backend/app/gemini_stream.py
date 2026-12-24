@@ -3,9 +3,12 @@
 The Codex engine reads OpenAI Responses server-sent events. Each Gemini
 chunk carries parts: visible text, thought summaries (``thought: true``) and
 function calls, some with a ``thoughtSignature``. Text streams as it arrives;
-each function call becomes one complete ``function_call`` item; thought
-summaries and signatures close the turn as one reasoning item whose
-``encrypted_content`` the engine replays to ``gemini_request``.
+each function call becomes one complete ``function_call`` item. A signed call
+is preceded by a reasoning item whose ``encrypted_content`` carries its
+signature (and the thought summary so far), so the engine records the two
+together even when the answer is cut off right after the call; the engine
+replays that item to ``gemini_request``. Remaining thought summaries close the
+turn as one last reasoning item.
 """
 
 from __future__ import annotations
@@ -43,7 +46,6 @@ class ResponsesStream:
     self.message: dict[str, Any] | None = None
     self.message_text = ""
     self.thoughts: list[str] = []
-    self.signatures: dict[str, str] = {}
     self.usage: dict[str, Any] = {}
     self.failure: dict[str, str] | None = None
 
@@ -116,8 +118,9 @@ class ResponsesStream:
   def _function_call(self, part: dict[str, Any]) -> list[bytes]:
     call = part["functionCall"]
     call_id = f"call_{uuid.uuid4().hex}"
+    events: list[bytes] = []
     if isinstance(part.get("thoughtSignature"), str):
-      self.signatures[call_id] = part["thoughtSignature"]
+      events += self._add_done(self._reasoning_item({call_id: part["thoughtSignature"]}))
     namespace, name = self._responses_name(str(call.get("name") or ""))
     item: dict[str, Any] = {
       "type": "function_call", "id": f"fc_{uuid.uuid4().hex}", "call_id": call_id,
@@ -125,7 +128,7 @@ class ResponsesStream:
     }
     if namespace:
       item["namespace"] = namespace
-    return self._add_done(item)
+    return events + self._add_done(item)
 
   def _responses_name(self, gemini_name: str) -> tuple[str | None, str]:
     if gemini_name in self.tool_names:
@@ -133,14 +136,16 @@ class ResponsesStream:
     namespace, _, name = gemini_name.rpartition(NAMESPACE_SEPARATOR)
     return (namespace or None, name) if namespace else (None, gemini_name)
 
-  def _reasoning_item(self) -> dict[str, Any] | None:
-    if not self.thoughts and not self.signatures:
+  def _reasoning_item(self, signatures: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """The thoughts so far, plus any signatures, as one reasoning item."""
+    if not self.thoughts and not signatures:
       return None
     item: dict[str, Any] = {"type": "reasoning", "id": f"rs_{uuid.uuid4().hex}", "summary": []}
     if self.thoughts:
       item["summary"] = [{"type": "summary_text", "text": "".join(self.thoughts)}]
-    if self.signatures:
-      item["encrypted_content"] = json.dumps({SIGNATURE_MARKER: self.signatures})
+      self.thoughts = []
+    if signatures:
+      item["encrypted_content"] = json.dumps({SIGNATURE_MARKER: signatures})
     return item
 
   def _note_finish(self, reason: Any) -> None:

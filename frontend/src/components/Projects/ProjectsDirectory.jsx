@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
@@ -9,6 +9,7 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import { listedProjectChats } from '../../lib/projectChats.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 
@@ -57,10 +58,14 @@ function directorySections(projects, sort) {
 // sort and creation controls. `liveStates` maps a project id to 'needs' or
 // 'working', built in the shell from the drawer's own chat rows so the live
 // line reads one fresh source rather than the projects list's chats, which is
-// not refetched when a chat is created in another tab.
+// not refetched when a chat is created in another tab. For the same reason
+// each row counts its chats as the project's sidebar lists them, with the
+// drawer's live rows (`liveChatById`) and pins (`pinnedChatIds`) over them.
 export default function ProjectsDirectory({
   projects,
   liveStates = null,
+  liveChatById = null,
+  pinnedChatIds = null,
   templates,
   status,
   onRetry,
@@ -149,6 +154,7 @@ export default function ProjectsDirectory({
                       project={project}
                       sort={sort}
                       live={liveStates?.get(String(project.id)) ?? null}
+                      chatCount={listedProjectChats(project.chats, liveChatById, pinnedChatIds).length}
                       onOpen={onOpen}
                       onRename={onRename}
                       onColor={onColor}
@@ -191,18 +197,22 @@ function ProjectSortMenu({ sort, onChange }) {
   )
 }
 
-// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that way).
-function projectSummary(project, sort) {
-  const chats = Array.isArray(project.chats) ? project.chats.length : 0
+// "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that
+// way). A phone's row keeps only what fits calmly: "26 chats · 3 Nov 2026".
+function projectSummary(project, sort, chats) {
   const when = formatProjectDate(sort === 'created' ? project.created_at : project.updated_at)
-  return [
-    project.template?.name,
+  const rest = [
     chats ? `${chats} chat${chats === 1 ? '' : 's'}` : '',
-    when ? `${sort === 'created' ? 'created' : 'edited'} ${when}` : '',
-  ].filter(Boolean).join(' · ')
+    when ? <Fragment key="when"><span className="projects-collection__more">{sort === 'created' ? 'created ' : 'edited '}</span>{when}</Fragment> : '',
+  ].filter(Boolean)
+  const type = project.template?.name
+  return <>
+    {type && <span className="projects-collection__more">{type}{rest.length > 0 && ' · '}</span>}
+    {rest[0]}{rest.length > 1 && <> · {rest[1]}</>}
+  </>
 }
 
-function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onColor, onPin, onDelete }) {
+function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen, onRename, onColor, onPin, onDelete }) {
   const [renaming, setRenaming] = useState(false)
   const [value, setValue] = useState(project.name)
   const [busy, setBusy] = useState(false)
@@ -269,7 +279,7 @@ function ProjectDirectoryRow({ project, sort, live = null, onOpen, onRename, onC
             ) : live === 'needs' ? (
               <small className="projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
             ) : (
-              <small>{projectSummary(project, sort)}</small>
+              <small>{projectSummary(project, sort, chatCount)}</small>
             )}
           </span>
         </button>

@@ -270,11 +270,24 @@ with 409 `pairing_changed`, so nothing is bought on another service's terms.
 Pass that same `pairing` on each `GET /transactions` page to pin the history.
 To move earnings, confirm the summary's terms and use
 `POST /v2/payouts/convert` with `pairing` and `amount_micro` (the exact
-`earnings.keepable_micro`), or `POST /v2/payouts/withdraw` with `pairing`,
-`amount_micro` (the exact `earnings.withdrawable_micro`) and the opaque
-`earnings.destination_ref` as `destination_ref`. The masked `destination` is
-only for display. The original `/convert` and `/withdraw` now require the same
-terms; never retry against them if the versioned operation is unavailable.
+`earnings.keepable_micro`); the original `/convert` requires the same terms.
+A withdrawal takes two steps, because Stripe's fee comes out of it:
+`POST /payouts/quote` with `pairing`, `amount_minor` (at least
+`earnings.minimum_withdrawal_minor`, at most what is withdrawable) and the
+opaque `earnings.destination_ref` as `destination_ref` reserves the earnings
+and answers the quote, which `earnings.quote` also shows. Show the owner its
+`send_minor`, `fee_minor` and `receive`, then send exactly that quote with
+`POST /payouts/{payout_id}/confirm`, `pairing` and its `quote_version`, or
+return the earnings with `POST /payouts/{payout_id}/cancel` and `pairing`.
+If Stripe couldn't be read, the withdrawal is reserved without a quote (a
+`quoted` entry in `earnings.withdrawals`, `earnings.quote` null): ask again
+with `POST /payouts/{payout_id}/quote` and `pairing`, which answers that
+withdrawal and its `quote` and never reserves another.
+A replaced quote is never sent: confirming it answers a new quote (or 409
+`quote_changed`) for the owner to confirm. A quote lasts 30 minutes
+(`expires_at`); confirming it later answers 409 `quote_expired` with the
+earnings already back. The masked
+`destination` is only for display.
 
 ## Manifest contract
 
@@ -611,6 +624,10 @@ Scripts ship through `source_files`, need a shebang, and support `check` (exit
 0 ready, 1 needs apply, 2 conflict) and idempotent `apply`. The background
 runner uses accepted source as cwd, runs as `mobius` after readiness/update
 settlement, and combines all APT requirements. It does not gate app launches.
+A Store app's scripts and packages are named on its access request, and a pass
+skips the app until the owner accepts it. The permission is read again before
+each of the app's steps, so taking access back during a pass stops the rest of
+them; a step already running finishes.
 Instance declarations use `/data/customizations/mobius.json`. Owner-authenticated
 `GET /api/setup` shows status/running steps; `POST /api/setup/rerun` cancels
 the running step and starts a fresh pass. Instance scripts need no `source_files`. See the
@@ -895,6 +912,11 @@ stages the app. Source: `backend/app/app_consent.py`.
   nonce, storage generation, publications). The first acceptance starts the
   `initialize_on_install` run that install could not; that job should be
   idempotent, because a revoke followed by a new acceptance starts it again.
+  Setup passes skip a dormant app too, so its scripts, system packages and
+  Python environment are restored by the pass that every acceptance queues. The
+  first run of an app that declares `setup` starts at the end of that pass,
+  whether or not its setup succeeded; the acceptance records that it is still
+  due (`first_run_due`), so a restart in between does not lose it.
   Install stages the rest the same way: a dormant app's shared skills are set
   aside (inside `_sync_app_skills` and `restore_app_skills`, so install, update, apply and
   recover all follow it; the tombstone is the one uninstall uses) and come
@@ -911,10 +933,10 @@ stages the app. Source: `backend/app/app_consent.py`.
   the install dialog and the first-open request never keep separate wording.
   `HANDLED_DATA_KEYS` plus a test fail the build when a new contract permission
   has no row.
-- **Not yet covered** (next steps): install-time effects (setup, schedules,
-  skills, the first-run job) still start at install; a Store update's new
-  grants still apply before the owner answers; local and agent-built apps are
-  not gated; there is no Settings screen for revoking.
+- **Not yet covered** (next steps): install-time effects (schedules, skills,
+  the first-run job) still start at install; a Store update's new grants still
+  apply before the owner answers; local and agent-built apps are not gated;
+  there is no Settings screen for revoking.
 
 ## App agent access
 
@@ -1143,6 +1165,17 @@ SHA-256 for every bounded chunk. The shell:
 - streams cached chunks back through transferable capability events; and
 - purges the app partition on explicit app-data removal and every Möbius cache
   partition on logout.
+
+The Möbius server makes those downloads, so the sites they may come from are
+the grant, as with `network.direct`. The declaration lists `origins`, exact
+HTTPS origins such as `https://models.example.com`; adding one asks the owner
+again. A declaration that omits `origins` uses the app's reviewed
+`network.direct` origins, and with neither the app can download nothing. The
+relay refuses any asset URL, and any redirect hop, that is not on a reviewed
+origin, so list the host a redirect lands on too (a GitHub release download
+ends on `https://release-assets.githubusercontent.com`).
+When it refuses one, the install fails with the capability error
+`origin_not_reviewed`; the owner can review the app's download sites to allow it.
 
 No asset is retained on the server. Browser persistence is best-effort: an app
 must state that installation is per device and browser profile, report whether

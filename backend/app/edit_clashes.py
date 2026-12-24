@@ -5,7 +5,9 @@ anyone up: the newer edit is already the project's file when its clash is
 recorded (``record_clash``, or ``project_writes`` for a write that lands as
 one). Every version a clash names is kept in the file's versions
 (``project_versions``), so either edit can be brought back; nothing is
-committed for anyone.
+committed for anyone. The one exception is co-edited typing the write path
+refused because the file grew too large to keep a version of
+(``record_unwritten``): the file as it stands is named, not kept.
 
 A clash is ``replaced`` when it is recorded: the newer edit stands and one
 small note goes only to the person whose edit was replaced. "Bring mine
@@ -21,6 +23,8 @@ the note routes (``routes.project_clashes``).
 
 from __future__ import annotations
 
+import difflib
+import functools
 import hashlib
 import logging
 import uuid
@@ -31,7 +35,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app import file_checks, fs_locks, models, project_versions, settled, workspace_files
+from app import file_checks, fs_locks, line_merge, models, project_knowledge, project_versions, settled, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
@@ -119,6 +123,41 @@ def record_clash(
     return row.id
 
 
+def record_unwritten(
+  *, project_id: str, root: Path, path: str, base_revision: str | None, content: bytes,
+  authors: list[tuple[str, str]],
+) -> None:
+  """Record co-edited typing the write path refused (``text_sessions``): the
+  file grew too large to keep a version of since, by a direct write, so a
+  member's typing may not replace it. The file stands as the newer edit, the
+  owner's (only a direct write makes such a file), and is named but not
+  kept. The typing (``content``) is kept, and each person who typed it
+  (``authors``: change-log actor, name) gets the note, from which it can be
+  brought back once the file allows."""
+  project_versions.keep(project_id, content)
+  target = project_file(root, path)
+  kept_revision = workspace_files.file_revision(target) if target is not None else None
+  at = now_naive_utc()
+  txn_id = str(uuid.uuid4())
+  with SessionLocal() as db:
+    newer = Edit("owner", _owner_name(db), at, b"")
+    people: dict[str, str] = {}
+    for key, name in authors:
+      people.setdefault(person_actor(key), name)
+    rows = []
+    for actor, name in people.items():
+      row = clash_row(
+        project_id=project_id, path=path, base_revision=base_revision,
+        older=Edit(actor, name, at, content), newer=newer, txn_id=txn_id,
+      )
+      row.kept_revision = kept_revision
+      db.add(row)
+      rows.append(row)
+    db.commit()
+    for row in rows:
+      tell_replaced_person(db, row)
+
+
 def clash_row(
   *, project_id: str, path: str, base_revision: str | None, older: Edit, newer: Edit,
   txn_id: str | None = None,
@@ -185,8 +224,12 @@ def read_file(target: Path) -> bytes | None:
 
 # -- the replaced person's note -----------------------------------------------------
 
+# The project's own pages in Settings are named as they are there.
+_PAGE_NAMES = {project_knowledge.INSTRUCTIONS: "Instructions", project_knowledge.MEMORY: "Memory"}
+
+
 def note_title(row: models.ProjectEditClash) -> str:
-  return f"Your edit in {row.path} was replaced"
+  return f"Your edit in {_PAGE_NAMES.get(row.path, row.path)} was replaced"
 
 
 def note_line(row: models.ProjectEditClash) -> str:
@@ -244,10 +287,56 @@ def _iso(value: datetime | None) -> str | None:
   return value.replace(tzinfo=UTC).isoformat() if value is not None else None
 
 
+# How much a note quotes, and how many lines are worth comparing for that.
+_QUOTE_PLACES = 20
+_QUOTE_CHARS = 1000
+_QUOTE_MAX_LINES = 2000
+
+
+def _brought_back(path: str, base: bytes | None, kept: bytes | None, mine: bytes) -> bytes:
+  """The newer edit with the lines it replaced put back; the whole replaced
+  version when the two cannot be compared, or would together break a file or
+  be too large."""
+  if base is None or kept is None:
+    return mine
+  merged = line_merge.bring_back(base, kept, mine)
+  if merged is None or len(merged) > project_versions.MAX_VERSION_BYTES:
+    return mine
+  if not file_checks.reads(path, merged) and file_checks.reads(path, mine):
+    return mine
+  return merged
+
+
+@functools.lru_cache(maxsize=128)  # versions never change, and open notes are read every few seconds
+def _replaced_text(project_id: str, path: str, base: str | None, replaced: str, kept: str) -> dict[str, Any] | None:
+  """What "Bring mine back" would change in the newer edit: the ``places``,
+  each with the person's lines (``mine``) and what stands there instead
+  (``theirs``), and whether some of it is ``cut``. None when a version is not
+  kept or not text, or is too long to compare."""
+  before, now, mine = (project_versions.read(project_id, revision) if revision else None for revision in (base, kept, replaced))
+  if now is None or mine is None or not (line_merge.is_text(now) and line_merge.is_text(mine)):
+    return None
+  if max(version.count(b"\n") for version in (before or b"", now, mine)) > _QUOTE_MAX_LINES:
+    return None
+  back, stands = (version.decode("utf-8").splitlines() for version in (_brought_back(path, before, now, mine), now))
+  places = [
+    {"mine": "\n".join(back[i1:i2]).strip("\n"), "theirs": "\n".join(stands[j1:j2]).strip("\n")}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, back, stands).get_opcodes() if tag != "equal"
+  ]
+  places = [place for place in places if place["mine"].strip() or place["theirs"].strip()]  # not mere blank lines
+  if not places:
+    return None
+  shown = [{side: text[:_QUOTE_CHARS] for side, text in place.items()} for place in places[:_QUOTE_PLACES]]
+  return {"places": shown, "cut": shown != places}
+
+
 def note_view(row: models.ProjectEditClash) -> dict[str, Any]:
   return {
     "id": row.id,
     "path": row.path,
+    "text": _replaced_text(
+      str(row.project_id), row.path, row.base_revision, row.replaced_revision, row.kept_revision,
+    ),
     "kept_by": row.kept_by,
     "kept_at": _iso(row.kept_at),
     "replaced_at": _iso(row.replaced_at),
@@ -274,12 +363,20 @@ def _own_note(db: Session, project_id: str, clash_id: str, actor: str) -> models
   return row
 
 
+def _replaces_lines(before: bytes, after: bytes) -> bool:
+  if not (line_merge.is_text(before) and line_merge.is_text(after)):
+    return True
+  matcher = difflib.SequenceMatcher(None, before.splitlines(), after.splitlines())
+  return any(tag in ("replace", "delete") for tag, *_span in matcher.get_opcodes())
+
+
 async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by: str) -> list[int]:
-  """Put the replaced edit back as a new edit by its author; returns the
-  change rows it recorded (none when the file already holds it).
+  """Put the replaced lines back as a new edit by their author; returns the
+  change rows it recorded (none when the file already holds them). What the
+  newer edit changed elsewhere stays.
 
   Where the file still holds the newer edit (or changed since only on other
-  lines), it is written straight away and the person whose edit that
+  lines), it is written straight away and the person whose lines that
   replaces gets the same small note. Where someone changed the same lines
   again since, it lands as the newer edit of a clash of its own."""
   with SessionLocal() as db:
@@ -287,8 +384,10 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     path, base_revision = row.path, row.base_revision
     mine = project_versions.read(project_id, row.replaced_revision)
     kept = project_versions.read(project_id, row.kept_revision)
+    base = project_versions.read(project_id, base_revision) if base_revision else None
   if mine is None:
     raise NoteGone("That edit is no longer kept.")
+  mine = await settled.run_settled(_brought_back, path, base, kept, mine)
   target = project_file(root, path)
   if target is None:
     raise NoteGone("That file can no longer be changed here.")
@@ -301,7 +400,10 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     else:
       merged = await settled.run_settled(file_checks.combine, path, kept, current, mine) \
         if kept is not None else None
-      written, lands_as_clash = (merged, False) if merged is not None else (mine, True)
+      written, lands_as_clash = (merged, False) if merged is not None else (
+        await settled.run_settled(_brought_back, path, kept, current, mine), True)
+      if written == current:
+        written = None
     replaced_actor, replaced_by, replaced_at = await settled.run_settled(_last_edit, project_id, path, target)
     if written is None:
       await settled.run_settled(_mark_restored, clash_id)
@@ -310,16 +412,20 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     # recoverable operation (see project_writes).
     from app import project_writes
     older = (replaced_actor, replaced_by, replaced_at)
-    if lands_as_clash:
-      # A clash of its own: the version it replaces, then this one.
-      spec = project_writes.ClashSpec(older=older, base_revision=_revision(kept))
+    if current is not None and not _replaces_lines(current, written):
+      spec = None  # it only adds lines: nobody's edit is replaced
+    elif lands_as_clash:
+      # A clash of its own: the version it replaces, then this one. Both
+      # count from where the first two edits began, so every line this one
+      # replaces is among those the other person can bring back.
+      spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     elif current is not None and _is_person(replaced_actor) and replaced_actor != actor:
       spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     else:
       spec = None
     write = project_writes.Write(
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
-      display_name=by, clash=spec, restores_clash_id=clash_id,
+      display_name=by, replaces=_revision(current), clash=spec, restores_clash_id=clash_id,
     )
     landed = await settled.run_settled(_land_counted, write)
   return [change_id for change_id in (landed.move_change_id, landed.change_id) if change_id is not None]

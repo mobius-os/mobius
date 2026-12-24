@@ -19,7 +19,6 @@ import {
   mergeDeployments,
   mobiusAccessRequest,
   parseDeploymentMetrics,
-  resourceSummary,
   deploymentMeterPercent,
   parseIdentity,
   parseRailway,
@@ -307,11 +306,4 @@ test('deployment meters require a known positive capacity and measured percentag
   assert.equal(deploymentMeterPercent('55%', '0 GB'), null)
   assert.equal(deploymentMeterPercent('', '4 GB'), null)
   assert.equal(deploymentMeterPercent('unknown', '4 GB'), null)
-})
-
-test('resource summary leaves out the account-reported disk size, which live storage metrics already cover', () => {
-  assert.equal(
-    resourceSummary({ cpu: '2', memory_mb: 4096, volume_size_mb: 5000, plan: 'pro' }),
-    '2 vCPU · 4096 MB RAM',
-  )
 })

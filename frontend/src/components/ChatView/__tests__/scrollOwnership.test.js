@@ -3,6 +3,18 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import {
+  cancelOlderPageWork,
+  historyFollowupDirection,
+  historyPageMayStart,
+  olderPageIsCurrent,
+} from '../usePaginationLifecycle.js'
+import { newerHistoryBatches, newerPageOutcome, olderHistoryBatches } from '../olderHistoryBatches.js'
+import {
+  newerHistoryShouldLoad,
+  olderHistoryRetryDelayMs,
+  olderHistoryShouldLoad,
+} from '../scroll/policy.js'
 
 // Sole-writer guard for the dynamic bottom spacer. useScrollMode derives its
 // exact height from the latest user row's visibility and content deficit. A
@@ -278,4 +290,135 @@ test('automatic geometry owners and newer semantic actions share reader authorit
       < composerPath.indexOf("transitionMode({ kind: 'FOLLOW_BOTTOM' }"),
     'composer intent must retire an older gesture before keyboard follow begins',
   )
+})
+
+// ChatView's own history loaders, run against a scripted network and a
+// scroller the test moves: every request is held until the test settles it.
+function historyPagingHarness({ offset, rows, total }) {
+  const grab = name => {
+    const start = chatViewSource.indexOf(`  function ${name}(`)
+    assert.ok(start >= 0, `ChatView defines ${name}`)
+    return chatViewSource.slice(start, chatViewSource.indexOf('\n  }\n', start) + 4)
+  }
+  const message = index => ({ role: index % 2 ? 'assistant' : 'user', id: `m${index}`, content: `row ${index}` })
+  const range = (from, to) => Array.from({ length: to - from }, (_, i) => message(from + i))
+  const view = { offset, messages: range(offset, offset + rows), total }
+  const el = { clientHeight: 800, scrollHeight: 8000, scrollTop: 3600 }
+  const requests = []
+  const frames = []
+  const timers = []
+  const ref = current => ({ current })
+  const scope = {
+    scrollRef: ref(el), loading: false, chatId: 'c', CHAT_FETCH_TIMEOUT_MS: 1,
+    olderHistoryRetryRef: ref({ timer: 0, attempts: 0 }),
+    newerHistoryRetryRef: ref({ timer: 0, attempts: 0 }),
+    loadingOlder: ref(false), loadingNewer: ref(false), loadingLatestRef: ref(false),
+    olderPageRef: ref(null), newerPageRef: ref(null),
+    paginationLifecycleRef: ref(1), newerPaginationLifecycleRef: ref(1),
+    paginationFollowupRafRef: ref(0), newerPageFollowupRafRef: ref(0),
+    chatIdStaleRef: ref(false), activationSettledRef: ref(true),
+    hasUnloadedNewerRef: ref(true),
+    offsetRef: { get current() { return view.offset } },
+    messagesRef: { get current() { return view.messages } },
+    olderPageIsCurrent, historyPageMayStart, historyFollowupDirection,
+    olderHistoryShouldLoad, newerHistoryShouldLoad, olderHistoryRetryDelayMs,
+    olderHistoryBatches, newerHistoryBatches, newerPageOutcome,
+    capturePaginationRequest: () => null, preparePaginationPrepend: () => null,
+    restorePaginationPrepend: () => {}, flushSync: run => run(),
+    chatPath: id => `/api/chats/${id}`, jsonOrThrow: data => data,
+    apiFetch: url => new Promise((resolve, reject) => requests.push({ url, resolve, reject })),
+    commitMessages: (update, nextOffset, extra) => {
+      view.messages = update(view.messages)
+      if (nextOffset !== undefined) view.offset = nextOffset
+      if (extra?.total !== undefined) view.total = extra.total
+      scope.hasUnloadedNewerRef.current = view.offset + view.messages.length < view.total
+    },
+    requestAnimationFrame: run => frames.push(run),
+    cancelAnimationFrame: () => {},
+    setTimeout: (run, delay) => timers.push({ run, delay }),
+    queryClient: { setQueryData: () => {} }, chatMessagesQueryKey: id => ['chat', id],
+    resumeLatestAfterAttach: async () => {}, followLatestIncludingUnloaded: async () => false,
+    console: { error: () => {} },
+  }
+  const source = ['loadOlderMessages', 'loadNewerMessages', 'loadHistoryFollowup'].map(grab).join('\n')
+  const loaders = new Function(...Object.keys(scope),
+    `${source}\nreturn { loadOlderMessages, loadNewerMessages }`)(...Object.values(scope))
+  const settle = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve() }
+  return {
+    view, el, requests, timers, scope, ...loaders,
+    atTop() { el.scrollTop = 0 },
+    atBottom() { el.scrollTop = el.scrollHeight - el.clientHeight },
+    async fail(request) { request.reject(new Error('offline')); await settle() },
+    async answer(request, page) { request.resolve(page); await settle() },
+    flushFrames() { while (frames.length) frames.shift()() },
+    newRequests(since) { return requests.slice(since).map(request => request.url) },
+  }
+}
+
+test('no history page starts after Jump to latest has cancelled the pages in flight', () => {
+  const h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  // Jump to latest owns the window and cancels both lanes, then awaits the
+  // latest page. A wheel near the top lands during that wait.
+  h.scope.loadingLatestRef.current = true
+  cancelOlderPageWork({ pageRef: h.scope.newerPageRef, loadingRef: h.scope.loadingNewer,
+    followupRafRef: h.scope.newerPageFollowupRafRef, retryRef: h.scope.newerHistoryRetryRef })
+  cancelOlderPageWork({ pageRef: h.scope.olderPageRef, loadingRef: h.scope.loadingOlder,
+    followupRafRef: h.scope.paginationFollowupRafRef, retryRef: h.scope.olderHistoryRetryRef })
+  h.loadOlderMessages(100, { readerDriven: true })
+  h.atBottom()
+  h.loadNewerMessages({ readerDriven: true })
+  assert.deepEqual(h.requests, [], 'rows for the abandoned window are never requested')
+  // The latest page is installed; the attached window pages older normally.
+  h.scope.loadingLatestRef.current = false
+  h.view.offset = 480
+  h.view.messages = h.view.messages.slice(0, 20)
+  h.scope.hasUnloadedNewerRef.current = false
+  h.atTop()
+  h.loadOlderMessages(480, { readerDriven: true })
+  assert.deepEqual(h.newRequests(0), ['/api/chats/c?limit=20&before=480&compact=1'])
+})
+
+test('a failed history page services the edge the reader moved to, and keeps its own retry', async () => {
+  // Older page fails after the reader moved to the bottom.
+  let h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages(100, { readerDriven: true })
+  h.atBottom()
+  h.loadNewerMessages({ readerDriven: true })
+  assert.equal(h.requests.length, 1, 'one page at a time')
+  await h.fail(h.requests[0])
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&after=120&compact=1'])
+  assert.equal(h.timers.length, 1, 'the failed direction keeps its quiet retry')
+
+  // Newer page fails after the reader moved to the top.
+  h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atBottom()
+  h.loadNewerMessages({ readerDriven: true })
+  h.atTop()
+  await h.fail(h.requests[0])
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&before=100&compact=1'])
+
+  // A reader who stays at the failed edge waits for the backoff retry.
+  h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages(100, { readerDriven: true })
+  await h.fail(h.requests[0])
+  assert.equal(h.requests.length, 1, 'no immediate second request')
+  h.timers[0].run()
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&before=100&compact=1'])
+})
+
+test('a finished history page still continues its own edge, then the other', async () => {
+  const h = historyPagingHarness({ offset: 100, rows: 20, total: 500 })
+  h.atTop()
+  h.loadOlderMessages(100, { readerDriven: true })
+  h.atBottom()
+  await h.answer(h.requests[0], {
+    offset: 80, total: 500,
+    messages: Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', id: `m${80 + i}`, content: 'x' })),
+  })
+  h.flushFrames()
+  assert.equal(h.view.offset, 80)
+  assert.deepEqual(h.newRequests(1), ['/api/chats/c?limit=20&after=120&compact=1'])
 })

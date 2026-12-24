@@ -37,3 +37,36 @@
 }
 
 .app-key-request__note { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+
+/* In a spot the app marked (KeySpotCard): no dimming, nothing in the way but
+   the card itself, which sits on the spot and scrolls with the page. The
+   layer clips it to the app's box, like the frame beneath. clip, not hidden:
+   a hidden box still scrolls when focus or code moves into a card cut off at
+   its edge, which would slide every card off its spot. */
+.app-key-request--spots {
+  display: block;
+  padding: 0;
+  background: none;
+  overflow: clip;
+  pointer-events: none;
+}
+
+/* The box of the canvas the spot shows in (its app's scroll containers, less
+   their scroll-padding): the card is cut to it for painting and taps, so a
+   form scrolled under the app's own header, or a step scrolled out sideways,
+   never covers what the owner sees. clip, for the same reason as above. */
+.app-key-request__spot-clip {
+  position: absolute;
+  overflow: clip;
+  pointer-events: none;
+}
+
+/* Scrolls inside itself like the dialog's card (overflow-y and overscroll
+   from .app-key-request__card), capped inline so it never runs past the
+   bottom of the part of the page it shows in: a swipe on it can't scroll the
+   app's page. */
+.app-key-request__card--spot {
+  position: absolute;
+  pointer-events: auto;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+}

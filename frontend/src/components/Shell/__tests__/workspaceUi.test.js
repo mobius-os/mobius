@@ -9,6 +9,8 @@ const css = readFileSync(
 )
 const shell = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
 
+const tabMenuMarkup = readFileSync(new URL('../WorkspaceTabMenu.jsx', import.meta.url), 'utf8')
+
 const shellChatLifecycle = readFileSync(
   new URL('../useShellChatRunLifecycle.js', import.meta.url),
   'utf8',
@@ -81,31 +83,13 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
 })
 
-test('the workspace tab menu stays close-only, edge-clamped, and keyboard navigable', () => {
-  const menuMarkup = shell.slice(
-    shell.indexOf('{tabMenu &&'),
-    shell.indexOf('</HistoryDismissProvider>'),
-  )
-  assert.match(shell, /aria-label="Tab actions"/)
-  assert.match(menuMarkup, /Close tab/)
-  assert.match(menuMarkup, /Close all other tabs/)
-  assert.match(menuMarkup, /Close tabs to the left/)
-  assert.match(menuMarkup, /Close tabs to the right/)
-  assert.doesNotMatch(
-    menuMarkup,
-    /type: 'MOVE_TAB'|type: 'CLOSE_PANE'|Split |Move to |Close pane/,
-  )
-  assert.match(shell, /placeContextMenu\(\{/)
-  assert.match(shell, /event\.key === 'ArrowDown'/)
-  assert.match(shell, /querySelector\('\[role="menuitem"\]'\)\?\.focus\(\)/)
-  assert.match(shell, /tabMenuReturnFocusRef\.current = event\.currentTarget/)
-  assert.match(shell, /returnTarget\?\.focus\?\.\(\{ preventScroll: true \}\)/)
-  assert.match(shell, /const openTabMenuAt = useCallback/)
+test('the workspace tab menu stays a compact menu, reachable from the drag controller', () => {
+  // tabMenu.test.js mounts the menu itself: its items, placement, keyboard
+  // walk, focus return and outside dismissal.
   assert.match(shell, /const openTabMenuAtRef = useRef\(openTabMenuAt\)/)
-  assert.match(shell, /\{tabMenu &&/)
   assert.doesNotMatch(shell, /tabActionsAvailable/)
-  assert.match(shell, /useContextMenuOutsideDismiss\(\{[\s\S]*?open: Boolean\(tabMenu\)/)
   assert.doesNotMatch(shell, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
+  assert.doesNotMatch(tabMenuMarkup, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
   assert.doesNotMatch(css, /workspace__menu-handle|workspace__menu-header|workspace__menu-close|workspace-tab-sheet-in/)
 })
 
@@ -216,7 +200,8 @@ test('genuine hidden failures have durable red drawer attention while restart pa
   // Accessible marker names and recovery/failure precedence are mounted in dependencyPresentation.test.js.
   const failureRule = drawerCss.match(/\.drawer__failure-dot\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(failureRule, /border-radius:\s*50%/)
-  assert.match(failureRule, /background:\s*var\(--danger\)/)
+  assert.match(failureRule, /color:\s*var\(--m-dot-danger, var\(--danger\)\)/)
+  assert.match(failureRule, /background:\s*currentColor/)
   assert.doesNotMatch(failureRule, /transform:/)
   assert.match(drawer, /recoveryLabel, failed, building, attentionDot/)
   const recoveryRule = drawerCss.match(/\.drawer__recovery-icon\s*\{[\s\S]*?\}/)?.[0] || ''
@@ -299,18 +284,6 @@ test('the divider drag tears down from the window, surviving a mid-drag unmount'
   // user-select even if the divider handle unmounts mid-drag.
   assert.match(chrome, /window\.addEventListener\('lostpointercapture', end\)/)
   assert.match(chrome, /document\.body\.style\.userSelect = prevUserSelect/)
-})
-
-test('the context menu offers pane-scoped bulk close actions only when useful', () => {
-  assert.match(shell, /const hasSiblingTabs = Boolean\(menuPane && menuPane\.tabs\.length > 1\)/)
-  assert.match(shell, /type: 'CLOSE_OTHER_TABS',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close all other tabs/)
-  assert.match(shell, /const hasTabsToLeft = Boolean\(/)
-  assert.match(shell, /type: 'CLOSE_TABS_TO_LEFT',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close tabs to the left/)
-  assert.match(shell, /const hasTabsToRight = Boolean\(/)
-  assert.match(shell, /type: 'CLOSE_TABS_TO_RIGHT',[\s\S]*?tabKey: tabMenu\.tabKey/)
-  assert.match(shell, /Close tabs to the right/)
 })
 
 test('tab labels resolve through memoized id Maps, not per-render linear scans', () => {
@@ -780,7 +753,7 @@ test('navigation is a stationary foreground capture above travelling panes', () 
   assert.match(css, /::view-transition-group\(mode-navigation-drawer\) \{\s*z-index: 95;/)
   assert.match(modeViewTransitionSrc, /const stationaryNames = stationarySnapshotNames\(shell\)/)
   assert.match(modeViewTransitionSrc, /::view-transition-new\(\$\{name\}\)/)
-  assert.match(shellCss, /\.shell__bar \{[\s\S]*?background: var\(--bg\);[\s\S]*?border-right: 1px solid var\(--border-light\);/)
+  assert.match(shellCss, /\.shell__bar \{[\s\S]*?background: var\(--bg\);[\s\S]*?border-right: 1px solid var\(--sidebar-edge\);/)
 })
 
 test('the mode handler commits one final world inside the scene transaction', () => {
@@ -1112,9 +1085,9 @@ test('chat drawer indicators distinguish owner input, active work, waiting, and 
   )
   assert.match(drawerCss, /\.drawer__attention-diamond\s*\{[\s\S]*?transform:\s*rotate\(45deg\)/)
   assert.match(drawerCss, /\.drawer__owner-input-dot\s*\{[\s\S]*?var\(--warning\)/)
-  assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[\s\S]*?background:\s*var\(--accent\)/)
+  assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[^}]*color:\s*var\(--m-dot-accent, var\(--accent\)\);[^}]*background:\s*currentColor/)
   assert.match(drawerCss, /\.drawer__waiting-icon\s*\{[\s\S]*?color:\s*var\(--accent\)/)
-  assert.match(drawerCss, /\.drawer__attention-dot\s*\{[\s\S]*?border:\s*1\.5px solid var\(--green\)/)
+  assert.match(drawerCss, /\.drawer__attention-dot\s*\{[^}]*color:\s*var\(--m-dot-green, var\(--green\)\);[^}]*border:\s*1\.5px solid currentColor/)
   assert.doesNotMatch(drawerCss, /\.drawer__contribution-pending/)
 })
 
@@ -1295,7 +1268,7 @@ test('New chat and Apps share one compact navigation rhythm', () => {
 test('the Möbius header keeps its phone divider but flows into desktop navigation', () => {
   assert.match(
     shellCss,
-    /\.shell__bar\s*\{[\s\S]*?border-bottom:\s*1px solid var\(--border-light\);/,
+    /\.shell__bar\s*\{[\s\S]*?border-bottom:\s*1px solid var\(--shell-divider\);/,
   )
   assert.match(
     shellCss,
@@ -1391,7 +1364,7 @@ test('drawer row actions have one opening path without a custom touch hold', () 
 })
 
 test('both context menus dismiss without stealing the destination press, including app frames', () => {
-  assert.match(shell, /useContextMenuOutsideDismiss\(\{[\s\S]*?open: Boolean\(tabMenu\)/)
+  // The tab menu's side is mounted in tabMenu.test.js.
   assert.match(drawerItemActionMenu, /useContextMenuOutsideDismiss\(\{[\s\S]*?open,[\s\S]*?menuRef,[\s\S]*?onDismiss: closeFromOutside/)
   assert.match(
     drawerItemActionMenu,
@@ -1660,12 +1633,13 @@ test('a deleted project tab is closed on proof of deletion, never left blank', (
   assert.match(effect, /projectById\.has\(id\) \|\| parseAppSourceProjectId\(id\)/)
   assert.match(effect, /verdict === 'deleted' && !reappeared\) closeRemovedProject\(projectId\)/)
   const helper = shell.slice(shell.indexOf('function closeRemovedProject'), start)
-  assert.match(helper, /if \(showProjects \|\| showing\) navTo\('projects'\)/)
+  assert.match(helper, /if \(showProjects \|\| showing\) navToRef\.current\('projects'\)/)
   // One reducer action clears builder panes AND the Standard single-screen slot;
   // a per-tab close would miss a result saved only in that slot.
   assert.match(helper, /dispatchWorkspace\(\{ type: 'CLOSE_PROJECT_TABS', projectId: id \}\)/)
   assert.doesNotMatch(helper, /type: 'CLOSE_TAB'/)
-  // Deleting a project here takes the same path.
+  // Deleting a project here, or hearing that it was deleted, takes the same path.
+  assert.match(shell, /ev\.type === 'project_deleted'\) \{[^}]*if \(ev\.projectId\) closeRemovedProject\(ev\.projectId\)/)
   assert.match(shell, /closeRemovedProject\(projectId, \{ showProjects: true \}\)/)
 })
 
