@@ -181,6 +181,12 @@ List every imported sibling source file in `source_files`. Keep
 `offline_capable` false for a new app and preserve an existing app's value on
 update; see `building-apps.md` if offline use is a real product promise.
 
+If the app needs a Debian package, a Python package or a global npm tool in the
+container, declare it in the manifest too, or it is lost on the next container
+image; see "Dependencies" in `platform-maintenance.md`. This adds no libraries
+to the app's page code, which imports only the supported list
+(`building-apps.md`, "Libraries").
+
 Privileged grants (`manage_apps`, `manage_skills`, `github_access`,
 `github_connect`, `filesystem_access`, `connections_manage`, `connect_manage`)
 come only from a reviewed Store install. A local app's manifest value for them
