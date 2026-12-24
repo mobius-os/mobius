@@ -12,6 +12,7 @@ const EMPTY_PREVIEW = {
   src: '',
   width: 0,
   height: 0,
+  expired: false,
 }
 
 async function sourceForReference(reference, signal) {
@@ -82,10 +83,14 @@ export function useStableImageReference(reference) {
 }
 
 /** Prepare one picture for display. `fallback` names a second source of the
- * same picture, loaded only when the first cannot be shown. */
+ * same picture, loaded only when the first cannot be shown. A failed preview
+ * is `expired` when the step's stored result, its last source, is gone for
+ * good; any other failure is tried again once `retry` changes or it is next
+ * enabled. */
 export function useToolImagePreview(reference, {
   enabled = false,
   fallback: fallbackSource = null,
+  retry = null,
   onSettled,
 } = {}) {
   const fallback = useStableImageReference(fallbackSource)
@@ -98,11 +103,15 @@ export function useToolImagePreview(reference, {
       setPreview(EMPTY_PREVIEW)
       return undefined
     }
-    if (!enabled) return undefined
+    if (!enabled) {
+      if (preview.status === 'failed') setPreview(EMPTY_PREVIEW)
+      return undefined
+    }
     if (
       preview.reference === reference
-      && (preview.status === 'ready' || preview.fallback === fallback)
-      && (preview.status === 'ready' || preview.status === 'failed')
+      && (preview.status === 'ready' || (
+        preview.status === 'failed' && preview.fallback === fallback && preview.retry === retry
+      ))
     ) return undefined
 
     const controller = new AbortController()
@@ -136,7 +145,7 @@ export function useToolImagePreview(reference, {
           fallback,
         })
       })
-      .catch(() => {
+      .catch(error => {
         if (signal.aborted) return
         onSettledRef.current?.()
         setPreview({
@@ -145,7 +154,9 @@ export function useToolImagePreview(reference, {
           src: '',
           width: 0,
           height: 0,
+          expired: error?.status === 404,
           fallback,
+          retry,
         })
       })
 
@@ -153,7 +164,7 @@ export function useToolImagePreview(reference, {
       controller.abort()
       if (image && !image.complete) image.src = ''
     }
-  }, [enabled, reference, fallback])
+  }, [enabled, reference, fallback, retry])
 
   return preview.reference === reference
     ? preview

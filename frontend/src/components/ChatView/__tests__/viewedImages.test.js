@@ -141,12 +141,17 @@ for (const [name, input] of [
   assert.ok(!requested.some(path => path.includes('/chat-2/')), 'another chat is never asked')
 }))
 
-test('a picture whose stored result has expired too keeps its quiet tile', () => (
+test('a picture whose stored result is gone too says it has expired, on its tile and in its step', () => (
   withoutFiles(async () => new Response('', { status: 404 }), async () => {
     const view = mount(strip(deletedView))
     await settle()
     assert.equal(shown(view), undefined)
-    assert.equal(tile(view), 'test-failed-1.png, preview unavailable')
+    assert.equal(tile(view), 'test-failed-1.png, preview expired')
+    assert.match(view.container.textContent, /Expired/)
+    const step = mount(h(ToolBlock, { t: deletedView, chatId: 'chat-1', disclosureKey: 'expired-step' }))
+    await act(async () => { click(step.container.querySelector('button')) })
+    await settle()
+    assert.match(step.container.textContent, /Preview expired/)
   })
 ))
 
@@ -154,6 +159,7 @@ test('a view whose file was already gone while it ran shows its picture once it 
   const view = mount(strip({ ...deletedView, status: 'running', output: undefined, output_truncated: undefined }))
   await settle()
   assert.equal(shown(view), undefined)
+  assert.equal(tile(view), 'test-failed-1.png, loading', 'the agent may still be writing the file')
   view.rerender(strip(deletedView))
   await settle()
   assert.equal(shown(view), picture)
@@ -175,3 +181,47 @@ test('the opened step shows the stored picture too', () => withoutFiles(savedPic
   await settle()
   assert.equal(shown(view), picture)
 }))
+
+test('a step keeps the picture the agent saw after a later step reuses its file name', () => withoutFiles(savedPicture, async requested => {
+  // The path now holds another picture; asking for it would show the wrong one.
+  const view = mount(strip(deletedView))
+  await settle()
+  assert.equal(shown(view), picture)
+  assert.ok(!requested.some(path => path.includes('/media-token')), 'the replaced file is never asked for')
+}))
+
+test('opening the row lists exact paths and leaves the picture to its tile', () => withoutFiles(savedPicture, async () => {
+  const failed = { ...deletedView, tool_use_id: 'tu_2', input: '/tmp/missing.png', output_exit_code: 1 }
+  const view = mount(h(ViewedImages, {
+    entries: [{ item: deletedView, idx: 0 }, { item: failed, idx: 1 }], chatId: 'chat-1', surfaceKey: 'paths',
+  }))
+  await settle()
+  await act(async () => { click(view.container.querySelector('button')) })
+  await settle()
+  const paths = view.container.querySelectorAll('.chat__viewed-path').map(row => row.textContent)
+  assert.deepEqual(paths, [deletedView.input, '/tmp/missing.png (could not be viewed)'])
+  assert.equal(view.container.querySelectorAll('img').length, 1)
+}))
+
+test('a picture that failed to load is tried again when its row or step is opened again', async () => {
+  for (const row of [
+    h(ViewedImages, { entries: [{ item: deletedView, idx: 0 }], chatId: 'chat-1', surfaceKey: 'retry-row' }),
+    h(ToolBlock, { t: deletedView, chatId: 'chat-1', disclosureKey: 'retry-step' }),
+  ]) {
+    let up = false
+    await withoutFiles(() => (up ? savedPicture() : new Response('', { status: 503 })), async () => {
+      const view = mount(row)
+      const toggle = async () => {
+        await act(async () => { click(view.container.querySelector('button')) })
+        await settle()
+      }
+      await toggle()
+      assert.equal(shown(view), undefined)
+      assert.doesNotMatch(view.container.innerHTML || view.container.textContent, /expired/i, 'a busy server is not an expired picture')
+      up = true
+      await toggle()
+      await toggle()
+      assert.equal(shown(view), picture)
+    })
+  }
+})
