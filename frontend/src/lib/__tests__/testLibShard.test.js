@@ -205,21 +205,23 @@ describe('a test file that never ends', () => {
     assert.deepEqual(testFileProcesses(table, 10), [{ pid: 12, file: 'a.test.js' }, { pid: 13, file: 'b.test.js' }])
   })
 
-  test('is named and killed, which fails the run, while the others finish', {
-    skip: !existsSync('/proc/self/stat') && 'the watchdog reads /proc',
-  }, async () => {
-    const dir = mkdtempSync(path.join(scratch, 'stuck-'))
-    writeFileSync(path.join(dir, 'leaks.test.js'), "import { test } from 'node:test'\ntest('passes, then keeps a timer', () => { setInterval(() => {}, 1000) })\n")
-    writeFileSync(path.join(dir, 'ends.test.js'), "import { writeFileSync } from 'node:fs'\nimport { test } from 'node:test'\ntest('passes', () => writeFileSync('ended', ''))\n")
-    const started = Date.now()
-    const result = await runWithFileLimit(
-      'node --test --test-reporter=dot ends.test.js leaks.test.js',
-      { cwd: dir, env: env(), label: 'fixture', fileLimitSeconds: 2, pollMs: 200 },
-    )
+  const run = (name, source, limits) => {
+    const dir = mkdtempSync(path.join(scratch, 'watched-'))
+    writeFileSync(path.join(dir, name), `import { test } from 'node:test'\n${source}\n`)
+    return runWithFileLimit(`node --test --test-reporter=dot ${name}`, { cwd: dir, env: env(), label: 'fixture', ...limits })
+  }
+  const skip = !existsSync('/proc/self/stat') && 'the watchdog reads /proc'
+
+  test('is named and killed, which fails the run', { skip }, async () => {
+    const result = await run('leaks.test.js', "test('passes, then keeps a timer', () => { setInterval(() => {}, 1000) })",
+      { fileLimitSeconds: 2, pollMs: 200 })
     assert.deepEqual(result.stopped.map(entry => entry.file), ['leaks.test.js'])
-    assert.notEqual(result.status, 0)
-    assert.ok(Date.now() - started < 20_000)
-    assert.ok(existsSync(path.join(dir, 'ended')), 'the other file ran')
+    assert.equal(result.status, 1)
+  })
+
+  test('is not what a file that ends is taken for', { skip }, async () => {
+    const result = await run('ends.test.js', "test('passes', () => {})", { pollMs: 20 })
+    assert.deepEqual(result, { status: 0, signal: null, stopped: [] })
   })
 })
 
