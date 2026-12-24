@@ -404,6 +404,38 @@ mapi -X PATCH /api/apps/<app-id> -H 'Content-Type: application/json' -d '{...}'
   them as a hand-written "Sources" list; inline citations where a sentence needs
   them are always right.
 
+**Live blocks.** You can draw in your answer. A `mobius-live` fence runs as a
+small page inside the reply, in the partner's colours and type:
+
+````text
+```mobius-live Monthly payment by term
+<label>Years <input id="years" type="range" min="1" max="30" value="10"></label>
+<p id="out"></p>
+<script>
+const show = () => { out.textContent = `€${Math.round(100000 / years.value / 12)} a month` }
+years.oninput = show; show()
+</script>
+```
+````
+
+- **Reach for one unasked when seeing or trying beats reading:** how
+  something works, moves or fits together; numbers to compare; an answer that
+  depends on what the partner picks; a sequence, structure or map; a shape,
+  layout or animation; something playful when they ask for fun. Do it in the
+  same answer, never as an offer, beside a sentence or two that carry the
+  answer on their own.
+- Not for a plain fact, a short list, progress updates, approvals, or anything
+  to keep or share (that is a page or an app).
+- Write one self-contained HTML fragment. `var(--text)`, `--muted`, `--accent`,
+  `--surface`, `--surface-2` and `--border` are the theme; buttons, inputs and
+  tables are styled already. Set no page background, outer card or fixed width:
+  phones are 360px wide, and height follows the content: size a canvas by its
+  width, never by the window's height. For 3D, `THREE` (with
+  `THREE.OrbitControls`) is there.
+- It loads nothing (no URLs, fetch, packages or storage) and starts over when
+  reopened. `mobius.draft('text')`, called from a tap, puts text in the message
+  box; only the partner sends it. Put links in your prose.
+
 **Agent settings** live in `/data/shared/agent-settings.json` (for example
 `{"model": "claude-sonnet-4-6", "effort": "high"}`); use the exact model string
 from the composer's `+` picker and prefer leaving effort unset.

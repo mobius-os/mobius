@@ -1,6 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
+import { DraftContext } from './draftContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -7402,6 +7403,7 @@ export default function ChatView({
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
+        <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <SpokenReplyContext.Provider value={embedded ? null : revealPendingQuestion}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
@@ -7560,6 +7562,7 @@ export default function ChatView({
         </ul>
         </SpokenReplyContext.Provider>
         </PeerTimelineContext.Provider>
+        </DraftContext.Provider>
         </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>

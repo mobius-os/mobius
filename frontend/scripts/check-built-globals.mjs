@@ -60,6 +60,8 @@ const ALLOWED_GLOBALS = new Set([
   // Used by the opt-in field performance probe (lib/perfProbe.js) to read the
   // browser's own long-animation-frame / longtask / event-timing entries.
   'PerformanceObserver',
+  // The 3D library's file loader (liveThree.js) reports progress with it.
+  'ProgressEvent',
   'queueMicrotask', 'ReadableStream', 'reportError', 'Request',
   'requestAnimationFrame', 'requestIdleCallback', 'ResizeObserver', 'Response',
   'screen', 'sessionStorage', 'setImmediate', 'setInterval', 'setTimeout',

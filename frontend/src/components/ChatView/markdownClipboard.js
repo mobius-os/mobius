@@ -175,6 +175,7 @@ function ignoredElement(node) {
     || classHas(node, 'chat__cursor')
     || classHas(node, 'katex-html')
     || classHas(node, 'spoken')
+    || classHas(node, 'md-live__by')
   )
 }
 
