@@ -466,10 +466,9 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 ### Desktop density and coordinate spaces
 
 Desktop web (the `min-width: 1024px` shell) is denser than phones: CSS
-lengths read at 0.9 of their phone size, except `scroll-margin` and
-`scroll-padding`, and text of 11px or more never drops below 11px. That
-density is generated at build time, not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a desktop copy: the
+lengths read at 0.9 of their phone size, and px font sizes of 11px or more
+stop at 11px. That density is generated at build time, not applied as a
+document zoom. `frontend/scripts/postcss-desktop-density.mjs` follows each CSS rule that sets px or rem lengths with a desktop copy: the
 rule's declarations from the first scaled one onwards, in order (so a later
 refinement such as `border-top: 0` after `border:` still wins), with px scaled
 by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
