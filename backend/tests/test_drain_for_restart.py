@@ -1173,3 +1173,112 @@ def test_drain_lets_a_finished_turns_claude_process_finish_closing():
     assert asyncio.run(drain_with_one_closing_process()) == ["session flushed"]
   finally:
     chat_mod.draining = False
+
+
+# -- a stop the host asks for (machine reboot, docker restart) -----------------
+
+@pytest.fixture
+def host_stop(monkeypatch, tmp_path):
+  """Deliver a host's SIGTERM to a loop, with uvicorn's handler stubbed."""
+  import signal
+  from types import SimpleNamespace
+
+  from app import restart_ledger, restart_util
+
+  served_stops = []
+  monkeypatch.setattr(restart_util, "_host_stop_pause", None)
+  monkeypatch.setattr(
+    restart_ledger, "get_settings", lambda: SimpleNamespace(data_dir=str(tmp_path)),
+  )
+  previous = signal.signal(signal.SIGTERM, lambda *_args: served_stops.append(1))
+
+  async def stop(after_signal=None):
+    import os
+    restart_util.pause_chats_on_host_stop()
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.sleep(0)
+    if after_signal is not None:
+      await after_signal()
+    await asyncio.sleep(0.05)
+    await restart_util.finish_host_stop_pause()
+
+  yield SimpleNamespace(
+    stop=stop, served_stops=served_stops,
+    intent=tmp_path / ".restart-continuation-intent.json",
+  )
+  signal.signal(signal.SIGTERM, previous)
+
+
+def test_host_stop_pauses_live_chats_to_continue_after_the_next_boot(host_stop):
+  import json
+
+  cid = f"host-stop-{uuid.uuid4().hex[:8]}"
+  _live_turn(cid)
+  asyncio.run(host_stop.stop())
+
+  assert host_stop.served_stops == [1], "the server must still stop"
+  nonce = json.loads(host_stop.intent.read_text())["nonce"]
+  run = _run(cid)
+  assert (run["status"], run["park_reason"], run["restart_nonce"]) == (
+    "parked", "restart", nonce,
+  )
+  blocks = _chat(cid)["messages"][-1]["blocks"]
+  assert [b.get("message") or b.get("content") for b in blocks] == [
+    "partial answer", chat_mod.PAUSED_FOR_HOST_STOP_MESSAGE,
+  ]
+
+
+def test_host_stop_stamps_a_turn_whose_provider_cannot_stop_in_time(host_stop):
+  # The five seconds before SIGKILL may not suffice; the stamp alone must let
+  # the next boot continue the chat.
+  import json
+
+  cid = f"host-stop-{uuid.uuid4().hex[:8]}"
+  _bc, _sink, handle = _live_turn(cid)
+  handle._stops = False
+  asyncio.run(host_stop.stop())
+
+  run = _run(cid)
+  assert run["status"] == "running"
+  assert run["restart_nonce"] == json.loads(host_stop.intent.read_text())["nonce"]
+
+
+def test_planned_restart_is_not_paused_a_second_time_by_its_own_sigterm(host_stop):
+  cid = f"host-stop-{uuid.uuid4().hex[:8]}"
+  _live_turn(cid)
+
+  async def planned():
+    await chat_mod.drain_all_for_restart(restart_nonce="planned-nonce")
+    await host_stop.stop()
+
+  asyncio.run(planned())
+  assert host_stop.served_stops == [1]
+  assert not host_stop.intent.exists()
+  assert _run(cid)["restart_nonce"] == "planned-nonce"
+
+
+@pytest.mark.parametrize("stopped_first", [True, False])
+def test_host_stop_never_continues_a_turn_the_owner_stopped(host_stop, stopped_first):
+  # The provider outlives the server's stop limit, so nothing settles the run.
+  cid = f"host-stop-{uuid.uuid4().hex[:8]}"
+  _bc, _sink, handle = _live_turn(cid)
+  handle._stops = False
+
+  async def scenario():
+    if stopped_first:
+      await chat_mod.stop_chat_for(cid)
+      await host_stop.stop()
+    else:
+      await host_stop.stop(after_signal=lambda: chat_mod.stop_chat_for(cid))
+
+  asyncio.run(scenario())
+  run = _run(cid)
+  assert run["status"] in {"running", "stopped"}
+  assert run["restart_nonce"] is None
+
+
+def test_host_stop_without_live_chats_requests_no_continuation(host_stop):
+  # Otherwise it would start the repeat guard and leave the next stop manual.
+  asyncio.run(host_stop.stop())
+  assert host_stop.served_stops == [1]
+  assert not host_stop.intent.exists()

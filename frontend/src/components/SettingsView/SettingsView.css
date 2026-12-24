@@ -121,10 +121,16 @@
   outline: none;
 }
 
+/* The section a link led to: a soft fill that fades out, never an outline,
+   which would read as a stray focus ring. */
 .settings-setup-target {
-  outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
-  outline-offset: 4px;
-  transition: outline-color 0.18s ease, outline-offset 0.18s ease;
+  --target-fill: var(--sel-fill, var(--surface-2));
+  border-radius: 8px;
+  animation: settings-target-fade 1.8s ease-out both;
+}
+@keyframes settings-target-fade {
+  0%, 45% { background: var(--target-fill); box-shadow: 0 0 0 8px var(--target-fill); }
+  100% { background: transparent; box-shadow: 0 0 0 8px transparent; }
 }
 
 .settings__btn--nowrap { white-space: nowrap; }

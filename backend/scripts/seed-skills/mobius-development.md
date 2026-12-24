@@ -57,8 +57,8 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner
-  settles an approval, restart or secret. Do not add a second answer role or
-  token hierarchy.
+  settles an approval, restart, edit mode request or secret. Do not add a
+  second answer role or token hierarchy.
 - **Owner-typed provenance.** A message counts as the owner's own words
   (citable as their approval of a guarded GitHub action) only through the
   `_owner_typed` stamp the chat writer puts on the stored row when the send
@@ -79,6 +79,18 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   agent to replay the restart. Any later ready boot resumes every chat with a
   linked restart independently, and each resumed agent verifies whether its
   changes loaded.
+- **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
+  itself" (Settings › Customization) covers the working tree of
+  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  it: no `/data/.platform-edit-mode.json` means on (an instance that existed
+  before the switch), and creating the first owner writes it off. Only the
+  owner's own input turns it on, from Settings or with Turn on on an
+  `edit_mode` request; an owner's typed message asking for a Möbius change
+  allows it in that chat and its helpers only. While it is off, each turn
+  says so and Claude's file tools refuse to write the tree; Bash and Codex
+  get the turn's words only. Platform-owned writers stay outside it: the
+  updater runs as server code, and the chat an update binds to merge its
+  changes is allowed.
 - **Schema migrations.** SQLAlchemy `create_all` creates missing tables but never
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
@@ -250,9 +262,11 @@ maintainer steps behind them.
   Both open a root-owned cutover challenge, ask the running worker to park and
   nonce-bind exact active chat runs, then let Docker perform the only stop. A
   failed replacement re-arms the same receipt for one rollback boot. A raw
-  `docker compose up --force-recreate`, `docker restart`, or direct replacement
-  bypasses that handoff and falls back to manual Resume after boot. Unexpected
-  crashes stay manual by design; never make arbitrary boots look planned.
+  `docker compose up --force-recreate`, `docker restart`, machine reboot or
+  direct replacement bypasses that handoff: active chats get about five seconds
+  to pause, and continue only if the next boot follows within ten minutes.
+  Unexpected crashes stay manual by design; never make arbitrary boots look
+  planned.
 - **Cutover helper.** The running image must already contain the frozen
   `external-cutover-v1` helper. The first upgrade from an older image cannot
   manufacture that root capability; `deploy-prod.sh` reports when it uses the

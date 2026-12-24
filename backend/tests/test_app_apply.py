@@ -1388,6 +1388,47 @@ def test_local_manifest_names_each_privileged_grant_it_cannot_hold(client, auth)
   assert repeated.json()["warnings"] == expected
 
 
+def test_a_local_app_can_review_for_the_store_and_nothing_more(client, auth, monkeypatch):
+  from app.routes import community
+
+  asked = []
+
+  async def answer(method, path, **_kwargs):
+    asked.append((method, path))
+    return {}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", answer)
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  revision = "rev_" + "a" * 64
+  calls = (
+    ("submissions/next", None),
+    (f"submissions/{revision}/decision", {"commit_sha": "b" * 40, "decision": "approved"}),
+    ("official-apps", {"repository": "mobius-os/app-notes"}),
+  )
+
+  def statuses(permissions):
+    (source / "mobius.json").write_text(json.dumps({**manifest, "permissions": permissions}))
+    applied = _apply(client, auth, source)
+    assert applied.status_code == 200, applied.text
+    app_id = applied.json()["app"]["id"]
+    minted = client.post("/api/auth/app-token", json={"app_id": app_id}, headers=auth).json()
+    as_app = {"Authorization": f"Bearer {minted['token']}"}
+    reviews = [
+      client.post(
+        f"/api/community/{path}", json=body,
+        headers={**as_app, "Idempotency-Key": f"store-reviewer-{n:04d}"},
+      ).status_code for n, (path, body) in enumerate(calls)
+    ]
+    return reviews, client.delete(f"/api/apps/{app_id}", headers=as_app).status_code
+
+  assert statuses({}) == ([403] * 3, 403)
+  assert asked == []
+  assert statuses({"store_review": True}) == ([200] * 3, 403)
+  assert asked == [("POST", f"/v1/community/{path}") for path, _ in calls]
+  assert statuses({}) == ([403] * 3, 403)
+
+
 def test_local_package_flag_requires_an_installed_store_app(client, auth, db):
   source = _source()
 

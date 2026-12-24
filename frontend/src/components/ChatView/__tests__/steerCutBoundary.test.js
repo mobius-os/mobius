@@ -253,7 +253,7 @@ test('every steered branch resolves the optimistic in-flight mark', () => {
 test('the fast-forward path keeps an accepted deferred row hidden until the cut', () => {
   const ff = sliceBranch(
     chatViewSource,
-    'async function steerRowsImpl(steerRowsList) {',
+    'async function steerRowsImpl(steerRowsList, pressIntent = null) {',
     '\n  // STEER (fast-forward): inject the queued messages into the LIVE turn',
   )
   const deferred = sliceBranch(ff, 'if (result.cut_deferred) {', '} else if (')
