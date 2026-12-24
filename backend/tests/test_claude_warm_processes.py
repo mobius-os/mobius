@@ -416,6 +416,24 @@ async def test_each_turn_carries_its_own_identity_never_the_previous_ones(warm, 
 
 
 @pytest.mark.asyncio
+async def test_a_kept_process_lists_the_helper_providers_and_a_new_list_restarts_it(warm, tmp_path):
+  """Its control server lists spawn_agent's providers from the process env."""
+  def env(turn, providers):
+    return {**_env(tmp_path, turn), "MOBIUS_HELPER_PROVIDERS": providers}
+
+  await _turn(tmp_path, session_id=None, turn=1, base_env=env(1, "claude,codex"))
+  await _turn(tmp_path, turn=2, base_env=env(2, "claude,codex"))
+  [client] = warm.clients
+  assert client.options.env["MOBIUS_HELPER_PROVIDERS"] == "claude,codex"
+  # Each call is still checked against the turn's own list.
+  assert client.seen_identities[-1]["MOBIUS_HELPER_PROVIDERS"] == "claude,codex"
+
+  await _turn(tmp_path, turn=3, base_env=env(3, "claude,codex,app-7"))
+  assert len(warm.clients) == 2 and client.disconnected
+  assert warm.clients[1].options.env["MOBIUS_HELPER_PROVIDERS"] == "claude,codex,app-7"
+
+
+@pytest.mark.asyncio
 async def test_a_parked_process_refuses_anything_the_cli_starts_on_its_own(warm, tmp_path):
   await _turn(tmp_path, session_id=None)
   [client] = warm.clients
