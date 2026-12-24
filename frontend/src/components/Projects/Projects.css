@@ -451,9 +451,6 @@
 .project-tabs__panel > * { flex: 1 1 auto; min-height: 0; }
 .project-tabs__body > [hidden] { display: none; }
 .project-tabs__waiting { flex: 1 1 auto; min-height: 0; }
-/* The workspace's `button { font: inherit }` would otherwise outrank the
-   Möbius tab's own size. */
-.project-workspace .project-tabs__strip .shell__tab-open { font-size: 12.5px; }
 .project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:12px;font-weight:600;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @container project-workspace (max-width: 520px) {
   .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
@@ -571,8 +568,8 @@
 .project-finder__kept { flex-wrap: wrap; border-bottom-color: var(--border-light); background: var(--surface); }
 .project-finder__kept > div:first-child { flex: 1 1 240px; }
 .project-finder__kept strong { overflow-wrap: anywhere; }
-.project-finder__kept summary { min-height: 24px; align-content: center; color: var(--muted); font-size: 10px; cursor: pointer; }
-.project-finder__kept pre { max-height: 180px; margin: 4px 0 0; overflow: auto; color: var(--text); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-finder__kept summary { min-height: 24px; align-content: center; color: var(--muted); font-size: 12px; cursor: pointer; }
+.project-finder__kept pre { max-height: 180px; margin: 4px 0 0; overflow: auto; color: var(--text); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ── Finder ─────────────────────────────────────────────────────────────────── */
 .project-finder {
