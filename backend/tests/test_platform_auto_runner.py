@@ -14,7 +14,11 @@ import pytest
 
 from app import platform_auto_runner as runner
 from app import platform_auto_update as record
+from app.broadcast import get_system_broadcast
 from app.platform_auto_schedule import AutoUpdateSchedule
+from app.routes import platform as platform_routes
+
+_REAL_START_RESTART = runner._start_restart
 
 PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "image_digest": None}
 
@@ -89,7 +93,7 @@ def world(tmp_path, monkeypatch):
   monkeypatch.setattr(runner.restart_util, "validate_restart_source", lambda: None)
   monkeypatch.setattr(runner, "running_chat_ids", lambda db: state["running"])
   monkeypatch.setattr(runner, "_notify", notify)
-  monkeypatch.setattr(runner, "_start_restart", lambda: calls.append(("restart",)))
+  monkeypatch.setattr(runner, "_start_restart", lambda *_: calls.append(("restart",)))
   return state, calls
 
 
@@ -387,6 +391,73 @@ def test_turning_off_does_not_cancel_observation_of_a_started_restart(world):
   assert calls == []
 
 
+def _refused_restart(monkeypatch, before=lambda: None):
+  """The last check refuses the restart after the run was saved as restarting."""
+  async def refuse():
+    before()
+    return runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  monkeypatch.setattr(runner, "_start_restart", _REAL_START_RESTART)
+  monkeypatch.setattr(runner.restart_util, "restart_this_worker", refuse)
+
+
+def test_a_restart_refused_at_the_last_check_ends_its_run_and_can_be_retried(world, monkeypatch):
+  """No boot will come: the owner hears why now, not a day later, and the
+  prepared update is finished by the next run."""
+  state, calls = world
+  prepared = {"stage": "finish", "action": "restart", "target_sha": PLAN["target_sha"]}
+  state["status"] = _status(unfinished_update=prepared)
+  _refused_restart(monkeypatch)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", PLAN["target_sha"])})
+
+  async def tick_and_restart():
+    await runner.tick(_Session)
+    assert record.read_state()["pending"]["stage"] == "restarting"
+    await runner._restart_task
+
+  asyncio.run(tick_and_restart())
+
+  saved = record.read_state()
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["detail"] == "Restart stopped: Git has it locked."
+  assert calls == [("notify", "needs_help")]
+  assert _run().pending["stage"] == "restart"
+
+
+def test_a_refused_restart_settles_only_its_own_attempt(world, monkeypatch):
+  _, calls = world
+  mine = record.pending_step("restarting", PLAN["target_sha"])
+  newer = {**mine, "since": record.iso(record.now() + timedelta(seconds=5))}
+  record.write_state({"schedule": _schedule(), "pending": newer})
+  refusal = runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  asyncio.run(runner._settle_refused_restart(_Session, mine, refusal))
+
+  saved = record.read_state()
+  assert saved["pending"] == newer and "last_run" not in saved
+  assert calls == []
+
+
+def test_a_tick_watching_a_restart_does_not_bring_back_its_refused_attempt(world, monkeypatch):
+  """The tick read the attempt before the refusal settled it."""
+  _, calls = world
+  mine = record.pending_step("restarting", PLAN["target_sha"])
+  record.write_state({"schedule": _schedule(), "pending": mine})
+  refusal = runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  async def settled_meanwhile(_factory, _state):
+    await runner._settle_refused_restart(_Session, mine, refusal)
+    return runner.RunResult(None, pending=mine)
+
+  monkeypatch.setattr(runner, "advance_pending", settled_meanwhile)
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "needs_help"
+  assert calls == [("notify", "needs_help")]
+
+
 def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
   state, calls = world
   record.write_state({"schedule": AutoUpdateSchedule(enabled=True), "last_handled": None})
@@ -666,3 +737,246 @@ def test_only_a_run_waiting_on_that_exact_release_owns_the_agents_finish(world):
   assert not record.automatic_run_awaits_agent("3" * 40)
   record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", "2" * 40)})
   assert not record.automatic_run_awaits_agent("2" * 40)
+
+
+# ── the Settings dot: is a step still the owner's to take? ────────────────
+
+@pytest.mark.parametrize("outcome,expected", [
+  ("needs_review", True), ("container_ready", True), ("checks_failed", True),
+  ("needs_help", True), ("restart_postponed", True), ("turned_off", True),
+  # Cancelling the agent's merge is the owner's own choice; the rest ask nothing.
+  ("stopped_overlap", False), ("agent_fixing", False), ("updated", False),
+  ("no_update", False), ("failed", False), ("skipped_unfinished", False),
+])
+def test_only_outcomes_that_leave_the_owner_a_step_light_the_dot(world, outcome, expected):
+  _stopped_for_owner(outcome)
+
+  assert record.view()["needs_owner"] is expected
+
+
+def test_a_step_still_under_way_does_not_light_the_dot(world):
+  saved = {"schedule": _schedule(), "pending": record.pending_step("restart", "2" * 40)}
+  record.record_run(saved, "restart_postponed", target_sha="2" * 40)
+  record.write_state(saved)
+
+  assert record.view()["needs_owner"] is False
+
+
+def test_a_skipped_run_keeps_the_line_that_waits_for_the_owner(world, monkeypatch):
+  # An agent's merge ran past its limit: the run asks for help. The next
+  # scheduled run finds that update unfinished and must not bury the line.
+  state, calls = world
+  state["status"] = _status(state="conflict", unfinished_update={"stage": "merge", "target_sha": "2" * 40})
+  stuck = record.pending_step("agent", "2" * 40, "resolver-chat")
+  stuck["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+  record.write_state({"schedule": _schedule(), "last_handled": None, "pending": stuck})
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+
+  asyncio.run(runner.tick(_Session))
+  asked = record.read_state()["last_run"]
+  asyncio.run(runner.tick(_Session))
+
+  assert asked["outcome"] == "needs_help"
+  assert record.read_state()["last_run"] == asked and record.view()["needs_owner"] is True
+  assert [call for call in calls if call[0] == "notify"] == [("notify", "needs_help")]
+
+
+def _schedule_turned_off(outcome: str) -> None:
+  _stopped_for_owner(outcome)
+  record.update_state(lambda saved: saved.update(schedule=AutoUpdateSchedule(enabled=False)))
+
+
+def test_with_the_schedule_off_the_dot_goes_once_nothing_is_half_done(world):
+  # No later run re-checks a declined update, so the line stops asking.
+  state, _ = world
+  state["status"] = _status(state="available", installed_release_sha="1" * 40)
+  _schedule_turned_off("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is False
+  assert record.read_state()["last_run"]["outcome"] == "needs_review"
+
+
+@pytest.mark.parametrize("half_done", [
+  {"needs_restart": True},
+  {"unfinished_update": {"stage": "finish", "action": "restart", "target_sha": "2" * 40},
+   "installed_release_sha": "1" * 40},
+])
+def test_with_the_schedule_off_a_half_done_update_keeps_the_dot(world, half_done):
+  state, _ = world
+  state["status"] = _status(**half_done)
+  _schedule_turned_off("turned_off")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is True
+
+
+def _tick_due(monkeypatch) -> None:
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+
+
+def _failing_check(**_):
+  raise runner.platform_update.PlatformUpdateError("fetch_failed")
+
+
+def test_a_failed_check_is_recorded_without_dismissing_the_owners_step(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(
+    state="conflict", installed_release_sha="1" * 40,
+    unfinished_update={"stage": "resolve", "target_sha": "2" * 40},
+  )
+  _stopped_for_owner("needs_help")
+  check = runner.platform_update.check_for_updates
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["last_run"]["outcome"] == "failed"
+  assert record.view()["needs_owner"] is True
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["last_run"]["outcome"] == "skipped_unfinished"
+  assert record.view()["needs_owner"] is True
+
+
+def test_a_failed_check_keeps_a_postponed_restart_owed(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(needs_restart=True)
+  state["preview"] = _preview(available=False)
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart="2" * 40))
+  check = runner.platform_update.check_for_updates
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  assert record.view()["needs_owner"] is True
+
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", check)
+  _tick_due(monkeypatch)
+  assert record.read_state()["pending"]["stage"] == "restart"
+
+
+def test_a_step_kept_through_a_failed_check_goes_once_the_release_is_installed(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(installed_release_sha="1" * 40)
+  _stopped_for_owner("needs_review")
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _failing_check)
+  _tick_due(monkeypatch)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: None)
+  state["status"] = _status()
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is False
+  # The line still tells what the last run did.
+  assert record.read_state()["last_run"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("cancelled,lit", [("2" * 40, False), ("3" * 40, True)])
+def test_cancelling_an_update_drops_only_the_step_for_that_release(world, monkeypatch, cancelled, lit):
+  # The agent's merge ran past its limit, then the owner cancelled it. The
+  # schedule is still on, so nothing else would put the dot out.
+  _stopped_for_owner("needs_help")
+
+  async def released():
+    return None
+
+  monkeypatch.setattr(platform_routes.deployment_control, "release_ended_binding", released)
+  monkeypatch.setattr(
+    platform_routes.platform_update, "cancel_unfinished_update",
+    lambda: {"target_sha": cancelled, "stage": "resolve"},
+  )
+
+  asyncio.run(platform_routes.cancel_unfinished_platform_update(None))
+
+  assert record.view()["needs_owner"] is lit
+
+
+def _cancel(target: str) -> None:
+  record.drop_cancelled_update(target)
+
+
+@pytest.mark.parametrize("stage", ["agent", "restart"])
+def test_cancelling_settles_the_step_a_run_still_waits_on(world, stage):
+  state, calls = world
+  state["status"] = _status(state="available", installed_release_sha="1" * 40)
+  record.write_state({
+    "schedule": _schedule(), "pending": record.pending_step(stage, "2" * 40, "resolver-chat"),
+  })
+
+  _cancel("2" * 40)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["pending"] is None
+  assert record.view()["needs_owner"] is False
+  assert not [call for call in calls if call[0] == "notify"]
+
+
+def test_cancelling_an_agent_merge_does_not_leave_it_reading_as_under_way(world):
+  def mutate(saved):
+    record.record_run(saved, "agent_fixing", target_sha="2" * 40)
+    saved["pending"] = record.pending_step("agent", "2" * 40)
+  record.update_state(mutate)
+
+  _cancel("2" * 40)
+
+  assert record.read_state()["last_run"]["outcome"] == "stopped_overlap"
+
+
+def test_cancelling_another_release_keeps_the_waiting_step(world):
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("agent", "2" * 40)})
+
+  _cancel("3" * 40)
+
+  assert record.read_state()["pending"]["target_sha"] == "2" * 40
+
+
+def test_a_tick_that_overlaps_a_cancel_records_nothing(world, monkeypatch):
+  state, calls = world
+  state["status"] = _status(state="conflict", installed_release_sha="1" * 40)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("agent", "2" * 40)})
+
+  def cancelled_meanwhile(pending):
+    _cancel("2" * 40)
+    return runner.RunResult("needs_help", "2" * 40)
+
+  monkeypatch.setattr(runner, "_until_limit", cancelled_meanwhile)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state().get("last_run") is None
+  assert record.view()["needs_owner"] is False
+  assert not [call for call in calls if call[0] == "notify"]
+
+
+@pytest.mark.parametrize("contained,lit", [(False, False), (True, True)])
+def test_with_the_schedule_off_only_an_update_that_can_finish_the_release_keeps_the_dot(
+  world, contained, lit,
+):
+  state, _ = world
+  if contained:
+    state["contained"].add(("2" * 40, "3" * 40))
+  state["status"] = _status(
+    installed_release_sha="1" * 40,
+    unfinished_update={"stage": "finish", "action": "restart", "target_sha": "3" * 40},
+  )
+  _schedule_turned_off("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is lit
+
+
+def test_the_shell_hears_every_change_of_the_record_including_silent_ones(world):
+  saved = {"schedule": AutoUpdateSchedule(enabled=False), "pending": record.pending_step("restart", "2" * 40)}
+  record.write_state(saved)
+  events = get_system_broadcast().subscribe()
+  try:
+    asyncio.run(runner.tick(_Session))  # turned_off: no notification
+    assert events.get_nowait() == {"type": "platform_auto_update_changed"}
+    record.update_state(lambda _: None)
+    assert events.empty()
+  finally:
+    get_system_broadcast().unsubscribe(events)

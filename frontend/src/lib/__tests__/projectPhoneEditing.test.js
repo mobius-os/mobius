@@ -32,7 +32,8 @@ const { default: CodeEditor, wrapsLines } = await vite.ssrLoadModule('/src/compo
 // depends on it loads its own copy of the module.
 const freshCodeEditor = name => vite.ssrLoadModule(`/src/components/Projects/CodeEditor.jsx?${name}`)
 const { default: HookedCodeEditor, loadCodeEditor: loadHookedEditor } = await vite.ssrLoadModule('/src/components/Projects/CodeEditor.jsx?hooks')
-const { default: ProjectFinder, diffLayoutFor } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
+const { diffLayoutFor } = await vite.ssrLoadModule('/src/components/Projects/DiffLayout.jsx')
 const { ProjectMoveRow } = await vite.ssrLoadModule('/src/components/Projects/ProjectFileTree.jsx?hooks')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { withRefs } = await import('./componentHooksHarness.mjs')

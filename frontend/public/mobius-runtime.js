@@ -89,6 +89,8 @@ const SIGNAL_DB_VERSION = 1;
 const LIST_DB_VERSION = 1;
 const LIST_CACHE_WRITE_CONCURRENCY = 8;
 const MAX_WRITE_OUTCOMES = 200;
+const KEPT_WRITE_OUTCOMES = 100;
+const awaitedOutcomes = /* @__PURE__ */ new Set();
 const MAX_CONFLICT_CONTEXT_BYTES = 65536;
 const CONFLICT_CONTEXT_BATCH_KIND = "mobius-conflict-context-batch";
 const MAX_PENDING_SIGNALS = 500;
@@ -96,6 +98,8 @@ const MAX_PENDING_SIGNAL_BYTES = 2097152;
 const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
+const CHANGE_DELIVERY = Object.freeze({ origin: "change" });
+const READ_DELIVERY = Object.freeze({ origin: "read" });
 const MAX_BLOB_BYTES = 26214400;
 const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
 const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
@@ -414,6 +418,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	const belongsToInstance = (record) => record && record.appId === appId && (appInstanceId ? record.appInstanceId === appInstanceId : !record.appInstanceId);
 	const belongsToSignalInstance = (record) => record && record.appId === appId && (appInstanceId ? record.appInstanceId === appInstanceId : !record.appInstanceId);
+	const keysFrom = (prefix) => IDBKeyRange.bound(prefix, prefix + "￿");
 	function outcomeKey(writeId) {
 		return appId + ":" + instanceKey + ":" + String(writeId);
 	}
@@ -435,31 +440,36 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			conflictContext: op.conflictContext ?? null,
 			status: extra.status,
 			version: extra.version,
-			refusedValue: op.method === "DELETE" ? null : op.data,
+			refusedValue: (state === "conflict" || state === "rejected") && op.method !== "DELETE" ? op.data : null,
 			ts: Date.now(),
 			consumed: false
 		};
 	}
 	function putOutcomeInStore(store, outcome) {
 		store.put(outcome);
+		const own = keysFrom(outcomeKey(""));
+		store.count(own).onsuccess = (e) => {
+			if (e.target.result > MAX_WRITE_OUTCOMES) dropOldOutcomes(store, own);
+		};
+	}
+	function dropOldOutcomes(store, own) {
 		const seen = [];
-		store.openCursor().onsuccess = (e) => {
+		store.openCursor(own).onsuccess = (e) => {
 			const cursor = e.target.result;
 			if (cursor) {
-				const v = cursor.value;
-				if (belongsToInstance(v)) seen.push({
-					key: v.key,
-					ts: v.ts || 0,
-					state: v.state,
-					consumed: v.consumed
+				const { key, ts, state, consumed } = cursor.value;
+				seen.push({
+					key,
+					ts: ts || 0,
+					state,
+					consumed
 				});
 				cursor.continue();
 				return;
 			}
-			if (seen.length <= MAX_WRITE_OUTCOMES) return;
 			seen.sort((a, b) => a.ts - b.ts);
-			const disposable = seen.filter(({ state, consumed }) => consumed === true || state === "confirmed" || state === "superseded");
-			for (const old of disposable.slice(0, seen.length - MAX_WRITE_OUTCOMES)) store.delete(old.key);
+			const disposable = seen.filter(({ key, state, consumed }) => !awaitedOutcomes.has(key) && (consumed === true || state === "confirmed" || state === "superseded"));
+			for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) store.delete(old.key);
 		};
 	}
 	function recordWriteOutcome(outcome) {
@@ -519,7 +529,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	function replayDeadLetters(cb) {
 		withStore(OUTCOME_STORE, "readwrite", (store) => {
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(outcomeKey(""))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const rec = cursor.value;
@@ -588,7 +598,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	function listPendingConflicts() {
 		return withStore(OUTCOME_STORE, "readonly", (store, box) => {
 			box.value = [];
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(outcomeKey(""))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const rec = cursor.value;
@@ -977,11 +987,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return next;
 	}
 	const subscribers = /* @__PURE__ */ new Map();
-	function notify(path, data) {
+	function notify(path, data, info = CHANGE_DELIVERY) {
 		const set = subscribers.get(path);
 		if (!set) return;
 		for (const cb of [...set]) try {
-			cb(data);
+			cb(data, info);
 		} catch (e) {}
 	}
 	async function send(op) {
@@ -1126,7 +1136,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		if (op.direct) return op.direct.durability === "queued" || op.direct.queued ? { queued: true } : { synced: true };
 		const result = await settle(path, op.writeId);
 		if (result.rejected) throw refusedWriteError(method, path, op.writeId, result);
-		return result.queued || result.superseded ? { queued: true } : { synced: true };
+		return result.synced ? { synced: true } : { queued: true };
 	}
 	function set(path, data) {
 		return plainWrite("set", path, async () => await hasIndexedDb() ? writeLocal(path, data, "json", null) : { direct: await writeDirect("set", path, data, "json", null) });
@@ -1320,10 +1330,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return null;
 		}
 	}
-	function listCacheRecords() {
+	function listCacheRecords(base) {
 		return withStore(CACHE_STORE, "readonly", (store, box) => {
 			box.value = [];
-			store.openCursor().onsuccess = (e) => {
+			store.openCursor(keysFrom(cacheKey(base))).onsuccess = (e) => {
 				const cursor = e.target.result;
 				if (!cursor) return;
 				const v = cursor.value;
@@ -1339,8 +1349,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	async function listCachePresent() {
-		return (await listCacheRecords()).filter((record) => record.present);
+	async function listCachePresent(base) {
+		return (await listCacheRecords(base)).filter((record) => record.present);
 	}
 	async function listWithStatusInner(prefix, options = {}) {
 		const norm = (prefix || "").replace(/^\/+|\/+$/g, "");
@@ -1383,7 +1393,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			seq: listingMutationSeq,
 			at: Date.now()
 		};
-		const cacheVersionsAtStart = new Map((await listCacheRecords()).map((record) => [record.path, record.ver ?? null]));
+		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
 		const server = await listServer(norm, options);
 		let complete = false;
 		let source = "derived";
@@ -1420,7 +1430,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				source = complete ? "cache" : "derived";
 				updatedAt = snapshot.updatedAt || null;
 			}
-			for (const c of await listCachePresent()) addDerived(c.path, c, !complete);
+			for (const c of await listCachePresent(base)) addDerived(c.path, c, !complete);
 		}
 		for (const op of await listOps()) if (op.method === "DELETE") {
 			const rest = restUnder(op.path);
@@ -1479,7 +1489,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version);
-			notify(path, data);
+			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
 	async function getInner(path, kind = "json") {
@@ -1628,9 +1638,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function settle(path, writeId) {
+		const awaited = writeId && outcomeKey(writeId);
+		if (awaited) awaitedOutcomes.add(awaited);
+		try {
+			return await settledResult(path, writeId);
+		} finally {
+			awaitedOutcomes.delete(awaited);
+		}
+	}
+	async function settledResult(path, writeId) {
 		await drainNow();
-		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const ops = await listOps();
+		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const stillQueued = writeId ? ops.some((op) => op.ver === writeId || op.seq === writeId) : ops.some((op) => op.path === path);
 		if (outcome && (outcome.state === "rejected" || outcome.state === "conflict")) return {
 			rejected: true,
@@ -1644,16 +1663,20 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			path: outcome.path,
 			writeId: outcome.writeId
 		};
-		if (stillQueued) return {
-			queued: true,
-			path,
-			writeId
-		};
-		return {
+		if (outcome) return {
 			synced: true,
 			path,
 			writeId,
-			version: outcome && outcome.version
+			version: outcome.version
+		};
+		return stillQueued ? {
+			queued: true,
+			path,
+			writeId
+		} : {
+			unconfirmed: true,
+			path,
+			writeId
 		};
 	}
 	function throwIfAborted(signal) {
@@ -1715,6 +1738,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			writeId: op.writeId,
 			retryable: false
 		});
+		if (result.unconfirmed) throw new DurableWriteError(`mobius.storage.durableWrite: the result for ${path} is no longer known; read it before saving again`, {
+			code: "unconfirmed",
+			path,
+			writeId: op.writeId,
+			retryable: true
+		});
 		return {
 			durability: result.queued ? "queued" : "synced",
 			path,
@@ -1775,15 +1804,15 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			subscribers.set(path, set);
 		}
 		let delivered = false;
-		const wrapped = (v) => {
+		const wrapped = (v, info) => {
 			delivered = true;
-			cb(v);
+			cb(v, info);
 		};
 		set.add(wrapped);
 		getter(path).then((v) => {
 			if (set.has(wrapped) && !delivered) {
 				delivered = true;
-				cb(v);
+				cb(v, READ_DELIVERY);
 			}
 		}).catch(() => {});
 		return () => {
@@ -1979,6 +2008,10 @@ function createUseDocument(storage, reactProvider = null) {
 				value: initialValue,
 				base: null,
 				version: null,
+				opSeq: 0,
+				refreshSeq: 0,
+				readFloor: 0,
+				writeTicket: null,
 				chain: Promise.resolve()
 			};
 		}, [path, enabled]);
@@ -1995,7 +2028,7 @@ function createUseDocument(storage, reactProvider = null) {
 			status: enabled ? "loading" : "idle",
 			lastError: null
 		}));
-		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+		const showValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
 			owner.value = value;
 			setState((previous) => previous.controller === owner ? {
 				controller: owner,
@@ -2004,20 +2037,29 @@ function createUseDocument(storage, reactProvider = null) {
 				lastError
 			} : previous);
 		}, []);
+		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+			owner.readFloor = owner.opSeq;
+			showValue(owner, value, status, lastError);
+		}, [showValue]);
 		const refresh = React.useCallback(async () => {
 			if (!enabled) return controller.value;
+			const seq = ++controller.opSeq;
+			controller.refreshSeq = seq;
+			const superseded = () => seq !== controller.refreshSeq || seq <= controller.readFloor;
 			try {
 				const loaded = storage.getWithVersion ? await storage.getWithVersion(path, "json") : {
 					value: await storage.get(path),
 					version: void 0
 				};
+				if (superseded()) return controller.value;
 				const next = loaded.value == null ? initialValue : loaded.value;
 				const reconciled = reconcileIdentity(controller.value, next, identity);
 				controller.base = reconciled;
 				controller.version = loaded.version || null;
-				setValue(controller, reconciled, "ready", null);
+				showValue(controller, reconciled, "ready", null);
 				return reconciled;
 			} catch (e) {
+				if (superseded()) throw e;
 				setState((previous) => previous.controller === controller ? {
 					controller,
 					value: controller.value,
@@ -2037,7 +2079,7 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			showValue
 		]);
 		React.useEffect(() => {
 			let alive = true;
@@ -2050,14 +2092,19 @@ function createUseDocument(storage, reactProvider = null) {
 			});
 			if (!enabled) return void 0;
 			refresh().catch(() => {});
-			const unsub = storage.subscribe(path, (next) => {
+			const unsub = storage.subscribe(path, (next, info) => {
 				if (!alive) return;
 				const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity);
 				controller.base = value;
-				setValue(controller, value, "ready", null);
+				if (info && info.origin === "read") showValue(controller, value, "ready", null);
+				else if (controller.writeTicket != null) {
+					controller.readFloor = Math.max(controller.readFloor, controller.writeTicket);
+					showValue(controller, value, "ready", null);
+				} else setValue(controller, value, "ready", null);
 			});
 			return () => {
 				alive = false;
+				controller.readFloor = controller.opSeq;
 				if (unsub) unsub();
 			};
 		}, [
@@ -2067,7 +2114,8 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			refresh,
-			setValue
+			setValue,
+			showValue
 		]);
 		const update = React.useCallback((fn) => {
 			if (!enabled) return Promise.reject(/* @__PURE__ */ new Error("useDocument is idle; provide a document path before updating"));
@@ -2095,6 +2143,8 @@ function createUseDocument(storage, reactProvider = null) {
 						merged: reconciled,
 						path
 					}) : makeConflictContext;
+					controller.writeTicket = ++controller.opSeq;
+					controller.readFloor = controller.writeTicket;
 					try {
 						const result = await storage.durableWrite(path, reconciled, {
 							kind: "json",
@@ -2102,11 +2152,13 @@ function createUseDocument(storage, reactProvider = null) {
 							...mode === "cas" && !version ? { ifNoneMatch: true } : {},
 							...conflictContext === void 0 ? {} : { conflictContext }
 						});
+						controller.writeTicket = null;
 						controller.base = reconciled;
 						controller.version = result.version || version || null;
-						setValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
+						showValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
 						return result;
 					} catch (e) {
+						controller.writeTicket = null;
 						if (e && e.code === "conflict" && mode === "cas" && attempt < maxRetries) {
 							attempt += 1;
 							continue;
@@ -2141,7 +2193,8 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			setValue,
+			showValue
 		]);
 		const setDoc = React.useCallback((next) => update(() => next), [update]);
 		const visibleState = state.controller === controller ? state : {

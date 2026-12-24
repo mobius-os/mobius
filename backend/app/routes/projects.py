@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import json
@@ -36,7 +37,7 @@ from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
-  project_drawer, project_git, project_search, providers, questions, settled, workspace_files,
+  project_drawer, project_git, project_history, project_search, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
 from app.recovery_notifications import (
@@ -584,6 +585,18 @@ def _invite_hash(secret: str) -> str:
 
 def _presence_actor(principal: ProjectPrincipal) -> str:
   return f"member:{principal.member_id}" if principal.member_id else "owner"
+
+
+def _is_room_agents_own_claim(request: Request, chat_id: str | None) -> bool:
+  """Whether a locked-down project agent (``project_agent_access``) makes this
+  request. Its key carries the owner's authority, so it may claim only as its
+  own chat: never as a person or as another agent."""
+  key = getattr(request.state, "agent_key", None)
+  if key is None:
+    return False
+  if chat_id != key.chat:
+    raise HTTPException(403, "An agent can claim work only for its own chat: send your CHAT_ID as chat_id.")
+  return True
 
 
 def _claim_view(row: models.ProjectWorkClaim) -> dict[str, Any]:
@@ -1959,7 +1972,15 @@ def list_project_work_claims(
     models.ProjectWorkClaim.project_id == project.id,
     models.ProjectWorkClaim.expires_at > now,
   ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
-  return {"claims": [_claim_view(row) for row in rows]}
+  from app.agent_coordination import private_names_for
+  private = private_names_for(
+    db, "owner" if principal.is_owner else f"member:{principal.member_id}",
+    [str(row.chat_id) for row in rows if row.chat_id],
+  )
+  return {"claims": [
+    {**_claim_view(row), "display_name": private.get(str(row.chat_id), row.display_name)}
+    for row in rows
+  ]}
 
 
 @router.put(
@@ -1968,15 +1989,22 @@ def list_project_work_claims(
 def put_project_work_claim(
   project_id: str,
   body: ProjectWorkClaimWrite,
+  request: Request,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
   now = now_naive_utc()
+  # A member's agent claims for itself; to the owner, members' chats do not exist.
+  own_claim = _is_room_agents_own_claim(request, body.chat_id)
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = _owner_project_chats(db).filter(
+    chats = (
+      db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+      if own_claim else _owner_project_chats(db)
+    )
+    chat = chats.filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
     ).first()
@@ -2048,11 +2076,13 @@ def put_project_work_claim(
 )
 def delete_project_work_claim(
   project_id: str,
+  request: Request,
   chat_id: str | None = Query(default=None, max_length=64),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
+  _is_room_agents_own_claim(request, chat_id)
   if chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can release an agent claim.")
@@ -3110,6 +3140,15 @@ def read_project_file(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
+  held = None
+  if not download:
+    from app import text_sessions
+    # Whether the file's co-editing session holds typing it could not write
+    # yet: an editor keeps its own typing on top unsaved until it is not.
+    # Asked before the file is read: asked after, typing written in between
+    # would be missing from this text with nothing held any more, which reads
+    # as someone having removed it.
+    held = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
   try:
     payload, media_type = workspace_files.read_file(target, path)
   except FileNotFoundError as exc:
@@ -3117,10 +3156,7 @@ def read_project_file(
   except OverflowError as exc:
     raise HTTPException(413, "File is too large to open in Projects.")
   if not download and payload is not None:
-    from app import text_sessions
-    # Whether the file's co-editing session holds typing it could not write
-    # yet: an editor keeps its own typing on top unsaved until it is not.
-    payload["held"] = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
+    payload["held"] = held
     return payload
   revision = workspace_files.file_revision(target)
   return FileResponse(
@@ -3144,6 +3180,160 @@ def _project_git(db: Session, project: models.Project):
       yield
   except project_git.GitProjectError as exc:
     raise HTTPException(409, str(exc)) from exc
+
+
+@dataclass(frozen=True)
+class _HistoryReader:
+  """Who is looking at a project's versions: the owner sees all of them, a
+  member those made since they joined (``project_history.seen_from``)."""
+  project: project_history.Recorded
+  me: str
+  owner_name: str
+  since: str | None = None
+
+  def view(self, version: project_history.Version) -> dict[str, Any]:
+    authors = []
+    for actor in (version.actor, *version.others):
+      theirs = actor.key.startswith("member:")
+      author = {
+        "name": actor.name if theirs else self.owner_name,
+        "you": actor.key == self.me if theirs else self.me == "owner",
+        "agent": actor.is_agent,
+      }
+      if author not in authors:
+        authors.append(author)
+    return {
+      "id": version.id, "title": version.title, "at": version.at, "authors": authors,
+      "first": version.first, "undoes": version.undoes, "undone_by": version.undone_by,
+      "file_count": len(version.files), "aside": list(version.aside[:3]), "aside_count": len(version.aside),
+      "files": [dataclasses.asdict(file) for file in version.files[:project_history.FILES_LISTED]],
+    }
+
+
+async def _history_reader(
+  db: Session, project_id: str, principal: ProjectPrincipal, minimum_role: str = "viewer",
+) -> _HistoryReader | None:
+  """None when Möbius does not keep the project's history (an app's own)."""
+  _project_for(db, project_id, principal, minimum_role)
+  project = await asyncio.to_thread(project_history.recorded_project, project_id)
+  if project is None:
+    return None
+  if principal.is_owner:
+    return _HistoryReader(project, "owner", project.owner.name)
+  since = await project_history.admit(project_id, principal.member_id)
+  if since is None:
+    raise HTTPException(503, "Changes are not ready yet. Try again in a moment.")
+  return _HistoryReader(project, _presence_actor(principal), await _owner_label(db, principal.owner), since)
+
+
+async def _version_reader(
+  db: Session, project_id: str, principal: ProjectPrincipal, minimum_role: str = "viewer",
+) -> _HistoryReader:
+  reader = await _history_reader(db, project_id, principal, minimum_role)
+  if reader is None:
+    raise HTTPException(409, "Möbius does not keep this project's history by itself.")
+  return reader
+
+
+@router.get("/{project_id}/history")
+async def get_project_history(
+  project_id: str,
+  before: str | None = Query(default=None, max_length=64),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The versions Möbius saved of this project by itself, newest first
+  (``project_history``); ``recorded`` is False for one it does not keep, and
+  ``paused`` says that new changes are not kept until there is room."""
+  reader = await _history_reader(db, project_id, principal)
+  if reader is None:
+    return {"recorded": False, "paused": False, "versions": [], "more": False}
+  await project_history.catch_up(reader.project)
+  page = 50
+  try:
+    found = await asyncio.to_thread(
+      project_history.versions, project_id, limit=page + 1, before=before, since=reader.since,
+    )
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version is not in this project's history.") from None
+  return {
+    "recorded": True, "paused": await asyncio.to_thread(project_history.paused, project_id),
+    "versions": [reader.view(version) for version in found[:page]], "more": len(found) > page,
+  }
+
+
+@router.get("/{project_id}/history/{version_id}")
+async def get_project_version(
+  project_id: str,
+  version_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """One version, however old it is (an open tab shows it without the list)."""
+  reader = await _version_reader(db, project_id, principal)
+  try:
+    return reader.view(await asyncio.to_thread(project_history.version, project_id, version_id, since=reader.since))
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version is not in this project's history.") from None
+
+
+@router.get("/{project_id}/history/{version_id}/diff")
+async def get_project_version_diff(
+  project_id: str,
+  version_id: str,
+  path: str = Query(min_length=1, max_length=2048),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """What one version did to one file."""
+  reader = await _version_reader(db, project_id, principal)
+  try:
+    return await asyncio.to_thread(project_history.file_diff, project_id, version_id, path, since=reader.since)
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version did not change this file.") from None
+
+
+@router.post(
+  "/{project_id}/history/{version_id}/undo", dependencies=[Depends(reject_cross_site)],
+)
+async def undo_project_version(
+  project_id: str,
+  version_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Take one version's changes back, or with an undo's own id put them back.
+  It lands through the project's write path as one changeset. ``changed`` is 0
+  when there was nothing left to do; ``missed`` names files that could not be
+  changed after all."""
+  reader = await _version_reader(db, project_id, principal, "editor")
+  project = reader.project
+  try:
+    with _storage_refusals():
+      async with fs_locks.source_dir_lock(str(project.root)):
+        undone = await settled.run_settled(
+          project_history.undo, project, version_id, project_history.Actor(*_change_actor(principal)),
+          since=reader.since,
+        )
+  except project_history.NoSuchVersion:
+    raise HTTPException(404, "That version cannot be undone.") from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
+  except project_history.ChangedSince as exc:
+    raise HTTPException(409, {
+      "code": "changed_since", "paths": exc.paths, "titles": exc.titles, "taken": exc.taken,
+      "message": "Later changes are in the way, so nothing was undone.",
+    }) from None
+  except project_history.NoRoom:
+    raise HTTPException(507, {
+      "code": "storage_low",
+      "message": "Möbius is low on storage, so nothing was undone. Free up some space and try again.",
+    }) from None
+  _publish_landed(db, project.id, undone.outcomes)
+  project_history.announce(project.id)
+  return {
+    "version": undone.version, "changed": len(undone.outcomes) - len(undone.missed), "missed": undone.missed,
+  }
 
 
 @router.get("/{project_id}/git/status")
@@ -3318,24 +3508,26 @@ def get_project_git_remote(
 @router.post(
   "/{project_id}/git/remote", dependencies=[Depends(reject_cross_site)],
 )
-def connect_project_git_remote(
+async def connect_project_git_remote(
   project_id: str,
   body: ProjectRemoteConnect,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
+  root = _project_root(project)
+
+  def connect() -> dict:
+    # The owner's choice, kept outside the project's folder: a confined
+    # project's fetch and push reach only this repository.
+    project.github_repository = project_git.connect_github_remote(root, body.repository)
+    db.commit()
+    return project_git.project_remote_status(root)
+
   with _project_git(db, project):
-    repository = project_git.connect_github_remote(_project_root(project), body.repository)
-  # The owner's choice, kept outside the project's folder: a confined
-  # project's fetch and push reach only this repository.
-  project.github_repository = repository
-  db.commit()
-  with _project_git(db, project):
-    return {
-      **project_git.project_remote_status(_project_root(project)),
-      "github_connected": github_auth.get_token() is not None,
-    }
+    async with fs_locks.source_dir_lock(str(root)):
+      status = await settled.run_settled(connect)
+  return {**status, "github_connected": github_auth.get_token() is not None}
 
 
 def _require_project_github_connection() -> None:

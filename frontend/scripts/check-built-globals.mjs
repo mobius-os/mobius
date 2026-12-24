@@ -53,7 +53,7 @@ const ALLOWED_GLOBALS = new Set([
   'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLCanvasElement', 'HTMLElement',
   'HTMLFormElement', 'HTMLImageElement', 'HTMLInputElement', 'HTMLVideoElement',
   'Image', 'ImageBitmap', 'ImageData', 'ImageDecoder',
-  'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
+  'IDBKeyRange', 'indexedDB', 'innerHeight', 'IntersectionObserver', 'KeyboardEvent', 'localStorage', 'location', 'matchMedia',
   'MessageChannel', 'MessageEvent', 'MutationObserver', 'navigation',
   'navigator', 'Node', 'NodeFilter', 'Notification', 'OffscreenCanvas', 'Path2D',
   'performance',

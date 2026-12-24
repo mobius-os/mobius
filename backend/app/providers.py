@@ -432,6 +432,68 @@ def skills_enabled(data_dir: str) -> bool:
   return bool(_load_agent_settings(data_dir).get("skills_enabled") is True)
 
 
+# The compaction limits the owner may choose, in tokens. Claude Code accepts
+# 100k and up; no Claude model has a window above 1M.
+CLAUDE_COMPACT_WINDOW_MIN = 100_000
+CLAUDE_COMPACT_WINDOW_MAX = 1_000_000
+
+
+def claude_compact_window(data_dir: str) -> int | None:
+  """The context size at which the owner wants Claude chats compacted.
+
+  None leaves Anthropic's own default, which it adjusts remotely. An absent or
+  out-of-range value reads as None, so a bad file never changes compaction.
+  """
+  value = _load_agent_settings(data_dir).get("claude_compact_window")
+  if type(value) is not int:
+    return None
+  in_range = CLAUDE_COMPACT_WINDOW_MIN <= value <= CLAUDE_COMPACT_WINDOW_MAX
+  return value if in_range else None
+
+
+# Anthropic's default compaction size, used until Claude Code reports the
+# current one after a reply. Anthropic adjusts it remotely, per model, and
+# rarely, so a reported size is not asked for again within the hour.
+CLAUDE_DEFAULT_COMPACT_WINDOW = 400_000
+_COMPACT_WINDOW_RECHECK_SECONDS = 60 * 60
+# model -> (reported size, time.monotonic() of the report)
+_reported_compact_windows: dict[str, tuple[int, float]] = {}
+
+
+def remember_default_compact_window(model: str, window: int) -> None:
+  """Keep the default compaction size Claude Code reported for ``model``."""
+  _reported_compact_windows[model] = (window, time.monotonic())
+
+
+def default_compact_window_is_recent(model: str) -> bool:
+  """Whether ``model``'s reported default is new enough not to ask again."""
+  reported = _reported_compact_windows.get(model)
+  return (
+    reported is not None
+    and time.monotonic() - reported[1] < _COMPACT_WINDOW_RECHECK_SECONDS
+  )
+
+
+def _with_compact_windows(
+  data_dir: str, entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+  """Claude's models with the size at which their chats compact now."""
+  chosen = claude_compact_window(data_dir)
+
+  def compact_window(entry: dict[str, Any]) -> int:
+    reported, _ = _reported_compact_windows.get(
+      entry["id"], (CLAUDE_DEFAULT_COMPACT_WINDOW, 0.0),
+    )
+    limit = chosen or reported
+    return min(limit, entry["context_window"])
+
+  return [
+    {**entry, "compact_window": compact_window(entry)}
+    if entry.get("context_window") else entry
+    for entry in entries
+  ]
+
+
 def write_agent_settings(data_dir: str, settings: dict) -> bool:
   """Persists `settings` to /data/shared/agent-settings.json.
 
@@ -1035,6 +1097,11 @@ class ClaudeProvider(BaseProvider):
     if creds.exists():
       env["CLAUDE_CONFIG_DIR"] = str(creds.parent)
     env.update(CLAUDE_CLI_POLICY_ENV)
+    compact_window = claude_compact_window(data_dir)
+    if compact_window is not None:
+      # Outranks Anthropic's remote default; Claude Code caps it at the
+      # model's real window, so smaller models are unaffected.
+      env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
     # Per-chat agent-browser session.  Every agent-browser invocation
     # spawned by the SDK runner picks up AGENT_BROWSER_SESSION via env,
     # so each chat gets its own isolated Chrome instance and they
@@ -1087,7 +1154,7 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.179.0 with the fork's MCP-isolation, native-helper and
+# Traced on Codex 0.180.0 with the fork's MCP-isolation, native-helper and
 # tool-off overrides against a local fake Responses endpoint. Code-mode
 # models (gpt-5.6-sol, gpt-6-sol and gpt-6.2-sol) send their functions via
 # additional_tools; exec still fails with "code-mode host is disabled".
@@ -1100,7 +1167,7 @@ CODEX_FOREIGN_MODEL_TEXT_OFF = (
 # both `tools` and any `additional_tools` input item. A test fails while it
 # differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
 # unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.179.0"
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.180.0"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",
@@ -2361,6 +2428,13 @@ def _apply_app_model_declarations(
     get_system_broadcast().publish({"type": "model_providers_changed"})
 
 
+def selectable_provider_ids(data_dir: str) -> list[str]:
+  """Registered providers whose owner switch is on, in registry order: the
+  providers spawn_agent offers (``MOBIUS_HELPER_PROVIDERS``)."""
+  settings = _load_agent_settings(data_dir)
+  return [pid for pid in PROVIDERS if _provider_enabled(settings, pid)]
+
+
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
   """Whether a registered provider has an active, declared model connection."""
   provider = PROVIDERS.get(provider_id)
@@ -3475,6 +3549,9 @@ async def model_registry_snapshot(
     defaults = DEFAULT_BACKGROUND_MODELS.copy()
     broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
 
+  # Outside the catalog cache, so a changed limit shows at once.
+  if "claude" in models:
+    models["claude"] = _with_compact_windows(data_dir, models["claude"])
   replacements = {}
   if broker is not None:
     models["mobius"] = broker["models"]

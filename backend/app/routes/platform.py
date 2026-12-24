@@ -55,6 +55,7 @@ from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 log = logging.getLogger("mobius.platform")
@@ -438,7 +439,9 @@ async def cancel_unfinished_platform_update(
   try:
     # A replacement that already ended must not keep the update bound.
     await deployment_control.release_ended_binding()
-    await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    dropped = await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    if dropped:
+      await asyncio.to_thread(platform_auto_update.drop_cancelled_update, dropped["target_sha"])
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
@@ -549,6 +552,7 @@ def restart_platform(
 
 
 def _restarting_response() -> JSONResponse:
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:

@@ -84,7 +84,7 @@ def test_advised_size_is_not_reported_as_reclaimed_memory(tmp_path, monkeypatch)
   path = tmp_path / 'cold.bin'
   path.write_bytes(b'x' * 8192)
   samples = iter([100, 120])  # Concurrent work can increase cache during cleanup.
-  monkeypatch.setattr(file_cache, '_cached_file_bytes', lambda: next(samples))
+  monkeypatch.setattr(file_cache, 'cached_file_bytes', lambda: next(samples))
   monkeypatch.setattr(os, 'posix_fadvise', lambda *args: None)
   result = file_cache.reclaim_file_cache([path])
   assert result['advised_file_bytes'] == 8192
@@ -215,7 +215,7 @@ def test_background_work_cleanup_covers_every_repository_pack_but_no_chat_profil
 def test_periodic_release_waits_for_the_floor(tmp_path, monkeypatch, cached):
   """A quiet instance, or one without a readable cgroup, is left alone."""
   calls = []
-  monkeypatch.setattr(file_cache, "_cached_file_bytes", lambda: cached)
+  monkeypatch.setattr(file_cache, "cached_file_bytes", lambda: cached)
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", calls.append)
 
   assert file_cache.reclaim_accumulated_cache(tmp_path) is None
@@ -234,7 +234,7 @@ def test_periodic_release_frees_what_a_long_turn_keeps_hot(tmp_path, monkeypatch
   calls = []
   floor = file_cache.ACCUMULATED_CACHE_FLOOR_BYTES
   monkeypatch.setattr(
-    file_cache, "_cached_file_bytes", _readings(floor, floor - 50 * 1024 * 1024),
+    file_cache, "cached_file_bytes", _readings(floor, floor - 50 * 1024 * 1024),
   )
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", calls.append)
 
@@ -254,7 +254,7 @@ def test_periodic_release_claims_no_drop_when_the_counter_only_grew(
   so the drop floors at zero and the caller stays quiet."""
   floor = file_cache.ACCUMULATED_CACHE_FLOOR_BYTES
   monkeypatch.setattr(
-    file_cache, "_cached_file_bytes", _readings(floor, floor + 10 * 1024 * 1024),
+    file_cache, "cached_file_bytes", _readings(floor, floor + 10 * 1024 * 1024),
   )
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", lambda _path: None)
 
@@ -281,3 +281,33 @@ def test_resident_bytes_is_zero_for_an_empty_file_and_unknown_for_anything_else(
   assert file_cache.resident_bytes(tmp_path / "missing.bin") is None
   assert file_cache.resident_bytes(link) is None
   assert file_cache.resident_bytes(tmp_path) is None
+
+
+def test_frontend_tool_cleanup_lists_the_large_files_once_per_install(
+  tmp_path, monkeypatch,
+):
+  large = b"x" * file_cache.WORTH_ADVISING_BYTES
+  frontend, baked, node = tmp_path / "frontend", tmp_path / "baked", tmp_path / "node"
+  frontend.mkdir()
+  baked.mkdir()
+  (frontend / "node_modules").symlink_to(baked, target_is_directory=True)
+  (baked / "small.js").write_bytes(b"x")
+  (baked / "bundle.js").write_bytes(large)
+  node.write_bytes(large)
+  monkeypatch.setattr(file_cache.shutil, "which", lambda _name: str(node))
+  advised, walks = [], []
+  monkeypatch.setattr(file_cache, "reclaim_file_cache", lambda paths: advised.append(set(paths)))
+  walk = file_cache.files_at_least
+  monkeypatch.setattr(
+    file_cache, "files_at_least", lambda *args: walks.append(args) or walk(*args),
+  )
+
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  assert advised == [{baked / "bundle.js", node}] * 2
+  assert len(walks) == 1
+
+  (baked / "added.js").write_bytes(large)
+  (baked / ".package-lock.json").write_text("{}")
+  file_cache.reclaim_frontend_tool_cache(frontend)
+  assert advised[-1] == {baked / "bundle.js", baked / "added.js", node}

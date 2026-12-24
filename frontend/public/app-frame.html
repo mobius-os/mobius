@@ -125,7 +125,9 @@
     if (msg.type === 'moebius:storage-change') {
       var callback = subscriptions.get(msg.subscriptionId);
       if (callback) {
-        try { callback(msg.value); } catch (error) {}
+        // Only the two known origins cross into the app; anything else is a change.
+        var info = { origin: msg.origin === 'read' ? 'read' : 'change' };
+        try { callback(msg.value, info); } catch (error) {}
       }
       return;
     }

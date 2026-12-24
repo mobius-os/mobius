@@ -16,6 +16,7 @@ caller runs it in a worker thread.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import time
@@ -123,7 +124,7 @@ def collect_signals(
     waits = (_soonest_chat_wait(db, now), _soonest_chat_park(db))
     last_turn_end = _latest_turn_end(db, now)
   update_busy, update_due = _automatic_update(now)
-  cron = _cron_reading((crontab or _crontab).text(), now, since)
+  cron = _cron_reading((crontab or _crontab).text(), now, since, cron_daemon_started())
   raw_jobs = running_raw_cron_jobs()
   return SleepSignals(
     work_busy=(
@@ -257,12 +258,15 @@ class _CronReading:
   lines: int
 
 
-def _cron_reading(text: str | None, now: datetime, since: datetime | None) -> _CronReading:
+def _cron_reading(
+  text: str | None, now: datetime, since: datetime | None,
+  cron_started: datetime | None = None,
+) -> _CronReading:
   if text is None:
     # Without the crontab, neither verdict can rule out a job.
     return _CronReading(_CronSignals(("crontab unreadable",)), _CronSignals(), 0)
   zone = ZoneInfo(cron_tz.server_timezone_name())
-  lines = cron_next.crontab_lines(text, zone)
+  lines = cron_next.crontab_lines(text, zone, cron_started)
   raw = [line for line in lines if not line.managed_app_job]
   app = [line for line in lines if line.managed_app_job]
   return _CronReading(_cron_signals(raw, now, since), _cron_signals(app, now, since), len(lines))
@@ -284,7 +288,17 @@ def _fired_between(line: cron_next.CronLine, since: datetime | None, now: dateti
   if since is None:
     return False
   fire_at = line.next_fire(since)
-  return fire_at is not None and fire_at <= now
+  if fire_at is not None and fire_at <= now:
+    return True
+  started = line.cron_started
+  if started is None or started <= since:
+    return False
+  # Cron was started or replaced between the looks. The running daemon's start
+  # says nothing about what its predecessor ran, and that one's start is
+  # unknown: it may have started in a repeated hour and run a fixed-time line
+  # there. Count such a run before the current daemon took over.
+  earlier = line.next_fire(since, repeated_hour_runs=True)
+  return earlier is not None and earlier <= min(started, now)
 
 
 def _soonest_cron(lines: list[cron_next.CronLine], now: datetime) -> DueItem | None:
@@ -308,10 +322,7 @@ def running_raw_cron_jobs(proc_root: Path = PROC_ROOT) -> tuple[str, ...]:
   job's shell. Supervised jobs are skipped because their lock already reports.
   """
   table = _process_table(proc_root)
-  daemons = {
-    pid for pid, (parent, comm) in table.items()
-    if comm == _CRON_DAEMON_COMM and table.get(parent, (0, ""))[1] != _CRON_DAEMON_COMM
-  }
+  daemons = _cron_daemons(table)
   job_forks = {pid for pid, (parent, _) in table.items() if parent in daemons}
   shells = [pid for pid, (parent, _) in table.items() if parent in job_forks]
   commands = [_command_line(proc_root, pid) for pid in shells]
@@ -319,6 +330,47 @@ def running_raw_cron_jobs(proc_root: Path = PROC_ROOT) -> tuple[str, ...]:
     _job_label(argv) for argv in commands
     if argv and not app_cron.invokes_installed_runner(_cron_job_words(argv))
   )
+
+
+def cron_daemon_started(proc_root: Path = PROC_ROOT) -> datetime | None:
+  """When the running cron daemon started; ``None`` when that cannot be read.
+
+  A daemon started after a clock was set back runs fixed-time jobs in the
+  repeated hour (see ``cron_next.next_fire``). With several, the latest counts.
+  """
+  try:
+    boot = next(
+      int(line.split()[1]) for line in (proc_root / "stat").read_text().splitlines()
+      if line.startswith("btime ")
+    )
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+  except (OSError, StopIteration, ValueError, IndexError):
+    return None
+  starts = [
+    started for pid in _cron_daemons(_process_table(proc_root))
+    if (started := _start_ticks(proc_root, pid)) is not None
+  ]
+  if not starts:
+    return None
+  return datetime.fromtimestamp(boot + max(starts) / ticks_per_second, UTC)
+
+
+def _cron_daemons(table: dict[int, tuple[int, str]]) -> set[int]:
+  """The cron daemons: ``cron`` processes whose parent is not cron (a job fork)."""
+  return {
+    pid for pid, (parent, comm) in table.items()
+    if comm == _CRON_DAEMON_COMM and table.get(parent, (0, ""))[1] != _CRON_DAEMON_COMM
+  }
+
+
+def _start_ticks(proc_root: Path, pid: int) -> int | None:
+  """Field 22 of ``/proc/<pid>/stat``: clock ticks from boot to the process start."""
+  try:
+    stat = (proc_root / str(pid) / "stat").read_text()
+  except OSError:
+    return None
+  fields = stat.rpartition(")")[2].split()  # fields from the third, the state
+  return int(fields[19]) if len(fields) > 19 and fields[19].isdigit() else None
 
 
 def _process_table(proc_root: Path) -> dict[int, tuple[int, str]]:

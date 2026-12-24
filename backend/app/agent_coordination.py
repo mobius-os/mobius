@@ -476,10 +476,15 @@ def private_names(db: Session, reader_chat_id: str, chat_ids) -> dict[str, str]:
     str(chat_id) for chat_id in dict.fromkeys(chat_ids)
     if chat_id and str(chat_id) != reader_chat_id
   ]
-  if not ids:
+  return private_names_for(db, person_of(db, reader_chat_id), ids) if ids else {}
+
+
+def private_names_for(db: Session, viewer: str, chat_ids: list[str]) -> dict[str, str]:
+  """``private_names`` for a person (``person_of``) rather than their agent."""
+  if not chat_ids:
     return {}
-  above = _delegations_above(db, ids)
-  hidden = _hidden_from(db, person_of(db, reader_chat_id), ids, above)
+  above = _delegations_above(db, chat_ids)
+  hidden = _hidden_from(db, viewer, chat_ids, above)
   people = _people_of(db, list(hidden), above) if hidden else {}
   return {
     chat_id: f"an agent of {people.get(chat_id, 'the owner')}"
@@ -3029,9 +3034,10 @@ def build_coordination_context_delivery(
       models.ProjectWorkClaim.project_id == scope["id"],
       models.ProjectWorkClaim.expires_at > now_naive_utc(),
     ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
+    private = private_names(db, chat_id, [row.chat_id for row in claim_rows])
     claims = [{
       "actor_kind": row.actor_kind,
-      "display_name": row.display_name,
+      "display_name": private.get(str(row.chat_id), row.display_name),
       "chat_id": row.chat_id,
       "path": row.path,
       "summary": row.summary,
@@ -3076,7 +3082,8 @@ def build_coordination_context_delivery(
       "Before materially editing Project files, claim your relative path with "
       f"mapi -X PUT /api/projects/{scope['id']}/work-claim using CHAT_ID, path, "
       "and summary; refresh while work continues and DELETE the same endpoint "
-      "with chat_id when done. Claims coordinate work but never override files "
+      "with chat_id when done. Everyone in the Project can read a claim's path "
+      "and summary. Claims coordinate work but never override files "
       "or owner instructions."
     )
   text = "\n".join([

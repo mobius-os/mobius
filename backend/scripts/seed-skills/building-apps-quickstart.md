@@ -59,6 +59,13 @@ purpose instead of duplicating it:
 Call the `list_apps` tool. It returns compact identities; do not rebuild a
 `curl | python` pipeline or print the full capability payload.
 
+When the request is for something others would want too (a habit tracker, a
+shared board), call it again with `official: true`. If an official app covers
+it, don't build a copy: link its `store_page` and record one `owner_input`
+question, with that app as the recommended choice and building their own as the
+other. Suggest only official apps; partners find community apps in the App Store
+themselves.
+
 Do not search GitHub or the App Store for a uniquely named personal app.
 Search the wider ecosystem only when the partner asked for something
 installable/shareable, named an existing product, or the request is likely to
@@ -180,6 +187,12 @@ uses:
 List every imported sibling source file in `source_files`. Keep
 `offline_capable` false for a new app and preserve an existing app's value on
 update; see `building-apps.md` if offline use is a real product promise.
+
+If the app needs a Debian package, a Python package or a global npm tool in the
+container, declare it in the manifest too, or it is lost on the next container
+image; see "Dependencies" in `platform-maintenance.md`. This adds no libraries
+to the app's page code, which imports only the supported list
+(`building-apps.md`, "Libraries").
 
 Privileged grants (`manage_apps`, `manage_skills`, `github_access`,
 `github_connect`, `filesystem_access`, `connections_manage`, `connect_manage`)

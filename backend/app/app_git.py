@@ -75,6 +75,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
@@ -573,6 +574,48 @@ def ref_root_files(source_dir: str | Path, ref: str) -> set[str]:
   return names
 
 
+_failures: ContextVar[list[str] | None] = ContextVar("git_failures", default=None)
+
+
+@contextmanager
+def collect_failures() -> Iterator[list[str]]:
+  """List the steps that could not finish while this is open.
+
+  Many readers turn a failure into an empty or negative answer, which is fine to
+  show once. A caller that keeps an answer asks here whether any step of it
+  failed. The Git runners report their own commands; code that swallows any other
+  error of a proof reports it with ``note_failure``."""
+  failures: list[str] = []
+  token = _failures.set(failures)
+  try:
+    yield failures
+  finally:
+    _failures.reset(token)
+
+
+def note_failure(step: str) -> None:
+  """Report a step that could not finish to an open ``collect_failures``."""
+  failures = _failures.get()
+  if failures is not None:
+    failures.append(step)
+
+
+def reports_failure(run):
+  """Report a Git command that broke off. Exit 1 and 2 are its ordinary "no"."""
+  @wraps(run)
+  def reporting(repo, *args, **kwargs):
+    broke = True
+    try:
+      proc = run(repo, *args, **kwargs)
+      broke = proc.returncode not in (0, 1, 2)
+      return proc
+    finally:
+      if broke:
+        note_failure(f"git {args[0]}" if args else "git")
+  return reporting
+
+
+@reports_failure
 def _run(
   repo: Path,
   *args: str,
@@ -1082,6 +1125,23 @@ def _tree_oid(
   return oid if proc.returncode == 0 and _HEX_OID.fullmatch(oid) else None
 
 
+@reports_failure
+def _run_canonical_diff(
+  repo: Path, base_sha: str, head_sha: str, env: dict[str, str],
+) -> subprocess.CompletedProcess[bytes]:
+  # Not ``_run``: a caller's ``env`` replaces the environment, never adds to it.
+  return subprocess.run(
+    [
+      "git", "-c", "core.quotePath=false", "-C", str(repo),
+      "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index",
+      # A flag outranks checkout config such as diff.ignoreSubmodules,
+      # which would otherwise hide a gitlink that the push still carries.
+      "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
+    ],
+    capture_output=True, timeout=_GIT_TIMEOUT, check=False, env=env,
+  )
+
+
 def _canonical_diff(
   repo: Path,
   base_sha: str,
@@ -1092,16 +1152,9 @@ def _canonical_diff(
 ) -> bytes | None:
   """The byte-exact diff shape Contribute hashes before a PR can be sent."""
   try:
-    proc = subprocess.run(
-      [
-        "git", "-c", "core.quotePath=false", "-C", str(repo),
-        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index",
-        # A flag outranks checkout config such as diff.ignoreSubmodules,
-        # which would otherwise hide a gitlink that the push still carries.
-        "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
-      ],
-      capture_output=True, timeout=_GIT_TIMEOUT, check=False,
-      env=env if env is not None else _git_env(repo, read_only=read_only),
+    proc = _run_canonical_diff(
+      repo, base_sha, head_sha,
+      env if env is not None else _git_env(repo, read_only=read_only),
     )
   except (OSError, subprocess.SubprocessError):
     return None
@@ -1189,6 +1242,7 @@ def _change_is_subsumed(
       read_only=read_only,
     )
   except (OSError, subprocess.SubprocessError, RuntimeError):
+    note_failure("merge")
     return False
   descendant_tree = _tree_oid(
     repo, descendant, read_only=read_only,
@@ -1297,6 +1351,7 @@ def ref_trees_equal(
     left_tree = _tree_oid(repo, left)
     right_tree = _tree_oid(repo, right)
   except (OSError, subprocess.SubprocessError):
+    note_failure("tree lookup")
     return False
   return bool(left_tree and left_tree == right_tree)
 
@@ -1770,6 +1825,7 @@ def preview_source_resolution(
         diff_sha256=hashlib.sha256(resolution_diff).hexdigest(),
       )
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+    note_failure("source resolution proof")
     return None
 
 
@@ -2601,7 +2657,12 @@ def merge_with_equivalent_changes(
 
   pending = [
     change for change in _landed_equivalent_changes(repo)
-    if ref_is_ancestor(repo, change.source_sha, local) is True
+    # A witness this repository never fetched is an ordinary "not applicable".
+    if all(
+      _resolve_commit(repo, sha)
+      for sha in (change.source_sha, change.upstream_sha) if sha
+    )
+    and ref_is_ancestor(repo, change.source_sha, local) is True
     and _change_landed_in_target(repo, change, upstream)
   ]
   if not pending:
@@ -2620,6 +2681,7 @@ def merge_with_equivalent_changes(
           merge_base=change.base_sha,
         )
       except (OSError, subprocess.SubprocessError, RuntimeError):
+        note_failure("merge")
         deferred.append(change)
         continue
       if combined.status != "clean" or not combined.merged_tree_oid:
@@ -2637,6 +2699,7 @@ def merge_with_equivalent_changes(
   try:
     merged = merge_refs(repo, local, upstream, merge_base=shared_tree)
   except (OSError, subprocess.SubprocessError, RuntimeError):
+    note_failure("merge")
     return None
   if merged.status not in {"clean", "conflict"}:
     return None
@@ -2665,7 +2728,8 @@ def preview_reconciliation(
   This is the read-only inventory seam for both platform and app source maps.
   It never fetches, moves a ref, or touches the worktree. Proven contribution
   anchors replace Git's historical base when available; otherwise the ordinary
-  merge base and conflict verdict remain authoritative.
+  merge base and conflict verdict remain authoritative. Raises when Git could not
+  run that merge, rather than reporting no conflicts.
   """
   repo = Path(source_dir)
   equivalent = merge_with_equivalent_changes(repo, local, upstream)
@@ -2673,26 +2737,16 @@ def preview_reconciliation(
     return equivalent.reconciliation
   base = _run(repo, "merge-base", local, upstream, check=False).stdout.strip()
   if not base:
-    try:
-      unrelated = merge_refs(
-        repo, local, upstream, allow_unrelated_histories=True,
-      )
-    except (OSError, subprocess.SubprocessError, RuntimeError):
-      return ReconciliationReceipt()
+    unrelated = merge_refs(repo, local, upstream, allow_unrelated_histories=True)
     return ReconciliationReceipt(
       unresolved_conflict_paths=tuple(sorted(unrelated.conflict_paths)),
     )
-  try:
-    ordinary = merge_refs(repo, local, upstream)
-    conflicts = ordinary.conflict_paths
-  except (OSError, subprocess.SubprocessError, RuntimeError):
-    conflicts = ()
   return describe_reconciliation(
     repo,
     base,
     upstream,
     local=local,
-    conflict_paths=conflicts,
+    conflict_paths=merge_refs(repo, local, upstream).conflict_paths,
   )
 
 

@@ -32,13 +32,8 @@ export function gitIdentityLabel(status) {
   return status.branch || status.head || 'Git'
 }
 
-export function canInitializeProjectGit(status) {
-  return status?.repository_scope !== 'project'
-}
-
 export function remoteSyncPresentation(status) {
-  if (!status?.available) return { tone: 'quiet', title: 'Project history is not started', copy: 'Start a private history here before connecting GitHub.' }
-  if (!status.connected) return { tone: 'quiet', title: 'No GitHub repository connected', copy: 'Connect an existing or new repository in owner/name form.' }
+  if (!status?.connected) return { tone: 'quiet', title: 'No GitHub repository connected', copy: 'Connect an existing or new repository in owner/name form.' }
   if (status.diverged) return { tone: 'warn', title: 'Local and GitHub history diverged', copy: 'Review the branches outside this fast-forward flow before publishing.' }
   if (status.dirty) return { tone: 'warn', title: 'Commit local changes first', copy: 'Only reviewed commits are pushed; working files stay private.' }
   if (status.ahead && status.behind) return { tone: 'warn', title: 'Review both directions', copy: `${status.ahead} outgoing · ${status.behind} incoming` }
