@@ -8,15 +8,16 @@
   display: inline-grid;
   place-items: center;
 }
+/* Mixed into transparent, so the disc shows on whatever row it is on. */
 .project-identity-icon--disc {
   border-radius: 50%;
   color: var(--text);
-  background: color-mix(in srgb, var(--text) 11%, var(--bg));
+  background: color-mix(in srgb, var(--text) 11%, transparent);
 }
 /* A color the owner picked tints the disc and its drawing. */
 .project-identity-icon--disc[data-tinted] {
   color: color-mix(in srgb, var(--project-icon-accent) 62%, var(--text));
-  background: color-mix(in srgb, var(--project-icon-accent) 20%, var(--bg));
+  background: color-mix(in srgb, var(--project-icon-accent) 20%, transparent);
 }
 .project-identity-icon__app {
   width: 100%;

@@ -772,7 +772,7 @@
   cursor: pointer;
 }
 .drawer__project-chip .project-identity-icon { flex: 0 0 16px; }
-.drawer__project-chip span {
+.drawer__project-chip > span:last-child {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
