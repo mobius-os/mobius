@@ -7033,12 +7033,9 @@ async def _run_chat_impl_with_db(
     # window. Compose app-context + report into one block so the report keeps
     # its place right AFTER </app_context>.
     # An app's room agent has its reach in its system prompt, so it gets only
-    # the report. A shared project's gets the project's own context (as
-    # instructions and builds stand now) unless its role reaches no files.
-    block = (
-      app_context_block if room_role is None or (room_project is not None and room_role.spec.data is not None)
-      else ""
-    )
+    # the report. A shared project's gets the project's own context, as
+    # instructions and builds stand now.
+    block = app_context_block if room_role is None or room_project is not None else ""
     if starts_fresh:
       report_block = _build_app_report_block(db, chat_id, settings.data_dir)
       if report_block:

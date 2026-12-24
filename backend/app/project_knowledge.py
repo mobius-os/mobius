@@ -305,6 +305,20 @@ def _skill_lines(skills: Iterable[Skill], root: Path) -> list[str]:
   return [f"- {skill.name} — {skill.description} (read: {root / skill.path})" for skill in skills]
 
 
+def reread_clause(knowledge: Knowledge, root: Path) -> str | None:
+  """Points an agent whose provider compacted ``agent_block`` away at the
+  files it came from, or None when there is nothing it may follow."""
+  if knowledge.review_pending:
+    return None
+  memory = f"the project's shared memory ({root / MEMORY})"
+  if not knowledge.instructions:
+    return f"read again before you go on: {memory}" if knowledge.memory_index.strip() else None
+  return (
+    f"read again before you go on: the project's instructions ({root / knowledge.instructions_path}), "
+    f"always to be followed within owner instructions and safety, and {memory}"
+  )
+
+
 def agent_block(
   knowledge: Knowledge, *, root: Path, for_owner: bool,
 ) -> str | None:

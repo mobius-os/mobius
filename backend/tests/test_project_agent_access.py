@@ -321,6 +321,37 @@ async def test_a_shared_projects_chat_hears_its_current_instructions_with_every_
   assert "Bosnian" in second and "British English" not in second and "boom at line 3" in second
 
 
+def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db):
+  """The turn's opening message carried them, and a compaction can drop it."""
+  from app import agent_workspaces, compaction_context, project_knowledge
+  project = _project(client, auth)
+  row = db.get(models.Project, project["id"])
+  chat = _bare_chat(db, project["id"])
+  root = (Path(os.environ["DATA_DIR"]) / row.root_path).resolve()
+
+  def restored():
+    db.expire_all()
+    return compaction_context.compaction_context(db, chat.id, "run", delegated=False)
+  assert restored() == ""
+  (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
+  private = restored()
+  assert str(root / project_knowledge.INSTRUCTIONS) in private and str(root / project_knowledge.MEMORY) in private
+  assert "always to be followed" in private and "own copy" not in private
+  # Claude Code keeps only a preview of a long restore.
+  assert "British English" not in private
+
+  _share(client, auth, project["id"])
+  shared, copy = restored(), agent_workspaces.folder_for(chat.id)
+  assert str(copy / project_knowledge.INSTRUCTIONS) in shared and str(root) not in shared
+  assert f"own copy of this shared project at {copy}" in shared
+
+  # Someone else's files, whose rules the owner has not turned on.
+  row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {}}
+  db.commit()
+  withheld = restored()
+  assert project_knowledge.INSTRUCTIONS not in withheld and "own copy" in withheld
+
+
 @pytest.mark.asyncio
 async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
   client, auth, db, monkeypatch,
@@ -359,6 +390,10 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     (_pkey("edit"), "DELETE", "/api/projects/p1/work-claim", True),
     (_pkey("edit"), "PUT", "/api/projects/p2/work-claim", False),
     (_pkey("read"), "PUT", "/api/projects/p1/work-claim", False),
+    # Its own turn's context again after a compaction; never another chat's.
+    (_pkey("read"), "POST", "/api/chats/c/goal-brief/compaction", True),
+    (_pkey("edit"), "POST", "/api/chats/other/goal-brief/compaction", False),
+    (_pkey("edit"), "GET", "/api/chats/c/goal-brief", False),
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
@@ -1185,3 +1220,85 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
   mine = ["mine"] if step == "slow" else []
   assert outputs[f"call-{len(commands)}"] == ["new", "1", "2", *mine, "the plan"]
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+@pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
+def test_a_codex_agent_in_a_room_hears_the_projects_rules_again_after_it_compacts(client, auth, db, tmp_path, monkeypatch):
+  """The installed Codex in a real room, compacting between two model requests
+  of one turn: the next request names the files that hold the rules."""
+  import asyncio
+  import json
+  import uvicorn
+  from app import agent_workspaces, codex_sdk_runner, project_knowledge
+  from app.compaction_context import compaction_context_refresh
+  from app.main import app
+  from tests.test_codex_goal_brief_hook import _developer_texts, _stream
+  from tests.test_codex_sdk_runner import _FakeBroadcast
+
+  for name in ("CHAT_ID", "AGENT_TOKEN", "BASH_ENV", "ENV"):
+    monkeypatch.delenv(name, raising=False)
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, project_knowledge.INSTRUCTIONS, "Write in British English.")
+  key, chat, run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
+  asked = []
+
+  async def model(scope, receive, send):
+    body = b""
+    while True:
+      part = await receive()
+      body += part.get("body", b"")
+      if not part.get("more_body"):
+        break
+    asked.append(json.loads(body))
+    n = len(asked)
+    output = [{
+      "id": "tool", "type": "function_call", "status": "completed", "call_id": "call",
+      "name": "exec_command", "arguments": json.dumps({"cmd": "echo working"}),
+    }] if n == 1 else [{
+      "id": f"reply-{n}", "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+      "content": [{"type": "output_text", "text": "Done.", "annotations": [], "logprobs": []}],
+    }]
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+    # The first answer's usage is past the limit, so Codex compacts mid-turn.
+    await send({"type": "http.response.body", "body": _stream(output, f"response-{n}", 900_000 if n == 1 else 10)})
+
+  async def served(scope, receive, send):
+    at_model = scope["type"] == "http" and scope["path"] == f"{agent_roles.GATEWAY_PATH}/v1/responses"
+    await (model if at_model else app)(scope, receive, send)
+
+  async def scenario():
+    server = uvicorn.Server(uvicorn.Config(served, host="0.0.0.0", port=0, lifespan="off", log_level="error"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+      await asyncio.sleep(0.02)
+    monkeypatch.setenv("PORT", str(server.servers[0].sockets[0].getsockname()[1]))
+    try:
+      async with agent_workspaces.session(chat.id) as workspace:
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        room = ProjectRoom.for_project(
+          SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+          storage_dir=workspace.folder, outbox=outbox,
+        )
+        bus = _FakeBroadcast()
+        bus.run_token = run.id
+        from app.chat_event_sink import register_active_sink
+        register_active_sink(chat.id, bus)
+        return workspace.folder, await codex_sdk_runner.run_codex_sdk_turn(
+          user_message="Go on.", session_id=None, system_prompt="Work.",
+          base_env={"PATH": os.environ["PATH"], "CHAT_ID": chat.id, **room.env(key)},
+          cwd=str(room.cwd), chat_id=chat.id, bc=bus, pending_questions={}, db=None,
+          provider_config_overrides=["model_auto_compact_token_limit=1000"], app_room=room,
+          compaction_refresh=compaction_context_refresh(chat.id, run.id, delegated=False),
+        )
+    finally:
+      server.should_exit = True
+      await serving
+
+  copy, result = asyncio.run(asyncio.wait_for(scenario(), timeout=90))
+  assert result["error"] is None
+  assert len(asked) == 3  # the tool call, the compaction, the turn going on
+  again = [text for text in _developer_texts(asked[-1]) if text.startswith("Context was compacted")]
+  assert len(again) == 1 and str(copy / project_knowledge.INSTRUCTIONS) in again[0]
