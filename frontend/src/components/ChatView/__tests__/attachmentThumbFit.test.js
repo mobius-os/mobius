@@ -11,7 +11,7 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'attachment-thumb-hooks', enforce: 'pre',
     transform(source, id) {
-      if (/\/(FileChips|ImagePreviewButton|Attachments|useHistoryDismiss)\.jsx$/.test(id)) {
+      if (/\/(FileChips|ImagePreviewButton|Attachments|PaneHost|useHistoryDismiss)\.jsx$/.test(id)) {
         return source.replaceAll("from 'react'", "from 'attachment-thumb-hooks'")
       }
     },
@@ -21,13 +21,19 @@ const vite = await createSsrRenderServer({
     load(id) {
       if (id === '\0attachment-thumb-hooks') {
         return `export * from '${hooksPath}';
-          export const useContext = () => null;
+          let context;
+          export const setPreviewContext = value => { context = value };
+          export const useContext = () => context;
           export const createContext = () => ({ Provider: () => null });`
       }
     },
   }],
 })
 const { renderHook } = await vite.ssrLoadModule(hooksPath)
+const { setPreviewContext } = await vite.ssrLoadModule('attachment-thumb-hooks')
+const { createSentAttachmentPreviews } = await vite.ssrLoadModule(
+  '/src/components/ChatView/sentAttachmentPreviews.js',
+)
 const { default: FileChips } = await vite.ssrLoadModule('/src/components/ChatView/FileChips.jsx')
 const { default: Attachments } = await vite.ssrLoadModule('/src/components/ChatView/Attachments.jsx')
 const { default: ImagePreviewButton } = await vite.ssrLoadModule(
@@ -143,6 +149,7 @@ test('a sent full-page capture crops from its top once it loads', async () => {
     return { ok: true, status: 200, json: async () => ({ token: 'media-token' }) }
   }
   let previewProps
+  let frame
   const message = renderHook(Attachments, {
     attachments: [{ name: 'page.png', mime_type: 'image/png' }],
     chatId: 'thumb-chat',
@@ -155,13 +162,15 @@ test('a sent full-page capture crops from its top once it loads', async () => {
       'sent image tile',
     )
     // The tile is a plain frame around the shared preview button.
+    frame = renderHook(tile.type, tile.props)
     const preview = find(
-      tile.type(tile.props),
+      frame.result.current,
       node => node.type === ImagePreviewButton,
       'sent image preview button',
     )
     previewProps = preview.props
   } finally {
+    frame?.unmount()
     message.unmount()
     globalThis.fetch = originalFetch
   }
@@ -210,4 +219,75 @@ test('a late thumbnail re-asks for the media token instead of reusing an expired
   } finally {
     message.unmount()
   }
+})
+
+const uploadedImage = (name, objectUrl, size = 123) => ({
+  name, size, objectUrl, status: 'done', mime_type: 'image/png',
+})
+
+test('the first sent render uses the exact composer preview without waiting for media authorization', t => {
+  t.mock.method(globalThis, 'fetch', () => new Promise(() => {}))
+  const previews = createSentAttachmentPreviews()
+  const file = uploadedImage('wide.png', 'blob:composer-wide')
+  previews.stage('sent-cid', [file])
+  setPreviewContext(previews)
+  const { name, size, mime_type } = file
+  const message = renderHook(Attachments, {
+    attachments: [{ name, size, mime_type }], chatId: 'handoff-chat', messageCid: 'sent-cid',
+  })
+  let frame
+  try {
+    const tile = find(message.result.current, node => node.props?.alt === name, 'sent image tile')
+    assert.equal(tile.props.src, '')
+    frame = renderHook(tile.type, tile.props)
+    const preview = find(frame.result.current, node => node.type === ImagePreviewButton, 'preview')
+    assert.equal(preview.props.src, file.objectUrl)
+    assert.equal(preview.props.imageLoading, 'eager')
+  } finally {
+    frame?.unmount()
+    message.unmount()
+    setPreviewContext(null)
+  }
+})
+
+test('another message never borrows a preview staged for a different cid', t => {
+  t.mock.method(globalThis, 'fetch', () => new Promise(() => {}))
+  const previews = createSentAttachmentPreviews()
+  const file = uploadedImage('same.png', 'blob:composer-same')
+  previews.stage('sent-cid', [file])
+  setPreviewContext(previews)
+  const { name, size, mime_type } = file
+  const message = renderHook(Attachments, {
+    attachments: [{ name, size, mime_type }], chatId: 'handoff-chat', messageCid: 'other-cid',
+  })
+  try {
+    const tile = find(message.result.current, node => node.props?.alt === name, 'sent image tile')
+    assert.equal(tile.props.localSrc, undefined)
+  } finally {
+    message.unmount()
+    setPreviewContext(null)
+  }
+})
+
+test('failed sends keep the draft URL, and accepted URLs belong to the pane until retired', t => {
+  const revoked = []
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url))
+  const previews = createSentAttachmentPreviews()
+  const first = uploadedImage('first.png', 'blob:first', 35 * 1024 * 1024)
+  const second = uploadedImage('second.png', 'blob:second', first.size)
+  previews.stage('first', [first])
+  previews.reject('first')
+  assert.equal(previews.get('first'), undefined)
+  assert.deepEqual(revoked, [])
+
+  previews.stage('first', [first])
+  assert.deepEqual(previews.accept('first', [first]), [])
+  previews.stage('second', [second])
+  assert.equal(previews.get('first'), undefined)
+  assert.deepEqual(revoked, ['blob:first'])
+
+  assert.deepEqual(previews.accept('second', [second]), [])
+  previews.clear()
+  assert.deepEqual(revoked, ['blob:first', 'blob:second'])
+  assert.deepEqual(previews.accept('late', [second]), [second])
 })

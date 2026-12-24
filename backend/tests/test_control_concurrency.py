@@ -213,8 +213,8 @@ def test_helper_libraries_receive_the_callers_identity_explicitly(tmp_path, monk
   monkeypatch.setattr(control._WAITS, "urlopen", lambda request, timeout: captured.append(
     (request.full_url, request.headers["Authorization"])) or io.BytesIO(b'{"id":"w"}'))
 
-  result = control._call_tool({"name": control.CANCEL_WAIT_TOOL, "arguments": {
-    "wait_id": "wait-1", control.CALLER_ENV_ARGUMENT: str(env_file)}})
+  result = control._call_tool({"name": control.DECLARE_WAIT_TOOL, "arguments": {
+    "cancel": "wait-1", control.CALLER_ENV_ARGUMENT: str(env_file)}})
 
   assert result["isError"] is False, result
   assert captured == [("http://127.0.0.1:9/api/chat-waits/wait-1/cancel", "Bearer turn-token")]

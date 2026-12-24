@@ -101,6 +101,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
         <button type="button" onClick={retry}>Try again</button>
         {workspace.onBack && <button type="button" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</button>}
+        {workspace.onLeave && <button type="button" onClick={workspace.onLeave}>Leave project</button>}
       </div>
     )
   }

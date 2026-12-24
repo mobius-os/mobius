@@ -55,6 +55,7 @@ from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 log = logging.getLogger("mobius.platform")
@@ -119,6 +120,11 @@ _PLAN_ERROR_MESSAGES = {
   ),
   "stable_channel_not_hosted": (
     "Stable releases are not available on hosted Möbius yet."
+  ),
+  "resolver_nested_checkout": (
+    "A Git folder was made inside the copy where the conflict is resolved, "
+    "and finishing or cancelling would delete that copy. Move the folder out, "
+    "then try again; nothing was changed."
   ),
 }
 
@@ -297,6 +303,32 @@ async def get_platform_update_preview(
     ) from exc
 
 
+@router.get("/update-preview/file-diff")
+async def get_platform_update_file_diff(
+  base: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  target: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  path: str = Query(min_length=1, max_length=4096),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_update.PlatformFileDiff:
+  """One file's diff from a reviewed update whose combined diff was cut short,
+  loaded when the owner opens that file in the review."""
+  try:
+    return await asyncio.to_thread(
+      platform_update.preview_file_diff, base=base, target=target, path=path,
+    )
+  except platform_update.PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  except Exception as exc:
+    log.warning("platform update file diff failed: %r", exc)
+    raise HTTPException(
+      status_code=503,
+      detail={
+        "code": "platform_preview_unavailable",
+        "message": "Couldn’t load this file’s changes. Try again.",
+      },
+    ) from exc
+
+
 @router.get("/update-progress")
 async def get_platform_update_progress(
   _: models.Owner = Depends(get_current_owner),
@@ -407,7 +439,9 @@ async def cancel_unfinished_platform_update(
   try:
     # A replacement that already ended must not keep the update bound.
     await deployment_control.release_ended_binding()
-    await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    dropped = await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    if dropped:
+      await asyncio.to_thread(platform_auto_update.drop_cancelled_update, dropped["target_sha"])
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
@@ -518,6 +552,7 @@ def restart_platform(
 
 
 def _restarting_response() -> JSONResponse:
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:

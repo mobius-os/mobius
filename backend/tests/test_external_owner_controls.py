@@ -6,6 +6,7 @@ import hashlib
 
 from app import auth as auth_mod, models
 from app.delegations import RunPolicy, delegation_execution_token
+from tests.publication_confirmation import post_confirmed
 
 
 def _create_chat(client, owner_auth, title: str) -> str:
@@ -150,12 +151,12 @@ def test_delegated_bearer_cannot_publish_reviewed_contribution(
   client, owner_token, db,
 ):
   auths, app_id = _external_control_auth(client, owner_token, db)
-  response = client.post(
+  response = post_confirmed(client,
     f"/api/github/contributions/{app_id}/missing-record/submit",
     headers=auths["delegated"],
   )
   assert response.status_code == 403, response.text
-  relayed = client.post(
+  relayed = post_confirmed(client,
     f"/api/contribution-relay/{app_id}/missing-record/submit",
     headers=auths["delegated"],
     json={"confirm_publication": True},
@@ -359,13 +360,13 @@ def test_owner_top_level_agent_and_scoped_app_keep_external_controls(
     github_status = client.get("/api/github/status", headers=auths[actor])
     assert github_status.status_code == 200, (actor, github_status.text)
 
-    publication = client.post(
+    publication = post_confirmed(client,
       f"/api/github/contributions/{app_id}/missing-record/submit",
       headers=auths[actor],
     )
     assert publication.status_code == 404, (actor, publication.text)
 
-    relay = client.post(
+    relay = post_confirmed(client,
       f"/api/contribution-relay/{app_id}/missing-record/submit",
       headers=auths[actor],
       json={"confirm_publication": True},

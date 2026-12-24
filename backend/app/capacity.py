@@ -34,6 +34,7 @@ per-probe readiness path.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -133,13 +134,31 @@ def _db_paths() -> list[Path]:
 def _files_size(paths: list[Path]) -> dict[str, Any]:
   total = 0
   present = 0
+  truncated = False
   for p in paths:
     try:
       total += p.stat().st_blocks * 512
       present += 1
-    except OSError:
+    except FileNotFoundError:
       continue
-  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": False}
+    except OSError:
+      truncated = True
+  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": truncated}
+
+
+def _domain_root(path: Path) -> bool | None:
+  """Whether a domain root is present, distinguishing absent from unreadable.
+
+  A symlink counts as absent because it is never followed. Any other entry,
+  including a regular file where a directory is expected, is present and must
+  be measured rather than ranked as a complete zero.
+  """
+  try:
+    return not stat.S_ISLNK(path.lstat().st_mode)
+  except FileNotFoundError:
+    return False
+  except OSError:
+    return None
 
 
 def _dir_size(
@@ -155,8 +174,15 @@ def _dir_size(
   budget or entry cap — reporting ``truncated: True`` rather than silently
   undercounting.
   """
-  if not root.exists() or root.is_symlink():
-    return {"exists": False, "bytes": 0, "entries": 0, "truncated": False}
+  exists = _domain_root(root)
+  if not exists:
+    return {"exists": False, "bytes": 0, "entries": 0, "truncated": exists is None}
+  try:
+    root_stat = root.lstat()
+  except OSError:
+    return {"exists": True, "bytes": 0, "entries": 0, "truncated": True}
+  if not stat.S_ISDIR(root_stat.st_mode):
+    return {"exists": True, "bytes": root_stat.st_blocks * 512, "entries": 1, "truncated": False}
   total = 0
   entries = 0
   truncated = False
@@ -182,33 +208,48 @@ def _dir_size(
             elif entry.is_file(follow_symlinks=False):
               total += entry.stat(follow_symlinks=False).st_blocks * 512
           except OSError:
-            continue
+            truncated = True
     except OSError:
-      continue
+      truncated = True
   return {"exists": True, "bytes": total, "entries": entries, "truncated": truncated}
 
 
 def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   """Return exact allocated totals from one bounded, non-following du pass."""
+  # An absent optional root must not make the entire pass fail. A present
+  # non-directory (say a regular file) is still a du operand: du measures it
+  # without following, exactly as it would a directory.
+  # Never run du with no operands: that would measure the working directory.
+  result = {}
+  roots = []
+  for name, path in paths.items():
+    exists = _domain_root(path)
+    if exists:
+      roots.append(str(path))
+    else:
+      result[name] = {"exists": False, "bytes": 0, "entries": None, "truncated": exists is None}
+  if not roots:
+    return result
+  skipped = list(result)
   # -l makes each domain independent of operand order when Git has hard-links
   # across roots. Summed domain totals may therefore exceed physical volume
   # use; each individual figure is the domain's reclaim footprint.
   argv = [
-    "du", "-sxl", "-B1", "--", *(str(path) for path in paths.values()),
+    "du", "-sxl", "-B1", "--", *roots,
   ]
   process = subprocess.Popen(
     argv,
     stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
     text=True,
   )
   timed_out = False
   try:
-    stdout, _ = process.communicate(timeout=_DU_TIME_BUDGET_S)
+    stdout, errors = process.communicate(timeout=_DU_TIME_BUDGET_S)
   except subprocess.TimeoutExpired:
     timed_out = True
     process.kill()
-    stdout, _ = process.communicate()
+    stdout, errors = process.communicate()
 
   by_path: dict[str, int] = {}
   for line in stdout.splitlines():
@@ -219,16 +260,30 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       by_path[raw_path] = int(raw_size)
     except ValueError:
       continue
-  return {
-    name: {
-      "exists": path.exists() and not path.is_symlink(),
+  # du can emit a subtotal even for a directory it could not finish.
+  # Without per-root diagnostics no subtotal from a failed pass is certain.
+  # A timeout does not prove our kill ended du: it may already have exited
+  # on an error. Only a signal death leaves the printed subtotals complete,
+  # and only if du reported no error before it.
+  failed = process.returncode > 0 or bool(errors)
+  for name, path in paths.items():
+    if name in result:
+      continue
+    missing = str(path) not in by_path
+    result[name] = {
+      "exists": True,
       "bytes": by_path.get(str(path), 0),
       "entries": None,
-      "truncated": str(path) not in by_path and path.exists(),
-      **({"timed_out": True} if timed_out and str(path) not in by_path else {}),
+      "truncated": failed or missing,
+      **({"timed_out": True} if timed_out and missing else {}),
     }
-    for name, path in paths.items()
-  }
+  # A root that appeared or became unreadable while du ran was never
+  # measured, so its zero is not a complete total.
+  for name in skipped:
+    exists = _domain_root(paths[name])
+    if exists is not False:
+      result[name] = {**result[name], "exists": bool(exists), "truncated": True}
+  return result
 
 
 def data_domains(

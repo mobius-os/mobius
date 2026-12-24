@@ -414,11 +414,19 @@ LISTING_ITEMS = (
   ("icon", "App icon"),
   ("tagline", "Tagline"),
   ("description", "Description"),
+  ("category", "Category"),
   ("screenshots", "Screenshots"),
   ("license", "License"),
   ("hero", "Banner image"),
 )
 _OPTIONAL_LISTING_ITEMS = {"hero"}
+# Shown only while the owner may not post an app that takes payments, or while
+# that could not be checked.
+_PAYMENTS_ITEM = ("payments", "Payments")
+PAYMENTS_UNCHECKED = "payments_unchecked"
+# Every way a manifest can ask to handle credits; the Store Host refuses the
+# same ones (mobius.you `PAYMENT_PERMISSIONS` in community_registry.py).
+_PAYMENT_PERMISSIONS = ("take_payments", "spend_credits", "check_credits_charges")
 TAGLINE_MAX_BYTES = 120
 DESCRIPTION_MAX_BYTES = 4000
 SCREENSHOT_ALT_MAX_BYTES = 300
@@ -735,6 +743,13 @@ def _listing_text(store: dict, field: str, label: str, maximum: int) -> str:
   return value
 
 
+def _listing_category(store: dict) -> str:
+  value = store.get("category")
+  if not isinstance(value, str) or not STORE_CATEGORY.fullmatch(value):
+    raise _incomplete("Choose a category so people can find your app.")
+  return value
+
+
 # Art the editor writes is named by its content; only those files are the
 # listing's own. Other static/store/ files may also be app media.
 EDITOR_ART = re.compile(r"static/store/[0-9a-f]{16}\.(?:png|jpg|webp)")
@@ -919,6 +934,7 @@ def store_listing_review(
   source_problems: list[CommunityPublicationError] | tuple = (),
   *,
   listed: bool = False,
+  payments_refusal: CommunityPublicationError | None = None,
 ) -> dict:
   """Check every Store listing requirement of one accepted snapshot at once.
 
@@ -933,7 +949,10 @@ def store_listing_review(
   subtree so installer-owned runtime bytes cannot collide with it.
   ``listed`` says the Store already lists this app, so the License item
   also accepts the other free licenses it may keep (see
-  ``keeps_a_listed_license``).
+  ``keeps_a_listed_license``). ``payments_refusal`` is why the Store will not
+  list this app with the payments in it, or that this could not be checked
+  (see ``takes_payments``). Only a real no holds the listing back: while it is
+  unknown the item says so, and publishing asks again before anything is public.
   """
   by_path = {
     str(item.get("path") or ""): item
@@ -985,6 +1004,7 @@ def store_listing_review(
   check("description", lambda: _listing_text(
     store, "description", "a description", DESCRIPTION_MAX_BYTES,
   ))
+  check("category", lambda: _listing_category(store))
   check("screenshots", lambda: _listing_screenshots(store, by_path))
   check("license", lambda: _listing_license(manifest, by_path, listed))
   check("hero", lambda: (
@@ -992,6 +1012,10 @@ def store_listing_review(
     if store.get("hero") not in (None, "") else None
   ))
 
+  items = LISTING_ITEMS
+  if payments_refusal is not None:
+    problems["payments"] = payments_refusal
+    items = (_PAYMENTS_ITEM, *LISTING_ITEMS)
   checklist = [
     {
       "id": item,
@@ -1001,14 +1025,21 @@ def store_listing_review(
       "code": problems[item].code if item in problems else "",
       "message": problems[item].detail if item in problems else "",
     }
-    for item, label in LISTING_ITEMS
+    for item, label in items
   ]
+  if payments_refusal is not None:
+    # The owner's own payout setup: neither they nor an agent fixes it here.
+    checklist[0]["automatic"] = True
   listing = None
-  if not problems:
+  if all(
+    item == "payments" and problem.code == PAYMENTS_UNCHECKED
+    for item, problem in problems.items()
+  ):
     hero = results["hero"]
     listing = {
       "tagline": results["tagline"],
       "description": results["description"],
+      "category": results["category"],
       "icon": results["icon"],
       "hero": {"path": hero} if hero else None,
       "screenshots": results["screenshots"],
@@ -1022,6 +1053,22 @@ def store_listing_review(
     "draft": draft,
     "license_options": store_licenses.license_options(),
   }
+
+
+def takes_payments(files: list[dict[str, str]]) -> bool:
+  """Whether people can pay inside this app, whatever installing it costs.
+
+  The Store lists such an app only for a creator who can be paid, so only
+  then does publishing need to ask.
+  """
+  by_path = {str(item.get("path") or ""): item for item in files if isinstance(item, dict)}
+  try:
+    permissions = _parsed_manifest(by_path).get("permissions")
+  except CommunityPublicationError:
+    return False
+  return isinstance(permissions, dict) and any(
+    permissions.get(name) for name in _PAYMENT_PERMISSIONS
+  )
 
 
 def keeps_a_listed_license(files: list[dict[str, str]]) -> bool:

@@ -42,7 +42,9 @@ import {
   readerInputEscapeDirection,
   readerInputDisclosureTarget,
   readerInputIsLayoutPress,
-  modeAfterEntrySubmit,
+  entrySubmitFollow,
+  modeAfterEntryAnswerResponse,
+  entrySubmitAtTail,
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerScrollEscapeDirection,
@@ -2657,6 +2659,20 @@ test('queued submission retains only the room needed to keep the reading positio
 })
 
 
+test('a queue hold over a pin remembers it through further queueing, never in a saved place', () => {
+  const row = { offsetTop: 304, offsetHeight: 60, dataset: { key: 'u1' } }
+  const scrollEl = {
+    clientHeight: 488, scrollTop: 300,
+    querySelectorAll: () => [row],
+    querySelector: selector => selector === '[data-key="u1"]' ? row : null,
+  }
+  const first = modeForQueuedSubmission(scrollEl, { kind: 'PIN_USER_MSG', cid: 'sent', followWhenFilled: true })
+  assert.equal(first.queuedOverPinCid, 'sent')
+  assert.equal(modeForQueuedSubmission(scrollEl, first).queuedOverPinCid, 'sent')
+  assert.deepEqual(_validateSavedMode(first, [], scrollEl), { kind: 'ANCHOR_AT', key: 'u1', offset: 4 })
+})
+
+
 test('durable queue anchors lose submission authority and cannot restore off-content space', () => {
   const row = { offsetTop: 720, offsetHeight: 120, dataset: { key: 'answer' } }
   const scrollEl = {
@@ -2802,12 +2818,89 @@ test('a press on the owner block\'s Submit is layout, never a reader gesture', (
 
 test('submitting the block ends the hold on the entry worked in for a reader at the bottom', () => {
   const entryHold = { kind: 'ANCHOR_AT', key: 'owner-requests', targetKey: 'request:r-title', offset: 400 }
-  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, atBottom: true }), { kind: 'FOLLOW_BOTTOM' })
-  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 3, intentVersion: 3 }), { kind: 'FOLLOW_BOTTOM' },
+  assert.equal(entrySubmitFollow({ mode: entryHold, intentVersion: 3, atBottom: true }), 'now')
+  assert.equal(entrySubmitFollow({ mode: entryHold, followedAt: 3, intentVersion: 3 }), 'now',
     'a hold that replaced following follows again')
-  assert.equal(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
+  assert.equal(entrySubmitFollow({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
     'a reader who scrolled up since keeps their hold')
-  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
+  assert.equal(entrySubmitFollow({ mode: entryHold, intentVersion: 3, atTail: true }), 'on-response',
+    'a reader a few pixels short of the bottom at the tail block follows the reply once it renders')
+  assert.equal(entrySubmitFollow({ mode: entryHold, followedAt: 2, intentVersion: 3, atTail: true }), 'on-response',
+    'scrolling within the tail block, Submit still on screen, is not leaving it')
+  assert.equal(entrySubmitFollow({ mode: entryHold, intentVersion: 3, atTail: true, atBottom: true }), 'now',
+    'at the physical bottom the tail follows from the press')
+  assert.equal(entrySubmitFollow({ mode: entryHold, intentVersion: 3, atTail: true, folds: false }), null,
+    'a block left open for an unanswered entry keeps the hold for that entry')
+  assert.equal(entrySubmitFollow({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
     'an ordinary reading hold is not an entry hold')
-  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
+  assert.equal(entrySubmitFollow({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
+})
+
+test('a held tail follows the answer\'s reply only when it renders, and only without newer reader intent', () => {
+  const entryHold = { kind: 'ANCHOR_AT', key: 'owner-requests', targetKey: 'request:r-title', offset: 400 }
+  const movedHold = { ...entryHold, targetKey: 'owner-requests-record', offset: 380 }
+  const submission = { readerIntentVersion: 3 }
+  assert.deepEqual(modeAfterEntryAnswerResponse({ currentMode: entryHold, submission, currentReaderIntentVersion: 3 }), { kind: 'FOLLOW_BOTTOM' })
+  assert.deepEqual(modeAfterEntryAnswerResponse({ currentMode: movedHold, submission, currentReaderIntentVersion: 3 }), { kind: 'FOLLOW_BOTTOM' },
+    'the hold the fold moved still follows')
+  assert.equal(modeAfterEntryAnswerResponse({ currentMode: entryHold, submission, currentReaderIntentVersion: 4 }), null,
+    'a reader who scrolled since Submit keeps their place')
+  assert.equal(modeAfterEntryAnswerResponse({ currentMode: { kind: 'FOLLOW_BOTTOM' }, submission, currentReaderIntentVersion: 3 }), null)
+  assert.equal(modeAfterEntryAnswerResponse({ currentMode: { kind: 'PIN_USER_MSG', key: 'u1' }, submission, currentReaderIntentVersion: 3 }), null,
+    'a send pin keeps its own rule')
+  assert.equal(modeAfterEntryAnswerResponse({ currentMode: entryHold, submission: null, currentReaderIntentVersion: 3 }), null)
+})
+
+test('the open block counts as the tail only with its Submit above the composer foot and no reply below it', () => {
+  const rect = (top, bottom) => ({ top, bottom, height: bottom - top })
+  const row = (classes) => ({ matches: selector => selector === '.chat__msg:not(.owner-requests-row--aside)'
+    && classes.includes('chat__msg') && !classes.includes('owner-requests-row--aside'), nextElementSibling: null })
+  const transcript = (submitRect, below = []) => {
+    const block = { nextElementSibling: null }
+    below.reduce((prev, next) => { prev.nextElementSibling = next; return next }, block)
+    return {
+      getBoundingClientRect: () => rect(0, 900),
+      querySelector: selector => (selector === '.owner-requests-row .qcard__submit' && submitRect
+        ? { getBoundingClientRect: () => submitRect, closest: () => block } : null),
+    }
+  }
+  const foot = { getBoundingClientRect: () => rect(800, 900) }
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740)), foot), true)
+  assert.equal(entrySubmitAtTail(transcript(rect(780, 820)), foot), true, 'half under the composer still shows')
+  assert.equal(entrySubmitAtTail(transcript(rect(810, 850)), foot), false, 'wholly behind the composer is out of view')
+  assert.equal(entrySubmitAtTail(transcript(rect(-60, -20)), foot), false, 'scrolled above the transcript')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 700)), foot), false, 'a collapsed button is not shown')
+  assert.equal(entrySubmitAtTail(transcript(null), foot), false, 'no open block')
+  assert.equal(entrySubmitAtTail(transcript(rect(850, 880)), null), true, 'no foot: the transcript bottom bounds it')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__msg', 'chat__msg--assistant'])]), foot), false,
+    'a block pinned above a reply still being written is not the tail')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__msg', 'owner-requests-row', 'owner-requests-row--aside'])]), foot), true,
+    'a folded-aside trace below does not count')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__spacer'])]), foot), true, 'layout filler is not a row')
+})
+
+test('only an untouched pin qualifies a send for its pre-keyboard tail', () => {
+  const row = { offsetTop: 304 }
+  const scrollEl = {
+    clientWidth: 426, clientHeight: 488, scrollTop: 300, scrollHeight: 1114,
+    querySelector: selector => selector.includes('"sent"') ? row : null,
+  }
+  const mode = { kind: 'PIN_USER_MSG', cid: 'sent' }
+  const viewport = { element: scrollEl, width: 426, pinHeight: 814 }
+  const pin = keyboardPinViewport => shouldPinSend({ scrollEl, mode, keyboardPinViewport })
+  assert.equal(pin(viewport), true)
+  assert.equal(pin(null), false, 'no keyboard, or the reader moved')
+  assert.equal(pin({ ...viewport, width: 425 }), false, 'reflow')
+  assert.equal(pin({ ...viewport, element: {} }), false, 'different scroller')
+  assert.equal(pin({ ...viewport, pinHeight: 800 }), false, 'the reply runs past the whole screen')
+  // A queued send freezes the view over the pin and keeps only the room the
+  // keyboard leaves; the next send is still one from that pin.
+  const queued = { kind: 'ANCHOR_AT', key: 'u1', offset: 4, submissionLayoutHold: true, queuedOverPinCid: 'sent' }
+  scrollEl.scrollHeight = 900
+  assert.equal(shouldPinSend({ scrollEl, mode: queued, keyboardPinViewport: viewport }), true)
+  const { queuedOverPinCid: _pin, ...readingHold } = queued
+  assert.equal(shouldPinSend({ scrollEl, mode: readingHold, keyboardPinViewport: viewport }), false, 'an ordinary queued hold')
+  scrollEl.scrollTop -= 1
+  assert.equal(pin(viewport), false, 'reader movement before gesture settlement')
+  assert.equal(shouldPinSend({ scrollEl, mode: queued, keyboardPinViewport: viewport }), false)
 })

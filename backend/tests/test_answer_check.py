@@ -30,7 +30,7 @@ _ANSWER_ONLY_IN_THINKING = [
   {"type": "tool", "tool": "Bash", "status": "done"},
   {"type": "thinking", "content": "Confirmed: the deploy failed because the "
    "build ran out of memory while bundling the frontend. " * 10},
-  {"type": "tool", "tool": "mcp__mobius_control__update_goal_tasks", "status": "done"},
+  {"type": "tool", "tool": "mcp__mobius_control__update_goal", "status": "done"},
   {"type": "text", "content": "Nothing has been changed."},
 ]
 
@@ -178,7 +178,7 @@ def test_answer_check_reads_only_the_reasoning_nearest_the_hand_back():
   blocks = [first, step, planning, {"type": "tool", "tool": "Bash", "status": "done"}, later]
   assert _reason(blocks) is None
   # A draft followed only by a progress note still closes the reply.
-  note = {"type": "tool", "tool": "mcp__mobius_control__update_goal_tasks", "status": "done"}
+  note = {"type": "tool", "tool": "mcp__mobius_control__update_goal", "status": "done"}
   assert _asks_for_the_answer(_reason([first, step, planning, note]))
 
 
@@ -401,6 +401,8 @@ def test_answer_check_after_a_step_flags_only_words_written_as_extra_thinking():
   assert note is not None
   assert note.startswith("Möbius check after this step.")
   assert "verbatim: «Checking the preview build.»" in note
+  assert "no visible text reached them" not in note
+  assert "were in thinking, so they were not shown" in note
   assert _DRAFT not in note and "Same failure" not in note
   # Ordinary mid-reply shapes are left alone: one thinking part, even long or
   # with a closing paragraph, and an extra part the agent then said.
@@ -409,3 +411,51 @@ def test_answer_check_after_a_step_flags_only_words_written_as_extra_thinking():
   assert answer_check.after_step_reason([
     progress, _answer_as_second_thinking_part(), {"type": "text", "content": _DRAFT}, step,
   ]) is None
+
+
+def _owner_input(op: str, **extra) -> dict:
+  return {"type": "tool", "tool": "mcp__mobius_control__owner_input",
+          "input": f"op={op}, key=theme, prompt=Which theme?", "status": "done", **extra}
+
+
+def test_answer_check_asks_for_a_closing_message_when_a_new_request_would_show_alone():
+  # Reasoning too short for the length rule and no draft paragraph: without
+  # this rule the owner would see the request with nothing saying why.
+  silent = [{"type": "thinking", "content": "The owner must choose a theme first."}, _owner_input("add")]
+  reason = _reason(silent)
+  assert reason is not None and reason.startswith("Möbius end-of-turn check.")
+  assert "what each open request decides" in reason
+  assert "owner must choose a theme" not in reason
+  # Either provider's tool name counts, and a revised request shows again.
+  assert _reason([{**_owner_input("update"), "tool": "mobius_control:owner_input"}]) is not None
+  # Text the stream reader has not dispatched yet is the closing message.
+  assert _reason(silent, last="Pick a theme on the request below.") is None
+  # Any visible text is the closing message's to judge: this is not a length rule.
+  assert _reason([{"type": "text", "content": "Pick one."}, *silent]) is None
+  # Reading, resolving or withdrawing shows the owner nothing new, and a
+  # refused call records nothing.
+  for quiet in ("list", "resolve", "withdraw"):
+    assert _reason([_owner_input(quiet)]) is None
+  assert _reason([_owner_input("add", status="failed")]) is None
+  assert _reason(silent[:1]) is None
+
+
+def test_a_request_closed_again_in_the_same_reply_needs_no_closing_message():
+  # Each key's latest successful edit decides what the owner is shown.
+  for closing in ("withdraw", "resolve"):
+    assert _reason([_owner_input("add"), _owner_input(closing)]) is None
+  assert _reason([_owner_input("add"), _owner_input("withdraw", status="failed")]) is not None
+  # Closing one request leaves another one that is still open.
+  other = {**_owner_input("add"), "input": "op=add, key=deploy-target, prompt=Where to?"}
+  assert _reason([other, _owner_input("add"), _owner_input("withdraw")]) is not None
+  # Re-adding after a withdrawal opens it again.
+  assert _reason([_owner_input("add"), _owner_input("withdraw"), _owner_input("add")]) is not None
+  # A resolve's input is JSON; it closes the same key.
+  resolved = {**_owner_input("resolve"), "input": '{"op": "resolve", "key": "theme", "answer": "Dark"}'}
+  assert _reason([_owner_input("add"), resolved]) is None
+
+
+def test_the_closing_message_reminder_speaks_once_for_the_same_request():
+  blocks = [{"type": "thinking", "content": "Ask first."}, _owner_input("add")]
+  assert _reason(blocks) is not None
+  assert _reason(answer_check.unreviewed_evidence(blocks, len(blocks))) is None

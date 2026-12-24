@@ -52,12 +52,13 @@ function PendingSurface({ panel, onPending }) {
     : <SurfaceLoading />
 }
 
-// An on-request panel that fails to load must not take over the view it opens
-// over (a chat that may still be streaming), so it shows a small notice the
-// owner can close. Trying again needs a fresh page: Chromium keeps a failed
-// module download for the life of the document, and Vite's preload helper does
-// not request a chunk's stylesheet a second time.
-class PanelLoadFailure extends Component {
+// Code that downloads on demand and fails to load must not take over the view
+// it belongs to (a chat that may still be streaming), so this boundary shows
+// only its `notice` in that code's place. Trying again needs a fresh page:
+// Chromium keeps a failed module download for the life of the document, and
+// Vite's preload helper does not request a chunk's stylesheet a second time,
+// so each notice offers Reload.
+export class LoadFailureBoundary extends Component {
   state = { failed: false }
 
   static getDerivedStateFromError() {
@@ -72,7 +73,7 @@ class PanelLoadFailure extends Component {
       componentStack: info?.componentStack,
     })
     // A deploy that replaced this build still reloads onto the newer one, as
-    // the shared ErrorBoundary does; otherwise the notice stays until closed.
+    // the shared ErrorBoundary does; otherwise the notice stays.
     reloadIfGenerationStale({
       serviceWorker: safeServiceWorker(),
       reload: () => window.location.reload(),
@@ -80,19 +81,24 @@ class PanelLoadFailure extends Component {
   }
 
   render() {
-    if (!this.state.failed) return this.props.children
-    return (
-      <div className="lazy-panel-status" role="alert">
-        <span>Couldn't open this panel.</span>
-        <button type="button" className="lazy-panel-status__action" onClick={() => window.location.reload()}>
-          Reload
-        </button>
-        <button type="button" className="lazy-panel-status__action" onClick={this.props.onDismiss}>
-          Close
-        </button>
-      </div>
-    )
+    return this.state.failed ? this.props.notice : this.props.children
   }
+}
+
+// An on-request panel's failure: a small line over the view it opened over,
+// offering Reload, or Close.
+function PanelLoadFailed({ onDismiss }) {
+  return (
+    <div className="lazy-panel-status" role="alert">
+      <span>Couldn't open this panel.</span>
+      <button type="button" className="lazy-panel-status__action" onClick={() => window.location.reload()}>
+        Reload
+      </button>
+      <button type="button" className="lazy-panel-status__action" onClick={onDismiss}>
+        Close
+      </button>
+    </div>
+  )
 }
 
 /**
@@ -128,7 +134,11 @@ export default function LazySurface({
     </Suspense>
   )
   if (panel) {
-    return <PanelLoadFailure label={label} onDismiss={onDismiss}>{content}</PanelLoadFailure>
+    return (
+      <LoadFailureBoundary label={label} notice={<PanelLoadFailed onDismiss={onDismiss} />}>
+        {content}
+      </LoadFailureBoundary>
+    )
   }
   return (
     <ErrorBoundary variant="inline" label={label} recoveryKey={recoveryKey || label}>

@@ -73,13 +73,13 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
         <h2 id="project-artifacts-label" className="icon-strip__title">
           <button
             type="button"
-            className={`drawer__apps-card-open${pageOpen ? ' drawer__apps-card-open--active' : ''}`}
+            className="drawer__apps-card-open"
             aria-current={pageOpen ? 'page' : undefined}
             aria-label={`Artifacts, ${artifacts.length}. Open all artifacts`}
             onClick={onOpenAll}
           >
-            <Grid className="icon-strip__title-icon" width={16} height={16} aria-hidden="true" />
-            Artifacts <span className="icon-strip__count">{artifacts.length}</span>
+            <Grid className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+            <span className="drawer__apps-card-name">Artifacts<span className="icon-strip__count">{artifacts.length}</span></span>
           </button>
         </h2>
         {artifacts.length > perRow && (

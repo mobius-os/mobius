@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  clearProjectOpenTabs, forgetProjectOpenTabs, hasProjectPlace, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs,
+  clearProjectOpenTabs, forgetProjectOpenTabs, hasProjectPlace, loadedTabs, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs,
 } from '../projectOpenTabs.js'
 
 function memoryStorage() {
@@ -108,4 +108,15 @@ test('a guest session that ends forgets only its project’s open items', () => 
   forgetProjectOpenTabs(guest, storage)
   assert.equal(readProjectOpenTabs(guest, storage).tabs.length, 0)
   assert.deepEqual(readProjectOpenTabs(owner, storage).tabs, ['results'])
+})
+
+test('a phone runs an artifact only in front, and keeps one chat waiting; a computer keeps every open tab', () => {
+  const open = ['artifact:a', 'chat:1', 'file:x.md', 'artifact:b']
+  assert.deepEqual(loadedTabs(open, 'chat:2', false), [...open, 'chat:2'])
+  // From a website to a chat: the website stops, with no Close to look for.
+  assert.deepEqual(loadedTabs(['artifact:a'], 'chat:1', true), ['chat:1'])
+  // A wide project with two websites open narrows while a chat is in front.
+  assert.deepEqual(loadedTabs(['artifact:a', 'artifact:b', 'chat:1'], 'chat:1', true), ['chat:1'])
+  assert.deepEqual(loadedTabs(open, '', true), ['chat:1', 'file:x.md'], 'also with nothing in front')
+  assert.deepEqual(loadedTabs(['chat:1', 'shared:2'], 'artifact:a', true), ['shared:2', 'artifact:a'])
 })

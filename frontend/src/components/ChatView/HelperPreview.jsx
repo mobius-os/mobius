@@ -112,7 +112,8 @@ function useRecordedHelper({ chatId, taskId, status: rowStatus }, embedded) {
 }
 
 export default function HelperPreview({
-  target, embedded = false, host, hostRef, composerRef, opener, onClose, onInternalNav,
+  target, embedded = false, host, hostRef, composerRef, opener, onDismiss, onClose, onInternalNav,
+  rise = false, enter = true, closing = false, closable = true,
 }) {
   // A preview is keyed per helper, so its kind, and this hook, never change.
   const useSource = target.kind === 'chat' ? useHelperChat : useRecordedHelper
@@ -125,6 +126,7 @@ export default function HelperPreview({
   const open = href && onInternalNav ? () => onInternalNav(new URL(href, window.location.origin)) : null
 
   return <IntegratedChatPanel host={host} hostRef={hostRef} composerRef={composerRef} opener={opener}
+    rise={rise} enter={enter} closing={closing} closable={closable} onDismiss={onDismiss}
     title={target.title} status={[engine, status && helperPresentation(status).label].filter(Boolean).join(' · ')}
     openChat={href ? { href, onOpen: open } : null} onClose={onClose}
     contentKey={source.contentKey} contentStart={source.contentStart}>
