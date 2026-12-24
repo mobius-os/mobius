@@ -21,22 +21,6 @@ _log = logging.getLogger(__name__)
 _unsupported_gc_warned = False
 
 
-def _proposal_spent(attempt, *, stopped, merged, effective_head) -> bool:
-  """Whether no one can push or discard this proposal any more.
-
-  A decision needs a live run at the PR's current version
-  (``_proposed_repair`` and ``_owner_decision_authority``). Stop is permanent,
-  a merged item has nothing left to repair, and the effective head only moves
-  forward through confirmed pushes, so a proposal for an older head stays
-  refused. An unknown effective head proves nothing and keeps the checkout.
-  """
-  if stopped or merged:
-    return True
-  from_sha = attempt.get("from_sha")
-  return (isinstance(effective_head, str) and isinstance(from_sha, str)
-          and from_sha != effective_head)
-
-
 def checkout_gc_scope(db) -> dict[str, set[str]]:
   """Classify durable checkout receipts before a filesystem-only sweep.
 
@@ -59,21 +43,17 @@ def checkout_gc_scope(db) -> dict[str, set[str]]:
       outcome = (row.outcomes_json or {}).get(item_key, {})
       if not isinstance(outcome, dict):
         continue
-      try:
-        effective_head = reviews.effective_target(row, original)["head_sha"]
-      except (HTTPException, KeyError, ValueError):
-        effective_head = None  # Ambiguous history cannot authorize deletion.
-      merged = outcome.get("state") == "merged"
       attempts = outcome.get("repair_attempts") or []
       for attempt in attempts:
         path = attempt.get("checkout") if isinstance(attempt, dict) else None
         if not isinstance(path, str):
           continue
         state = attempt.get("state")
-        if state == "pushed" or (
-            state == reviews.REPAIR_PROPOSED and not active_editor
-            and _proposal_spent(attempt, stopped=stopped, merged=merged,
-                                effective_head=effective_head)):
+        # Stop is permanent and a merged item needs no repair: nothing can push
+        # this proposal any more, so its checkout need not wait for a decision.
+        spent = (state == reviews.REPAIR_PROPOSED and not active_editor
+                 and (stopped or outcome.get("state") == "merged"))
+        if state == "pushed" or spent:
           terminal.add(path)
         elif state not in reviews.REPAIR_NON_EFFECTS:
           protected.add(path)
@@ -81,12 +61,16 @@ def checkout_gc_scope(db) -> dict[str, set[str]]:
       path = checkout.get("checkout") if isinstance(checkout, dict) else None
       if not isinstance(path, str):
         continue
+      try:
+        effective_head = reviews.effective_target(row, original)["head_sha"]
+      except (HTTPException, KeyError, ValueError):
+        effective_head = None  # Ambiguous history cannot authorize deletion.
       initial_head = checkout.get("initial_head_sha")
       superseded = (isinstance(initial_head, str) and isinstance(effective_head, str)
                     and initial_head != effective_head)
       if active_editor:
         protected.add(path)
-      elif stopped or merged or superseded:
+      elif stopped or outcome.get("state") == "merged" or superseded:
         terminal.add(path)
       else:
         dormant.add(path)

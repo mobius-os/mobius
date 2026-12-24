@@ -210,19 +210,6 @@ def test_idle_settled_or_superseded_checkout_is_terminal(setup, monkeypatch, tmp
   assert str(path) in scope["terminal_paths"]
 
 
-def _proposal_outcome(path, settlement):
-  proposal = {"id": "undecided", "state": domain.REPAIR_PROPOSED, "from_sha": SHA,
-    "head_sha": NEW, "base_sha": BASE, "checkout": str(path)}
-  outcome = {"state": "merged" if settlement == "merged" else "needs_you",
-    "checkout": {"checkout": str(path), "initial_head_sha": SHA}, "repair_attempts": [proposal]}
-  if settlement == "head_moved":
-    later = "f" * 40
-    outcome.update(successor={"head_sha": later, "base_sha": BASE}, repair_attempts=[
-      {"id": "landed", "state": "pushed", "from_sha": SHA, "head_sha": later, "base_sha": BASE},
-      proposal])
-  return outcome
-
-
 def _sweep_proposal(setup, monkeypatch, tmp_path, settlement, *, run_status="completed"):
   db, row, principal = setup
   row.mode = "review_fix_merge"
@@ -231,7 +218,11 @@ def _sweep_proposal(setup, monkeypatch, tmp_path, settlement, *, run_status="com
   path.mkdir()
   monkeypatch.setattr(repairs, "_checkout_root", lambda: tmp_path)
   monkeypatch.setattr(repairs, "_last_activity", lambda candidate: 0)
-  domain.save_outcome(db, row, domain.key(ITEM), _proposal_outcome(path, settlement))
+  domain.save_outcome(db, row, domain.key(ITEM), {
+    "state": "merged" if settlement == "merged" else "needs_you",
+    "checkout": {"checkout": str(path), "initial_head_sha": SHA},
+    "repair_attempts": [{"id": "undecided", "state": domain.REPAIR_PROPOSED, "from_sha": SHA,
+      "head_sha": NEW, "base_sha": BASE, "checkout": str(path)}]})
   if settlement == "stopped":
     domain.save_outcome(db, row, routes.REVIEW_STOP_KEY, {"state": "requested", "actor": "owner"})
   scope = actions.checkout_gc_scope(db)
@@ -239,7 +230,7 @@ def _sweep_proposal(setup, monkeypatch, tmp_path, settlement, *, run_status="com
   return scope, path
 
 
-@pytest.mark.parametrize("settlement", ["merged", "stopped", "head_moved"])
+@pytest.mark.parametrize("settlement", ["merged", "stopped"])
 def test_a_repair_proposal_no_one_can_push_releases_its_checkout(
     setup, monkeypatch, tmp_path, settlement):
   scope, path = _sweep_proposal(setup, monkeypatch, tmp_path, settlement)
@@ -255,7 +246,7 @@ def test_an_undecided_repair_proposal_keeps_its_checkout_for_the_owner(
 
 def test_a_spent_proposal_never_releases_a_checkout_its_live_editor_uses(
     setup, monkeypatch, tmp_path):
-  scope, path = _sweep_proposal(setup, monkeypatch, tmp_path, "head_moved", run_status="running")
+  scope, path = _sweep_proposal(setup, monkeypatch, tmp_path, "stopped", run_status="running")
   assert str(path) not in scope["terminal_paths"] and path.exists()
 
 
