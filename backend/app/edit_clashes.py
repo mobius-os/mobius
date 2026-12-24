@@ -316,13 +316,14 @@ def _replaced_text(project_id: str, path: str, base: str | None, replaced: str, 
   before, now, mine = (project_versions.read(project_id, revision) if revision else None for revision in (base, kept, replaced))
   if now is None or mine is None or not (line_merge.is_text(now) and line_merge.is_text(mine)):
     return None
-  back, stands = (version.decode("utf-8").splitlines() for version in (_brought_back(path, before, now, mine), now))
-  if max(len(back), len(stands)) > _QUOTE_MAX_LINES:
+  if max(version.count(b"\n") for version in (before or b"", now, mine)) > _QUOTE_MAX_LINES:
     return None
+  back, stands = (version.decode("utf-8").splitlines() for version in (_brought_back(path, before, now, mine), now))
   places = [
     {"mine": "\n".join(back[i1:i2]).strip("\n"), "theirs": "\n".join(stands[j1:j2]).strip("\n")}
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, back, stands).get_opcodes() if tag != "equal"
   ]
+  places = [place for place in places if place["mine"].strip() or place["theirs"].strip()]  # not mere blank lines
   if not places:
     return None
   shown = [{side: text[:_QUOTE_CHARS] for side, text in place.items()} for place in places[:_QUOTE_PLACES]]
@@ -414,8 +415,10 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     if current is not None and not _replaces_lines(current, written):
       spec = None  # it only adds lines: nobody's edit is replaced
     elif lands_as_clash:
-      # A clash of its own: the version it replaces, then this one.
-      spec = project_writes.ClashSpec(older=older, base_revision=_revision(kept))
+      # A clash of its own: the version it replaces, then this one. Both
+      # count from where the first two edits began, so every line this one
+      # replaces is among those the other person can bring back.
+      spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     elif current is not None and _is_person(replaced_actor) and replaced_actor != actor:
       spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     else:

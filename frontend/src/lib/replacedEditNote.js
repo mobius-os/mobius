@@ -13,12 +13,12 @@ function gapBetween(earlier, later) {
 }
 
 // A project's instructions, memory and skills are named as Settings names
-// them; any other file by its own name.
+// them; any other file by its path, which tells same-named files apart.
 function fileName(path, knowledge) {
   if (path === (knowledge?.paths.instructions ?? 'AGENTS.md')) return 'Instructions'
   if (path === (knowledge?.paths.memory ?? '.mobius/memory.md')) return 'Memory'
   const skill = knowledge?.skills?.find(entry => entry.path === path)
-  return skill ? `the ${skill.name} skill` : path.split('/').pop()
+  return skill ? `the ${skill.name} skill` : path
 }
 
 export function noteTitle(note, knowledge) {

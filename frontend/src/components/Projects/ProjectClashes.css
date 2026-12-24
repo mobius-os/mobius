@@ -2,6 +2,9 @@
 .project-clashes { padding: 8px 12px 0; }
 .project-clashes p { margin: 0; }
 .project-clashes__quiet { color: var(--muted); }
+/* A long path wraps, and leaves the count beside it in view. */
+.project-clashes .m-notice__title { min-width: 0; overflow-wrap: anywhere; }
+.project-clashes__count { flex: none; }
 .project-clashes__text { margin: 8px 0; }
 .project-clashes__places { display: grid; gap: 10px; }
 .project-clashes__places:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

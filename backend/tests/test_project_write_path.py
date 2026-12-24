@@ -2957,6 +2957,34 @@ def test_an_edit_is_brought_back_into_a_file_that_changed_again(client, auth, db
   assert [note["text"]["places"] for note in _notes(client, mo, project_id)] == [[{"mine": "sam a again", "theirs": "my a"}]]
 
 
+def test_every_line_replaced_in_a_file_that_changed_again_can_be_brought_back(client, auth, db):
+  theirs = "sam a\nb\nsam c\n"
+  project_id, mo, file, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nmy c\n", theirs)
+  # Only one of the two replaced lines changes again.
+  _save(client, mo, project_id, "AGENTS.md", "sam a\nb\nsam c again\n", _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nmy c\n"
+  [answer] = _notes(client, mo, project_id)
+  assert answer["text"]["places"] == [{"mine": "sam a", "theirs": "my a"}, {"mine": "sam c again", "theirs": "my c"}]
+  _bring_back(client, mo, project_id, answer)
+  assert file.read_text() == "sam a\nb\nsam c again\n"
+
+
+def test_a_reworded_section_comes_back_once(client, auth, db):
+  section = "## Style\nshort\n{}\nno jargon\n"
+  _project_id, _mo, file, note = _replaced(
+    client, auth, db, "title\n", "title\n" + section.format("plain words"), "title\n" + section.format("simple words"),
+  )
+  assert note["text"]["places"] == [{"mine": "plain words", "theirs": "simple words"}]
+  _bring_back(client, auth, _project_id, note)
+  assert file.read_text() == "title\n" + section.format("plain words")
+
+
+def test_a_note_quotes_no_mere_blank_lines(client, auth, db):
+  *_rest, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nc\n\n", "sam a\nb\nc\n")
+  assert note["text"]["places"] == [{"mine": "my a", "theirs": "sam a"}]
+
+
 def test_a_line_brought_back_beside_an_added_one_replaces_nobody(client, auth, db):
   project_id, mo, file, note = _replaced(client, auth, db, "a\n", "a\nmy line\n", "a\nsam's line\n")
   assert note["text"]["places"] == [{"mine": "my line", "theirs": ""}]

@@ -10,12 +10,13 @@ const LONG = `${'Write everything in Bosnian, also the names of files and folder
 let notes = [
   { id: 'n1', path: 'AGENTS.md', kept_by: 'Sam', replaced_at: at(0), kept_at: at(180), text: { places: [{ mine: LONG, theirs: 'Write everything in English.' }, { mine: 'Prices in KM.', theirs: 'Prices in euros.' }], cut: false } },
   { id: 'short', path: '.mobius/memory.md', kept_by: 'Sam', replaced_at: at(0), kept_at: at(180), text: { places: [{ mine: 'One line.', theirs: 'Another line.' }], cut: false } },
-  { id: 'n2', path: 'logo.png', kept_by: 'Sam', replaced_at: at(0), kept_at: at(180), text: null },
+  { id: 'n2', path: 'pictures/a-very-long-folder-name-without-any-break/another-long-one/logo.png', kept_by: 'Sam', replaced_at: at(0), kept_at: at(180), text: null },
 ]
 window.answers = []
 window.fetch = async (url, { method = 'GET', body } = {}) => {
   if (method === 'POST') {
     const id = String(url).split('/').pop()
+    if (window.gone) { notes = notes.filter(note => note.id !== id); return Response.json({ detail: 'That edit is no longer kept.' }, { status: 409 }) }
     window.answers.push([id, JSON.parse(body).action])
     notes = notes.filter(note => note.id !== id)
     return Response.json({ ok: true })

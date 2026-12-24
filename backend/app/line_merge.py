@@ -211,13 +211,27 @@ def bring_back(base: bytes, now: bytes, mine: bytes) -> bytes | None:
 
 def _line_edits(base: list[bytes], other: list[bytes]) -> list[tuple[int, int, tuple[bytes, ...]]]:
   """``_edits``, with a block replaced by as many lines taken line by line, so
-  one shared line does not claim its whole block."""
+  one shared line does not claim its whole block. Only what lies between the
+  first and the last difference is compared, and a very long stretch of it
+  without looking at every repeat of a common line."""
+  import difflib
+  start, most = 0, min(len(base), len(other))
+  while start < most and base[start] == other[start]:
+    start += 1
+  end = 0
+  while end < most - start and base[-1 - end] == other[-1 - end]:
+    end += 1
+  before, after = base[start:len(base) - end], other[start:len(other) - end]
+  matcher = difflib.SequenceMatcher(None, before, after, autojunk=max(len(before), len(after)) > 2000)
   edits = []
-  for first, last, new in _edits(base, other):
-    if last - first == len(new):
+  for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    if tag == "equal":
+      continue
+    first, new = start + i1, tuple(after[j1:j2])
+    if i2 - i1 == len(new):
       edits += [(first + index, first + index + 1, (line,)) for index, line in enumerate(new)]
     else:
-      edits.append((first, last, new))
+      edits.append((first, start + i2, new))
   return edits
 
 
@@ -230,9 +244,14 @@ def _applied(base: list[bytes], first: int, last: int, edits: list) -> list[byte
 
 
 def _both(theirs: list[bytes], own: list[bytes]) -> list[bytes]:
-  """Both additions, or only the longer one when it already holds the other."""
-  def holds(whole: list[bytes], part: list[bytes]) -> bool:
-    return any(whole[index:index + len(part)] == part for index in range(len(whole) - len(part) + 1))
-  if holds(theirs, own):
-    return theirs
-  return own if holds(own, theirs) else theirs + own
+  """Both additions. Two versions of one addition (most of the shorter one's
+  lines are in the other) are lined up instead, ``own`` where they differ."""
+  import difflib
+  matcher = difflib.SequenceMatcher(None, theirs, own, autojunk=False)
+  shared = sum(bool(line.strip()) for start, _own, size in matcher.get_matching_blocks() for line in theirs[start:start + size])
+  if 2 * shared <= min(sum(bool(line.strip()) for line in side) for side in (theirs, own)):
+    return theirs + own
+  out = []
+  for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    out += theirs[i1:i2] if tag == "delete" else own[j1:j2]
+  return out

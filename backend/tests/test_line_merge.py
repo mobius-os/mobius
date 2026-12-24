@@ -157,8 +157,24 @@ def test_where_git_combines_this_merge_combines_too(seed):
   (b"", b"theirs\n", b"mine", b"theirs\nmine"),
   # Mine is already there with theirs after it.
   (b"a\n", b"a\nmine\ntheirs\n", b"a\nmine\n", b"a\nmine\ntheirs\n"),
+  # Two versions of one added section are one section, mine where they differ.
+  (b"t\n", b"t\n## Style\nplain words\nshort\ntheirs too\n", b"t\n## Style\nsimple words\nshort\n", b"t\n## Style\nsimple words\nshort\ntheirs too\n"),
+  # Two sections that share only a blank line, or a heading, are both kept.
+  (b"t\n", b"t\n## Tone\n\nwarm\n", b"t\n## Prices\n\nin KM\n", b"t\n## Tone\n\nwarm\n## Prices\n\nin KM\n"),
+  (b"t\n", b"t\n## Notes\ntheirs\n", b"t\n## Notes\nmine\n", b"t\n## Notes\ntheirs\n## Notes\nmine\n"),
   (b"a\r\nb\r\n", b"A\r\nb\r\nnew", b"mine\r\nb\r\n", b"mine\r\nb\r\nnew"),
   (b"a\n", b"\x00", b"b\n", None),
 ])
 def test_lines_brought_back_leave_the_rest_of_the_newer_edit(base, now, mine, expected):
   assert bring_back(base, now, mine) == expected
+
+
+def test_lines_are_brought_back_into_a_very_long_repetitive_file():
+  """Every edit lands once, also where comparing skips repeats of a common line."""
+  base = [b"x\n", b"x\n", b"x\n", b"y\n"] * 1000
+  now, mine = list(base), list(base)
+  now[10], now[3990], now[2000] = b"theirs 1\n", b"theirs 2\n", b"theirs 3\n"
+  mine[20], mine[3980], mine[2000] = b"mine 1\n", b"mine 2\n", b"mine 3\n"
+  expected = list(now)
+  expected[20], expected[3980], expected[2000] = b"mine 1\n", b"mine 2\n", b"mine 3\n"
+  assert bring_back(b"".join(base), b"".join(now), b"".join(mine)) == b"".join(expected)

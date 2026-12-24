@@ -47,7 +47,8 @@ function ReplacedText({ places, cut }) {
 
 export default function ProjectClashes({ projectId }) {
   const [busy, setBusy] = useState('')
-  const [error, setError] = useState('')
+  // A failed answer, and which note it was for: { id, message }.
+  const [failed, setFailed] = useState(null)
   const query = useQuery({
     queryKey: ['projects', 'clashes', projectId],
     queryFn: async () => (await jsonOrThrow(await api.projects.clashes(projectId), 'Notes failed:')).notes || [],
@@ -63,11 +64,11 @@ export default function ProjectClashes({ projectId }) {
 
   async function answer(action) {
     if (busy) return
-    setBusy(action); setError('')
+    setBusy(action); setFailed(null)
     try {
       await jsonOrThrow(await api.projects.answerClash(projectId, note.id, action), 'That didn’t work:')
     } catch (cause) {
-      setError(cause?.message || 'That didn’t work. Try again.')
+      setFailed({ id: note.id, message: cause?.message || 'That didn’t work. Try again.' })
     } finally {
       setBusy('')
       void query.refetch()
@@ -78,7 +79,7 @@ export default function ProjectClashes({ projectId }) {
     <section className="project-clashes" aria-label="Replaced edits">
       <Notice
         title={noteTitle(note, knowledge)}
-        aside={notes.length > 1 && <span className="project-clashes__quiet">1 of {notes.length}</span>}
+        aside={notes.length > 1 && <span className="project-clashes__quiet project-clashes__count">1 of {notes.length}</span>}
       >
         <p className="project-clashes__quiet">{noteLine(note)}</p>
         {places.length > 0 && <ReplacedText key={note.id} places={places} cut={note.text.cut} />}
@@ -86,7 +87,7 @@ export default function ProjectClashes({ projectId }) {
           <Button size="sm" disabled={!!busy} onClick={() => void answer('restore')}>{busy === 'restore' ? 'Bringing back…' : 'Bring mine back'}</Button>
           <Button size="sm" variant="outline" disabled={!!busy} onClick={() => void answer('dismiss')}>Keep theirs</Button>
         </div>
-        {error && <p className="projects-error" role="alert">{error}</p>}
+        {failed?.id === note.id && <p className="projects-error" role="alert">{failed.message}</p>}
       </Notice>
     </section>
   )
