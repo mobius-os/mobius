@@ -76,13 +76,9 @@
   gap: 10px;
   box-sizing: border-box;
   width: 100%;
-  min-height: 40px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font: inherit;
-  font-size: 14px;
   text-align: left;
   text-decoration: none;
   cursor: pointer;

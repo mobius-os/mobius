@@ -8,15 +8,13 @@ import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
-import Columns2 from 'lucide-react/dist/esm/icons/columns-2.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
-import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import { useDiffLayout } from './DiffLayout.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -30,7 +28,7 @@ import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { forgetLeftTyping, typingCopies } from '../../lib/typingCopies.js'
 import { peerColor } from '../../lib/peerColor.js'
-import CodeEditor from './CodeEditor.jsx'
+import CodeEditor, { loadCodeEditor } from './CodeEditor.jsx'
 import KeptTyping from './KeptTyping.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { refreshSourceViews } from '../../lib/projectArtifacts.js'
@@ -44,7 +42,6 @@ import {
   updateProjectCsvCell,
 } from '../../lib/projectFormats.js'
 import {
-  canInitializeProjectGit,
   gitChangeCount,
   gitIdentityLabel,
   onlyUntrackedSharedFiles,
@@ -90,18 +87,6 @@ const AFTER_SAVE_MS = 2_500
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
 const PROJECT_MARKDOWN = new Marked({ gfm: true, breaks: false })
-const DIFF_LAYOUT_KEY = 'mobius:project-diff-layout'
-
-function readDiffLayout() {
-  try { return localStorage.getItem(DIFF_LAYOUT_KEY) === 'unified' ? 'unified' : 'split' } catch { return 'split' }
-}
-
-// Saved changes read as chosen here; until then a narrow Finder (a phone),
-// where two columns would cut off the new text, reads them inline, and a
-// wide one as last remembered.
-export function diffLayoutFor({ chosen, remembered, narrow }) {
-  return chosen ?? (narrow ? 'unified' : remembered)
-}
 
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -158,6 +143,10 @@ export default function ProjectFinder({
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
+  // The versions Möbius saves of the project by itself (ProjectHistory), when
+  // it does: they are the Changes level then, and a Git repository the project
+  // has of its own adds only what it has not committed yet.
+  versions = null,
 }) {
   const inProject = !!onOpenFile
   // The bar's place for a PDF's page buttons.
@@ -173,7 +162,6 @@ export default function ProjectFinder({
     files: (nextPath, options) => api.projects.files(projectId, nextPath, options),
     gitStatus: options => api.projects.gitStatus(projectId, options),
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
-    initGit: () => api.projects.initGit(projectId),
     commitGit: payload => api.projects.commitGit(projectId, payload),
     discardGit: paths => api.projects.discardChanges(projectId, paths),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
@@ -398,13 +386,6 @@ export default function ProjectFinder({
   const [commitMessage, setCommitMessage] = useState('')
   const [discardBusy, setDiscardBusy] = useState(false)
   const [discardError, setDiscardError] = useState('')
-  // Saved changes read side by side or inline; the choice is remembered.
-  const [rememberedDiffLayout] = useState(readDiffLayout)
-  const [chosenDiffLayout, setChosenDiffLayout] = useState(null)
-  const setDiffLayout = layout => {
-    setChosenDiffLayout(layout)
-    try { localStorage.setItem(DIFF_LAYOUT_KEY, layout) } catch { /* the choice lasts this visit */ }
-  }
   const [versionBusy, setVersionBusy] = useState(false)
   const [versionError, setVersionError] = useState('')
   // Type-to-filter narrows the tree to matching files and the folders that
@@ -670,6 +651,11 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  // A text file open to read loads the editor's code, so Edit normally shows
+  // the editor at once; the project screen alone never downloads it.
+  useEffect(() => {
+    if (!readOnly && fileKind === 'text' && loaded) loadCodeEditor().catch(() => { /* Edit tries again */ })
+  }, [fileKind, loaded, readOnly])
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   // The copy of the shown file's typing follows it; typed back to what is
@@ -722,7 +708,7 @@ export default function ProjectFinder({
     observer.observe(node)
     return () => observer.disconnect()
   }, [])
-  const diffLayout = diffLayoutFor({ chosen: chosenDiffLayout, remembered: rememberedDiffLayout, narrow })
+  const [diffLayout, diffLayouts] = useDiffLayout(narrow)
   useEffect(() => {
     if (!entryFile?.path) return undefined
     const frame = requestAnimationFrame(() => {
@@ -932,6 +918,16 @@ export default function ProjectFinder({
     const selectedAtStart = snapshot.selected
     const heldAtStart = heldRef.current.readStarts(selectedAtStart)
     const res = await source.readFile(selectedAtStart)
+    const type = res.headers.get('content-type') || ''
+    // A missing or non-text file says nothing of the session. Its read is out
+    // of date all the same when the hold it started under ended meanwhile:
+    // answers can arrive out of order. Read again, also for a Load latest.
+    if ((res.status === 404 || !type.includes('application/json'))
+        && liveFileRef.current?.selected === selectedAtStart
+        && heldRef.current.endedSince(selectedAtStart, heldAtStart)) {
+      await refreshAgainRef.current({ replacing, change })
+      return
+    }
     if (res.status === 404) {
       if (liveFileRef.current?.selected !== selectedAtStart) return
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
@@ -944,7 +940,6 @@ export default function ProjectFinder({
       askChoice(selectedAtStart, { deleted: true })
       return
     }
-    const type = res.headers.get('content-type') || ''
     if (type.includes('application/json')) {
       const data = await jsonOrThrow(res, 'File refresh failed:')
       if (liveFileRef.current?.selected !== selectedAtStart) return
@@ -1224,17 +1219,6 @@ export default function ProjectFinder({
     }
   }
   outputChangedRef.current = refreshOutputAfterSourceChange
-
-  async function initializeVersioning() {
-    if (!source.initGit || versionBusy) return
-    setVersionBusy(true); setVersionError('')
-    try {
-      await jsonOrThrow(await source.initGit(), 'Versioning failed:')
-      await refetchWorkspace()
-    } catch (cause) {
-      setVersionError(cause?.message || 'Could not start versioning.')
-    } finally { setVersionBusy(false) }
-  }
 
   async function commitChanges(event) {
     event.preventDefault()
@@ -1602,7 +1586,7 @@ export default function ProjectFinder({
   const keptTyping = <KeptTyping key={source.id} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
   const selectedName = selected ? selected.split('/').pop() : ''
 
-  const hasVersioning = gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))
+  const hasVersioning = !!gitStatus?.available
   const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
   // The project's changes: where its history stands, Commit, and every changed
   // file with Discard. Inside a project it is the sidebar's Changes level.
@@ -1611,17 +1595,10 @@ export default function ProjectFinder({
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
       {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
-      {/* One quiet line: whether the project keeps a history, and which one. */}
-      {gitQuery.isSuccess && canInitializeProjectGit(gitStatus) ? (
-        <div className="project-finder__history">
-          <History size={16} aria-hidden="true" />
-          <span>History is off</span>
-          {!readOnly && source.initGit && <button type="button" disabled={versionBusy} onClick={initializeVersioning}>{versionBusy ? 'Turning on…' : 'Turn on'}</button>}
-        </div>
-      ) : gitStatus?.available && (
+      {gitStatus?.available && gitStatus.repository_scope === 'project' && (
         <div
           className="project-finder__history"
-          title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+          title={`Project repository${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
         >
           <GitBranch size={16} aria-hidden="true" />
           <span aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}`}>{gitIdentityLabel(gitStatus)}</span>
@@ -1650,7 +1627,18 @@ export default function ProjectFinder({
   const addMenu = !readOnly && <FilesAddMenu busy={busy} folder={folder} onCreate={kind => { setCreation(kind); setCreationName('') }} onUpload={() => uploadRef.current?.click()} />
 
   const explorer = inProject && explorerView === 'changes' ? (
-    <div className="project-finder__explorer-scroll project-finder__changes-view">{changesBody}</div>
+    <div className="project-finder__explorer-scroll project-finder__changes-view">
+      {versions && gitStatus?.available && gitStatus.repository_scope === 'project' && (
+        <details className="project-finder__changes">
+          <summary>
+            <span><GitBranch size={14} aria-hidden="true" /> Since your last commit</span>
+            <ChangeLineCounts {...countedLines(gitStatus.line_stats, gitTotal === 0)} />
+          </summary>
+          {changesBody}
+        </details>
+      )}
+      {versions || changesBody}
+    </div>
   ) : (
     <div className="project-finder__explorer-scroll">
       {overview}
@@ -1748,13 +1736,11 @@ export default function ProjectFinder({
   )
 
   const editState = saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })
-  const diffLayouts = [['split', 'Side by side', Columns2], ['unified', 'Inline', Rows2]]
-    .map(([id, label, Icon]) => ({ id, label, Icon, checked: diffLayout === id, onClick: () => setDiffLayout(id) }))
   return (
     <section ref={finderRef} className={`project-finder${inProject ? ' project-finder--in-project' : ''}`} aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       {inProject && explorerNode && createPortal(<div className="project-finder-side">{explorer}</div>, explorerNode)}
       {inProject && explorerAsideNode && createPortal(explorerView === 'changes'
-        ? gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
+        ? !versions && gitTotal > 0 && <span className="project-finder__totals">{gitTotal} {gitTotal === 1 ? 'file' : 'files'} <ChangeLineCounts {...countedLines(gitStatus.line_stats, false)} /></span>
         : addMenu, explorerAsideNode)}
       <div className="project-finder__body">
         {!inProject && <div className="project-finder__explorer">{explorer}</div>}

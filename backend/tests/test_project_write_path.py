@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from tests.memory_peaks import settled_traced_peak
 
 
 def _rev(text: str) -> str:
@@ -1105,6 +1106,111 @@ def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   assert {row.txn_id for row in rows} == {txn}
 
 
+def _temps(root: Path) -> list[Path]:
+  return [path for path in root.rglob("*") if storage_io.is_atomic_write_temp_name(path.name)]
+
+
+def _saved_just_before_it_lands(monkeypatch, destination: Path) -> None:
+  """An editor saves ``destination`` right before a move puts its file there."""
+  real = project_versions.Attempt.put_back
+
+  def saved_meanwhile(attempt, slot, path):
+    if path == destination and not destination.exists():
+      destination.write_bytes(b"saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", saved_meanwhile)
+
+
+def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exactly_as_it_was(
+    client, auth, db, monkeypatch):
+  # Large (kept whole, not as a version) and executable, and moved with a mode change.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  inode = source.stat().st_ino
+  destination = root / "data" / "moved.csv"
+  _saved_just_before_it_lands(monkeypatch, destination)
+  with pytest.raises(pm.MoveBlocked):
+    _apply(db, project_id, pm.Change("data/moved.csv", b"small\n", big_revision, from_path="data/big.csv",
+                                     executable=False))
+  assert source.read_bytes() == big and source.stat().st_ino == inode
+  assert source.stat().st_mode & 0o777 == 0o755
+  assert destination.read_bytes() == b"saved directly\n"
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  os.chmod(root / "old.txt", 0o755)
+  before = len(_rows(db, project_id))
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  with pytest.raises(pm.MoveBlocked) as blocked:
+    _apply(db, project_id, pm.Change("other.txt", b"other\n", None),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt", executable=False))
+  assert blocked.value.path == "new.txt"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert (root / "old.txt").stat().st_mode & 0o777 == 0o755
+  assert not (root / "other.txt").exists()
+  assert len(_rows(db, project_id)) == before
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_is_a_named_conflict(client, auth, db, monkeypatch):
+  import base64
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "txn-taken-meanwhile", "changes": [{
+      "path": "new.txt", "content": base64.b64encode(b"new\n").decode(), "base_revision": base,
+      "from_path": "old.txt",
+    }],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "move_blocked"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(client, auth, db, monkeypatch):
+  # The move is refused, and the edit landed before it was saved over
+  # directly meanwhile, so its original cannot go back: not a clean refusal.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  other = _save(client, auth, project_id, "other.txt", "before\n", None)
+  real = project_versions.Attempt.put_back
+
+  def both_saved_meanwhile(attempt, slot, path):
+    if path == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
+      (root / "other.txt").write_bytes(b"other saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", both_saved_meanwhile)
+  with pytest.raises(project_writes.RollbackIncomplete) as incomplete:
+    _apply(db, project_id, pm.Change("other.txt", b"after\n", other),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert incomplete.value.paths == ["other.txt"]
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "other.txt").read_bytes() == b"other saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_file_named_like_a_temp_file_is_still_a_project_file():
+  # A person's own file may look like one (a workspace rename to
+  # .draft.20261221.tmp): leaving it out would publish its rename as a
+  # deletion and let reclaiming the workspace drop the edit.
+  from app import project_scan
+  assert project_scan.included(".draft.20261221.tmp", project_scan.IgnoreRules())
+  assert project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
+
+
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   _apply(db, project_id, pm.Change(path="a.txt", content=b"a1\n", base_revision=None))
@@ -1796,23 +1902,22 @@ def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeyp
 
 @pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
 def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
-  import tracemalloc
   import zlib
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"old\n")
   blob = project_versions._blob_path(project_id, revision)
   if damage == "inflates past the limit":
-    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+    damaged = zlib.compress(bytes(32 * 1024 * 1024), 9)
   else:
-    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+    damaged = os.urandom(8 * 1024 * 1024)
 
-  tracemalloc.start()
-  try:
-    assert project_versions.keep(project_id, b"old\n") == revision
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+  def keep_over_damage():
+    blob.write_bytes(damaged)
+    return project_versions.keep(project_id, b"old\n")
+
+  kept, peak = settled_traced_peak(keep_over_damage)
+  assert kept == revision
   assert peak < 1024 * 1024
   assert project_versions.read(project_id, revision) == b"old\n"
 

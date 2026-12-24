@@ -75,7 +75,7 @@ test('a deferred steer refreshes again at its authoritative transcript cut', () 
 test('fast-forward exposes durable enqueue recency while the cut settles', () => {
   const fastForward = slice(
     chatView,
-    'async function steerRowsImpl(steerRowsList) {',
+    'async function steerRowsImpl(steerRowsList, pressIntent = null) {',
     '// STEER (fast-forward): inject the queued messages into the LIVE turn',
   )
   const accepted = slice(

@@ -46,6 +46,18 @@ test('a read that answers after a newer one ended the hold is out of date', () =
   assert.doesNotThrow(() => held.check('notes.md'))
 })
 
+test('an answer that says nothing of the session is out of date once the hold it started under has ended', () => {
+  const held = heldTyping()
+  assert.equal(held.endedSince('notes.md', held.readStarts('notes.md')), false, 'nothing was held')
+  held.hold('notes.md', 'No room.')
+  const older = held.readStarts('notes.md')
+  assert.equal(held.endedSince('notes.md', older), false, 'still the same hold')
+  held.settle('notes.md', null, held.readStarts('notes.md'))
+  assert.equal(held.endedSince('notes.md', older), true, 'ended by a newer answer')
+  held.hold('notes.md', 'No room.')
+  assert.equal(held.endedSince('notes.md', older), true, 'a new hold is not the one it started under')
+})
+
 test('overlapping reads: one refreshing the hold\'s message leaves the other free to release it', () => {
   const held = heldTyping()
   held.hold('notes.md', 'No room.')
