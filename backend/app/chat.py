@@ -58,6 +58,7 @@ from app.agent_admission import (
   AgentTurnDeferred,
   TurnStartHold,
   agent_turn_deferral,
+  guest_rooms_full,
   require_agent_turn_admission,
 )
 from app.memory_observability import (
@@ -3087,9 +3088,11 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass for each memory line: every resource park
-  # of the same kind (an owner turn, or background work) asks the same question.
-  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
+  # Measured at most once per pass for each question: every resource park of
+  # the same kind (an owner turn or background work, in a guest room or not)
+  # asks the same one. (Imported here: the project modules import this one.)
+  from app.project_guest_chats import member_of
+  resource_holds: dict[tuple[bool, bool], AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -3106,19 +3109,19 @@ async def sweep_reset_parks(
       # re-parks and saves another identical waiting card (dozens per chat
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
-      owner_turn = owner_started_run(db, run)
-      if owner_turn not in resource_holds:
+      question = (owner_started_run(db, run), member_of(db, chat_id) is not None)
+      if question not in resource_holds:
         try:
-          resource_holds[owner_turn] = await agent_turn_deferral(
-            get_settings().data_dir, owner_turn=owner_turn,
+          resource_holds[question] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=question[0], guest_room=question[1],
           )
         except Exception:
           log.warning(
             "sweep_reset_parks: resource check failed; resuming normally",
             exc_info=True,
           )
-          resource_holds[owner_turn] = None
-      if resource_holds[owner_turn] is not None:
+          resource_holds[question] = None
+      if resource_holds[question] is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -4952,6 +4955,23 @@ def _run_is_owner_started(chat_id: str, run_token: str | None) -> bool:
     return False
 
 
+def _runs_in_guest_room(chat_id: str) -> bool:
+  """Whether the chat is a shared project's member's own, whose agent runs
+  with guest limits; unreadable means not."""
+  if not chat_id:
+    return False
+  from app.database import SessionLocal
+  from app.project_guest_chats import member_of
+  try:
+    with SessionLocal() as db:
+      return member_of(db, chat_id) is not None
+  except Exception:
+    _get_logger().warning(
+      "could not read whose chat this is chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
+
+
 def _park_continues_automatically(chat, park) -> bool:
   """The owner-facing rule for whether a due park relaunches on its own.
 
@@ -4976,6 +4996,10 @@ MEMORY_KILL_MESSAGE = (
 PROCESS_CAP_MESSAGE = (
   "Möbius reached its limit on processes and threads and this turn was "
   "stopped. Your work is safe; it continues automatically once enough are free."
+)
+GUEST_ROOMS_FULL_MESSAGE = (
+  "The Möbius this project runs on became too busy and this turn was stopped. "
+  "Your work is safe; it continues automatically once there is room."
 )
 
 
@@ -5144,7 +5168,7 @@ async def _park_run_strict(
 def _park_exit(
   sink, runner_result: dict | None, error_text: str | None,
   *, provider_id: str | None = None, db: Session | None = None,
-  process_cap_hits_before: int | None = None,
+  process_cap_hits_before: int | None = None, guest_room: bool = False,
 ) -> dict:
   """Classify a turn exit for limit parking and publish its error event.
 
@@ -5166,7 +5190,9 @@ def _park_exit(
 
   Process-cap recovery is coarser: ``process_cap_hits_before`` is the cgroup's
   refused-fork count read before the provider started, and any failure while
-  that count rose waits for process headroom instead of ending the turn.
+  that count rose waits for process headroom instead of ending the turn. A
+  ``guest_room`` refuses processes well before the cap and no counter shows
+  it, so there a failure while guest rooms are full waits the same way.
 
   A planned restart is already the authoritative terminal outcome by the time
   the provider exits: ``drain_all_for_restart`` publishes the resumable pause
@@ -5282,12 +5308,15 @@ def _park_exit(
   # that failed for another reason while something else hit the cap waits once
   # for headroom and then retries, which is cheaper than losing the work of
   # every turn the cap actually stopped.
-  if (
-    not limit and failed
-    and cgroup_process_cap_hit_since(process_cap_hits_before)
+  rooms_full = guest_room and not limit and failed and guest_rooms_full(get_settings().data_dir)
+  if not limit and failed and (
+    rooms_full or cgroup_process_cap_hit_since(process_cap_hits_before)
   ):
     parked_until = datetime.now(UTC).replace(tzinfo=None) + _PARK_MIN_DELAY
-    sink.publish(_park_event(PROCESS_CAP_MESSAGE, parked_until, "processes"))
+    sink.publish(_park_event(
+      GUEST_ROOMS_FULL_MESSAGE if guest_room else PROCESS_CAP_MESSAGE,
+      parked_until, "processes",
+    ))
     return {
       "parked": True,
       "parked_until": parked_until,
@@ -5868,12 +5897,13 @@ async def _admit_run(
   control, which belongs to this run alone, never its later retries,
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
+  guest_room = await asyncio.to_thread(_runs_in_guest_room, chat_id)
   lifted: list[str] = []
   while True:
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
-        owner_turn=owner_turn,
+        owner_turn=owner_turn, guest_room=guest_room,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -7922,7 +7952,7 @@ async def _run_chat_impl_with_db(
       # transcript, not just the live wire.
       park_kwargs = _park_exit(
         sink, None, str(exc), provider_id=provider_id, db=db,
-        process_cap_hits_before=process_cap_hits_before,
+        process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
       )
       return await _complete_turn(
         bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -7936,7 +7966,7 @@ async def _run_chat_impl_with_db(
     # fields when the terminal was a limit kill).
     park_kwargs = _park_exit(
       sink, runner_result, err, provider_id=provider_id, db=db,
-      process_cap_hits_before=process_cap_hits_before,
+      process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
     )
     return await _complete_turn(
       bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -8177,7 +8207,7 @@ async def _run_chat_impl_with_db(
       # transcript, not just the live wire.
       park_kwargs = _park_exit(
         sink, None, str(exc), provider_id=provider_id, db=db,
-        process_cap_hits_before=process_cap_hits_before,
+        process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
       )
       return await _complete_turn(
         bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -8189,7 +8219,7 @@ async def _run_chat_impl_with_db(
     # (enriched with the park fields when the terminal was a limit kill).
     park_kwargs = _park_exit(
       sink, runner_result, err, provider_id=provider_id, db=db,
-      process_cap_hits_before=process_cap_hits_before,
+      process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
     )
     return await _complete_turn(
       bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,

@@ -457,3 +457,23 @@ async def test_process_override_does_not_override_critical_memory():
       holds=TurnStartHolds(),
     )
   assert waiting.value.resource == "memory"
+
+
+def test_a_members_turn_waits_where_its_room_would_refuse_it():
+  """Guest rooms start nothing once the container is half full, so a member's
+  turn waits before that instead of failing at its first thread."""
+  from tests.test_fence_guest_tasks import _fence
+  assert agent_admission.GUEST_ROOMS_TASK_RATIO == 1 / _fence().GUEST_ALL_ROOMS_TASK_SHARE
+
+  async def waits(current, limit=1000, **options):
+    return await agent_turn_deferral(
+      "/data", status_reader=lambda _path: _tasks_status(current, limit),
+      scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(), **options,
+    )
+  assert asyncio.run(waits(450, guest_room=True)) is None
+  held = asyncio.run(waits(460, guest_room=True))  # its own start would reach half
+  assert held.resource == "processes"
+  # Numbers and "stop other work" are for the owner, who can act on them.
+  assert str(held) == agent_admission.GUEST_ROOM_WAIT_MESSAGE
+  assert asyncio.run(waits(600)) is None
+  assert asyncio.run(waits(600, limit=None, guest_room=True)) is None

@@ -18,6 +18,10 @@ from app.resource_pressure import MIB, resource_status
 # includes it.
 TASKS_PER_STARTING_TURN = 40
 START_HOLD_SECONDS = 60.0
+# A shared project's members' agents run with guest limits: their rooms refuse
+# every new process once the container is this full
+# (``mobius_fence.GUEST_ALL_ROOMS_TASK_SHARE``), so the owner keeps the rest.
+GUEST_ROOMS_TASK_RATIO = 0.5
 
 
 class AgentTurnDeferred(RuntimeError):
@@ -137,19 +141,26 @@ def _storage_deferral(status: dict[str, Any]) -> str | None:
   )
 
 
-def _process_deferral(status: dict[str, Any], *, starting_turns: int) -> str | None:
+def _process_deferral(
+  status: dict[str, Any], *, starting_turns: int, guest_room: bool = False,
+) -> str | None:
   """Why the container's process/thread cap requires a pause, or ``None``.
 
   Past the cgroup task cap no process can start a thread, so the server's own
   routes fail along with every running turn. Holding new turns short of the cap
   lets running work finish instead of taking the whole instance down. Turns
   admitted but still starting count at ``TASKS_PER_STARTING_TURN`` each, since
-  the measured count does not include them yet.
+  the measured count does not include them yet. A turn in a ``guest_room``
+  must itself fit below ``GUEST_ROOMS_TASK_RATIO``: past it, that room refuses
+  even the agent's own first threads.
   """
   processes = _section(status, "pressure", "processes")
   current = processes.get("current_tasks")
   limit = processes.get("limit_tasks")
   critical_at = processes.get("critical_at_ratio")
+  if guest_room and isinstance(critical_at, (int, float)):
+    critical_at = min(critical_at, GUEST_ROOMS_TASK_RATIO)
+    starting_turns += 1
   if processes.get("state") != "critical" and not (
     starting_turns
     and isinstance(current, int)
@@ -171,6 +182,7 @@ def _deferral(
   *,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  guest_room: bool = False,
   starting_turns: int,
 ) -> AgentTurnDeferred | None:
   """One attempt: the owner-facing deferral for measured critical memory,
@@ -181,6 +193,8 @@ def _deferral(
   (``storage``, ``processes``); memory admission always applies.
   ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`);
   like the public entry points it defaults to the stricter background line.
+  ``guest_room`` is a shared project's member's turn (see
+  :func:`_process_deferral`).
   ``starting_turns`` is required so every caller accounts for admitted turns
   the measured task count does not include yet."""
   memory_reason = _memory_deferral(status, owner_turn=owner_turn)
@@ -204,8 +218,10 @@ def _deferral(
       resource="storage",
     )
   process_reason = None if "processes" in owner_overrides else _process_deferral(
-    status, starting_turns=starting_turns,
+    status, starting_turns=starting_turns, guest_room=guest_room,
   )
+  if process_reason is not None and guest_room:
+    return AgentTurnDeferred(GUEST_ROOM_WAIT_MESSAGE, resource="processes")
   if process_reason is not None:
     return AgentTurnDeferred(
       f"This turn is waiting because Möbius has {process_reason}. Finish or "
@@ -217,6 +233,18 @@ def _deferral(
   return None
 
 
+# A member can free nothing on the owner's Möbius, and its counts are not theirs.
+GUEST_ROOM_WAIT_MESSAGE = (
+  "The Möbius this project runs on is busy with other work, so this message is "
+  "waiting. It continues by itself once there is room."
+)
+
+
+def guest_rooms_full(data_dir: str | Path) -> bool:
+  """Whether a member's turn would have to wait for room now."""
+  return _process_deferral(resource_status(data_dir), starting_turns=0, guest_room=True) is not None
+
+
 async def require_agent_turn_admission(
   data_dir: str | Path,
   *,
@@ -224,12 +252,15 @@ async def require_agent_turn_admission(
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  guest_room: bool = False,
   holds: TurnStartHolds | None = None,
 ) -> TurnStartHold:
   """Admit a turn or raise its owner-facing :class:`AgentTurnDeferred`.
 
   ``owner_turn`` is true only for a turn the owner started directly; every
-  other turn defers at the lower background memory line.
+  other turn defers at the lower background memory line. ``guest_room`` is
+  true for a shared project's member's turn, which waits while the container
+  is half full.
 
   The returned hold counts the turn against the process budget while it
   starts; release it when the turn ends. Admission runs on the event loop and
@@ -239,7 +270,8 @@ async def require_agent_turn_admission(
   holds = START_HOLDS if holds is None else holds
   deferral = await agent_turn_deferral(
     data_dir, status_reader=status_reader, scratch_sweeper=scratch_sweeper,
-    owner_overrides=owner_overrides, owner_turn=owner_turn, holds=holds,
+    owner_overrides=owner_overrides, owner_turn=owner_turn,
+    guest_room=guest_room, holds=holds,
   )
   if deferral is not None:
     raise deferral
@@ -253,6 +285,7 @@ async def agent_turn_deferral(
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
   owner_turn: bool = False,
+  guest_room: bool = False,
   holds: TurnStartHolds | None = None,
 ) -> AgentTurnDeferred | None:
   """Why a new turn must wait now, reclaiming idle scratch once first.
@@ -274,7 +307,7 @@ async def agent_turn_deferral(
   # Memory admission still applies; this is not a global resource bypass.
   deferral = _deferral(
     status, owner_overrides=owner_overrides, owner_turn=owner_turn,
-    starting_turns=holds.starting_turns(),
+    guest_room=guest_room, starting_turns=holds.starting_turns(),
   )
   if deferral is None:
     return None
@@ -285,7 +318,8 @@ async def agent_turn_deferral(
     if await release_for_resource_wait():
       deferral = _deferral(
         status_reader(data_dir), owner_overrides=owner_overrides,
-        owner_turn=owner_turn, starting_turns=holds.starting_turns(),
+        owner_turn=owner_turn, guest_room=guest_room,
+        starting_turns=holds.starting_turns(),
       )
       if deferral is None:
         return None
@@ -308,5 +342,6 @@ async def agent_turn_deferral(
     pass
   return _deferral(
     status_reader(data_dir), owner_overrides=owner_overrides,
-    owner_turn=owner_turn, starting_turns=holds.starting_turns(),
+    owner_turn=owner_turn, guest_room=guest_room,
+    starting_turns=holds.starting_turns(),
   )

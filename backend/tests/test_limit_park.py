@@ -3746,6 +3746,24 @@ def test_process_cap_park_needs_a_failure_and_a_counter_rise_during_this_turn(
   assert all("pause" not in event for event in sink.events)
 
 
+@pytest.mark.parametrize("full, guest_room, parked", [
+  (True, True, True), (False, True, False), (True, False, False),
+])
+def test_a_members_turn_its_full_room_stopped_waits_without_a_counter(monkeypatch, full, guest_room, parked):
+  """A guest room refuses processes at half the cap, which the kernel's
+  counter never shows."""
+  monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 5)
+  monkeypatch.setattr(chat_mod, "guest_rooms_full", lambda _data_dir: full)
+  sink = _Sink()
+  kwargs = chat_mod._park_exit(
+    sink, None, "can't start new thread", process_cap_hits_before=5, guest_room=guest_room,
+  )
+  assert kwargs["parked"] is parked
+  if parked:
+    assert kwargs["park_reason"] == "processes"
+    assert sink.events[-1]["message"] == chat_mod.GUEST_ROOMS_FULL_MESSAGE
+
+
 def test_provider_limit_keeps_its_own_park_while_the_task_cap_refused_forks(monkeypatch):
   monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 9)
   sink = _Sink()
