@@ -235,8 +235,7 @@ makes failures observable instead of quietly consuming unexpected resources.
    reads, publication lifecycle, and official-catalog import. Backfill current
    official entries into the same schema.
 2. **Fast discovery:** CDN-cacheable `/catalog`, cursor pagination, search
-   projection, ETags, and private overlay. Point Store browse to this endpoint;
-   retain the baked snapshot only for offline startup.
+   projection, ETags, and private overlay. Point Store browse to this endpoint.
 3. **GitHub synchronization:** register the GitHub App, webhook receiver,
    durable queue/delivery log, worker, reconciliation job, and contribution
    projection.

@@ -1635,20 +1635,28 @@ def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
   A search for the publisher finds them all; the verified repository says which are ours.
   """
-  installed = {_app_repository(app): app["id"] for app in apps}
+  installed = {repo: app["id"] for app in apps if (repo := _app_repository(app))}
   store = installed.get("mobius-os/app-store")
   if store is None:
     raise RuntimeError("the App Store is not installed")
-  listed = _agent_api_json("GET", "/api/community/apps?q=mobius-os&limit=100", timeout=60)
   official = []
-  for app in listed["items"]:
-    repo, manifest = app["repository"].lower(), app["manifest"]
-    if repo.startswith("mobius-os/"):
+  offset = 0
+  while offset is not None:
+    page = _agent_api_json(
+      "GET", f"/api/community/apps?q=mobius-os&limit=100&offset={offset}", timeout=60,
+    )
+    for app in page["items"]:
+      repo, manifest = app["repository"].lower(), app["manifest"]
+      if not repo.startswith("mobius-os/"):
+        continue
+      previous = _MOVED_APPS.get(repo) or _app_repository({"manifest_url": manifest.get("previous_manifest_url")})
       official.append({
-        "name": manifest["name"], "description": manifest["description"],
-        "installed": repo in installed or _MOVED_APPS.get(repo) in installed,
+        "name": manifest["name"],
+        "description": (manifest.get("store") or {}).get("description") or manifest["description"],
+        "installed": repo in installed or previous in installed,
         "store_page": f"/shell/?app={store}&intent=app:{manifest['id']}",
       })
+    offset = page.get("next_offset")
   if not official:
     raise RuntimeError("the App Store lists no official apps right now")
   return official

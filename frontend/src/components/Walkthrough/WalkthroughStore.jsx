@@ -8,16 +8,20 @@ import { CheckIcon } from './WalkthroughIcons.jsx'
 import { useLoopingTimeline } from './WalkthroughMotion.jsx'
 import { Touch, fingerPath } from './WalkthroughTouch.jsx'
 
-// Möbius's own apps are listed with everyone else's; a search for the publisher finds them all.
-const OFFICIAL_APPS_PATH = '/community/apps?q=mobius-os&limit=100'
-
-// Our apps by manifest id. The Store's server verified each repository, and they install from main.
-function officialApps(body) {
+// Our apps by manifest id. They are listed with everyone else's, so a search for the publisher finds
+// them all. The Store's server verified each repository, and they install from main.
+async function loadOfficialApps(signal) {
   const items = new Map()
-  for (const { repository, manifest } of body?.items || []) {
-    if (!/^mobius-os\/[\w.-]+$/i.test(repository || '') || typeof manifest?.id !== 'string') continue
-    const root = `https://raw.githubusercontent.com/${repository}/main/`
-    items.set(manifest.id, { id: manifest.id, manifest_url: `${root}mobius.json`, icon_url: manifest.icon ? root + manifest.icon : '' })
+  for (let offset = 0; offset != null;) {
+    const response = await apiFetch(`/community/apps?q=mobius-os&limit=100&offset=${offset}`, { signal, timeoutMs: 15_000 })
+    if (!response.ok) throw new Error('App Store listings are unavailable.')
+    const body = await response.json()
+    for (const { repository, manifest } of body.items) {
+      if (!/^mobius-os\/[\w.-]+$/i.test(repository || '') || typeof manifest?.id !== 'string') continue
+      const root = `https://raw.githubusercontent.com/${repository}/main/`
+      items.set(manifest.id, { id: manifest.id, manifest_url: `${root}mobius.json`, icon_url: manifest.icon ? root + manifest.icon : '' })
+    }
+    offset = body.next_offset
   }
   if (!items.size) throw new Error('App Store listings are unavailable.')
   return items
@@ -36,8 +40,8 @@ function installedApp(apps, id) {
   return apps.find(app => app.slug === id || app.source_manifest?.id === id) || null
 }
 
-/* Loads the Store's list of our apps once and fetches icons only for the app ids
-   the visible screen asks about. */
+/* Loads the Store's list of our apps, trying again until it answers, and fetches icons only
+   for the app ids the visible screen asks about. */
 export function useStoreCatalog(apps, wantedIds) {
   const storeApp = findAppStoreApp(apps)
   const [catalog, setCatalog] = useState(null)
@@ -46,19 +50,22 @@ export function useStoreCatalog(apps, wantedIds) {
 
   useEffect(() => {
     let active = true
+    let retry
     const controller = new AbortController()
     async function load() {
       try {
-        const response = await apiFetch(OFFICIAL_APPS_PATH, { signal: controller.signal, timeoutMs: 15_000 })
-        if (!response.ok) throw new Error('App Store listings are unavailable.')
-        const listed = officialApps(await response.json())
-        if (active) setCatalog(listed)
+        const listed = await loadOfficialApps(controller.signal)
+        if (!active) return
+        setCatalog(listed)
+        setCatalogError('')
       } catch (_) {
-        if (active) setCatalogError('App Store listings are not loading right now. You can explore the full collection in the App Store later.')
+        if (!active) return
+        setCatalogError('App Store listings are not loading right now. You can explore the full collection in the App Store later.')
+        retry = setTimeout(load, 5_000)
       }
     }
     void load()
-    return () => { active = false; controller.abort() }
+    return () => { active = false; clearTimeout(retry); controller.abort() }
   }, [])
 
   const wantedKey = wantedIds.join(',')

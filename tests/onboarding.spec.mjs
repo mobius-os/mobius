@@ -135,6 +135,21 @@ test('installing an app installs it directly, with no check or confirmation firs
   release()
 })
 
+test('the guide asks for the apps again until the Store answers', async ({ page }) => {
+  await stubStore(page)
+  let tries = 0
+  // The newest route answers first; the first request fails.
+  await page.route(/\/api\/community\/apps\?/, route => {
+    tries += 1
+    return tries === 1 ? route.fulfill({ status: 503, body: '' }) : route.fallback()
+  })
+  const { guide } = await openGuide(page)
+  await goToScreen(guide, 'Make it yours')
+  await expect(guide.getByRole('button', { name: 'Install Memory' })).toHaveAttribute('aria-disabled', 'false', { timeout: 15_000 })
+  await expect(guide.getByText('App Store listings are not loading right now.')).toHaveCount(0)
+  expect(tries).toBeGreaterThan(1)
+})
+
 async function stubIdentity(page, identity) {
   let current = identity
   await page.route(/\/api\/identity$/, route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(current) }))
