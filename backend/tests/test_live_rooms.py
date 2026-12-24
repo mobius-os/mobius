@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
 from datetime import timedelta
 
 import anyio
@@ -263,7 +265,12 @@ def test_an_expiring_bearer_closes_its_socket(live, auth, monkeypatch):
   _recv(host)
   with SessionLocal() as db:
     nonce = db.get(models.App, app["id"]).public_token_nonce
-  short = token_auth.create_public_app_token(app["id"], nonce, expires_delta=timedelta(seconds=1))
+  # A JWT's exp is whole seconds, so a one-second token minted late in a second
+  # could expire before its hello is read. End it on the second boundary at
+  # least one second away: valid when it joins, expired while it is open.
+  now = time.time()
+  lifetime = timedelta(seconds=math.ceil(now) + 1 - now)
+  short = token_auth.create_public_app_token(app["id"], nonce, expires_delta=lifetime)
   guest = _connect(live, app["id"], "lobby", short, public=True)
   _recv(guest)
   assert _closed_with(guest) == CLOSE_UNAUTHORIZED
