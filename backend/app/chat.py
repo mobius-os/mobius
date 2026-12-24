@@ -5956,8 +5956,10 @@ async def run_chat(
     # In a shared project the agent works in its own copy and publishes
     # through the project's write path (agent_workspaces). (Imported here:
     # the project modules import this one.)
-    from app import agent_workspaces
-    async with agent_workspaces.session(chat_id):
+    # Its work, that last publish included, becomes a version of the
+    # project's history.
+    from app import agent_workspaces, project_history
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -7116,7 +7118,9 @@ async def _run_chat_impl_with_db(
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
   # saves them and hides them from the owner.
-  silent_chat_note = bool(chat_id) and room_role is None
+  # A shared project's agent keeps none, but names its turn's version there.
+  names_change_only = room_project is not None and room_role.spec.data == "write"
+  silent_chat_note = bool(chat_id) and (room_role is None or names_change_only)
 
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
@@ -7596,7 +7600,7 @@ async def _run_chat_impl_with_db(
   # started before the instruction existed, or a custom prompt replaced the
   # constitution), plus a one-time report of blocks the last turn could not
   # save.
-  if silent_chat_note:
+  if silent_chat_note and not names_change_only:
     from app.silent_chat_note import turn_context as note_turn_context
     note_context = await asyncio.to_thread(
       note_turn_context, settings.data_dir, chat_id, run_token,
@@ -7787,6 +7791,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -8007,6 +8012,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider
