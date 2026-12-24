@@ -1220,7 +1220,9 @@ test.describe('Touch navigation', () => {
         if (!settleWhileAway) releaseCreation()
         if (outcome === 'error') {
           await expect(page.getByText('Couldn’t start a new chat — your draft is safe.')).toBeVisible()
-          await page.getByRole('button', { name: 'Retry', exact: true }).click()
+          // The sidebar offers its own Retry when its list has not loaded.
+          await page.locator('#main-content')
+            .getByRole('button', { name: 'Retry', exact: true }).click()
           await expect.poll(() => requestedIds.length).toBe(2)
           expect(requestedIds).toEqual([id, id])
         }
@@ -1326,7 +1328,8 @@ test.describe('Touch navigation', () => {
     await expect.poll(() => ids.length).toBe(2)
     expect(ids[1]).not.toBe(ids[0])
     await expectComposerValue(newChatSurface(page, ids[1]).getByRole('textbox', { name: 'Message Möbius…', exact: true }), draft)
-    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
+    await expect(page.locator('#main-content')
+      .getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
     await expect.poll(intentStatus).not.toBe('failed')
     expect(ids.length).toBe(2)
   })

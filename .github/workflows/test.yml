@@ -874,8 +874,8 @@ jobs:
           CI: '1'
           MOBIUS_URL: http://localhost:8001
           # Playwright gives each shard an equal number of tests, but the tests
-          # differ in length. These shares, for shards 1:2:3, give each about
-          # five and a half minutes; recompute them when one falls behind.
+          # differ in length. These shares, for shards 1:2:3, even out the
+          # time; recompute them when one falls behind.
           PWTEST_SHARD_WEIGHTS: '27:38:35'
           MOBIUS_TEST_INTERNAL_API: http://localhost:8012
           MOBIUS_USER: admin
