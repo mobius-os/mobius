@@ -1173,7 +1173,9 @@ or a particular scroll mode.
   preserves that unrelated live stream.
 - **Steer = separate rows, one turn.** Steered queued messages render as separate
   transcript rows in send order (`insertMessageBatchByTs`), never one stranded
-  after the reply. The agent receives them joined by `\n\n` (clean paragraphs,
+  after the reply. Rows one cut commits together, including separate sends Claude
+  picked up at the same step, share a `provider_batch` and display as one message.
+  The agent receives them joined by `\n\n` (clean paragraphs,
   not a `\n` blob). The request binds to specific queued rows by their stable
   `cid` (`consume_pending_cids`; `_selected_force_steer_pending` selects by cid) —
   the earlier byte-for-byte content match existed only because no shared id
