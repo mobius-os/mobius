@@ -1757,6 +1757,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return appById.get(tab.id)?.name || 'App'
   }, [chatById, appById, projectById, projectArtifactByRef, projectChatLookup, sourceAppByWorkspaceId, remoteProjectById, remoteChatTitles])
 
+  // What an artifact tab's icon is drawn from: its result and its project's type.
+  const resultForTab = useCallback(tab => (tab.kind === 'artifact' ? {
+    artifact: projectArtifactByRef.get(tab.id),
+    template: projectById.get(tabModel.parseArtifactTabId(tab.id)?.projectId)?.template,
+  } : null), [projectArtifactByRef, projectById])
+
   const renderedProjectIds = useMemo(() => {
     const ids = new Set(
       openTabs.filter(tab => tab.kind === 'project').map(tab => String(tab.id)),
@@ -5514,6 +5520,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 key={key}
                 tab={tab}
                 label={labelForTab(tab)}
+                {...resultForTab(tab)}
                 active={active}
                 revealKey={tabRevealRevision}
                 tabIndex={active ? 0 : -1}
@@ -6280,6 +6287,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             dispatchWorkspace={dispatchWorkspace}
             navTo={navTo}
             labelForTab={labelForTab}
+            resultForTab={resultForTab}
             onTabContextMenu={openTabMenu}
             // The ONE shared user-close action — WorkspaceChrome owns no private
             // close dispatcher or transition timing.
