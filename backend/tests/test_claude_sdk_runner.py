@@ -4270,7 +4270,7 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
   await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
 
   (matcher,) = clients[0].options.hooks["PreToolUse"]
-  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_key_request_hook"]
+  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_card_hook"]
   # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
   # exact tool names, so no other tool call pays a hook round trip
   # (proved against the bundled CLI in test_claude_subagent_hook_stop_e2e).
@@ -4420,22 +4420,28 @@ async def test_a_removal_card_is_held_until_the_reply_says_what_its_reasoning_dr
 async def test_a_refused_removal_card_leaves_the_end_of_turn_check_its_image(monkeypatch):
   # Held for an unshown image, the removal card is asked again unchanged and
   # refused (nothing waits for the owner's OK), so the turn goes on. The hold
-  # must not count as having reviewed that image.
+  # must not count as having reviewed that image. The CLI reports the refusal
+  # (an MCP error result) only through PostToolUseFailure, as the bundled-CLI
+  # probe in test_claude_subagent_hook_stop_e2e shows.
   chat_id = "answer-check-removal-refused-chat"
   decisions: list[dict] = []
   bus = _ChatBus()
   bus.assistant_blocks = _viewed_before_after(chat_id)
   refusal = {
-    "hook_event_name": "PostToolUse", "tool_name": _REMOVAL_TOOL, "tool_input": {},
-    "tool_response": [{"type": "text", "text": "No removals are waiting for the owner's OK."}],
-    "tool_use_id": "toolu_r",
+    "hook_event_name": "PostToolUseFailure", "tool_name": _REMOVAL_TOOL, "tool_input": {},
+    "error": "No removals are waiting for the owner's OK.", "tool_use_id": "toolu_r",
   }
 
   class _Client(_FakeClient):
     async def receive_response(self):
       decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
       decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
-      await _post_tool_use_hook(self.options)(refusal, "toolu_r", {})
+      (failure,) = self.options.hooks["PostToolUseFailure"]
+      assert set(failure.matcher.split("|")) == {
+        "mcp__mobius_control__request_key", _REMOVAL_TOOL,
+      }
+      for hook in failure.hooks:
+        assert await hook(refusal, "toolu_r", {}) == {"continue_": True}
       bus.assistant_blocks.append({"type": "text", "content": "Here is the before and after."})
       decisions.append(await _fire_stop_hook(
         self.options, last_assistant_message="Here is the before and after.",

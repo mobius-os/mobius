@@ -21,9 +21,10 @@ that check. Just before the key vault saves its `request_key` card, only
 images and links count: a later check could never reopen a saved card. A key
 request may carry a closing message but is never declined for lacking one: it
 often answers at once without saving a card, and then drops the message (and
-the turn goes on, so its caller forgets a hold once the request returns). Just before a shared-project removal card is
-saved, all three count, as at the end of a turn: that card always ends the
-turn when it is saved, and it carries no message of its own.
+the turn goes on, so its caller forgets a hold once the request returns).
+Just before a shared-project removal card is saved, all three count, as at
+the end of a turn: that card always ends the turn when it is saved, and it
+carries no message of its own.
 `after_step_reason` is the narrower check run after each work step,
 for words written as an extra thinking part. Both return text for the agent,
 or None. They never quote thinking back: asking the model to reproduce even

@@ -1848,11 +1848,11 @@ class ChatEventSink:
     self.bc.publish(event)
     # A key or removal card (routes/key_requests.py) is saved inside the
     # provider's tool call: ending the turn here would reject that in-flight
-    # call before its receipt reaches the tool. The turn ends at the next boundary instead —
-    # for Claude in the PostToolUse hook that sees the receipt, for Codex in
-    # its turn-end rendezvous, otherwise in `publish()` on the matching
-    # completed tool result. Committing the card here is what makes
-    # `has_saved_card` true by the time either boundary asks.
+    # call before its receipt reaches the tool. The turn ends at the next
+    # boundary instead — for Claude in the PostToolUse hook that sees the
+    # receipt, for Codex in its turn-end rendezvous, otherwise in `publish()`
+    # on the matching completed tool result. Committing the card here is what
+    # makes `has_saved_card` true by the time either boundary asks.
     # The card is persisted: record the save time so a subsequent throttled
     # snapshot in publish() doesn't redundantly re-commit the same state
     # immediately after.

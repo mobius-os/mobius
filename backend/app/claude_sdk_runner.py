@@ -635,7 +635,7 @@ def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]
   """The SDK hook table, from one turn's callbacks or a warm process's router."""
   before_tool = [HookMatcher(
     matcher="|".join(_ANSWER_CHECK_CARD_TOOLS),
-    hooks=[callbacks.before_key_request],
+    hooks=[callbacks.before_card],
   )]
   if turn_identity:
     # Without its identity a call must not run at all, never as nobody.
@@ -656,6 +656,10 @@ def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]
     )],
     "PreToolUse": before_tool,
     "PostToolUse": [HookMatcher(matcher=None, hooks=[callbacks.after_tool])],
+    "PostToolUseFailure": [HookMatcher(
+      matcher="|".join(_ANSWER_CHECK_CARD_TOOLS),
+      hooks=[callbacks.after_card_failure],
+    )],
     "PreCompact": [HookMatcher(matcher=None, hooks=[callbacks.precompact])],
     "SessionStart": [HookMatcher(matcher=None, hooks=[callbacks.session_start])],
     "Stop": [HookMatcher(matcher=None, hooks=[callbacks.stop])],
@@ -1991,8 +1995,9 @@ async def run_claude_sdk_turn(
   # a removal card, the owner cards saved mid-turn, and when it ends its turn
   # (owner-input requests are shown only after this end-of-turn check). Before
   # a card it declines that one tool call, so the agent can add what is
-  # missing and call the card again; at the end it returns the turn. After it speaks, it considers only blocks that arrived since (plus
-  # all visible text), so an unchanged retry or continuation passes and a
+  # missing and call the card again; at the end it returns the turn. After it
+  # speaks, it considers only blocks that arrived since (plus all visible
+  # text), so an unchanged retry or continuation passes and a
   # second miss is caught, before a card or at the end, up to
   # answer_check.MAX_REMINDERS per turn. That cap, not the CLI's
   # `stop_hook_active`, bounds how often a Stop is returned. A steer starts a
@@ -2006,7 +2011,7 @@ async def run_claude_sdk_turn(
   # What a hold before a key request or removal card replaced (its block
   # list, the blocks reviewed in it before, and the reminder count), restored
   # when it returns.
-  answer_check_before_key_hold: tuple[object, int, int] | None = None
+  answer_check_before_card_hold: tuple[object, int, int] | None = None
   answer_check_media_dir = os.path.normpath(
     str(chat_media_dir(get_settings().data_dir, chat_id))
   )
@@ -2027,13 +2032,13 @@ async def run_claude_sdk_turn(
     reviewed_through = end if reminder else _answer_check_pointers(blocks)[0]
     answer_check_reviewed = (blocks, reviewed_through, end)
 
-  def _answer_check_forget_key_hold() -> None:
+  def _answer_check_forget_card_hold() -> None:
     """Undo a card call's hold so later checks see what it covered."""
-    nonlocal answer_check_reviewed, answer_check_reminders, answer_check_before_key_hold
-    if answer_check_before_key_hold is None:
+    nonlocal answer_check_reviewed, answer_check_reminders, answer_check_before_card_hold
+    if answer_check_before_card_hold is None:
       return
-    held_blocks, held_through, held_reminders = answer_check_before_key_hold
-    answer_check_before_key_hold = None
+    held_blocks, held_through, held_reminders = answer_check_before_card_hold
+    answer_check_before_card_hold = None
     blocks, _, thinking_through = answer_check_reviewed
     if blocks is held_blocks:
       # The thinking pointer stays: a draft already pointed out is not raised again.
@@ -2044,7 +2049,7 @@ async def run_claude_sdk_turn(
     *, key_request: bool = False, removal_card: bool = False,
     last_assistant_message: object = None,
   ) -> str | None:
-    nonlocal answer_check_reminders, answer_check_before_key_hold
+    nonlocal answer_check_reminders, answer_check_before_card_hold
     if (
       answer_check_reminders >= answer_check.MAX_REMINDERS
       or active_client is None
@@ -2062,9 +2067,9 @@ async def run_claude_sdk_turn(
     )
     if reason is None:
       return None
-    if (key_request or removal_card) and answer_check_before_key_hold is None:
+    if (key_request or removal_card) and answer_check_before_card_hold is None:
       blocks = getattr(bc, "assistant_blocks", None)
-      answer_check_before_key_hold = (
+      answer_check_before_card_hold = (
         blocks, _answer_check_pointers(blocks)[0], answer_check_reminders,
       )
     answer_check_reminders += 1
@@ -2088,7 +2093,7 @@ async def run_claude_sdk_turn(
       return {"continue_": True}
     return {"decision": "block", "reason": reason}
 
-  async def visible_answer_before_key_request_hook(
+  async def visible_answer_before_card_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
     context: dict[str, Any],
@@ -2100,20 +2105,14 @@ async def run_claude_sdk_turn(
       return {"continue_": True}
     if hook_input.get("tool_name") == _ANSWER_CHECK_REMOVAL_TOOL:
       reason = _answer_check_since_last_reminder(removal_card=True)
-      if reason is None:
-        return {"continue_": True}
-      return {"continue_": True, "hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
-        "permissionDecisionReason": reason,
-      }}
-    # A successful save publishes this closing message with its card. Count
-    # it as pending visible text, without publishing it before the save.
-    tool_input = hook_input.get("tool_input")
-    message = tool_input.get("message") if isinstance(tool_input, dict) else None
-    reason = _answer_check_since_last_reminder(
-      key_request=True, last_assistant_message=message,
-    )
+    else:
+      # A successful save publishes this closing message with its card. Count
+      # it as pending visible text, without publishing it before the save.
+      tool_input = hook_input.get("tool_input")
+      message = tool_input.get("message") if isinstance(tool_input, dict) else None
+      reason = _answer_check_since_last_reminder(
+        key_request=True, last_assistant_message=message,
+      )
     if reason is None:
       return {"continue_": True}
     return {"continue_": True, "hookSpecificOutput": {
@@ -2121,6 +2120,18 @@ async def run_claude_sdk_turn(
       "permissionDecision": "deny",
       "permissionDecisionReason": reason,
     }}
+
+  # A refused card call (an MCP error result) reaches PostToolUseFailure,
+  # never PostToolUse, and the turn goes on, so its hold is forgotten here.
+  async def card_call_failed_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    if not hook_input.get("agent_id"):
+      _answer_check_forget_card_hold()
+    return {"continue_": True}
 
   # After each work step, words the model wrote as thinking just before it
   # get a note that rides on the step's result instead of blocking it.
@@ -2132,8 +2143,8 @@ async def run_claude_sdk_turn(
     del tool_use_id, context
     if hook_input.get("tool_name") in _ANSWER_CHECK_CARD_TOOLS and not hook_input.get("agent_id"):
       # The call returned. A saved card has ended the turn, so nothing reads
-      # this; an answer given at once or a refusal lets the turn go on.
-      _answer_check_forget_key_hold()
+      # this; an answer given at once lets the turn go on.
+      _answer_check_forget_card_hold()
     if (
       hook_input.get("agent_id")
       or hook_input.get("tool_name") in _ANSWER_CHECK_CARD_TOOLS
@@ -2222,8 +2233,9 @@ async def run_claude_sdk_turn(
     callbacks = claude_warm.TurnCallbacks(
       can_use_tool=can_use_tool,
       user_prompt_submit=queued_prompt_hook,
-      before_key_request=visible_answer_before_key_request_hook,
+      before_card=visible_answer_before_card_hook,
       after_tool=after_tool_hook,
+      after_card_failure=card_call_failed_hook,
       precompact=precompact_hook,
       session_start=context_after_compaction_session_start_hook,
       stop=visible_answer_hook,
