@@ -68,6 +68,11 @@ export default function ProjectCopyPanel({ project }) {
         {files.length ? <details><summary>Files · {selected.length} selected · {copyByteLabel(selectedBytes)}</summary>
           <div className="project-copy__files">{files.map(file => <label key={file.path}><input type="checkbox" checked={selected.includes(file.path)} disabled={!!busy} onChange={() => toggle(file.path)} /><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></label>)}</div>
         </details> : <p>There are no files available to share.</p>}
+        {preview.data.left_out?.length > 0 && <details className="project-copy__left-out">
+          <summary>Never included · {preview.data.left_out.length}{preview.data.left_out_more ? '+' : ''}</summary>
+          <p>These are skipped. Every file you select is copied as it is, so check what’s inside for passwords and keys.</p>
+          <ul>{preview.data.left_out.map(path => <li key={path}>{path}</li>)}{preview.data.left_out_more && <li>and more</li>}</ul>
+        </details>}
         <button className="project-copy__primary" disabled={!!busy || !selected.length} onClick={create}>{busy === 'create' ? 'Creating link…' : 'Create copy link'}</button>
         <small>Files only—no chats or app data. Link expires in 7 days.</small>
       </>}

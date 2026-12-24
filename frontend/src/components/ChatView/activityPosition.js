@@ -187,6 +187,7 @@ export function mergeAdjacentCompactActivityEntries(entries = []) {
         type: 'activity',
         activity_id: run[0].item.activity_id || assistantBlockKey(run[0].item, run[0].idx),
         reply_activity_live: run.some(entry => entry.item.reply_activity_live),
+        reply_tail_held: run.some(entry => entry.item.reply_tail_held),
         entries: segments.flatMap(segment => segment.entries),
         detail_segments: segments,
         activity_sources: run

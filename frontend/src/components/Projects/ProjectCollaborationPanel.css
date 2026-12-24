@@ -1,41 +1,4 @@
-/* People in a project (Settings › People) and sharing it. */
-.project-collab__claim {
-  min-height: 47px;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 9px;
-  padding: 4px 3px;
-}
-.project-collab__avatar {
-  width: 32px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  color: var(--text);
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-  font-size: 12.5px;
-  font-weight: 700;
-}
-.project-collab__claim > span:nth-child(2) { min-width: 0; display: grid; gap: 1px; }
-.project-collab__claim strong { overflow: hidden; font-size: 13.5px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__claim small { overflow: hidden; color: var(--muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
-.project-collab__claim i {
-  overflow: hidden;
-  max-width: 120px;
-  color: var(--muted);
-  font-size: 12.5px;
-  font-style: normal;
-  font-weight: 650;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.project-collab__claims { display: grid; gap: 1px; }
-.project-collab__empty { margin: 0; padding: 8px 3px; color: var(--muted); font-size: 13px; }
-
+/* Sharing a project (Settings › People). */
 .project-sharing__github { display: grid; gap: 14px; padding-block: 12px; }
 .project-sharing__github p { margin: 0; font-size: 14px; line-height: 1.55; }
 .project-sharing__github a { color: var(--text); text-underline-offset: 3px; overflow-wrap: anywhere; }
@@ -60,8 +23,9 @@
   color: var(--text);
   font-size: 14px;
 }
-.share-pane__label { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 28px 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.share-pane__label small { font-size: 12px; font-weight: 500; opacity: .8; }
+/* The same heading, cards and row tiles as the rest of Settings
+   (SettingsView/SettingsPage.css). */
+.share-pane__label { margin: 30px 0 10px; font-size: 15px; font-weight: 600; line-height: 1.3; letter-spacing: -.005em; }
 /* Invite bar: the handle field, then the primary action. */
 .share-invite { display: flex; gap: 8px; }
 .share-invite__field {
@@ -100,36 +64,37 @@
 .share-way__body.share-link-box { padding: 0 14px 14px; border-top: 0; }
 .share-link-box .share-link { margin-top: 0; }
 /* More ways to share: one row each, opening its controls in place */
-.share-way { border: 1px solid var(--border-light); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.share-way { border: 1px solid var(--border); border-radius: 12px; background: transparent; overflow: hidden; }
 .share-way__head {
-  width: 100%; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; align-items: center; gap: 12px;
-  padding: 12px 14px; border: 0; color: var(--text); background: transparent;
+  width: 100%; display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  padding: 12px 16px; border: 0; color: var(--text); background: transparent;
   font: inherit; text-align: start; cursor: pointer;
 }
 .share-way__head:disabled { cursor: default; opacity: .7; }
 .share-way__head:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
 .share-way__head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 12px; }
-.share-way__icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--share-raised); }
+.share-way__icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; background: var(--share-raised); }
 .share-way__copy { min-width: 0; display: grid; gap: 2px; }
-.share-way__copy strong { font-size: 14px; font-weight: 600; }
-.share-way__copy small { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.share-way__copy strong { font-size: 14px; font-weight: 500; }
+.share-way__copy small { color: var(--muted); font-size: 13px; line-height: 1.4; }
 .share-way__status { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--muted); font-size: 12px; }
 .share-way__status i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); opacity: .55; }
 .share-way__status i.is-on { background: var(--green); opacity: 1; }
 .share-way__chevron { color: var(--muted); transition: transform .15s; }
-.share-way.is-open .share-way__chevron { transform: rotate(90deg); }
+.share-way.is-open .share-way__chevron { transform: rotate(180deg); }
 .share-way__body { padding: 0 16px 14px; border-top: 1px solid var(--border-light); }
 .share-way__body .project-copy > section:first-child { padding-top: 14px; }
 .share-way__body .project-copy__boundary { margin-top: 0; background: var(--share-raised); font-size: 13.5px; }
 /* People with access: one card, a divider between people */
-.share-card { margin-top: 14px; border: 1px solid var(--border-light); border-radius: 12px; background: var(--surface); overflow: hidden; }
-.share-card > * + * { border-top: 1px solid var(--border-light); }
+.share-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+[data-theme="dark"] .share-card { background: var(--bg); }
+.share-card > * + * { border-top: 1px solid var(--border); }
 .share-card .share-way { border: 0; border-radius: 0; background: transparent; }
-.share-card > .share-way + .share-way { border-top: 1px solid var(--border-light); }
+.share-card > .share-way + .share-way { border-top: 1px solid var(--border); }
 .share-people { display: grid; margin: 14px 0 0; padding: 0; list-style: none; }
 .share-people > li {
-  min-height: 56px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center; gap: 12px; padding: 8px 14px;
+  min-height: 66px; box-sizing: border-box; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center; gap: 12px; padding: 12px 16px;
 }
 .share-people__end { display: flex; align-items: center; gap: 4px; }
 .share-people__role { color: var(--muted); font-size: 13px; }
@@ -146,12 +111,12 @@
 .share-avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .share-avatar--pending { color: var(--muted); background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent); }
 .share-people__who { min-width: 0; display: grid; gap: 2px; }
-.share-people__who strong { display: flex; align-items: center; gap: 7px; overflow: hidden; font-size: 14px; font-weight: 550; white-space: nowrap; text-overflow: ellipsis; }
+.share-people__who strong { display: flex; align-items: center; gap: 7px; overflow: hidden; font-size: 14px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
 .share-people__who em {
   padding: 1px 7px; border-radius: 999px; color: var(--muted); background: var(--share-raised);
   font-size: 11px; font-style: normal; font-weight: 600;
 }
-.share-people__who small { overflow: hidden; color: var(--muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.share-people__who small { overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .share-people > li.is-pending .share-people__who strong { color: color-mix(in srgb, var(--text) 80%, var(--muted)); }
 .share-icon-button {
   width: 34px; height: 34px; display: grid; place-items: center; padding: 0; flex: 0 0 auto;
@@ -186,11 +151,4 @@
 /* Once private again, the owner trusts a project that has been shared. */
 .share-trust { display: grid; gap: 8px; justify-items: start; }
 .share-trust p { margin: 0; }
-/* A member's role: the owner picks it here; it reads as plain text otherwise. */
-.share-people__role-picker {
-  min-height: 32px; padding: 0 8px; border: 1px solid var(--border-light); border-radius: 8px;
-  color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer;
-}
-.share-people__role-picker:hover:not(:disabled) { background: var(--surface-2); }
-.share-people__role-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .share-people__who small.is-online { color: var(--green-text); }

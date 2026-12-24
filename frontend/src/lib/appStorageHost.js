@@ -314,9 +314,3 @@ export function createAppStorageHost({
     destroy,
   }
 }
-
-export const _appStorageHostLimits = {
-  MAX_SUBSCRIPTIONS_PER_SOURCE,
-  MAX_SUBSCRIPTION_ID_LENGTH,
-  MAX_SUBSCRIPTION_PATH_LENGTH,
-}

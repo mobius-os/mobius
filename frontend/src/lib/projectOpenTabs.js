@@ -11,7 +11,7 @@ import { sessionStore } from './workspaceStorage.js'
 const KEY_PREFIX = 'mobius:project-open:'
 // More than anyone keeps open; a damaged value cannot grow the restore.
 const MAX_TABS = 50
-const TAB_ID = /^(results$|chat:.|shared:.|artifact:.|file:.)/
+const TAB_ID = /^(results$|settings$|chat:.|shared:.|artifact:.|file:.)/
 
 export function projectOpenTabsKey(projectId, { member = false } = {}) {
   return `${KEY_PREFIX}${member ? 'member:' : ''}${projectId}`
@@ -47,6 +47,18 @@ export function readProjectOpenTabs(key, storage = sessionStore()) {
  *  so it does not start a new chat. */
 export function hasProjectPlace({ tabs, files, drawer }) {
   return tabs.length > 0 || !!files || drawer === true
+}
+
+/** Which open items stay loaded with `activeTab` in front, oldest first. A
+ *  computer keeps what was shown until its tab closes. A phone has no tabs to
+ *  close: a website put behind another item would run on with nothing to stop
+ *  it, so an artifact is loaded only in front, and one chat waits behind. */
+export function loadedTabs(shown, activeTab, phone) {
+  const others = shown.filter(id => id !== activeTab)
+  const isChat = id => id.startsWith('chat:') || id.startsWith('shared:')
+  const waiting = isChat(activeTab) ? undefined : others.findLast(isChat)
+  const kept = phone ? others.filter(id => id === waiting || !(isChat(id) || id.startsWith('artifact:'))) : others
+  return activeTab ? [...kept, activeTab] : kept
 }
 
 export function rememberProjectOpenTabs(key, { tabs, activeTab, files, drawer = false }, storage = sessionStore()) {

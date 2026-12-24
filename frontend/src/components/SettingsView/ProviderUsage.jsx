@@ -18,8 +18,18 @@ import {
   visibleUsageWindows,
 } from './providerUsage.js'
 
-/** The one usage figure a provider row shows at the top level of Settings. */
-export function UsageMeter({ usage }) {
+/** The one usage figure a provider row shows at the top level of Settings.
+ * While its reading is still loading (`pending`) the meter keeps its place
+ * with an empty bar, so the row does not grow when the figure arrives. */
+export function UsageMeter({ usage, pending = false }) {
+  if (!usage && pending) {
+    return (
+      <span className="settings-meter settings-meter--compact settings-meter--pending" aria-hidden="true">
+        <span className="settings-meter__track" />
+        <span className="settings-meter__label"><span>&nbsp;</span></span>
+      </span>
+    )
+  }
   if (!usage) return null
   const percent = clampUsagePercent(usage.percent)
   const tone = usageTone(percent)
@@ -196,7 +206,8 @@ function ClaudeExtraUsage({ extra, onToggle, busy = false, result = null }) {
   )
 }
 
-/** The Usage section of a provider page: each allowance window, then account actions. */
+/** The Usage section of a provider page: each allowance window, account
+ * actions, then `contextLimit`, the row of a provider whose limit can be set. */
 export default function ProviderUsage({
   id,
   snapshot,
@@ -213,6 +224,7 @@ export default function ProviderUsage({
   onToggleExtraUsage = null,
   extraUsageBusy = false,
   extraUsageResult = null,
+  contextLimit = null,
 }) {
   const checkedAt = formatUsageObservedAt(snapshot?.observed_at)
   const freshnessLabel = loading && !snapshot
@@ -234,7 +246,7 @@ export default function ProviderUsage({
     <section id={id} className="settings-group provider-usage" aria-labelledby={`${id}-title`}>
       <div className="settings-group__head">
         <div className="settings-group__heading">
-          <h2 className="settings-group__title" id={`${id}-title`}>Usage</h2>
+          <h2 className="settings-group__title" id={`${id}-title`}>{contextLimit ? 'Usage and context' : 'Usage'}</h2>
         </div>
         <div className="settings-group__aside">
           <span>{freshnessLabel}</span>
@@ -303,6 +315,7 @@ export default function ProviderUsage({
           busy={extraUsageBusy}
           result={extraUsageResult}
         />
+        {contextLimit}
       </div>
     </section>
   )

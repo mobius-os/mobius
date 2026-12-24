@@ -6,19 +6,20 @@ import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
 import { inlineMarkdownHtml, markdownHtml, tokenize, tokensHtml } from './markdown/markdownParser.js'
 import { visualFromToken, visualPlainText } from './markdown/nativeVisual.js'
 import { questionCardOpen } from './questionOpen.js'
+import { withoutSpeech } from './markdown/speechCarrier.js'
 
 const isSystemRow = msg => !msg || msg.kind === 'compaction'
   || isContinuationMessage(msg) || isSideQuestionMessage(msg)
 
 /** What "copy this message" means: the message's prose — text blocks joined
  *  by blank lines — never tool output, thinking, question cards, or error
- *  chrome (each has its own surface). User text is stripped of hidden
- *  augmentation exactly as it renders, so the clipboard matches the screen.
- *  System rows (compaction, continuation markers, side questions) copy
- *  nothing. */
+ *  chrome (each has its own surface), nor a reply's hidden spoken companion.
+ *  User text is stripped of hidden augmentation exactly as it renders, so the
+ *  clipboard matches the screen. System rows (compaction, continuation
+ *  markers, side questions) copy nothing. */
 export function messageCopyText(msg) {
   if (isSystemRow(msg)) return ''
-  const clean = (t) => (msg.role === 'user' ? stripAugmentation(t) : t)
+  const clean = (t) => (msg.role === 'user' ? stripAugmentation(t) : withoutSpeech(t))
   if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
     return msg.blocks
       .filter((b) => b?.type === 'text' && b.content)
@@ -70,9 +71,9 @@ export function replyProse(messages, { liveQuestionId = null } = {}) {
         const part = questionCopyPart(block, liveQuestionId)
         if (part) parts.push(part)
       } else if (block?.type === 'text' && block.content?.trim()) {
-        const markdown = (block.markdown_range
+        const markdown = withoutSpeech(block.markdown_range
           ? markdownRangeSource(block.markdown_range) : block.content).trim()
-        if (!errors.has(markdown)) parts.push({ message, block: index, markdown })
+        if (markdown && !errors.has(markdown)) parts.push({ message, block: index, markdown })
       }
     })
   })

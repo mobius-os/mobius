@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { modelQueries, settingsQueries } from '../../hooks/queries.js'
+import { modelQueries, settingsQueries, usageRecoveryInterval, USAGE_RECOVERY_INTERVAL_MS } from '../../hooks/queries.js'
 import ProviderUsage from '../../components/SettingsView/ProviderUsage.jsx'
 import {
   clampUsagePercent,
@@ -60,6 +60,34 @@ test('account change clears only that provider reading before refetch', async ()
   )
   assert.equal(client.getQueryState(settingsQueries.providerUsage.keyFor('claude')).isInvalidated, false)
   assert.match(shellSource, /model_providers_changed[\s\S]*modelQueries\.providersChanged\(queryClient, ev\.provider\)/)
+})
+
+test('a changed model list refreshes a warm picker and Settings but keeps every allowance', async t => {
+  let picked = 'removed'
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(String(url), /\/api\/models$/)
+    return Response.json({ providers: { 'app-1': [{ id: picked }] }, defaults: { 'app-1': picked } })
+  })
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  // The picker was read once, so opening it again fetches nothing by itself.
+  const picker = new QueryObserver(client, modelQueries.registry.options())
+  t.after(picker.subscribe(() => {}))
+  await client.fetchQuery(modelQueries.registry.options())
+  client.setQueryData(settingsQueries.owner.key, { background_agents: {} })
+  const usageKeys = ['codex', 'claude'].map(settingsQueries.providerUsage.keyFor)
+  for (const key of usageKeys) client.setQueryData(key, { state: 'ready', windows: [{ used_percent: 80 }] })
+
+  picked = 'picked'
+  // The shell's call for an event that names no provider.
+  await modelQueries.providersChanged(client, undefined)
+  assert.equal(picker.getCurrentResult().data.defaults['app-1'], 'picked')
+  assert.deepEqual(picker.getCurrentResult().data.providers['app-1'], [{ id: 'picked' }])
+  assert.equal(client.getQueryState(settingsQueries.owner.key).isInvalidated, true)
+  for (const key of usageKeys) {
+    assert.equal(client.getQueryData(key).windows[0].used_percent, 80)
+    assert.equal(client.getQueryState(key).isInvalidated, false)
+  }
 })
 
 test('a connection turned back on reloads the settings its background rows come from', async () => {
@@ -203,7 +231,7 @@ test('a provider page shows its own usage section', () => {
 test('usage windows are labelled progress bars on the shared Settings meter', () => {
   assert.match(usageView, /className="settings-meter__track"\s*role="progressbar"/)
   assert.match(usageView, /className="settings-meter__fill"/)
-  assert.match(pageCss, /\.provider-usage__window \.settings-meter__track\s*\{\s*height:\s*8px;/)
+  assert.match(pageCss, /\.provider-usage__window \.settings-meter__track\s*\{\s*height:\s*6px;/)
   // The figure shares the Background line, right-aligned to the bar's end; the bar sits under the text.
   assert.match(pageCss, /\.settings-meter--compact\s*\{\s*display:\s*contents;/)
   assert.match(pageCss, /\.settings-meter--compact \.settings-meter__label\s*\{[^}]*grid-column:\s*3;[^}]*grid-row:\s*2;[^}]*justify-self:\s*end;/)
@@ -235,4 +263,12 @@ test('a credit balance keeps enough precision that a small balance is never show
   assert.equal(formatCreditBalance('0 credits'), '0 credits')
   assert.equal(formatCreditBalance('-0.4 credits'), '-0.4 credits')
   assert.equal(formatCreditBalance('lots'), 'lots')
+})
+
+test('a refused or outdated usage reading is asked for again until a fresh one arrives', () => {
+  assert.equal(usageRecoveryInterval({ state: 'unavailable', refused: true, stale: false, windows: [] }), USAGE_RECOVERY_INTERVAL_MS)
+  assert.equal(usageRecoveryInterval({ state: 'unavailable', stale: false, windows: [] }), false, 'a plan with nothing to read is not polled')
+  assert.equal(usageRecoveryInterval({ state: 'ready', stale: true, windows: [] }), USAGE_RECOVERY_INTERVAL_MS)
+  assert.equal(usageRecoveryInterval({ state: 'ready', stale: false, windows: [] }), false)
+  assert.equal(usageRecoveryInterval(undefined), false, 'the first read is already on its way')
 })

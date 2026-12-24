@@ -40,6 +40,9 @@ os.environ["MOBIUS_TEST_DATABASE_ISOLATED"] = "1"
 os.environ["MOBIUS_APP_BASE"] = f"{_tmp}/apps"
 os.environ["API_BASE_URL"] = "http://127.0.0.1:9"
 os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
+# Every Claude turn starts and closes its own process unless a test opts in to
+# keeping it for the chat's next turn (test_claude_warm_processes.py).
+os.environ["MOBIUS_CLAUDE_WARM_PROCESSES"] = "0"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""
@@ -371,6 +374,7 @@ def fresh_db():
   chat_mod._park_handoffs.clear()
   chat_mod._stop_drain_takeovers.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
+  chat_mod._next_limit_ready_probe_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
   # Activity log: clear the per-process debounce cache and delete any
   # /data/logs/activity*.jsonl files written by an earlier test so a
