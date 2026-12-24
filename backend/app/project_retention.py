@@ -237,6 +237,12 @@ def purge_expired_project_tombstones(db: Session) -> list[str]:
           retire_owned_root(root)
         except OSError:
           log.exception("Could not remove expired native project root %s", root)
+      from app import project_history
+      for project_id in project_ids:
+        try:
+          project_history.forget(project_id)
+        except OSError:
+          log.exception("Could not remove the history of expired project %s", project_id)
       for root in shared_app_roots:
         try:
           retire_owned_root(root)

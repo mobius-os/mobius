@@ -494,7 +494,7 @@ export function answeredBlockView(answers, attachments = []) {
       index,
       request,
       state: SENT,
-      ...(pressed ? { restartStatus: item.restart } : {}),
+      ...(pressed ? { restartStatus: item.restart, restartReason: item.restart_reason } : {}),
       answer: { selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '' },
       // A file names the request it answers; older records only its name.
       files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)

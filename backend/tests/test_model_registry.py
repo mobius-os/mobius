@@ -737,7 +737,9 @@ async def test_forgetting_a_provider_catalog_waits_out_an_inflight_fetch(
     assert not forgetting.done()
     finish.set()
     listed, _ = await asyncio.gather(listing, forgetting)
-    assert listed["claude"] == providers._fallback_models("claude")
+    assert listed["claude"] == providers._with_compact_windows(
+      str(tmp_path), providers._fallback_models("claude"),
+    )
     assert "claude" not in providers._model_registry_cache
   finally:
     providers.invalidate_model_cache()
@@ -775,3 +777,29 @@ async def test_live_claude_models_without_effort_capability_hide_effort(
 
   assert entries["claude-future-haiku"]["effort_levels"] == []
   assert "effort_levels" not in entries["claude-future-opus"]
+
+
+@pytest.mark.parametrize("chosen, reported, expected", [
+  (None, None, {"big": 400_000, "small": 200_000}),
+  (None, 500_000, {"big": 500_000, "small": 200_000}),
+  (1_000_000, 500_000, {"big": 1_000_000, "small": 200_000}),
+])
+def test_claude_models_state_where_their_chats_compact(
+  tmp_path, monkeypatch, chosen, reported, expected,
+):
+  """The owner's limit, else the default Claude Code last reported, else the
+  known default; never more than the model holds."""
+  (tmp_path / "shared").mkdir()
+  providers.write_agent_settings(str(tmp_path), {"claude_compact_window": chosen})
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  if reported:
+    providers.remember_default_compact_window("big", reported)
+  entries = [
+    {"id": "big", "context_window": 1_000_000},
+    {"id": "small", "context_window": 200_000},
+    {"id": "unknown"},
+  ]
+  rows = providers._with_compact_windows(str(tmp_path), entries)
+  assert {row["id"]: row["compact_window"] for row in rows[:2]} == expected
+  assert rows[2] == {"id": "unknown"}
+  assert "compact_window" not in entries[0]

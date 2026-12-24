@@ -38,7 +38,6 @@ export default function ProjectCreateMenu({
   onImportFiles,
   className = '',
   label = 'Create project',
-  showLabel = false,
 }) {
   // The New project dialog is a document-wide modal, like the drawer's install sheet.
   const windowHost = useOverlayHost('window').host
@@ -381,10 +380,9 @@ export default function ProjectCreateMenu({
 
   return (
     <div className={`project-create-menu ${className}`.trim()}>
-      <button
+      <Button
         ref={triggerRef}
-        type="button"
-        className={`project-create-menu__trigger${showLabel ? ' project-create-menu__trigger--label' : ''}`}
+        size="lg"
         data-project-create-trigger=""
         aria-label={label}
         title={label}
@@ -392,8 +390,8 @@ export default function ProjectCreateMenu({
         aria-expanded={open}
         onClick={openDialog}
       >
-        <Plus width={20} height={20} aria-hidden="true" />{showLabel && <span>New project</span>}
-      </button>
+        <Plus width={20} height={20} aria-hidden="true" /><span>New project</span>
+      </Button>
       {open && createPortal(
         <div className="project-new__overlay" onPointerDown={event => { if (event.target === event.currentTarget) closeDialog() }}>
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>
@@ -451,7 +449,7 @@ export default function ProjectCreateMenu({
             </label>}
             {progress && <div className="project-create-menu__progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Import progress"><span style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} /></div>}
             <p className="project-create-menu__privacy">Files are copied into a new private project. Nothing on your computer changes.</p>
-            <button type="submit" className="project-create-menu__submit" disabled={busyKey != null || !picked || !!picked.problem}>{progress ? `Importing ${progress.done} of ${progress.total}…` : 'Import project'}</button>
+            <Button type="submit" size="lg" block disabled={busyKey != null || !picked || !!picked.problem}>{progress ? `Importing ${progress.done} of ${progress.total}…` : 'Import project'}</Button>
           </form> : <form className="project-create-menu__import" onSubmit={importRepository}>
             {backToImports}
             <label>Repository
@@ -461,7 +459,7 @@ export default function ProjectCreateMenu({
               <input value={projectName} onChange={event => setProjectName(event.target.value)} placeholder="Uses the repository name" maxLength={256} disabled={busyKey != null} />
             </label>
             <p className="project-create-menu__privacy">Imports a private local copy. Nothing is pushed or published.</p>
-            <button type="submit" className="project-create-menu__submit" disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</button>
+            <Button type="submit" size="lg" block disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</Button>
           </form>}</div>}
               {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <button type="button" onClick={() => void openSources()}>Try again</button>}</div>}
             </div>

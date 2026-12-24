@@ -13,7 +13,10 @@ from pathlib import Path
 import pytest
 from claude_agent_sdk import ProcessError
 
-from app import agent_admission, chat as chat_mod, claude_sdk_runner, claude_warm, tracing
+from app import (
+  agent_admission, chat as chat_mod, claude_sdk_runner, claude_warm, providers,
+  tracing,
+)
 from app.claude_sdk_runner import run_claude_sdk_turn
 from app.helper_hosts import CALLER_ENV_ARGUMENT, load_env_file
 from app.runner_registry import RunnerKind, registry
@@ -102,6 +105,34 @@ async def _turn(tmp_path, chat_id="chat-a", *, turn=1, session_id="sess-1", **kw
   )
   await claude_sdk_runner.join_claude_releases(timeout=5)
   return result
+
+
+@pytest.mark.asyncio
+async def test_the_reply_is_handed_back_before_the_compaction_size_is_asked(
+  warm, tmp_path, monkeypatch,
+):
+  answer = asyncio.Event()
+  asked = []
+
+  async def slow_usage(self):
+    asked.append(self)
+    await answer.wait()
+    return {"maxTokens": 400_000, "autocompactSource": "experiment"}
+
+  monkeypatch.setattr(_WarmClient, "get_context_usage", slow_usage, raising=False)
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  first = await asyncio.wait_for(
+    _turn(tmp_path, agent_settings={"model": "claude-opus-5-5"}), timeout=2,
+  )
+  second = await asyncio.wait_for(
+    _turn(tmp_path, turn=2, agent_settings={"model": "claude-opus-5-5"}), timeout=2,
+  )
+  [client] = warm.clients
+  assert first["error"] is None and second["error"] is None
+  assert asked and client.connects == 1 and not providers._reported_compact_windows
+  answer.set()
+  await asyncio.gather(*claude_sdk_runner._compact_window_queries)
+  assert providers._reported_compact_windows["claude-opus-5-5"][0] == 400_000
 
 
 @pytest.mark.asyncio
@@ -413,6 +444,24 @@ async def test_each_turn_carries_its_own_identity_never_the_previous_ones(warm, 
   assert "agent-token-1" not in repr(second) and "run-1" not in repr(second)
   # Each turn's file is gone with its turn.
   assert not list((tmp_path / "scratch").glob(".helper-turn-*.env"))
+
+
+@pytest.mark.asyncio
+async def test_a_kept_process_lists_the_helper_providers_and_a_new_list_restarts_it(warm, tmp_path):
+  """Its control server lists spawn_agent's providers from the process env."""
+  def env(turn, providers):
+    return {**_env(tmp_path, turn), "MOBIUS_HELPER_PROVIDERS": providers}
+
+  await _turn(tmp_path, session_id=None, turn=1, base_env=env(1, "claude,codex"))
+  await _turn(tmp_path, turn=2, base_env=env(2, "claude,codex"))
+  [client] = warm.clients
+  assert client.options.env["MOBIUS_HELPER_PROVIDERS"] == "claude,codex"
+  # Each call is still checked against the turn's own list.
+  assert client.seen_identities[-1]["MOBIUS_HELPER_PROVIDERS"] == "claude,codex"
+
+  await _turn(tmp_path, turn=3, base_env=env(3, "claude,codex,app-7"))
+  assert len(warm.clients) == 2 and client.disconnected
+  assert warm.clients[1].options.env["MOBIUS_HELPER_PROVIDERS"] == "claude,codex,app-7"
 
 
 @pytest.mark.asyncio

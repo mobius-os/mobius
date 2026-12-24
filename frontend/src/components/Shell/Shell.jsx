@@ -29,7 +29,7 @@ import {
 } from './newChatCommand.js'
 import NotificationCenter from '../NotificationBell/NotificationCenter.jsx'
 import {
-  api, apiFetch, jsonOrThrow, probeDeletion, clearAppRuntimeData,
+  api, apiFetch, chatPath, jsonOrThrow, probeDeletion, clearAppRuntimeData,
   invalidateShellListCache, remoteProjectId, remoteProjectInvite,
 } from '../../api/client.js'
 import usePushSubscription from '../../hooks/usePushSubscription.js'
@@ -136,6 +136,7 @@ import {
   mergeChatListWithCreatedGuards,
   newChatIsAllocating,
   newChatPresentationIsCurrent,
+  nextNewChatIntent,
   readNewChatIntent,
   reconcileCreatedChatGuard,
   reconcileNewChatIntentCreate,
@@ -149,6 +150,7 @@ import {
   shouldRetryNewChatAllocation,
   stageVerifiedNewChatHandoff,
   startingChatReusesBlank,
+  withNewChatChoice,
   writeNewChatIntent,
 } from './newChatPolicy.js'
 import { saveDrawerRename } from '../Drawer/drawerRename.js'
@@ -897,6 +899,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId: intent.chatId,
       materialized: false,
       chatInfo: null,
+      choice: intent.choice ?? null,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
@@ -913,10 +916,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const settleDraftFirstNewChatRef = useRef(null)
   const rotateDraftFirstNewChatRef = useRef(null)
   const rememberOpenNewChatIntent = useCallback((intent) => {
-    const next = {
-      chatId: String(intent.chatId),
-      status: intent.status,
-    }
+    const next = nextNewChatIntent(newChatIntentRef.current, intent)
     newChatIntentRef.current = next
     writeNewChatIntent(next)
     return next
@@ -3463,7 +3463,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       void chatQueries.list.invalidate(queryClient)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_touched') {
-      // A project's chats, people or results changed (backend project_feed).
+      // A project's chats, versions, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
@@ -4007,8 +4007,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         status: response.status,
         detail: chat.detail,
       })
-      if (verdict === 'empty') publishCreatedChat(chat)
-      return { verdict, chat }
+      if (verdict !== 'empty') return { verdict, chat }
+      const saved = await saveNewChatChoice(chat)
+      if (saved.chat) publishCreatedChat(saved.chat)
+      return saved
     })()
     newChatAllocationPromisesRef.current.set(id, promise)
     try {
@@ -4017,6 +4019,32 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (newChatAllocationPromisesRef.current.get(id) === promise) {
         newChatAllocationPromisesRef.current.delete(id)
       }
+    }
+  }
+
+  // Puts the pick on the created chat. When that fails, the creation fails
+  // visibly rather than opening on another model: a retry saves the pick again,
+  // and a refused one is reported as such.
+  async function saveNewChatChoice(chat) {
+    const session = () => {
+      const current = newChatPresentationRef.current
+      return String(current?.chatId ?? '') === String(chat.id) ? current : null
+    }
+    try {
+      const saved = await withNewChatChoice(chat, () => session()?.choice, choice => (
+        apiFetch(chatPath(chat.id), { method: 'PATCH', body: JSON.stringify(choice) })
+      ))
+      // The pick is now the owner's default too, which the next New Chat shows.
+      if (saved !== chat) void modelQueries.prefs.invalidate(queryClient)
+      return { verdict: 'empty', chat: saved }
+    } catch (error) {
+      if (!error.refused) return { verdict: 'uncertain', chat: null }
+      // Dropped from this session only, so Retry can go on with the default.
+      // The stored pick stays: after a reload the server is asked again, rather
+      // than the chat starting on another model unasked.
+      const current = session()
+      if (current) newChatPresentationRef.current = { ...current, choice: null }
+      return { verdict: 'refused', chat: null }
     }
   }
 
@@ -4099,7 +4127,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       stageComposerHandoff(rotatedId, autoSendDraft, { autoSend: true })
       if (readComposerHandoff(rotatedId).autoSendDraft !== autoSendDraft) {
         consumeComposerHandoff(intentId, autoSendDraft, { autoSend: true })
-        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed' })
+        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed', replaces: intentId })
         const current = newChatPresentationRef.current
         const failed = {
           ...current,
@@ -4131,7 +4159,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         return
       }
     }
-    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating' })
+    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating', replaces: intentId })
     const current = newChatPresentationRef.current
     const replacement = {
       ...current,
@@ -4270,6 +4298,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setNewChatPresentation(retrying)
     rememberOpenNewChatIntent({ chatId: retrying.chatId, status: 'allocating' })
     void settleDraftFirstNewChatRef.current?.(retrying)
+  }, [rememberOpenNewChatIntent])
+
+  // A model or effort picked in a New Chat before its row exists. It stays with
+  // the creation, so it survives navigation, a reload and an id rotation.
+  const chooseNewChatAgent = useCallback((choice) => {
+    const presentation = newChatPresentationRef.current
+    if (!presentation || presentation.materialized) return
+    // A new pick answers a refusal, so the ordinary retry rules apply again.
+    const failure = presentation.failure === 'refused' ? 'error' : presentation.failure
+    const chosen = { ...presentation, choice, failure }
+    newChatPresentationRef.current = chosen
+    setNewChatPresentation(chosen)
+    const intent = newChatIntentRef.current
+    if (intent?.chatId === String(chosen.chatId)) rememberOpenNewChatIntent({ ...intent, choice })
   }, [rememberOpenNewChatIntent])
 
   const queueDraftFirstNewChat = useCallback((input) => {
@@ -4423,7 +4465,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const pending = materializedIntentAlreadyOpen ? null : openIntent
     const saved = pending ? openIntentDraft : null
     const chatId = resolveNewChatIntentId(pending)
-    rememberOpenNewChatIntent({ chatId, status: 'allocating' })
+    // Reopening the same unfinished chat keeps the model picked in it.
+    const { choice = null } = rememberOpenNewChatIntent({ chatId, status: 'allocating' })
 
     newChatPresentationSeqRef.current += 1
     const token = newChatPresentationSeqRef.current
@@ -4441,6 +4484,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId,
       materialized: false,
       chatInfo: null,
+      choice,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(chatId).autoSendDraft != null,
@@ -5697,6 +5741,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 paneId={paneId}
                 newChatSession={newChatSession}
                 onNewChatSubmit={queueDraftFirstNewChat}
+                onNewChatChoice={chooseNewChatAgent}
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}
