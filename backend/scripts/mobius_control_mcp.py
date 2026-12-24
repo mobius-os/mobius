@@ -96,6 +96,7 @@ _WAITS = _helper_module("chat_wait.py", "mobius_chat_wait")
 # approval and readiness checks; platform_tools.py is stdlib-only.
 _PLATFORM_TOOLS = _helper_module("../app/platform_tools.py", "mobius_platform_tools")
 _CONTEXT_BUDGET = _helper_module("../app/context_budget.py", "mobius_context_budget")
+_MANIFEST_IDENTITY = _helper_module("../app/manifest_identity.py", "mobius_manifest_identity")
 
 
 def _promote_goal(objective: str, tasks: list[dict] | None = None) -> dict:
@@ -1619,15 +1620,44 @@ def _open_settings(arguments: dict[str, Any]) -> str:
   )
 
 
+def _app_repository(app: dict[str, Any]) -> str:
+  """The GitHub ``owner/repo`` an app was installed from; its slug can differ from its Store id."""
+  root = _MANIFEST_IDENTITY.parse_root_manifest(app.get("manifest_url"))
+  return "/".join(root.repository) if root else ""
+
+
+def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """The official apps the installed App Store lists, from its own catalog."""
+  installed = {_app_repository(app): app["id"] for app in apps}
+  store = installed.get("mobius-os/app-store")
+  if store is None:
+    raise RuntimeError("the App Store is not installed")
+  catalog = _agent_api_json("GET", f"/api/apps/{store}/source/file?path=catalog.json", timeout=30)
+  return [
+    {
+      "name": app["name"], "description": app["description"],
+      "installed": any(
+        repo.lower() in installed for repo in (app["repo"], *app.get("previous_repositories", []))
+      ),
+      "store_page": f"/shell/?app={store}&intent=app:{app['id']}",
+    }
+    for app in json.loads(catalog["content"])["apps"]
+  ]
+
+
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
   filters = {"id", "slug", "name", "source_dir", "chat_id"}
-  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir"})
+  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir", "official"})
   given = {key: arguments[key] for key in filters if key in arguments}
   if len(given) > 1:
     raise ValueError("list_apps takes at most one exact filter")
+  if given and arguments.get("official"):
+    raise ValueError("official lists every App Store app; it takes no filter")
   apps = _agent_api_json("GET", "/api/apps/", timeout=30)
   if not isinstance(apps, list):
     raise RuntimeError("the app list was not a list")
+  if arguments.get("official"):
+    return _official_apps(apps)
   compact = []
   for app in apps:
     if not isinstance(app, dict) or any(app.get(k) != v for k, v in given.items()):
