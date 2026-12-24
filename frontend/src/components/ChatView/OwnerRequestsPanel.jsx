@@ -992,7 +992,8 @@ const TRACE_KIND_NAMES = { approval: 'Approval', restart: 'Restart', secret: 'Se
  * An approval the owner gave in a message they typed: one quiet line naming
  * the action, with their words on request. Nothing was asked or tapped, so it
  * is not drawn as an answered block; one message can cover several actions,
- * and its words would repeat under each.
+ * and its words would repeat under each. Leave to change Möbius counts in this
+ * chat only, so its line says that instead of claiming an approval.
  */
 export function MessageApprovalRecord({ chatId, rowKey, answers }) {
   const [open, setOpen] = useDisclosureState(chatId, rowKey)
@@ -1007,7 +1008,7 @@ export function MessageApprovalRecord({ chatId, rowKey, answers }) {
               setOpen(value => !value)
             }}>
             <span className="chat__tool-icon" data-tool-kind="approved" aria-hidden="true"><ActivityTypeIcon kind="approved" /></span>
-            <span className="chat__tool-name">You approved: {answer.prompt}</span>
+            <span className="chat__tool-name">{answer.kind === 'edit_mode' ? answer.selected[0] : 'You approved'}: {answer.prompt}</span>
           </button>
           <p id={`${detailId}-${i}`} className="owner-requests__approved-words" hidden={!open}>
             In your message: {answer.text}

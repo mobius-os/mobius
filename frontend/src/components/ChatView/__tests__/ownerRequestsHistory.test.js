@@ -119,6 +119,15 @@ test('an approval the owner gave in a message they typed shows its action and th
   assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
 })
 
+test('leave to change Möbius from a typed message is shown as this chat only, not as an approval', () => {
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: [
+    { key: 'edit-mode', kind: 'edit_mode', prompt: 'Let the agent change Möbius itself?',
+      selected: ['Allowed in this chat by your message'], text: '\u201cFix the tray in Möbius.\u201d' },
+  ] }))
+  assert.match(html, /Allowed in this chat by your message: Let the agent change Möbius itself\?/)
+  assert.doesNotMatch(html, /You approved/)
+})
+
 test('an answer another participant gave is not credited to the owner', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Plain', by: 'participant' },
