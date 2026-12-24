@@ -53,18 +53,3 @@ export function summarizePreview(preview) {
     diffTruncated: !!preview?.diff_truncated,
   }
 }
-
-// A trivial update carries no file changes (e.g. a version/commit bump with no
-// tree delta): the sheet then shows a one-line confirm, never an empty diff
-// panel. An update with no preview data at all (files + commits both empty) is
-// also trivial — there's nothing to render but the Apply confirmation.
-export function isTrivialUpdate(preview) {
-  const files = Array.isArray(preview?.files) ? preview.files : []
-  return files.length === 0
-}
-
-// Whether the sheet has anything worth showing beyond the Apply confirmation.
-export function hasReviewableChanges(preview) {
-  const commits = Array.isArray(preview?.commits) ? preview.commits : []
-  return !isTrivialUpdate(preview) || commits.length > 0
-}

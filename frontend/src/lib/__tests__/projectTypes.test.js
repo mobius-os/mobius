@@ -1,12 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { globalProjectTemplates, projectAppTemplates, shortTypeName, defaultProjectName, normalizeProjectColor, projectIdentityTone, projectTypeKind } from '../projectTypes.js'
+import { globalProjectTemplates, shortTypeName, defaultProjectName, normalizeProjectColor, projectIdentityTone, projectTypeKind } from '../projectTypes.js'
 
 const core = [{ key: 'blank', name: 'Blank project', kind: 'blank' }, { key: 'app', name: 'App project', kind: 'mini-app' }]
 
 test('core projects do not depend on an installed provider', () => {
   assert.deepEqual(globalProjectTemplates(core).map(t => t.key), ['blank', 'app'])
-  assert.deepEqual(projectAppTemplates(core), [])
 })
 
 test('installed apps compose directly with the core, without a kind whitelist or first-provider winner', () => {
@@ -17,7 +16,6 @@ test('installed apps compose directly with the core, without a kind whitelist or
     { key: 'games:scene', name: 'Game', source_app_id: 90, kind: 'game' },
   ]
   assert.deepEqual(globalProjectTemplates([...providers, ...core]).map(t => t.key), [...core, ...providers].map(t => t.key))
-  assert.deepEqual(projectAppTemplates([...core, ...providers]), providers)
   assert.equal(defaultProjectName(providers[3]), 'Untitled game')
 })
 
