@@ -320,24 +320,24 @@ function threadStates(pid) {
 }
 
 // Runs `command` like spawnSync with inherited stdio, killing any test file
-// process alive longer than `fileLimitSeconds`. Resolves to { status, signal,
-// stopped }, `stopped` naming each file it killed.
-export function runWithFileLimit(command, { cwd, env, label, fileLimitSeconds = FILE_LIMIT_SECONDS, pollMs = 5000 }) {
+// process alive longer than FILE_LIMIT_SECONDS by `clock`. Resolves to
+// { status, signal, stopped }, `stopped` naming each file it killed.
+export function runWithFileLimit(command, { cwd, env, label, pollMs = 5000, clock = Date.now }) {
   return new Promise((resolve, reject) => {
     const child = spawn('sh', ['-c', command], { cwd, env, stdio: 'inherit' })
     const firstSeen = new Map()
     const stopped = []
     const timer = setInterval(() => {
-      const now = Date.now()
+      const now = clock()
       const alive = testFileProcesses(processTable(), child.pid)
       for (const pid of firstSeen.keys()) if (!alive.some(entry => entry.pid === pid)) firstSeen.delete(pid)
       for (const { pid, file } of alive) {
         if (!firstSeen.has(pid)) firstSeen.set(pid, now)
         const seconds = Math.round((now - firstSeen.get(pid)) / 1000)
-        if (seconds < fileLimitSeconds) continue
+        if (seconds < FILE_LIMIT_SECONDS) continue
         console.error(`${label}: ${file} has not ended after ${seconds} s; stopping it. Its threads: ${threadStates(pid)}`)
         try { process.kill(pid, 'SIGKILL') } catch { /* it ended meanwhile */ }
-        firstSeen.delete(pid)
+        firstSeen.set(pid, Infinity) // named once, however long it takes to die
         stopped.push({ file, seconds })
       }
     }, pollMs)
