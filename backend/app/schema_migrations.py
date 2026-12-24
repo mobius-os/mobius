@@ -8561,6 +8561,51 @@ def _add_project_invite_kind(eng) -> None:
       conn.execute(text("ALTER TABLE project_invites ADD COLUMN kind VARCHAR(16)"))
 
 
+def _add_chat_room_start(eng) -> None:
+  """Save where a chat's agent began in its shared project's room. For chats
+  already running in one, that is the first message since it was shared."""
+  import json
+  from datetime import timezone
+  from sqlalchemy import DateTime, bindparam, inspect as sa_inspect, text
+
+  def sent(ts) -> float:
+    try:
+      return float(json.loads(ts))
+    except (TypeError, ValueError):
+      return 0
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chats" not in tables:
+    return
+  with eng.begin() as conn:
+    if "room_start" not in {c["name"] for c in inspector.get_columns("chats")}:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN room_start JSON"))
+    if not {"projects", "project_members", "chat_runs", "chat_messages"} <= tables:
+      return
+    shared = conn.execute(text(
+      "SELECT m.project_id, MIN(m.joined_at) AS since FROM project_members m "
+      "JOIN projects p ON p.id = m.project_id "
+      "WHERE p.trusted_at IS NULL OR m.revoked_at IS NULL OR m.revoked_at >= p.trusted_at "
+      "GROUP BY m.project_id"
+    ).columns(since=DateTime)).all()
+    for project_id, since in shared:
+      since_ms = since.replace(tzinfo=timezone.utc).timestamp() * 1000
+      chats = conn.execute(text(
+        "SELECT c.id FROM chats c WHERE c.project_id = :project AND c.room_start IS NULL "
+        "AND EXISTS (SELECT 1 FROM chat_runs r WHERE r.chat_id = c.id AND r.started_at >= :since)"
+      ).bindparams(bindparam("since", since, DateTime), project=project_id)).scalars().all()
+      for chat_id in chats:
+        times = conn.execute(text(
+          "SELECT ts FROM chat_messages WHERE chat_id = :chat ORDER BY seq"
+        ), {"chat": chat_id}).scalars().all()
+        earlier = next((i for i, ts in enumerate(times) if sent(ts) >= since_ms), len(times))
+        conn.execute(text("UPDATE chats SET room_start = :start WHERE id = :chat"), {
+          "start": json.dumps({"access": f"{project_id}@{since.isoformat()}", "rows": earlier}),
+          "chat": chat_id,
+        })
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8730,6 +8775,7 @@ _SCHEMA_MIGRATIONS = (
   ("0141_credits_stable_installations", _record_credits_stable_installations),
   ("0142_retire_standing_pull_grants", _retire_standing_pull_grants),
   ("0142_project_invite_kind", _add_project_invite_kind),
+  ("0143_chat_room_start", _add_chat_room_start),
 )
 
 

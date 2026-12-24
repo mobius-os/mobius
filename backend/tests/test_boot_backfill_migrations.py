@@ -167,7 +167,7 @@ def _prompt_backfill_plan(eng) -> str:
   eng.dispose()
   with Session(eng) as db:
     query = (
-      db.query(models.Chat)
+      db.query(models.Chat.id)  # not columns a later migration adds
       .filter(models.Chat.system_prompt_snapshot_id.is_(None))
       .order_by(models.Chat.created_at.asc(), models.Chat.id.asc())
     )

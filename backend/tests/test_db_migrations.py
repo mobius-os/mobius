@@ -4,7 +4,7 @@ import json
 import sqlite3
 import subprocess
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2009,6 +2009,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0141_credits_stable_installations",
     "0142_retire_standing_pull_grants",
     "0142_project_invite_kind",
+    "0143_chat_room_start",
   ]
   assert second == first
 
@@ -2029,6 +2030,36 @@ def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tm
     for table in ("project_members", "project_invites"):
       roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
       assert roles == ["maintainer"] * 3
+
+
+def test_chats_already_in_a_shared_projects_room_keep_where_their_agent_began(tmp_path):
+  from app import project_agent_access
+  shared, trusted = datetime(2026, 12, 1, 9), datetime(2026, 12, 20)
+  ms = int(shared.replace(tzinfo=UTC).timestamp() * 1000)
+  eng = create_engine(f"sqlite:///{tmp_path / 'rooms.db'}")
+  models.Base.metadata.create_all(eng)
+  with Session(eng) as db:
+    for project, trusted_at in (("shared", None), ("trusted", trusted)):
+      db.add(models.Project(id=project, name=project, project_type="blank", root_path=project, trusted_at=trusted_at))
+      db.add(models.ProjectMember(
+        id=f"m-{project}", project_id=project, display_name="Sam", role="maintainer",
+        joined_at=shared, revoked_at=trusted_at and shared))
+    for chat_id, project, ran in (
+      ("went-on", "shared", shared), ("not-yet", "shared", shared - timedelta(days=1)), ("private", "trusted", shared),
+    ):
+      db.add(create_chat(id=chat_id, title="c", project_id=project, messages=[
+        {"role": "user", "content": "a", "ts": ms - 1}, {"role": "assistant", "content": "b", "ts": "?"},
+        {"role": "user", "content": "c", "ts": ms}, {"role": "assistant", "content": "d", "ts": ms + 1},
+      ]))
+      db.add(models.ChatRun(id=f"run-{chat_id}", chat_id=chat_id, started_at=ran))
+    db.commit()
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN room_start"))
+  migrations._add_chat_room_start(eng)
+  migrations._add_chat_room_start(eng)
+  with Session(eng) as db:
+    unseen = {chat.id: project_agent_access.unseen_messages(db, chat, 4) for chat in db.query(models.Chat)}
+  assert unseen == {"went-on": 2, "not-yet": 4, "private": 0}
 
 
 def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):

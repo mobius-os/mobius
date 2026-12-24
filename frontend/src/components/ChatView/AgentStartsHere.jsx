@@ -5,7 +5,7 @@ export default function AgentStartsHere() {
   return (
     <li className="chat__branch-origin" data-key="agent-starts-here">
       <span className="chat__branch-origin-label chat__branch-origin-label--sentence">
-        This project is shared, so its agent can’t see the messages above.
+        This project was shared, so its agent can’t see the messages above.
       </span>
     </li>
   )

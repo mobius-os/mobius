@@ -1122,7 +1122,7 @@ def _chat_detail_response(
     "branch_origin": _branch_origin_ref(db, chat),
     # How many of the first messages a shared project's agent never got
     # (0: all known); the transcript marks where they end.
-    "agent_unseen_count": project_agent_access.unseen_messages(db, chat, coordinates),
+    "agent_unseen_count": project_agent_access.unseen_messages(db, chat, len(coordinates)),
     # Retry the existing delegated attempt, never an independent owner turn;
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),

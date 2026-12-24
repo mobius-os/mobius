@@ -106,32 +106,42 @@ def confined_since(db: Any, project: Any) -> Any:
   return query.scalar()
 
 
-def unseen_messages(db: Any, chat: Any, messages: list[dict]) -> int:
+def _room_access(db: Any, chat: Any) -> str | None:
+  """Identifies the stretch of sharing a chat's agent is confined under: its
+  project and when that became shared, or None while its agent has the
+  owner's whole reach. A chat an app opened runs in the app's room instead."""
+  from app import models
+  if chat.project_id is None or chat.created_by_app_id is not None:
+    return None
+  since = confined_since(db, db.get(models.Project, chat.project_id))
+  return None if since is None else f"{chat.project_id}@{since.isoformat()}"
+
+
+def unseen_messages(db: Any, chat: Any, total: int) -> int:
   """How many of a chat's first messages its agent in the project's room never
-  saw: 0 unless its project is confined.
+  got, of ``total`` transcript rows: 0 unless its project is confined.
 
   A room starts without the earlier conversation, because that may hold what
   an agent read with the owner's whole reach (``chat.py``): what was said
-  before the project was shared, or what a branch copied. ``messages`` are
-  the transcript's rows (``chat_transcript.materialized_metadata``)."""
-  from datetime import timezone
-  from app import models
-  if chat.project_id is None or chat.created_by_app_id is not None:
+  before the project was shared or the chat was added to it, or what a branch
+  copied. The chat's first turn in the room saves where that ended
+  (``start_in_room``); until then the agent has been given none of it."""
+  access = _room_access(db, chat)
+  if access is None:
     return 0
-  since = confined_since(db, db.get(models.Project, chat.project_id))
-  if since is None:
-    return 0
-  shared_ms = since.replace(tzinfo=timezone.utc).timestamp() * 1000
-  count = next(
-    (i for i, row in enumerate(messages) if (row.get("ts") or 0) >= shared_ms),
-    len(messages),
-  )
-  # The reply that sharing stopped is saved after it, but belongs before.
-  if (0 < count < len(messages) and messages[count].get("role") == "assistant"
-      and messages[count - 1].get("role") == "user"):
-    count += 1
-  copied = (chat.branch_origin or {}).get("through_count") or 0
-  return max(count, min(copied, len(messages)))
+  start = chat.room_start or {}
+  return min(start["rows"], total) if start.get("access") == access else total
+
+
+def start_in_room(db: Any, chat: Any, earlier: int) -> int:
+  """``unseen_messages`` for a turn about to run in the project's room, with
+  ``earlier`` transcript rows before its own messages. The first one since the
+  project was shared, or since the chat was added to it, saves that number."""
+  access = _room_access(db, chat)
+  if access is not None and (chat.room_start or {}).get("access") != access:
+    chat.room_start = {"access": access, "rows": earlier}
+    db.commit()
+  return unseen_messages(db, chat, earlier)
 
 
 def trust(db: Any, project: Any) -> None:
@@ -239,8 +249,8 @@ def system_prompt(
   if unseen:
     prompt += (
       "\n\nThis chat began before you joined it. The person still sees its "
-      "earlier messages, but you were not given them, because the project is "
-      "shared now. When they refer to something you cannot find, say so and "
+      "earlier messages, but you were not given them, because the project was "
+      "shared. When they refer to something you cannot find, say so and "
       "ask for what you need instead of guessing."
     )
   if member:
