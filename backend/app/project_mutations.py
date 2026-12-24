@@ -313,10 +313,15 @@ def apply_changes(
   if reused is not None:
     raise PathReused(reused)
   landing = project_writes.plan(writes)
-  with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-    landed_list = count.report(project_writes.land_many(
-      landing, txn_id, builds=builds, check_names=check_names,
-    ))
+  try:
+    with project_member_storage.counted(project_id, root, actor_key, landing) as count:
+      landed_list = count.report(project_writes.land_many(
+        landing, txn_id, builds=builds, check_names=check_names,
+      ))
+  except project_writes.DestinationTaken as taken:
+    # Taken directly after the check above: the same answer, and the same
+    # outcome (nothing of the changeset landed).
+    raise MoveBlocked(taken.path) from None
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
