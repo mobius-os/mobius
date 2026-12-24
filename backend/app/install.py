@@ -1347,6 +1347,61 @@ def _update_package_paths(
   return paths
 
 
+def _local_package_accepted(
+  app: models.App, source_dir: Path, previous_upstream: str | None,
+) -> bool:
+  """Whether the owner made the local mobius.json this app's live package.
+
+  The applied runtime keeps the manifest the live row was built from: install
+  writes the reviewed upstream one, ordinary apply keeps the previous one, and
+  only ``apply --accept-local-package`` takes it from local source. So a
+  runtime manifest that equals the local one yet differs from the last
+  installed upstream one records that acceptance, and also proves the local
+  manifest has not changed since, which an update must not adopt unreviewed.
+  """
+  def canonical(raw: bytes | None) -> str | None:
+    if raw is None:
+      return None
+    try:
+      return json.dumps(json.loads(raw), sort_keys=True)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+      return None
+
+  if not previous_upstream:
+    return False
+  try:
+    runtime = (applied_app_runtime.runtime_root(app) / "mobius.json").read_bytes()
+    local = app_git.read_blob(source_dir, app_git.LOCAL_BRANCH, "mobius.json")
+    upstream = app_git.read_blob(source_dir, previous_upstream, "mobius.json")
+  except (OSError, subprocess.SubprocessError, applied_app_runtime.AppliedRuntimeUnavailable):
+    return False
+  local_package = canonical(local)
+  return (
+    local_package is not None
+    and local_package == canonical(runtime)
+    and local_package != canonical(upstream)
+  )
+
+
+def _merged_package(tree: Mapping[str, bytes]) -> _GitPackageInputs:
+  """The merged files as one package, refused when they do not form one."""
+  try:
+    package = _read_git_candidate_inputs(tree, strict=True)
+    prompt = package.manifest.get("system_prompt")
+    if prompt and len(tree.get(prompt, b"")) > _SYSTEM_PROMPT_MAX_BYTES:
+      raise ValueError(f"system_prompt exceeds {_SYSTEM_PROMPT_MAX_BYTES} bytes")
+  except (ValueError, HTTPException, RecursionError) as exc:
+    reason = exc.detail if isinstance(exc, HTTPException) else exc
+    raise HTTPException(409, detail={
+      "code": "merged_package_invalid",
+      "message": (
+        "The update and the app's local mobius.json do not fit together, so "
+        f"the installed version was left unchanged: {reason}"
+      ),
+    }) from exc
+  return package
+
+
 async def _kept_local_bundle_unchanged(
   tree: Mapping[str, bytes], manifest: dict, static_assets: Mapping[str, bytes],
   upstream: Mapping[str, bytes], kept_local: Sequence[str],
@@ -5047,6 +5102,37 @@ async def _install_candidate(
                 app_git.read_tree_exec_paths,
                 git_source_dir, merge.merged_tree_oid,
               )
+        if (
+          mode != "conflict"
+          and divergence == "clean_merge"
+          and cloned_update
+          and await asyncio.to_thread(
+            _local_package_accepted, app, git_source_dir, prev_upstream_commit,
+          )
+        ):
+          # The owner made the local package the live one, so the merged files
+          # are the package this update installs, not the Store's alone. An app
+          # without its own repository has no Store manifest in Git to merge.
+          package = await asyncio.to_thread(_merged_package, source_tree)
+          manifest = package.manifest
+          app.name = manifest["name"]
+          app.description = manifest.get("description", "")
+          icon_processed = package.icon_processed
+          icon_warning = package.icon_warning
+          static_assets_fetched = package.static_assets
+          job_name = (manifest.get("schedule") or {}).get("job")
+          exec_paths = frozenset({job_name}) if job_name else frozenset()
+          capability_contract, merged_digest = contract_and_digest(manifest)
+          candidate = dataclasses.replace(
+            candidate,
+            manifest=manifest,
+            icon_processed=icon_processed,
+            icon_warning=icon_warning,
+            bundled_job=package.bundled_job,
+            static_assets=static_assets_fetched,
+            capability_contract=capability_contract,
+            capability_digest=merged_digest,
+          )
       else:
         # Known Git origins must keep their real history. A failed clone is
         # an install failure, not permission to invent a disconnected lineage.
