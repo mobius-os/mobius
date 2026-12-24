@@ -8,6 +8,7 @@
    and moves to its other side. */
 .project-search__before::after { content: '\200e'; }
 .project-search__hit > mark { flex: 0 0 auto; max-width: 100%; }
-/* A line's folder and number, shortened when the folder is long. */
+/* A line's folder and number. A long folder is cut, never the number. */
 .global-search__result-meta:has(> .project-search__place) { flex: 0 1 auto; min-width: 0; max-width: 34%; }
-.project-search__place { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.global-search__result-meta > .project-search__place { display: flex; max-width: 100%; white-space: pre; }
+.project-search__place > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

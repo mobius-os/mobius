@@ -326,7 +326,7 @@
 .global-search__result-detail { color: var(--muted); font-size: 12px; }
 .global-search__result-detail mark {
   padding: 0;
-  color: inherit;
+  color: var(--text);
   background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 

@@ -1,5 +1,6 @@
 // The project finder (Ctrl+P) in Chromium: the match in a line of text is in
-// view in the row, however narrow, and the keyboard stays in the finder while
+// view in the row and easy to read, however narrow, with its line number; the
+// counts say when there is more; and the keyboard stays in the finder while
 // more results are asked for.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -8,11 +9,11 @@ import { mountedShell } from '../../components/ChatView/__tests__/mountedShellHa
 const shell = await mountedShell(() => '../../../lib/__tests__/projectQuickOpen.fixture.jsx', 'the project finder test')
 const { skip } = shell
 
-async function finder(width, run) {
+async function finder(width, run, names = 0) {
   const context = await shell.browser.newContext({ viewport: { width, height: 800 } })
   const page = await context.newPage()
   try {
-    await page.goto(`${shell.origin}/shell/`)
+    await page.goto(`${shell.origin}/shell/?names=${names}`)
     await page.getByRole('combobox').fill('needle')
     page.setDefaultTimeout(5000) // the first load compiles the page; what follows is quick
     const answer = async reply => {
@@ -37,6 +38,12 @@ for (const width of [360, 390, 1200]) {
   test(`the match is in view in the row at ${width} px`, { skip }, () => finder(width, async (page, answer) => {
     await answer({ names: [], lines: Object.values(rows).map((text, line) => ({ path, name, line: line + 1, text })), next: null })
     await page.locator('mark').first().waitFor()
+    const places = page.locator('.project-search__place')
+    assert.deepEqual(await places.evaluateAll(all => all.map(place => {
+      const number = document.createRange()
+      number.selectNodeContents(place.lastChild)
+      return place.textContent.endsWith(number.toString()) && number.getBoundingClientRect().right <= place.getBoundingClientRect().right + 0.5
+    })), [true, true, true], 'the whole line number shows')
     const seen = await page.locator('code').evaluateAll(lines => lines.map(line => {
       const box = line.getBoundingClientRect()
       const mark = line.querySelector('mark')
@@ -48,6 +55,32 @@ for (const width of [360, 390, 1200]) {
     assert.deepEqual(Object.keys(rows).filter((_, at) => !seen[at]), [])
   }))
 }
+
+test('the match is drawn in the text colour, not the quieter one around it', { skip }, () => finder(390, async (page, answer) => {
+  await answer({ names: [], lines: hits(0, 1), next: null })
+  await page.addStyleTag({ content: ':root { --text: #111; --muted: #666; }' })
+  const [mark, title] = await page.evaluate(() => ['mark', '.global-search__result-title'].map(selector => getComputedStyle(document.querySelector(selector)).color))
+  assert.deepEqual([mark, title], ['rgb(17, 17, 17)', 'rgb(17, 17, 17)'])
+}))
+
+test('the Files count says when names are left out, before the search answers and after it fails', { skip }, () => finder(390, async (page, answer) => {
+  const files = page.getByRole('heading', { name: 'Files', exact: false }).last()
+  await page.waitForFunction(() => window.answer)
+  assert.equal(await files.textContent(), 'Files 50+')
+  await answer('Couldn’t reach it.')
+  await page.getByRole('alert').waitFor()
+  assert.equal(await files.textContent(), 'Files 50+')
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await answer({ names: Array.from({ length: 60 }, (_, at) => ({ name: `needle-${at}.md`, path: `needle-${at}.md` })), lines: [], next: null })
+  await page.getByText('needle-59.md').waitFor()
+  assert.equal(await files.textContent(), 'Files 60')
+}, 180))
+
+test('a screen reader hears messages, not whole lists of results', { skip }, () => finder(390, async (page, answer) => {
+  await answer({ names: [], lines: [], next: null })
+  await page.getByRole('status').getByText('No matches').waitFor()
+  assert.equal(await page.locator('.global-search__content').getAttribute('aria-live'), 'off')
+}))
 
 test('the space before the match stays before it', { skip }, () => finder(390, async (page, answer) => {
   await answer({ names: [], lines: ['a needle', `${'before '.repeat(20)}needle`].map((text, line) => ({ path, name, line: line + 1, text })), next: null })

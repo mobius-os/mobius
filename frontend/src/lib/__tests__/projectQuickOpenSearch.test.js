@@ -339,10 +339,10 @@ test('results are shown only for the query and source they were found for', () =
   assert.equal(searchFor({ ...done, answered: false }, 'gamma', source), null)
   assert.equal(searchFor(done, '', source), null)
 
-  assert.deepEqual(quickOpenRows(FILES, 'gamma', null), [])
-  assert.deepEqual(quickOpenRows(FILES, 'gamma', searchFor(done, 'gamma', source)).map(row => [row.path, row.line]), [['notes.md', 3]])
+  assert.deepEqual(quickOpenRows(FILES, 'gamma', null).rows, [])
+  assert.deepEqual(quickOpenRows(FILES, 'gamma', searchFor(done, 'gamma', source)).rows.map(row => [row.path, row.line]), [['notes.md', 3]])
   // Until the search answers, names come from the file index.
-  assert.deepEqual(quickOpenRows(FILES, 'alpha', null).map(row => row.path), ['docs/alpha.md'])
+  assert.deepEqual(quickOpenRows(FILES, 'alpha', null).rows.map(row => row.path), ['docs/alpha.md'])
 })
 
 // A project's file list as the server answers it, or a network that is down.

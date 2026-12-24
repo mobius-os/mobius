@@ -182,7 +182,8 @@ const NO_FILES = []
 
 // The finder's rows for `needle`: file names that match, best first, then the
 // lines of text inside files. `files` are those known before the search
-// (`found`) answers; the ones it found itself are not listed twice.
+// (`found`) answers; the ones it found itself are not listed twice. `moreNames`
+// says there are matching names, or `moreLines` lines, that are not among them.
 export function quickOpenRows(files, needle, found) {
   const lower = needle.toLowerCase()
   const known = new Set(found?.names.map(row => row.path))
@@ -190,11 +191,17 @@ export function quickOpenRows(files, needle, found) {
     ? (files || []).filter(entry => !known.has(entry.path) && entry.path.toLowerCase().includes(lower))
       .sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)) || a.path.length - b.path.length)
     : files || []
-  return [
-    ...(found?.names || []).map(row => fileRow(row.path, row.name)),
-    ...named.slice(0, INDEX_ROWS).map(entry => ({ ...fileRow(entry.path, entry.name), entry })),
-    ...(found?.lines || []).map(hit => ({ ...fileRow(hit.path, hit.name), key: `${hit.path}:${hit.line}`, line: hit.line, text: hit.text.trim() })),
-  ]
+  const lines = found?.lines || []
+  return {
+    rows: [
+      ...(found?.names || []).map(row => fileRow(row.path, row.name)),
+      ...named.slice(0, INDEX_ROWS).map(entry => ({ ...fileRow(entry.path, entry.name), entry })),
+      ...lines.map(hit => ({ ...fileRow(hit.path, hit.name), key: `${hit.path}:${hit.line}`, line: hit.line, text: hit.text.trim() })),
+    ],
+    // The search goes through the names before the lines.
+    moreNames: named.length > INDEX_ROWS || (!!found?.next && !lines.length),
+    moreLines: !!found?.next && !!lines.length,
+  }
 }
 
 // The finder (Ctrl+P), in Möbius's own search window: type part of a file name
@@ -219,7 +226,7 @@ export function ProjectQuickOpen({ source, projectName, onOpen, onClose }) {
   // the file list, and what the list lacks no longer matters.
   const searchedHere = !!index.data && !index.data.searchable
   const allNames = !!found && !searchedHere && (found.lines.length > 0 || !found.next)
-  const matches = useMemo(() => quickOpenRows(allNames ? NO_FILES : files, needle, found), [allNames, files, needle, found])
+  const { rows: matches, moreNames, moreLines } = useMemo(() => quickOpenRows(allNames ? NO_FILES : files, needle, found), [allNames, files, needle, found])
   const current = needle && search.query === needle && search.source === source ? search : null
   const searching = !!needle && (!current || current.busy)
   const listMatters = !allNames && !searching
@@ -230,8 +237,8 @@ export function ProjectQuickOpen({ source, projectName, onOpen, onClose }) {
   const { active, setCursor, onKeyDown, rowRef } = useSearchCursor({ count: matches.length, resetKey: query, onPick: position => open(matches[position]) })
   // Names first, then lines of text, each its own list as in Möbius search.
   const groups = [
-    { id: 'names', label: 'Files', rows: matches.slice(0, matches.length - lineCount), from: 0 },
-    { id: 'lines', label: 'In files', rows: matches.slice(matches.length - lineCount), from: matches.length - lineCount },
+    { id: 'names', label: 'Files', rows: matches.slice(0, matches.length - lineCount), from: 0, more: moreNames },
+    { id: 'lines', label: 'In files', rows: matches.slice(matches.length - lineCount), from: matches.length - lineCount, more: moreLines },
   ].filter(group => group.rows.length)
   // The button that asks for more stays while the rows it asked for are on
   // their way, so the keyboard stays on it.
@@ -277,15 +284,16 @@ export function ProjectQuickOpen({ source, projectName, onOpen, onClose }) {
         'aria-activedescendant': active === -1 ? undefined : `project-search-row-${active}`,
         onKeyDown,
       }}
+      live="off"
       dialogRef={windowRef}
       onClose={onClose}
     >
       <div className="global-search__groups">
         {index.isLoading && !needle && <p className="global-search__status" role="status">Loading files…</p>}
-        {matches.length === 0 && found && !found.next && !found.error && !(listMatters && partial) && <div className="global-search__empty global-search__empty--results"><h3>No matches</h3></div>}
+        {matches.length === 0 && found && !found.next && !found.error && !(listMatters && partial) && <div className="global-search__empty global-search__empty--results" role="status"><h3>No matches</h3></div>}
         {groups.map(group => (
           <section key={group.id} className="global-search__group" aria-labelledby={`project-search-${group.id}`}>
-            <div className="global-search__group-heading"><h3 id={`project-search-${group.id}`}>{group.label}{needle && <> <span>{group.rows.length}{found?.next && group === groups.at(-1) ? '+' : ''}</span></>}</h3></div>
+            <div className="global-search__group-heading"><h3 id={`project-search-${group.id}`}>{group.label}{needle && <> <span>{group.rows.length}{group.more ? '+' : ''}</span></>}</h3></div>
             <div id={`project-search-${group.id}-results`} className="global-search__results" role="listbox" aria-labelledby={`project-search-${group.id}`}>
               {group.rows.map((row, offset) => {
                 const position = group.from + offset
@@ -297,7 +305,7 @@ export function ProjectQuickOpen({ source, projectName, onOpen, onClose }) {
                     icon={entryIcon(row.entry, 16)}
                     title={row.entry.name}
                     detail={row.line != null ? <HitText text={row.text} needle={needle} /> : folderOf(row.path) || null}
-                    meta={row.line != null ? <span className="global-search__result-time project-search__place">{folderOf(row.path) ? `${folderOf(row.path)} · ` : ''}{row.line}</span> : null}
+                    meta={row.line != null ? <span className="global-search__result-time project-search__place">{folderOf(row.path) && <><span>{folderOf(row.path)}</span> · </>}{row.line}</span> : null}
                     tooltip={row.path}
                     selected={position === active}
                     onPointerMove={() => setCursor(position)}
