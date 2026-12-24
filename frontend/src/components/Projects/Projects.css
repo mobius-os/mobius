@@ -66,6 +66,22 @@
 .projects-directory__tool:hover,
 .projects-directory__tool[aria-expanded="true"] { background: var(--surface); }
 .projects-directory__actions .projects-add-menu { margin-left: 6px; }
+/* Every Projects menu's rows are the size of the Möbius sidebar's menu rows
+   (Drawer.css .drawer__item-action-item); each menu adds only its place. */
+.project-menu__popover button,
+.projects-sort__menu button,
+.project-finder__add-menu button,
+.project-tree__menu button,
+.project-artifacts__menu .m-menu__row,
+.project-toolbar__menu .m-menu__row { min-height: 36px; padding: 0 10px; font: inherit; font-size: 13px; }
+@media (max-width: 720px) {
+  .project-menu__popover button,
+  .projects-sort__menu button,
+  .project-finder__add-menu button,
+  .project-tree__menu button,
+  .project-artifacts__menu .m-menu__row,
+  .project-toolbar__menu .m-menu__row { min-height: 44px; padding: 0 11px; font-size: 14px; }
+}
 .projects-sort { position: relative; }
 .projects-sort__menu {
   --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .28);
@@ -79,16 +95,13 @@
 .projects-sort__heading { padding: 7px 10px 5px; color: var(--muted); font-size: 12px; }
 .projects-sort__menu button {
   width: 100%;
-  min-height: 38px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font-size: 14px;
   text-align: left;
   cursor: pointer;
 }
@@ -131,11 +144,9 @@
 }
 
 .project-menu__popover button {
-  min-height: 36px;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 0 9px;
   border: 0;
   color: var(--text);
   background: transparent;
@@ -166,14 +177,15 @@
   max-width: 240px;
   overflow: hidden;
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .project-actions__heading small {
   max-width: 250px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.35;
 }
 .project-actions__color {
@@ -183,7 +195,7 @@
 }
 .project-actions__color > span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .project-actions__palette {
@@ -217,15 +229,16 @@
 .project-actions__error {
   margin: 0 9px 5px;
   color: var(--danger);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.4;
 }
 .project-actions__confirm { display: grid; gap: 2px; }
 .project-actions__confirm p {
   margin: 3px 9px;
   color: var(--danger);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.4;
 }
-.project-actions__confirm .project-actions__delete { font-weight: 650; }
 
 .projects-directory__scroll {
   flex: 1;
@@ -441,7 +454,7 @@
 /* The workspace's `button { font: inherit }` would otherwise outrank the
    Möbius tab's own size. */
 .project-workspace .project-tabs__strip .shell__tab-open { font-size: 12.5px; }
-.project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:11px;font-weight:650;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:12px;font-weight:600;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @container project-workspace (max-width: 520px) {
   .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
 }
@@ -472,11 +485,11 @@
   overflow: hidden;
   color: var(--text);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.app-source-workspace__identity small { color: var(--muted); font-size: 10px; }
+.app-source-workspace__identity small { color: var(--muted); font-size: 12px; }
 .app-source-workspace__open {
   min-height: 30px;
   display: inline-flex;
@@ -488,7 +501,7 @@
   color: var(--text);
   background: var(--surface);
   font-size: 13px;
-  font-weight: 620;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -514,7 +527,7 @@
 
 .project-actions--context-only { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; }
 .project-preview { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
-.project-preview > p { margin: 0; padding: 7px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: 11px; }
+.project-preview > p { margin: 0; padding: 7px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: 12px; }
 .project-preview iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .project-preview--asset { padding: 14px; overflow: auto; }
 .project-preview--asset img { max-width: 100%; max-height: 100%; margin: auto; object-fit: contain; }
@@ -539,8 +552,8 @@
   background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
 .project-finder__conflict > div:first-child { min-width: 0; display: grid; gap: 2px; }
-.project-finder__conflict strong { font-size: 11px; }
-.project-finder__conflict span { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.project-finder__conflict strong { font-size: 13px; font-weight: 600; }
+.project-finder__conflict span { color: var(--muted); font-size: 12px; line-height: 1.4; }
 .project-finder__conflict > div:last-child { display: flex; flex: 0 0 auto; gap: 5px; }
 .project-finder__conflict button {
   min-height: 32px;
@@ -549,8 +562,8 @@
   border-radius: 8px;
   color: var(--text);
   background: transparent;
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
 }
 .project-finder__conflict button:first-child { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
@@ -600,7 +613,7 @@
   border-bottom: 1px solid var(--border-light);
 }
 .project-finder__title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; }
-.project-finder__scan { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+.project-finder__scan { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 
 .project-finder__changes {
   border-bottom: 1px solid var(--border-light);
@@ -615,8 +628,8 @@
   padding: 0 11px;
   cursor: pointer;
   list-style: none;
-  font-size: 11px;
-  font-weight: 620;
+  font-size: 13px;
+  font-weight: 600;
 }
 .project-finder__changes > summary::-webkit-details-marker { display: none; }
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
@@ -651,7 +664,7 @@
   border-radius: 6px;
   color: var(--muted);
   background: transparent;
-  font-size: 10px;
+  font-size: 12px;
   text-align: left;
 }
 button.project-finder__change { cursor: pointer; }
@@ -660,12 +673,12 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   width: 16px;
   flex: 0 0 auto;
   color: var(--text);
-  font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-style: normal;
   text-align: center;
 }
 .project-finder__change span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-finder__change-list > small { display: block; padding: 5px; color: var(--muted); font-size: 10px; }
+.project-finder__change-list > small { display: block; padding: 5px; color: var(--muted); font-size: 12px; }
 
 .project-finder__tool {
   width: 32px;
@@ -718,13 +731,9 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font: inherit;
-  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -740,7 +749,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   outline: 0;
   color: var(--text);
   background: transparent;
-  font-size: 12px;
+  font-size: 13px;
 }
 .project-finder__search:focus-within { color: var(--text); }
 .project-finder__search input::placeholder { color: var(--muted); opacity: .8; }
@@ -779,7 +788,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-radius: 5px;
   color: var(--text);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
-  font: 650 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .project-finder__git-badge--directory { color: var(--muted); background: var(--surface); }
 /* The file tree: folders open in place, indented by depth. */
@@ -850,7 +859,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-radius: 8px;
   background: var(--surface-2);
   box-shadow: inset 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 30%, var(--border)));
-  font-size: 13px;
+  font-size: 14px;
 }
 .project-name-row::before { content: ''; width: 14px; flex: 0 0 14px; }
 .project-name-row__input {
@@ -882,7 +891,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-name-row__cancel:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
 .project-name-row :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.project-finder-side .project-name-row { font-size: 14px; }
 
 .project-tree__menu {
   --own-menu-row-radius: 6px;
@@ -896,16 +904,12 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-tree__menu button {
   width: 100%;
-  min-height: 32px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px;
   border: 0;
   color: var(--text);
   background: transparent;
-  font: inherit;
-  font-size: 12px;
   text-align: left;
   cursor: pointer;
 }
@@ -963,8 +967,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-bottom: 1px solid var(--border-light);
   color: var(--muted);
   background: var(--surface);
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: .05em;
   text-transform: uppercase;
 }
@@ -1006,13 +1010,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-markdown img { max-width: 100%; }
 .project-sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .project-sheet__toolbar { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; gap: 7px; padding: 5px 9px; border-bottom: 1px solid var(--border-light); background: var(--bg); }
-.project-sheet__toolbar button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: var(--surface); font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
-.project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 10px; }
+.project-sheet__toolbar button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: var(--surface); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 12px; }
 .project-sheet__scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px; }
 .project-sheet table { width: max(100%, 620px); border: 1px solid var(--border-light); border-collapse: separate; border-spacing: 0; border-radius: 11px; overflow: hidden; background: var(--bg); }
 .project-sheet th,
 .project-sheet td { min-width: 140px; padding: 10px 12px; border: 0; border-right: 1px solid var(--border-light); border-bottom: 1px solid var(--border-light); color: var(--text); font-size: 12px; text-align: left; }
-.project-sheet th { position: sticky; top: 0; z-index: 1; background: var(--surface); font-size: 11px; font-weight: 700; }
+.project-sheet th { position: sticky; top: 0; z-index: 1; background: var(--surface); font-size: 12px; font-weight: 600; }
 .project-sheet th:last-child,
 .project-sheet td:last-child { border-right: 0; }
 .project-sheet tbody tr:last-child td { border-bottom: 0; }
@@ -1064,7 +1068,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   border-bottom: 1px solid var(--border-light);
   color: var(--muted);
   background: var(--surface);
-  font-size: 11px;
+  font-size: 12px;
 }
 .project-finder__placeholder {
   flex: 1;
@@ -1191,7 +1195,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   max-height: 260px;
   overflow: auto;
   padding: 10px;
-  font: 11px/1.55 var(--mono);
+  font: 12px/1.55 var(--mono);
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1208,7 +1212,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__menu > .project-artifacts__action { width: 44px; }
 .project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; overflow-y: auto; }
 .project-artifacts__menu .project-artifacts__menu-list--up { top: auto; bottom: calc(100% + 2px); }
-.project-artifacts__menu .m-menu__row { width: 100%; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.project-artifacts__menu .m-menu__row { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger-text); }
 .project-artifacts__menu .m-menu__row:disabled { opacity: .45; cursor: default; }
 /* ── Status pill ────────────────────────────────────────────────────────────── */
@@ -1277,9 +1281,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
     border-radius: 16px;
     box-shadow: 0 18px 60px rgba(0, 0, 0, .36);
   }
-  .project-actions__popover button { min-height: 46px; padding: 0 12px; }
   .project-actions__heading { padding: 9px 12px 11px; }
-  .project-actions__heading strong { font-size: 15px; }
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
   .projects-collection__rename { flex-wrap: wrap; }
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
