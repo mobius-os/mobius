@@ -1,4 +1,5 @@
-/* A project's instructions, shown in the Instructions section of its settings. */
+/* What a project's agents know: the Instructions, Memory and Skills pages of
+   its settings. */
 .knowledge__body { display: grid; gap: 14px; }
 .knowledge__muted { margin: 0; color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
 
@@ -10,15 +11,29 @@
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   font: 14px/1.6 var(--font);
-  /* Grows with its text, so the window scrolls once instead of each box. */
+  /* Grows with its text, so the page scrolls once instead of each box. */
   field-sizing: content;
   max-height: none;
   resize: none;
 }
 .knowledge__editor textarea:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+
+/* On its own page the text is the page: no box around it, and it fills what is
+   left of the screen, so a tap below the last line types there. */
+.knowledge__editor--page textarea,
+.knowledge__editor--page textarea:focus {
+  min-height: max(240px, calc(100dvh - 260px));
+  padding: 0 0 24px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 15px;
+  line-height: 1.65;
+}
+@media (pointer: coarse) { .knowledge__editor textarea { font-size: 16px; } }
 
 .knowledge__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .knowledge__actions button,
@@ -61,21 +76,27 @@
   .knowledge__actions button, .knowledge__review button, .knowledge__refresh-error button, .knowledge__file-note button { min-height: 44px; }
 }
 
-/* Memory and Skills, below the instructions in the same section. */
-.knowledge__heading { margin: 10px 0 -6px; font-size: 14px; font-weight: 600; }
-.knowledge__heading--first { margin-top: 0; }
+/* Skills, one card of rows like any list in Settings; each opens under its
+   row. */
 .knowledge__section { display: grid; gap: 10px; }
-.knowledge__skills { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-.knowledge__skill { width: 100%; display: grid; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border-light, var(--border)); border-radius: 10px; background: transparent; color: var(--text); font: inherit; cursor: pointer; min-height: 44px; }
-.knowledge__skill:hover, .knowledge__skill[aria-expanded="true"] { background: var(--sel-fill, var(--surface-2)); }
-.knowledge__skill strong { font-size: 13.5px; }
-.knowledge__skill small { color: var(--muted); font-size: 12.5px; }
+.knowledge__skills { list-style: none; margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; }
+.knowledge__skills:empty { display: none; }
+.knowledge__skills > li + li { border-top: 1px solid var(--border); }
+.knowledge__skills .knowledge__editor { padding: 0 16px 16px; }
+.knowledge__skill { width: 100%; min-height: 66px; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: center; column-gap: 12px; row-gap: 2px; text-align: left; padding: 12px 16px; border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; }
+.knowledge__skill > :not(.knowledge__chevron) { grid-column: 1; }
+.knowledge__chevron { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--muted); transition: transform .18s ease; }
+.knowledge__skill[aria-expanded="true"] .knowledge__chevron { transform: rotate(180deg); }
+@media (hover: hover) and (pointer: fine) { .knowledge__skill:hover { background: color-mix(in srgb, var(--text) 4%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .knowledge__chevron { transition: none; } }
+.knowledge__skill strong { font-size: 14px; font-weight: 500; }
+.knowledge__skill small { color: var(--muted); font-size: 13px; }
 /* A closed skill that still holds unsaved text. */
 .knowledge__skill .knowledge__unsaved { color: var(--warning); }
 .knowledge__editor textarea[readonly] { background: transparent; }
-.knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: 1px; }
+.knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: -2px; }
 /* As tall as the Add skill button beside it (44px on touch, below). */
-.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--surface); color: var(--text); }
+.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--bg); color: var(--text); }
 .knowledge__name:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 @media (pointer: coarse) { .knowledge__name { height: 44px; font-size: 16px; } }
 
@@ -83,7 +104,7 @@
 .knowledge__refresh-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .knowledge__refresh-error .projects-error { margin: 0; flex: 1 1 220px; }
 
-/* Edits kept for a file other than the one Knowledge now shows. */
+/* What needs reading before the text: edits kept for another file, a refused save. */
 .knowledge__file-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; line-height: 1.45; }
 .knowledge__file-note code { font-size: 12.5px; }
 .knowledge__skill--orphan small:first-of-type { font-style: italic; }

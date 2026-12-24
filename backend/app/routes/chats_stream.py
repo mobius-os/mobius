@@ -569,13 +569,15 @@ def _sse(data: dict) -> str:
 
 def _content_with_uploads(
   chat: models.Chat, content: str, attachments: list[dict] | None = None,
+  *, exclude: set[str] = frozenset(),
 ) -> str:
   """Returns message content with the session upload notice appended.
 
   It lists the files already sent in this chat plus this message's own
   `attachments`, which it marks, so the agent can tell what a message or
   answer refers to. Unsent drafts (another card's or the composer's) stay out
-  until a message carrying them is admitted.
+  until a message carrying them is admitted, and so do names in `exclude`:
+  files this edit takes off the message, which are drafts again once it saves.
   """
   # Force-steer resends the exact canonical pending-message content. Pending
   # rows already include this hidden upload manifest; appending it again makes
@@ -588,7 +590,7 @@ def _content_with_uploads(
     own = attachment_names(attachments)
     safe_entries = []
     for f in chat.uploads:
-      if is_draft(f) and f.get("name") not in own:
+      if f.get("name") not in own and (is_draft(f) or f.get("name") in exclude):
         continue
       safe = upload_file(chat.id, f.get('name'))
       if safe is not None:
@@ -2178,6 +2180,9 @@ async def press_restart_request(
   if not is_owner_input_principal(principal):
     raise HTTPException(403, detail="Only the owner can restart Möbius.")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  from app.restart_util import wait_for_restart_source
+  # Before the chat's locks and the writer, whose own check never waits.
+  await asyncio.to_thread(wait_for_restart_source)
   async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
     try:
       result = await await_ack(get_writer().submit(PressRestartRequest(
@@ -2202,8 +2207,11 @@ async def press_restart_request(
   background = None
   if result["dispatch"]:
     async def execute_restart() -> None:
+      from app.chat_waits import settle_refused_restart
       from app.restart_util import restart_this_worker
-      await restart_this_worker()
+      refusal = await restart_this_worker()
+      if refusal is not None:
+        await settle_refused_restart(request_id, refusal)
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
     "status": result["status"], **_owner_projection_now(db, chat),
@@ -2298,10 +2306,12 @@ async def update_pending_message(
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
-  """Edit text and add uploaded files to a still-queued row, in place.
+  """Edit a still-queued row's text and attached files, in place.
 
   Text and canonical attachment references commit together under the same
-  lock as upload/discard and message admission. Existing files are kept.
+  lock as upload/discard and message admission. Existing files are kept unless
+  `remove_attachments` names them; a name no longer attached is ignored, so a
+  retried edit is safe.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -2321,7 +2331,9 @@ async def update_pending_message(
         "pending_revision": chat.pending_revision,
       }
     content = body.content.strip()
-    attachments = list(row.get("attachments") or [])
+    saved = list(row.get("attachments") or [])
+    removing = set(body.remove_attachments)
+    attachments = [item for item in saved if item.get("name") not in removing]
     existing = attachment_names(attachments)
     uploads = {item.get("name"): item for item in (chat.uploads or [])}
     for name in dict.fromkeys(body.add_attachments):
@@ -2332,11 +2344,14 @@ async def update_pending_message(
         attachments.append({key: upload[key] for key in ("name", "size", "mime_type")})
     if not content and not attachments:
       raise HTTPException(status_code=422, detail="Queued message cannot be empty.")
-    content = _content_with_uploads(chat, content, attachments)
+    content = _content_with_uploads(
+      chat, content, attachments,
+      exclude=attachment_names(saved) - attachment_names(attachments),
+    )
     result = await await_ack(get_writer().submit(
       UpdatePending(
         chat_id=chat_id, run_token="", cid=cid, content=content,
-        attachments=attachments if body.add_attachments else None,
+        attachments=attachments if body.add_attachments or removing else None,
         # A guest's rewrite cannot run as the owner's input either.
         owner_input=(
           is_owner_input_principal(principal) and principal.browser is None

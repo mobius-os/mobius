@@ -52,6 +52,17 @@ async function verifyColdImageLayout(page, viewport) {
           output: '',
           status: 'done',
           tool_use_id: 'cold-viewed-image',
+        }, {
+          type: 'text',
+          content: 'Now a capture of the page.',
+        }, {
+          type: 'tool',
+          tool: 'mcp__mobius_control__screenshot',
+          input: 'route=/shell/',
+          output: 'Saved.',
+          saved_image: 'cold.png',
+          status: 'done',
+          tool_use_id: 'cold-screenshot',
         }],
       },
     ]
@@ -93,9 +104,37 @@ async function verifyColdImageLayout(page, viewport) {
     waitUntil: 'domcontentloaded',
   })
   const painted = page.locator('[data-chat-surface="painted"]')
-  const toggle = painted.getByRole('button', { name: /Viewed .*cold\.png/ })
-  await expect(toggle).toBeVisible({ timeout: 10_000 })
-  const detail = painted.locator('.chat__tool--image .chat__tool-detail')
+  // The picture sits in a strip under its activity line and loads without a
+  // tap (#2569); opening the line adds only its path.
+  const line = painted.getByRole('button', { name: 'Viewed an image', exact: true })
+  await expect(line).toBeVisible({ timeout: 10_000 })
+  const strip = painted.locator('.chat__viewed-strip')
+  await strip.evaluate(element => {
+    window.__stripHeights = []
+    window.__stripObserver = new ResizeObserver(entries => {
+      window.__stripHeights.push(Math.round(entries[0].contentRect.height))
+    })
+    window.__stripObserver.observe(element)
+  })
+  await imageRequested
+  await expect(strip.getByRole('img', { name: 'cold.png, loading' })).toBeVisible()
+  // One sample while the picture is still held back, so the check below spans
+  // its arrival.
+  await expect.poll(() => page.evaluate(() => window.__stripHeights.length)).toBeGreaterThan(0)
+  const stripBefore = await strip.boundingBox()
+
+  await line.click()
+  await expect(painted.getByText(`/data/chats/${CHAT_ID}/media/cold.png`, { exact: true })).toBeVisible()
+
+  // A screenshot step has no tile, so it opens onto its picture. A finished
+  // reply keeps it behind its one line.
+  const fold = painted.locator('.chat__reply-fold .chat__activity-header')
+  await fold.click()
+  await expect(fold).toHaveAttribute('aria-expanded', 'true')
+  const step = painted.locator('.chat__reply-fold-body .chat__tool--image')
+  const toggle = step.locator('.chat__tool-header')
+  await expect(toggle).toBeVisible()
+  const detail = step.locator('.chat__tool-detail')
   await detail.evaluate(element => {
     window.__viewedImageHeights = []
     window.__viewedImageObserver = new ResizeObserver(entries => {
@@ -107,7 +146,6 @@ async function verifyColdImageLayout(page, viewport) {
   const before = await toggle.boundingBox()
   expect(before).not.toBeNull()
   await toggle.click()
-  await imageRequested
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
   await expect(toggle).toHaveAttribute('aria-busy', 'true')
@@ -117,7 +155,8 @@ async function verifyColdImageLayout(page, viewport) {
 
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(toggle).not.toHaveAttribute('aria-busy', /.+/)
-  const preview = painted.getByRole('button', { name: 'Open cold.png preview' })
+  await expect(strip.getByRole('button', { name: 'Open cold.png preview' })).toBeVisible()
+  const preview = detail.getByRole('button', { name: 'Open cold.png preview' })
   await expect(preview).toBeVisible()
   await expect(preview).toBeEnabled()
   await expect(preview.locator('img')).toHaveAttribute('width', '800')
@@ -129,10 +168,16 @@ async function verifyColdImageLayout(page, viewport) {
   expect(after).not.toBeNull()
   expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(0.5)
 
-  const heights = await page.evaluate(() => {
+  const { heights, stripHeights } = await page.evaluate(() => {
     window.__viewedImageObserver.disconnect()
-    return window.__viewedImageHeights
+    window.__stripObserver.disconnect()
+    return { heights: window.__viewedImageHeights, stripHeights: window.__stripHeights }
   })
+  // The strip holds its height from first paint, so the arriving picture
+  // moves nothing.
+  expect(stripBefore.height).toBeGreaterThan(0)
+  expect((await strip.boundingBox()).height).toBe(stripBefore.height)
+  expect(new Set(stripHeights).size).toBe(1)
   const firstExpanded = heights.findIndex(height => height > 0)
   expect(firstExpanded).toBeGreaterThanOrEqual(0)
   const expansion = heights.slice(firstExpanded)

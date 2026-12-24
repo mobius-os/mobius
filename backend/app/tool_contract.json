@@ -1,6 +1,6 @@
 {
- "revision": 2,
- "digest": "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
+ "revision": 4,
+ "digest": "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
  "tools": [
   {
    "name": "spawn_agent",
@@ -19,11 +19,6 @@
      },
      "provider": {
       "type": "string",
-      "enum": [
-       "claude",
-       "codex",
-       "mobius"
-      ],
       "description": "Omit to use this chat's provider."
      },
      "model": {
@@ -214,6 +209,31 @@
      "multiple": {
       "type": "boolean",
       "description": "Several options may be picked together, plus typed text. Otherwise, and on an approval, the owner sends one option or typed text, never both."
+     },
+     "links": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "Pages the owner should be able to open before deciding (question and approval requests): the document, issue, deploy or app page it is about. A pull request named in full in the prompt (owner/repo#123) or the work_key (github:owner/repo:pr:123:…) is linked for you.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 80
+        },
+        "url": {
+         "type": "string",
+         "maxLength": 500,
+         "description": "A full https:// address or a /shell/ page."
+        }
+       },
+       "required": [
+        "label",
+        "url"
+       ],
+       "additionalProperties": false
+      }
      },
      "blocks": {
       "type": "object",

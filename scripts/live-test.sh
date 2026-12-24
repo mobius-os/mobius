@@ -500,6 +500,8 @@ flow_5_cancel_queue() {
 
   # Click the first X (Cancel queued message).
   ab find role button click --name "Cancel queued message" >/dev/null
+  # The X turns into a check; the second click cancels.
+  ab find role button click --name "Confirm cancel queued message" >/dev/null
   ab wait 200 >/dev/null
   shot "queue-after-cancel"
 

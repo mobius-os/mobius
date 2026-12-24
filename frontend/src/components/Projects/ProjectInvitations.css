@@ -30,16 +30,6 @@
   border-radius: 12px;
   background: color-mix(in srgb, var(--accent) 5%, var(--surface));
 }
-.project-invitations__icon {
-  width: 36px;
-  height: 36px;
-  flex: none;
-  display: grid;
-  place-items: center;
-  border-radius: 10px;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
-}
 .project-invitations__invite .projects-collection__copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .project-invitations__actions { flex: none; display: flex; gap: 6px; }
 .project-invitations__actions button {

@@ -528,7 +528,7 @@ test('continuations render as product markers, not user bubbles', () => {
   assert.match(msgContent, /<ContinuationCard msg=\{msg\}/,
     'manual, restart, and limit continuations share the marker renderer')
   assert.match(continuationCard, /Resumed manually/)
-  assert.match(continuationCard, /Server restarted — continuing automatically/)
+  assert.match(continuationCard, /restart: 'Server restarted'/)
   assert.match(continuationCard, /Retry check due — trying the provider again/)
   assert.match(msgContent, /onClick: \(\) => onResume\(\{ allowLowStorage: continueAnywayAvailable \}\)/,
     'Resume delegates the lifecycle action instead of manufacturing owner text')

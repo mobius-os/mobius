@@ -4,6 +4,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
 import WaitingCard from './WaitingCard.jsx'
 import { HelperRowLine } from './HelperResultCard.jsx'
+import { useHelperPanel } from './helperPanelContext.js'
 import { useCountdownNow } from './countdownClock.js'
 import { useDisclosureState } from './disclosureState.js'
 import {
@@ -109,7 +110,7 @@ function HelperListRows({ helpers, chatId, label }) {
   return (
     <section className="chat__wait-card chat__helper-list" aria-label={label}>
       {helpers.map(helper => (
-        <HelperRowLine key={helper.delegation_id} event={helper} chatId={chatId} />
+        <HelperRowLine key={helper.delegation_id} event={helper} chatId={chatId} foot />
       ))}
     </section>
   )
@@ -222,6 +223,7 @@ export default function WaitingChip({
   // (HelperPanelHost), so it also outlives its row leaving the stack.
   const [expanded, setExpanded] = useState({ key: null, command: false })
   const [stops, stopWait] = useWaitStops(onCancel)
+  const panel = useHelperPanel()
   const [listOpen, setListOpen] = useDisclosureState(chatId, HANDOFF_LIST_DISCLOSURE)
   const hasHelpers = helpers.length > 0 || unlistedHelpers > 0
   const summarized = shouldSummarizeHandoffs({ helpers, waits, unlistedHelpers })
@@ -263,7 +265,11 @@ export default function WaitingChip({
         <HandoffSummary
           label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
           open={listOpen}
-          onToggle={() => setListOpen(value => !value)}
+          onToggle={() => {
+            // A conversation raised from this list goes down with it.
+            if (listOpen) panel?.collapse()
+            setListOpen(value => !value)
+          }}
         />
         {listOpen && groups.map(group => (
           <div key={group.key} className="chat__handoff-group" role="group" aria-label={`${group.label}: ${group.count}`}>

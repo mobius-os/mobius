@@ -1577,6 +1577,60 @@ def test_claude_runner_splits_steer_at_boundary_not_http_arrival(
   assert _read_chat(chat_id).pending_messages in (None, [])
 
 
+def test_messages_sent_separately_but_picked_up_together_share_one_batch(
+  client, auth,
+):
+  """Two sends Claude replays at one step reload as one combined message.
+
+  The waiting rows already show as one bubble; without a shared batch they
+  split into two when the cut lands.
+  """
+  from app.broadcast import create_broadcast
+  from app.chat import _ChatEventSink, register_active_sink
+
+  chat_id = "claudetogether"
+  db = SessionLocal()
+  try:
+    db.add(create_chat(
+      id=chat_id, title="Claude chat", provider="claude",
+      messages=[{"role": "user", "content": "Q1", "ts": 1}],
+      agent_settings_json={
+        "model": "claude-opus-4-8", "steer_enabled": True,
+      },
+    ))
+    db.commit()
+  finally:
+    db.close()
+  handle = _make_active_claude_client(chat_id)
+  registry.register(handle)
+  bc = create_broadcast(chat_id)
+  sink = _ChatEventSink(bc, chat_id, run_token="run-together")
+  register_active_sink(chat_id, sink)
+  for content in ("Q2", "Q3"):
+    res = client.post(
+      f"/api/chats/{chat_id}/messages",
+      json={"content": content, "direct_steer": True}, headers=auth,
+    )
+    assert res.json()["status"] == "steered", res.text
+
+  async def _drive_runner():
+    sink.publish({"type": "text", "content": "A1"})
+    await _consume_claude_steers(handle, sink)
+    sink.publish({"type": "text", "content": "A2"})
+    await sink.finalize()
+
+  asyncio.run(_drive_runner())
+
+  messages = _read_messages(chat_id)
+  assert [m.get("content") for m in messages] == ["Q1", "A1", "Q2", "Q3", "A2"]
+  q2, q3 = messages[2:4]
+  assert [q2["provider_batch"], q3["provider_batch"]] == [
+    {"id": q2["cid"], "index": 0, "count": 2},
+    {"id": q2["cid"], "index": 1, "count": 2},
+  ]
+  assert _read_chat(chat_id).pending_messages in (None, [])
+
+
 def test_claude_steer_cut_event_is_published_at_the_seal_not_at_http_arrival(
   client, auth,
 ):

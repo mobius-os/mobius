@@ -8,6 +8,7 @@ const chatInputBar = readFileSync(new URL('../ChatInputBar.jsx', import.meta.url
 const composerPopover = readFileSync(new URL('../ComposerPopover.jsx', import.meta.url), 'utf8')
 const composerMicIcon = readFileSync(new URL('../ComposerMicIcon.jsx', import.meta.url), 'utf8')
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+const chatLandingGreeting = readFileSync(new URL('../ChatLandingGreeting.jsx', import.meta.url), 'utf8')
 const queuedMessages = readFileSync(new URL('../QueuedMessages.jsx', import.meta.url), 'utf8')
 
 function stripComments(css) {
@@ -15,8 +16,9 @@ function stripComments(css) {
 }
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
-  assert.match(chatView, /src="\/moebius\.png"/)
-  assert.match(chatView, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
+  assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
+  assert.match(chatLandingGreeting, /src="\/moebius\.png"/)
+  assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
 })
 
@@ -267,7 +269,6 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   const rowRule = css.match(/\.queued__row\s*\{[^}]*\}/)?.[0] || ''
   const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
   const actionRule = css.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || ''
-  const gapRule = css.match(/\.queued__action \+ \.queued__action\s*\{[^}]*\}/)?.[0] || ''
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
 
   assert.match(trayRule, /width:\s*100%/,
@@ -278,16 +279,17 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(toggleRule, /margin-right:\s*4px/,
     'text keeps its breathing room independently of the adjacent action row')
 
-  // Compact wells: the button IS the 30px visible well now — no oversized
-  // transparent target eating the queued message's width.
-  assert.match(actionRule, /width:\s*30px/)
-  assert.match(actionRule, /height:\s*30px/)
-  assert.doesNotMatch(actionRule, /width:\s*44px/,
-    'the actions should no longer reserve an oversized transparent target')
-
-  // One uniform, tight gap between every action.
-  assert.match(gapRule, /margin-left:\s*3px/,
-    'adjacent actions share a single consistent gap')
+  // Bare glyphs in one 32px hit area each, side by side: nothing else spaces
+  // the actions or makes the row taller.
+  assert.match(actionRule, /width:\s*var\(--foot-row-control\)/)
+  assert.match(actionRule, /height:\s*var\(--foot-row-control\)/)
+  assert.match(actionRule, /border:\s*0/)
+  // With only a mouse the row is slimmer, and the message's own padding must
+  // not hold it at the taller height. Touch keeps 32px.
+  assert.match(trayRule, /--foot-row-control:\s*32px/)
+  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;[^}]*\}\s*\.queued__toggle \{ padding-block: 4px; \}/)
+  assert.doesNotMatch(css, /\.queued__action \+ \.queued__action/,
+    'the shared hit area is the only spacing between actions')
 
   // The per-button nudge hack and the separate visible well are retired.
   assert.doesNotMatch(css, /--queued-action-visual-shift/,
@@ -295,8 +297,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.doesNotMatch(css, /\.queued__action::before/,
     'the action button is its own visible well now')
 
-  assert.match(focusRule, /box-shadow:\s*0 0 0 2px var\(--accent\)/,
-    'keyboard focus rings the visible well')
+  assert.match(focusRule, /outline:\s*2px solid var\(--accent\)/,
+    'keyboard focus rings the hit area')
+  assert.match(focusRule, /outline-offset:\s*-2px/, 'inside the clipped card')
   assert.match(css, /\.queued__steer:not\(:disabled\):hover/,
     'fast-forward reveals accent emphasis only on interaction')
   assert.match(css, /\.queued__cancel:not\(:disabled\):hover/,
@@ -313,7 +316,7 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   )
   assert.match(queuedMessages, /<DoubleChevronRight width=\{16\} height=\{16\}/)
   assert.match(queuedMessages, /<Pencil width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /<X width=\{16\} height=\{16\}/)
+  assert.match(queuedMessages, /iconSize=\{16\}/)
 })
 
 // Splits CSS into the text inside `@media (hover: hover) and (pointer: fine)`

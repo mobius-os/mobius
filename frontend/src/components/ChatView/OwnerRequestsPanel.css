@@ -213,6 +213,155 @@
   color: var(--owner-readable-grey);
 }
 
+/* What a GitHub approval changes, in the diff viewers' own colours. */
+.owner-requests__changes { font-variant-numeric: tabular-nums; }
+.owner-requests__added { color: var(--green-text, var(--green)); }
+.owner-requests__removed { color: var(--danger-text, var(--danger)); }
+
+/* The pages a request is about: underlined links in the text colour, with a
+   touch-sized band. */
+.owner-requests__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  min-width: 0;
+}
+.owner-requests__links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 36px;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.4;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.owner-requests__links svg {
+  flex: none;
+}
+
+/* Several approvals: one checklist, a square tick leading each, with Select
+   all above and one Approve below. A row is the option row; what it is about
+   sits under its label. */
+.owner-requests__check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+}
+.qcard.owner-requests .qcard__q + .owner-requests__check-head {
+  margin-top: 22px;
+}
+.qcard.owner-requests :is(.owner-requests__check-all, .owner-requests__check-details) {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.qcard.owner-requests .owner-requests__check-all {
+  margin-right: -8px;
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.qcard.owner-requests :is(.owner-requests__check-all, .owner-requests__check-details):hover:not(:disabled) {
+  color: var(--text);
+}
+.qcard.owner-requests :is(.owner-requests__check-all, .owner-requests__check-details):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.qcard.owner-requests .owner-requests__check-all:disabled {
+  cursor: default;
+  opacity: .6;
+}
+.owner-requests__check-details[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.qcard.owner-requests .owner-requests__entry--check,
+.qcard.owner-requests .qcard__q + .owner-requests__entry--check {
+  margin-top: 0;
+  border-top: 1px solid var(--border-light, var(--border));
+}
+.qcard.owner-requests .owner-requests__entry--check + .qcard__q:not(.owner-requests__entry--check) {
+  margin-top: 22px;
+}
+/* The tick row alone; the options in its details keep the list's own spacing.
+   The title stands beside its tick, on one line with a note after it. */
+.owner-requests__entry--check > :first-child > .owner-requests__opt {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
+  min-height: 0;
+  padding: 11px 0 2px;
+  overflow-wrap: anywhere;
+}
+.owner-requests__entry--check > :first-child > .owner-requests__opt > .qcard__opt-desc {
+  grid-column: 1 / -1;
+}
+.owner-requests__entry--check > :first-child .qcard__opt-label :is(.md-blocks, .md-paragraph:only-child) {
+  display: inline;
+}
+/* A link in a title is part of the title, told apart by its underline. */
+.qcard.owner-requests:not(.qcard--request-look) :is(.qcard__text, .qcard__opt-label) a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.owner-requests__check-body {
+  padding: 0 0 4px 32px; /* tick + gap */
+}
+.owner-requests__check-preview {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.owner-requests__check-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 20px;
+}
+.qcard.owner-requests .owner-requests__check-foot > .owner-requests__changes {
+  margin: 0;
+}
+/* Its label starts at the row's text wherever it begins a line. */
+.qcard.owner-requests .owner-requests__check-foot > .owner-requests__check-details {
+  margin-left: -8px;
+}
+@media (any-pointer: coarse) {
+  .owner-requests__check-all, .owner-requests__check-details { position: relative; }
+  .owner-requests__check-all::after, .owner-requests__check-details::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+}
+
 /* The number: a small chip in its question's shape, as radio buttons and
    checkboxes are told apart: round for one choice, square with slightly
    rounded corners for several. Chosen, it fills with the strong neutral; a
@@ -432,7 +581,8 @@
   .qcard.owner-requests .qcard__submit::after {
     content: "";
     position: absolute;
-    inset: -4px 0;
+    /* Outlined: the band starts inside the 1px border. */
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
   }
 }
 .qcard.owner-requests .qcard__submit:hover:not(:disabled) {
@@ -674,3 +824,15 @@
 }
 .owner-requests__trace-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .owner-requests__trace-kind { font-weight: 600; }
+/* The action is the record, so its line wraps rather than losing its end. */
+.owner-requests-row--approved .chat__tool-name { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.owner-requests__approved-words {
+  margin: 0;
+  padding: 2px 8px 6px 28px;
+  color: var(--muted);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

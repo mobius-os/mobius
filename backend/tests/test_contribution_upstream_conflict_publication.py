@@ -20,6 +20,7 @@ from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
 from app.github_contributions import _submit_prepared_pr
 from app.routes import github as github_routes
+from tests.publication_confirmation import post_confirmed
 from tests.test_github_routes import (  # noqa: F401  (autouse fixtures re-registered here)
   _UPSTREAM_SHA, _allow_synthetic_source_provenance, _app_token, _commit_metadata, _cp,
   _conflicting_upstream_commit, _github_state, _prepared_real_review,
@@ -466,7 +467,7 @@ def test_send_opens_the_exact_reviewed_pr_over_an_upstream_overlap(client, owner
   (repo / ".git").mkdir(parents=True)
   _write_contribution(app_id, "rec-overlap", standalone_record("rec-overlap", repo), DIFF)
   git_calls, gh_calls = send_fakes(monkeypatch)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-overlap/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-overlap/submit",
                          headers={"Authorization": f"Bearer {app_token}"},
                          json={"publication_stage": "ready"})
   assert response.status_code == 200, response.text
@@ -500,7 +501,7 @@ def test_send_without_a_body_still_publishes_a_draft_without_autopilot(client, o
   (repo / ".git").mkdir(parents=True)
   _write_contribution(app_id, "rec-overlap-draft", standalone_record("rec-overlap-draft", repo), DIFF)
   _git_calls, gh_calls = send_fakes(monkeypatch)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-overlap-draft/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-overlap-draft/submit",
                          headers={"Authorization": f"Bearer {app_token}"})
   assert response.status_code == 200, response.text
   create = next(call for call in gh_calls if call[:2] == ("pr", "create"))
@@ -516,7 +517,7 @@ def test_send_refuses_when_the_reviewed_base_left_upstream(client, owner_token, 
   (repo / ".git").mkdir(parents=True)
   _write_contribution(app_id, "rec-rewritten", standalone_record("rec-rewritten", repo), DIFF)
   git_calls, gh_calls = send_fakes(monkeypatch, base_on_upstream=False)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-rewritten/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-rewritten/submit",
                          headers={"Authorization": f"Bearer {app_token}"})
   assert response.status_code == 409
   detail = response.json()["detail"]
@@ -539,7 +540,7 @@ def test_send_refuses_a_clean_merge_whose_reviewed_base_is_no_longer_the_merge_b
   (repo / ".git").mkdir(parents=True)
   _write_contribution(app_id, "rec-partly-landed", standalone_record("rec-partly-landed", repo), DIFF)
   git_calls, gh_calls = send_fakes(monkeypatch, base_on_upstream=False, merge_conflict=False)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-partly-landed/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-partly-landed/submit",
                          headers={"Authorization": f"Bearer {app_token}"})
   assert response.status_code == 409
   detail = response.json()["detail"]
@@ -560,7 +561,7 @@ def test_a_send_that_fails_after_a_conflicting_merge_records_no_conflict(client,
   (repo / ".git").mkdir(parents=True)
   _write_contribution(app_id, "rec-fork-fails", standalone_record("rec-fork-fails", repo), DIFF)
   git_calls, gh_calls = send_fakes(monkeypatch, fork_fails=True)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-fork-fails/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-fork-fails/submit",
                          headers={"Authorization": f"Bearer {app_token}"})
   assert response.status_code >= 400, response.text
   assert ("merge-base", "--all", _UPSTREAM_SHA, "fix/demo-polish") in git_calls
@@ -583,7 +584,7 @@ def test_a_clean_send_clears_an_earlier_conflict(client, owner_token, monkeypatc
     "head_sha": HEAD, "next_pr_action": "merge_upstream_into_pr"}
   _write_contribution(app_id, "rec-clean-again", record, DIFF)
   send_fakes(monkeypatch, merge_conflict=False)
-  response = client.post(f"/api/github/contributions/{app_id}/rec-clean-again/submit",
+  response = post_confirmed(client, f"/api/github/contributions/{app_id}/rec-clean-again/submit",
                          headers={"Authorization": f"Bearer {app_token}"})
   assert response.status_code == 200, response.text
   assert response.json()["record"]["status"] in {"open", "draft"}

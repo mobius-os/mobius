@@ -17,7 +17,7 @@
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, money } from '../../lib/creditsMoney.js'
-import { earningsMoney, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
+import { amountMoney, earningsMoney, keepQuestion, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
 
 const MICRO_PER_MINOR = 10_000
 const SHOWN_WITHDRAWALS = 3
@@ -163,6 +163,8 @@ export default function EarningsPanel({
   // earnings, is not what the bank gets, so there is nothing to agree to.
   const received = receivedMoney(quote?.receive?.amount_minor, quote?.receive?.currency)
   const checking = Boolean(earnings.withdrawal_unresolved)
+  // What a refund or lost dispute left owing; it comes out of earnings first.
+  const owed = earnings.owed_micro > 0 ? creditsMoney(earnings.owed, currency) : ''
   const holdDays = Number(earnings.hold_days) || 0
   const badge = earnings.stripe_unavailable
     ? <span className="settings-badge settings-badge--warning">Unavailable</span>
@@ -178,7 +180,9 @@ export default function EarningsPanel({
   } else if (!busy && !payoutsUnavailable && earnings.withdraw_available && !allowed.withdraw) {
     status = 'Your credits service could not provide the details needed for a withdrawal.'
   } else if (!earnings.convert_available) {
-    status = 'Nothing has cleared the hold yet, so there is nothing to withdraw or keep.'
+    status = owed
+      ? `Nothing has cleared the hold yet. When it does, the ${owed} you owe comes out first.`
+      : 'Nothing has cleared the hold yet, so there is nothing to withdraw or keep.'
   } else if (!payoutsUnavailable && !earnings.withdraw_available && earnings.withdraw_unavailable_reason) {
     status = `Withdrawing: ${sentence(earnings.withdraw_unavailable_reason)}`
   }
@@ -201,6 +205,17 @@ export default function EarningsPanel({
           <span className="settings-item__body"><span className="settings-item__title">Earned</span></span>
           <span className="settings-item__value">{earningsMoney(earnings.earned, currency)}</span>
         </div>
+        {owed && (
+          <div className="settings-item">
+            <span className="settings-item__body">
+              <span className="settings-item__title">You owe</span>
+              <span className="settings-item__sub settings-item__sub--wrap">
+                A card payment was refunded or disputed. This comes out of your earnings as they clear, never out of your bank.
+              </span>
+            </span>
+            <span className="settings-item__value">{`−${owed}`}</span>
+          </div>
+        )}
         <div className="settings-item">
           <span className="settings-item__body"><span className="settings-item__title">{payoutsUnavailable ? 'Cleared earnings' : 'Ready to withdraw'}</span></span>
           <span className="settings-item__value">{payoutsUnavailable ? keepable : amount}</span>
@@ -262,8 +277,8 @@ export default function EarningsPanel({
         )}
         {quote && (
           <>
-            <QuoteRow title="From your earnings" value={money(quote.send_minor + quote.fee_minor, currency)} />
-            <QuoteRow title="Stripe’s fee" value={`−${money(quote.fee_minor, currency)}`} />
+            <QuoteRow title="From your earnings" value={amountMoney(quote.send_minor + quote.fee_minor, currency)} />
+            <QuoteRow title="Stripe’s fee" value={`−${amountMoney(quote.fee_minor, currency)}`} />
             <QuoteRow title="Your bank receives" value={received || 'Unknown'} />
           </>
         )}
@@ -274,7 +289,7 @@ export default function EarningsPanel({
                 ? 'This money is set aside, but Stripe hasn’t said what your bank would receive, so it can’t be confirmed. Nothing was sent. Cancel to put it back in your earnings.'
                 : quote
                 ? `Nothing is sent until you confirm. This money is set aside for 30 minutes, then goes back to your earnings. If the exchange rate changes first, you’ll see the new amounts to check.${
-                  quote.fee_minor > 0 ? ` If your bank sends the money back later, Stripe keeps its ${money(quote.fee_minor, currency)} fee and the rest returns to your earnings.` : ''}`
+                  quote.fee_minor > 0 ? ` If your bank sends the money back later, Stripe keeps its ${amountMoney(quote.fee_minor, currency)} fee and the rest returns to your earnings.` : ''}`
                 : 'This money is set aside, but Stripe’s fee could not be loaded. Nothing was sent. Try again, or cancel to put it back in your earnings.'}
             </p>
             <div className="settings-actions">
@@ -305,7 +320,7 @@ export default function EarningsPanel({
                 value={typed} aria-invalid={Boolean(entered.problem)} aria-describedby="credits-withdraw-hint"
                 onChange={event => setTyped(event.target.value)} />
               <p className={`settings-field__hint${entered.problem ? ' settings-field__hint--error' : ''}`} id="credits-withdraw-hint">
-                {entered.problem || 'Stripe’s fee comes out of this. You’ll see the fee and what reaches your bank before anything is sent. Any credits you owe are repaid from your earnings first.'}
+                {entered.problem || 'Stripe’s fee comes out of this. You’ll see the fee and what reaches your bank before anything is sent.'}
               </p>
             </div>
             <div className="settings-actions">
@@ -318,7 +333,7 @@ export default function EarningsPanel({
         ) : active === 'convert' ? (
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm">
             <p className="settings-item-panel__text">
-              {`Turn ${confirmedMoney(asking.amount_micro, currency)} of earnings into credits? Any credits you owe are paid from it first, and the rest is added to what you can spend. This cannot be turned back into money.`}
+              {keepQuestion(confirmedMoney(asking.amount_micro, currency), owed)}
             </p>
             <div className="settings-actions">
               <button type="button" className="settings__btn settings__btn--sm" onClick={keep}>Keep as credits</button>
@@ -353,7 +368,7 @@ export default function EarningsPanel({
             </div>
           </div>
         )}
-        {withdrawals.filter(row => row.status !== 'quoted').slice(0, SHOWN_WITHDRAWALS).map(row => (
+        {withdrawals.filter(row => row.status !== 'quoted').slice(0, SHOWN_WITHDRAWALS).map((row, index) => (
           <div className="settings-item" key={row.id}>
             <span className="settings-item__body">
               <span className="settings-item__title">{`Withdrawal · ${withdrawalLabel(row.status)}`}</span>
@@ -362,11 +377,16 @@ export default function EarningsPanel({
                   ['pending', 'sent'].includes(row.status)
                     && receivedMoney(row.receive_amount_minor, row.receive_currency),
                   // Stripe keeps its fee of money that left and came back.
-                  row.status === 'returned' && row.fee_minor > 0
-                    && `${money(row.amount_minor - row.fee_minor, currency)} back in your earnings`].filter(Boolean).join(' · ')}
+                  row.status === 'returned' && Number.isSafeInteger(row.amount_minor)
+                    && `${amountMoney(row.amount_minor - (row.fee_minor || 0), currency)} back in your earnings`].filter(Boolean).join(' · ')}
               </span>
+              {row.bank_details_reason && (
+                <span className="settings-item__sub settings-item__sub--wrap">
+                  {row.bank_details_reason}{index === 0 && ' Change your bank details before you withdraw again.'}
+                </span>
+              )}
             </span>
-            <span className="settings-item__value">{money(row.amount_minor, currency)}</span>
+            <span className="settings-item__value">{amountMoney(row.amount_minor, currency)}</span>
           </div>
         ))}
       </div>

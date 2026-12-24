@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 
 import { formatUpstreamCommitDate } from '../platformProvenance.js'
 
-test('renders a commit timestamp/date as its day (August is ICU-stable)', () => {
-  assert.equal(
-    formatUpstreamCommitDate('2026-08-26T04:42:48+00:00', 'en-GB', 'UTC'),
-    '26 Aug 2026',
-  )
-  assert.equal(formatUpstreamCommitDate('2026-08-14', 'en-GB', 'UTC'), '14 Aug 2026')
+test('renders a commit timestamp/date as its day, naming the year only when it is not this one', () => {
+  const day = (value, now) => formatUpstreamCommitDate(value, 'en-GB', 'UTC', new Date(now))
+  assert.equal(day('2026-08-26T04:42:48+00:00', '2026-12-31T23:00:00Z'), '26 Aug')
+  assert.equal(day('2026-08-14', '2026-12-31T23:00:00Z'), '14 Aug')
+  assert.equal(day('2026-08-26T04:42:48+00:00', '2027-01-01T01:00:00Z'), '26 Aug 2026')
+  assert.equal(day('2026-08-14', '2027-01-01T01:00:00Z'), '14 Aug 2026')
 })
 
 test('empty, null, or unparseable input yields an empty string', () => {

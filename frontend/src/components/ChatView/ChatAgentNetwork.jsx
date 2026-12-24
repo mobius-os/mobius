@@ -9,11 +9,11 @@ export function networkSummary(data) {
   return `${data.total} ${data.total === 1 ? 'message' : 'messages'} · ${data.sent} sent · ${data.received} received`
 }
 
-export default function ChatAgentNetwork({ chatId, onOpen }) {
+export default function ChatAgentNetwork({ chatId, enabled = true, onOpen }) {
   const query = useQuery({
     queryKey: ['chat-network-summary', chatId],
     queryFn: async () => jsonOrThrow(await api.agentCoordination.history(chatId, { limit: 1 }), 'Agent network failed:'),
-    enabled: Boolean(chatId),
+    enabled: Boolean(enabled && chatId),
     staleTime: 5_000,
     refetchInterval: 10_000,
     retry: 0,

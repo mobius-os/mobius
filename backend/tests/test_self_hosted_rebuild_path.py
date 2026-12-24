@@ -191,9 +191,9 @@ def deployment(tmp_path, monkeypatch):
   # Synthetic targets are not commits here; they require what is served.
   served = dc._required_helper_protocol()
   monkeypatch.setattr(dc, "_required_helper_protocol", lambda target_sha=None, repo=None: served)
-  # There is no served checkout here; the admission checks its branch, so it
-  # stands for one on main rather than reading whatever /data/platform holds.
-  monkeypatch.setattr(dc.platform_update, "require_update_branch", lambda repo=None: None)
+  # There is no served checkout here; the admission checks it, so it stands
+  # for a swappable one rather than reading whatever /data/platform holds.
+  monkeypatch.setattr(dc.platform_update, "wait_for_swappable_source", lambda repo=None: None)
   # The installer certifies its completed protocol, then publishes capability;
   # not a hand-written status file.
   certified = tmp_path / "helper-protocol"

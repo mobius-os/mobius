@@ -20,6 +20,10 @@ const SIGNAL_DB_VERSION = 1
 const LIST_DB_VERSION = 1
 const LIST_CACHE_WRITE_CONCURRENCY = 8
 const MAX_WRITE_OUTCOMES = 200
+// Going over the limit cuts back to this many, so the receipts are read once per hundred saves and not at every one.
+const KEPT_WRITE_OUTCOMES = 100
+// Receipts a write in this frame is still waiting to read. Cutting back never drops one.
+const awaitedOutcomes = new Set()
 const MAX_CONFLICT_CONTEXT_BYTES = 64 * 1024
 const CONFLICT_CONTEXT_BATCH_KIND = 'mobius-conflict-context-batch'
 const MAX_PENDING_SIGNALS = 500
@@ -121,6 +125,18 @@ export class DurableWriteError extends Error {
     this.refusedValue = fields.refusedValue
     this.retryable = fields.retryable === true
   }
+}
+
+function refusedWriteError(method, path, writeId, result) {
+  const code = result.status === 412 ? 'conflict' : 'dead_letter'
+  return new DurableWriteError(`mobius.storage.${method}: ${path} rejected (${result.status})`, {
+    code,
+    status: result.status,
+    path,
+    writeId,
+    refusedValue: result.refusedValue,
+    retryable: code === 'conflict',
+  })
 }
 
 function openDb() {
@@ -355,6 +371,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       : !record.appInstanceId)
   )
 
+  // Every record whose key starts with `prefix`. The stores are shared by all apps, and walking one copies each record's
+  // whole value onto the main thread, so a walk names the part it needs.
+  const keysFrom = (prefix) => IDBKeyRange.bound(prefix, prefix + '\uffff')
+
   function outcomeKey(writeId) { return appId + ':' + instanceKey + ':' + String(writeId) }
 
   function outcomeFromOp(op, state, extra = {}) {
@@ -375,7 +395,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       conflictContext: op.conflictContext ?? null,
       status: extra.status,
       version: extra.version,
-      refusedValue: op.method === 'DELETE' ? null : op.data,
+      // Only a refused write is handed back to the app. A saved one is in the mirror already.
+      refusedValue: (state === 'conflict' || state === 'rejected') && op.method !== 'DELETE' ? op.data : null,
       ts: Date.now(),
       consumed: false,
     }
@@ -383,27 +404,32 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   function putOutcomeInStore(store, outcome) {
     store.put(outcome)
+    const own = keysFrom(outcomeKey(''))
+    store.count(own).onsuccess = (e) => {
+      if (e.target.result > MAX_WRITE_OUTCOMES) dropOldOutcomes(store, own)
+    }
+  }
+
+  function dropOldOutcomes(store, own) {
     const seen = []
-    store.openCursor().onsuccess = (e) => {
+    store.openCursor(own).onsuccess = (e) => {
       const cursor = e.target.result
       if (cursor) {
-        const v = cursor.value
-        if (belongsToInstance(v)) {
-          seen.push({ key: v.key, ts: v.ts || 0, state: v.state, consumed: v.consumed })
-        }
+        const { key, ts, state, consumed } = cursor.value
+        seen.push({ key, ts: ts || 0, state, consumed })
         cursor.continue()
         return
       }
-      if (seen.length <= MAX_WRITE_OUTCOMES) return
       seen.sort((a, b) => a.ts - b.ts)
       // Never age out work the app has not handled. Confirmed/superseded
       // outcomes and explicitly consumed failures are only bookkeeping; an
       // unconsumed conflict or rejection still owns the refused value and
       // opaque recovery intent needed after a frame remount.
-      const disposable = seen.filter(({ state, consumed }) => (
-        consumed === true || state === 'confirmed' || state === 'superseded'
+      const disposable = seen.filter(({ key, state, consumed }) => (
+        !awaitedOutcomes.has(key)
+        && (consumed === true || state === 'confirmed' || state === 'superseded')
       ))
-      for (const old of disposable.slice(0, seen.length - MAX_WRITE_OUTCOMES)) {
+      for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) {
         store.delete(old.key)
       }
     }
@@ -465,7 +491,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   function replayDeadLetters(cb) {
     withStore(OUTCOME_STORE, 'readwrite', (store) => {
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(outcomeKey(''))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const rec = cursor.value
@@ -537,7 +563,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   function listPendingConflicts() {
     return withStore(OUTCOME_STORE, 'readonly', (store, box) => {
       box.value = []
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(outcomeKey(''))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const rec = cursor.value
@@ -589,6 +615,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           const queued = {
             ...op,
             ...(combined == null ? {} : { conflictContext: combined }),
+            ...(existing.some((prior) => prior.method === 'DELETE' || prior.replacesDelete)
+              ? { replacesDelete: true } : {}),
             appId, appInstanceId, ts: Date.now(),
           }
           const r = store.add(queued)
@@ -808,8 +836,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     })
   }
 
+  // `null` records that the server no longer holds the file; undefined means
+  // the response named no version, which leaves the known one in place.
   function cacheConfirmVersion(path, expectedVer, serverVersion) {
-    if (!serverVersion || expectedVer == null) return Promise.resolve(false)
+    if (serverVersion === undefined || expectedVer == null) return Promise.resolve(false)
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const get = store.get(cacheKey(path))
@@ -824,10 +854,12 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   // Tombstone the deletion (present:false, key kept) so an offline read after an
   // offline delete returns null. Preserve `kind` (so a fatal-DELETE reconcile /
-  // re-delete re-reads with the right type) + stamp a `ver` for the CAS.
-  function cacheDelete(path, kind = null, ver = nextVer()) {
+  // re-delete re-reads with the right type) + stamp a `ver` for the CAS. Until
+  // the delete reaches the server the file is still there at `serverVersion`, so
+  // an offline re-create has to replace that version rather than create anew.
+  function cacheDelete(path, kind, ver, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store) => {
-      store.put({ key: cacheKey(path), path, appId, appInstanceId, data: null, kind, contentType: null, present: false, ver, ts: Date.now() })
+      store.put({ key: cacheKey(path), path, appId, appInstanceId, data: null, kind, contentType: null, present: false, ver, serverVersion: serverVersion || null, ts: Date.now() })
     })
   }
 
@@ -846,14 +878,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // transaction. Lets the poison reconcile re-sync the mirror without clobbering
   // any write that landed since — ver-based, so no ABA gap and no Blob/null
   // value comparison. Returns true iff it wrote.
-  function cacheCompareSet(path, expectedVer, fresh, kind, contentType) {
+  function cacheCompareSet(path, expectedVer, fresh, kind, contentType, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const g = store.get(cacheKey(path))
       g.onsuccess = () => {
         const cur = g.result
         if (cur && expectedVer != null && cur.ver === expectedVer) {
-          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), ts: Date.now() })
+          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), serverVersion: serverVersion || null, ts: Date.now() })
           box.value = true
         }
       }
@@ -863,14 +895,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // Atomic repair for a LEGACY (pre-ver) rejected op: overwrite ONLY if the
   // mirror is absent or STILL ver-less — so a newer VERSIONED write that landed
   // during the reconcile fetch is never clobbered. One transaction (no TOCTOU).
-  function cacheRepairLegacy(path, fresh, kind, contentType) {
+  function cacheRepairLegacy(path, fresh, kind, contentType, serverVersion) {
     return withStore(CACHE_STORE, 'readwrite', (store, box) => {
       box.value = false
       const g = store.get(cacheKey(path))
       g.onsuccess = () => {
         const cur = g.result
         if (!cur || cur.ver == null) {
-          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), ts: Date.now() })
+          store.put({ key: cacheKey(path), path, appId, appInstanceId, data: fresh, kind, contentType, present: fresh !== null, ver: nextVer(), serverVersion: serverVersion || null, ts: Date.now() })
           box.value = true
         }
       }
@@ -1049,14 +1081,26 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     throw err
   }
 
+  // A queued delete may have reached the server although its reply was lost. A
+  // write that replaced it in the queue then names a version that is gone, so
+  // try it as a create: that succeeds only if the file is still absent.
+  async function sendQueued(op) {
+    try {
+      return await send(op)
+    } catch (e) {
+      if (!e.conflict || !op.replacesDelete || !op.ifMatch) throw e
+      return send({ ...op, ifMatch: null, ifNoneMatch: true })
+    }
+  }
+
   async function drainInner() {
     if (!onlineNow()) return
     const ops = await listOps()           // FIFO by seq
     for (const op of ops) {
       try {
-        const sent = await send(op)
+        const sent = await sendQueued(op)
         await recordWriteOutcome(outcomeFromOp(op, 'confirmed', { version: sent && sent.version }))
-        await cacheConfirmVersion(op.path, op.ver, sent && sent.version)
+        await cacheConfirmVersion(op.path, op.ver, op.method === 'DELETE' ? null : sent.version)
         await deleteOp(op.seq)
       } catch (e) {
         if (e && e.conflict) {
@@ -1070,11 +1114,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           // value remains in the durable outcome for app-owned recovery.
           if (onlineNow()) {
             try {
-              const fresh = await fetchValue(op.path, op.kind || 'json')
+              const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || 'json', true)
               const ct = fresh instanceof Blob ? fresh.type : null
               const wrote = op.ver != null
-                ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct)
-                : await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct)
+                ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct, version)
+                : await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct, version)
               if (wrote) {
                 await listingPatchAncestors(
                   op.path, fresh !== null, op.kind || 'json', ct,
@@ -1095,7 +1139,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           await deleteOp(op.seq)
           dispatchDeadLetter(rejected)
           // The optimistic mirror still holds the value the server REFUSED.
-          // Re-sync it to the authoritative value — KIND-AWARE (fetchValue with
+          // Re-sync it to the authoritative value — KIND-AWARE (fetched with
           // op.kind so a rejected blob/text path is re-read correctly, not via
           // JSON get() which would throw assertReadKind on the mirror), and
           // LOCK-FREE (a path-locked get() here would re-enter the lock a writer
@@ -1103,7 +1147,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           // avoids). Best-effort; offline → skip, the next online read re-syncs.
           if (onlineNow()) {
             try {
-              const fresh = await fetchValue(op.path, op.kind || 'json')
+              const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || 'json', true)
               const ct = fresh instanceof Blob ? fresh.type : null
               if (op.ver != null) {
                 // ATOMIC compare-and-set on the write-nonce: re-sync the mirror to
@@ -1112,7 +1156,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
                 // enqueue and OUTSIDE the path lock, so a non-atomic check could
                 // clobber it; the one-tx ver-CAS can't (its own send later just
                 // deletes its op — never re-cachePuts — so clobbering loses it).
-                const wrote = await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct)
+                const wrote = await cacheCompareSet(op.path, op.ver, fresh, op.kind || 'json', ct, version)
                 if (wrote) {
                   await listingPatchAncestors(
                     op.path, fresh !== null, op.kind || 'json', ct,
@@ -1124,7 +1168,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
                 // upgrade) — no nonce to CAS on. Repair atomically ONLY if the
                 // mirror is absent or still ver-less, so a newer VERSIONED write
                 // that landed during the fetch isn't clobbered.
-                const wrote = await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct)
+                const wrote = await cacheRepairLegacy(op.path, fresh, op.kind || 'json', ct, version)
                 if (wrote) {
                   await listingPatchAncestors(
                     op.path, fresh !== null, op.kind || 'json', ct,
@@ -1222,31 +1266,45 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
   // Writers: the LOCAL mutation runs under the path lock (ordered vs reads + other
   // writes); the server drain runs in settle() OUTSIDE that lock (deadlock-safe).
+  // set/setText/setBlob/remove resolve {synced} once the server accepted the
+  // write and {queued} while it waits to sync, and throw DurableWriteError when
+  // the server refused it, in every mode: this runtime's outbox, a frame using
+  // the shell's through the bridge, or direct requests. A write that a newer one
+  // on its path replaced before it was sent also resolves {queued}: nothing is
+  // known to be accepted yet, and the newer write reports its own outcome. So
+  // does one whose receipt is gone, because its result is no longer known.
+  async function plainWrite(method, path, write) {
+    let op
+    try {
+      op = await withPathLock(path, write)
+    } catch (e) {
+      if (e && e.code === 'superseded') return { queued: true }
+      throw e
+    }
+    if (op.direct) {
+      return op.direct.durability === 'queued' || op.direct.queued ? { queued: true } : { synced: true }
+    }
+    const result = await settle(path, op.writeId)
+    if (result.rejected) throw refusedWriteError(method, path, op.writeId, result)
+    return result.synced ? { synced: true } : { queued: true }
+  }
   function set(path, data) {
-    return withPathLock(path, async () => {
-      if (!await hasIndexedDb()) {
-        return { directResult: await writeDirect(path, data, 'json', null) }
-      }
-      return writeLocal(path, data, 'json', null)
-    }).then((op) => op?.directResult
-      ? (op.directResult.durability === 'queued' ? { queued: true } : { synced: true })
-      : (op ? settle(path, op.writeId, true) : { synced: true }))
+    return plainWrite('set', path, async () => (
+      await hasIndexedDb()
+        ? writeLocal(path, data, 'json', null)
+        : { direct: await writeDirect('set', path, data, 'json', null) }
+    ))
   }
   async function setText(path, text, opts) {
     if (typeof text !== 'string') {
       throw new Error('mobius.storage.setText: value must be a string')
     }
     const ct = (opts && opts.contentType) || 'text/plain;charset=utf-8'
-    const op = await withPathLock(path, async () => {
-      if (!await hasIndexedDb()) {
-        return { directResult: await writeDirect(path, text, 'text', ct) }
-      }
-      return writeLocal(path, text, 'text', ct)
-    })
-    if (op?.directResult) {
-      return op.directResult.durability === 'queued' ? { queued: true } : { synced: true }
-    }
-    return op ? settle(path, op.writeId, true) : { synced: true }
+    return plainWrite('setText', path, async () => (
+      await hasIndexedDb()
+        ? writeLocal(path, text, 'text', ct)
+        : { direct: await writeDirect('setText', path, text, 'text', ct) }
+    ))
   }
   // setBlob guards BEFORE any lock/IDB/network: reject a non-Blob, an over-cap
   // blob, or a browser that can't store Blobs in IDB — so neither the mirror nor
@@ -1266,28 +1324,16 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       throw new Error('mobius.storage.setBlob: this browser cannot store Blobs offline')
     }
     const ct = (opts && opts.contentType) || blob.type || 'application/octet-stream'
-    const op = await withPathLock(path, async () => {
-      if (!hasIdb) {
-        return { directResult: await writeDirect(path, blob, 'blob', ct) }
-      }
-      return writeLocal(path, blob, 'blob', ct)
-    })
-    if (op?.directResult) {
-      return op.directResult.durability === 'queued' ? { queued: true } : { synced: true }
-    }
-    return op ? settle(path, op.writeId, true) : { synced: true }
+    return plainWrite('setBlob', path, async () => (
+      hasIdb
+        ? writeLocal(path, blob, 'blob', ct)
+        : { direct: await writeDirect('setBlob', path, blob, 'blob', ct) }
+    ))
   }
   function remove(path) {
-    return withPathLock(path, async () => {
-      if (!await hasIndexedDb()) {
-        return { directResult: await removeDirect(path) }
-      }
-      return removeLocal(path)
-    }).then((op) => op?.directResult
-      ? (op.directResult.durability === 'queued' || op.directResult.queued
-          ? { queued: true }
-          : { synced: true })
-      : (op ? settle(path, op.writeId, true) : { synced: true }))
+    return plainWrite('remove', path, async () => (
+      await hasIndexedDb() ? removeLocal(path) : { direct: await removeDirect(path) }
+    ))
   }
 
   function listSignals() {
@@ -1514,16 +1560,16 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }
   }
 
-  // The offline listing source: every PRESENT (non-tombstone) path this app has
+  // The offline listing source: every PRESENT (non-tombstone) path under `base` this app has
   // mirrored into the read-through cache. Mirrors listOps' cursor pattern over
   // the cache store. We derive offline listings from these per-PATH entries —
   // each carrying a present=false tombstone once removed/404'd — NOT from a
   // cached listing blob, which is the design that WOULD resurrect deleted
   // children (see list() below).
-  function listCacheRecords() {
+  function listCacheRecords(base) {
     return withStore(CACHE_STORE, 'readonly', (store, box) => {
       box.value = []
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(cacheKey(base))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const v = cursor.value
@@ -1542,8 +1588,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     })
   }
 
-  async function listCachePresent() {
-    return (await listCacheRecords()).filter((record) => record.present)
+  async function listCachePresent(base) {
+    return (await listCacheRecords(base)).filter((record) => record.present)
   }
 
   // Enumerate the immediate children of a stored directory. A successful server
@@ -1602,8 +1648,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       seq: listingMutationSeq,
       at: Date.now(),
     }
+    // Only a listing that brings bodies writes any.
     const cacheVersionsAtStart = new Map(
-      (await listCacheRecords()).map((record) => [record.path, record.ver ?? null]),
+      (options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]),
     )
     const server = await listServer(norm, options)
     let complete = false
@@ -1666,7 +1713,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // With a complete snapshot, cached values may enrich known members but
       // cannot invent siblings which the authoritative walk did not contain.
       // Without one, preserve the old useful partial fallback and label it.
-      for (const c of await listCachePresent()) addDerived(c.path, c, !complete)
+      for (const c of await listCachePresent(base)) addDerived(c.path, c, !complete)
     }
 
     // Overlay state-changing storage ops from the user-data outbox (those
@@ -1729,7 +1776,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         ? (res.headers.get('ETag') || res.headers.get('etag') || undefined)
         : undefined,
     )
-    if (res.status === 404) return { value: null, version: undefined }
+    if (res.status === 404) return { value: null, version: null }
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     let value
     if (kind === 'blob') value = await res.blob()
@@ -1807,11 +1854,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }
     if (onlineNow()) {
       try {
-        const data = await fetchValue(path, kind)
+        const { value: data, version } = await fetchValueWithVersion(path, kind, true)
         const ct = kind === 'blob'
           ? (data instanceof Blob ? data.type : null)
           : (kind === 'text' ? 'text/plain;charset=utf-8' : null)
-        await cachePut(path, data, kind, ct)
+        await cachePut(path, data, kind, ct, nextVer(), version)
         return finalizeRead(await effectiveValue(path, data), kind, ct, path)
       } catch (e) {
         // Network blip with nothing cached — fall through to the empty mirror.
@@ -1837,7 +1884,18 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }
   }
 
-  async function writeDirect(path, data, kind, contentType, opts = {}) {
+  // A direct request reports the refusals the outbox would dead-letter (or keep
+  // as a conflict) with the same error; transient failures throw as they are.
+  async function sendDirect(method, op) {
+    try {
+      return await send(op)
+    } catch (e) {
+      if (e && (e.fatal || e.conflict)) throw refusedWriteError(method, op.path, null, { status: e.status })
+      throw e
+    }
+  }
+
+  async function writeDirect(method, path, data, kind, contentType, opts = {}) {
     assertStorableName(path)
     if (bridgeCall) {
       return bridgeCall('durableWrite', [path, data, {
@@ -1851,7 +1909,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     if (!onlineNow()) {
       throw new Error('mobius.storage: offline saving is unavailable in this sandbox')
     }
-    const sent = await send({
+    const sent = await sendDirect(method, {
       method: 'PUT', path, data, kind, contentType,
       ifMatch: opts.ifMatch || null,
       ifNoneMatch: opts.ifNoneMatch === true,
@@ -1866,7 +1924,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     if (!onlineNow()) {
       throw new Error('mobius.storage: offline saving is unavailable in this sandbox')
     }
-    const sent = await send({ method: 'DELETE', path, kind: 'json' })
+    const sent = await sendDirect('remove', { method: 'DELETE', path, kind: 'json' })
     notify(path, null)
     return sent || {}
   }
@@ -1944,7 +2002,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     const prev = await cacheGet(path)
     const kind = prev ? prev.kind : null
     const ver = nextVer()
-    await cacheDelete(path, kind, ver)
+    await cacheDelete(path, kind, ver, prev?.serverVersion)
     let queued
     try {
       queued = await enqueue({ method: 'DELETE', path, kind: kind || 'json', ver })
@@ -1957,19 +2015,29 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     return { path, writeId: ver, ver, seq: queued && queued.seq }
   }
 
-  // Drain OUTSIDE the path lock, then report whether the path's op survived
-  // (offline/transient → still queued, auto-syncs on the next online/focus
-  // drain; sent → synced). NOTE: a fatal-rejected write is dead-lettered (op
-  // removed), so it reports {synced} though the server refused it — no consumer
-  // reads this flag, and the dead-letter reconcile re-syncs the mirror.
-  async function settle(path, writeId, legacyShape = false) {
+  // Drain OUTSIDE the path lock, then report the write's recorded outcome: a
+  // refusal (dead-lettered, its mirror re-synced by the drain), superseded, still
+  // queued (offline/transient; auto-syncs on the next online/focus drain),
+  // synced, or unconfirmed when its receipt is gone.
+  async function settle(path, writeId) {
+    const awaited = writeId && outcomeKey(writeId)
+    if (awaited) awaitedOutcomes.add(awaited)
+    try {
+      return await settledResult(path, writeId)
+    } finally {
+      awaitedOutcomes.delete(awaited)
+    }
+  }
+
+  async function settledResult(path, writeId) {
     await drainNow()
-    const outcome = writeId ? await getWriteOutcome(writeId) : null
+    // The queue first: an op leaves it only after its receipt is written, so an
+    // op that is gone and has no receipt lost it, and cannot be called synced.
     const ops = await listOps()
+    const outcome = writeId ? await getWriteOutcome(writeId) : null
     const stillQueued = writeId
       ? ops.some((op) => op.ver === writeId || op.seq === writeId)
       : ops.some((op) => op.path === path)
-    if (legacyShape) return stillQueued ? { queued: true } : { synced: true }
     if (outcome && (outcome.state === 'rejected' || outcome.state === 'conflict')) {
       return {
         rejected: true,
@@ -1982,8 +2050,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     if (outcome && outcome.state === 'superseded') {
       return { superseded: true, path: outcome.path, writeId: outcome.writeId }
     }
-    if (stillQueued) return { queued: true, path, writeId }
-    return { synced: true, path, writeId, version: outcome && outcome.version }
+    if (outcome) return { synced: true, path, writeId, version: outcome.version }
+    return stillQueued ? { queued: true, path, writeId } : { unconfirmed: true, path, writeId }
   }
 
   function throwIfAborted(signal) {
@@ -2015,7 +2083,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // The path lock and storage probe may both have waited since entry.
       throwIfAborted(opts.signal)
       if (!hasIdb) {
-        const sent = await writeDirect(path, value, kind, contentType, {
+        const sent = await writeDirect('durableWrite', path, value, kind, contentType, {
           ifMatch: opts.ifMatch,
           ifNoneMatch: opts.ifNoneMatch,
           conflictContext: opts.conflictContext,
@@ -2037,25 +2105,23 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         ...(op.sent?.version ? { version: op.sent.version } : {}),
       }
     }
-    const result = await settle(path, op.writeId, false)
+    const result = await settle(path, op.writeId)
     throwIfAborted(opts.signal)
-    if (result.rejected) {
-      const code = result.status === 412 ? 'conflict' : 'dead_letter'
-      throw new DurableWriteError(`mobius.storage.durableWrite: ${path} rejected (${result.status})`, {
-        code,
-        status: result.status,
-        path,
-        writeId: op.writeId,
-        refusedValue: result.refusedValue,
-        retryable: code === 'conflict',
-      })
-    }
+    if (result.rejected) throw refusedWriteError('durableWrite', path, op.writeId, result)
     if (result.superseded) {
       throw new DurableWriteError(`mobius.storage.durableWrite: ${path} was superseded`, {
         code: 'superseded',
         path,
         writeId: op.writeId,
         retryable: false,
+      })
+    }
+    if (result.unconfirmed) {
+      throw new DurableWriteError(`mobius.storage.durableWrite: the result for ${path} is no longer known; read it before saving again`, {
+        code: 'unconfirmed',
+        path,
+        writeId: op.writeId,
+        retryable: true,
       })
     }
     return {
