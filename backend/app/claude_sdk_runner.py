@@ -316,15 +316,20 @@ _CLAUDE_TURN_END_TOOLS = (
   f"mcp__{CONTROL_SERVER_NAME}__{DELETION_CONFIRMATION_TOOL_NAME}",
   "Bash",
 )
-# The one owner card saved mid-turn, so the visible-answer check runs just
-# before it is saved (see `answer_check.reason`); owner-input requests are
-# shown after the end-of-turn check. Not every key request ends the turn: it
-# often answers at once without a card, and the turn goes on, so a hold before
-# it is forgotten once the request returns and the end-of-turn check still
-# sees what the hold covered. It is also kept out of the after-step note.
+# The two owner cards saved mid-turn, so the visible-answer check runs just
+# before each is saved (see `answer_check.reason`); owner-input requests are
+# shown after the end-of-turn check. Neither call always ends the turn: a key
+# request often answers at once without a card, and a removal card is refused
+# when nothing waits for the owner's OK. The turn then goes on, so a hold
+# before the call is forgotten once it returns and the end-of-turn check still
+# sees what the hold covered. Both are kept out of the after-step note.
 # The CLI reads a hook matcher of only letters, digits, `_` and `|` as a list
-# of exact tool names, so only this call pays the PreToolUse round trip.
+# of exact tool names, so only these calls pay the PreToolUse round trip.
 _ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
+_ANSWER_CHECK_REMOVAL_TOOL = (
+  f"mcp__{CONTROL_SERVER_NAME}__{DELETION_CONFIRMATION_TOOL_NAME}"
+)
+_ANSWER_CHECK_CARD_TOOLS = (_ANSWER_CHECK_KEY_TOOL, _ANSWER_CHECK_REMOVAL_TOOL)
 # Tools `can_use_tool` always allows unchanged, named so the CLI applies that
 # decision itself instead of sending each call's whole input through Python
 # first. A call a rule here covers still meets every disallowed tool, deny
@@ -629,7 +634,8 @@ def _turn_identity_hook(env_file: str):
 def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]]:
   """The SDK hook table, from one turn's callbacks or a warm process's router."""
   before_tool = [HookMatcher(
-    matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[callbacks.before_key_request],
+    matcher="|".join(_ANSWER_CHECK_CARD_TOOLS),
+    hooks=[callbacks.before_key_request],
   )]
   if turn_identity:
     # Without its identity a call must not run at all, never as nobody.
@@ -1904,7 +1910,8 @@ async def run_claude_sdk_turn(
     }}
 
   # Fires after every root-agent tool result and ENDS THE TURN when that result
-  # is this turn's turn-ending receipt (a helper's ask_parent or a key card).
+  # is this turn's turn-ending receipt (a helper's ask_parent or a saved key
+  # or removal card).
   # `continue_: False` refuses the next model request while the receipt is
   # still inside the CLI, so the response is cut at the receipt and no text
   # after it can be generated — instead of racing an interrupt against
@@ -1945,7 +1952,7 @@ async def run_claude_sdk_turn(
     )
     return {
       "continue_": False,
-      "stopReason": "Recorded question or key card ends the turn.",
+      "stopReason": "Recorded question or saved card ends the turn.",
     }
 
   # Per-chat model/effort overrides flow in via `agent_settings`
@@ -1980,24 +1987,25 @@ async def run_claude_sdk_turn(
       f"Selected model {_model!r} does not belong to provider {provider_id!r}."
     )
   # The visible-answer check (see `answer_check.reason`) runs at each
-  # hand-back: just before the root agent saves a key card (`request_key`,
-  # the one owner card saved mid-turn), and when it ends its turn (owner-input
-  # requests are shown only after this end-of-turn check). Before a card it
-  # declines that one tool call, so the agent can add what is missing and
-  # call the card again; at the end it returns the turn. After it speaks, it considers only blocks that arrived since (plus
+  # hand-back: just before the root agent saves a key card (`request_key`) or
+  # a removal card, the owner cards saved mid-turn, and when it ends its turn
+  # (owner-input requests are shown only after this end-of-turn check). Before
+  # a card it declines that one tool call, so the agent can add what is
+  # missing and call the card again; at the end it returns the turn. After it speaks, it considers only blocks that arrived since (plus
   # all visible text), so an unchanged retry or continuation passes and a
   # second miss is caught, before a card or at the end, up to
   # answer_check.MAX_REMINDERS per turn. That cap, not the CLI's
   # `stop_hook_active`, bounds how often a Stop is returned. A steer starts a
   # fresh block list, which the identity check below treats as new. A Stop or
-  # a saved key card owns the turn's end, so neither is reopened.
+  # a saved card owns the turn's end, so neither is reopened.
   answer_check_reminders = 0
   # (block list, blocks covered by the last reminder, thinking covered by any
   # check that spoke). The after-step note shares the thinking pointer, so one
   # swallowed draft is pointed out once, after a step or at the end.
   answer_check_reviewed: tuple[object, int, int] = (None, 0, 0)
-  # What a hold before a key request replaced (its block list, the blocks
-  # reviewed in it before, and the reminder count), restored when it returns.
+  # What a hold before a key request or removal card replaced (its block
+  # list, the blocks reviewed in it before, and the reminder count), restored
+  # when it returns.
   answer_check_before_key_hold: tuple[object, int, int] | None = None
   answer_check_media_dir = os.path.normpath(
     str(chat_media_dir(get_settings().data_dir, chat_id))
@@ -2020,7 +2028,7 @@ async def run_claude_sdk_turn(
     answer_check_reviewed = (blocks, reviewed_through, end)
 
   def _answer_check_forget_key_hold() -> None:
-    """Undo a key request's hold so later checks see what it covered."""
+    """Undo a card call's hold so later checks see what it covered."""
     nonlocal answer_check_reviewed, answer_check_reminders, answer_check_before_key_hold
     if answer_check_before_key_hold is None:
       return
@@ -2033,7 +2041,8 @@ async def run_claude_sdk_turn(
     answer_check_reminders = held_reminders
 
   def _answer_check_since_last_reminder(
-    *, key_request: bool = False, last_assistant_message: object = None,
+    *, key_request: bool = False, removal_card: bool = False,
+    last_assistant_message: object = None,
   ) -> str | None:
     nonlocal answer_check_reminders, answer_check_before_key_hold
     if (
@@ -2047,12 +2056,13 @@ async def run_claude_sdk_turn(
       chat_id=chat_id,
       media_dir=answer_check_media_dir,
       key_request=key_request,
+      removal_card=removal_card,
       reminded=answer_check_reminders > 0,
       last_assistant_message=last_assistant_message,
     )
     if reason is None:
       return None
-    if key_request and answer_check_before_key_hold is None:
+    if (key_request or removal_card) and answer_check_before_key_hold is None:
       blocks = getattr(bc, "assistant_blocks", None)
       answer_check_before_key_hold = (
         blocks, _answer_check_pointers(blocks)[0], answer_check_reminders,
@@ -2084,10 +2094,19 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
-    # Registered for _ANSWER_CHECK_KEY_TOOL only. A delegated child's card
+    # Registered for _ANSWER_CHECK_CARD_TOOLS only. A delegated child's card
     # goes to its parent agent, not the owner.
     if hook_input.get("agent_id"):
       return {"continue_": True}
+    if hook_input.get("tool_name") == _ANSWER_CHECK_REMOVAL_TOOL:
+      reason = _answer_check_since_last_reminder(removal_card=True)
+      if reason is None:
+        return {"continue_": True}
+      return {"continue_": True, "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+      }}
     # A successful save publishes this closing message with its card. Count
     # it as pending visible text, without publishing it before the save.
     tool_input = hook_input.get("tool_input")
@@ -2111,13 +2130,13 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
-    if hook_input.get("tool_name") == _ANSWER_CHECK_KEY_TOOL and not hook_input.get("agent_id"):
-      # The request returned. A saved card has ended the turn, so nothing
-      # reads this; an answer given at once lets the turn go on.
+    if hook_input.get("tool_name") in _ANSWER_CHECK_CARD_TOOLS and not hook_input.get("agent_id"):
+      # The call returned. A saved card has ended the turn, so nothing reads
+      # this; an answer given at once or a refusal lets the turn go on.
       _answer_check_forget_key_hold()
     if (
       hook_input.get("agent_id")
-      or hook_input.get("tool_name") == _ANSWER_CHECK_KEY_TOOL
+      or hook_input.get("tool_name") in _ANSWER_CHECK_CARD_TOOLS
       or active_client is None
       or not active_client.accepts_native_prompt
     ):
