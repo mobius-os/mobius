@@ -43,7 +43,7 @@ from app.process_groups import (
   isolated_process_group_id,
   lower_process_group_priority,
 )
-from app.file_cache import frontend_tool_paths, reclaim_file_cache
+from app.file_cache import reclaim_file_cache, reclaim_frontend_tool_cache
 
 log = logging.getLogger(__name__)
 
@@ -894,7 +894,7 @@ def _run_vite_build_once(out_dir: Path) -> str:
         timeout=180,
       )
   finally:
-    reclaim_file_cache(frontend_tool_paths(_FRONTEND_DIR))
+    reclaim_frontend_tool_cache(_FRONTEND_DIR)
   if result.returncode != 0:
     if out_dir.exists():
       shutil.rmtree(out_dir)
@@ -1239,7 +1239,7 @@ class _FrontendHandler(FileSystemEventHandler):
           with self._proc_lock:
             if self._watch_proc is proc:
               self._watch_proc = None
-          reclaim_file_cache(frontend_tool_paths(_FRONTEND_DIR))
+          reclaim_frontend_tool_cache(_FRONTEND_DIR)
         if self._closed.is_set():
           return
         if rc != 0:
