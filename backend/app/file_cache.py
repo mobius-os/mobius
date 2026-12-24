@@ -26,6 +26,9 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+# Below this a file is not worth an open and a syscall per pass.
+WORTH_ADVISING_BYTES = 64 * 1024
+
 
 def cached_file_bytes() -> int | None:
   """Cheap observation, not attribution of concurrent activity to cleanup."""
@@ -270,6 +273,18 @@ def reclaim_file_cache(
   }
   log.debug('file cache advice: %s', result)
   return result
+
+
+def reclaim_frontend_tool_cache(frontend_dir: str | Path) -> None:
+  """Release what a build read, leaving out files too small to matter.
+
+  ``node_modules`` is tens of thousands of small files. Advising each one took
+  the server about two seconds of interpreter time after every rebuild, to
+  release the 8 MB or so of them that a build leaves cached.
+  """
+  reclaim_file_cache(
+    files_at_least(frontend_tool_paths(frontend_dir), WORTH_ADVISING_BYTES)
+  )
 
 
 def frontend_tool_paths(frontend_dir: str | Path) -> tuple[Path, ...]:

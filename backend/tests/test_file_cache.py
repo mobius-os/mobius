@@ -281,3 +281,20 @@ def test_resident_bytes_is_zero_for_an_empty_file_and_unknown_for_anything_else(
   assert file_cache.resident_bytes(tmp_path / "missing.bin") is None
   assert file_cache.resident_bytes(link) is None
   assert file_cache.resident_bytes(tmp_path) is None
+
+
+def test_frontend_tool_cleanup_advises_only_files_large_enough_to_matter(
+  tmp_path, monkeypatch,
+):
+  modules = tmp_path / "node_modules" / "package"
+  modules.mkdir(parents=True)
+  (modules / "small.js").write_bytes(b"x")
+  large = modules / "bundle.js"
+  large.write_bytes(b"x" * file_cache.WORTH_ADVISING_BYTES)
+  monkeypatch.setattr(file_cache.shutil, "which", lambda _name: None)
+  advised = []
+  monkeypatch.setattr(file_cache, "reclaim_file_cache", lambda paths: advised.extend(paths))
+
+  file_cache.reclaim_frontend_tool_cache(tmp_path)
+
+  assert advised == [large.resolve()]
