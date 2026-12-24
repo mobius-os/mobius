@@ -2069,6 +2069,25 @@ def test_rest_get_injects_auth_and_forwards_query(client, auth, monkeypatch):
   assert r.headers["X-RateLimit-Remaining"] == "4321"
 
 
+def test_rest_unchanged_answer_reaches_the_caller_as_a_bodyless_304(client, auth, monkeypatch):
+  _write_token(token="gh-rest-tok")
+
+  def handler(request):
+    if request.url.host != "api.github.com":
+      return _fail(request)
+    if request.headers.get("if-none-match") == '"v1"':
+      return httpx.Response(304, headers={"etag": '"v1"', "x-ratelimit-remaining": "4999"})
+    return httpx.Response(200, json=[{"number": 7}], headers={"etag": '"v1"'})
+
+  _install_mock_transport(monkeypatch, handler)
+  path = "/api/github/api/repos/mobius-os/app-tasks/pulls"
+  first = client.get(path, headers=auth)
+  assert (first.status_code, first.headers["ETag"]) == (200, '"v1"')
+  again = client.get(path, headers={**auth, "If-None-Match": first.headers["ETag"]})
+  assert (again.status_code, again.content) == (304, b"")
+  assert again.headers["X-RateLimit-Remaining"] == "4999"
+
+
 def test_rest_control_character_path_is_a_client_error(client, auth, monkeypatch):
   _write_token(token="gh-rest-tok")
   _install_mock_transport(monkeypatch, _fail)
