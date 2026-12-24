@@ -14021,7 +14021,7 @@ def test_existing_pr_update_is_distinct_from_new_pr_send(
   )
 
   assert response.status_code == 400
-  assert "supports pull requests" in response.json()["detail"]
+  assert "/update-existing" in response.json()["detail"]
 
 
 def test_prepared_pr_update_cannot_start_a_new_autopilot_round(
