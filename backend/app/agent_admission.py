@@ -194,10 +194,13 @@ def _deferral(
   ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`);
   like the public entry points it defaults to the stricter background line.
   ``guest_room`` is a shared project's member's turn (see
-  :func:`_process_deferral`).
+  :func:`_process_deferral`), which waits for memory or processes in words of
+  its own.
   ``starting_turns`` is required so every caller accounts for admitted turns
   the measured task count does not include yet."""
   memory_reason = _memory_deferral(status, owner_turn=owner_turn)
+  if memory_reason is not None and guest_room:
+    return AgentTurnDeferred(GUEST_ROOM_WAIT_MESSAGE, resource="busy_host")
   if memory_reason is not None and owner_turn:
     return AgentTurnDeferred(
       f"{memory_reason}, so this message is waiting. It continues by itself "
@@ -221,7 +224,7 @@ def _deferral(
     status, starting_turns=starting_turns, guest_room=guest_room,
   )
   if process_reason is not None and guest_room:
-    return AgentTurnDeferred(GUEST_ROOM_WAIT_MESSAGE, resource="processes")
+    return AgentTurnDeferred(GUEST_ROOM_WAIT_MESSAGE, resource="busy_host")
   if process_reason is not None:
     return AgentTurnDeferred(
       f"This turn is waiting because Möbius has {process_reason}. Finish or "
@@ -238,11 +241,6 @@ GUEST_ROOM_WAIT_MESSAGE = (
   "The Möbius this project runs on is busy with other work, so this message is "
   "waiting. It continues by itself once there is room."
 )
-
-
-def guest_rooms_full(data_dir: str | Path) -> bool:
-  """Whether a member's turn would have to wait for room now."""
-  return _process_deferral(resource_status(data_dir), starting_turns=0, guest_room=True) is not None
 
 
 async def require_agent_turn_admission(
@@ -311,7 +309,7 @@ async def agent_turn_deferral(
   )
   if deferral is None:
     return None
-  if deferral.resource in ("memory", "processes"):
+  if deferral.resource != "storage":
     # Claude processes kept idle for a chat's next turn are a speed-up, never
     # worth a wait: close them and measure again.
     from app.claude_warm import release_for_resource_wait

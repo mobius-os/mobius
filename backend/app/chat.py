@@ -58,7 +58,6 @@ from app.agent_admission import (
   AgentTurnDeferred,
   TurnStartHold,
   agent_turn_deferral,
-  guest_rooms_full,
   require_agent_turn_admission,
 )
 from app.memory_observability import (
@@ -5168,7 +5167,7 @@ async def _park_run_strict(
 def _park_exit(
   sink, runner_result: dict | None, error_text: str | None,
   *, provider_id: str | None = None, db: Session | None = None,
-  process_cap_hits_before: int | None = None, guest_room: bool = False,
+  process_cap_hits_before: int | None = None, members_room: "ProjectRoom | None" = None,
 ) -> dict:
   """Classify a turn exit for limit parking and publish its error event.
 
@@ -5191,8 +5190,8 @@ def _park_exit(
   Process-cap recovery is coarser: ``process_cap_hits_before`` is the cgroup's
   refused-fork count read before the provider started, and any failure while
   that count rose waits for process headroom instead of ending the turn. A
-  ``guest_room`` refuses processes well before the cap and no counter shows
-  it, so there a failure while guest rooms are full waits the same way.
+  member's turn (in ``members_room``) also waits after its room refused a process
+  well before the cap, which that count does not show but the room records.
 
   A planned restart is already the authoritative terminal outcome by the time
   the provider exits: ``drain_all_for_restart`` publishes the resumable pause
@@ -5308,19 +5307,20 @@ def _park_exit(
   # that failed for another reason while something else hit the cap waits once
   # for headroom and then retries, which is cheaper than losing the work of
   # every turn the cap actually stopped.
-  rooms_full = guest_room and not limit and failed and guest_rooms_full(get_settings().data_dir)
   if not limit and failed and (
-    rooms_full or cgroup_process_cap_hit_since(process_cap_hits_before)
+    (members_room is not None and members_room.refused_for_fullness)
+    or cgroup_process_cap_hit_since(process_cap_hits_before)
   ):
     parked_until = datetime.now(UTC).replace(tzinfo=None) + _PARK_MIN_DELAY
-    sink.publish(_park_event(
-      GUEST_ROOMS_FULL_MESSAGE if guest_room else PROCESS_CAP_MESSAGE,
-      parked_until, "processes",
-    ))
+    message, park_reason = (
+      (PROCESS_CAP_MESSAGE, "processes") if members_room is None
+      else (GUEST_ROOMS_FULL_MESSAGE, "busy_host")
+    )
+    sink.publish(_park_event(message, parked_until, park_reason))
     return {
       "parked": True,
       "parked_until": parked_until,
-      "park_reason": "processes",
+      "park_reason": park_reason,
     }
   if not limit:
     if runner_result is not None and runner_result.get("resume_incomplete"):
@@ -6723,6 +6723,7 @@ def _should_inject_peer_context(
 if TYPE_CHECKING:
   from app.agent_activity_provider import AgentActivityBinding
   from app.agent_coordination import CoordinationContextDelivery
+  from app.project_agent_access import ProjectRoom
 
 
 @dataclass(frozen=True)
@@ -7808,6 +7809,7 @@ async def _run_chat_impl_with_db(
   is_codex = runtime_kind == "codex_sdk"
   # Correlates a failed turn with forks refused at the task cap (_park_exit).
   process_cap_hits_before = cgroup_process_cap_hits()
+  members_room = app_room if room_member is not None else None
   if is_codex:
     # A Claude process kept from before a provider switch serves no one now.
     from app import claude_warm
@@ -7952,7 +7954,7 @@ async def _run_chat_impl_with_db(
       # transcript, not just the live wire.
       park_kwargs = _park_exit(
         sink, None, str(exc), provider_id=provider_id, db=db,
-        process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
+        process_cap_hits_before=process_cap_hits_before, members_room=members_room,
       )
       return await _complete_turn(
         bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -7966,7 +7968,7 @@ async def _run_chat_impl_with_db(
     # fields when the terminal was a limit kill).
     park_kwargs = _park_exit(
       sink, runner_result, err, provider_id=provider_id, db=db,
-      process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
+      process_cap_hits_before=process_cap_hits_before, members_room=members_room,
     )
     return await _complete_turn(
       bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -8207,7 +8209,7 @@ async def _run_chat_impl_with_db(
       # transcript, not just the live wire.
       park_kwargs = _park_exit(
         sink, None, str(exc), provider_id=provider_id, db=db,
-        process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
+        process_cap_hits_before=process_cap_hits_before, members_room=members_room,
       )
       return await _complete_turn(
         bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
@@ -8219,7 +8221,7 @@ async def _run_chat_impl_with_db(
     # (enriched with the park fields when the terminal was a limit kill).
     park_kwargs = _park_exit(
       sink, runner_result, err, provider_id=provider_id, db=db,
-      process_cap_hits_before=process_cap_hits_before, guest_room=room_member is not None,
+      process_cap_hits_before=process_cap_hits_before, members_room=members_room,
     )
     return await _complete_turn(
       bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,

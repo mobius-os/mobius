@@ -76,7 +76,7 @@ if options.get("unkillable"):
 fence.GUEST_END_SECONDS = options.get("end_seconds", fence.GUEST_END_SECONDS)
 code = fence.run_in_room(
   command, home=home, guest_limits=options.get("guest", True),
-  doors={tuple(d) for d in options.get("doors", [])},
+  doors={tuple(d) for d in options.get("doors", [])}, full_mark=options.get("full_mark"),
 )
 if made:
   open(home + "/counted", "w").write(f"{made[0].counted} {len(answers)}")
@@ -263,13 +263,26 @@ def test_no_guest_room_starts_a_task_once_the_container_is_at_the_line(tmp_path,
   cgroup = tmp_path / "cgroup"
   cgroup.mkdir()
   (cgroup / "pids.current").write_text("900\n")
-  home, room = start_room(_FORKER, budget=16, cap_level=str(cgroup), line=500)
+  mark = tmp_path / "full-mark"
+  home, room = start_room(_FORKER, budget=16, cap_level=str(cgroup), line=500, full_mark=str(mark))
   _wait_for(home / "full", room)
+  assert mark.exists()
   (cgroup / "pids.current").write_text("100\n")
   (home / "go").write_text("")
   out, err = room.communicate(timeout=60)
   assert room.returncode == 0, err
   assert out.split() == ["0", "EAGAIN", "15"]
+
+
+def test_a_room_that_filled_itself_does_not_blame_the_container(tmp_path, start_room):
+  """Waiting would not help it: only this program's own processes are in the way."""
+  mark = tmp_path / "full-mark"
+  home, room = start_room(_FORKER, budget=16, full_mark=str(mark))
+  _wait_for(home / "full", room)
+  (home / "go").write_text("")
+  out, err = room.communicate(timeout=60)
+  assert out.split() == ["15", "EAGAIN", "15"], err
+  assert not mark.exists()
 
 
 def test_ordinary_processes_and_threads_run_and_reuse_their_places(start_room):

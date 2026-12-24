@@ -472,8 +472,19 @@ def test_a_members_turn_waits_where_its_room_would_refuse_it():
     )
   assert asyncio.run(waits(450, guest_room=True)) is None
   held = asyncio.run(waits(460, guest_room=True))  # its own start would reach half
-  assert held.resource == "processes"
+  assert held.resource == "busy_host"
   # Numbers and "stop other work" are for the owner, who can act on them.
   assert str(held) == agent_admission.GUEST_ROOM_WAIT_MESSAGE
   assert asyncio.run(waits(600)) is None
   assert asyncio.run(waits(600, limit=None, guest_room=True)) is None
+
+
+def test_a_members_wait_for_memory_asks_nothing_of_them():
+  """They have no list of what is using the owner's memory to stop."""
+  full = {"pressure": {"memory": {"working_set_ratio": 0.95, "critical_at_ratio": 0.9}}}
+  held = asyncio.run(agent_turn_deferral(
+    "/data", status_reader=lambda _path: full,
+    scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(),
+    owner_turn=True, guest_room=True,
+  ))
+  assert (held.resource, str(held)) == ("busy_host", agent_admission.GUEST_ROOM_WAIT_MESSAGE)

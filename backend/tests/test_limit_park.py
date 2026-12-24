@@ -31,9 +31,11 @@ from tests.goal_fixtures import goal_run as make_goal_run, persist_goal_fixture
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from app import agent_admission, agent_gateway
 from app import chat as chat_mod
 from app import models
 from app.chat_writer import (
@@ -51,6 +53,7 @@ from app.chat_writer import (
 )
 from app.database import SessionLocal
 from app.chat_transcript import materialized_messages
+from app.resource_pressure import assess_resource_pressure
 from app.runner_registry import RunnerKind, registry
 
 
@@ -3746,22 +3749,40 @@ def test_process_cap_park_needs_a_failure_and_a_counter_rise_during_this_turn(
   assert all("pause" not in event for event in sink.events)
 
 
-@pytest.mark.parametrize("full, guest_room, parked", [
-  (True, True, True), (False, True, False), (True, False, False),
-])
-def test_a_members_turn_its_full_room_stopped_waits_without_a_counter(monkeypatch, full, guest_room, parked):
+def test_a_members_turn_its_room_refused_a_process_waits_without_a_counter(monkeypatch):
   """A guest room refuses processes at half the cap, which the kernel's
   counter never shows."""
   monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 5)
-  monkeypatch.setattr(chat_mod, "guest_rooms_full", lambda _data_dir: full)
   sink = _Sink()
   kwargs = chat_mod._park_exit(
-    sink, None, "can't start new thread", process_cap_hits_before=5, guest_room=guest_room,
+    sink, None, "can't start new thread", process_cap_hits_before=5,
+    members_room=SimpleNamespace(refused_for_fullness=True),
   )
-  assert kwargs["parked"] is parked
-  if parked:
-    assert kwargs["park_reason"] == "processes"
-    assert sink.events[-1]["message"] == chat_mod.GUEST_ROOMS_FULL_MESSAGE
+  assert (kwargs["parked"], kwargs["park_reason"]) == (True, "busy_host")
+  assert sink.events[-1]["pause"]["kind"] == "busy_host"
+  assert sink.events[-1]["message"] == chat_mod.GUEST_ROOMS_FULL_MESSAGE
+
+
+@pytest.mark.parametrize("error", [
+  "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+  "There's an issue with the selected model. It may not exist or you may not have access to it.",
+  agent_gateway.RELAY_IDLE,
+])
+def test_an_error_waiting_cannot_fix_stays_visible_on_a_full_server(monkeypatch, error):
+  """The server may be past the guest line for hours; only a process this
+  turn's room refused says the turn failed for it."""
+  full = {"processes": {"available": True, "current_tasks": 600, "limit_tasks": 1000}}
+  monkeypatch.setattr(agent_admission, "resource_status", lambda _path: {
+    "facts": full, "pressure": assess_resource_pressure(full),
+  })
+  monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 5)
+  sink = _Sink()
+  kwargs = chat_mod._park_exit(
+    sink, None, error, process_cap_hits_before=5,
+    members_room=SimpleNamespace(refused_for_fullness=False),
+  )
+  assert kwargs == {"parked": False}
+  assert sink.events[-1]["message"] == error
 
 
 def test_provider_limit_keeps_its_own_park_while_the_task_cap_refused_forks(monkeypatch):
