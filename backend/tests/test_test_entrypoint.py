@@ -284,9 +284,11 @@ def test_host_runner_still_refuses_when_no_tree_can_run_the_backend_node_tools(t
 
 def _direct_pytest(*args, **env):
   """Collect one small file the way an agent's shell would, past the runner."""
+  # CI's shard setting would deselect the one file this collects (exit 5).
+  outer_run_only = ("MOBIUS_TEST_ADMITTED", "MOBIUS_RUN_MARKER", "MOBIUS_TEST_SHARD")
   inherited = {
     key: value for key, value in os.environ.items()
-    if key not in ("MOBIUS_TEST_ADMITTED", "MOBIUS_RUN_MARKER") and not key.startswith("PYTEST_")
+    if key not in outer_run_only and not key.startswith("PYTEST_")
   }
   return subprocess.run(
     [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q",
