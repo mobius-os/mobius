@@ -49,7 +49,7 @@ test('each result is a card led by its thumbnail, with build log only after a fa
 test('a phone lists results as rows: icon, name and state, with the actions in one menu', () => {
   const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', onEditSource() {}, compact: true }), 'p', RESULTS)
   assert.doesNotMatch(markup, /project-artifacts__thumb|project-artifacts__tools|artifact-pill/)
-  assert.match(markup, /aria-label="Open Site"[^]*?artifact-identity-icon[^]*?<strong>Site<\/strong><small>[^<]* · <span class="project-artifacts__state--ok">Built<\/span>/)
+  assert.match(markup, /aria-label="Open Site"[^]*?artifact-identity-icon[^]*?<strong class="settings-item__title">Site<\/strong><small class="settings-item__sub">[^<]* · <span class="project-artifacts__state--ok">Built<\/span>/)
   assert.match(markup, /project-artifacts__state--error">Build failed</)
   assert.match(markup, /aria-label="Actions for Site" aria-haspopup="menu" aria-expanded="false"/)
   const reader = render(React.createElement(ProjectArtifacts, { projectId: 'p', canBuild: false, compact: true }), 'p', RESULTS)

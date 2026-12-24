@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  canInitializeProjectGit,
   changeTree,
   gitAnnotationForEntry,
   gitChangeCount,
@@ -50,13 +49,6 @@ test('repository identity and totals are robust to clean and detached states', (
   assert.equal(gitChangeCount({ available: false, counts: { modified: 2 } }), 0)
   assert.equal(gitIdentityLabel({ available: true, branch: 'main', head: '12345678' }), 'main')
   assert.equal(gitIdentityLabel({ available: true, branch: null, head: '12345678' }), '12345678')
-})
-
-test('project versioning remains reachable inside the shared data repository', () => {
-  assert.equal(canInitializeProjectGit(undefined), true)
-  assert.equal(canInitializeProjectGit({ available: false, repository_scope: null }), true)
-  assert.equal(canInitializeProjectGit({ available: true, repository_scope: 'shared' }), true)
-  assert.equal(canInitializeProjectGit({ available: true, repository_scope: 'project' }), false)
 })
 
 test('remote synchronization exposes only safe fast-forward actions', () => {

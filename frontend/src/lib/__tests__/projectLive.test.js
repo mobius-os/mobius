@@ -61,8 +61,9 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.ok(client.invalidated.includes('projects/artifacts/remote-inv1'))
 
   client.invalidated.length = 0
-  socket.frame({ type: 'touched', topics: ['chats', 'members'] })
+  socket.frame({ type: 'touched', topics: ['chats', 'history', 'members'] })
   await settle()
+  assert.ok(client.invalidated.includes('projects/history/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/guest-chats/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/collaboration/remote-inv1'))
 

@@ -69,7 +69,7 @@ def test_comments_are_evidence_never_an_opinion_and_never_my_standing_review():
   found = facts(None, checks=read_with(mine, latestReviews={"nodes": [comment("Me")]}), login="me")
   assert found["myReview"] == {"state": "CHANGES_REQUESTED", "commit": OLD}
   commented = facts(None, checks=read_with([], latestReviews={"nodes": [comment("sam")]}))
-  assert machine.not_ready_to_merge(commented) == "Nobody but the author has approved it yet."
+  assert machine.not_ready_to_merge(commented) == "Nobody has approved it yet."
 
 
 def test_a_missing_or_malformed_comment_read_leaves_no_comments_and_never_makes_the_read_incomplete():
@@ -113,7 +113,7 @@ def test_a_change_request_with_no_commit_blocks_and_never_approves():
 
 def test_the_authors_own_opinion_never_counts():
   found = facts([review("alex", "APPROVED")])
-  assert machine.not_ready_to_merge(found) == "Nobody but the author has approved it yet."
+  assert machine.not_ready_to_merge(found) == "Nobody has approved it yet."
 
 
 def test_role_follows_the_connected_account_id_and_only_a_reviewer_has_my_review():

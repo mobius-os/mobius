@@ -391,7 +391,7 @@ test('main-pane diff failures and binary changes have honest states', async () =
   assert.match(render({ query: { data: { binary: true } }, changed: true }), /Binary file changed/)
 })
 
-test('a shared repository of new files explains the summary while retaining expanded counts and versioning', () => {
+test('a shared repository of new files explains the summary while retaining expanded counts', () => {
   const markup = renderFinder({}, {
     available: true, repository_scope: 'shared', branch: 'main', truncated: false,
     line_stats: { available: true, additions: 121, deletions: 0 },
@@ -403,7 +403,7 @@ test('a shared repository of new files explains the summary while retaining expa
   assert.match(summary, /> New files<|>New files</)
   assert.match(summary, />1 file</)
   assert.doesNotMatch(summary, /121 additions/)
-  assert.match(changes, /History is off<\/span><button type="button">Turn on</)
+  assert.doesNotMatch(changes, /History is off|Turn on|>main</)
   assert.match(changes, /View changes in index.html, added[^]*121 additions and 0 deletions/)
 })
 
