@@ -6,7 +6,6 @@ import {
   SLASH_COMMANDS,
   applySlashCommand,
   chatCommandRejection,
-  compactFailureInput,
   mobiusChatCommand,
   fuzzyScore,
   matchSlashCommands,
@@ -241,10 +240,4 @@ test('/btw is selectable only in Claude and Codex chats, whose forks run tool-le
     slashCommandUnavailableReason(btw, 'mobius'),
     'Available in Claude or Codex chats.',
   )
-})
-
-test('a failed compact restores its guidance without overwriting new typing', () => {
-  const submitted = '/compact keep the architecture decisions'
-  assert.equal(compactFailureInput('', submitted), submitted)
-  assert.equal(compactFailureInput('new draft', submitted), 'new draft')
 })

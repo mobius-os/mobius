@@ -5,32 +5,24 @@ export default function ToolImageResult({ reference, preview }) {
   const current = preview?.reference === reference
     ? preview
     : { status: 'failed', src: '', width: 0, height: 0 }
-  const alt = reference?.filename || 'Viewed image'
 
   if (current.status !== 'ready') {
     return (
       <span className="chat__tool-image-status" role="status">
-        Image preview unavailable
+        {current.expired ? 'Preview expired' : 'Image preview unavailable'}
       </span>
     )
   }
 
   return (
-    <>
-      <ImagePreviewButton
-        src={current.src}
-        alt={alt}
-        buttonClassName="chat__tool-image-button"
-        imageClassName="chat__tool-image"
-        intrinsicWidth={current.width}
-        intrinsicHeight={current.height}
-        imageLoading="eager"
-      />
-      {reference.kind === 'scratch' && (
-        <span className="chat__tool-image-status">
-          Temporary preview · current file may change or expire
-        </span>
-      )}
-    </>
+    <ImagePreviewButton
+      src={current.src}
+      alt={reference?.filename || 'Viewed image'}
+      buttonClassName="chat__tool-image-button"
+      imageClassName="chat__tool-image"
+      intrinsicWidth={current.width}
+      intrinsicHeight={current.height}
+      imageLoading="eager"
+    />
   )
 }

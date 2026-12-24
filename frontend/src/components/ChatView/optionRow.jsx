@@ -37,15 +37,19 @@ export function numberMark({ number, role = 'radio', active = false }) {
  * a pointer began with: a tap that ends a text selection never picks.
  * `number`, when given, replaces the radio or checkbox glyph with a numbered
  * mark in the same shape (numberMark; the owner-requests list), and `tag` is
- * a quiet note after the label. `rowClass` names the row and its `--on`,
- * `--dim` and `--static` states: `qcard__opt`, a card's chip, unless a list
- * styles its rows as its own (the owner-requests block's `owner-requests__opt`).
+ * a quiet note after the label. `title`, when given, is the label as reading
+ * content that may hold links of its own: it stands beside the control, which
+ * is then the mark alone, named by it.
+ * `rowClass` names the row and its `--on`, `--dim` and `--static` states:
+ * `qcard__opt`, a card's chip, unless a list styles its rows as its own
+ * (the owner-requests block's `owner-requests__opt`).
  */
 export function optionRow({
   rowKey, label, description, descriptionId, role = 'radio', active = false,
   dimmed = false, inactive = false, selectionRef, onPick, onInternalNav,
-  number, tag, rowClass = 'qcard__opt',
+  number, tag, title, titleId, rowClass = 'qcard__opt',
 }) {
+  const shownTag = tag && <>{' '}<span className="qcard__opt-tag">{tag}</span></>
   const pick = (event) => {
     const selectionBeforePointer = selectionRef.current
     selectionRef.current = null
@@ -81,6 +85,7 @@ export function optionRow({
         role={role}
         aria-checked={active}
         aria-disabled={inactive || undefined}
+        aria-labelledby={title ? titleId : undefined}
         aria-describedby={description ? descriptionId : undefined}
         onClick={inactive ? undefined : pick}
         onKeyDown={inactive ? undefined : (event) => {
@@ -97,11 +102,9 @@ export function optionRow({
             />
           )
           : numberMark({ number, role, active })}
-        <span className="qcard__opt-label">
-          <InlineMarkdown text={label} />
-          {tag && <>{' '}<span className="qcard__opt-tag">{tag}</span></>}
-        </span>
+        {!title && <span className="qcard__opt-label"><InlineMarkdown text={label} />{shownTag}</span>}
       </div>
+      {title && <div className="qcard__opt-label" id={titleId}>{title}{shownTag}</div>}
       {description && (
         <div className="qcard__opt-desc" id={descriptionId}>
           <StandardMarkdown text={description} literalTags onInternalNav={onInternalNav} />

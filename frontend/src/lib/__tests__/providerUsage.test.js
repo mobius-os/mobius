@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { modelQueries, settingsQueries } from '../../hooks/queries.js'
+import { modelQueries, settingsQueries, usageRecoveryInterval, USAGE_RECOVERY_INTERVAL_MS } from '../../hooks/queries.js'
 import ProviderUsage from '../../components/SettingsView/ProviderUsage.jsx'
 import {
   clampUsagePercent,
@@ -263,4 +263,12 @@ test('a credit balance keeps enough precision that a small balance is never show
   assert.equal(formatCreditBalance('0 credits'), '0 credits')
   assert.equal(formatCreditBalance('-0.4 credits'), '-0.4 credits')
   assert.equal(formatCreditBalance('lots'), 'lots')
+})
+
+test('a refused or outdated usage reading is asked for again until a fresh one arrives', () => {
+  assert.equal(usageRecoveryInterval({ state: 'unavailable', refused: true, stale: false, windows: [] }), USAGE_RECOVERY_INTERVAL_MS)
+  assert.equal(usageRecoveryInterval({ state: 'unavailable', stale: false, windows: [] }), false, 'a plan with nothing to read is not polled')
+  assert.equal(usageRecoveryInterval({ state: 'ready', stale: true, windows: [] }), USAGE_RECOVERY_INTERVAL_MS)
+  assert.equal(usageRecoveryInterval({ state: 'ready', stale: false, windows: [] }), false)
+  assert.equal(usageRecoveryInterval(undefined), false, 'the first read is already on its way')
 })

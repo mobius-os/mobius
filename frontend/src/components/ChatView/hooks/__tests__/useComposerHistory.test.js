@@ -24,7 +24,7 @@ function mountComposer({ value = '', saveOutcome = 'saved', queue = QUEUE } = {}
     queuedMessages: queue,
     showValue: next => { props.value = next; hook.rerender() },
     saveQueued: (cid, text, chips) => {
-      saves.push({ cid, text, ...(chips ? { chips } : {}) })
+      saves.push({ cid, text, ...(chips.length ? { chips } : {}) })
       return new Promise(resolve => { resolveSave = resolve })
     },
   }
@@ -196,4 +196,25 @@ test('Enter cannot save just the text while a photo edit is still uploading', ()
   box.type('changed')
   assert.equal(box.current.submit([{ name: 'photo.png', status: 'uploading' }]), 'handled')
   assert.deepEqual(box.saves, [])
+})
+
+test('taking a file off a queued message is an edit of its own', async () => {
+  const saved = name => ({ name, saved: true, status: 'done' })
+  const queue = [{ cid: 'q1', content: 'Look', attachments: [{ name: 'a.png' }, { name: 'b.png' }] }]
+  const box = mountComposer({ value: 'my draft', queue })
+  box.current.open('q1')
+  box.current.submit([saved('a.png'), saved('b.png')])
+  assert.deepEqual(box.saves, [], 'nothing changed, nothing to save')
+  assert.equal(box.props.value, 'my draft')
+
+  box.current.open('q1')
+  box.current.submit([saved('b.png')])
+  assert.deepEqual(box.saves, [{ cid: 'q1', text: 'Look', chips: [saved('b.png')] }])
+  await box.settleSave()
+
+  box.current.open('q1')
+  box.type('')
+  box.current.submit([])
+  assert.equal(box.current.note, QUEUED_SAVE_NOTES.empty, 'neither text nor files left')
+  assert.equal(box.saves.length, 1)
 })

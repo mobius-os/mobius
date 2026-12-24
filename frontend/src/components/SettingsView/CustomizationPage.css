@@ -64,12 +64,11 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: var(--swatch);
+  background: var(--swatch, var(--muted));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
 }
-/* "Theme": no colour of its own, the theme's accent stays. */
-.customize__swatch--theme { color: var(--bg); }
-.customize__swatch--theme .customize__dot { background: var(--muted); }
+/* The theme's accent is written in a form Settings cannot show. */
+.customize__swatch--unread { color: var(--bg); }
 
 .customize__swatch[aria-checked="true"] .customize__dot {
   box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);

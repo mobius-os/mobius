@@ -510,24 +510,38 @@ def _app_tool_listings() -> list[dict[str, Any]]:
   return _validated_app_tool_listings(catalogue)
 
 
-def _tool_definition(name: str) -> dict[str, Any]:
-  """A contract definition, or the run's role's own view of it when it has one."""
-  role = "helper" if _app_agent_tools() is None and not _offered_as_owner() else None
-  return _CONTRACT.ROLE_DEFINITIONS.get(role, {}).get(name) or _TOOL_DEFINITIONS[name]
+# The providers spawn_agent may name, comma-separated, from the backend's live
+# registry (providers.selectable_provider_ids).
+HELPER_PROVIDERS_ENV = "MOBIUS_HELPER_PROVIDERS"
 
 
-def _app_tool_definition(names: list[str]) -> dict[str, Any]:
-  """``app_tool`` with the live names it reaches."""
-  definition = _TOOL_DEFINITIONS[APP_TOOL]
+def _with_live_enum(definition: dict[str, Any], argument: str, values: list[str]) -> dict[str, Any]:
+  """A definition whose ``argument`` accepts exactly this run's live values."""
   schema = definition["inputSchema"]
   properties = schema["properties"]
   return {
     **definition,
     "inputSchema": {
       **schema,
-      "properties": {**properties, "tool": {**properties["tool"], "enum": names}},
+      "properties": {**properties, argument: {**properties[argument], "enum": values}},
     },
   }
+
+
+def _tool_definition(name: str) -> dict[str, Any]:
+  """A contract definition, or the run's role's own view of it when it has one,
+  with spawn_agent's providers filled in."""
+  role = "helper" if _app_agent_tools() is None and not _offered_as_owner() else None
+  definition = _CONTRACT.ROLE_DEFINITIONS.get(role, {}).get(name) or _TOOL_DEFINITIONS[name]
+  if name != SPAWN_AGENT_TOOL:
+    return definition
+  providers = [p for p in (_run_environ().get(HELPER_PROVIDERS_ENV) or "").split(",") if p]
+  return _with_live_enum(definition, "provider", providers) if providers else definition
+
+
+def _app_tool_definition(names: list[str]) -> dict[str, Any]:
+  """``app_tool`` with the live names it reaches."""
+  return _with_live_enum(_TOOL_DEFINITIONS[APP_TOOL], "tool", names)
 
 
 def _tools_list_result() -> dict[str, Any]:

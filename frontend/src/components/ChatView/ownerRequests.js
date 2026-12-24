@@ -84,6 +84,24 @@ export function approvingOption(request) {
   return options.length === 2 && yes.length === 1 ? yes[0] : null
 }
 
+/**
+ * A request's prompt with each pull request it names in full (owner/repo#12,
+ * which the platform links) as that link, and the links left to list below it.
+ * A prompt with code or links of its own is left as written.
+ */
+export function linkedPrompt({ prompt = '', links = [] }) {
+  if (/[`[]/.test(prompt)) return { prompt, links }
+  let text = prompt
+  const left = links.filter(({ url }) => {
+    const [, repo, number] = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(url) || []
+    if (!repo) return true
+    const before = text
+    text = text.replace(new RegExp(`(^|[^\\w./-])(${repo.replaceAll('.', '\\.')}#${number})(?!\\d)`, 'i'), (_, lead, name) => `${lead}[${name}](${url})`)
+    return text === before
+  })
+  return { prompt: text, links: left }
+}
+
 /** The entries drawn together as the approvals checklist: every approval a
  * tick can answer, once there are at least two. One alone is an ordinary
  * entry. */
@@ -344,11 +362,14 @@ export function ownerRequestsReducer(state, action) {
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
-      // where they were; the block holds nothing of them.
+      // where they were; the block holds nothing of them. A list with no
+      // record of its own (`keep`, the all-chats approvals) shows them as sent.
       const ids = sendingIds(state)
       const drafts = { ...state.drafts }
       for (const id of ids) delete drafts[id]
-      return { ...state, held: withoutHeld(state, ids), drafts, submitting: false, cid: null }
+      const held = withoutHeld(state, ids)
+      if (action.keep) for (const id of ids) held[id] = { ...state.held[id], status: SENT }
+      return { ...state, held, drafts, submitting: false, cid: null }
     }
     case 'submit_refused': {
       const ids = sendingIds(state)
@@ -473,7 +494,7 @@ export function answeredBlockView(answers, attachments = []) {
       index,
       request,
       state: SENT,
-      ...(pressed ? { restartStatus: item.restart } : {}),
+      ...(pressed ? { restartStatus: item.restart, restartReason: item.restart_reason } : {}),
       answer: { selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '' },
       // A file names the request it answers; older records only its name.
       files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)
@@ -488,6 +509,10 @@ export function answeredBlockView(answers, attachments = []) {
 export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
+
+/** Whether a record is an approval the owner gave in a message they typed,
+ * spent by a reply while it worked (`stage_owner_message_record`). */
+export const isMessageApproval = msg => isAnswerRecord(msg) && msg.continuation_reason === 'owner_message_approval'
 
 /** The ids the records in `messages` name: with `closures`, every request
  * they settle or close (an answer of any kind, an unanswered closure);
@@ -745,6 +770,9 @@ export function askedItem(request) {
  * Where each answer record is drawn (index of the row it follows). A record
  * carries the reply site where the block was answered. Its saved position
  * is the fallback for older records or when that reply is outside this page.
+ * An approval given in a message answered no block: it stays where it was
+ * saved, just above the reply that used it. The site it was saved with is the
+ * last finished reply, which is above the message that approved it.
  */
 export function recordPlaces(messages, { rootOf }) {
   const places = new Map()
@@ -757,7 +785,7 @@ export function recordPlaces(messages, { rootOf }) {
     lastByRoot.set(root, i)
   })
   messages.forEach((msg, i) => {
-    if (!isAnswerRecord(msg)) return
+    if (!isAnswerRecord(msg) || isMessageApproval(msg)) return
     const askedRun = typeof msg.owner_block_run_id === 'string' ? msg.owner_block_run_id : null
     if (askedRun) {
       const target = lastByRoot.get(askedRun) ?? -1

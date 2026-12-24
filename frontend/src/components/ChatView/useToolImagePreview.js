@@ -1,19 +1,29 @@
 /* Resolve and decode a viewed image before its disclosure changes layout. */
 import { useEffect, useRef, useState } from 'react'
-import { apiUrl } from '../../api/client.js'
+import { apiUrl, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
-import { sameImageReference } from './toolImageResult.js'
+import { fetchLazyText } from './lazySidecar.js'
+import { inlineImageReference, sameImageReference } from './toolImageResult.js'
 
 const EMPTY_PREVIEW = {
   reference: null,
+  fallback: null,
   status: 'idle',
   src: '',
   width: 0,
   height: 0,
+  expired: false,
 }
 
-async function sourceForReference(reference) {
+async function sourceForReference(reference, signal) {
   if (reference.kind === 'inline') return reference.src
+  if (reference.kind === 'stored') {
+    const { text } = await fetchLazyText(
+      `${chatPath(reference.chatId)}/tool-output/${encodeURIComponent(reference.filename)}`,
+      { signal },
+    )
+    return inlineImageReference(text)?.src || ''
+  }
 
   const tokenParam = await mediaTokenParam(reference.chatId)
   if (!tokenParam) return ''
@@ -72,27 +82,48 @@ export function useStableImageReference(reference) {
   return stableRef.current
 }
 
-/** Prepare only the image the owner is interacting with. */
+/** Prepare one picture for display. `fallback` names a second source of the
+ * same picture, loaded only when the first cannot be shown. A failed preview
+ * is `expired` when the step's stored result, its last source, is gone for
+ * good; any other failure is tried again once `retry` changes or it is next
+ * enabled. */
 export function useToolImagePreview(reference, {
   enabled = false,
+  fallback: fallbackSource = null,
+  retry = null,
   onSettled,
 } = {}) {
+  const fallback = useStableImageReference(fallbackSource)
   const [preview, setPreview] = useState(EMPTY_PREVIEW)
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
+  // Only a failed picture is asked for again; one still loading carries on.
+  const [attempt, setAttempt] = useState(0)
+  const retryRef = useRef(retry)
+  useEffect(() => {
+    if (retryRef.current === retry) return
+    retryRef.current = retry
+    if (preview.status === 'failed') setAttempt(value => value + 1)
+  }, [retry, preview.status])
 
   useEffect(() => {
     if (!reference) {
       setPreview(EMPTY_PREVIEW)
       return undefined
     }
-    if (!enabled) return undefined
+    if (!enabled) {
+      if (preview.status === 'failed') setPreview(EMPTY_PREVIEW)
+      return undefined
+    }
     if (
       preview.reference === reference
-      && (preview.status === 'ready' || preview.status === 'failed')
+      && (preview.status === 'ready' || (
+        preview.status === 'failed' && preview.fallback === fallback && preview.attempt === attempt
+      ))
     ) return undefined
 
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
     let image = null
     setPreview({
       reference,
@@ -100,12 +131,18 @@ export function useToolImagePreview(reference, {
       src: '',
       width: 0,
       height: 0,
+      fallback,
     })
 
-    sourceForReference(reference)
+    const load = source => sourceForReference(source, signal)
       .then(src => decodeImage(src, value => { image = value }))
+    load(reference)
+      .catch(error => {
+        if (signal.aborted || !fallback) throw error
+        return load(fallback)
+      })
       .then(({ src, width, height }) => {
-        if (cancelled) return
+        if (signal.aborted) return
         onSettledRef.current?.()
         setPreview({
           reference,
@@ -113,10 +150,11 @@ export function useToolImagePreview(reference, {
           src,
           width,
           height,
+          fallback,
         })
       })
-      .catch(() => {
-        if (cancelled) return
+      .catch(error => {
+        if (signal.aborted) return
         onSettledRef.current?.()
         setPreview({
           reference,
@@ -124,14 +162,17 @@ export function useToolImagePreview(reference, {
           src: '',
           width: 0,
           height: 0,
+          expired: error?.status === 404,
+          fallback,
+          attempt,
         })
       })
 
     return () => {
-      cancelled = true
+      controller.abort()
       if (image && !image.complete) image.src = ''
     }
-  }, [enabled, reference])
+  }, [enabled, reference, fallback, attempt])
 
   return preview.reference === reference
     ? preview

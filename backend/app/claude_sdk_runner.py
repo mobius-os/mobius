@@ -46,6 +46,10 @@ Design choices:
 - That custom prompt reaches the CLI through `--system-prompt-file`, never as
   a `--system-prompt` argument: Linux refuses to start a process with any
   single argument of 128 KiB or more, so a long prompt would stop every turn.
+- The prompt is the chat's snapshot and register, Claude Code's dynamic
+  boundary line, then the session's startup context and deliverables path
+  (`_claude_system_prompt`). Claude caches each side of the boundary as its own
+  block, so new chats reuse the fixed part instead of writing it again.
 - A top-level owner turn's connected client may be kept for the same chat's
   next turn, which then skips starting the CLI and its control server
   (`claude_warm`). Such a process holds no turn's identity: each turn's
@@ -69,6 +73,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from uuid import uuid4
 from typing import Any, Literal
@@ -346,6 +351,32 @@ def _system_prompt_with_register(skill_text: str) -> str:
   return skill_text.rstrip() + "\n\n" + register + "\n"
 
 
+# Claude Code splits a `--system-prompt(-file)` at the first line that is only
+# this marker, after trimming whitespace, into two system blocks that are
+# cached separately, and drops that line (Claude Code 2.1.275, or 2.1.334
+# through a gateway). Any later marker line stays in the text. Claude caches a
+# block only whole, so everything before the marker must be identical for every
+# chat with the same constitution and installed apps; then a new chat reads it
+# from the cache instead of writing it again.
+_DYNAMIC_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+_BOUNDARY_LINE = re.compile(
+  rf"^(?:[^\S\n]|\ufeff)*{_DYNAMIC_BOUNDARY}(?:[^\S\n]|\ufeff)*$", re.MULTILINE,
+)
+
+
+def _claude_system_prompt(skill_text: str, *per_session: str) -> str:
+  """The chat's fixed prompt, then the cache boundary, then this session's parts.
+
+  A marker line inside any part (an app fragment, a custom prompt, a recent
+  chat summary) is blanked, so only the boundary placed here splits the prompt.
+  """
+  fixed = _BOUNDARY_LINE.sub("", _system_prompt_with_register(skill_text))
+  session = "\n\n".join(
+    _BOUNDARY_LINE.sub("", part).strip() for part in per_session if part.strip()
+  )
+  return f"{fixed.rstrip()}\n\n{_DYNAMIC_BOUNDARY}\n\n{session}\n"
+
+
 @contextmanager
 def _system_prompt_file(text: str) -> Iterator[str]:
   """Yield the path the Claude CLI reads its system prompt from.
@@ -550,8 +581,11 @@ _PER_TURN_OPTIONS = frozenset({
   "resume", "fork_session", "resume_session_at",
 })
 # The chat's scratch is stable for the chat, and the CLI's own temporary files
-# belong on that bounded volume too, so the process keeps it.
-_WARM_PROCESS_KEEPS = ("TMPDIR", "TMP", "TEMP")
+# belong on that bounded volume too, so the process keeps it. The control
+# server lists spawn_agent's providers once, from the process's environment;
+# that list is non-secret and part of the fingerprint, so a change of it
+# starts a new process.
+_WARM_PROCESS_KEEPS = ("TMPDIR", "TMP", "TEMP", "MOBIUS_HELPER_PROVIDERS")
 
 
 def _warm_process_env(env: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
@@ -1098,12 +1132,29 @@ class ActiveClaudeClient:
       # consumption even when the write reported an ambiguous failure.
       attempt.write_failed = True
 
-  async def consume_steer(self, message: UserMessage, sink) -> None:
-    """Commit only a root replay, atomically against Stop's pending clear."""
+  async def consume_steer(self, message: Any, sink) -> None:
+    """Commit replayed inputs as one cut, atomically against Stop's clear.
+
+    Called for every SDK message, before it is dispatched. Claude replays all
+    the inputs it picked up at one step back to back, so a replay is held while
+    another input is still outstanding and the next root message of any other
+    kind ends the group. Owner messages sent one after another then reach the
+    transcript as the one combined message their provisional row showed.
+    """
     if not is_root_conversation_message(message):
       return
-    attempt = self._steers.get(message.uuid)
-    if attempt is None or attempt.consumed:
+    attempt = (
+      self._steers.get(message.uuid) if isinstance(message, UserMessage) else None
+    )
+    if attempt is not None and not attempt.consumed:
+      attempt.consumed = True
+      if any(not other.consumed for other in self._steers.values()):
+        return
+    held = [
+      other for other in self._steers.values()
+      if other.consumed and not other.committed
+    ]
+    if not held:
       return
     from app.chat_queue import get_lock
 
@@ -1112,9 +1163,10 @@ class ActiveClaudeClient:
       # Checking only interrupt_requested would append an already-cleared cid
       # in that gap, duplicating the frontend's deliberate resend.
       if not self.is_steerable:
-        self._reject_steer(attempt)
+        for other in held:
+          other.consumed = False
+          self._reject_steer(other)
         return
-      attempt.consumed = True
       await _seal_steer_split(sink, self, self.chat_id)
 
   async def settle_response(self) -> bool:
@@ -1395,17 +1447,31 @@ async def _seal_steer_split(bc, active_client, chat_id: str) -> None:
   An SDK write or terminal cannot prove consumption. Failed writes and missing
   replays keep their durable pending rows, rather than manufacturing delivery
   in a finally block. Consumed rows survive a failed seal for teardown retry.
+  Everything consumed since the last cut is one cut, so its visible rows share
+  one provider batch; a guest's input stays apart, as in queue promotion.
   """
   from app.chat_event_sink import commit_steer_cut
 
-  for attempt in list(active_client._steers.values()):
-    if not attempt.consumed or attempt.committed:
-      continue
-    if attempt.user_msgs:
+  consumed = [
+    attempt for attempt in active_client._steers.values()
+    if attempt.consumed and not attempt.committed
+  ]
+  for _grant, group in groupby(
+    consumed,
+    key=lambda attempt: next(
+      (row.get("_browser_grant_id") for row in attempt.user_msgs), None,
+    ),
+  ):
+    attempts = list(group)
+    rows = [row for attempt in attempts for row in attempt.user_msgs]
+    if rows:
       await commit_steer_cut(
-        chat_id, attempt.user_msgs, attempt.consume_pending_cids, sink=bc,
+        chat_id, rows,
+        [cid for attempt in attempts for cid in attempt.consume_pending_cids],
+        sink=bc,
       )
-    attempt.committed = True
+    for attempt in attempts:
+      attempt.committed = True
 
 
 def _skill_file_read_name(
@@ -1644,7 +1710,8 @@ async def run_claude_sdk_turn(
     skill_text: Möbius skill/system prompt text, passed as the system
       prompt on every turn (including resumes).
     session_start_context: One-time context for a fresh session's first
-      turn (chat.py's startup context), appended to the system prompt. The
+      turn (chat.py's startup context), placed after the system prompt's
+      cache boundary (`_claude_system_prompt`). The
       session's next turn resumes without it, which a process started with
       it cannot do, so such a process is never kept (claude_warm).
     run_generation: The chat run generation this turn was admitted for. A
@@ -2204,12 +2271,9 @@ async def run_claude_sdk_turn(
     )
     options_kwargs = {
       # A room reaches the chat's deliverables inbox too (Room.outbox).
-      "system_prompt": (
-        _system_prompt_with_register(
-          f"{skill_text}\n\n{session_start_context}" if session_start_context
-          else skill_text
-        ).rstrip()
-        + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
+      "system_prompt": _claude_system_prompt(
+        skill_text, session_start_context,
+        generated_files.delivery_instruction(generated_dir),
       ),
       "resume": session_id if session_id is not None else None,
       "cwd": cwd,
@@ -2572,8 +2636,7 @@ async def run_claude_sdk_turn(
             incoming_session_id = getattr(sdk_msg, "session_id", None)
             if incoming_session_id and incoming_session_id != current_session_id:
               await _persist_session_id(chat_id, incoming_session_id)
-          if isinstance(sdk_msg, UserMessage):
-            await active_client.consume_steer(sdk_msg, bc)
+          await active_client.consume_steer(sdk_msg, bc)
           if isinstance(sdk_msg, RateLimitEvent):
             _resets = getattr(sdk_msg.rate_limit_info, "resets_at", None)
             if _resets is not None:

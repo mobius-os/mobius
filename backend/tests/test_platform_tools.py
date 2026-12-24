@@ -238,6 +238,8 @@ def test_control_server_configs_share_one_script_and_no_secret_arguments():
     # Non-secret calling-turn selection and delegation identity.
     "MOBIUS_AGENT_PROVIDER", "MOBIUS_AGENT_MODEL", "MOBIUS_AGENT_EFFORT",
     "MOBIUS_DELEGATION_ID",
+    # Non-secret list of the providers spawn_agent offers.
+    "MOBIUS_HELPER_PROVIDERS",
     # Non-secret menu of a confined app agent's declared tools.
     "MOBIUS_AGENT_TOOLS", "MOBIUS_AGENT_APP_TOOLS",
     # Non-secret capture context for the screenshot tool.
@@ -530,6 +532,45 @@ def test_defer_tool_records_a_quiet_hold_not_ready_work_or_a_terminal_outcome(mo
   assert "On hold: Tests deferred by owner" in receipt and "End normally" in receipt
   assert "Ready:" not in receipt and "Outcome:" not in receipt
   assert "defer" in control._TOOL_DEFINITIONS[control.UPDATE_GOAL_TOOL]["inputSchema"]["properties"]
+
+
+def test_spawn_agent_offers_the_live_providers_including_app_ones(monkeypatch):
+  """Apps register providers at runtime, so the enum is the run's live list."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  monkeypatch.setenv("MOBIUS_HELPER_PROVIDERS", "claude,codex,acme")
+  control = _control_module()
+  listed = {tool["name"]: tool for tool in control._tools_list_result()["tools"]}
+  provider = listed[control.SPAWN_AGENT_TOOL]["inputSchema"]["properties"]["provider"]
+  assert provider["enum"] == ["claude", "codex", "acme"]
+  args = {"name": "review", "task": "Check it."}
+  assert control._check_arguments(control.SPAWN_AGENT_TOOL, {**args, "provider": "acme"})
+  with pytest.raises(control.ToolRefusal):
+    control._check_arguments(control.SPAWN_AGENT_TOOL, {**args, "provider": "mobius"})
+  # The shared contract definition stays free of any one run's list.
+  assert "enum" not in control._TOOL_DEFINITIONS[control.SPAWN_AGENT_TOOL][
+    "inputSchema"]["properties"]["provider"]
+
+
+def test_selectable_provider_ids_follow_the_owner_switch(tmp_path):
+  from app import providers
+  assert providers.selectable_provider_ids(str(tmp_path)) == list(providers.PROVIDERS)
+  (tmp_path / "shared").mkdir()
+  (tmp_path / "shared" / "agent-settings.json").write_text(
+    json.dumps({"model_providers_enabled": {"codex": False}}), encoding="utf-8",
+  )
+  assert providers.selectable_provider_ids(str(tmp_path)) == [
+    pid for pid in providers.PROVIDERS if pid != "codex"
+  ]
+
+
+def test_a_confined_app_agent_is_offered_only_the_room_providers(monkeypatch, tmp_path):
+  """routes/delegations.py refuses an app agent's helper on any other provider."""
+  from app import chat, providers
+  from app.agent_roles import ROOM_PROVIDERS
+  monkeypatch.setitem(providers.PROVIDERS, "app-7", object())
+  assert "app-7" in chat.helper_providers_env(str(tmp_path), confined=False).split(",")
+  confined = chat.helper_providers_env(str(tmp_path), confined=True).split(",")
+  assert confined == [pid for pid in providers.PROVIDERS if pid in ROOM_PROVIDERS]
 
 
 def test_platform_control_tools_are_marked_always_loaded(monkeypatch):

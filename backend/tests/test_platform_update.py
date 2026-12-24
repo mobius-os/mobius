@@ -12078,6 +12078,160 @@ def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone
   assert pu.platform_update_preview(platform)["actionable"] is True
 
 
+# A Git command that was cut off leaves its index lock behind. The swap takes
+# that lock, for an image update in the new container's boot, so every boot of
+# that image failed until the host rolled the container back.
+
+
+def _leave_index_lock(platform: Path) -> Path:
+  lock = platform / ".git" / "index.lock"
+  lock.touch()
+  return lock
+
+
+def test_starting_an_update_with_a_leftover_git_lock_refuses_with_nothing_changed(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  lock = _leave_index_lock(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.platform_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _served_sha(platform) == current
+  assert lock.exists()
+
+
+def test_a_prepared_image_update_is_not_dispatched_with_a_leftover_git_lock(
+  clone_env, monkeypatch,
+):
+  monkeypatch.setattr(pu, "_INDEX_LOCK_GRACE_SECONDS", 0)
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.prepared_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+  assert lock.exists()
+
+  lock.unlink()
+  assert pu.prepared_update_preview(platform)["operation"] == "finish"
+
+
+def _on_each_lock_poll(monkeypatch, act) -> None:
+  """Run ``act`` where the wait for Git sleeps. ``subprocess`` sleeps through
+  the same function while a Git process ends, for its own shorter times."""
+  sleep = pu.time.sleep
+  monkeypatch.setattr(pu.time, "sleep", lambda seconds: (
+    act() if seconds == pu._INDEX_LOCK_POLL_SECONDS else sleep(seconds)))
+
+
+def test_a_git_command_that_finishes_in_time_does_not_refuse_the_update(
+  clone_env, monkeypatch,
+):
+  """Agents run Git in the served checkout all the time: its lock is there
+  for a moment, and must not cost a scheduled update its night."""
+  _origin, platform = clone_env
+  lock = _leave_index_lock(platform)
+  _on_each_lock_poll(monkeypatch, lambda: lock.unlink(missing_ok=True))
+
+  pu.wait_for_swappable_source(platform)
+
+  assert not lock.exists()
+
+
+@pytest.mark.parametrize("head_moves_a_look_later", [False, True])
+def test_a_branch_switched_while_waiting_for_git_refuses_the_dispatch(
+  clone_env, monkeypatch, head_moves_a_look_later,
+):
+  """The Git command waited for may be the one leaving main. It frees the
+  index just before it moves HEAD, so one free look is not enough either."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  lock = _leave_index_lock(platform)
+  published = []
+  steps = [
+    lambda: lock.unlink(),
+    lambda: _git(platform, "checkout", "-b", "work"),
+  ]
+  if not head_moves_a_look_later:
+    release, switch = steps
+    steps = [lambda: (release(), switch())]
+  _on_each_lock_poll(monkeypatch, lambda: steps.pop(0)() if steps else None)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+
+
+@pytest.mark.parametrize("head", [None, "damaged\n"])
+def test_a_checkout_git_cannot_read_is_refused_by_the_check_not_the_wait(
+  clone_env, head,
+):
+  """The wait decides nothing, so it must not fail before the check that says
+  what to do."""
+  _origin, platform = clone_env
+  path = platform / ".git" / "HEAD"
+  path.unlink()
+  if head is not None:
+    path.write_text(head)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.wait_for_swappable_source(platform)
+
+
+def test_the_check_that_decides_never_waits_for_git(clone_env, monkeypatch):
+  """The chat writer runs it, and every other chat's save waits behind it."""
+  _origin, platform = clone_env
+  _leave_index_lock(platform)
+  _on_each_lock_poll(monkeypatch, lambda: pytest.fail("waited"))
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_locked"):
+    pu.require_swappable_source(platform)
+
+
+def test_a_git_lock_does_not_block_review_when_nothing_is_offered(clone_env):
+  _origin, platform = clone_env
+  _git(platform, "fetch", "origin")
+  _leave_index_lock(platform)
+
+  assert pu.platform_update_preview(platform)["actionable"] is False
+
+
+def test_the_locked_source_refusal_tells_the_owner_how_to_recover():
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_source_locked"))
+
+  assert detail["code"] == "platform_source_locked"
+  assert detail["message"] == pu.SOURCE_LOCKED_MESSAGE
+  assert "index.lock" in detail["message"]
+
+
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
   from app.routes.platform import _plan_error_detail
 
@@ -12098,3 +12252,134 @@ def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
   assert detail["code"] == "platform_main_held_elsewhere"
   assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
   assert "free main" in detail["message"] and "switch" not in detail["message"]
+
+
+# ── A Git checkout made inside Möbius's code is never removed whole ─────────
+
+def _make_checkout(path: Path, committed: bool) -> dict:
+  """A Git checkout at ``path``, with or without a commit, and every file in
+  it, its own Git directory included."""
+  path.mkdir(parents=True)
+  _git(path, "init", "-q")
+  (path / "idea.txt").write_text("not committed yet\n")
+  if committed:
+    _git(path, "add", "idea.txt")
+    _git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "idea")
+    (path / "idea.txt").write_text("edited, not committed\n")
+  return _all_files(path)
+
+
+def _all_files(path: Path) -> dict:
+  return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("action", ["finish", "cancel"])
+@pytest.mark.parametrize("place", ["experiments", "frontend/dist/experiments"], ids=["beside the source", "ignored"])
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_a_parked_update_never_removes_a_checkout_made_in_its_resolver_copy(
+  clone_env, committed, place, action,
+):
+  """Finishing or cancelling removes the resolver's copy whole, which would
+  delete a checkout inside it with its history and uncommitted files, and no
+  snapshot holds those. Both refuse and leave it all parked."""
+  origin, platform = clone_env
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'"),
+  })
+  _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'"),
+  })
+  assert pu.reconcile_clone(platform).status == "conflict"
+  served = _served_sha(platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  kept = _make_checkout(worktree / place, committed)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
+    if action == "finish":
+      pu.continue_platform_overlay_update(platform)
+    else:
+      pu.cancel_unfinished_update(platform)
+
+  assert _all_files(worktree / place) == kept
+  assert _served_sha(platform) == served
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_an_image_revert_stops_rather_than_remove_a_checkout_in_the_resolver_copy(
+  clone_env, tmp_path, committed,
+):
+  """Boot's revert of an image that failed its startup check removes the
+  late-edit resolver's copy. With a checkout inside it boot stops, journal
+  kept, until that checkout is moved out."""
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  kept = _make_checkout(resolver / "experiments", committed)
+  _boot_image(record["snapshot"])
+
+  with pytest.raises(pu.BootTransactionError):
+    pu.settle_prepared_update_for_this_image(platform)
+
+  assert _all_files(resolver / "experiments") == kept
+  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
+  shutil.move(resolver / "experiments", tmp_path / "experiments")
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  assert not resolver.exists()
+  assert _all_files(tmp_path / "experiments") == kept
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_boot_stops_before_removing_a_checkout_where_a_file_returns(
+  clone_env, tmp_path, monkeypatch, committed,
+):
+  """An interrupted update removed the tracked file ``box``; a checkout then
+  appeared at ``box/nested/``. Putting the previous source back writes
+  ``box`` over it, and a forced checkout would delete it whole. Boot stops
+  first, journal kept, and recovers once the checkout is moved out."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"box": "a tracked file\n"})
+  assert pu.reconcile_clone(platform).status == "updated"
+  previous = _served_sha(platform)
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'update'\n"}, deletes=["box"])
+
+  def died(*_args, **_kwargs):
+    raise RuntimeError("stopped before the update was proven")
+
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", died)
+    assert pu.reconcile_clone(platform).status == "error"
+  assert pu.RECONCILE_PRE_FLAG.exists() and not (platform / "box").exists()
+  marked = pu._read_reconcile_pre()
+  kept = _make_checkout(platform / "box/nested", committed)
+
+  with pytest.raises(Exception):
+    pu.boot_guard_clean_served_tree(platform)
+
+  assert pu._read_reconcile_pre() == marked
+  assert _all_files(platform / "box/nested") == kept
+  shutil.move(platform / "box", tmp_path / "box")
+  pu.boot_guard_clean_served_tree(platform)
+  assert _served_sha(platform) == previous
+  assert (platform / "box").read_text() == "a tracked file\n"
+  assert _all_files(tmp_path / "box/nested") == kept
+
+
+def test_changes_saved_by_an_earlier_version_stay_reachable_through_updates(clone_env):
+  """Möbius once kept local changes under ``saved-*`` refs. Nothing makes or
+  restores them now, but an update never drops one, and status names it."""
+  origin, platform = clone_env
+  served = _served_sha(platform)
+  saved = _local_commit(platform, edits={"backend/app/mine.py": "MINE = 1\n"})
+  _git(platform, "reset", "-q", "--hard", served)
+  ref = f"{pu._SET_ASIDE_PREFIX}/saved-20261222T201500000000Z-main-{served[:8]}"
+  _git(platform, "update-ref", ref, saved)
+
+  for turn in range(5):
+    _local_commit(platform, edits={f"local{turn}.txt": f"{turn}\n"})
+    _advance_origin(origin, edits={"upstream.txt": f"{turn}\n"})
+    assert pu.reconcile_clone(platform).status == "updated"
+
+  assert _git(platform, "rev-parse", ref).stdout.strip() == saved
+  assert ref in pu.platform_status(platform)["recovery_refs"]

@@ -86,12 +86,24 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   const applyRun = useRef(null)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
 
+  // An attempt's error lasts while the update stays in the state it was reported
+  // in: the first status read after it. Once a later read finds other work moved
+  // the update on, it would sit under a reason it no longer explains. Failing to
+  // read, or finding nothing changed, keeps it.
+  const errorState = useRef(null)
+  useEffect(() => { errorState.current = null }, [error, errorCode])
+
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
     try {
       const body = await responseBody(await api.platform.status())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
       setPlatform(body)
       cachePlatform(body)
+      const state = JSON.stringify([
+        body.state, body.contained_upstream_sha, body.unfinished_update?.target_sha,
+      ])
+      if (errorState.current === null) errorState.current = state
+      else if (errorState.current !== state && !pending.current) { setError(''); setErrorCode('') }
       return body
     } catch {
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
@@ -203,7 +215,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   async function check() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('checking'); setError(''); setNotice(''); setCheckResult('')
+    setPhase('checking'); setError(''); setErrorCode(''); setNotice(''); setCheckResult('')
     const results = await Promise.allSettled([
       (async () => {
         const body = await responseBody(await api.platform.check())
@@ -364,7 +376,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
 
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
-  async function cancel({ onRefused } = {}) {
+  async function cancel() {
     if (pending.current || busy) return false
     pending.current = true
     setPhase('cancelling'); setError('')
@@ -372,12 +384,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       await responseBody(await api.platform.cancelUnfinishedUpdate())
       await refreshPlatform()
       return true
-    } catch (cause) {
-      const message = cause.message || 'Could not cancel this update.'
-      setError(message)
-      onRefused?.(message)
-      return false
-    } finally { pending.current = false; setPhase('idle') }
+    } catch (cause) { setError(cause.message || 'Could not cancel this update.'); return false }
+    finally { pending.current = false; setPhase('idle') }
   }
 
   // The owner's decision to keep a new container whose replacement can no

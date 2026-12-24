@@ -6,16 +6,6 @@
 
 const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 
-/**
- * Two installed apps may share a name; a grant or request must still say
- * which one it is, so a shared name carries the app's number.
- */
-export function distinctAppNames(apps) {
-  const counts = {}
-  for (const app of apps) counts[app.name] = (counts[app.name] || 0) + 1
-  return apps.map(app => (counts[app.name] > 1 ? { ...app, name: `${app.name} (#${app.id})` } : app))
-}
-
 export function appLabel(names, id) {
   return names[id] || `App ${id}`
 }
