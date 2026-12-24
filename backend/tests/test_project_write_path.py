@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from tests.memory_peaks import settled_traced_peak
 
 
 def _rev(text: str) -> str:
@@ -1796,23 +1797,22 @@ def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeyp
 
 @pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
 def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
-  import tracemalloc
   import zlib
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"old\n")
   blob = project_versions._blob_path(project_id, revision)
   if damage == "inflates past the limit":
-    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+    damaged = zlib.compress(bytes(32 * 1024 * 1024), 9)
   else:
-    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+    damaged = os.urandom(8 * 1024 * 1024)
 
-  tracemalloc.start()
-  try:
-    assert project_versions.keep(project_id, b"old\n") == revision
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+  def keep_over_damage():
+    blob.write_bytes(damaged)
+    return project_versions.keep(project_id, b"old\n")
+
+  kept, peak = settled_traced_peak(keep_over_damage)
+  assert kept == revision
   assert peak < 1024 * 1024
   assert project_versions.read(project_id, revision) == b"old\n"
 
