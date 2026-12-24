@@ -203,6 +203,24 @@ test('opening the row lists exact paths and leaves the picture to its tile', () 
   assert.equal(view.container.querySelectorAll('img').length, 1)
 }))
 
+test('opening the row leaves a picture that is still loading alone', async () => {
+  let asked = 0
+  let arrive
+  const arriving = new Promise(resolve => { arrive = resolve })
+  await withoutFiles(async () => { asked += 1; await arriving; return savedPicture() }, async () => {
+    const view = mount(strip(deletedView))
+    await settle()
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => { click(view.container.querySelector('button')) })
+      await settle()
+    }
+    arrive()
+    await settle()
+    assert.equal(asked, 1)
+    assert.equal(shown(view), picture)
+  })
+})
+
 test('a picture that failed to load is tried again when its row or step is opened again', async () => {
   for (const row of [
     h(ViewedImages, { entries: [{ item: deletedView, idx: 0 }], chatId: 'chat-1', surfaceKey: 'retry-row' }),

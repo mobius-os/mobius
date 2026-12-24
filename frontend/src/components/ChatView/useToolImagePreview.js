@@ -97,6 +97,14 @@ export function useToolImagePreview(reference, {
   const [preview, setPreview] = useState(EMPTY_PREVIEW)
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
+  // Only a failed picture is asked for again; one still loading carries on.
+  const [attempt, setAttempt] = useState(0)
+  const retryRef = useRef(retry)
+  useEffect(() => {
+    if (retryRef.current === retry) return
+    retryRef.current = retry
+    if (preview.status === 'failed') setAttempt(value => value + 1)
+  }, [retry, preview.status])
 
   useEffect(() => {
     if (!reference) {
@@ -110,7 +118,7 @@ export function useToolImagePreview(reference, {
     if (
       preview.reference === reference
       && (preview.status === 'ready' || (
-        preview.status === 'failed' && preview.fallback === fallback && preview.retry === retry
+        preview.status === 'failed' && preview.fallback === fallback && preview.attempt === attempt
       ))
     ) return undefined
 
@@ -156,7 +164,7 @@ export function useToolImagePreview(reference, {
           height: 0,
           expired: error?.status === 404,
           fallback,
-          retry,
+          attempt,
         })
       })
 
@@ -164,7 +172,7 @@ export function useToolImagePreview(reference, {
       controller.abort()
       if (image && !image.complete) image.src = ''
     }
-  }, [enabled, reference, fallback, retry])
+  }, [enabled, reference, fallback, attempt])
 
   return preview.reference === reference
     ? preview

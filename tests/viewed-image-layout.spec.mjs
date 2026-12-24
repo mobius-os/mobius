@@ -126,10 +126,15 @@ async function verifyColdImageLayout(page, viewport) {
   await line.click()
   await expect(painted.getByText(`/data/chats/${CHAT_ID}/media/cold.png`, { exact: true })).toBeVisible()
 
-  // A screenshot step has no tile, so it opens onto its picture.
-  const toggle = painted.locator('.chat__tool--image .chat__tool-header')
+  // A screenshot step has no tile, so it opens onto its picture. A finished
+  // reply keeps it behind its one line.
+  const fold = painted.locator('.chat__reply-fold .chat__activity-header')
+  await fold.click()
+  await expect(fold).toHaveAttribute('aria-expanded', 'true')
+  const step = painted.locator('.chat__reply-fold-body .chat__tool--image')
+  const toggle = step.locator('.chat__tool-header')
   await expect(toggle).toBeVisible()
-  const detail = painted.locator('.chat__tool--image .chat__tool-detail')
+  const detail = step.locator('.chat__tool-detail')
   await detail.evaluate(element => {
     window.__viewedImageHeights = []
     window.__viewedImageObserver = new ResizeObserver(entries => {
