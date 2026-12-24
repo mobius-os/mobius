@@ -106,9 +106,10 @@
   background: none;
   border: none;
   padding: 0;
-  color: var(--text);
+  color: var(--code-text);
   font-family: inherit;
   font-size: inherit;
+  font-variant-ligatures: none;
 }
 
 .md-inline-code {

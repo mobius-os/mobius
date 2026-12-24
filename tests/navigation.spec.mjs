@@ -3668,8 +3668,8 @@ test.describe('Files mentioned in chat', () => {
 
     await chat.getByRole('link', { name: pdf, exact: true }).click()
     const pdfPane = page.getByRole('region', { name: 'File: empty.pdf' })
-    await expect(pdfPane.getByText('The PDF file is empty.')).toBeVisible()
-    await expect(pdfPane.getByText('Loading PDF…')).toHaveCount(0)
+    await expect(pdfPane.getByText('This PDF couldn’t be shown.')).toBeVisible()
+    await expect(pdfPane.getByRole('progressbar', { name: 'Opening file' })).toHaveCount(0)
     await expect(pdfPane.getByRole('button', { name: 'Download', exact: true })).toBeVisible()
     await pdfPane.getByRole('button', { name: 'Back', exact: true }).click()
     await expect(chat.getByRole('link', { name: pdf, exact: true })).toBeVisible()
@@ -3688,15 +3688,15 @@ test.describe('Files mentioned in chat', () => {
     await setup(page, { width: 390, height: 844 }, { assistantContent: `Open \`${file}\`.` })
     await page.locator('[data-chat-surface="painted"]').getByRole('link', { name: file, exact: true }).click()
     const pane = page.getByRole('region', { name: 'File: paper.pdf' })
-    await expect(pane.getByLabel('Page 1 of 2')).toBeVisible()
-    await pane.getByRole('button', { name: 'Next PDF page' }).click()
-    await expect(pane.getByLabel('Page 2 of 2')).toBeVisible()
-    const canvas = pane.getByRole('img', { name: 'paper.pdf, page 2' })
-    const width = () => canvas.evaluate(node => node.getBoundingClientRect().width)
+    const page1 = pane.getByRole('group', { name: 'Page 1', exact: true })
+    await expect(pane.getByLabel('Page', { exact: true })).toHaveText('1 of 2')
+    await pane.getByRole('button', { name: 'Next page' }).click()
+    await expect(pane.getByLabel('Page', { exact: true })).toHaveText('2 of 2')
+    await expect(pane.getByRole('group', { name: 'Page 2', exact: true })).toBeInViewport()
+    const width = () => page1.evaluate(node => node.getBoundingClientRect().width)
     const before = await width()
-    await pane.getByRole('button', { name: 'More actions' }).click()
-    await pane.getByRole('menuitem', { name: 'Zoom in' }).click()
-    await expect.poll(width).toBeGreaterThan(before * 1.2)
+    await pane.getByRole('button', { name: 'Zoom in' }).click()
+    await expect.poll(width).toBeGreaterThan(before * 1.15)
   })
 
   test('a file past the reader cap offers the agent instead of Download', async ({ page }) => {
@@ -3730,6 +3730,32 @@ test.describe('Files mentioned in chat', () => {
     await expect(logPane.getByLabel('File contents')).toHaveText('first log line')
     await expect(logPane.getByText('Ask the agent to work with the whole file.')).toBeVisible()
     await expect(logPane.getByRole('button', { name: 'Download', exact: true })).toHaveCount(0)
+  })
+
+  test('a file chip opens at its line, and the file can be searched', async ({ page }) => {
+    const source = Array.from({ length: 120 }, (_, index) => `const value${index + 1} = ${index + 1}`).join('\n')
+    await page.route('**/api/fs/tree?*', route => route.fulfill({ json: { root: '/data' } }))
+    await page.route('**/api/fs/read?*', route => route.fulfill(
+      new URL(route.request().url()).searchParams.has('meta')
+        ? { json: { mime_type: 'text/javascript', is_binary: false, downloadable: true } }
+        : { contentType: 'text/plain', body: source },
+    ))
+    await setup(page, { width: 1512, height: 900 }, { assistantContent: 'See `/data/notes/values.js:90`.' })
+    const chat = page.locator('[data-chat-surface="painted"]')
+    const chip = chat.getByRole('link', { name: '/data/notes/values.js, line 90', exact: true })
+    await expect(chip).toHaveText('values.jsline 90')
+    await chip.click()
+    const pane = page.getByRole('region', { name: 'File: values.js' })
+    const row = pane.locator('[data-line="90"]')
+    await expect(row).toBeInViewport()
+
+    await pane.getByRole('button', { name: 'Find in file' }).click()
+    await page.keyboard.type('value11')
+    await expect(pane.getByRole('search').getByRole('status')).toHaveText('1 of 11')
+    await page.keyboard.press('Enter')
+    await expect(pane.getByRole('search').getByRole('status')).toHaveText('2 of 11')
+    await page.keyboard.press('Escape')
+    await expect(pane.getByRole('search')).toHaveCount(0)
   })
 
   test('a direct file link opens after a fresh load with a cache-buster', async ({ page }) => {

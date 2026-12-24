@@ -277,6 +277,9 @@ function markdownNode(node, linePrefix = '') {
     return `${fence}${language}\n${value.replace(/\n$/, '')}\n${fence}\n\n`
   }
   if (tag === 'a') {
+    // A file chip shows a short name; what it stands for is the full path.
+    const file = node.getAttribute?.('data-file-path')
+    if (file) return inlineCode(file)
     const label = childMarkdown()
     const href = node.getAttribute?.('href') || ''
     if (!href) return label
@@ -338,6 +341,7 @@ function plainNode(node) {
     return `${code?.textContent ?? node.textContent ?? ''}\n\n`
   }
   if (tag === 'img') return node.getAttribute?.('alt') || ''
+  if (tag === 'a' && node.getAttribute?.('data-file-path')) return node.getAttribute('data-file-path')
   if (tag === 'blockquote') {
     return `${children().trim().split('\n').map(line => `> ${line}`).join('\n')}\n\n`
   }

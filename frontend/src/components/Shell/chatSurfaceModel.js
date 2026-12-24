@@ -209,3 +209,17 @@ export function deriveChatSurfaceLayers(
 
   return layers.sort((a, b) => a.surfaceKey.localeCompare(b.surfaceKey))
 }
+
+/**
+ * What stays in front while a chat opened from a full-bleed file gets ready.
+ * A returning chat hides its messages until its place is restored, so the file
+ * stays until then ('held') and fades ('leaving'), instead of an empty chat
+ * showing in between. `state` is { key, cover }, `key` the full-bleed tab.
+ */
+export function nextFileCover(state, key) {
+  if (state.key === key) return state
+  const chat = /^chat:(.+)$/.exec(String(key || ''))?.[1]
+  const path = /^file:(.+)$/s.exec(String(state.key || ''))?.[1]
+  const cover = chat && path ? { path, chatId: chat, phase: 'held' } : null
+  return { key, cover }
+}
