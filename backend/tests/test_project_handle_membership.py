@@ -7,7 +7,6 @@ looped back into the app, with the headers it was sent with.
 from __future__ import annotations
 
 import asyncio
-import time
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -88,12 +87,16 @@ def _join(client, auth, peers, project):
 
 
 def _leave(client, auth, invite_id):
-  """Leave, and wait until the host was told or could not be reached."""
-  left = client.delete(f"/api/project-invites/{invite_id}", headers=auth)
-  deadline = time.monotonic() + 5
-  while remote_project_access._telling and time.monotonic() < deadline:
-    time.sleep(0.01)
-  return left
+  """Leave, and wait until the host was told or could not be reached.
+
+  ``client`` closes its event loop with each answer, which would cut off the
+  telling that goes on after it; a running server's loop stays open."""
+  async def left():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://testserver") as http:
+      answer = await http.delete(f"/api/project-invites/{invite_id}", headers=auth)
+    await asyncio.gather(*remote_project_access._telling)
+    return answer
+  return asyncio.run(left())
 
 
 def _chat(client, auth, invite_id):
