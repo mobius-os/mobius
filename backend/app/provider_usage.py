@@ -1267,7 +1267,11 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
     return None
   if cached.stale and not _stale_reading_is_servable(cached, now):
     # Still inside a refusal backoff, but the old reading has expired.
-    return {**_unavailable(cached.snapshot.get("plan_label")), "stale": False}
+    return {
+      **_unavailable(cached.snapshot.get("plan_label")),
+      "stale": False,
+      "refused": cached.consecutive_refusals > 0,
+    }
   snapshot = copy.deepcopy(cached.snapshot)
   snapshot["stale"] = cached.stale
   return snapshot
@@ -1385,11 +1389,16 @@ async def read_provider_usage(
       except ProviderUsageRefused as refused:
         refusals = (prior.consecutive_refusals if prior else 0) + 1
         backoff = refused.retry_after or _refusal_backoff(refusals)
-        log.info(
+        log.warning(
           "%s usage read rate-limited; next probe in %.0fs",
           provider_id, backoff,
         )
-        snapshot = _unavailable(_configured_plan_label(provider_id, data_dir))
+        # A refusal passes, unlike a plan with nothing to read; the gauge asks
+        # again only for the former.
+        snapshot = {
+          **_unavailable(_configured_plan_label(provider_id, data_dir)),
+          "refused": True,
+        }
         next_check_at = time.monotonic() + backoff
       if generation == _provider_usage_generation.get(key, 0):
         break

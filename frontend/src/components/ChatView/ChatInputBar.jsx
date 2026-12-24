@@ -127,6 +127,8 @@ import { useQuery } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { filePasteNeedsDefaultPrevented, pastedFiles } from './pasteUpload.js'
+import { copiedPhoto } from './copiedPhoto.js'
+import CopiedPhotoOffer from './CopiedPhotoOffer.jsx'
 import { hasSendablePayload } from './composerSubmission.js'
 import {
   assistantClipboardText,
@@ -335,7 +337,13 @@ export function PrimaryAction({
  *   messageHistory     — sent owner messages as composerHistory entries,
  *                        oldest first (composerHistoryFromMessages).
  *   queuedMessages     — visible queued rows; ↑ and the pencil open them here.
- *   onSaveQueued       — the queue's save, (cid, text) → outcome string.
+ *   onSaveQueued       — the queue's save, (cid, text, chips) → outcome string.
+ *   queuedEditFiles    — the files of queued messages, one chip each with the
+ *                        message's cid as `group`; `saved` marks a file already
+ *                        on the message (useQueuedEditFiles). While one is open
+ *                        here its chips replace the draft's in the tray.
+ *   onRemoveQueuedEditFile — takes one of those chips off, by chip.
+ *   onDiscardQueuedEditFiles — drops a message's unsaved file changes, by cid.
  *   draftAside         — { set, take }: keeps the draft stored while history
  *                        shows another message, and hands it back.
  *   queuedComposerRef  — caller-owned ref. The bar installs
@@ -390,6 +398,7 @@ export default function ChatInputBar({
   onSaveQueued,
   queuedEditFiles = [],
   onRemoveQueuedEditFile,
+  onDiscardQueuedEditFiles,
   draftAside,
   queuedComposerRef,
   onQueuedInComposerChange,
@@ -568,16 +577,19 @@ export default function ChatInputBar({
     }
     return () => { slashTriggerRef.current = null }
   }, [slashTriggerRef, input, inputRef])
-  const editingFiles = openedQueuedKey ? queuedEditFiles.filter(file => file.group === openedQueuedKey) : []
+  // Once the open message starts, its own files went with it; only files added
+  // in this edit are still the owner's to place.
+  const openedStarted = composerHistory.position?.kind === 'started'
+  const editingFiles = openedQueuedKey
+    ? queuedEditFiles.filter(file => file.group === openedQueuedKey && !(openedStarted && file.saved))
+    : []
   const activeFiles = openedQueuedKey ? editingFiles : pendingFiles
-  const startedWithFiles = composerHistory.position?.kind === 'started' && editingFiles.length > 0
+  const startedWithFiles = openedStarted && editingFiles.length > 0
   const backToDraft = useCallback(() => {
     if (composerHistory.saving) return
-    for (const file of queuedEditFiles) {
-      if (file.group === openedQueuedKey) onRemoveQueuedEditFile?.(file.id)
-    }
+    if (openedQueuedKey) onDiscardQueuedEditFiles?.(openedQueuedKey)
     escape()
-  }, [composerHistory.saving, escape, openedQueuedKey, queuedEditFiles, onRemoveQueuedEditFile])
+  }, [composerHistory.saving, escape, openedQueuedKey, onDiscardQueuedEditFiles])
 
   // The queue tray is ChatView's sibling of this bar; its pencil, × and Stop
   // editing reach the box through this caller-owned ref, like
@@ -661,6 +673,7 @@ export default function ChatInputBar({
         e.preventDefault()
       }
       onAddFiles?.(files)
+      copiedPhoto.forget()
       return
     }
 
@@ -961,6 +974,8 @@ export default function ChatInputBar({
         touch={touchPrimary}
         onBack={backToDraft}
       />
+      {/* A keyboard has its own paste keys; a phone has no quick way. */}
+      {touchPrimary && !attachmentsDisabled && <CopiedPhotoOffer key={chatId} onAddFiles={onAddFiles} />}
       <div className="chat__input-row">
         {leftButtons}
         <div className={`chat__pill${hasFiles ? ' chat__pill--with-attach' : ''}${hasFiles && composerHistory.browsing && !openedQueuedKey ? ' chat__pill--draft-aside' : ''}`}>
@@ -968,7 +983,9 @@ export default function ChatInputBar({
             <FileChips
               files={activeFiles}
               disabled={composerHistory.saving}
-              onRemove={openedQueuedKey ? onRemoveQueuedEditFile : onRemoveFile}
+              onRemove={openedQueuedKey
+                ? id => onRemoveQueuedEditFile?.(editingFiles.find(file => file.id === id))
+                : onRemoveFile}
               chatId={chatId}
             />
           )}

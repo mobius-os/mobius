@@ -10,7 +10,7 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
-import { waitForChatShell } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -700,6 +700,9 @@ test('held chat cover suppresses stale floating actions while the destination se
 
   const painted = page.locator('[data-chat-surface="painted"]')
   const jump = painted.locator('.chat__jump-latest')
+  // Activation settles by placing the reader again, so a scroll made before
+  // then is replaced. Leave the tail only once the chat accepts a send.
+  await waitForComposerSendable(painted)
   await painted.locator('.chat__scroll').evaluate(scroll => {
     scroll.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
     scroll.scrollTop = 0
@@ -1689,12 +1692,15 @@ test.describe('Touch navigation', () => {
     await setup(page)
     let createCount = 0
     let requestedId = null
+    let created = false
+    const createdIds = []
     let releaseRetry
     const retryGate = new Promise(resolve => { releaseRetry = resolve })
     await page.route(/\/api\/chats(?:\?.*)?$/, async route => {
       if (route.request().method() !== 'POST') return route.fallback()
       createCount += 1
       const body = route.request().postDataJSON()
+      createdIds.push(body.id ?? null)
       requestedId ||= body.id
       expect(body.id).toBe(requestedId)
       if (createCount === 1) {
@@ -1705,11 +1711,21 @@ test.describe('Touch navigation', () => {
         })
       }
       await retryGate
+      created = true
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(createdChat(requestedId)),
       })
+    })
+    // Like the server: the id does not exist until its create commits, and
+    // then holds no messages. A chat that holds some is never resumed.
+    await page.route(/\/api\/chats\/([0-9a-f-]+)(?:\?.*)?$/, route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()
+      if (route.request().method() !== 'GET' || id !== requestedId) return route.fallback()
+      return created
+        ? route.fulfill({ status: 200, json: emptyChatDetail() })
+        : route.fulfill({ status: 404, json: { detail: 'Chat not found' } })
     })
 
     await openDrawer(page)
@@ -1733,18 +1749,16 @@ test.describe('Touch navigation', () => {
       draft: 'Survives retry and reload',
     })
 
+    // The chat was never created, so its 404 is not deletion: the reload keeps
+    // it on screen with its text, without taking focus, and asks once more to
+    // create the same id.
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.shell', { timeout: 10000 })
-    await openDrawer(page)
-    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
-    await expect(reloadedNavigation).toBeFocused()
-    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
-
-    const restored = newChatSurface(page)
+    const restored = newChatSurface(page, requestedId)
       .getByRole('textbox', { name: 'Message Möbius…' })
-    await expect.poll(() => createCount).toBe(2)
-    await expect(restored).toBeFocused()
     await expectComposerValue(restored, 'Survives retry and reload')
+    await expect.poll(() => createCount).toBe(2)
+    await expect(restored).not.toBeFocused()
     await expect.poll(() => page.evaluate(id => ({
       intent: JSON.parse(sessionStorage.getItem('new-chat-intent')),
       draft: JSON.parse(sessionStorage.getItem(`draft:${id}`))?.input,
@@ -1752,6 +1766,14 @@ test.describe('Touch navigation', () => {
       intent: { chatId: requestedId, status: 'allocating' },
       draft: 'Survives retry and reload',
     })
+
+    // New chat again resumes that same chat rather than starting another.
+    await openDrawer(page)
+    const reloadedNavigation = page.getByRole('navigation', { name: 'Primary navigation' })
+    await expect(reloadedNavigation).toBeFocused()
+    await reloadedNavigation.getByRole('button', { name: 'New chat', exact: true }).click()
+    await expect(restored).toBeFocused()
+    await expectComposerValue(restored, 'Survives retry and reload')
 
     releaseRetry()
     const paintedComposer = page.locator('[data-chat-surface="painted"] .chat__editor-content')
@@ -1762,6 +1784,7 @@ test.describe('Touch navigation', () => {
     await expect(page.getByRole('textbox', { name: 'Message Möbius…' })).toHaveCount(1)
     await expect.poll(() => page.evaluate(() => localStorage.getItem('moebius_active_chat')))
       .toBe(requestedId)
+    expect(createdIds).toEqual([requestedId, requestedId])
   })
 })
 

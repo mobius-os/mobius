@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 from app.platform_activation import dependency_fingerprint_paths
 from scripts.verify_test_runtime import PLATFORM_ROOT, platform_head, validate_runtime
@@ -859,7 +860,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
-  e2e = test_workflow.split("\n  e2e:\n", 1)[1]
+  e2e = test_workflow.split("\n  e2e-tests:\n", 1)[1]
 
   assert "pull_request:\n" in test_triggers
   assert "workflow_dispatch:\n" in test_triggers
@@ -1016,6 +1017,42 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert '[ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]' in prove
   assert "'{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json" in prove
   assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
+
+
+@pytest.mark.parametrize("event, boot, tests, shards, passes", [
+  ("merge_group", "success", "success", ["success"] * 3, True),
+  # GitHub can call the matrix a success when a shard never got a runner.
+  ("merge_group", "success", "success", ["success", "cancelled", "success"], False),
+  ("merge_group", "success", "success", ["success"] * 2, False),
+  ("merge_group", "success", "success", [], False),
+  ("merge_group", "success", "failure", ["success", "failure", "success"], False),
+  ("merge_group", "failure", "success", ["success"] * 3, False),
+  ("merge_group", "skipped", "skipped", ["skipped"], False),
+  ("workflow_dispatch", "skipped", "skipped", ["skipped"], False),
+  ("pull_request", "skipped", "skipped", ["skipped"], True),
+])
+def test_the_required_browser_check_passes_only_when_every_browser_job_did(
+  tmp_path, event, boot, tests, shards, passes,
+):
+  # Pull requests skip the browser jobs; nowhere else may a skip pass.
+  jobs = yaml.safe_load(
+    (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+  )["jobs"]
+  job, step = jobs["e2e"], jobs["e2e"]["steps"][0]
+  assert job["if"] == "always()" and set(job["needs"]) == {"e2e-boot", "e2e-tests"}
+  assert int(step["env"]["SHARDS"]) == len(jobs["e2e-tests"]["strategy"]["matrix"]["shard"])
+  gh = tmp_path / "gh"
+  gh.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(shards) + "\n" if shards else "#!/bin/sh\n")
+  gh.chmod(0o755)
+  result = subprocess.run(
+    ["bash", "-e", "-c", step["run"]], capture_output=True,
+    env={
+      "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
+      "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "BOOT": boot, "TESTS": tests,
+      "SHARDS": step["env"]["SHARDS"],
+    },
+  )
+  assert (result.returncode == 0) is passes
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

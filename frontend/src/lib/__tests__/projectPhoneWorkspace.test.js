@@ -185,13 +185,28 @@ test('a reload brings the sidebar back at Changes', () => {
   }
 })
 
-test('Settings opens over a phone’s drawer, so closing it returns there', () => {
-  const { container } = openOnPhone({ tab: 'results', key: 1 })
+test('Settings opens as a page in front of a phone’s drawer; Back leaves its page, then returns to the drawer', () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  const history = shellHistory()
+  const { container } = mount(h(ProjectWorkspace, { project: PROJECT, inFront: true, requestedTab: { tab: 'results', key: 1 }, onBack() {} }), {
+    wrap: node => historyWrap(history)(h(QueryClientProvider, { client }, node)),
+  })
+  const drawer = () => /is-open/.test(container.querySelector('.project-nav-overlay').className)
+  const title = () => container.querySelector('h1')?.textContent
   click(barBack(container))
-  const overlay = container.querySelector('.project-nav-overlay')
-  assert.match(overlay.className, /is-open/)
   click(button(container, 'Project settings'))
-  assert.match(container.querySelector('.project-nav-overlay').className, /is-open/, 'the drawer stays beneath Settings')
+  assert.equal(drawer(), false)
+  assert.equal(title(), 'Settings')
+  click(container.querySelectorAll('.settings-item').find(row => /^People/.test(row.textContent)))
+  assert.equal(title(), 'People')
+  history.back()
+  assert.equal(title(), 'Settings')
+  assert.equal(drawer(), false)
+  history.back()
+  assert.equal(drawer(), true)
+  assert.equal(history.deadBacks, 0)
 })
 
 // A reload's saved place for PROJECT, for the length of `run`.

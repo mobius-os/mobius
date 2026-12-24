@@ -33,6 +33,7 @@ export function memberFileSource(projectId, role) {
       commitGit: payload => api.projects.commitGit(projectId, payload),
     } : {}),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
+    search: (query, cursor, options) => api.projects.search(projectId, query, cursor, options),
     changes: (after, options) => api.projects.changes(projectId, after, options),
     claimWork: payload => api.projects.claimWork(projectId, payload),
     releaseWork: () => api.projects.releaseWork(projectId),
@@ -53,5 +54,39 @@ export function memberFileSource(projectId, role) {
       client.invalidateQueries({ queryKey: ['projects', 'files', projectId] }),
       client.invalidateQueries({ queryKey: ['projects', 'git', projectId] }),
     ]),
+  }
+}
+
+// The question recovering a project asks when people joined it by link
+// (409 link_access_choice: { link_members, open_links, unclear_invites:
+// older ones nothing says were links or sent to an @handle }), for `chooseDialog`:
+// 'keep' or 'end' (the `link_access` recovering takes); Cancel, Escape or a
+// press outside recovers nothing.
+export function linkAccessQuestion({ link_members: people = 0, open_links: links = 0, unclear_invites: unclear = 0 } = {}) {
+  const older = `${unclear} unused older ${unclear === 1 ? 'invitation' : 'invitations'} may have been sent to an @handle or be a link anyone can use: Möbius didn’t record which.`
+  if (!people && !links) {
+    const it = unclear === 1 ? 'it' : 'them'
+    return {
+      title: unclear === 1 ? 'Keep an older invitation?' : 'Keep older invitations?',
+      message: `${older} If you leave ${it} out, ${unclear === 1 ? 'it stops' : 'they stop'} working and you can invite again.`,
+      choices: [
+        { value: 'end', label: `Recover without ${it}`, tone: 'danger' },
+        { value: 'keep', label: `Keep ${it}` },
+      ],
+    }
+  }
+  const who = [
+    people ? `${people} ${people === 1 ? 'person' : 'people'} joined by link` : '',
+    links ? `${links} invite ${links === 1 ? 'link hasn’t' : 'links haven’t'} been used yet` : '',
+  ].filter(Boolean).join(', and ')
+  return {
+    title: 'Bring back people who joined by link?',
+    message: unclear
+      ? `Before you deleted this project, ${who}. ${older} If you leave them out, people who joined by link lose access, their private chats are deleted, and the links and older invitations stop working. People who joined by @handle come back either way.`
+      : `Before you deleted this project, ${who}. If you leave them out, they lose access, their private chats are deleted and the links stop working. People you invited by @handle come back either way.`,
+    choices: [
+      { value: 'end', label: 'Recover without them', tone: 'danger' },
+      { value: 'keep', label: 'Bring them back' },
+    ],
   }
 }

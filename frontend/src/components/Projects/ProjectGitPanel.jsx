@@ -14,9 +14,9 @@ import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import Spinner from '../ui/Spinner.jsx'
 import './ProjectGitPanel.css'
 
-// Project settings' Version control section. `onClose` leaves settings once a
-// contribution chat has opened beside it.
-export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
+// Project settings' History and GitHub page. A contribution chat opens as its
+// own tab.
+export default function ProjectGitPanel({ project, onOpenChat }) {
   const preparationIntent = useRef(null)
   const queryClient = useQueryClient()
   const [repository, setRepository] = useState('')
@@ -46,7 +46,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
       const chat = await prepareProjectContribution(api, project, preparationIntent.current)
       await queryClient.invalidateQueries({ queryKey: ['chats'] })
       onOpenChat?.(chat)
-      onClose?.()
     } catch (cause) {
       setError(cause?.message || 'Could not prepare this Project privately.')
     } finally { setBusy('') }

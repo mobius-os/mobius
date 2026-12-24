@@ -8,6 +8,7 @@ clients can subscribe.  Provider env / auth wiring lives in
 """
 
 import asyncio
+import functools
 import hashlib
 import json
 import math
@@ -732,6 +733,30 @@ def _after_terminal_status(chat_id: str, terminal_status: str) -> None:
   if terminal_status == "stopped":
     from app.agent_coordination import schedule_claim_settlement
     schedule_claim_settlement(chat_id)
+
+
+def _record_host_cost(provider, chat_id: str, run_token: str, usage, report) -> None:
+  """Record a hosted Claude helper turn's cost once its host reports it.
+
+  The report arrives after the turn ended (claude_helper_host.HostCostShare)
+  and after its own metrics were submitted, so the writer applies it last.
+  """
+  if report.cancelled() or report.result() is None or not chat_id or not run_token:
+    return
+  if usage is None:
+    return  # No model calls of its own, and nowhere to say it is an estimate.
+  cost, usage = provider.measured_run_accounting(
+    report.result(), {**usage, "cost_estimate": "host_share"},
+  )
+  if cost is None:
+    return
+  ack = get_writer().submit(RecordRunMetrics(
+    chat_id=chat_id, run_token=run_token, provider_session_id=None,
+    cost_usd=cost, usage=usage,
+  ))
+  ack.add_done_callback(lambda done: done.exception() and _get_logger().warning(
+    "helper host cost did not persist chat_id=%s run_token=%s", chat_id, run_token,
+  ))
 
 
 async def _record_run_metrics(
@@ -7961,6 +7986,10 @@ async def _run_chat_impl_with_db(
         # The engine reports a session total; this turn's cost is the
         # writer's delta, or unknown.
         run_cost_usd = (recorded_metrics or {}).get("cost_usd")
+      if (host_cost := runner_result.get("cost_report")) is not None:
+        host_cost.add_done_callback(functools.partial(
+          _record_host_cost, provider, chat_id, run_token or "", usage_metrics,
+        ))
       if (
         not err
         and new_session_id

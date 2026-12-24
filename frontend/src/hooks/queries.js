@@ -99,6 +99,16 @@ async function fetchProviderUsage(provider) {
 // guest session.
 const ownerOnlyUsage = provider => provider === 'mobius' && isSharedBrowserAuth()
 
+// A provider can refuse its usage read for a few minutes. While it does, or an
+// older reading stands in, an open gauge asks again instead of staying blank
+// until the next turn or window focus. The server answers from its own backoff
+// meanwhile, so a refusing service gets no extra probes. Any other missing
+// reading (a plan without limits, say) is not asked for again.
+export const USAGE_RECOVERY_INTERVAL_MS = 60_000
+export function usageRecoveryInterval(snapshot) {
+  return snapshot?.refused || snapshot?.stale ? USAGE_RECOVERY_INTERVAL_MS : false
+}
+
 function useProviderUsageQuery(provider, { enabled = true } = {}) {
   return useQuery({
     queryKey: providerUsageKey(provider),
@@ -108,6 +118,7 @@ function useProviderUsageQuery(provider, { enabled = true } = {}) {
     // server coalesces probes, so this does not poll the rate-limited service.
     staleTime: 0,
     refetchOnWindowFocus: true,
+    refetchInterval: query => usageRecoveryInterval(query.state.data),
     retry: 0,
   })
 }
@@ -1024,6 +1035,7 @@ export const ownerQueries = {
 const notificationsListKey = ['notifications', 'history']
 const notificationsUnreadKey = ['notifications', 'unread-count']
 const notificationsNewKey = ['notifications', 'new-count']
+const approvalsKey = ['notifications', 'approvals']
 const NOTIFICATIONS_PREVIEW_SIZE = 8
 
 async function fetchNotificationsPage({ pageParam = null } = {}) {
@@ -1081,6 +1093,18 @@ function useNewCountQuery({ enabled = true } = {}) {
   })
 }
 
+async function fetchOpenApprovals() {
+  const res = await api.chats.openApprovals()
+  // A shared-browser guest has no list of the owner's approvals.
+  if (res.status === 403) return []
+  const data = await jsonOrThrow(res, 'approvals fetch failed:')
+  return Array.isArray(data) ? data : []
+}
+
+function useOpenApprovalsQuery() {
+  return useQuery({ queryKey: approvalsKey, queryFn: fetchOpenApprovals, staleTime: 0 })
+}
+
 export const notificationQueries = {
   list: {
     key: notificationsListKey,
@@ -1097,6 +1121,12 @@ export const notificationQueries = {
     key: notificationsNewKey,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
+  },
+  // The chats with approvals open: `[{ chat_id, title, requests }]` (ApprovalsScreen).
+  approvals: {
+    key: approvalsKey,
+    useQuery: useOpenApprovalsQuery,
+    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: approvalsKey }),
   },
 }
 

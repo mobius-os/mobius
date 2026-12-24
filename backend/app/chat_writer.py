@@ -1198,7 +1198,8 @@ class UpdatePending(_Command):
   """Edit one queued message without changing its identity.
 
   The stable `cid`, ordering `ts`, and queue position stay untouched;
-  attachments change only when the caller passes the full new list. The
+  attachments change only when the caller passes the full new list, and files
+  that list drops become drafts again unless something else names them. The
   latest editor decides the row's provenance, as if it had queued the text
   itself. Returns `{"updated", "pending"}`; `updated` is False when a racing
   promotion or cancellation already pulled the row from the queue, so the
@@ -6318,6 +6319,7 @@ class ChatWriterActor:
     pending = list(chat.pending_messages or [])
     updated = False
     changed = False
+    replaced = None
     next_pending = []
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
@@ -6331,13 +6333,17 @@ class ChatWriterActor:
           }
         updated = True
         if message.get("content") == cmd.content and (
-          cmd.attachments is None or message.get("attachments") == cmd.attachments
+          cmd.attachments is None or (message.get("attachments") or []) == cmd.attachments
         ):
           next_pending.append(message)
         else:
           replacement = {**message, "content": cmd.content}
           if cmd.attachments is not None:
-            replacement["attachments"] = cmd.attachments
+            replaced = message
+            if cmd.attachments:
+              replacement["attachments"] = cmd.attachments
+            else:
+              replacement.pop("attachments", None)
             claim_uploads(chat, cmd.attachments)
           # Same provenance AppendPending gives a row this editor queues.
           if cmd.owner_input:
@@ -6358,6 +6364,9 @@ class ChatWriterActor:
     revision = chat.pending_revision
     if changed:
       revision = _replace_pending(chat, next_pending)
+      if replaced is not None:
+        # Reads the queue just written, so files the row kept stay claimed.
+        release_uploads(chat, [replaced])
       chat.updated_at = datetime.now(UTC)
       if not _commit_or_rollback(db):
         raise _PersistFailed("UpdatePending did not persist")

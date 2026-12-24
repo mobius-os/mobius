@@ -4,7 +4,7 @@ import { createContext, runInContext } from 'node:vm'
 import { installControlledChatStream } from './_controlledChatStream.mjs'
 
 // Run the real browser init script, with Web Streams at its external boundary.
-async function streamFixture() {
+async function streamFixture(text = 'live') {
   const ordinaryRequests = []
   const window = {
     fetch(input) {
@@ -23,7 +23,7 @@ async function streamFixture() {
       return runInContext(`(${fn})(argument)`, context)
     },
   }
-  return { window, ordinaryRequests, stream: await installControlledChatStream(page, 'live') }
+  return { window, ordinaryRequests, stream: await installControlledChatStream(page, text) }
 }
 
 const streamUrl = 'https://mobius.test/api/chats/abc-123/stream'
@@ -72,4 +72,15 @@ test('an armed fixture does not intercept unrelated requests', async () => {
   assert.equal(await response.text(), 'ordinary request')
   assert.equal(ordinaryRequests.length, 1)
   assert.equal((await stream.state()).requests, 0)
+})
+
+test('without initial text the open stream carries catch-up only until the test emits', async () => {
+  const { window, stream } = await streamFixture(null)
+  await stream.arm()
+  const reader = (await window.fetch(streamUrl)).body.getReader()
+  assert.match(decode((await reader.read()).value), /catch_up_done/)
+  const next = reader.read()
+  await stream.emit({ type: 'thinking', content: 'first event' })
+  assert.match(decode((await next).value), /"type":"thinking"/)
+  assert.equal((await stream.state()).open, true)
 })

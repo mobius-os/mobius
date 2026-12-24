@@ -66,6 +66,7 @@ function fileSource() {
       return json({ ok: true, revision: await revisionOf(content) })
     },
     invalidate: async () => {},
+    ...own.source,
   }
 }
 
@@ -128,5 +129,60 @@ test('typing held behind shared typing saves once the checkpoint settles, with n
     server.held = null
     assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'the typing on top saves')
     assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
+  } finally { finder.view.unmount() }
+})
+
+// Every string the finder shows, for what a person can read.
+const shown = finder => elementsOf(finder.view.result.current)
+  .flatMap(element => [element.props.children].flat()).filter(child => typeof child === 'string').join(' ')
+
+async function openHeld() {
+  const finder = openFinder()
+  await settle()
+  finder.button(' Edit').props.onClick()
+  await settle()
+  const live = finder.editor().props.live
+  live.onUp('one\n')
+  await settle()
+  server.held = { type: 'held', code: 'storage_low', message: 'No room.' }
+  live.onEnd({ reason: 'held', message: 'No room.', mounted: true, pending: true, text: 'one\nshared\nmine\n', base: 'one\nshared\n' })
+  await until(() => shown(finder).includes('saved'))
+  await settle()
+  return finder
+}
+
+test('the owner saves held typing herself, and what she typed on top follows', async () => {
+  const asked = []
+  let refuse = true
+  server.source = {
+    saveHeld: async path => {
+      asked.push(path)
+      if (refuse) return { held: { type: 'held', message: 'Still no room.' } }
+      server.files[path] = 'one\nshared\n'
+      server.held = null
+      return { held: null }
+    },
+  }
+  const finder = await openHeld()
+  try {
+    assert.ok(await until(() => finder.button('Save it now')), 'the owner is offered the save')
+    assert.ok(!shown(finder).includes('No room.'), 'the message for collaborators is not shown to her')
+    await finder.button('Save it now').props.onClick()
+    assert.ok(await until(() => shown(finder).includes('Still no room.')), 'a save that did not land says so')
+    assert.deepEqual(server.writes, [])
+    refuse = false
+    await finder.button('Save it now').props.onClick()
+    assert.ok(await until(() => server.files['notes.txt'] === 'one\nshared\nmine\n'), 'her own typing saves on top')
+    assert.ok(await until(() => !finder.button('Save it now')), 'nothing is held any more')
+    assert.deepEqual(asked, ['notes.txt', 'notes.txt'])
+  } finally { finder.view.unmount() }
+})
+
+test('a collaborator sees why the typing waits, and no save of their own', async () => {
+  const finder = await openHeld()
+  try {
+    assert.ok(!finder.button('Save it now'))
+    const text = shown(finder)
+    assert.ok(text.includes('kept and saved once it can be'), text)
   } finally { finder.view.unmount() }
 })

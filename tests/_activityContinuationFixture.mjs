@@ -90,14 +90,33 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
   messages.at(-1).blocks.push({ type: 'text', content: 'Verified, with every step preserved.' })
   runtime = { ...runtime, running: false, run_status: 'completed', runtime_revision: runtime.runtime_revision + 1 }
   await page.evaluate(() => window.__emitActivityFixture({ type: 'done' }))
+  // Once the run has ended, the reply's work on both sides of the hidden cut
+  // folds into one line (#2829), counting each step once.
+  const line = surface.locator('.chat__reply-fold > .chat__activity > .chat__activity-header')
   await expect(headers).toHaveCount(1)
-  await expect(headers).toHaveAttribute('aria-expanded', 'true')
+  await expect(line).toHaveCount(1)
+  await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
+  const openLine = async () => {
+    if (await line.getAttribute('aria-expanded') !== 'true') await line.click()
+    await expect(line).toHaveAttribute('aria-expanded', 'true')
+    // A saved compact stretch keeps its own lazy disclosure inside the line,
+    // and the steps after the cut still join that one stretch.
+    const stretch = surface.locator('.chat__reply-fold-body .chat__activity-header[aria-expanded]')
+    await expect(stretch).toHaveCount(compact ? 1 : 0)
+    if (compact && await stretch.getAttribute('aria-expanded') !== 'true') await stretch.click()
+    if (compact) await expect(stretch).toHaveAttribute('aria-expanded', 'true')
+    // Opened, the steps after the cut show once each, in their order.
+    const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
+    await expect(step('continue')).toHaveCount(1)
+    await expect(step('verify')).toHaveCount(1)
+    const [continued, verified] = await Promise.all([step('continue').boundingBox(), step('verify').boundingBox()])
+    expect(verified.y).toBeGreaterThan(continued.y)
+  }
+  await openLine()
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await expect(headers).toHaveCount(1)
-  await expect(headers).not.toHaveAttribute('aria-label', /loading details/)
-  if (await headers.getAttribute('aria-expanded') !== 'true') await headers.click()
-  await expect(headers).toHaveAttribute('aria-expanded', 'true')
-  await expect(surface.getByText(/echo verify/, { exact: false }).first()).toBeVisible()
+  await expect(line).toHaveCount(1)
+  await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
+  await openLine()
   return { headers, surface, detailReads }
 }
 
@@ -131,17 +150,28 @@ export async function checkActivityBoundaries(page, chat, base, { outcome = fals
   await page.route(`**/api/chats/${chat.id}/messages`, route => route.abort())
   await page.goto(`${base}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
   const surface = page.locator('[data-chat-surface="painted"]')
+  // The finished reply's six steps fold into one line at its first step
+  // (#2829); the wait card stays on screen.
   const headers = surface.locator('.chat__activity-header[aria-expanded]')
-  await expect(headers).toHaveCount(outcome ? 2 : 1)
+  await expect(headers).toHaveCount(1)
   const waitCard = surface.locator('.chat__wait-history')
   await expect(waitCard).toHaveCount(1)
-  const firstBox = await headers.first().boundingBox()
-  const waitBox = await waitCard.boundingBox()
   if (outcome) {
-    const lastBox = await headers.last().boundingBox()
-    expect(waitBox.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height)
-    expect(lastBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
+    // Opened, each step shows where it happened: the outcome trails the third
+    // and fourth steps, whose row it ends, and the fifth and sixth follow it.
+    await headers.click()
+    await expect(headers).toHaveAttribute('aria-expanded', 'true')
+    const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
+    await expect(step('sixth')).toBeVisible()
+    const [lineBox, fourthBox, waitBox, fifthBox] = await Promise.all([
+      headers.boundingBox(), step('fourth').boundingBox(), waitCard.boundingBox(), step('fifth').boundingBox(),
+    ])
+    expect(fourthBox.y).toBeGreaterThanOrEqual(lineBox.y + lineBox.height)
+    expect(waitBox.y).toBeGreaterThanOrEqual(fourthBox.y + fourthBox.height)
+    expect(fifthBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
   } else {
+    const firstBox = await headers.first().boundingBox()
+    const waitBox = await waitCard.boundingBox()
     expect(firstBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
   }
   // Empty source anchors must not accumulate visual gaps or obscure the rows.
