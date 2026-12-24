@@ -5165,10 +5165,11 @@ class ChatWriterActor:
         if seq is not None:
           existing_message = transcript_rows.at(db, chat, seq)
 
+    edit_mode_turned_on = False
     if cmd.owner_answers is not None:
       applied = False
       if existing_message is None:
-        _stage_owner_answers(db, chat, cmd, new_msg)
+        edit_mode_turned_on = _stage_owner_answers(db, chat, cmd, new_msg)
     else:
       metadata = {}
       if cmd.selected_options is not None:
@@ -5227,6 +5228,9 @@ class ChatWriterActor:
     chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
+    if edit_mode_turned_on:
+      from app import platform_edit_mode
+      platform_edit_mode.turn_on_by_owner_answer()
     return {"stored": new_msg, "pending": pending, "duplicate": False}
 
   def _append_steered_user_message(
@@ -7817,9 +7821,10 @@ def _stamp_past_owner_requests(db, chat_id: str, msg: dict, owner_input: bool) -
     msg["_past_request_card"] = True
 
 
-def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
+def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   """Record the owner's answers to open requests on the continuation that
-  carries them to the agent, in its commit.
+  carries them to the agent, in its commit; whether they turn on changing
+  Möbius itself, which the caller saves only after that commit.
 
   The continuation's text says what was picked and what was typed, apart,
   and keeps any upload note the route added (each attached file is named
@@ -7828,7 +7833,10 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   transcript keeps as the answered block, where it was answered. Its Goal and
   source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, asked_entry, owner_record, owner_requests, stage_owner_answers, validated_answer_site
+  from app.owner_input_requests import (
+    answers_message, asked_entry, owner_record, owner_requests, stage_owner_answers,
+    turns_on_edit_mode, validated_answer_site,
+  )
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
@@ -7839,7 +7847,8 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   # aggregate asking anchor. Validate within this same transcript transaction.
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
-    db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
+    db, chat, cmd.owner_answers, owner=cmd.owner_input,
+    guest=cmd.browser_grant_id is not None, files=files,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
@@ -7855,6 +7864,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
                content="\n\n".join(part for part in (
                  answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
                ) if part))
+  return turns_on_edit_mode(reports)
 
 
 def _stamp_provider_batch(messages: list[dict]) -> None:

@@ -438,6 +438,10 @@ def fresh_db():
   # test seeing an earlier test's immutable artifact for the same numeric id.
   for _sub in ("apps", "app-schedules", "app-secrets", "app-runtime", "app-envs", "shared", "compiled", "cli-auth"):
     _shutil.rmtree(_os.path.join(_data_dir, _sub), ignore_errors=True)
+  # "Let the agent change Möbius itself" starts as an existing instance's:
+  # no record, so on (platform_edit_mode).
+  from app import platform_edit_mode as _edit_mode
+  _edit_mode.state_path().unlink(missing_ok=True)
   # The shared Möbius provider holds broker identity/balance reads briefly;
   # one test's linked account must not answer the next test's auth check.
   from app.providers import mobius_account_changed as _forget_mobius_reads
@@ -495,6 +499,11 @@ def owner_token(client):
     "password": "testpassword123",
   })
   assert r.status_code == 200, r.text
+  # Setup starts a new install with the agent's edit mode off. Tests model an
+  # existing instance, where it stays on unless a test turns it off;
+  # test_platform_edit_mode proves the new-install default.
+  from app import platform_edit_mode
+  platform_edit_mode.state_path().unlink(missing_ok=True)
   return r.json()["access_token"]
 
 

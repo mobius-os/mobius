@@ -2131,6 +2131,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
+    // Whether the agent may change Möbius itself; only the owner saves it.
+    editMode: () => apiFetch('/platform/edit-mode'),
+    saveEditMode: (allowed) => apiFetch('/platform/edit-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ agent_may_change_mobius: allowed }),
+    }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',
