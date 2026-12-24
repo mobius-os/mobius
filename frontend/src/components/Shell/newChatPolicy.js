@@ -131,17 +131,32 @@ export function enteredEmptySingleScreen(previous, next) {
  * different: keeping an already-open blank open is the intended no-op that
  * prevents repeated taps from manufacturing duplicate blanks. Deferred
  * navigation may also capture this identity, but validates it before routing.
+ *
+ * Until the first live list read lands (`listLoaded` false), the active chat
+ * may simply not be listed yet. If it is the open New Chat `intent` the server
+ * already created ('materialized') and its loaded detail `showsBlank`, it
+ * stands in for its row and the same rule applies to it. Without both, or once
+ * the list has loaded without the row (deleted elsewhere, or past the first
+ * page), an unlisted chat is never reused.
  */
 export function currentReusableEmptyChat(chats, {
   activeChatId,
   recoveredChatIds = new Set(),
   streamingChatIds = new Set(),
   holdsMessages,
+  listLoaded = true,
+  intent = null,
+  showsBlank = () => false,
 } = {}) {
   if (activeChatId == null) return null
 
   const activeId = normalizedId(activeChatId)
-  const chat = (chats || []).find(row => normalizedId(row?.id) === activeId)
+  const listed = (chats || []).find(row => normalizedId(row?.id) === activeId)
+  const ownCreatedBlank = !listLoaded
+    && intent?.status === 'materialized'
+    && normalizedId(intent.chatId)?.toLowerCase() === activeId.toLowerCase()
+    && showsBlank(activeId)
+  const chat = listed || (ownCreatedBlank ? { id: activeId } : null)
   const isReusableBlank = reusableBlankRule({ recoveredChatIds, streamingChatIds, holdsMessages })
   return isReusableBlank(chat) ? chat : null
 }
@@ -149,6 +164,13 @@ export function currentReusableEmptyChat(chats, {
 /** Whether a cached chat detail (ChatView's cache shape) holds any message. */
 export function cachedDetailHoldsMessages(detail) {
   return !!(detail?.messages?.length || detail?.pending_messages?.length)
+}
+
+/** Whether a cached chat detail proves the chat exists untouched. One not
+ * loaded, or partial, proves nothing. The cache keeps some of the server's
+ * fields under `chatInfo`. */
+export function cachedDetailShowsBlank(detail) {
+  return detailIsUntouchedEmptyChat(detail && { ...detail, ...detail.chatInfo })
 }
 
 /**
