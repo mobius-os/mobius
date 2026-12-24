@@ -491,9 +491,11 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Install Playwright browsers
         # Shell/__tests__/chatOpenRequests.test.js and the mounted ChatView
-        # tests drive the real app in Chromium and fail in CI without it;
-        # same install as the e2e job. Any shard may draw them.
-        run: npx playwright install --with-deps chromium
+        # tests drive the real app in Chromium and fail in CI without it.
+        # Any shard may draw them. Hosted runners already have every library
+        # Chromium needs, so no --with-deps: it would only add fonts for
+        # other scripts, through an apt download that can stall for minutes.
+        run: npx playwright install chromium
       - name: Run frontend lib unit test shard
         working-directory: frontend
         # Hosted runners have four CPUs; the script's default of one leaves
@@ -845,7 +847,8 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
+        # Without --with-deps, for the reason given in frontend-lib-tests.
+        run: npx playwright install chromium
 
       - name: Run tests
         id: pw
