@@ -2463,10 +2463,11 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
-/* A finished reply's one line (activityGrouping.foldFinishedReply). Closed,
-   each folded step keeps its slot at zero height, so the reader's place holds;
-   opened, the steps sit on the timeline rail where they happened, and what
-   stayed on screen (Memory, pictures, agent messages) keeps its place. */
+/* A reply's one line (activityGrouping.foldFinishedReply), at the top of the
+   reply. Closed, each folded step keeps its slot at zero height, so the
+   reader's place holds; opened, the steps sit on the timeline rail where they
+   happened, and what stayed on screen (Memory, pictures, agent messages, the
+   running step) keeps its place. */
 .chat__reply-fold-part {
   display: flex;
   flex-direction: column;
@@ -2474,10 +2475,13 @@
   min-width: 0;
 }
 .chat__reply-fold-part:has(> .chat__tools):not(:first-child),
-.chat__reply-fold-part ~ .chat__tools {
+.chat__reply-fold-part > .chat__tools ~ .chat__tools,
+.chat__reply-fold-part + .chat__tools {
   margin-top: var(--activity-row-gap, 4px);
 }
-.chat__reply-fold-part ~ .chat__text--assistant {
+.chat__text + .chat__reply-fold-part:has(> .chat__tools),
+.chat__text + .chat__reply-fold-part:not(:has(> :not([hidden]))) + .chat__tools,
+.chat__reply-fold-part + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
 .chat__reply-fold-body {

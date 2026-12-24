@@ -1,5 +1,6 @@
-// When a reply finishes, everything the agent did folds into one line above
-// its answer (foldFinishedReply). That switch must not move the reader. The
+// When a reply finishes, its progress messages fold into the line above its
+// answer, which already holds its finished steps (foldFinishedReply). That
+// switch must not move the reader away from what they read. The
 // real App and scroll controller run in Chromium over an in-page fake backend
 // (quietReply.fixture.jsx): the reply streams up to its answer, then the run
 // ends. On a desktop and a phone-sized window:
@@ -77,8 +78,8 @@ for (const viewport of SIZES) {
       await wheel(page, 4000)
       const before = await measure(page, ANSWER)
       assert.equal(before.mode, 'FOLLOW_BOTTOM', 'the reader follows the tail')
-      assert.equal(before.folded, false, 'nothing folds while the reply runs')
-      assert.equal(before.progressShown, true, 'live work streams in full')
+      assert.equal(before.folded, true, 'finished steps are in the line while the reply runs')
+      assert.equal(before.progressShown, true, 'progress messages stay on screen while it runs')
       await finish(page)
       const after = await measure(page, ANSWER)
       const owner = await measure(page, 'dark mode switch')
@@ -97,7 +98,7 @@ for (const viewport of SIZES) {
     try {
       await wheel(page, 4000)
       const before = await measure(page, 'dark mode switch')
-      assert.equal(before.folded, false)
+      assert.equal(before.folded, true)
       await finish(page)
       const after = await measure(page, 'dark mode switch')
       assert.equal(after.folded, true)

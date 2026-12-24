@@ -11,15 +11,15 @@ import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
 import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
-import ActivityStretch from './ActivityStretch.jsx'
+import ActivityStretch, { stepsLeftOpen } from './ActivityStretch.jsx'
 import {
   activitySummaryTools,
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
 import { ReplyFoldContext } from './replyFoldContext.js'
-import ActivityLineHeader from './ActivityLineHeader.jsx'
+import ReplyFoldLine from './ReplyFoldLine.jsx'
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
@@ -442,7 +442,7 @@ function MsgContentInner({
     // Render a stretch-breaking block by type. Activity entries (tool/thinking)
     // are folded into an ActivityStretch below; this renders only the `single`
     // nodes — text, question, error, and provider context compaction.
-    const renderBlock = (block, i) => {
+    const renderBlock = (block, i, surfaceKey = messageKey) => {
       if (block.type === 'goal_history') {
         return <GoalHistoryCard key={`goal-${block.summary.id}`} summary={block.summary} onInternalNav={onInternalNav} />
       }
@@ -489,7 +489,7 @@ function MsgContentInner({
               generatedFiles={generatedFiles}
               generatedCapturePending={isStreaming}
               live={Boolean(block.reply_activity_live)}
-              surfaceKey={messageKey}
+              surfaceKey={surfaceKey}
               detailRef={block.detail_segments ? null : {
                 message_index: block.message_index,
                 start: block.start,
@@ -820,68 +820,84 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
-    // A finished reply's folded work (AssistantReply's ReplyFoldContext). Each
-    // folded node keeps its slot and key, empty while the line is closed, so
-    // the reader's place holds when the line replaces the live work; opened,
-    // its steps show there, in order. Moments in a folded stretch stay drawn.
-    const folds = node => {
-      if (!fold || msg.role !== 'assistant') return 0
-      const items = node.group ? node.group.map(entry => entry.item) : [node.single.item]
-      return items.filter(item => item.reply_folded || foldsIntoReplyLine(item)).length
-    }
-    const foldedNodes = nodes.map(folds)
-    const headRow = !!fold && msg.role === 'assistant' && messageKey === fold.headKey
+    // A reply's folded work (AssistantReply's ReplyFoldContext). Each node of
+    // work keeps one slot and key from its first running step to the finished
+    // reply, so nothing on screen is drawn anew or moves: its folded steps are
+    // empty there while the line is closed and show there, in order, once it
+    // is opened. Moments, the running step and a row the reader left open
+    // stay drawn.
+    const folding = fold?.headKey != null && msg.role === 'assistant'
+    const canFold = item => folding && (item.reply_folded || foldsIntoReplyLine(item, fold.live))
+    const entriesOf = node => node.group || [node.single]
+    const foldedNodes = nodes.map(node => entriesOf(node).some(entry => canFold(entry.item)))
+    const holdsWork = nodes.map((node, nodeIdx) => foldedNodes[nodeIdx]
+      || (!!fold && (node.group ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+        : node.single.item.type === 'activity')))
+    // The line goes just before the first folded block. It is a keyed sibling,
+    // so when the run ends and an earlier note folds, React moves the same
+    // element up rather than drawing a new one.
+    const headRow = folding && messageKey === fold.headKey
     const headAt = headRow ? foldedNodes.findIndex(Boolean) : -1
-    const foldLine = headRow && (
-      <div key="reply-fold" className="chat__tools chat__reply-fold">
-        <div className="chat__activity chat__activity--done">
-          <ActivityLineHeader
-            text={fold.label}
-            displayState="done"
-            iconKind="work"
-            interactive
-            open={fold.open}
-            ariaLabel={fold.label}
-            onToggle={event => fold.toggle(event.currentTarget)}
-          />
-        </div>
-      </div>
-    )
     const foldBody = (key, content) => (
       <div key={key} className="chat__reply-fold-body" hidden={!fold.open}>{fold.open && content}</div>
     )
     const renderFolded = (node, nodeIdx) => {
       const first = node.group ? node.group[0] : node.single
       const parts = []
-      if (node.single) parts.push(foldBody('body', renderBlock(node.single.item, node.single.idx)))
-      else {
+      const leftOpen = stepsLeftOpen(entriesOf(node), chatId, messageKey)
+      if (node.single) {
+        const { item, idx } = node.single
+        // Opened inside the line, a saved run is not a row left open outside it.
+        parts.push(leftOpen.size || !canFold(item) ? renderBlock(item, idx)
+          : foldBody('body', renderBlock(item, idx, `${messageKey}:line`)))
+      } else {
         let run = []
+        let liveRun = []
         const flush = () => {
-          if (!run.length) return
-          parts.push(foldBody(`body-${parts.length}`, (
-            <ActivityStretch entries={run} chatId={chatId} generatedFiles={generatedFiles}
-              surfaceKey={messageKey} onInternalNav={onInternalNav} flat />
-          )))
-          run = []
-        }
-        for (const entry of node.group) {
-          if (entry.item.reply_folded || foldsIntoReplyLine(entry.item)) {
-            run.push(entry)
-            continue
+          if (run.length) {
+            parts.push(foldBody(`body-${parts.length}`, (
+              <ActivityStretch entries={run} chatId={chatId} generatedFiles={generatedFiles}
+                surfaceKey={messageKey} onInternalNav={onInternalNav} flat />
+            )))
           }
-          flush()
-          parts.push(
-            <div key={assistantBlockKey(entry.item, entry.idx)} className="chat__tools">
-              <ActivityStretch entries={[entry]} chatId={chatId} generatedFiles={generatedFiles}
-                surfaceKey={messageKey} onInternalNav={onInternalNav} />
-            </div>,
-          )
+          if (liveRun.length) {
+            parts.push(
+              <div key={assistantBlockKey(liveRun[0].item, liveRun[0].idx)} className="chat__tools">
+                <ActivityStretch entries={liveRun} chatId={chatId} generatedFiles={generatedFiles}
+                  generatedCapturePending={isStreaming} surfaceKey={messageKey} onInternalNav={onInternalNav}
+                  live={(!folding && isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
+                    || liveRun.some(entry => isLiveStep(entry.item))} />
+              </div>,
+            )
+          }
+          run = []
+          liveRun = []
+        }
+        // Until the reply's first text its steps share one row.
+        if (!folding) liveRun = node.group
+        else for (const entry of node.group) {
+          if (canFold(entry.item) && !leftOpen.has(entry)) {
+            if (liveRun.length) flush()
+            run.push(entry)
+          } else if (!staysOutsideReplyFold(entry.item)) {
+            // The step the running reply is on streams below the line; a row
+            // left open keeps its own steps and takes no others.
+            if (run.length || (liveRun.length && leftOpen.get(liveRun[0]) !== leftOpen.get(entry))) flush()
+            liveRun.push(entry)
+          } else {
+            flush()
+            parts.push(
+              <div key={assistantBlockKey(entry.item, entry.idx)} className="chat__tools">
+                <ActivityStretch entries={[entry]} chatId={chatId} generatedFiles={generatedFiles}
+                  surfaceKey={messageKey} onInternalNav={onInternalNav} />
+              </div>,
+            )
+          }
         }
         flush()
       }
       return (
         <div key={assistantBlockKey(first.item, first.idx)} className="chat__reply-fold-part">
-          {nodeIdx === headAt && foldLine}
           {parts}
         </div>
       )
@@ -891,10 +907,12 @@ function MsgContentInner({
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
         <AnswerCause msg={msg} onInternalNav={onInternalNav} />
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
-        {headRow && headAt < 0 && foldLine}
         {nodes.flatMap((node, nodeIdx) => {
           const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
-          if (foldedNodes[nodeIdx]) return [...before, renderFolded(node, nodeIdx), ...stepAttachments(node)]
+          if (holdsWork[nodeIdx]) {
+            const line = nodeIdx === headAt ? [<ReplyFoldLine key="reply-fold" />] : []
+            return [...before, ...line, renderFolded(node, nodeIdx), ...stepAttachments(node)]
+          }
           if (node.group) {
             // A stretch is LIVE only when it's the trailing node of the
             // active answer while the TURN is running — the agent is working
@@ -931,6 +949,8 @@ function MsgContentInner({
           }
           return [...before, renderBlock(node.single.item, node.single.idx)]
         })}
+        {/* Folded work always has its line, even if this row draws none of it. */}
+        {headRow && headAt < 0 && <ReplyFoldLine key="reply-fold" />}
         {/* The final attachment owns each deliverable, before any terminal question. */}
         {beforeQuestionNode < 0 && fileAttachments}
         {!isStreaming && <GoalHistory msg={msg} onInternalNav={onInternalNav} />}
