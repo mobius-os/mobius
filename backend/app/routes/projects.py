@@ -979,7 +979,7 @@ def _refuse_artifact_symlink(root: Path, artifact_id: str, *parts: str) -> None:
 
 def _artifact_view(
   project: models.Project, root: Path, entry: dict[str, Any],
-  source_fingerprint: str | None = None,
+  source_fingerprint: str | None = None, *, source_scanned: bool = False,
 ) -> dict[str, Any]:
   """Owner-facing artifact row: registry fields plus reconciled/derived state.
 
@@ -1013,6 +1013,10 @@ def _artifact_view(
   except (OSError, ValueError):
     has_output = False
   status = project_builders.effective_status(project.id, entry)
+  built = has_output and status == "ok"
+  # Only the per-project results listing fingerprints the tree; project
+  # lists leave out_of_date false rather than walk every project.
+  out_of_date = built and project_builders.is_out_of_date(entry, source_fingerprint)
   return {
     "id": artifact_id,
     "name": entry.get("name") or artifact_id,
@@ -1028,11 +1032,14 @@ def _artifact_view(
     "duration_ms": entry.get("duration_ms"),
     "has_output": has_output,
     "source_missing": not source_exists,
-    # Only the per-project results listing fingerprints the tree; project
-    # lists leave this false rather than walk every project.
-    "out_of_date": bool(
-      has_output and status == "ok"
-      and project_builders.is_out_of_date(entry, source_fingerprint)
+    "out_of_date": out_of_date,
+    # Built, but whether it is current cannot be told: its build or this
+    # scan could not fingerprint the whole tree. Rebuilding settles it.
+    "freshness_unknown": bool(
+      built and not out_of_date
+      and project_builders.freshness_unknown(
+        entry, source_fingerprint, scanned=source_scanned,
+      )
     ),
   }
 
@@ -4092,13 +4099,12 @@ def list_project_artifacts(
     project_drawer.annotate_projects(db, [project])
   root = _project_root(project)
   entries = project_builders.read_artifacts(project)
-  fingerprint = (
-    project_builders.source_fingerprint(root)
-    if any(entry.get("built_fingerprint") for entry in entries) else None
-  )
+  # Only a known build fingerprint can be compared with the tree now.
+  scanned = any(isinstance(entry.get("built_fingerprint"), str) for entry in entries)
+  fingerprint = project_builders.source_fingerprint(root) if scanned else None
   return {
     "artifacts": [
-      _artifact_view(project, root, entry, fingerprint)
+      _artifact_view(project, root, entry, fingerprint, source_scanned=scanned)
       for entry in entries
     ],
   }
