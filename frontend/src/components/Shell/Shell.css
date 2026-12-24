@@ -1502,7 +1502,7 @@
     transition: background-color 120ms ease, height 120ms ease;
   }
   .shell__sidebar-handle:hover::after,
-  .shell__sidebar-handle:focus-visible::after {
+  .shell__sidebar-handle:focus-visible:not([data-quiet-focus])::after {
     background: var(--muted);
   }
   .shell__sidebar-handle:focus-visible {
