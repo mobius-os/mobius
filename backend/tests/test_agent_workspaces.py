@@ -464,7 +464,63 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
+  """The step was accepted and found the file untouched, but its time ends
+  before it replaces it: the agent's next command has saved the file since."""
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=later.md", headers=mo, json={
+    "content": "also Mo\n", "expected_revision": None,
+  }).status_code == 200
+  until, keep = time.monotonic() + 60, project_versions.keep
+
+  def paused(*args):
+    # Between the scan and the replacement.
+    monkeypatch.setattr(agent_workspaces, "_out_of_time", lambda given: given == until)
+    (codex.folder / "app.py").write_text("one by Codex\ntwo\nthree\nfour\nfive\n")
+    return keep(*args)
+
+  monkeypatch.setattr(project_versions, "keep", paused)
+  late = _step(codex, until=until)
+  monkeypatch.undo()
+  assert late.incoming == [] and "tried again after your next command" in late.note()
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive\n"
+  assert sorted(path.name for path in codex.folder.iterdir()) == ["README.md", "app.py"]  # nor anything half-written
+  # The step after that command publishes its edit and brings in Mo's.
+  report = _step(codex, until=time.monotonic() + 60)
+  assert report.incoming == ["app.py", "later.md"] and not report.out_of_time
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive by Mo\n"
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
+
+def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_here(client, auth, db, monkeypatch):
+  from app import auth as auth_module
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  monkeypatch.setitem(agent_workspaces._active, codex.chat_id, codex)
+  owner = db.query(models.Owner).first()
+  token = auth_module.create_agent_token(codex.chat_id, owner.username, token_epoch=owner.token_epoch)
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  (codex.folder / "mine.md").write_text("by Codex\n")
+
+  def ask(until):
+    answer = client.get(f"/api/project-agent/{codex.chat_id}/notes?until={until!r}",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert answer.status_code == 200
+    return answer.json()["note"]
+
+  assert "tried again after your next command" in ask(time.monotonic())
+  assert (_root(db, project) / "mine.md").read_text() == "by Codex\n"
+  assert (codex.folder / "app.py").read_text() == FILE
+  assert "Others changed, now updated in your workspace: app.py" in ask(time.monotonic() + 60)
+  assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
+
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   """Notes come from the agent's own copy (agent_workspaces.step_note); a chat
@@ -473,11 +529,11 @@ def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   owner = db.query(models.Owner).first()
   token = auth_module.create_agent_token("codex-chat", owner.username, token_epoch=owner.token_epoch)
   headers = {"Authorization": f"Bearer {token}"}
-  assert client.get("/api/project-agent/someone-else/notes", headers=headers).status_code == 403
-  mine = client.get("/api/project-agent/codex-chat/notes", headers=headers)
+  assert client.get("/api/project-agent/someone-else/notes?until=0", headers=headers).status_code == 403
+  mine = client.get("/api/project-agent/codex-chat/notes?until=0", headers=headers)
   assert mine.status_code == 200 and mine.json() == {"note": None}
   # A plain owner token is not an agent run.
-  assert client.get("/api/project-agent/codex-chat/notes", headers=auth).status_code == 403
+  assert client.get("/api/project-agent/codex-chat/notes?until=0", headers=auth).status_code == 403
 
 
 def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
@@ -493,8 +549,8 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")  # set in an editing project room
   calls = []
 
-  def fake_call(method, path, payload=None, **_):
-    calls.append((method, path))
+  def fake_call(method, path, payload=None, *, timeout):
+    calls.append((method, path, timeout))
     return {"note": "Others changed n.txt (Mo)."}
 
   monkeypatch.setattr(module, "_agent_api_call", fake_call)
@@ -506,7 +562,35 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   module.main()
   printed = json.loads(out.getvalue().strip().splitlines()[-1])
   assert printed == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Others changed n.txt (Mo)."}}
-  assert ("GET", "/api/project-agent/codex-chat/notes") in calls
+  [(method, path, timeout)] = calls
+  assert (method, path) == ("GET", f"/api/project-agent/codex-chat/notes?until={module.STEP_UNTIL!r}")
+  # The hook waits past the step's end, and Codex waits past the hook's.
+  from app import codex_sdk_runner
+  codex_waits = int(codex_sdk_runner._codex_owner_card_hook_override().split("timeout=")[1].split("}")[0])
+  assert module.STEP_UNTIL < time.monotonic() + timeout < module.STEP_UNTIL + codex_waits - module.STEP_SECS - 1
+
+
+def test_the_codex_hook_says_when_the_step_was_not_confirmed(monkeypatch, capsys):
+  import importlib.util
+  import io
+  import sys
+  script = Path(__file__).resolve().parents[1] / "scripts" / "codex_owner_card_hook.py"
+  spec = importlib.util.spec_from_file_location("codex_owner_card_hook_late", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  monkeypatch.setenv("CHAT_ID", "codex-chat")
+  monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")
+
+  def late(*_args, **_kwargs):
+    raise TimeoutError("timed out")
+
+  monkeypatch.setattr(module, "_agent_api_call", late)
+  monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+    "hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash", "tool_response": "ok",
+  })))
+  module.main()
+  said = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+  assert said == module.STEP_UNCONFIRMED
 
 
 def test_the_codex_hook_asks_nothing_outside_a_project_copy(monkeypatch):
@@ -612,6 +696,26 @@ def test_a_partial_scan_never_publishes_a_removal_or_removes_from_the_copy(clien
   }).status_code == 200
   _step(ws)
   assert all((ws.folder / name).exists() for name in files)
+
+
+def test_a_members_assistant_refused_for_room_keeps_its_changes_and_is_told(client, auth, db, monkeypatch):
+  from app import project_member_storage
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  db.rollback()
+  ws = _ws(db, project, "member-agent")
+  ws.author_key = f"member:{member.id}"
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+  (ws.folder / "notes.md").write_text("new\n")
+  report = _step(ws)
+  assert not (root / "notes.md").exists()
+  assert (ws.folder / "notes.md").read_text() == "new\n"
+  assert "low on disk space" in report.note() and "stay in your copy" in report.note()
+  # Once there is room, the next step publishes them.
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
+  assert _step(ws).no_room is None
+  assert (root / "notes.md").read_text() == "new\n"
 
 
 def test_a_file_grown_past_the_size_limit_is_neither_published_nor_removed(client, auth, db, monkeypatch):
@@ -1048,6 +1152,96 @@ def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_nam
   assert results == {"docs": pm.BLOCKED, "app.py": pm.APPLIED}
   assert (root / "notes.md").read_text() == "one\ntwo\nthree\n"
   assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
+
+
+def _reused_name_batch(client, auth, db, chat_id, *, replace_old_name=False):
+  # The owner moved a.txt to b.txt and edited it (and maybe made a new
+  # a.txt); the agent, on its older copy, moves a.txt to c.txt (which
+  # follows the owner's move, so it would move b.txt), makes its own b.txt,
+  # and moves d.txt to e.txt.
+  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, chat_id)
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "a.txt", "to_path": "b.txt"}).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=b.txt", headers=auth, json={
+    "content": "one\ntwo\nthree\nowner\n", "expected_revision": _rev("one\ntwo\nthree\n"),
+  }).status_code == 200
+  if replace_old_name:
+    assert client.put(f"/api/projects/{project}/file?path=a.txt", headers=auth, json={
+      "content": "the owner's new a\n", "expected_revision": None,
+    }).status_code == 200
+  (ws.folder / "a.txt").rename(ws.folder / "c.txt")
+  (ws.folder / "d.txt").rename(ws.folder / "e.txt")
+  (ws.folder / "b.txt").write_text("agent's own\n")
+  return project, root, ws
+
+
+def _assert_reused_batch_publishes_whole(db, project, root, ws, before):
+  # Moving its own b.txt out of the way frees the name: the whole batch
+  # publishes, a.txt's rename still following the owner's move with the
+  # owner's edit, and both renames recorded as moves.
+  (ws.folder / "b.txt").rename(ws.folder / "f.txt")
+  report = _step(ws)
+  assert report.reused == [] and report.published
+  assert (root / "c.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  assert (root / "f.txt").read_text() == "agent's own\n"
+  assert (root / "e.txt").read_text() == "dee\n"
+  assert not any((root / name).exists() for name in ("b.txt", "d.txt"))
+  moves = [(r.prior_path, r.path) for r in _rows(db, project)[before:] if r.kind == "path_moved"]
+  assert sorted(moves) == [("b.txt", "c.txt"), ("d.txt", "e.txt")]
+  assert (ws.folder / "c.txt").read_text() == "one\ntwo\nthree\nowner\n"
+
+
+def test_a_batch_whose_followed_move_reuses_a_name_waits_instead_of_splitting_its_moves(client, auth, db):
+  # Splitting the moves into removals and additions would land the agent's
+  # stale c.txt and its b.txt over the owner's edit: the batch waits, and
+  # taking in never forgets a.txt's rename while it waits.
+  project, root, ws = _reused_name_batch(client, auth, db, "agent-reused-name")
+  before = len(_rows(db, project))
+  report = _step(ws, take_in=False)
+  assert report.published == [] and report.reused == ["b.txt"]
+  assert "b.txt" in report.note() and "Rename your own b.txt" in report.note()
+  assert len(_rows(db, project)) == before
+  assert (root / "b.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  assert (root / "d.txt").read_text() == "dee\n"
+  assert not any((root / name).exists() for name in ("a.txt", "c.txt", "e.txt"))
+  for _ in range(3):
+    report = _step(ws)
+    assert report.published == [] and report.reused == ["b.txt"]
+    assert len(_rows(db, project)) == before
+    assert (root / "b.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  _assert_reused_batch_publishes_whole(db, project, root, ws, before)
+
+
+def test_a_reused_name_batch_keeps_a_new_file_at_the_old_name(client, auth, db):
+  # The owner also made a new a.txt: once the agent's b.txt moves aside,
+  # the rename still follows the owner's move, and the new a.txt stays.
+  project, root, ws = _reused_name_batch(client, auth, db, "agent-reused-old-name", replace_old_name=True)
+  before = len(_rows(db, project))
+  for _ in range(2):
+    report = _step(ws)
+    assert report.published == [] and report.reused == ["b.txt"]
+    assert "Rename your own b.txt" in report.note() and "once the project's change" not in report.note()
+  assert len(_rows(db, project)) == before
+  _assert_reused_batch_publishes_whole(db, project, root, ws, before)
+  assert (root / "a.txt").read_text() == "the owner's new a\n"
+  assert (ws.folder / "a.txt").read_text() == "the owner's new a\n"
+
+
+def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new_file(client, auth, db):
+  # The taken-name retry stays: only that rename is split, the others move.
+  project, _mo = _project(client, auth, files={"a.txt": "one\n", "d.txt": "dee\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-taken-name")
+  (root / "b.txt").write_text("theirs\n")
+  (ws.folder / "a.txt").rename(ws.folder / "b.txt")
+  (ws.folder / "d.txt").rename(ws.folder / "e.txt")
+  report = _step(ws, take_in=False)
+  assert report.reused == [] and {o.path for o in report.published} >= {"a.txt", "b.txt", "e.txt"}
+  assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
+  assert (root / "e.txt").read_text() == "dee\n" and (root / "b.txt").exists()
+  assert [(r.kind, r.prior_path) for r in _rows(db, project) if r.path == "e.txt"] == [("path_moved", "d.txt")]
 
 
 def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):

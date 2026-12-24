@@ -2,10 +2,15 @@
  * The credits service's wallet for app purchases, distinct from model credit,
  * on the Credits page. Buying opens under the balance from Add credits; the
  * history lives in ActivityWindow, last on the page.
+ *
+ * Earnings, and the bank account they are withdrawn to, follow the wallet
+ * in `EarningsPanel`.
  */
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
-import { activityLabel, canReconnect, creditsMoney, money } from '../../lib/creditsWallet.js'
+import { creditsMoney, money } from '../../lib/creditsMoney.js'
+import { activityAmount, activityLabel, canReconnect } from '../../lib/creditsWallet.js'
+import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
 
 const WAIVER = 'I want my credits straight away, and I understand that I lose my right '
@@ -13,14 +18,15 @@ const WAIVER = 'I want my credits straight away, and I understand that I lose my
 
 export default function WalletSection({
   summary, terms, busy = false, notice = null, refusal = null,
-  onBuy = () => {}, onReconnect = () => {},
+  onBuy = () => {}, onReconnect = () => {}, earnings = {},
 }) {
   const [buying, setBuying] = useState(false)
   const addButton = useRef(null)
   // A finished purchase closes the amounts again.
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
-  const owed = typeof balance?.balance === 'string' && balance.balance.startsWith('-')
+  const owed = balance?.owed_micro > 0
+  const held = balance?.held_micro > 0
   const canBuy = Boolean(balance && terms?.amounts_cents?.length)
   const notices = {
     checking: 'Checking your payment…',
@@ -30,68 +36,104 @@ export default function WalletSection({
   }
 
   return (
-    <section className="settings-group" aria-labelledby="settings-credits-title">
-      <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-          <p className="settings-group__desc">Pays for apps that charge per use.</p>
-        </div>
-      </div>
-      <div className="settings-list">
-        <div className="settings-item">
-          <span className="settings-item__body">
-            <span className="settings-item__title settings-item__title--wrap">
-              {balance
-                ? owed
-                  ? `You owe ${creditsMoney(balance.balance.slice(1), balance.currency)} in credits`
-                  : `${creditsMoney(balance.available, balance.currency)} in credits available`
-                : 'Balance unavailable'}
-            </span>
-            <span className="settings-item__sub settings-item__sub--wrap">
-              {balance
-                ? `Kept by ${summary.service_host}. Credits never expire.`
-                : summary?.error?.message
-                  ? `Your balance could not be read just now: ${summary.error.message}`
-                  : 'Your balance could not be read just now. Try again in a moment.'}
-            </span>
-          </span>
-          <span className="settings-item__trail">
-            {owed && <span className="settings-badge settings-badge--warning">Owed</span>}
-            {canBuy && (
-              <button
-                ref={addButton}
-                type="button"
-                className="settings__btn settings__btn--outline settings__btn--sm"
-                aria-expanded={buying}
-                aria-controls={buying ? 'settings-credits-buy' : undefined}
-                onClick={() => setBuying(open => !open)}
-              >
-                Add credits
-              </button>
-            )}
-          </span>
-        </div>
-        {!balance && canReconnect(summary) && (
-          <div className="settings-item settings-item--block">
-            <div className="settings-actions">
-              <ConnectButton busy={busy} label="Reconnect credits" onClick={onReconnect} />
-            </div>
+    <>
+      <section className="settings-group" aria-labelledby="settings-credits-title">
+        <div className="settings-group__head">
+          <div className="settings-group__heading">
+            <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
+            <p className="settings-group__desc">Pays for apps that charge per use.</p>
           </div>
-        )}
-        {canBuy && buying ? (
-          // A choice or waiver for one service never carries over to another.
-          <WalletBuyForm key={terms.pairing} terms={terms} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
-        ) : null}
-      </div>
-      {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
-      {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
-    </section>
+        </div>
+        <div className="settings-list">
+          <div className="settings-item">
+            <span className="settings-item__body">
+              <span className="settings-item__title settings-item__title--wrap">
+                {balance
+                  ? `${creditsMoney(balance.available, balance.currency)} in credits available`
+                  : 'Balance unavailable'}
+              </span>
+              <span className="settings-item__sub settings-item__sub--wrap">
+                {balance
+                  ? `Kept by ${summary.service_host}. Credits never expire.`
+                  : summary?.error?.message
+                    ? `Your balance could not be read just now: ${summary.error.message}`
+                    : 'Your balance could not be read just now. Try again in a moment.'}
+              </span>
+            </span>
+            <span className="settings-item__trail">
+              {canBuy && (
+                <button
+                  ref={addButton}
+                  type="button"
+                  className="settings__btn settings__btn--outline settings__btn--sm"
+                  aria-expanded={buying}
+                  aria-controls={buying ? 'settings-credits-buy' : undefined}
+                  onClick={() => setBuying(open => !open)}
+                >
+                  Add credits
+                </button>
+              )}
+            </span>
+          </div>
+          {owed && (
+            <WalletBlock badge="Owed" title={`You owe ${creditsMoney(balance.owed, balance.currency)}`}>
+              A card payment was refunded or disputed after its credits were used. The next
+              credits you buy or earnings you keep pay this first. While you owe, you can’t
+              pay creators with credits.
+            </WalletBlock>
+          )}
+          {(held || (balance?.restriction && !owed)) && (
+            <WalletBlock badge="On hold"
+              title={held ? `${creditsMoney(balance.held, balance.currency)} on hold` : 'A card payment is disputed'}>
+              {held && 'One of your card payments is being disputed. These credits come back if the dispute goes your way. '}
+              Until it’s settled you can’t pay creators with credits or withdraw.
+            </WalletBlock>
+          )}
+          {!balance && canReconnect(summary) && (
+            <div className="settings-item settings-item--block">
+              <div className="settings-actions">
+                <ConnectButton busy={busy} label="Reconnect credits" onClick={onReconnect} />
+              </div>
+            </div>
+          )}
+          {canBuy && buying ? (
+            // A choice or waiver for one service never carries over to another.
+            <WalletBuyForm key={terms.pairing} terms={terms} owed={owed ? creditsMoney(balance.owed, balance.currency) : ''} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
+          ) : null}
+        </div>
+        {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
+        {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
+      </section>
+      {summary?.earnings ? (
+        <EarningsPanel
+          earnings={summary.earnings}
+          currency={balance?.currency || summary.activityCurrency || terms?.currency}
+          {...earnings}
+        />
+      ) : null}
+    </>
+  )
+}
+
+/** Money that stops the wallet from paying or withdrawing, and why. */
+function WalletBlock({ badge, title, children }) {
+  return (
+    <div className="settings-item">
+      <span className="settings-item__body">
+        <span className="settings-item__title settings-item__title--wrap">{title}</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{children}</span>
+      </span>
+      <span className="settings-item__trail">
+        <span className="settings-badge settings-badge--warning">{badge}</span>
+      </span>
+    </div>
   )
 }
 
 /** One line of wallet activity: which way the money went, what, when, how much. */
 export function ActivityRow({ entry, when, currency }) {
-  const out = String(entry.amount).startsWith('-')
+  const { text, way } = activityAmount(entry, currency)
+  const out = way !== 'in'
   const Arrow = out ? ArrowTopRightSm : ArrowBottomLeftSm
   return (
     <li className="settings-item">
@@ -103,10 +145,8 @@ export function ActivityRow({ entry, when, currency }) {
         <span className="settings-item__sub">{when}</span>
       </span>
       <span className={`wallet-activity__amount${out ? '' : ' wallet-activity__amount--in'}`}>
-        <span className="wallet-activity__sr">{out ? 'Spent ' : 'Added '}</span>
-        {out
-          ? `−${creditsMoney(String(entry.amount).slice(1), currency)}`
-          : `+${creditsMoney(entry.amount, currency)}`}
+        {way && <span className="wallet-activity__sr">{out ? 'Spent ' : 'Added '}</span>}
+        {text}
       </span>
     </li>
   )
@@ -149,7 +189,7 @@ function ConnectButton({ busy, label, onClick }) {
   )
 }
 
-export function WalletBuyForm({ terms, busy, onBuy, onCancel }) {
+export function WalletBuyForm({ terms, owed = '', busy, onBuy, onCancel }) {
   const amounts = terms.amounts_cents
   const [cents, setCents] = useState(amounts[0])
   const [waiver, setWaiver] = useState(false)
@@ -179,6 +219,7 @@ export function WalletBuyForm({ terms, busy, onBuy, onCancel }) {
       <p className="settings-item-panel__text">
         1 credit = {money(100, terms.currency)}. Paid securely through Stripe
         {terms.stripe_mode === 'test' ? ' (test mode — no real money moves)' : ''}.
+        {owed && ` The ${owed} you owe comes out of it first.`}
       </p>
       {terms.waiver_required && (
         <label className="credits__waiver settings-item-panel__text">

@@ -143,6 +143,17 @@ var DurableWriteError = class extends Error {
 		this.retryable = fields.retryable === true;
 	}
 };
+function refusedWriteError(method, path, writeId, result) {
+	const code = result.status === 412 ? "conflict" : "dead_letter";
+	return new DurableWriteError(`mobius.storage.${method}: ${path} rejected (${result.status})`, {
+		code,
+		status: result.status,
+		path,
+		writeId,
+		refusedValue: result.refusedValue,
+		retryable: code === "conflict"
+	});
+}
 function openDb() {
 	return new Promise((resolve, reject) => {
 		let settled = false;
@@ -611,6 +622,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					const queued = {
 						...op,
 						...combined == null ? {} : { conflictContext: combined },
+						...existing.some((prior) => prior.method === "DELETE" || prior.replacesDelete) ? { replacesDelete: true } : {},
 						appId,
 						appInstanceId,
 						ts: Date.now()
@@ -814,7 +826,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
-		if (!serverVersion || expectedVer == null) return Promise.resolve(false);
+		if (serverVersion === void 0 || expectedVer == null) return Promise.resolve(false);
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const get = store.get(cacheKey(path));
@@ -830,7 +842,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheDelete(path, kind = null, ver = nextVer()) {
+	function cacheDelete(path, kind, ver, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store) => {
 			store.put({
 				key: cacheKey(path),
@@ -842,6 +854,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				contentType: null,
 				present: false,
 				ver,
+				serverVersion: serverVersion || null,
 				ts: Date.now()
 			});
 		});
@@ -852,7 +865,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			else store.delete(cacheKey(path));
 		});
 	}
-	function cacheCompareSet(path, expectedVer, fresh, kind, contentType) {
+	function cacheCompareSet(path, expectedVer, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -869,6 +882,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -876,7 +890,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function cacheRepairLegacy(path, fresh, kind, contentType) {
+	function cacheRepairLegacy(path, fresh, kind, contentType, serverVersion) {
 		return withStore(CACHE_STORE, "readwrite", (store, box) => {
 			box.value = false;
 			const g = store.get(cacheKey(path));
@@ -893,6 +907,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 						contentType,
 						present: fresh !== null,
 						ver: nextVer(),
+						serverVersion: serverVersion || null,
 						ts: Date.now()
 					});
 					box.value = true;
@@ -1000,13 +1015,25 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		].includes(res.status) && !err.conflict;
 		throw err;
 	}
+	async function sendQueued(op) {
+		try {
+			return await send(op);
+		} catch (e) {
+			if (!e.conflict || !op.replacesDelete || !op.ifMatch) throw e;
+			return send({
+				...op,
+				ifMatch: null,
+				ifNoneMatch: true
+			});
+		}
+	}
 	async function drainInner() {
 		if (!onlineNow()) return;
 		const ops = await listOps();
 		for (const op of ops) try {
-			const sent = await send(op);
+			const sent = await sendQueued(op);
 			await recordWriteOutcome(outcomeFromOp(op, "confirmed", { version: sent && sent.version }));
-			await cacheConfirmVersion(op.path, op.ver, sent && sent.version);
+			await cacheConfirmVersion(op.path, op.ver, op.method === "DELETE" ? null : sent.version);
 			await deleteOp(op.seq);
 		} catch (e) {
 			if (e && e.conflict) {
@@ -1015,9 +1042,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchConflict(conflict);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
-					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					if (op.ver != null ? await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version) : await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1031,14 +1058,14 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await deleteOp(op.seq);
 				dispatchDeadLetter(rejected);
 				if (onlineNow()) try {
-					const fresh = await fetchValue(op.path, op.kind || "json");
+					const { value: fresh, version } = await fetchValueWithVersion(op.path, op.kind || "json", true);
 					const ct = fresh instanceof Blob ? fresh.type : null;
 					if (op.ver != null) {
-						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct)) {
+						if (await cacheCompareSet(op.path, op.ver, fresh, op.kind || "json", ct, version)) {
 							await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 							notify(op.path, fresh);
 						}
-					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct)) {
+					} else if (await cacheRepairLegacy(op.path, fresh, op.kind || "json", ct, version)) {
 						await listingPatchAncestors(op.path, fresh !== null, op.kind || "json", ct).catch(() => {});
 						notify(op.path, fresh);
 					}
@@ -1088,21 +1115,26 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	function getBlob(path) {
 		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "blob") : getDirect(path, "blob"));
 	}
+	async function plainWrite(method, path, write) {
+		let op;
+		try {
+			op = await withPathLock(path, write);
+		} catch (e) {
+			if (e && e.code === "superseded") return { queued: true };
+			throw e;
+		}
+		if (op.direct) return op.direct.durability === "queued" || op.direct.queued ? { queued: true } : { synced: true };
+		const result = await settle(path, op.writeId);
+		if (result.rejected) throw refusedWriteError(method, path, op.writeId, result);
+		return result.queued || result.superseded ? { queued: true } : { synced: true };
+	}
 	function set(path, data) {
-		return withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await writeDirect(path, data, "json", null) };
-			return writeLocal(path, data, "json", null);
-		}).then((op) => op?.directResult ? op.directResult.durability === "queued" ? { queued: true } : { synced: true } : op ? settle(path, op.writeId, true) : { synced: true });
+		return plainWrite("set", path, async () => await hasIndexedDb() ? writeLocal(path, data, "json", null) : { direct: await writeDirect("set", path, data, "json", null) });
 	}
 	async function setText(path, text, opts) {
 		if (typeof text !== "string") throw new Error("mobius.storage.setText: value must be a string");
 		const ct = opts && opts.contentType || "text/plain;charset=utf-8";
-		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await writeDirect(path, text, "text", ct) };
-			return writeLocal(path, text, "text", ct);
-		});
-		if (op?.directResult) return op.directResult.durability === "queued" ? { queued: true } : { synced: true };
-		return op ? settle(path, op.writeId, true) : { synced: true };
+		return plainWrite("setText", path, async () => await hasIndexedDb() ? writeLocal(path, text, "text", ct) : { direct: await writeDirect("setText", path, text, "text", ct) });
 	}
 	async function setBlob(path, blob, opts) {
 		if (!(blob instanceof Blob)) throw new Error("mobius.storage.setBlob: value must be a Blob or File");
@@ -1110,18 +1142,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const hasIdb = await hasIndexedDb();
 		if (hasIdb && !await blobStorable()) throw new Error("mobius.storage.setBlob: this browser cannot store Blobs offline");
 		const ct = opts && opts.contentType || blob.type || "application/octet-stream";
-		const op = await withPathLock(path, async () => {
-			if (!hasIdb) return { directResult: await writeDirect(path, blob, "blob", ct) };
-			return writeLocal(path, blob, "blob", ct);
-		});
-		if (op?.directResult) return op.directResult.durability === "queued" ? { queued: true } : { synced: true };
-		return op ? settle(path, op.writeId, true) : { synced: true };
+		return plainWrite("setBlob", path, async () => hasIdb ? writeLocal(path, blob, "blob", ct) : { direct: await writeDirect("setBlob", path, blob, "blob", ct) });
 	}
 	function remove(path) {
-		return withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return { directResult: await removeDirect(path) };
-			return removeLocal(path);
-		}).then((op) => op?.directResult ? op.directResult.durability === "queued" || op.directResult.queued ? { queued: true } : { synced: true } : op ? settle(path, op.writeId, true) : { synced: true });
+		return plainWrite("remove", path, async () => await hasIndexedDb() ? removeLocal(path) : { direct: await removeDirect(path) });
 	}
 	function listSignals() {
 		return withSignalStore("readonly", (store, box) => {
@@ -1423,7 +1447,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const version = canonicalStorageVersion(res.headers && typeof res.headers.get === "function" ? res.headers.get("ETag") || res.headers.get("etag") || void 0 : void 0);
 		if (res.status === 404) return {
 			value: null,
-			version: void 0
+			version: null
 		};
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		let value;
@@ -1467,9 +1491,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
-			const data = await fetchValue(path, kind);
+			const { value: data, version } = await fetchValueWithVersion(path, kind, true);
 			const ct = kind === "blob" ? data instanceof Blob ? data.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, data, kind, ct);
+			await cachePut(path, data, kind, ct, nextVer(), version);
 			return finalizeRead(await effectiveValue(path, data), kind, ct, path);
 		} catch (e) {}
 		return finalizeRead(await effectiveValue(path, null), kind, null, path);
@@ -1483,7 +1507,15 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return null;
 		}
 	}
-	async function writeDirect(path, data, kind, contentType, opts = {}) {
+	async function sendDirect(method, op) {
+		try {
+			return await send(op);
+		} catch (e) {
+			if (e && (e.fatal || e.conflict)) throw refusedWriteError(method, op.path, null, { status: e.status });
+			throw e;
+		}
+	}
+	async function writeDirect(method, path, data, kind, contentType, opts = {}) {
 		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
@@ -1497,7 +1529,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			}
 		]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
-		const sent = await send({
+		const sent = await sendDirect(method, {
 			method: "PUT",
 			path,
 			data,
@@ -1513,7 +1545,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
-		const sent = await send({
+		const sent = await sendDirect("remove", {
 			method: "DELETE",
 			path,
 			kind: "json"
@@ -1571,7 +1603,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
-		await cacheDelete(path, kind, ver);
+		await cacheDelete(path, kind, ver, prev?.serverVersion);
 		let queued;
 		try {
 			queued = await enqueue({
@@ -1595,12 +1627,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			seq: queued && queued.seq
 		};
 	}
-	async function settle(path, writeId, legacyShape = false) {
+	async function settle(path, writeId) {
 		await drainNow();
 		const outcome = writeId ? await getWriteOutcome(writeId) : null;
 		const ops = await listOps();
 		const stillQueued = writeId ? ops.some((op) => op.ver === writeId || op.seq === writeId) : ops.some((op) => op.path === path);
-		if (legacyShape) return stillQueued ? { queued: true } : { synced: true };
 		if (outcome && (outcome.state === "rejected" || outcome.state === "conflict")) return {
 			rejected: true,
 			status: outcome.status,
@@ -1652,7 +1683,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			throwIfAborted(opts.signal);
 			if (!hasIdb) return {
 				direct: true,
-				sent: await writeDirect(path, value, kind, contentType, {
+				sent: await writeDirect("durableWrite", path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
 					ifNoneMatch: opts.ifNoneMatch,
 					conflictContext: opts.conflictContext
@@ -1675,19 +1706,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				...op.sent?.version ? { version: op.sent.version } : {}
 			};
 		}
-		const result = await settle(path, op.writeId, false);
+		const result = await settle(path, op.writeId);
 		throwIfAborted(opts.signal);
-		if (result.rejected) {
-			const code = result.status === 412 ? "conflict" : "dead_letter";
-			throw new DurableWriteError(`mobius.storage.durableWrite: ${path} rejected (${result.status})`, {
-				code,
-				status: result.status,
-				path,
-				writeId: op.writeId,
-				refusedValue: result.refusedValue,
-				retryable: code === "conflict"
-			});
-		}
+		if (result.rejected) throw refusedWriteError("durableWrite", path, op.writeId, result);
 		if (result.superseded) throw new DurableWriteError(`mobius.storage.durableWrite: ${path} was superseded`, {
 			code: "superseded",
 			path,
@@ -1931,6 +1952,18 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
 	}
 	return reconcileIdentity(mine, merged, identity);
 }
+function reportDocumentError(onError, error, info) {
+	if (typeof onError !== "function") return;
+	const logObserverFailure = (failure) => {
+		console.error("mobius: useDocument onError callback failed", failure);
+	};
+	try {
+		const result = onError(error, info);
+		if (result && typeof result.then === "function") Promise.resolve(result).catch(logObserverFailure);
+	} catch (failure) {
+		logObserverFailure(failure);
+	}
+}
 function createUseDocument(storage, reactProvider = null) {
 	return function useDocument(path, opts = {}) {
 		const React = reactProvider || (typeof window !== "undefined" ? window.React : null);
@@ -1991,7 +2024,7 @@ function createUseDocument(storage, reactProvider = null) {
 					status: "error",
 					lastError: e
 				} : previous);
-				if (typeof onError === "function") onError(e, {
+				reportDocumentError(onError, e, {
 					path,
 					phase: "refresh"
 				});
@@ -2078,21 +2111,23 @@ function createUseDocument(storage, reactProvider = null) {
 							attempt += 1;
 							continue;
 						}
-						setState((previous) => previous.controller === controller ? {
-							controller,
-							value: controller.value,
-							status: "error",
-							lastError: e
-						} : previous);
-						if (typeof onError === "function") onError(e, {
-							path,
-							phase: "update"
-						});
 						throw e;
 					}
 				}
 			};
-			const next = controller.chain.then(run, run);
+			const next = controller.chain.then(run, run).catch((e) => {
+				setState((previous) => previous.controller === controller ? {
+					controller,
+					value: controller.value,
+					status: "error",
+					lastError: e
+				} : previous);
+				reportDocumentError(onError, e, {
+					path,
+					phase: "update"
+				});
+				throw e;
+			});
 			controller.chain = next.then(() => {}, () => {});
 			return next;
 		}, [
@@ -4920,6 +4955,228 @@ function makeOwnerGrant() {
 	};
 }
 
+// src/runtime/keySpots.js
+const KEY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+function makeKeys() {
+	const spots = /* @__PURE__ */ new Map();
+	let next = 0;
+	let loop = 0;
+	const hasParent = typeof window !== "undefined" && window.parent && window.parent !== window;
+	function post(message) {
+		if (!hasParent) return;
+		try {
+			window.parent.postMessage(message, "*");
+		} catch (e) {}
+	}
+	function placeOf(element) {
+		if (!element.isConnected) return null;
+		const box = element.getBoundingClientRect();
+		if (box.width <= 0) return null;
+		return {
+			top: Math.round(box.top),
+			left: Math.round(box.left),
+			width: Math.round(box.width)
+		};
+	}
+	function clipOf(element) {
+		const root = document.documentElement;
+		let top = 0;
+		let left = 0;
+		const viewportHeight = root.clientHeight || window.innerHeight;
+		const viewportWidth = root.clientWidth || window.innerWidth;
+		let bottom = viewportHeight;
+		let right = viewportWidth;
+		let room = Infinity;
+		const rootStyle = getComputedStyle(root);
+		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
+		let inViewport = true;
+		for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+			const style = getComputedStyle(node);
+			if (!(node === document.body && bodyIsViewport)) {
+				const clipsX = style.overflowX !== "visible";
+				const clipsY = style.overflowY !== "visible";
+				if (clipsX || clipsY) {
+					const box = node.getBoundingClientRect();
+					const innerTop = box.top + node.clientTop;
+					const innerLeft = box.left + node.clientLeft;
+					const pad = scrollPadding(style, node.clientWidth, node.clientHeight);
+					if (clipsY) {
+						top = Math.max(top, innerTop + pad.top);
+						bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom);
+						room = Math.min(room, node.clientHeight - pad.top - pad.bottom);
+					}
+					if (clipsX) {
+						left = Math.max(left, innerLeft + pad.left);
+						right = Math.min(right, innerLeft + node.clientWidth - pad.right);
+					}
+				}
+			}
+			if (style.position === "fixed") {
+				inViewport = false;
+				break;
+			}
+		}
+		if (inViewport) {
+			const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true);
+			top = Math.max(top, pad.top);
+			bottom = Math.min(bottom, viewportHeight - pad.bottom);
+			room = Math.min(room, viewportHeight - pad.top - pad.bottom);
+			left = Math.max(left, pad.left);
+			right = Math.min(right, viewportWidth - pad.right);
+		}
+		top = Math.round(top);
+		left = Math.round(left);
+		room = Math.max(0, Math.round(Number.isFinite(room) ? room : viewportHeight));
+		return {
+			top,
+			left,
+			bottom: Math.max(top, Math.round(bottom)),
+			right: Math.max(left, Math.round(right)),
+			room
+		};
+	}
+	function scrollPadding(style, width, height, viewport = false) {
+		const scrolls = viewport || [style.overflowX, style.overflowY].some((value) => value === "auto" || value === "scroll" || value === "hidden");
+		const side = (value, size) => {
+			if (!scrolls || typeof value !== "string") return 0;
+			const length = lengthOf(value.trim(), size);
+			return Number.isFinite(length) && length > 0 ? length : 0;
+		};
+		return {
+			top: side(style.scrollPaddingTop, height),
+			bottom: side(style.scrollPaddingBottom, height),
+			left: side(style.scrollPaddingLeft, width),
+			right: side(style.scrollPaddingRight, width)
+		};
+	}
+	const resolved = /* @__PURE__ */ new Map();
+	function lengthOf(value, size) {
+		if (/^-?[\d.]+(e[+-]?\d+)?px$/i.test(value)) return parseFloat(value);
+		if (/^-?[\d.]+(e[+-]?\d+)?%$/i.test(value)) return parseFloat(value) / 100 * size;
+		if (!/^(calc|min|max|clamp)\(/i.test(value)) return 0;
+		const id = `${value}|${size}`;
+		if (!resolved.has(id)) {
+			if (resolved.size >= 64) resolved.clear();
+			resolved.set(id, probe(value, size));
+		}
+		return resolved.get(id);
+	}
+	function probe(value, size) {
+		const root = document.documentElement;
+		if (typeof document.createElement !== "function" || !root?.appendChild) return 0;
+		const box = document.createElement("div");
+		const inner = document.createElement("div");
+		box.style.cssText = `position:absolute;top:0;left:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;width:${size}px`;
+		inner.style.width = value;
+		if (!inner.style.width) return 0;
+		box.appendChild(inner);
+		root.appendChild(box);
+		try {
+			return inner.getBoundingClientRect().width;
+		} finally {
+			box.remove();
+		}
+	}
+	function sameBox(a, b, fields) {
+		return a === b || Boolean(a && b && fields.every((field) => a[field] === b[field]));
+	}
+	function check() {
+		loop = 0;
+		for (const [id, spot] of spots) {
+			const rect = placeOf(spot.element);
+			const clip = rect ? clipOf(spot.element) : null;
+			if (!sameBox(rect, spot.rect, [
+				"top",
+				"left",
+				"width"
+			]) || !sameBox(clip, spot.clip, [
+				"top",
+				"left",
+				"bottom",
+				"right",
+				"room"
+			])) {
+				spot.rect = rect;
+				spot.clip = clip;
+				post({
+					type: "moebius:key-spot",
+					id,
+					key: spot.key,
+					rect,
+					clip
+				});
+			}
+		}
+		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
+	}
+	function pixels(value, maximum = Infinity) {
+		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
+	}
+	function reveal(element, height, from, to) {
+		const { scrollMarginTop, scrollMarginBottom } = element.style;
+		element.style.scrollMarginTop = `${-from}px`;
+		element.style.scrollMarginBottom = `${-(height - to)}px`;
+		try {
+			element.scrollIntoView({
+				block: "nearest",
+				inline: "nearest"
+			});
+		} finally {
+			element.style.scrollMarginTop = scrollMarginTop;
+			element.style.scrollMarginBottom = scrollMarginBottom;
+		}
+	}
+	function onMessage(event) {
+		if (event.source !== window.parent) return;
+		const message = event.data;
+		if (message?.type !== "moebius:key-spot-size" && message?.type !== "moebius:key-spot-reveal") return;
+		const spot = spots.get(message.id);
+		if (!spot) return;
+		const height = pixels(message.height);
+		spot.element.style.height = `${height}px`;
+		if (message.type !== "moebius:key-spot-reveal" || typeof spot.element.scrollIntoView !== "function") return;
+		const from = pixels(message.from, height);
+		reveal(spot.element, height, from, Math.max(from, pixels(message.to, height)));
+	}
+	if (hasParent) window.addEventListener("message", onMessage);
+	function remove(id) {
+		const spot = spots.get(id);
+		if (!spot) return;
+		spots.delete(id);
+		spot.element.style.height = spot.height;
+		post({
+			type: "moebius:key-spot",
+			id,
+			key: spot.key,
+			rect: null,
+			clip: null
+		});
+	}
+	return {
+		showRequestIn(element, key) {
+			if (!element || typeof element.getBoundingClientRect !== "function") throw new TypeError("showRequestIn needs an element.");
+			if (typeof key !== "string" || !KEY_NAME_RE.test(key)) throw new TypeError("showRequestIn needs the name of the key the app asked for.");
+			const id = `spot-${++next}`;
+			spots.set(id, {
+				element,
+				key,
+				rect: void 0,
+				clip: void 0,
+				height: element.style.height
+			});
+			element.style.height = "0px";
+			if (!loop) check();
+			return () => remove(id);
+		},
+		_destroy() {
+			for (const id of [...spots.keys()]) remove(id);
+			if (loop && typeof cancelAnimationFrame === "function") cancelAnimationFrame(loop);
+			loop = 0;
+			if (hasParent) window.removeEventListener("message", onMessage);
+		}
+	};
+}
+
 // src/runtime/projects.js
 const REQUEST_TIMEOUT_MS = 15e3;
 function cleanText(value, maximum = 256) {
@@ -5320,6 +5577,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		_runtimeContext.chat?._destroy?.();
 		_runtimeContext.fileExport?._destroy?.();
 		_runtimeContext.ownerGrant?._destroy?.();
+		_runtimeContext.keys?._destroy?.();
 		_runtimeContext.live?._destroy?.();
 	}
 	const tokenRef = { current: getToken };
@@ -5354,6 +5612,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 	});
 	const fileExport = makeFileExport();
 	const ownerGrant = makeOwnerGrant();
+	const keys = makeKeys();
 	const api = {
 		appId,
 		get online() {
@@ -5393,6 +5652,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		clipboard: makeClipboard(),
 		fileExport,
 		ownerGrant,
+		keys,
 		projects,
 		live
 	};
@@ -5407,6 +5667,7 @@ function init({ appId, appInstanceId = null, getToken, capabilityContract = null
 		chat,
 		fileExport,
 		ownerGrant,
+		keys,
 		live,
 		api
 	};

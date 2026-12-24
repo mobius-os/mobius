@@ -66,7 +66,43 @@ const note = { asking_run_id: 'a-ask', id: 'r-note', key: 'note', kind: 'questio
 const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key',
   state: { status: 'pending' },
   secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] } }
-let open = params.get('secret') === '1' ? [secret]
+// `?approvals=<n>`: n approvals of one kind, as a review run asks them, with a
+// question among them and one approval whose options are its own.
+const approvals = Array.from({ length: Number(params.get('approvals') || 0) }, (_, i) => ({
+  asking_run_id: 'a-ask', id: `r-pr-${i}`, key: `pr-${i}`, kind: 'approval', revision: 1, action_key: `pr-status:${i}`,
+  prompt: `${['Squash and merge', 'Open for review:', 'Push the proposed repair to'][i % 3]} acme/notes#${120 + i}`,
+  // One with a long context of its own, the rest a title; each with its size.
+  context: i === 3 ? `Moves the changelog into one file per area.\n${'Each entry keeps its date, its author and its guide. '.repeat(8)}`
+    : 'Group the changelog by area and link every entry to its guide',
+  changes: { files: 1 + i, added: 1040 + i, removed: 15 + i },
+  links: [{ label: `acme/notes#${120 + i}`, url: `https://github.com/acme/notes/pull/${120 + i}` }],
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }))
+// An approval that posts a note: what it sends is never cut short.
+const ask = { asking_run_id: 'a-ask', id: 'r-ask', key: 'ask', kind: 'approval', revision: 1, action_key: 'pr-status:ask', whole: true,
+  prompt: 'Ask for approval: acme/notes#140', links: [{ label: 'acme/notes#140', url: 'https://github.com/acme/notes/pull/140' }],
+  context: 'Group the changelog by area and link every entry to its guide, its author and its date\nAsking: alice, bob\nNote, exactly as posted: @alice @bob please approve this exact version.',
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }
+const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'approval', revision: 1, action_key: 'github:acme/notes:pr:99:close',
+  prompt: 'Close the duplicate pull request?', links: [{ label: 'acme/notes#99', url: 'https://github.com/acme/notes/pull/99' }],
+  options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
+// `?elsewhere=1`: approvals open in three chats, as the Notifications panel
+// lists them: the one waiting longest first, `asked` telling which that is.
+// `window.refuse` names a chat whose next answers are refused.
+const asked = ['r-e1', 'r-e3', 'r-e2', 'r-close']
+const pull = (id, repo, number, prompt, about, changes) => ({ asking_run_id: `run-${id}`, id, key: id, kind: 'approval', revision: 1, action_key: `pr-status:${id}`,
+  prompt: `${prompt} ${repo}#${number}`, context: about, changes, links: [{ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` }],
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] })
+let elsewhere = params.get('elsewhere') === '1' ? [
+  { chat_id: 'spring', title: 'Spring release notes', requests: [
+    pull('r-e1', 'acme/notes', 120, 'Squash and merge', 'Group the changelog by area and link every entry to its guide', { files: 4, added: 212, removed: 38 }),
+    pull('r-e2', 'acme/notes', 121, 'Open for review:', 'Add the winter screenshots', { files: 1, added: 6, removed: 0 })] },
+  { chat_id: 'garden', title: 'Garden planner: watering reminders that follow the weather', requests: [
+    pull('r-e3', 'acme/garden', 31, 'Push the proposed repair to', 'Skip a reminder after rain', { files: 12, added: 1480, removed: 902 })] },
+  { chat_id: 'site', title: 'Site clean-up', requests: [close] },
+] : []
+const elsewhereSent = window.elsewhereSent = []
+let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
+  : params.get('secret') === '1' ? [secret]
   : params.get('onlyPublish') === '1' ? [publish]
   : params.get('readable') === '1' ? [tone, publish, channels, note]
     : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
@@ -284,6 +320,26 @@ window.fetch = async (input, options = {}) => {
 }
 
 async function serve(path, options) {
+  if (path === '/api/chats/input-requests/approvals') {
+    // Slower than the panel opens, unless it was read before.
+    if (elsewhere.length) await new Promise(resolve => setTimeout(resolve, 400))
+    window.approvalsRead = true
+    return json(elsewhere)
+  }
+  const answered = elsewhere.find(chat => path === `/api/chats/${chat.chat_id}/input-requests/answers`)
+  if (answered) {
+    const body = JSON.parse(options.body)
+    elsewhereSent.push({ chat: answered.chat_id, ...body })
+    const ids = body.answers.map(item => item.request_id)
+    if (window.refuse === answered.chat_id) {
+      window.refuse = null
+      return json({ detail: { code: 'request_changed', message: 'Changed.', request_ids: ids } }, 409)
+    }
+    const requests = answered.requests.filter(request => !ids.includes(request.id))
+    elsewhere = elsewhere.map(chat => (chat === answered ? { ...chat, requests } : chat)).filter(chat => chat.requests.length)
+      .sort((a, b) => asked.indexOf(a.requests[0].id) - asked.indexOf(b.requests[0].id))
+    return json({ status: 'started', requests, requests_version: 2 }, 202)
+  }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)
@@ -294,7 +350,7 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, changes: request.changes, whole: request.whole, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',

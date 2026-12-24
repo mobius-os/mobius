@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app import auth, models
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
-from app.routes.projects import _project_for, end_project_membership
+from app.routes.projects import _project_for, end_project_membership, notify_member_change
 
 router = APIRouter(prefix="/api/projects", tags=["project-member-access"])
 
@@ -83,5 +83,10 @@ def leave_project(
   # membership is live there); another stays as unknown as it is elsewhere.
   if principal.project_id != project_id:
     raise HTTPException(404, "Project not found.")
-  end_project_membership(db, project_id, member)
+  if not end_project_membership(db, project_id, member):
+    return Response(status_code=204)  # ended already, by whoever says so
+  project = db.get(models.Project, project_id)
+  owner = db.query(models.Owner).first()
+  if project is not None and owner is not None:
+    notify_member_change(db, owner, project, member, joined=False)
   return Response(status_code=204)

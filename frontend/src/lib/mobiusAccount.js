@@ -511,13 +511,6 @@ export function mergeDeployments(items, railwayInstances = []) {
   return cards
 }
 
-export function resourceSummary(resources) {
-  return [
-    resources.cpu ? `${resources.cpu} vCPU` : 'Plan CPU limit',
-    resources.memory_mb ? `${resources.memory_mb} MB RAM` : 'Plan RAM limit',
-  ].join(' · ')
-}
-
 function shortText(value, max) {
   return typeof value === 'string' && value.length <= max ? value : ''
 }

@@ -34,11 +34,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app import auth
+from app.storage_io import MAX_REQUEST_BODY_BYTES
 
 MIB = 1024 * 1024
 DEFAULT_BODY_BYTES = 1 * MIB
-# The old global backstop: the ceiling for routes that really take big bodies.
-LARGEST_BODY_BYTES = 64 * MIB
+# The global backstop: the ceiling for routes that really take big bodies.
+LARGEST_BODY_BYTES = MAX_REQUEST_BODY_BYTES
 
 Login = Literal["token", "bearer"]
 

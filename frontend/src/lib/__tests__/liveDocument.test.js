@@ -474,6 +474,64 @@ test('a push refused for good hands its typing to the ordinary save', () => {
   assert.deepEqual([handoff.reason, handoff.pending, handoff.base, handoff.text], ['refused', true, 'one\ntwo\n', 'xone\ntwo\n'])
 })
 
+test('a held session keeps the typing it took: only this editor\'s unsent typing is handed back as its own', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  assert.equal(server.text.toString(), 'xone\ntwo\n') // confirmed, but the file never took it
+  a.type(0, 'y') // not sent yet
+  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  // The shared text is the base, so an ordinary save writes only "y", as this person.
+  assert.deepEqual(
+    [handoff.reason, handoff.pending, handoff.base, handoff.text, handoff.message],
+    ['held', true, 'xone\ntwo\n', 'yxone\ntwo\n', 'No room.'],
+  )
+})
+
+test('a held session with nothing unsent leaves this editor nothing of its own to save', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.equal(handoff.text, handoff.base)
+})
+
+test('a push refused because the session is held ends as held, never as an ordinary refusal', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  a.type(0, 'y')
+  // The push-result can arrive before the session's own notice.
+  server.sockets[0].receive({ type: 'push-result', ok: false, version: server.version, refused: 'held', message: 'No room.' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.deepEqual(
+    [handoff.reason, handoff.base, handoff.text, handoff.message],
+    ['held', 'xone\ntwo\n', 'yxone\ntwo\n', 'No room.'],
+  )
+})
+
+test('an editor told the session is held before its text does not join it', () => {
+  const { server, FakeSocket } = fakeServer()
+  server.handle = (socket, message) => {
+    if (message.type === 'hello') server.deliver(socket, { type: 'held', code: 'storage_low', message: 'No room.' })
+  }
+  const a = editor(server, FakeSocket, { opened: 'one\ntwo\n' })
+  a.type(0, 'x')
+  server.flush()
+  assert.equal(a.events.some(([kind]) => kind === 'up'), false)
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  // What it opened with is the base: only its own typing is on top.
+  assert.deepEqual([handoff.reason, handoff.base, handoff.text], ['held', 'one\ntwo\n', 'xone\ntwo\n'])
+})
+
 test('a deleted file ends co-editing, handing back its typing', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)
@@ -656,4 +714,42 @@ test('the code editor forwards every connection option the page gives it', async
   for (const option of ['url', 'token', 'renewToken', 'path']) {
     assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
   }
+})
+
+test('typing from before the session answered is reported unconfirmed again once it is up', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  a.type(0, 'early\n')
+  assert.deepEqual(a.events, [['pending', true]])
+  while (!a.events.some(([what]) => what === 'up')) server.queue.shift()()
+  assert.deepEqual(a.events.slice(1), [['up', 'early\none\ntwo\n'], ['pending', true]])
+  server.flush()
+  assert.deepEqual(a.events.at(-1), ['pending', false])
+})
+
+test('an editor that closed can end its session at once, handing back what was not confirmed', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'mine\n')
+  assert.equal(a.doc.confirmed(), 'one\ntwo\n')
+  a.doc.detach()
+  a.doc.stop()
+  a.doc.stop()
+  assert.deepEqual(a.events.filter(([what]) => what === 'end'), [
+    ['end', { reason: 'closed', pending: true, base: 'one\ntwo\n', text: 'mine\none\ntwo\n' }],
+  ])
+  assert.equal(server.sockets[0].closed, true)
+})
+
+test('a newer version reaching the editor before its session is what typing is based on', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\nthree\n')
+  let opened = 'one\ntwo\nthree\n'
+  const a = editor(server, FakeSocket, { opened, tokens: { opened: () => opened } })
+  // The file as it was read again, before the session wrote its last line.
+  opened = 'one\ntwo\n'
+  a.type(8, '', 14)
+  server.flush()
+  assert.equal(a.text(), 'one\ntwo\nthree\n')
+  assert.equal(server.text.toString(), 'one\ntwo\nthree\n', 'not taken for a deletion')
 })

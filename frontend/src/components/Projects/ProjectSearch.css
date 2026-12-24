@@ -9,8 +9,19 @@
 .project-quick-open__list button.is-active { background: var(--surface-2); }
 .project-quick-open__heading { margin: 6px 10px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
 .project-quick-open__list button.project-quick-open__hit > span:nth-child(2) { flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-quick-open__hit code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.project-quick-open__hit code { flex: 1 1 auto; min-width: 0; display: flex; overflow: hidden; white-space: pre; tab-size: 1; color: var(--muted); font-size: 12px; }
+/* The match keeps its room; what is around it is cut, in proportion: before
+   it at the start (hence the direction), after it at the end. */
+.project-quick-open__hit code > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.project-quick-open__before { direction: rtl; }
+.project-quick-open__hit code > mark { flex: 0 0 auto; max-width: 100%; }
 .project-quick-open__hit code mark { color: var(--text); background: var(--accent-dim); border-radius: 2px; }
 .project-quick-open__hint { margin: 0; padding: 6px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+/* The hint's own button is a link in its line, not a row of results. */
+.project-quick-open__list .project-quick-open__hint button { display: inline; width: auto; min-height: 0; padding: 0; color: var(--text); font-size: inherit; text-decoration: underline; text-underline-offset: 2px; }
 /* A text hit's folder and line number, shortened when the folder is long. */
 .project-quick-open__list button.project-quick-open__hit small { flex: 0 1 auto; max-width: 34%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Asks for the next page of results; the search keeps every match reachable. */
+.project-quick-open__list button.project-quick-open__more { justify-content: center; margin-top: 2px; color: var(--accent); font-weight: 600; }
+.project-quick-open__list button.project-quick-open__more:hover:not([aria-disabled='true']) { background: var(--surface-2); }
+.project-quick-open__list button.project-quick-open__more[aria-disabled='true'] { color: var(--muted); cursor: default; }

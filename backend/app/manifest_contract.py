@@ -37,8 +37,11 @@ BOOLEAN_PERMISSIONS = (
 # ``"<seller handle>/<app>"`` entries naming the creators' priced apps.
 # ``"*/<app>"`` names every creator's app of that name: a marketplace pays
 # whichever creator listed what its buyer chose, so it cannot name them.
+# ``"seller:<authority>.<id>/<app>"`` names one creator by its durable id at one
+# credits service, so listing-bound Pay keeps paying them across a rename.
 SPEND_CREDITS_TARGET = re.compile(
-  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39}|seller:[0-9a-f]{32}\.[0-9a-f]{8}-[0-9a-f]{4}-"
+  r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 )
 SPEND_CREDITS_MAX = 16
 # The owner's own priced apps whose sales an app's service may check by charge
@@ -51,7 +54,8 @@ SKILLS_COUNT_MAX = 5
 # the Codex engine; `anthropic_messages` runs on the Claude engine through the
 # local model relay (see MODEL-PROVIDERS.md).
 MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
-# Bound on a provider's manifest `models`. Rows an opted-in app adds at runtime
+# Bound on a provider's manifest `models`, and on the owner's chosen list that
+# replaces it (`model_provider.chosen_models`). Rows an opted-in app adds at runtime
 # (`model_provider.runtime_models`) have their own bound in
 # app.app_runtime_models and pass the same row rules (`validate_model_rows`).
 MANIFEST_MODELS_MAX = 32
@@ -687,15 +691,19 @@ def validate_agent_tools(tools, *, has_service: bool) -> None:
       )
 
 
+# An owner-chosen model list lives in one file at the top of the app's storage.
+CHOSEN_MODELS_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.json")
+
+
 def validate_model_rows(
   entries: list, *, protocol: str, subject: str, reserved: frozenset[str] = frozenset(),
 ) -> set[str]:
   """Validate a provider's model rows; return their ids.
 
-  The one row contract for manifest-declared models and the rows an opted-in
-  app adds at runtime. ``reserved`` ids (the manifest's own models, for
-  runtime rows) count as already taken. Counting rows is the caller's: the
-  two sources have different bounds.
+  The one row contract for manifest-declared models, the owner's chosen list
+  and the rows an opted-in app adds at runtime. ``reserved`` ids (the
+  manifest's own models, for runtime rows) count as already taken. Counting
+  rows is the caller's: the sources have different bounds.
   """
   # A declared effort must survive every launch path on the protocol's
   # engine: Responses-only values cannot be sent to Claude or dropped by
@@ -736,6 +744,24 @@ def validate_model_rows(
         or not 1024 <= compact <= (window or 10_000_000)):
       _fail(f"{subject} auto_compact_token_limit must fit its context window.")
   return ids
+
+
+def validate_provider_models(
+  entries: object, default_model: object, protocol: str,
+  *, subject: str = "Manifest `model_provider.models`",
+) -> None:
+  """One rule set for a provider's whole model list, wherever it comes from.
+
+  The reviewed manifest and the owner's chosen list (read at runtime from app
+  storage) replace each other in the same pickers, engine catalogues and
+  relay, so they share the manifest's bound, row rules and default check.
+  Raises ManifestContractError.
+  """
+  if not isinstance(entries, list) or not 1 <= len(entries) <= MANIFEST_MODELS_MAX:
+    _fail(f"{subject} must contain 1–{MANIFEST_MODELS_MAX} models.")
+  ids = validate_model_rows(entries, protocol=protocol, subject=subject)
+  if default_model not in ids:
+    _fail("Manifest `model_provider.default_model` must name a declared model.")
 
 
 def canonical_model_row(entry: Mapping) -> dict:
@@ -780,7 +806,9 @@ def validate_manifest_contract(manifest) -> None:
     # App-secret providers may name their wire protocol; omission means the
     # original OpenAI Responses contract. `runtime_models: true` lets the app
     # add and remove further models of this same provider while installed.
-    optional = set() if broker else {"protocol", "runtime_models"}
+    # `chosen_models` names the app-storage file holding the owner's own pick
+    # from the provider's catalogue (MODEL-PROVIDERS.md, Owner-chosen models).
+    optional = set() if broker else {"protocol", "runtime_models", "chosen_models"}
     if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
     if not isinstance(model_provider.get("runtime_models", False), bool):
@@ -802,15 +830,13 @@ def validate_manifest_contract(manifest) -> None:
       secret_name = model_provider["secret_name"]
       if not isinstance(secret_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", secret_name):
         _fail("Manifest `model_provider.secret_name` must name the key the app asks for.")
-    entries = model_provider["models"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= MANIFEST_MODELS_MAX:
-      _fail(f"Manifest `model_provider.models` must contain 1–{MANIFEST_MODELS_MAX} models.")
-    ids = validate_model_rows(
-      entries, protocol=model_provider.get("protocol", "responses"),
-      subject="Manifest `model_provider.models`",
+    chosen = model_provider.get("chosen_models")
+    if chosen is not None and (not isinstance(chosen, str) or not CHOSEN_MODELS_FILE.fullmatch(chosen)):
+      _fail("Manifest `model_provider.chosen_models` must name a `.json` file at the top of the app's storage.")
+    validate_provider_models(
+      model_provider["models"], model_provider["default_model"],
+      model_provider.get("protocol", "responses"),
     )
-    if model_provider["default_model"] not in ids:
-      _fail("Manifest `model_provider.default_model` must name a declared model.")
   package_id = manifest.get("package_id")
   if package_id is not None and (
     not isinstance(package_id, str)

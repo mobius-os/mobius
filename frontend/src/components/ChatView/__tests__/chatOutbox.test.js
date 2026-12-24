@@ -1252,3 +1252,26 @@ test('a queued photo edit keeps bytes until upload and reuses the saved upload a
   assert.equal(attempts, 2)
   assert.deepEqual(await list(), [])
 })
+
+test('editing a local message takes off exactly the chosen files, even among same-named ones', async () => {
+  const [first, second] = [new Blob(['one']), new Blob(['two'])]
+  const record = queuedRecord()
+  await enqueue({
+    ...record,
+    body: { ...record.body, attachments: [{ name: 'sent.png', size: 1 }, { name: 'gone.png', size: 1 }] },
+    files: [{ name: 'image.png', blob: first }, { name: 'image.png', blob: second }],
+  })
+  // Keys count repeats across the uploaded files and then the local ones.
+  const result = await editLocalIntent('q', {
+    ...localOwner(), content: 'edited', removed: ['0:gone.png', '0:image.png'],
+  })
+  assert.equal(result.status, 'saved')
+  assert.deepEqual(result.record.body.attachments.filter(file => file?.name), [{ name: 'sent.png', size: 1 }])
+  assert.equal(result.record.files.length, 1)
+  assert.equal(await result.record.files[0].blob.text(), 'two')
+
+  const none = await editLocalIntent('q', { ...localOwner(), content: 'edited', removed: ['0:sent.png', '0:image.png'] })
+  assert.equal(none.status, 'saved')
+  assert.equal(none.record.files, undefined)
+  assert.equal(none.record.body.attachments, undefined, 'a message with no files left is plain text')
+})

@@ -53,6 +53,30 @@ export function usePaneHost() {
   return useContext(PaneHostContext)
 }
 
+// One pane shows one image viewer. Some viewers must fetch before they can
+// show (a fresh media token), so two quick opens could each resolve into a
+// dialog of their own, stacked and fighting over focus and the pane's inert
+// state. Every viewer opener in a pane claims the pane's turn when it is
+// asked to open; only the latest claim may present. Keyed by the pane's host
+// ref (stable per pane), or one shared key outside every pane.
+const viewerTurns = new WeakMap()
+const NO_PANE_VIEWER = {}
+
+/**
+ * Returns `claim()`. Call it when the reader asks to open an image viewer; it
+ * returns `isCurrent()`, which stays true until any later claim in the same
+ * pane. Present the viewer only while it is current, and drop a stale open.
+ */
+export function usePaneViewerTurn() {
+  const paneHostRef = usePaneHost()
+  return useCallback(() => {
+    const key = paneHostRef || NO_PANE_VIEWER
+    const turn = (viewerTurns.get(key) || 0) + 1
+    viewerTurns.set(key, turn)
+    return () => viewerTurns.get(key) === turn
+  }, [paneHostRef])
+}
+
 const NO_BOUNDARY = null
 
 /**

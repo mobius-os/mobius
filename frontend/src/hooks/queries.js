@@ -1,5 +1,5 @@
-import { createContext, useContext } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { createContext, useCallback, useContext, useSyncExternalStore } from 'react'
+import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
 import {
@@ -99,6 +99,16 @@ async function fetchProviderUsage(provider) {
 // guest session.
 const ownerOnlyUsage = provider => provider === 'mobius' && isSharedBrowserAuth()
 
+// A provider can refuse its usage read for a few minutes. While it does, or an
+// older reading stands in, an open gauge asks again instead of staying blank
+// until the next turn or window focus. The server answers from its own backoff
+// meanwhile, so a refusing service gets no extra probes. Any other missing
+// reading (a plan without limits, say) is not asked for again.
+export const USAGE_RECOVERY_INTERVAL_MS = 60_000
+export function usageRecoveryInterval(snapshot) {
+  return snapshot?.refused || snapshot?.stale ? USAGE_RECOVERY_INTERVAL_MS : false
+}
+
 function useProviderUsageQuery(provider, { enabled = true } = {}) {
   return useQuery({
     queryKey: providerUsageKey(provider),
@@ -108,14 +118,16 @@ function useProviderUsageQuery(provider, { enabled = true } = {}) {
     // server coalesces probes, so this does not poll the rate-limited service.
     staleTime: 0,
     refetchOnWindowFocus: true,
+    refetchInterval: query => usageRecoveryInterval(query.state.data),
     retry: 0,
   })
 }
 
-function useSettingsQuery() {
+function useSettingsQuery({ enabled = true } = {}) {
   return useQuery({
     queryKey: settingsKey,
     queryFn: fetchSettings,
+    enabled,
     // Settings is persisted to IndexedDB (see queryClient.js), so the
     // panel paints the cached provider config + CLI versions the instant
     // it opens — the hydrated cache is what gives the instant render. We
@@ -162,6 +174,23 @@ function useUninstalledAppsQuery() {
     staleTime: 0,
     refetchOnMount: 'always',
   })
+}
+
+const appsKeyHash = hashKey(appsKey)
+
+/** The apps list as the shell last reconciled it, read without becoming a
+ *  fetcher. Any `useQuery` observer installs its own query function on the
+ *  shared `['apps']` entry, so a later invalidation would skip the shell's
+ *  reconciliation (confirmed deletions, cleared activity). Small read-only
+ *  surfaces such as icons watch the cache instead; `undefined` until the
+ *  shell's list arrives. */
+function useCachedAppsList() {
+  const queryClient = useQueryClient()
+  const subscribe = useCallback(onChange => queryClient.getQueryCache().subscribe(
+    event => { if (event.query.queryHash === appsKeyHash) onChange() },
+  ), [queryClient])
+  const read = useCallback(() => queryClient.getQueryData(appsKey), [queryClient])
+  return useSyncExternalStore(subscribe, read, read)
 }
 
 function useAppsQuery({ reconcile, enabled = true, staleTime } = {}) {
@@ -306,6 +335,21 @@ function useAppWaitingPaymentsQuery(appId, { enabled = true, visible = true } = 
     enabled: !!appId && enabled,
     queryFn: async () => jsonOrThrow(await api.apps.waitingPayments(appId), 'waiting payments fetch failed:'),
     ...waitingPaymentsRefresh({ pushed, visible }),
+  })
+}
+
+// What the owner can spend, shown beside a price while its Pay sheet is up.
+// Read afresh each time the sheet appears and on a return to the tab, where
+// the owner may have just bought credits. Unreadable, the sheet asks without it.
+function useCreditsBalanceQuery({ enabled = true } = {}) {
+  return useQuery({
+    queryKey: ['credits-balance'],
+    enabled,
+    queryFn: async () => jsonOrThrow(await api.apps.creditsBalance(), 'credits balance fetch failed:'),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: true,
   })
 }
 
@@ -787,6 +831,7 @@ export const appQueries = {
       queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
     ]),
   },
+  creditsBalance: { useQuery: useCreditsBalanceQuery },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({
@@ -806,6 +851,7 @@ export const appQueries = {
     key: appsKey,
     fetch: fetchApps,
     useQuery: useAppsQuery,
+    useCached: useCachedAppsList,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: appsKey }),
   },
   token: {
@@ -965,12 +1011,13 @@ export const modelQueries = {
   // settings reload too: they list background rows only for selectable
   // providers, so a stale draft would save a placeholder over the owner's row.
   // A reconnect may select a different account, so that provider's allowance
-  // is cleared rather than shown while the new reading is in flight.
+  // is cleared rather than shown while the new reading is in flight. Without a
+  // provider only an app's model list changed, and every allowance stays.
   providersChanged: (queryClient, provider) => Promise.all([
     invalidateModelRegistry(queryClient),
     authQueries.provider.statuses.invalidate(queryClient),
     queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
-    settingsQueries.providerUsage.reset(queryClient, provider),
+    provider && settingsQueries.providerUsage.reset(queryClient, provider),
   ]),
 }
 
@@ -988,6 +1035,7 @@ export const ownerQueries = {
 const notificationsListKey = ['notifications', 'history']
 const notificationsUnreadKey = ['notifications', 'unread-count']
 const notificationsNewKey = ['notifications', 'new-count']
+const approvalsKey = ['notifications', 'approvals']
 const NOTIFICATIONS_PREVIEW_SIZE = 8
 
 async function fetchNotificationsPage({ pageParam = null } = {}) {
@@ -1045,6 +1093,18 @@ function useNewCountQuery({ enabled = true } = {}) {
   })
 }
 
+async function fetchOpenApprovals() {
+  const res = await api.chats.openApprovals()
+  // A shared-browser guest has no list of the owner's approvals.
+  if (res.status === 403) return []
+  const data = await jsonOrThrow(res, 'approvals fetch failed:')
+  return Array.isArray(data) ? data : []
+}
+
+function useOpenApprovalsQuery() {
+  return useQuery({ queryKey: approvalsKey, queryFn: fetchOpenApprovals, staleTime: 0 })
+}
+
 export const notificationQueries = {
   list: {
     key: notificationsListKey,
@@ -1061,6 +1121,12 @@ export const notificationQueries = {
     key: notificationsNewKey,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
+  },
+  // The chats with approvals open: `[{ chat_id, title, requests }]` (ApprovalsScreen).
+  approvals: {
+    key: approvalsKey,
+    useQuery: useOpenApprovalsQuery,
+    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: approvalsKey }),
   },
 }
 

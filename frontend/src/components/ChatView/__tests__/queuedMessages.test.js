@@ -167,7 +167,7 @@ test('a queued message that is only a picture shows its file name, never a blank
   }
 })
 
-test('a queued message with text and files keeps its text and names the files after it', () => {
+test('a queued message with text and files keeps its text and counts the files after it', () => {
   const html = renderToStaticMarkup(createElement(QueuedMessages, {
     items: [{
       cid: 'q1',
@@ -175,7 +175,8 @@ test('a queued message with text and files keeps its text and names the files af
       attachments: [{ name: 'a.png' }, { name: 'b.png' }, { name: 'c.png' }],
     }],
   }))
-  assert.match(html, /queued__text[^>]*>Check this layout[\s\S]*queued__files"[^>]*>[\s\S]*a\.png \+2 more/)
+  assert.match(html, /queued__text[^>]*>Check this layout[\s\S]*queued__files" title="a\.png \+2 more"[^>]*>[\s\S]*aria-hidden="true">3<\/span><span class="chat__sr-only">a\.png \+2 more/,
+    'the count is shown and the names stay reachable')
 })
 
 test('a rejected picture-only message still says it was kept, beside its file', () => {
@@ -272,4 +273,14 @@ test('while its save runs, the row says Saving… and Stop editing is disabled',
   const settled = renderToStaticMarkup(createElement(QueuedMessages, { items, inComposerCid: 'q2' }))
   assert.match(settled, /<button type="button" class="queued__in-composer" title="[^"]*">Stop editing<\/button>/,
     'enabled again once the save settles')
+})
+
+test('one ordinary queued message is a single row; a wait the owner must know about gets the header', () => {
+  const tray = props => renderToStaticMarkup(createElement(QueuedMessages, { items: [items[0]], turnActive: true, ...props }))
+  const single = tray({})
+  assert.doesNotMatch(single, /queued__hdr/)
+  assert.match(single, /class="chat__sr-only">Sends after this turn: <\/span>/, 'the reason is still spoken')
+  assert.match(tray({ items }), /queued__hdr[\s\S]*2 queued/)
+  assert.match(tray({ turnActive: false, online: false }), /queued__hdr[\s\S]*Will send when you reconnect/)
+  assert.match(tray({ items: [{ ...items[0], held: true }] }), /queued__hdr[\s\S]*Waiting for you/)
 })
