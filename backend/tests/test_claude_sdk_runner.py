@@ -5162,3 +5162,55 @@ async def test_denied_tools_are_never_auto_allowed(monkeypatch):
   # Owner MCP connections keep the callback.
   assert not [rule for rule in options.allowed_tools
               if rule.startswith("mcp__") and rule != "mcp__mobius_control"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env, reused, source, learned", [
+  ({}, False, "experiment", {"claude-x": 400_000}),
+  # A new process reports the full window until the remote value arrives.
+  ({}, False, "model-default", {}),
+  ({}, True, "model-default", {"claude-x": 400_000}),
+  # The owner's own limit says nothing about the default.
+  ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "700000"}, True, "env", {}),
+])
+async def test_claudes_default_compaction_size_is_learned_once_settled(
+  monkeypatch, env, reused, source, learned,
+):
+  from app import providers
+
+  class _Client:
+    async def get_context_usage(self):
+      return {"maxTokens": 400_000, "autocompactSource": source}
+
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  for client in (_Client(), object()):  # The second cannot answer: no change.
+    await claude_sdk_runner._learn_default_compact_window(
+      client, "claude-x", env, reused=reused,
+    )
+  sizes = {model: size for model, (size, _at) in providers._reported_compact_windows.items()}
+  assert sizes == learned
+
+
+@pytest.mark.asyncio
+async def test_a_recently_learned_compaction_size_is_not_asked_for_again(monkeypatch):
+  from app import providers
+
+  asked = []
+
+  class _Client:
+    async def get_context_usage(self):
+      asked.append(1)
+      return {"maxTokens": 400_000, "autocompactSource": "experiment"}
+
+  async def learn():
+    await claude_sdk_runner._learn_default_compact_window(
+      _Client(), "claude-x", {}, reused=True,
+    )
+
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  await learn()
+  await learn()
+  assert len(asked) == 1
+  monkeypatch.setattr(providers, "_COMPACT_WINDOW_RECHECK_SECONDS", 0)
+  await learn()
+  assert len(asked) == 2

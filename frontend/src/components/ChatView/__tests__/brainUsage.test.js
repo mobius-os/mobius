@@ -100,6 +100,26 @@ test('a running turn shows its latest model call before the turn settles', () =>
   ), { used: 100_000, maximum: 1_000_000 })
 })
 
+test('a model with its own compaction size counts up to that, not its full window', () => {
+  const model = { id: 'claude-opus-5-5', context_window: 1_000_000, compact_window: 400_000 }
+  const maximum = (snapshot, compact_window, options) => resolvedContextTokenCounts(
+    snapshot, { claude: [{ ...model, compact_window }] }, 'claude', model.id, options,
+  )?.maximum
+  const settled = { provider: 'claude', input_tokens: 100_000, context_window: 1_000_000 }
+  assert.equal(maximum(undefined, 400_000, { noSession: true }), 400_000)
+  assert.equal(maximum(settled, 400_000), 400_000)
+  assert.equal(maximum(settled, 400_000, {
+    live: { provider: 'claude', input_tokens: 120_000, context_window: null },
+  }), 400_000)
+  // A raised limit shows at once: the recorded window doesn't follow the limit.
+  assert.equal(maximum(settled, 700_000), 700_000)
+  // Claude Code may use less than the model list says; never promise more.
+  assert.equal(maximum({ ...settled, context_window: 200_000 }, 400_000), 200_000)
+  assert.equal(maximum({ ...settled, context_window: 200_000 }, 1_000_000), 200_000)
+  // Unknown usage stays unknown.
+  assert.equal(maximum({ ...settled, input_tokens: null, context_window: null }, 400_000), undefined)
+})
+
 test('a chat before its first session estimates from the registry', () => {
   const registry = {
     mobius: [{ id: 'flow', context_window: 943_718 }],
