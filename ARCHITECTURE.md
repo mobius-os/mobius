@@ -465,21 +465,21 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) is denser than phones: every
-length reads at 0.9 of its phone size. That density is generated at build time,
-not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a desktop copy: the
-rule's declarations from the first scaled one onwards, in order (so a later
-refinement such as `border-top: 0` after `border:` still wins), with px scaled
-by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
-stay centred; hairlines never drop below 1px) and rem kept rem-relative through
-CSS `round()`, so the reader's browser font size still applies. Text and edges
-land on whole pixels and render as crisply as other desktop apps, where the old
-`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
-below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
-a landscape iPad matches the old zoom. rem custom properties scale unrounded
-(Tailwind multiplies `--spacing` before use, and `round()` would break them in
-older browsers).
+Desktop web (the `min-width: 1024px` shell) is denser than phones: CSS lengths
+read at 0.9 of their phone size, and px font sizes of 11px or more stop at
+11px. That density is generated at build time, not applied as a document zoom.
+`frontend/scripts/postcss-desktop-density.mjs` follows each CSS rule that sets
+px or rem lengths with a desktop copy: the rule's declarations from the first
+scaled one onwards, in order (so a later refinement such as `border-top: 0`
+after `border:` still wins), with px scaled by 0.9 and rounded to whole pixels
+(box sizes to even pixels so centred glyphs stay centred; hairlines never drop
+below 1px) and rem kept rem-relative through CSS `round()`, so the reader's
+browser font size still applies. Text and edges land on whole pixels and render
+as crisply as other desktop apps, where the old `zoom: 0.9` painted fractional
+sizes. Rules desktop never matches (max-width below 1024px) and keyframes are
+left alone; touch-only rules are scaled too, so a landscape iPad matches the
+old zoom. rem custom properties scale unrounded (Tailwind multiplies
+`--spacing` before use, and `round()` would break them in older browsers).
 
 The copies are gated on the `mobius-desktop-density` class on `<html>` through
 a zero-specificity `:where()`, and only the shell sets that class, so login,
