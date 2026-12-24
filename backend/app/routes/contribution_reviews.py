@@ -1304,18 +1304,20 @@ def _respond_chats(db, app_id, *, pull=None) -> list[dict]:
 
   Live means the chat still has a next move; `needs_answer` means that move is the
   owner's (a card or secure input waiting), else `running`. Only the scope column is
-  read until a chat matches, because a handoff costs several queries.
+  read until a chat matches, because a handoff costs several queries. The whole list
+  rules its quiet chats out together, as answered chats only add up; admission (`pull`)
+  asks for the exact handoff.
   """
   chats = db.query(models.Chat).options(load_only(
     models.Chat.id, models.Chat.agent_settings_json, models.Chat.pending_question_id)).filter(
     models.Chat.deleted_at.is_(None), (models.Chat.created_by_app_id == app_id if app_id is not None else models.Chat.created_by_app_id.is_not(None)),
     cast(models.Chat.agent_settings_json, Text).like("%contribute-address:%")).all()
+  targets = [(chat, target) for chat in chats if (target := _respond_pull(chat)) and pull in (None, target)]
+  handoff_for = (partial(_chat_handoff, db) if pull
+                 else _listed_chat_handoffs(db, {chat.id for chat, _ in targets}))
   found = []
-  for chat in chats:
-    target = _respond_pull(chat)
-    if target is None or pull not in (None, target):
-      continue
-    kind = _chat_handoff(db, chat)["kind"]
+  for chat, target in targets:
+    kind = handoff_for(chat)["kind"]
     if kind != "none":
       found.append({"repo": target[0], "number": target[1], "chat_id": chat.id,
                     "state": "needs_answer" if kind == "owner_input" else "running"})
@@ -1788,11 +1790,11 @@ class ChatRepairScope(RepairScopeAmendment):
 
 
 # The actions an owner may approve on a platform-written card in a live,
-# top-level owner conversation. Each card shows the owner's own confirm-sheet
-# words, pins the exact request and the connected GitHub account, and is spent
-# once through the same guarded path as the owner's button. The two run actions
-# also need the conversation to own the review run. Verdicts, repair discards
-# and review starts deliberately have no entry here.
+# top-level owner conversation. Each card is written by the platform, pins the
+# exact request and the connected GitHub account, and is spent once through the
+# same guarded path as the owner's button. The two run actions also need the
+# conversation to own the review run. Verdicts, repair discards and review
+# starts deliberately have no entry here.
 CHAT_STATUS_MODELS = {
   "close": PullStatusChange,
   "draft": PullStatusChange,
@@ -1859,7 +1861,7 @@ def _scope_request(body: ChatRepairScope) -> RepairScopeAmendment:
 
 
 async def _chat_action_sheet(db, principal, action, body) -> dict:
-  """The owner's confirm-sheet words for this exact request, with the identity the card pins."""
+  """What the card says for this exact request, with the identity it pins."""
   from app.routes import contribution_owner_grants as sheets
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -2049,7 +2051,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # This is deliberately not the agent-editable approval path. The note and
   # every recipient appear in full, exactly as they will be sent.
   spec = {"kind": "approval", "prompt": sheet["headline"],
-          "context": "\n".join(f"{fact['label']}: {fact['value']}" for fact in sheet["facts"]),
+          "context": sheet["context"],
           "options": [{"label": "Approve this exact action"}, {"label": "Not now"}],
           "work_key": f"pr-status:{binding}"}
   # normalize_spec's ordinary context cap is for agent prose. The server
@@ -2078,6 +2080,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
+      if sheet["changes"]:
+        normalized["changes"] = sheet["changes"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)

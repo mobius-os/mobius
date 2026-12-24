@@ -54,6 +54,7 @@ const DOTS = [
   { name: 'update waiting', html: '<span class="settings-item__icon settings-item__icon--dot"></span>', pseudo: '::after' },
   { name: 'updates on', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-on"></span>', pseudo: '::after' },
   { name: 'updates off', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-off"></span>', pseudo: '::after' },
+  { name: 'automatic update needs you', html: '<span class="settings-item__icon settings-item__icon--dot settings-item__icon--dot-waiting"></span>', pseudo: '::after' },
 ]
 const SURFACES = ['var(--bg)', 'var(--surface)', 'var(--surface-2)', 'color-mix(in srgb, var(--text) 5%, var(--surface))']
 

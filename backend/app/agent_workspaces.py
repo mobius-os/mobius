@@ -81,8 +81,11 @@ WORKSPACES_DIRNAME = "agent-workspaces"
 BACKGROUND_PUBLISH_SECS = 3.0
 # What a workspace shares (``project_scan.included``), as recorded in its
 # ``workspace.json``: 1 (none recorded) left saved data, uploads, build output
-# and databases private to the copy; 2 shares them as the project does.
-SHARING_RULE = 2
+# and databases private to the copy; 2 shares them as the project does, but
+# skipped every folder the .gitignore matched through its contents
+# (``assets/*``), with any file re-included in it (``!assets/logo.png``);
+# 3 shares those files too.
+SHARING_RULE = 3
 
 
 def workspaces_root() -> Path:
@@ -161,6 +164,7 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -257,6 +261,8 @@ class StepReport:
       parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
     if self.waiting:
       parts.append(f"Changed both by you and by others: {_names(self.waiting)}; they are combined when your changes publish.")
+    if self.out_of_time:
+      parts.append("Your copy may not have everything others changed yet. This is tried again after your next command.")
     return " ".join(parts) or None
 
 
@@ -388,9 +394,21 @@ def read_file(folder: Path, path: str) -> tuple[bytes, bool]:
     return content, bool(info.st_mode & 0o111)
 
 
-def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) -> None:
+class OutOfTime(Exception):
+  """The time a step had to change the workspace is over (``_out_of_time``)."""
+
+
+def _out_of_time(until: float | None) -> bool:
+  """Whether ``until`` (``time.monotonic``, one clock for every process of
+  this machine) has passed. From then on the agent's next command may be
+  running, so a step replaces and removes nothing more."""
+  return until is not None and time.monotonic() >= until
+
+
+def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644, until: float | None = None) -> None:
   """Replace (or create) a workspace file atomically, never through a link:
-  a link at the name is replaced by the file, not followed."""
+  a link at the name is replaced by the file, not followed. Nothing changes
+  once ``until`` has passed (``OutOfTime``)."""
   import secrets
   parent, name = _open_parent(folder, path, create=True)
   try:
@@ -400,6 +418,8 @@ def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) ->
       with os.fdopen(fd, "wb") as handle:
         handle.write(content)
         os.fchmod(handle.fileno(), mode)
+      if _out_of_time(until):
+        raise OutOfTime(path)
       os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
     except BaseException as exc:
       with contextlib.suppress(OSError):
@@ -465,7 +485,7 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
     def project_path(name: str) -> str:
       return name if relative == "." else f"{relative}/{name}"
     dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(current, name))
-               and _publishes(project_path(name) + "/x", rules)]
+               and project_scan.enters(project_path(name), rules)]
     for name in files:
       path = project_path(name)
       if not _publishes(path, rules):
@@ -741,10 +761,16 @@ def _write_identity(ws: Workspace) -> None:
   }), mode=0o600)
 
 
-def _shared_before(path: str) -> bool:
-  """Whether sharing rule 1 published ``path`` (``.gitignore`` aside)."""
+def _shared_before(path: str, rule: int, rules: project_scan.IgnoreRules) -> bool:
+  """Whether sharing rule ``rule`` published ``path``, beside what the
+  .gitignore (``rules``) excludes under every rule."""
   from app.routes import project_copies
-  return project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"})
+  if rule < 2 and not project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"}):
+    return False
+  # Before rule 3 a folder was skipped when the rules ignored a file in it,
+  # so a file re-included there (``assets/*``, ``!assets/logo.png``) was not.
+  parts = path.split("/")
+  return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
 
 
 def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
@@ -764,12 +790,13 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   file or folder it could not read, or past the file cap): until then each
   publish classifies what it can read first, so nothing escapes unclassified."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
+  rule = _recorded(ws).get("sharing_rule", 1)
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
   held = _meta_json(ws, "kept-private.json")
   project = _scan_published(ws.root, rules, ws.project_cache)
   for path, revision in seen.files.items():
-    if path in bases or path in held or _shared_before(path):
+    if path in bases or path in held or _shared_before(path, rule, rules):
       continue
     executable = path in seen.executable
     if (project.files.get(path) == revision and (path in project.executable) == executable
@@ -780,7 +807,8 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   _write_bases(ws, bases)
   _write_executable(ws, agreed, bases)
   _write_meta_json(ws, "kept-private.json", held)
-  unknown = [path for path in _unread(seen, rules) if path in seen.unread_folders or not _shared_before(path)]
+  unknown = [path for path in _unread(seen, rules)
+             if path in seen.unread_folders or not _shared_before(path, rule, rules)]
   if seen.complete and not unknown:
     _write_identity(ws)
 
@@ -795,12 +823,16 @@ def _kept_as_base(ws: Workspace, path: str, revision: str) -> bool:
   return project_versions.revision_of(content) == revision and project_versions.keep(ws.project_id, content) == revision
 
 
-def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
+def _still_private(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> dict[str, str]:
   """The files kept private from an earlier sharing rule that the agent has
-  neither changed nor removed since (path -> revision)."""
+  neither changed nor removed since (path -> revision). One the rules now
+  exclude is out of the scan, not gone: it stays held until it is visible
+  again and can be compared, so an ignore rule added and later dropped never
+  turns it into a new file to publish."""
   held = _meta_json(ws, "kept-private.json")
   still = {path: revision for path, revision in held.items()
-           if seen.files.get(path) == revision or (path not in seen.files and not seen.gone(path))}
+           if seen.files.get(path) == revision
+           or (path not in seen.files and (not seen.gone(path) or not _publishes(path, rules)))}
   if still != held:
     _write_meta_json(ws, "kept-private.json", still)
   return still
@@ -845,7 +877,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   if _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
     await asyncio.to_thread(_keep_earlier_private_files, ws, seen)
   bases = await asyncio.to_thread(_read_bases, ws)
-  private = await asyncio.to_thread(_still_private, ws, seen)
+  private = await asyncio.to_thread(_still_private, ws, seen, rules)
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
@@ -1117,10 +1149,11 @@ def _rename_pairs(ws: Workspace, gone: dict[str, str], new: dict[str, str]) -> l
   return pairs
 
 
-def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
+def _take_in(ws: Workspace, until: float | None = None) -> tuple[list[str], list[str], list[str]]:
   """Bring others' changes into every file this workspace has not changed.
   Returns (taken in, waiting for the agent's own change to publish, blocked
-  by a link the agent put where the file or a folder of it should be)."""
+  by a link the agent put where the file or a folder of it should be).
+  Files not reached before ``until`` stay as they are, for a later step."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
@@ -1155,6 +1188,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
       continue  # the agent's own, not published: the project's version is not taken over it
     if path in held:
       continue
+    if _out_of_time(until):
+      break
     theirs = _file_state(project_seen.files, project_seen.executable, path)
     base = _file_state(bases, agreed, path)
     mine = _file_state(local_seen.files, local_seen.executable, path)
@@ -1185,7 +1220,7 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
         if content is None or project_versions.revision_of(content) != revision:
           continue  # changing right now; the next step takes it in
         project_versions.keep(ws.project_id, content)
-        write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
+        write_file(ws.folder, path, content, mode=0o755 if executable else 0o644, until=until)
         if base is not None and base[0] != revision:
           # What the agent may still be working from: the version before this one.
           taken = _meta_json(ws, "taken.json")
@@ -1193,6 +1228,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
           taken[path] = {"prior": (previous or {}).get("prior", base[0]), "at": time.time()}
           _write_meta_json(ws, "taken.json", taken)
       _agree(bases, agreed, path, theirs)
+    except OutOfTime:
+      break
     except AgentChanged:
       blocked.append(path)
       continue
@@ -1243,8 +1280,12 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
     agreed.discard(path)
 
 
-async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> StepReport:
+async def step(
+  ws: Workspace, *, take_in: bool = True, builds: bool = False, until: float | None = None,
+) -> StepReport:
   """Publish, then (between tool calls) take in. Serialized per workspace.
+  ``until``: when the caller stops holding the agent's next command back, for
+  one that cannot wait for the step's end; taking in stops there.
   ``builds``: the turn has settled, so what this publishes rebuilds the
   project's results (``publish``). Until then the turn holds the project's
   builds from before its first publish lands (``project_autobuild.hold``),
@@ -1259,24 +1300,28 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     partial = ws.partial and not ws.told_partial
     ws.told_partial = ws.told_partial or ws.partial
-    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
+    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    reused=list(ws.reused))
+                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
 
 
-async def step_note(chat_id: str) -> str | None:
-  """For a tool hook: run the chat's workspace step and say what changed."""
+async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
+  """For a tool hook: run the chat's workspace step (``until`` as in
+  ``step``) and say what changed."""
   ws = active(chat_id)
   if ws is None:
     return None
   try:
-    report = await step(ws)
+    report = await step(ws, until=until)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
-    return "Your latest changes could not be published yet; they will be on your next step."
+    return (
+      "Your latest changes may not be published yet, and your copy may not have what others changed. "
+      "This is tried again after your next command."
+    )
   return dataclasses.replace(
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),

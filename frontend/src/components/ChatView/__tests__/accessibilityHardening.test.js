@@ -54,14 +54,14 @@ test('workspace-wide dialogs share one focus, inerting, and Escape contract', ()
     assert.match(source, /aria-modal="true"/)
   }
 
-  const imageViewer = read('../markdown/ImageLightbox.jsx')
+  const imageViewer = read('../markdown/ImageLightboxViewer.jsx')
   assert.match(imageViewer, /useDialogFocus\(\{/)
   assert.match(imageViewer, /inertBoundaryRef: paneBoundaryRef/)
   assert.match(imageViewer, /modal: false/)
   assert.match(imageViewer, /aria-modal="false"/)
 
   const updateReview = read('../../SettingsView/UpdateReviewModal.jsx')
-  assert.match(updateReview, /const inFlight = applying \|\| rebuilding \|\| resolving/)
+  assert.match(updateReview, /const inFlight = resolving \|\| parking/)
   assert.match(updateReview, /closeOnEscape: !inFlight/)
   assert.match(updateReview, /modal: false, lockScroll: false/)
   assert.match(updateReview, /aria-modal="false"/)

@@ -77,6 +77,7 @@ export default function BrainUsageButton({
     providerUsage: {
       provider,
       providerLabel,
+      loading: providerUsageQuery.isLoading,
       extraUsageLabel: extraUsage?.label || null,
       extraUsageSummary: extraUsage?.summary || null,
       extraUsagePercent: extraUsage?.usedPercent ?? null,

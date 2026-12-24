@@ -562,6 +562,8 @@ const AppCanvas = forwardRef(function AppCanvas({
   blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
   shellShortcuts = null,
   onNavPush, onNavPop, onNavReset, onNavForwardResult,
+  // Opens where credits are bought, for a Pay sheet the balance can't cover.
+  onAddCredits,
   onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
   onMediaSession, onShellShortcut,
 }, hostRef) {
@@ -2337,7 +2339,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           appId={appId} appName={appName} payment={shownPayment}
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
-          onClose={() => setPaymentRefusal(null)} />
+          onClose={() => setPaymentRefusal(null)} onAddCredits={onAddCredits} />
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>

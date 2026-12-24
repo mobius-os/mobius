@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from app import cron_tz, models
+from app.app_capabilities import DEVICE_ASSET_CAPABILITY, device_asset_origins
 
 ROWS_VERSION = 1
 
@@ -35,8 +36,8 @@ BASELINE = (
 CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-  "channels_manage", "spend_credits",
-  "agent_start", "project_builders", "workspace.screen-control",
+  "channels_manage", "store_review", "spend_credits",
+  "agent_start", "project_builders", "setup", "workspace.screen-control",
 })
 
 _CHAT_TEXT = {
@@ -88,6 +89,10 @@ _FLAGS = (
   ("channels_manage", "channels_manage", "Manage your outside channels",
    "Can add and remove the Slack, Discord, ntfy and webhook channels Möbius "
    "posts to, choose which notifications they get, and post to them."),
+  ("store_review", "store_review", "Review apps for the App Store",
+   "Can take the app versions that wait for the App Store's review, approve or "
+   "reject them, and list official apps. mobius.you accepts this only from the "
+   "Möbius it named as the Store's reviewer."),
   ("location_history_read", "location_history_read", "See your location history",
    "Can read the locations your phone recorded."),
   ("helper_activity_read", "helper_activity_read", "Read helper activity",
@@ -202,6 +207,29 @@ def _agent_tool(name: str, private_data: bool) -> dict[str, Any]:
           "warning": tool.sends_out if tool.sends_out and private_data else None}
 
 
+def _setup_row(setup: dict[str, Any]) -> dict[str, Any] | None:
+  """The scripts and system packages an app restores after every start.
+
+  ``scope`` keeps each one exactly as declared, so a new script, a new package
+  or another version requirement asks again and a dropped one asks nothing.
+  """
+  steps, packages = setup.get("steps") or [], setup.get("apt") or []
+  text = []
+  if steps:
+    text.append(
+      f"Runs {', '.join(steps)} as soon as you allow it and each time Möbius "
+      "starts, with the same access as Möbius itself."
+    )
+  if packages:
+    text.append(f"Installs system packages: {', '.join(packages)}.")
+  if not text:
+    return None
+  return _row(
+    "setup", "Run setup scripts" if steps else "Install system packages", " ".join(text),
+    scope=[*(f"step:{path}" for path in steps), *(f"apt:{package}" for package in packages)],
+  )
+
+
 def rows_from_contract(
   contract: dict[str, Any] | None,
   *,
@@ -266,6 +294,9 @@ def rows_from_contract(
       rank=2 if scheduled else 1,
       scope=["initialize_on_install"] if initialize else None,
     ))
+  setup_row = _setup_row(contract.get("setup") or {})
+  if setup_row is not None:
+    rows.append(setup_row)
   agent_row = _agent_row(agent)
   if agent_row is not None:
     rows.append(agent_row)
@@ -312,6 +343,10 @@ def rows_from_contract(
   for capability, declaration in sorted((contract.get("runtime") or {}).items()):
     if not isinstance(declaration, dict):
       continue
+    if capability == DEVICE_ASSET_CAPABILITY:
+      # The sites downloads may reach include the `network.direct` ones an
+      # omitted list falls back to, so the owner reads them either way.
+      declaration = {**declaration, "origins": device_asset_origins(contract) or None}
     origins = declaration.get("origins")
     rows.append(_row(
       capability, str(declaration.get("title") or capability),
@@ -790,10 +825,43 @@ def accept(app: models.App, digest: str, *, via: str = "owner",
     for name in granted_connections(app) if name not in answers
   }
   record = _record(rows, via)
+  if install_time_job(app) and (never_accepted(app) or first_run_due(app)):
+    record["first_run_due"] = True
   required = next((set(r.get("scope") or ()) for r in rows if r["id"] == "agent_connections"), set())
   kept = {name: answer for name, answer in {**inherited, **answers}.items() if name not in required}
   app.accepted_consent = {**record, "connection_answers": kept} if kept else record
   return True
+
+
+def install_time_job(app: models.App) -> str | None:
+  """The job an install starts by itself. A dormant app's waits for the answer."""
+  background = (app.capability_contract or {}).get("background") or {}
+  if not (background.get("initialize_on_install") and app.source_dir):
+    return None
+  return background.get("job")
+
+
+def first_run_due(app: models.App) -> bool:
+  """Whether the owner allowed the app but its install-time job has not started.
+
+  It is kept on the acceptance, so a restart while the app's setup still runs
+  does not lose it, and taking the access back forgets it."""
+  record = app.accepted_consent
+  return isinstance(record, dict) and record.get("first_run_due") is True
+
+
+def take_first_run(db: Session, app_id: int, acceptance: str | None) -> models.App | None:
+  """The app if its first run is due under ``acceptance``, claimed so that it
+  starts once. A later acceptance needs a setup pass of its own."""
+  app = locked_app(db, app_id)
+  if app is None or dormant(app) or not first_run_due(app) or session_id(app) != acceptance:
+    db.rollback()
+    return None
+  app.accepted_consent = {
+    key: value for key, value in app.accepted_consent.items() if key != "first_run_due"
+  }
+  db.commit()
+  return app
 
 
 def locked_app(db: Session, app_id: int) -> models.App | None:

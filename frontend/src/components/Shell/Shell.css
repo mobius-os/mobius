@@ -80,7 +80,7 @@
   padding-left: 16px;
   padding-right: 16px;
   background: var(--bg); /* CONTRACT: opaque — bar floats above content, must hide whatever scrolls under it */
-  border-bottom: 1px solid var(--border-light); /* Phone header keeps a subtle edge; desktop removes it below. */
+  border-bottom: 1px solid var(--shell-divider); /* Phone header keeps a faint edge; desktop removes it below. */
   position: relative;
   z-index: 100;
   -webkit-tap-highlight-color: transparent;
@@ -325,7 +325,8 @@
 
 /* In a compact app, the toolbar gives back its row but keeps the very same
    drawer toggle (including its focus target and history-backed behavior).
-   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+   The opting-in app owns the rest of the 52px row and leaves this slot clear.
+   The logo has no backing of its own, so the app's header shows around it. */
 .shell--compact-menu {
   --drawer-top-offset: 52px;
 }
@@ -344,7 +345,6 @@
   height: 44px;
   padding: 0;
   border-radius: 8px;
-  background: var(--bg);
 }
 
 .shell--compact-menu .shell__bar > .shell__sr-only {
@@ -363,14 +363,13 @@
   height: var(--drawer-top-offset);
   z-index: -1;
   background: var(--bg);
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
 }
 
 .shell--compact-menu-open .shell__bar > .shell__brand {
   display: flex;
   width: auto;
   padding: 0 8px;
-  background: transparent;
 }
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
@@ -564,7 +563,7 @@
   overflow-x: auto;
   overflow-y: hidden;
   padding: 4px 8px;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--shell-divider);
   background: var(--bg);
   /* Keep the tab row pannable without exposing the browser's transient native
      horizontal-scroll thumb as a stray mark beneath the first tab. These
@@ -1209,7 +1208,7 @@
     z-index: 2;
     width: var(--desktop-rail-width);
     background: var(--bg);
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1228,7 +1227,7 @@
     align-items: center;
     background: var(--bg);
     border: 0;
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     pointer-events: none;
   }
 
@@ -1296,7 +1295,7 @@
     align-items: center;
     /* Continue the drawer's right edge through its desktop header so the
        brand and quick actions belong to one visually bounded column. */
-    border-right: 1px solid var(--border-light);
+    border-right: 1px solid var(--sidebar-edge);
     border-bottom: 0;
   }
 
@@ -1356,13 +1355,24 @@
     background: var(--surface);
   }
 
+  /* The current destination's glyph thickens, as it does in the drawer. */
+  .shell__rail-action--active { --nav-icon-stroke: 0.75px; }
+
   .shell__rail-action:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 
   .shell__rail-action--bottom {
+    position: relative;
     margin-top: auto;
+  }
+
+  /* The Settings row's update dot, on the collapsed rail's icon. */
+  .shell__rail-action .drawer__update-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
   }
 
   .shell--drawer-docked .shell__rail-actions {
@@ -1492,7 +1502,7 @@
     transition: background-color 120ms ease, height 120ms ease;
   }
   .shell__sidebar-handle:hover::after,
-  .shell__sidebar-handle:focus-visible::after {
+  .shell__sidebar-handle:focus-visible:not([data-quiet-focus])::after {
     background: var(--muted);
   }
   .shell__sidebar-handle:focus-visible {

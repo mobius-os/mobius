@@ -421,21 +421,77 @@ def known_model_ids(
 
 
 def skills_enabled(data_dir: str) -> bool:
-  """Whether SDK skills are offered to the Claude agent (default OFF).
+  """Whether the owner opted in to provider-native skills and settings.
 
-  Reads the `skills_enabled` flag from /data/shared/agent-settings.json.
-  This is the gate for the BEHAVIOR-SHIFTING half of skill
-  observability: when off (the default), `claude_sdk_runner` keeps
-  `setting_sources=None` and passes no `skills=`, so the Skill tool is
-  never offered and nothing loads — deploying skill-observability
-  changes nothing about the agent's behavior. When the owner opts in,
-  the runner enables user+project setting sources and `skills="all"`,
-  at which point the agent can load skills and the observability path
-  (chip + activity log) starts seeing real loads.
-
-  Absent / malformed flag reads as off — opt-in is explicit.
+  Reads the `skills_enabled` flag from /data/shared/agent-settings.json. On
+  Codex it mirrors the shared skills into native discovery (codex_skills); on
+  Claude it loads the owner's user and project settings and the skills those
+  folders carry. Claude's bundled skills are never offered, and Möbius lists
+  its own either way. Absent or malformed reads as off.
   """
   return bool(_load_agent_settings(data_dir).get("skills_enabled") is True)
+
+
+# The compaction limits the owner may choose, in tokens. Claude Code accepts
+# 100k and up; no Claude model has a window above 1M.
+CLAUDE_COMPACT_WINDOW_MIN = 100_000
+CLAUDE_COMPACT_WINDOW_MAX = 1_000_000
+
+
+def claude_compact_window(data_dir: str) -> int | None:
+  """The context size at which the owner wants Claude chats compacted.
+
+  None leaves Anthropic's own default, which it adjusts remotely. An absent or
+  out-of-range value reads as None, so a bad file never changes compaction.
+  """
+  value = _load_agent_settings(data_dir).get("claude_compact_window")
+  if type(value) is not int:
+    return None
+  in_range = CLAUDE_COMPACT_WINDOW_MIN <= value <= CLAUDE_COMPACT_WINDOW_MAX
+  return value if in_range else None
+
+
+# Anthropic's default compaction size, used until Claude Code reports the
+# current one after a reply. Anthropic adjusts it remotely, per model, and
+# rarely, so a reported size is not asked for again within the hour.
+CLAUDE_DEFAULT_COMPACT_WINDOW = 400_000
+_COMPACT_WINDOW_RECHECK_SECONDS = 60 * 60
+# model -> (reported size, time.monotonic() of the report)
+_reported_compact_windows: dict[str, tuple[int, float]] = {}
+
+
+def remember_default_compact_window(model: str, window: int) -> None:
+  """Keep the default compaction size Claude Code reported for ``model``."""
+  _reported_compact_windows[model] = (window, time.monotonic())
+
+
+def default_compact_window_is_recent(model: str) -> bool:
+  """Whether ``model``'s reported default is new enough not to ask again."""
+  reported = _reported_compact_windows.get(model)
+  return (
+    reported is not None
+    and time.monotonic() - reported[1] < _COMPACT_WINDOW_RECHECK_SECONDS
+  )
+
+
+def _with_compact_windows(
+  data_dir: str, entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+  """Claude's models with the size at which their chats compact now."""
+  chosen = claude_compact_window(data_dir)
+
+  def compact_window(entry: dict[str, Any]) -> int:
+    reported, _ = _reported_compact_windows.get(
+      entry["id"], (CLAUDE_DEFAULT_COMPACT_WINDOW, 0.0),
+    )
+    limit = chosen or reported
+    return min(limit, entry["context_window"])
+
+  return [
+    {**entry, "compact_window": compact_window(entry)}
+    if entry.get("context_window") else entry
+    for entry in entries
+  ]
 
 
 def write_agent_settings(data_dir: str, settings: dict) -> bool:
@@ -877,6 +933,14 @@ class BaseProvider:
     """
     return model, effort
 
+  def searches_tools(self, model: str | None) -> bool:
+    """Whether the engine can defer tools for this model behind a tool search.
+
+    When it cannot, every offered tool's full definition is in every request,
+    so installed apps' tools are offered through ``app_tool`` instead.
+    """
+    return True
+
   def engine_home(self, data_dir: str) -> Path:
     """The engine's own home (Claude config dir or CODEX_HOME) for this provider."""
     return Path(data_dir) / "cli-auth" / self.auth_dir
@@ -1033,6 +1097,11 @@ class ClaudeProvider(BaseProvider):
     if creds.exists():
       env["CLAUDE_CONFIG_DIR"] = str(creds.parent)
     env.update(CLAUDE_CLI_POLICY_ENV)
+    compact_window = claude_compact_window(data_dir)
+    if compact_window is not None:
+      # Outranks Anthropic's remote default; Claude Code caps it at the
+      # model's real window, so smaller models are unaffected.
+      env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
     # Per-chat agent-browser session.  Every agent-browser invocation
     # spawned by the SDK runner picks up AGENT_BROWSER_SESSION via env,
     # so each chat gets its own isolated Chrome instance and they
@@ -1070,13 +1139,22 @@ CODEX_NATIVE_HELPERS_OFF = (
   "features.multi_agent_v2.enabled=false",
 )
 
+# Text Codex writes for OpenAI's own models, left out for every other model on
+# its engine: how to ask for sandbox escalation (these runs have full access),
+# and Codex's bundled skills (its image generator, OpenAI's docs, its skill
+# installer). The shared Möbius skills stay in the same native list.
+CODEX_FOREIGN_MODEL_TEXT_OFF = (
+  "include_permissions_instructions=false",
+  "skills.bundled.enabled=false",
+)
+
 # Codex has no tool allow-list (no single `tools=[]` flag): a built-in tool
 # stays on until it is switched off, and Codex silently ignores a switch it
 # does not know. Tool-less runs (compaction, and session forks for /btw and
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.179.0 with the fork's MCP-isolation, native-helper and
+# Traced on Codex 0.180.0 with the fork's MCP-isolation, native-helper and
 # tool-off overrides against a local fake Responses endpoint. Code-mode
 # models (gpt-5.6-sol, gpt-6-sol and gpt-6.2-sol) send their functions via
 # additional_tools; exec still fails with "code-mode host is disabled".
@@ -1089,7 +1167,7 @@ CODEX_NATIVE_HELPERS_OFF = (
 # both `tools` and any `additional_tools` input item. A test fails while it
 # differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
 # unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.179.0"
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.180.0"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",
@@ -1377,6 +1455,11 @@ class MobiusProvider(BaseProvider):
       return effort is None or effort in self.switch_efforts
     return effort is None or effort in levels
 
+  def searches_tools(self, model: str | None) -> bool:
+    selected = model or self.declaration["default_model"]
+    return any(row["id"] == selected and row.get("supports_search_tool") is True
+               for row in self.declaration["models"])
+
   @staticmethod
   def _catalog_path() -> Path:
     # Runtime wire defaults, independent of the service-owned model list.
@@ -1462,6 +1545,7 @@ class MobiusProvider(BaseProvider):
       "features.apps=false",
       "features.plugins=false",
       *CODEX_NATIVE_HELPERS_OFF,
+      *CODEX_FOREIGN_MODEL_TEXT_OFF,
       "features.standalone_web_search=true",
       # The capability is intentionally enabled for this provider; do not
       # surface Codex's generic experimental-feature warning as a chat error.
@@ -1760,8 +1844,13 @@ class AppModelProvider(BaseProvider):
       'features.enable_request_compression=false',
       'features.apps=false',
       'features.plugins=false',
+      *CODEX_FOREIGN_MODEL_TEXT_OFF,
       'web_search="disabled"',
     ]
+
+  def searches_tools(self, model: str | None) -> bool:
+    # The shared Responses catalogue row declares no tool search.
+    return self.runtime_kind != "codex_sdk"
 
   def _catalog_path(self) -> Path:
     from app.config import get_settings
@@ -2337,6 +2426,13 @@ def _apply_app_model_declarations(
     # the next load to read it. No provider id: sign-in and allowance stay.
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "model_providers_changed"})
+
+
+def selectable_provider_ids(data_dir: str) -> list[str]:
+  """Registered providers whose owner switch is on, in registry order: the
+  providers spawn_agent offers (``MOBIUS_HELPER_PROVIDERS``)."""
+  settings = _load_agent_settings(data_dir)
+  return [pid for pid in PROVIDERS if _provider_enabled(settings, pid)]
 
 
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
@@ -3339,19 +3435,49 @@ def _served_model_entries(
   if cached is None:
     return None
   if time.monotonic() - cached[0] >= _MODEL_CACHE_TTL_SECONDS:
-    running = _model_refresh_tasks.get(provider_id)
-    # A task whose loop closed never reports done(); it must not block refreshes.
-    idle = running is None or running.done() or running.get_loop().is_closed()
-    if idle and provider_id in _model_registry_locks:
-      task = asyncio.create_task(
-        _fetch_model_entries(data_dir, provider_id),
-        name=f"model-catalog-refresh:{provider_id}",
-      )
-      _model_refresh_tasks[provider_id] = task
-      task.add_done_callback(
-        lambda done, pid=provider_id: _model_refresh_finished(pid, done)
-      )
+    _start_model_refresh(data_dir, provider_id)
   return cached[1]
+
+
+def _start_model_refresh(
+  data_dir: str, provider_id: str, *, record_failure: bool = True,
+) -> None:
+  """Start one background catalog refresh unless one is already running."""
+  running = _model_refresh_tasks.get(provider_id)
+  # A task whose loop closed never reports done(); it must not block refreshes.
+  idle = running is None or running.done() or running.get_loop().is_closed()
+  if idle and provider_id in _model_registry_locks:
+    task = asyncio.create_task(
+      _fetch_model_entries(data_dir, provider_id, record_failure=record_failure),
+      name=f"model-catalog-refresh:{provider_id}",
+    )
+    _model_refresh_tasks[provider_id] = task
+    task.add_done_callback(
+      lambda done, pid=provider_id: _model_refresh_finished(pid, done)
+    )
+
+
+def prefetch_model_catalog(data_dir: str, provider_id: str | None) -> None:
+  """Start refreshing a catalog a starting turn will check, without waiting.
+
+  `model_supports_effort` never answers from an expired catalog: it waits for
+  a refresh (a remote call, about 0.2-0.5 s for Claude) right before the CLI
+  starts. Starting that refresh when the turn is admitted overlaps it with the
+  turn's own setup. The check still decides: it joins this refresh and
+  reuses its result. A failed or cancelled prefetch records nothing, so a
+  check that starts after it settled still asks the provider itself, and a
+  failure that clears during setup is not answered from the fallback. A check
+  already waiting when the prefetch fails records that failure, as its own
+  failed request would have, instead of waiting through a second request.
+  A fresh catalog, an app provider (which answers from its
+  declaration) or a refresh already in flight starts nothing.
+  """
+  if provider_id not in _model_registry_locks:
+    return
+  if isinstance(PROVIDERS.get(provider_id), AppModelProvider):
+    return
+  if _fresh_model_entries(provider_id) is None:
+    _start_model_refresh(data_dir, provider_id, record_failure=False)
 
 
 def _model_refresh_finished(provider_id: str, task: asyncio.Task) -> None:
@@ -3366,8 +3492,14 @@ def _model_refresh_finished(provider_id: str, task: asyncio.Task) -> None:
 
 async def _fetch_model_entries(
   data_dir: str, provider_id: str, *, force_refresh: bool = False,
+  record_failure: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
-  """Refresh one provider under its lock, or reuse a concurrent refresh."""
+  """Refresh one provider under its lock, or reuse a concurrent refresh.
+
+  With record_failure=False a failed fetch raises and leaves the cache as it
+  was, so the next caller asks the provider again instead of reusing a
+  fallback stamped by a speculative refresh.
+  """
   async with _model_registry_locks[provider_id]:
     hit = _fresh_model_entries(provider_id, force_refresh=force_refresh)
     if hit is not None:
@@ -3376,23 +3508,68 @@ async def _fetch_model_entries(
       live_models = await PROVIDERS[provider_id].fetch_models(data_dir)
       entries = _live_model_entries(provider_id, live_models)
     except Exception as exc:  # noqa: BLE001 — fallback is the contract
-      prior = _model_registry_cache.get(provider_id)
-      entries = _fallback_models(provider_id)
-      keep_live = prior is not None and prior[1] != entries
-      _model_registry_log.warning(
-        "model registry fetch failed for %s: %s; %s", provider_id, exc,
-        "keeping the last live catalog" if keep_live else "using KNOWN_MODELS",
-      )
-      if keep_live or provider_id == "mobius":
-        entries = prior[1] if keep_live else entries
-        # Stamp it so it expires after the retry interval, not a full TTL.
-        _model_registry_cache[provider_id] = (
-          time.monotonic() - _MODEL_CACHE_TTL_SECONDS + _MODEL_REFRESH_RETRY_SECONDS,
-          entries,
-        )
-        return provider_id, entries
+      if not record_failure:
+        raise
+      return provider_id, _record_model_fetch_failure(provider_id, exc)
     _model_registry_cache[provider_id] = (time.monotonic(), entries)
     return provider_id, entries
+
+
+def _record_model_fetch_failure(
+  provider_id: str, exc: BaseException,
+) -> list[dict[str, Any]]:
+  """Cache and return the fallback for a failed fetch. Caller holds the lock."""
+  prior = _model_registry_cache.get(provider_id)
+  entries = _fallback_models(provider_id)
+  keep_live = prior is not None and prior[1] != entries
+  _model_registry_log.warning(
+    "model registry fetch failed for %s: %s; %s", provider_id, exc,
+    "keeping the last live catalog" if keep_live else "using KNOWN_MODELS",
+  )
+  if keep_live or provider_id == "mobius":
+    entries = prior[1] if keep_live else entries
+    # Stamp it so it expires after the retry interval, not a full TTL.
+    _model_registry_cache[provider_id] = (
+      time.monotonic() - _MODEL_CACHE_TTL_SECONDS + _MODEL_REFRESH_RETRY_SECONDS,
+      entries,
+    )
+    return entries
+  _model_registry_cache[provider_id] = (time.monotonic(), entries)
+  return entries
+
+
+async def _join_model_refresh(provider_id: str) -> list[dict[str, Any]] | None:
+  """Answer from a refresh already in flight, within its one discovery wait.
+
+  A caller that would otherwise queue behind that refresh's lock waits for it
+  instead. If it failed (only a turn prefetch raises), the failure is recorded
+  as the caller's own failed fetch would have been, rather than starting a
+  second remote request after the first one's full timeout. None when nothing
+  is in flight or the refresh was cancelled: the caller then fetches itself,
+  so a prefetch failure that settled before the caller arrived is retried.
+  It is also None when the catalog changed meanwhile (forget_provider_models
+  after a sign-in change), so an old sign-in's failure is not recorded.
+  """
+  running = _model_refresh_tasks.get(provider_id)
+  if (
+    running is None or running.done()
+    or running.get_loop() is not asyncio.get_running_loop()
+  ):
+    return None
+  joined = _model_registry_cache.get(provider_id)
+  await asyncio.wait({running})
+  if running.cancelled():
+    return None
+  exc = running.exception()
+  if exc is None:
+    return running.result()[1]
+  async with _model_registry_locks[provider_id]:
+    hit = _fresh_model_entries(provider_id)
+    if hit is not None:
+      return hit
+    if _model_registry_cache.get(provider_id) is not joined:
+      return None
+    return _record_model_fetch_failure(provider_id, exc)
 
 
 async def _discover_models(
@@ -3453,6 +3630,9 @@ async def model_registry_snapshot(
     defaults = DEFAULT_BACKGROUND_MODELS.copy()
     broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
 
+  # Outside the catalog cache, so a changed limit shows at once.
+  if "claude" in models:
+    models["claude"] = _with_compact_windows(data_dir, models["claude"])
   replacements = {}
   if broker is not None:
     models["mobius"] = broker["models"]
@@ -3497,6 +3677,8 @@ async def model_supports_effort(
     entries = provider.declaration["models"]
   else:
     entries = _fresh_model_entries(provider_id)
+    if entries is None:
+      entries = await _join_model_refresh(provider_id)
     if entries is None:
       entries = (await _fetch_model_entries(data_dir, provider_id))[1]
   for entry in entries:

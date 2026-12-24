@@ -464,7 +464,63 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
+  """The step was accepted and found the file untouched, but its time ends
+  before it replaces it: the agent's next command has saved the file since."""
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=later.md", headers=mo, json={
+    "content": "also Mo\n", "expected_revision": None,
+  }).status_code == 200
+  until, keep = time.monotonic() + 60, project_versions.keep
+
+  def paused(*args):
+    # Between the scan and the replacement.
+    monkeypatch.setattr(agent_workspaces, "_out_of_time", lambda given: given == until)
+    (codex.folder / "app.py").write_text("one by Codex\ntwo\nthree\nfour\nfive\n")
+    return keep(*args)
+
+  monkeypatch.setattr(project_versions, "keep", paused)
+  late = _step(codex, until=until)
+  monkeypatch.undo()
+  assert late.incoming == [] and "tried again after your next command" in late.note()
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive\n"
+  assert sorted(path.name for path in codex.folder.iterdir()) == ["README.md", "app.py"]  # nor anything half-written
+  # The step after that command publishes its edit and brings in Mo's.
+  report = _step(codex, until=time.monotonic() + 60)
+  assert report.incoming == ["app.py", "later.md"] and not report.out_of_time
+  assert (codex.folder / "app.py").read_text() == "one by Codex\ntwo\nthree\nfour\nfive by Mo\n"
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
+
+def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_here(client, auth, db, monkeypatch):
+  from app import auth as auth_module
+  project, mo = _project(client, auth)
+  codex = _ws(db, project, "codex")
+  monkeypatch.setitem(agent_workspaces._active, codex.chat_id, codex)
+  owner = db.query(models.Owner).first()
+  token = auth_module.create_agent_token(codex.chat_id, owner.username, token_epoch=owner.token_epoch)
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  (codex.folder / "mine.md").write_text("by Codex\n")
+
+  def ask(until):
+    answer = client.get(f"/api/project-agent/{codex.chat_id}/notes?until={until!r}",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert answer.status_code == 200
+    return answer.json()["note"]
+
+  assert "tried again after your next command" in ask(time.monotonic())
+  assert (_root(db, project) / "mine.md").read_text() == "by Codex\n"
+  assert (codex.folder / "app.py").read_text() == FILE
+  assert "Others changed, now updated in your workspace: app.py" in ask(time.monotonic() + 60)
+  assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
+
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   """Notes come from the agent's own copy (agent_workspaces.step_note); a chat
@@ -473,11 +529,11 @@ def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
   owner = db.query(models.Owner).first()
   token = auth_module.create_agent_token("codex-chat", owner.username, token_epoch=owner.token_epoch)
   headers = {"Authorization": f"Bearer {token}"}
-  assert client.get("/api/project-agent/someone-else/notes", headers=headers).status_code == 403
-  mine = client.get("/api/project-agent/codex-chat/notes", headers=headers)
+  assert client.get("/api/project-agent/someone-else/notes?until=0", headers=headers).status_code == 403
+  mine = client.get("/api/project-agent/codex-chat/notes?until=0", headers=headers)
   assert mine.status_code == 200 and mine.json() == {"note": None}
   # A plain owner token is not an agent run.
-  assert client.get("/api/project-agent/codex-chat/notes", headers=auth).status_code == 403
+  assert client.get("/api/project-agent/codex-chat/notes?until=0", headers=auth).status_code == 403
 
 
 def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
@@ -493,8 +549,8 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")  # set in an editing project room
   calls = []
 
-  def fake_call(method, path, payload=None, **_):
-    calls.append((method, path))
+  def fake_call(method, path, payload=None, *, timeout):
+    calls.append((method, path, timeout))
     return {"note": "Others changed n.txt (Mo)."}
 
   monkeypatch.setattr(module, "_agent_api_call", fake_call)
@@ -506,7 +562,35 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   module.main()
   printed = json.loads(out.getvalue().strip().splitlines()[-1])
   assert printed == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Others changed n.txt (Mo)."}}
-  assert ("GET", "/api/project-agent/codex-chat/notes") in calls
+  [(method, path, timeout)] = calls
+  assert (method, path) == ("GET", f"/api/project-agent/codex-chat/notes?until={module.STEP_UNTIL!r}")
+  # The hook waits past the step's end, and Codex waits past the hook's.
+  from app import codex_sdk_runner
+  codex_waits = int(codex_sdk_runner._codex_owner_card_hook_override().split("timeout=")[1].split("}")[0])
+  assert module.STEP_UNTIL < time.monotonic() + timeout < module.STEP_UNTIL + codex_waits - module.STEP_SECS - 1
+
+
+def test_the_codex_hook_says_when_the_step_was_not_confirmed(monkeypatch, capsys):
+  import importlib.util
+  import io
+  import sys
+  script = Path(__file__).resolve().parents[1] / "scripts" / "codex_owner_card_hook.py"
+  spec = importlib.util.spec_from_file_location("codex_owner_card_hook_late", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  monkeypatch.setenv("CHAT_ID", "codex-chat")
+  monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")
+
+  def late(*_args, **_kwargs):
+    raise TimeoutError("timed out")
+
+  monkeypatch.setattr(module, "_agent_api_call", late)
+  monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+    "hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash", "tool_response": "ok",
+  })))
+  module.main()
+  said = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+  assert said == module.STEP_UNCONFIRMED
 
 
 def test_the_codex_hook_asks_nothing_outside_a_project_copy(monkeypatch):
@@ -1670,3 +1754,104 @@ def test_a_build_a_members_save_queued_waits_until_the_agents_turn_settles(clien
   finally:
     project_autobuild.reset_for_tests()
   assert rounds == [project]
+
+
+# -- files a copy held before the scan could see them --------------------------------
+
+_LOGO_RULES = "assets/*\n!assets/logo.png\n"
+
+
+def _logo_project(client, auth, db):
+  project, mo = _project(client, auth, files={".gitignore": _LOGO_RULES, "app.py": "x\n"})
+  root = _root(db, project)
+  (root / "assets").mkdir()
+  (root / "assets" / "logo.png").write_bytes(b"project logo\n")
+  (root / "assets" / "other.png").write_bytes(b"ignored\n")
+  return project, mo, root
+
+
+def _as_copied_under_rule_2(ws, logo: bytes) -> str:
+  """Make ``ws`` what a copy made and synced under sharing rule 2 looks like:
+  its scan never entered ``assets/``, so the agent's own logo there has no
+  base."""
+  (ws.folder / "assets").mkdir(exist_ok=True)
+  (ws.folder / "assets" / "logo.png").write_bytes(logo)
+  bases = agent_workspaces._read_bases(ws)
+  bases.pop("assets/logo.png", None)
+  agent_workspaces._write_bases(ws, bases)
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": 2}))
+  return ws.chat_id
+
+
+def test_seeding_copies_a_file_included_inside_an_ignored_folder(client, auth, db):
+  project, _mo, _root_dir = _logo_project(client, auth, db)
+  ws = _ws(db, project, "agent-seed-logo")
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert not (ws.folder / "assets" / "other.png").exists()
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+
+
+def test_a_divergent_file_the_earlier_scan_never_saw_survives_the_first_sync(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  _step(ws, take_in=False, builds=True)
+  # Neither copy was made on the other: both stay as they are.
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert report.published == [] and report.incoming == []
+  assert report.kept_private == ["assets/logo.png"] and report.shadowing == ["assets/logo.png"]
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  assert agent_workspaces._holds_unpublished(ws)
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
+
+
+def test_a_held_file_stays_private_while_an_ignore_rule_hides_it_for_a_while(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-hidden"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  assert _step(ws).kept_private == ["assets/logo.png"]
+  # The project ignores the logo for a while, then shares it again.
+  (root / ".gitignore").write_text("assets/\n")
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  (root / ".gitignore").write_text(_LOGO_RULES)
+  report = _step(ws)
+  # The unchanged copy is still the agent's own: nothing of it reaches the project.
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  # An edit the agent makes publishes as usual.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
+
+
+def test_a_matching_file_the_earlier_scan_never_saw_is_agreed_without_publishing(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-same"), b"project logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert report.published == [] and report.incoming == [] and report.kept_private == []
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+  # Agreed, so the project's next version reaches the copy.
+  (root / "assets" / "logo.png").write_bytes(b"project logo v2\n")
+  assert "assets/logo.png" in _step(ws).incoming
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo v2\n"
+
+
+def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  ws = _ws(db, project, "agent-rule2-new")
+  chat_id = _as_copied_under_rule_2(ws, b"agent logo\n")
+  (ws.folder / "notes.md").write_text("new work\n")  # rule 2 published this
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert {o.path for o in report.published} == {"notes.md"}
+  assert (root / "notes.md").read_text() == "new work\n"

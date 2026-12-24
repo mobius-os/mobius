@@ -16,8 +16,13 @@ const LOGIN_CSS = readFileSync(
   'utf8',
 )
 const SHELL = readFileSync(new URL('../../components/Shell/Shell.jsx', import.meta.url), 'utf8')
-const CHAT_VIEW = readFileSync(
-  new URL('../../components/ChatView/ChatView.jsx', import.meta.url),
+const CHAT_PANELS = readFileSync(
+  new URL('../../components/ChatView/ChatPanels.jsx', import.meta.url),
+  'utf8',
+)
+const DRAWER = readFileSync(new URL('../../components/Drawer/Drawer.jsx', import.meta.url), 'utf8')
+const IMAGE_LIGHTBOX = readFileSync(
+  new URL('../../components/ChatView/markdown/ImageLightbox.jsx', import.meta.url),
   'utf8',
 )
 const INDEX_HTML = readFileSync(new URL('../../../index.html', import.meta.url), 'utf8')
@@ -71,16 +76,19 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       'AppCanvas', 'ProjectsDirectory', 'ProjectWorkspace', 'AppSourceWorkspace',
       'ArtifactWorkspace', 'ProjectCopyImport',
     ]],
-    [CHAT_VIEW, [
+    [CHAT_PANELS, [
       'AgentContextInspector', 'ContextPanel', 'ChatSummaryViewer', 'ChatDiffViewer',
       'ChatUsageInspector', 'ChatNetworkInspector',
     ]],
+    [DRAWER, ['AppsDirectory', 'InstallSheet', 'ShareAppSheet']],
+    [IMAGE_LIGHTBOX, ['ImageLightboxViewer']],
   ]
   for (const [source, components] of deferred) {
     for (const component of components) {
       assert.match(
         source,
-        new RegExp(`const ${component} = lazy\\(\\(\\) => import\\('[^']*/${component}\\.jsx'\\)\\)`),
+        // `const X = lazy(() => import(…))`, or its import named `loadX` and used again.
+        new RegExp(`const (?:${component} = lazy\\(|load${component} = )\\(\\) => import\\('[^']*/${component}\\.jsx'\\)`),
         `${component} must load on demand`,
       )
       assert.doesNotMatch(
@@ -90,6 +98,29 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       )
     }
   }
+})
+
+// A chunk that fails to download must stay inside the pane or sheet that asked
+// for it: each opens in its own LazySurface, and a sheet passes onDismiss so
+// the failure is a small closable notice over the chat or drawer.
+test('on-request drawer sheets and the image viewer keep a failed download local', () => {
+  const surrounding = (source, component) => {
+    const at = source.indexOf(`<${component}`)
+    assert.ok(at > 0, `${component} must render`)
+    return source.slice(source.lastIndexOf('<LazySurface', at), at)
+  }
+  for (const [source, component, label] of [
+    [DRAWER, 'InstallSheet', 'install-sheet'],
+    [DRAWER, 'ShareAppSheet', 'share-app-sheet'],
+    [IMAGE_LIGHTBOX, 'ImageLightboxViewer', 'image-lightbox'],
+  ]) {
+    const wrapper = surrounding(source, component)
+    assert.match(wrapper, new RegExp(`^<LazySurface label="${label}" onDismiss=\\{`), component)
+    assert.doesNotMatch(wrapper, /<\/LazySurface>/, `${component} must sit inside its own LazySurface`)
+  }
+  const directory = surrounding(DRAWER, 'AppsDirectory')
+  assert.match(directory, /^<LazySurface label="apps-directory">/)
+  assert.doesNotMatch(directory, /<\/LazySurface>/)
 })
 
 test('route loading and the theme-matched launch cover contain no artwork', () => {

@@ -16,7 +16,9 @@
 // Each hold is one entry from the moment the session says it holds until
 // it says it no longer does. A read that started before the hold began
 // cannot release it; a read only refreshing its message keeps the same
-// hold, so a read started meanwhile still can.
+// hold, so a read started meanwhile still can. A read that started during
+// a hold another answer has since ended is out of date: answers can arrive
+// out of order, and its older file would read as typing removed.
 
 import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 
@@ -39,15 +41,21 @@ export function heldTyping() {
     },
     // What a read of the file starting now settles against (see settle).
     readStarts(path) { return held.get(path) || null },
+    // For an answer that says nothing of the session (the file is gone, or no
+    // longer text): whether the hold the read started under (`started`, from
+    // readStarts) has ended since. It is then as out of date as a text answer
+    // settle calls 'outdated': read the file again.
+    endedSince(path, started) { return !!started && held.get(path) !== started },
     // A read of the file said what its session holds now (`heldNow`: its
     // `held` message, or null). 'released': nothing any more, so typing on
     // top saves the ordinary way. 'held': still (its message refreshed in
     // place: the same hold), or held anew since the read started (`started`,
-    // from readStarts), which its answer cannot speak for. null: nothing is
-    // held here.
+    // from readStarts), which its answer cannot speak for. 'outdated': the
+    // hold it started under has ended since, so its file may be the one from
+    // before: read it again. null: nothing is held here.
     settle(path, heldNow, started) {
       const entry = held.get(path)
-      if (!entry) return null
+      if (!entry) return started ? 'outdated' : null
       if (entry !== started) return 'held'
       if (heldNow) {
         if (heldNow.message) entry.message = heldNow.message

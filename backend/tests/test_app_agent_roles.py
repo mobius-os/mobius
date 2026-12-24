@@ -1507,6 +1507,10 @@ async def test_a_helper_of_a_confined_app_runs_in_a_room_with_the_same_role(
   [call] = calls
   room = call["app_room"]
   assert room is not None and room.role.grant == "read+helpers"
+  # A confined agent is never told the owner's skills, not even after a summary.
+  if refresh := call.get("compaction_refresh"):
+    refresh.mark_compacted()
+    assert "installed skills" not in await refresh.take()
   claims = auth.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims["scope"] == "app" and claims["agent_role"] == "read"
   assert call["cwd"] == str(room.cwd) and "Read access" in call["skill_text"]

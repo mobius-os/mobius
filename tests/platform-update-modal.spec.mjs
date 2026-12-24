@@ -1,9 +1,11 @@
 import { expectComposerValue } from './_composer.mjs'
 /**
- * Behavior contracts for the platform update result dialog.
+ * Behavior contracts for the platform update review and Settings' Updates row.
  *
- * Every platform endpoint is intercepted, so these tests exercise the real
- * Settings UI without fetching, applying, resolving, or restarting anything.
+ * The review starts an update and closes; the Updates row then owns its
+ * progress and every outcome (restart step, overlap, rollback, error). Every
+ * platform endpoint is intercepted, so these tests exercise the real Settings
+ * UI without fetching, applying, resolving, or restarting anything.
  *
  * Run: scripts/playwright-local.sh --allow-local-e2e tests/platform-update-modal.spec.mjs
  */
@@ -12,6 +14,7 @@ import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { emptyChatPage, installMockProviderUsage, runtimeSnapshot, testChatAgentSettings } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
+import { seedWorkspace } from './_workspaceSeed.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const SAVED_AGENT = { provider: 'claude', model: 'saved-update-model', effort: 'medium' }
@@ -26,9 +29,7 @@ async function seedTwoPaneWorkspace(page, leftChatId, rightChatId) {
   ]), 'panes')
   workspace = paneModel.moveTab(workspace, `chat:${rightChatId}`, { root: true, edge: 'right' })
   workspace = paneModel.focusPane(workspace, 'p0')
-  await page.addInitScript(([key, value]) => {
-    localStorage.setItem(key, value)
-  }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(workspace)])
+  await seedWorkspace(page, workspace)
 }
 
 function platformStatus(state = 'available', overrides = {}) {
@@ -159,16 +160,26 @@ async function openSettings(page, width = 900) {
   return page.locator('.platform-updates')
 }
 
+// The chooser lists the chat picker's models; each row is a pressed-state button.
+function agentRows(picker) {
+  return {
+    saved: picker.getByRole('button', { name: /Saved update model/ }),
+    chosen: picker.getByRole('button', { name: /Chosen update model/ }),
+  }
+}
+
 async function stageUpdateAgent(page, state) {
-  const picker = page.getByRole('dialog', { name: 'Choose update agent', exact: true })
+  const picker = page.getByRole('dialog', { name: 'Update agent', exact: true })
   await expect(picker).toBeVisible()
-  const change = picker.getByRole('button', { name: 'Change update agent', exact: true })
-  await expect(change).toContainText('Saved update model')
+  const { saved, chosen } = agentRows(picker)
+  // It starts on the owner's latest chat agent.
+  await expect(saved).toHaveAttribute('aria-pressed', 'true')
+  await expect(chosen).toHaveAttribute('aria-pressed', 'false')
   await expect(picker.getByRole('button', { name: 'Start update agent', exact: true })).toBeEnabled()
   expect(state.agentRequests).toEqual([])
-  await change.click()
-  await picker.getByRole('button', { name: /Chosen update model/ }).click()
-  await expect(change).toContainText('Chosen update model')
+  await chosen.click()
+  await expect(chosen).toHaveAttribute('aria-pressed', 'true')
+  await expect(saved).toHaveAttribute('aria-pressed', 'false')
   expect(state.agentRequests).toEqual([]) // Picking a row only stages a choice.
   return picker
 }
@@ -178,6 +189,13 @@ async function confirmUpdateAgent(page, state) {
   await picker.getByRole('button', { name: 'Start update agent', exact: true }).click()
   await expect(picker).toHaveCount(0)
 }
+
+// Settings' Updates row. Its status line takes focus when Apply hands it the run.
+function updatesRow(page) {
+  return page.locator('.platform-updates')
+}
+
+const APPLY_PROGRESS = /^(?:Preparing the update|Getting the reviewed version|Combining the update with your local changes|Checking that your local changes still work on this version\. This can take several minutes|Checking the update|Getting everything ready|Finishing the update)… \d/
 
 async function openUpdateReview(page) {
   await openSettings(page)
@@ -261,12 +279,14 @@ test('an incomplete activation preview offers no update action', async ({ page }
   expect(state.unexpectedMutations).toEqual([])
 })
 
-test('a clean apply closes the review and exposes the restart step', async ({ page }) => {
+test('Apply closes the review and the Updates row shows its progress, then the restart step', async ({ page }) => {
   const state = { current: 'available' }
   await mockPlatform(page, state)
-  let appliedPlan = null
-  await page.route('**/api/platform/apply', route => {
-    appliedPlan = route.request().postDataJSON()
+  const apply = deferred()
+  const appliedPlans = []
+  await page.route('**/api/platform/apply', async route => {
+    appliedPlans.push(route.request().postDataJSON())
+    await apply.promise
     state.current = 'restart_needed'
     return route.fulfill({
       status: 200,
@@ -285,15 +305,42 @@ test('a clean apply closes the review and exposes the restart step', async ({ pa
   const dialog = await openUpdateReview(page)
   await dialog.getByRole('button', { name: 'Apply update' }).click()
 
+  // The review never holds the pane while the update runs: the row owns it.
   await expect(dialog).toHaveCount(0)
-  expect(appliedPlan).toEqual({
+  const updates = updatesRow(page)
+  const progress = updates.getByText(APPLY_PROGRESS)
+  await expect(progress).toBeVisible()
+  // The row's action is disabled for the run, so focus lands on its status
+  // line instead of falling to the page.
+  await expect(progress).toBeFocused()
+  // Nothing in the row can start a second update or a restart meanwhile.
+  await expect(updates.getByRole('button', { name: 'Updating…', exact: true })).toBeDisabled()
+  await expect(updates.getByRole('button', { name: 'Restart', exact: true })).toBeDisabled()
+  await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
+  await expect.poll(() => appliedPlans.length).toBe(1)
+  expect(appliedPlans).toEqual([{
     plan_id: preview.plan_id,
     current_sha: preview.current_sha,
     target_sha: preview.target_sha,
-  })
-  const restart = page.getByRole('button', { name: 'Restart to finish' })
-  await expect(restart).toBeVisible()
-  await expect(restart).toBeFocused()
+  }])
+  // With the review gone there is nothing left for Escape to dismiss: it
+  // neither leaves Settings, reopens the review, nor touches the running update.
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.settings')).toBeVisible()
+  await expect(page.getByRole('dialog', { name: 'Review update' })).toHaveCount(0)
+  await expect(progress).toBeFocused()
+  await expect(updates.getByRole('button', { name: 'Updating…', exact: true })).toBeDisabled()
+  expect(appliedPlans).toHaveLength(1)
+
+  apply.resolve()
+  const ready = updates.getByText('Ready to restart', { exact: true })
+  await expect(ready).toBeVisible()
+  // Focus stays on the status line, which now names the next step; it never
+  // jumps onto the restart action by itself.
+  await expect(ready).toBeFocused()
+  await expect(updates.getByRole('button', { name: 'Restart to finish' })).toBeEnabled()
+  expect(appliedPlans).toHaveLength(1)
+  expect(state.unexpectedMutations).toEqual([])
 })
 
 test('a staged update can review another release before one restart', async ({ page }) => {
@@ -330,8 +377,6 @@ test('a staged update can review another release before one restart', async ({ p
   await expect(page.getByText('More updates available', { exact: true })).toBeVisible()
   const review = page.getByRole('button', { name: 'Review update' })
   await expect(review).toBeVisible()
-  // Opening Settings does not move focus; PlatformUpdates restores focus to its
-  // action only after a review closes, which the end of this case asserts.
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
   await review.click()
@@ -341,8 +386,13 @@ test('a staged update can review another release before one restart', async ({ p
   await dialog.getByRole('button', { name: 'Apply update' }).click()
 
   await expect(dialog).toHaveCount(0)
-  await expect(page.getByText('Ready to restart', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  // One restart now finishes both staged updates; the row's status says so
+  // and keeps the focus Apply gave it.
+  const ready = updatesRow(page).getByText('Ready to restart', { exact: true })
+  await expect(ready).toBeVisible()
+  await expect(ready).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Review update' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
 })
 
@@ -374,7 +424,7 @@ test('staged-update actions stack without overflow in a narrow settings pane', a
   await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
 })
 
-test('a blocked apply stays open, focuses its result, and shows resolver failures', async ({ page }) => {
+test('a blocked apply is finished from the Updates row with one chosen agent, and shows resolver failures', async ({ page }) => {
   const state = { current: 'available' }
   await mockPlatform(page, state)
   await page.route('**/api/platform/apply', route => {
@@ -407,48 +457,35 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
   const review = await openUpdateReview(page)
   await review.getByRole('button', { name: 'Apply update' }).click()
 
-  const blocked = page.getByRole('dialog', { name: 'Update not applied' })
+  await expect(review).toHaveCount(0)
+  const updates = updatesRow(page)
+  const blocked = updates.getByText('Update blocked', { exact: true })
   await expect(blocked).toBeVisible()
-  await expect(blocked.getByText('Your current version is still running.')).toBeVisible()
+  await expect(blocked).toBeFocused()
+  // The row's conflict action finishes the update (#1395).
+  const finish = updates.getByRole('button', { name: 'Finish update', exact: true })
+  await expect(finish).toBeEnabled()
 
-  const resolveButton = blocked.getByRole('button', { name: 'Resolve in chat' })
-  await expect(resolveButton).toBeFocused()
-  await page.keyboard.press('Shift+Tab')
-  await expect(blocked.getByRole('button', { name: 'Not now' })).toBeFocused()
-  await page.keyboard.press('Tab')
-  await expect(resolveButton).toBeFocused()
-
-  await resolveButton.click()
+  await finish.click()
   const cancelledPicker = await stageUpdateAgent(page, state)
-  await cancelledPicker.getByRole('button', { name: 'Close', exact: true }).click()
+  await cancelledPicker.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(cancelledPicker).toHaveCount(0)
   expect(state.agentRequests).toEqual([])
-  await resolveButton.click()
+  await expect(finish).toBeEnabled()
+  await finish.click()
   await confirmUpdateAgent(page, state)
-  await expect(blocked.getByRole('button', { name: 'Opening…' })).toBeDisabled()
-  // The review is a local, non-modal dialog (#1279): it does not trap Tab, and
-  // its Escape handler only answers events from inside it. Put focus on the
-  // dialog itself (every control is disabled) so Escape reaches that handler
-  // and the pending resolve is what keeps it open.
-  await blocked.focus()
-  await expect(blocked).toBeFocused()
-  await page.keyboard.press('Escape')
-  await expect(blocked).toBeVisible()
+  // While the resolver chat is being opened, the row cannot ask for another.
+  await expect(updates.getByRole('button', { name: 'Updating…', exact: true })).toBeDisabled()
+  await expect(finish).toHaveCount(0)
 
   resolver.resolve()
-  const error = blocked.locator('.urm__error')
-  await expect(error.getByRole('alert')).toContainText(
-    'The recorded conflict is no longer resolvable.',
-  )
-  await expect(blocked.getByRole('alert')).toHaveCount(1)
+  const failure = updates.getByRole('alert').filter({ hasText: 'The recorded conflict is no longer resolvable.' })
+  await expect(failure).toBeVisible()
+  await expect(failure).toHaveCount(1)
+  await expect(blocked).toBeVisible()
+  await expect(finish).toBeEnabled()
   expect(state.agentRequests).toEqual([{ path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } }])
-  await expect(blocked.getByRole('button', { name: 'Resolve in chat' })).toBeEnabled()
-
-  await page.locator('.urm__overlay').click({ position: { x: 2, y: 2 } })
-  await expect(blocked).toHaveCount(0)
-  // After the dialog, the Settings conflict action finishes the update (#1395).
-  await expect(page.locator('.platform-updates')
-    .getByRole('button', { name: 'Finish update', exact: true })).toBeFocused()
+  expect(state.unexpectedMutations).toEqual([])
 })
 
 test('a predicted overlap goes straight to an agent without applying', async ({ page }) => {
@@ -561,7 +598,7 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   expect(state.unexpectedMutations).toEqual([])
 })
 
-for (const dismiss of ['Close', 'Escape']) test(`cancelling the agent picker with ${dismiss} does not park a plan or open a chat`, async ({ page }) => {
+for (const dismiss of ['Cancel', 'Escape']) test(`cancelling the agent picker with ${dismiss} does not park a plan or open a chat`, async ({ page }) => {
   const state = { current: 'available', preview: { ...preview, conflict_paths: ['frontend/src/example.js'] } }
   await mockPlatform(page, state)
   await openSettings(page)
@@ -570,15 +607,17 @@ for (const dismiss of ['Close', 'Escape']) test(`cancelling the agent picker wit
   await review.getByRole('button', { name: 'Fix with an agent' }).click()
   const picker = await stageUpdateAgent(page, state)
   if (dismiss === 'Escape') await page.keyboard.press('Escape')
-  else await picker.getByRole('button', { name: 'Close', exact: true }).click()
+  else await picker.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(picker).toHaveCount(0)
   await expect(review.getByRole('button', { name: 'Fix with an agent' })).toBeEnabled()
   expect(state.agentRequests).toEqual([])
   expect(state.unexpectedMutations).toEqual([])
   // Reopening recovers the saved agent, not the cancelled draft.
   await review.getByRole('button', { name: 'Fix with an agent' }).click()
-  await expect(picker.getByRole('button', { name: 'Change update agent' })).toContainText('Saved update model')
-  await picker.getByRole('button', { name: 'Close', exact: true }).click()
+  const { saved, chosen } = agentRows(picker)
+  await expect(saved).toHaveAttribute('aria-pressed', 'true')
+  await expect(chosen).toHaveAttribute('aria-pressed', 'false')
+  await picker.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(picker).toHaveCount(0)
   expect(state.agentRequests).toEqual([])
 })
@@ -638,7 +677,7 @@ test('an update waiting for its resolver can be cancelled from Settings', async 
   expect(state.unexpectedMutations).toEqual([])
 })
 
-test('a rolled-back apply stays open with an explicit repair action', async ({ page }) => {
+test('a rolled-back apply leaves the Updates row with a repair action and its reported reason', async ({ page }) => {
   const state = { current: 'available' }
   await mockPlatform(page, state)
   await page.route('**/api/platform/apply', route => {
@@ -653,6 +692,7 @@ test('a rolled-back apply stays open with an explicit repair action', async ({ p
         merge_commit: null,
         conflict_paths: [],
         chat_id: null,
+        error: 'Checks failed on the merged version.',
       }),
     })
   })
@@ -660,14 +700,21 @@ test('a rolled-back apply stays open with an explicit repair action', async ({ p
   const review = await openUpdateReview(page)
   await review.getByRole('button', { name: 'Apply update' }).click()
 
-  const result = page.getByRole('dialog', { name: 'Update rolled back' })
-  await expect(result).toBeVisible()
-  await expect(result.getByText('Your earlier source was restored.')).toBeVisible()
-  await expect(result.getByRole('button', { name: 'Fix with an agent' })).toBeFocused()
-  await result.getByRole('button', { name: 'Not now' }).click()
-  await expect(result).toHaveCount(0)
-  await expect(page.getByText('Update needs repair', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeFocused()
+  await expect(review).toHaveCount(0)
+  const updates = updatesRow(page)
+  const repair = updates.getByText('Update needs repair', { exact: true })
+  await expect(repair).toBeVisible()
+  await expect(repair).toBeFocused()
+  await expect(updates.getByText('The update needs attention before you try again.')).toBeVisible()
+  await expect(updates.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeEnabled()
+  // A rolled-back update is repaired, not blindly offered again.
+  await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
+  // What the attempt reported stays readable behind the plain reason.
+  const reason = updates.getByText('Checks failed on the merged version.', { exact: true })
+  await expect(reason).toBeHidden()
+  await updates.getByText('Failure details', { exact: true }).click()
+  await expect(reason).toBeVisible()
+  expect(state.unexpectedMutations).toEqual([])
 })
 
 test('a clean apply remains truthful when every follow-up status read fails', async ({ page }) => {
@@ -693,10 +740,15 @@ test('a clean apply remains truthful when every follow-up status read fails', as
   await review.getByRole('button', { name: 'Apply update' }).click()
 
   await expect(review).toHaveCount(0)
-  await expect(
-    page.locator('.platform-updates').getByText('Ready to restart', { exact: true }),
-  ).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  // The accepted result itself is the evidence: unreadable status afterwards
+  // neither hides the restart step nor reverts to the update just applied.
+  const updates = updatesRow(page)
+  const ready = updates.getByText('Ready to restart', { exact: true })
+  await expect(ready).toBeVisible()
+  await expect(ready).toBeFocused()
+  await expect(updates.getByRole('button', { name: 'Restart to finish' })).toBeEnabled()
+  await expect(updates.getByText('Update status unavailable', { exact: true })).toHaveCount(0)
+  await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
 })
 
 test('a conflict result closes to truthful repair state when status reads fail', async ({ page }) => {
@@ -721,14 +773,16 @@ test('a conflict result closes to truthful repair state when status reads fail',
   const review = await openUpdateReview(page)
   await review.getByRole('button', { name: 'Apply update' }).click()
 
-  const result = page.getByRole('dialog', { name: 'Update not applied' })
-  await expect(result).toBeVisible()
-  await result.getByRole('button', { name: 'Not now' }).click()
-  await expect(result).toHaveCount(0)
-  await expect(page.getByText('Update blocked', { exact: true })).toBeVisible()
-  // After the dialog, the Settings conflict action finishes the update (#1395).
-  await expect(page.locator('.platform-updates')
-    .getByRole('button', { name: 'Finish update', exact: true })).toBeFocused()
+  await expect(review).toHaveCount(0)
+  const updates = updatesRow(page)
+  const blocked = updates.getByText('Update blocked', { exact: true })
+  await expect(blocked).toBeVisible()
+  await expect(blocked).toBeFocused()
+  await expect(updates.getByText('Update status unavailable', { exact: true })).toHaveCount(0)
+  // The row's conflict action finishes the update (#1395).
+  await expect(updates.getByRole('button', { name: 'Finish update', exact: true })).toBeEnabled()
+  await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
+  expect(state.unexpectedMutations).toEqual([])
 })
 
 test('a rollback result keeps an explicit repair action when status reads fail', async ({ page }) => {
@@ -753,13 +807,16 @@ test('a rollback result keeps an explicit repair action when status reads fail',
   const review = await openUpdateReview(page)
   await review.getByRole('button', { name: 'Apply update' }).click()
 
-  const result = page.getByRole('dialog', { name: 'Update rolled back' })
-  await expect(result).toBeVisible()
-  await expect(result.getByRole('button', { name: 'Fix with an agent' })).toBeFocused()
-  await result.getByRole('button', { name: 'Not now' }).click()
-  await expect(result).toHaveCount(0)
-  await expect(page.getByText('Update needs repair', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeFocused()
+  await expect(review).toHaveCount(0)
+  const updates = updatesRow(page)
+  const repair = updates.getByText('Update needs repair', { exact: true })
+  await expect(repair).toBeVisible()
+  await expect(repair).toBeFocused()
+  await expect(updates.getByText('Update status unavailable', { exact: true })).toHaveCount(0)
+  await expect(updates.getByText('The update needs attention before you try again.')).toBeVisible()
+  await expect(updates.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeEnabled()
+  await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
+  expect(state.unexpectedMutations).toEqual([])
 })
 
 for (const [label, body] of [
@@ -767,7 +824,7 @@ for (const [label, body] of [
   ['missing state', '{}'],
   ['unknown state', JSON.stringify({ state: 'future_state' })],
 ]) {
-  test(`${label} successful apply results fail open and route to repair`, async ({ page }) => {
+  test(`${label} successful apply results route the Updates row to repair`, async ({ page }) => {
     const state = { current: 'available' }
     await mockPlatform(page, state)
     await page.route('**/api/platform/apply', route => route.fulfill({
@@ -778,55 +835,22 @@ for (const [label, body] of [
 
     const review = await openUpdateReview(page)
     await review.getByRole('button', { name: 'Apply update' }).click()
-    await expect(review).toBeVisible()
-    await expect(review.getByRole('heading', { name: 'This update needs help' })).toBeVisible()
-    await expect(review.getByRole('button', { name: 'Fix with an agent' })).toBeFocused()
-    const failure = review.locator('.urm__error details')
-    await expect(failure).not.toHaveAttribute('open', '')
-    await failure.getByText('Failure details', { exact: true }).click()
-    await expect(failure).toContainText('The update returned an unexpected result.')
-    await expect(review.getByRole('button', { name: 'Apply update' })).toHaveCount(0)
+    await expect(review).toHaveCount(0)
+    const updates = updatesRow(page)
+    await expect(updates.getByText('The update needs attention before you try again.')).toBeVisible()
+    await expect(updates.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeEnabled()
+    // Focus stays in the row that now owns the outcome.
+    await expect(updates.locator(':focus')).toHaveCount(1)
+    // An outcome nobody confirmed offers neither a restart nor a second Apply.
+    await expect(updates.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
+    await expect(updates.getByRole('button', { name: 'Review update', exact: true })).toHaveCount(0)
+    const failure = updates.getByText('The update returned an unexpected result. Check its status before trying again.', { exact: true })
+    await expect(failure).toBeHidden()
+    await updates.getByText('Failure details', { exact: true }).click()
+    await expect(failure).toBeVisible()
+    expect(state.unexpectedMutations).toEqual([])
   })
 }
-
-test('Escape and dismissal stay gated while Apply is pending', async ({ page }) => {
-  const state = { current: 'available' }
-  await mockPlatform(page, state)
-  const apply = deferred()
-  await page.route('**/api/platform/apply', async route => {
-    await apply.promise
-    state.current = 'restart_needed'
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        state: 'restart_needed',
-        needs_restart: true,
-        upstream_commit: preview.target_sha,
-        merge_commit: '3333333333333333333333333333333333333333',
-        conflict_paths: [],
-        chat_id: null,
-      }),
-    })
-  })
-
-  const dialog = await openUpdateReview(page)
-  await dialog.getByRole('button', { name: 'Apply update' }).click()
-  await expect(dialog.getByRole('button', { name: 'Updating…' })).toBeDisabled()
-  // The progress notice follows the phase the apply reports, so it may already
-  // have moved past 'Preparing the update…' by the time it is read.
-  await expect(dialog.locator('.urm__notice[role="status"]')).toHaveText(
-    /Preparing the update…|Getting the reviewed version…|Combining the update with your local changes…|Checking the update…|Getting everything ready…|Finishing the update…/,
-  )
-  await expect(dialog.getByRole('button', { name: 'Not now' })).toBeDisabled()
-  await expect(dialog.getByRole('button', { name: 'Close' })).toBeDisabled()
-
-  await page.keyboard.press('Escape')
-  await expect(dialog).toBeVisible()
-
-  apply.resolve()
-  await expect(dialog).toHaveCount(0)
-})
 
 const imageActivation = {
   level: 'image_rebuild', required_actions: ['image_rebuild'], deployment: 'self_hosted',
@@ -882,7 +906,8 @@ test('finish submits the exact reviewed installed plan', async ({ page }) => {
   const dialog = page.getByRole('dialog', { name: 'Finish update' })
   await dialog.getByRole('button', { name: 'Update now', exact: true }).click()
   await expect(dialog).toHaveCount(0)
-  expect(submitted).toEqual({ plan_id: installed.plan_id, current_sha: installed.current_sha,
+  // The dialog closes first; the plan is sent after a health check.
+  await expect.poll(() => submitted).toEqual({ plan_id: installed.plan_id, current_sha: installed.current_sha,
     target_sha: installed.target_sha, image_digest: installed.image_digest })
   expect(state.unexpectedMutations).toEqual([])
 })

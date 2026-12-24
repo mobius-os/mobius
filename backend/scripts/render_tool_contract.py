@@ -41,6 +41,8 @@ def render_contract() -> dict:
       role: list(platform_tools.expected_control_tool_names(**flags))
       for role, flags in ROLES.items()
     },
+    # A role's own view of a tool it is offered under the same name.
+    "role_tools": tool_contract.ROLE_DEFINITIONS,
     "retired": tool_contract.RETIRED_TOOLS,
   }
 

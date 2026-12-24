@@ -12,6 +12,7 @@ from __future__ import annotations
 from app.chat_writer import create_chat
 
 import asyncio
+import dataclasses
 import json
 import os
 import pathlib
@@ -287,8 +288,11 @@ async def test_claude_collects_fast_generated_file_at_turn_end(monkeypatch, tmp_
 
 @pytest.mark.asyncio
 async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
-  monkeypatch,
+  monkeypatch, tmp_path,
 ):
+  project_skill = tmp_path / ".claude" / "skills" / "house-style"
+  project_skill.mkdir(parents=True)
+  (project_skill / "SKILL.md").write_text("---\nname: house-style\n---\n", encoding="utf-8")
   observed = {}
   from contextlib import contextmanager
   original_config_handle = connector_core.claude_mcp_config_handle
@@ -306,7 +310,9 @@ async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
       super().__init__(options)
       assert options.strict_mcp_config is True
       assert options.setting_sources == ["user", "project"]
-      assert options.skills == "all"
+      # Only what the owner's folders carry: naming one hides bundled skills.
+      assert options.skills == ["house-style"]
+      assert "Skill" in options.tools
       observed["path"] = str(options.mcp_servers)
       assert observed["path"].startswith(f"/proc/{os.getpid()}/fd/")
       assert "private-key" not in observed["path"]
@@ -340,7 +346,7 @@ async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
   })
 
   result = await _run_turn(
-    "claude-mcp-config", connector_plan=plan, skills_enabled=True,
+    "claude-mcp-config", connector_plan=plan, skills_enabled=True, cwd=str(tmp_path),
   )
 
   assert "private-key" in observed["config"]
@@ -487,6 +493,269 @@ async def test_native_steers_are_fifo_and_never_interrupt():
     assert client.interrupts == 0
   finally:
     registry.unregister("claude-steer", handle.kind)
+
+
+
+def _stream(kind, **fields):
+  return StreamEvent(uuid="u", session_id="sess-1", event={"type": kind, **fields})
+
+
+def _person(text):
+  return text, [{"role": "user", "content": text, "cid": text}]
+
+
+def _draft(name, tool_id="tu-1"):
+  return _stream("content_block_start", index=1, content_block={
+    "type": "tool_use", "id": tool_id, "name": name, "input": {},
+  })
+
+
+def _tool_call(name="Bash", tool_id="tu-1"):
+  return AssistantMessage(
+    content=[ToolUseBlock(id=tool_id, name=name, input={})], model="claude",
+  )
+
+
+def _tool_done(tool_id="tu-1"):
+  return UserMessage(content=[ToolResultBlock(tool_use_id=tool_id, content="ok")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seen, priority", [
+  # Waiting for the model, thinking, or writing: nothing runs, so cut.
+  ([], "now"),
+  ([_stream("message_start")], "now"),
+  ([_stream("message_start"), _draft("Bash")], "now"),
+  ([_stream("message_start"), _draft("Write")], "now"),
+  # An earlier call in the same response has finished.
+  ([_stream("message_start"), _tool_call(), _tool_done(), _draft("Bash", "tu-2")], "now"),
+  # The response is whole and its tool runs: read right after it, uncut.
+  ([_stream("message_start"), _tool_call(), _stream("message_stop")], "next"),
+  # A tool runs while the response is still being written, or an app tool's
+  # call has begun (the CLI cancels those mid-run): hold.
+  ([_stream("message_start"), _tool_call(), _draft("Bash", "tu-2")], None),
+  ([_stream("message_start"), _draft("mcp__mobius_control__spawn_agent")], None),
+])
+async def test_person_steer_cuts_writing_but_never_a_running_tool(seen, priority):
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-priority")
+  handle.mark_ready()
+  for message in seen:
+    handle.observe(message)
+  assert await handle.steer(*_person("use blue"))
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == (
+    [priority] if priority else []
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then, priority", [
+  (_tool_done(), "now"), (_stream("message_stop"), "next"),
+])
+async def test_held_person_steer_goes_in_once_no_tool_can_be_cut(then, priority):
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-held")
+  handle.mark_ready()
+  for message in (_stream("message_start"), _tool_call(), _draft("Bash", "tu-2")):
+    handle.observe(message)
+  assert await handle.steer(*_person("one"))
+  assert await handle.steer(*_person("two"))
+  assert _native_inputs(client) == []
+  handle.observe(then)
+  handle.observe(_stream("ping"))
+  await _flush_native(handle)
+  inputs = _native_inputs(client)
+  assert [item["priority"] for item in inputs] == [priority, priority]
+  assert [item["message"]["content"][-3:] for item in inputs] == ["one", "two"]
+
+
+@pytest.mark.asyncio
+async def test_person_steer_waits_out_a_context_compaction():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-compaction")
+  handle.mark_ready()
+  handle.progress.compaction_started()
+  assert await handle.steer(*_person("use blue"))
+  assert _native_inputs(client) == []
+  handle.observe(SystemMessage(subtype="compact_boundary", data={}))
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == ["now"]
+
+
+@pytest.mark.asyncio
+async def test_agent_originated_steer_never_cuts_the_response():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-peer")
+  handle.mark_ready()
+  handle.observe(_stream("message_start"))
+  assert await handle.steer("helper done", [{"role": "user", "hidden": True, "cid": "h1"}])
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_held_person_steer_is_rejected_when_the_turn_stops():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-held-stop")
+  handle.mark_ready()
+  handle.observe(_tool_call())
+  handle.observe(_stream("message_start"))
+  assert await handle.steer(*_person("late"))
+  handle.close_admission()
+  handle.observe(_tool_done())
+  await _flush_native(handle)
+  assert _native_inputs(client) == []
+
+
+@pytest.mark.asyncio
+async def test_started_app_tool_holds_a_person_steer_even_when_the_stream_is_read_late():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-late-read")
+  handle.mark_ready()
+  assert await handle.admit_app_tool("tu-1") is True
+  assert await handle.steer(*_person("use blue"))
+  # Buffered from before the tool started: none of it proves the tool is done.
+  for message in (_stream("message_start"), _tool_call("mcp__x__y")):
+    handle.observe(message)
+  await _flush_native(handle)
+  assert _native_inputs(client) == []
+  handle.observe(_tool_done())
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == ["now"]
+
+
+@pytest.mark.asyncio
+async def test_app_tool_does_not_start_while_a_person_steer_is_on_its_way(monkeypatch):
+  monkeypatch.setattr(claude_sdk_runner, "_STEER_BEFORE_TOOL_SECONDS", 0.05)
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-before-tool")
+  handle.mark_ready()
+  assert await handle.steer(*_person("use blue"))
+  await _flush_native(handle)
+  assert await handle.admit_app_tool("tu-1") is False
+  # Once Claude has read the message, its next app tool starts normally.
+  monkeypatch.setattr(claude_sdk_runner, "_STEER_BEFORE_TOOL_SECONDS", 5)
+  waiting = asyncio.create_task(handle.admit_app_tool("tu-2"))
+  await asyncio.sleep(0)
+  assert not waiting.done()
+  next(iter(handle._steers.values())).settled.set()
+  assert await waiting is True
+
+
+@pytest.mark.asyncio
+async def test_person_steer_is_held_again_when_a_tool_starts_before_it_is_written():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-recheck")
+  handle.mark_ready()
+  handle.observe(_stream("message_start"))
+  async with handle._send_lock:
+    assert await handle.steer(*_person("use blue"))
+    await asyncio.sleep(0)
+    assert await handle.admit_app_tool("tu-1") is True
+  await _flush_native(handle)
+  assert _native_inputs(client) == []
+
+
+@pytest.mark.asyncio
+async def test_unread_or_lost_app_tool_never_strands_a_held_person_steer():
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-lost-tool")
+  handle.mark_ready()
+  assert await handle.admit_app_tool("tu-1") is True
+  assert await handle.steer(*_person("use blue"))
+  handle.observe(_success_result())
+  await _flush_native(handle)
+  assert [item["priority"] for item in _native_inputs(client)] == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_stop_before_a_cutting_steer_is_read_leaves_the_turn_interrupted(monkeypatch):
+  class _Client(_NativeClient):
+    async def receive_response(self):
+      yield _stream("message_start")
+      assert await steer_into_active_turn("cut-stop-chat", *_person("use blue"))
+      await _wait_native(self)
+      registry.bump_generation("cut-stop-chat")
+      yield _aborted_result()
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn("cut-stop-chat")
+  assert result["error"] is None
+  assert result["terminal_status"] == "interrupted"
+
+
+def _aborted_result(**fields):
+  return dataclasses.replace(
+    _success_result(), subtype="error_during_execution", is_error=True,
+    stop_reason=None, terminal_reason="aborted_streaming", **fields,
+  )
+
+
+@pytest.mark.asyncio
+async def test_response_cut_by_a_person_steer_is_not_a_failure_and_keeps_its_usage(monkeypatch):
+  class _Client(_NativeClient):
+    responses = 0
+    async def receive_response(self):
+      self.responses += 1
+      if self.responses == 1:
+        yield _stream("message_start")
+        assert await steer_into_active_turn("cut-chat", *_person("use blue"))
+        await _wait_native(self)
+        yield _aborted_result(usage={"input_tokens": 5, "output_tokens": 7})
+      else:
+        yield UserMessage(content="use blue", uuid=_native_inputs(self)[0]["uuid"])
+        yield dataclasses.replace(
+          _success_result(), usage={"input_tokens": 1, "output_tokens": 2},
+        )
+  cuts = []
+  async def commit(chat_id, rows, cids, **_kwargs):
+    cuts.append([row["cid"] for row in rows])
+  monkeypatch.setattr("app.chat_event_sink.commit_steer_cut", commit)
+  clients = _install_fake_client(monkeypatch, _Client)
+  bus = _ChatBus()
+  result = await asyncio.wait_for(_run_turn("cut-chat", bc=bus), timeout=5)
+  assert result["error"] is None
+  assert result.get("terminal_status") != "interrupted"
+  assert cuts == [["use blue"]]
+  assert result["usage"]["input_tokens"] == 6
+  assert result["usage_metrics"]["output_tokens"] == 9
+  assert clients[0].interrupts == 0
+  assert not [event for event in bus.events if event["type"] == "error"]
+
+
+@pytest.mark.asyncio
+async def test_messages_sent_together_stay_one_cut_when_the_first_ends_the_phase(monkeypatch):
+  cuts = []
+  async def commit(chat_id, rows, cids, **_kwargs):
+    cuts.append([row["cid"] for row in rows])
+  monkeypatch.setattr("app.chat_event_sink.commit_steer_cut", commit)
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id="steer-group")
+  handle.mark_ready()
+  handle.observe(_stream("message_start"))
+  assert await handle.steer(*_person("one"))
+  assert await handle.steer(*_person("two"))
+  await _flush_native(handle)
+  first, second = [item["uuid"] for item in _native_inputs(client)]
+  for message in (
+    _aborted_result(),
+    UserMessage(content="one", uuid=first),
+    SystemMessage(subtype="init", data={}),
+    _aborted_result(),
+  ):
+    await handle.consume_steer(message, None)
+  assert cuts == []
+  await handle.consume_steer(UserMessage(content="one\ntwo", uuid=second), None)
+  assert cuts == [["one", "two"]]
+
+
+@pytest.mark.asyncio
+async def test_aborted_response_without_a_person_steer_stays_a_failure(monkeypatch):
+  class _Client(_NativeClient):
+    async def receive_response(self):
+      yield _aborted_result()
+  _install_fake_client(monkeypatch, _Client)
+  assert (await _run_turn("abort-chat"))["error"] == "Execution interrupted."
 
 
 
@@ -726,7 +995,7 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
 
   client = clients[0]
   assert decisions == [
-    {"continue_": False, "stopReason": "Recorded question or key card ends the turn."},
+    {"continue_": False, "stopReason": "Recorded question or saved card ends the turn."},
   ]
   # Generation is cut at its source, so nothing is interrupted; the original
   # prompt is the ONLY query — the card end never requeries.
@@ -747,11 +1016,15 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["mcp__mobius_control__request_key", "Bash"])
-async def test_a_saved_key_card_ends_the_turn_at_its_receipt(monkeypatch, tool_name):
-  """The key vault's card is the one owner card saved mid-turn; its receipt
-  (from the tool or its command-line fallback) ends the turn like a helper's
-  recorded question."""
+@pytest.mark.parametrize("tool_name", [
+  "mcp__mobius_control__request_key",
+  "mcp__mobius_control__request_deletion_confirmation",
+  "Bash",
+])
+async def test_a_saved_owner_card_ends_the_turn_at_its_receipt(monkeypatch, tool_name):
+  """The key vault's card and the shared-project removal card are saved
+  mid-turn; the receipt (from the tool or its command-line fallback) ends the
+  turn like a helper's recorded question."""
   decisions: list[dict] = []
   response = json.dumps(_KEY_CARD_RECEIPT)
 
@@ -772,7 +1045,7 @@ async def test_a_saved_key_card_ends_the_turn_at_its_receipt(monkeypatch, tool_n
   result = await _run_turn("key-card-chat", bc=bus, prompt="fetch the forecast")
 
   assert decisions == [
-    {"continue_": False, "stopReason": "Recorded question or key card ends the turn."},
+    {"continue_": False, "stopReason": "Recorded question or saved card ends the turn."},
   ]
   assert result["terminal_status"] == "completed"
 
@@ -2191,6 +2464,78 @@ async def test_claude_cost_reports_the_session_it_restored(
   assert result["session_start"] == start
 
 
+def _cli_cache_blocks(prompt: str) -> list[str]:
+  """Split a system prompt the way Claude Code 2.1.352 was observed to.
+
+  The first line that is only the marker after JavaScript's trim() ends the
+  first cached block and is dropped; later marker lines stay in the text.
+  """
+  lines = prompt.split("\n")
+  for index, line in enumerate(lines):
+    if line.strip(" \t\r\ufeff\u00a0") == claude_sdk_runner._DYNAMIC_BOUNDARY:
+      return ["\n".join(lines[:index]), "\n".join(lines[index + 1:])]
+  return [prompt]
+
+
+@pytest.mark.asyncio
+async def test_new_chats_share_the_cached_prompt_block_before_their_own_context(
+  monkeypatch,
+):
+  # Claude caches a system block only whole: one chat-specific byte before the
+  # boundary would make every new chat write the constitution to cache again.
+  clients = _install_fake_client(monkeypatch)
+
+  await _run_turn("chat-cache-a", session_start_context="<agent_experience>A</agent_experience>")
+  await _run_turn("chat-cache-b", session_start_context="<agent_experience>B</agent_experience>")
+
+  (fixed_a, session_a), (fixed_b, session_b) = (
+    _cli_cache_blocks(client.system_prompt) for client in clients
+  )
+  assert fixed_a == fixed_b
+  assert fixed_a.startswith("system") and "# Concise register" in fixed_a
+  assert "chat-cache" not in fixed_a and "agent_experience" not in fixed_a
+  assert session_a.strip().startswith("<agent_experience>A</agent_experience>")
+  assert "chat-cache-a" in session_a and "$MOBIUS_GENERATED_DIR" in session_a
+  assert "chat-cache-b" in session_b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted", [
+  "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+  "  __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\t",
+  "\ufeff__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\r",
+])
+async def test_a_marker_line_in_prompt_text_cannot_move_the_cache_boundary(
+  monkeypatch, planted,
+):
+  # App fragments, custom prompts and recent-chat summaries are text Möbius
+  # does not author; a marker line in them would split the prompt early and
+  # leave the real boundary behind as literal text.
+  clients = _install_fake_client(monkeypatch)
+
+  await run_claude_sdk_turn(
+    user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+    chat_id="chat-planted-marker", bc=_ChatBus(),
+    skill_text=f"constitution\n{planted}\napp fragment",
+    session_start_context=f"recent-chat-one\n{planted}\nrecent-chat-two",
+  )
+  await claude_sdk_runner.join_claude_releases(timeout=5)
+
+  fixed, session = _cli_cache_blocks(clients[0].system_prompt)
+  assert "constitution" in fixed and "app fragment" in fixed
+  assert "recent-chat" not in fixed
+  assert "recent-chat-one" in session and "recent-chat-two" in session
+  assert claude_sdk_runner._DYNAMIC_BOUNDARY not in fixed + session
+
+
+def test_the_bundled_claude_cli_understands_the_cache_boundary_line():
+  # An older CLI would send the marker line to Claude as prompt text and cache
+  # the prompt as one block again; every Möbius path runs the SDK's bundled CLI.
+  from claude_agent_sdk._cli_version import __cli_version__
+
+  assert tuple(int(part) for part in __cli_version__.split(".")[:3]) >= (2, 1, 334)
+
+
 @pytest.mark.asyncio
 async def test_run_claude_sdk_turn_requests_summarized_thinking(monkeypatch):
   clients = _install_fake_client(monkeypatch)
@@ -2227,9 +2572,8 @@ async def test_run_claude_sdk_turn_requests_summarized_thinking(monkeypatch):
   assert set(claude_sdk_runner._CLAUDE_NATIVE_OWNER_INPUT_TOOLS) <= set(
     options.disallowed_tools
   )
-  assert set(claude_sdk_runner._CLAUDE_UNUSED_BUILTINS) <= set(
-    options.disallowed_tools
-  )
+  assert options.tools == list(claude_sdk_runner.CLAUDE_BUILTIN_TOOLS)
+  assert options.skills is None
   assert options.thinking == {
     "type": "adaptive",
     "display": "summarized",
@@ -3681,6 +4025,72 @@ async def test_native_receipt_requires_matching_root_uuid_and_commits_once(monke
   assert handle._steers == {}
 
 
+async def _replayed_steers(monkeypatch, chat_id, rows):
+  """A handle with one admitted steer per row, its replays, and seen cuts."""
+  from app import chat_event_sink
+  cuts = []
+  async def commit(_chat, cut_rows, cids, sink):
+    cuts.append(([row["cid"] for row in cut_rows], cids))
+  monkeypatch.setattr(chat_event_sink, "commit_steer_cut", commit)
+  client = _NativeClient(None)
+  handle = ActiveClaudeClient(client, chat_id=chat_id)
+  handle.mark_ready()
+  for row in rows:
+    assert await handle.steer(row["content"], [row], [row["cid"]])
+  await _flush_native(handle)
+  replays = [
+    UserMessage(content=native["message"]["content"], uuid=native["uuid"])
+    for native in _native_inputs(client)
+  ]
+  return handle, replays, cuts
+
+
+@pytest.mark.asyncio
+async def test_inputs_replayed_together_commit_as_one_cut(monkeypatch):
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "one-cut", rows)
+  await handle.consume_steer(replays[0], object())
+  assert cuts == []
+  await handle.consume_steer(replays[1], object())
+  assert cuts == [(["a", "b"], ["a", "b"])]
+  assert await handle.settle_response() is False
+
+
+@pytest.mark.asyncio
+async def test_input_still_queued_does_not_hold_a_replayed_one(monkeypatch):
+  """The next root frame ends the group before its content is dispatched."""
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "two-cuts", rows)
+  await handle.consume_steer(replays[0], object())
+  await handle.consume_steer(_assistant_text("Answering a"), object())
+  assert cuts == [(["a"], ["a"])]
+  await handle.consume_steer(replays[1], object())
+  assert cuts == [(["a"], ["a"]), (["b"], ["b"])]
+
+
+@pytest.mark.asyncio
+async def test_stop_rejects_a_held_replay(monkeypatch):
+  rows = [{"role": "user", "cid": cid, "content": cid} for cid in ("a", "b")]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "held-stop", rows)
+  await handle.consume_steer(replays[0], object())
+  registry.bump_generation("held-stop")
+  await handle.consume_steer(_success_result(), object())
+  assert cuts == []
+  assert [a.user_msgs[0]["cid"] for a in handle._steers.values()] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_guest_and_owner_inputs_replayed_together_stay_apart(monkeypatch):
+  rows = [
+    {"role": "user", "cid": "a", "content": "a"},
+    {"role": "user", "cid": "g", "content": "g", "_browser_grant_id": "guest"},
+  ]
+  handle, replays, cuts = await _replayed_steers(monkeypatch, "guest-cut", rows)
+  for replay in replays:
+    await handle.consume_steer(replay, object())
+  assert cuts == [(["a"], ["a"]), (["g"], ["g"])]
+
+
 @pytest.mark.asyncio
 async def test_native_dedup_by_cid_not_text():
   client = _NativeClient(None)
@@ -3692,7 +4102,7 @@ async def test_native_dedup_by_cid_not_text():
   assert await handle.steer("same", [{**row, "cid": "two"}], ["two"])
   await _flush_native(handle)
   assert len(_native_inputs(client)) == 2
-  assert [x["priority"] for x in _native_inputs(client)] == ["next", "next"]
+  assert [x["priority"] for x in _native_inputs(client)] == ["now", "now"]
 
 
 @pytest.mark.asyncio
@@ -4173,7 +4583,7 @@ async def test_owner_input_open_requests_leave_unshown_content_for_stop(monkeypa
 
   class _Client(_FakeClient):
     async def receive_response(self):
-      (pre_card,) = self.options.hooks["PreToolUse"]
+      pre_card = self.options.hooks["PreToolUse"][0]
       assert "mcp__mobius_control__owner_input" not in pre_card.matcher.split("|")
       decisions.append(await _fire_stop_hook(self.options))
       yield _success_result()
@@ -4189,14 +4599,18 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
   clients = _install_fake_client(monkeypatch)
   await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
 
-  (matcher,) = clients[0].options.hooks["PreToolUse"]
-  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_key_request_hook"]
+  matcher, app_tools = clients[0].options.hooks["PreToolUse"]
+  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_card_hook"]
   # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
-  # exact tool names, so no other tool call pays a hook round trip
+  # exact tool names, so no other tool call pays this check's round trip
   # (proved against the bundled CLI in test_claude_subagent_hook_stop_e2e).
+  # App tools pay one small one, so a message can never cut them mid-call.
+  assert app_tools.matcher == "^mcp__.+$"
+  assert [hook.__name__ for hook in app_tools.hooks] == ["message_before_app_tool_hook"]
   assert re.fullmatch(r"[a-zA-Z0-9_|]+", matcher.matcher)
   assert set(matcher.matcher.split("|")) == {
     "mcp__mobius_control__request_key",
+    "mcp__mobius_control__request_deletion_confirmation",
   }
 
 
@@ -4291,6 +4705,76 @@ async def test_a_held_key_request_answered_at_once_leaves_the_end_of_turn_check_
       await _key_request_returns(self.options, {
         "state": "answered_without_card", "answer": "granted",
       })
+      bus.assistant_blocks.append({"type": "text", "content": "Here is the before and after."})
+      decisions.append(await _fire_stop_hook(
+        self.options, last_assistant_message="Here is the before and after.",
+      ))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert decisions[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
+  assert decisions[1] == {"continue_": True}
+  assert decisions[2]["decision"] == "block"
+  assert "before-after.png" in decisions[2]["reason"]
+
+
+_REMOVAL_TOOL = "mcp__mobius_control__request_deletion_confirmation"
+
+
+@pytest.mark.asyncio
+async def test_a_removal_card_is_held_until_the_reply_says_what_its_reasoning_drafted(monkeypatch):
+  # Saving the removal card ends the turn and the card carries no message, so
+  # the end-of-turn rules run before it: a closing answer left in thinking is
+  # pointed out, and the card goes through once the reply says it.
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _closing_draft_in_thinking()
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
+      bus.assistant_blocks.append({"type": "text", "content": _DRAFT})
+      decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn("answer-check-removal-card-chat", bc=bus)
+  output = decisions[0]["hookSpecificOutput"]
+  assert output["permissionDecision"] == "deny"
+  reason = output["permissionDecisionReason"]
+  assert reason.startswith("Möbius check before your removal card is saved. The card was NOT saved.")
+  assert "visible reply may not yet answer" in reason
+  assert "call request_deletion_confirmation again" in reason
+  assert decisions[1] == {"continue_": True}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_removal_card_leaves_the_end_of_turn_check_its_image(monkeypatch):
+  # Held for an unshown image, the removal card is asked again unchanged and
+  # refused (nothing waits for the owner's OK), so the turn goes on. The hold
+  # must not count as having reviewed that image. The CLI reports the refusal
+  # (an MCP error result) only through PostToolUseFailure, as the bundled-CLI
+  # probe in test_claude_subagent_hook_stop_e2e shows.
+  chat_id = "answer-check-removal-refused-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _viewed_before_after(chat_id)
+  refusal = {
+    "hook_event_name": "PostToolUseFailure", "tool_name": _REMOVAL_TOOL, "tool_input": {},
+    "error": "No removals are waiting for the owner's OK.", "tool_use_id": "toolu_r",
+  }
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
+      decisions.append(await _fire_pre_card_hook(self.options, tool_name=_REMOVAL_TOOL, tool_input={}))
+      (failure,) = self.options.hooks["PostToolUseFailure"]
+      assert set(failure.matcher.split("|")) == {
+        "mcp__mobius_control__request_key", _REMOVAL_TOOL,
+      }
+      for hook in failure.hooks:
+        assert await hook(refusal, "toolu_r", {}) == {"continue_": True}
       bus.assistant_blocks.append({"type": "text", "content": "Here is the before and after."})
       decisions.append(await _fire_stop_hook(
         self.options, last_assistant_message="Here is the before and after.",
@@ -4935,9 +5419,7 @@ async def test_one_after_tool_callback_runs_every_step_in_order(monkeypatch):
 
 
 @pytest.mark.parametrize("tool_name", [
-  "Bash", "Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "Glob", "Grep",
-  "WebFetch", "WebSearch", "TodoWrite", "ToolSearch", "TaskStop", "TaskOutput",
-  "mcp__mobius_control__checkpoint_chat",
+  *claude_sdk_runner.CLAUDE_BUILTIN_TOOLS, "mcp__mobius_control__checkpoint_chat",
 ])
 @pytest.mark.parametrize("delegated", [False, True])
 @pytest.mark.asyncio
@@ -4960,6 +5442,51 @@ async def test_auto_allowed_tools_are_exactly_those_the_callback_allows_unchange
   assert decision.updated_input == given
 
 
+@pytest.mark.parametrize("skills_enabled", [False, True])
+@pytest.mark.parametrize("delegated", [False, True])
+@pytest.mark.asyncio
+async def test_a_turn_offers_exactly_the_chosen_builtin_tools(
+  monkeypatch, tmp_path, delegated, skills_enabled,
+):
+  """A CLI update cannot hand an agent a tool, or a skill, nobody chose."""
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn(
+    f"builtin-tools-{delegated}-{skills_enabled}", bc=_Bus(), cwd=str(tmp_path),
+    skills_enabled=skills_enabled,
+    **({"run_policy": SimpleNamespace()} if delegated else {}),
+  )
+  options = clients[0].options
+  assert options.tools == [
+    "Bash", "Edit", "NotebookEdit", "Read", "TaskStop", "ToolSearch",
+    "WebFetch", "WebSearch", "Write",
+  ]
+  assert options.skills is None
+  assert options.setting_sources == (["user", "project"] if skills_enabled else ["user"])
+
+
+def test_native_skills_are_those_the_session_folder_and_claude_folder_carry(tmp_path):
+  for folder in (tmp_path / "work" / ".claude" / "skills" / "deploy",
+                 tmp_path / "claude" / "skills" / "tone"):
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("x", encoding="utf-8")
+  (tmp_path / "claude" / "skills" / "not-a-skill").mkdir()
+  # The SDK refuses the whole session over a name it cannot quote.
+  for odd in ("foo (1)", "a,b", " padded"):
+    (tmp_path / "claude" / "skills" / odd).mkdir()
+    (tmp_path / "claude" / "skills" / odd / "SKILL.md").write_text("x", encoding="utf-8")
+
+  env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+  options = claude_sdk_runner.native_skill_options
+  assert options(str(tmp_path / "work"), env) == {"skills": ["deploy", "tone"]}
+  home = {"HOME": str(tmp_path / "home")}
+  assert options(str(tmp_path / "work"), home) == {"skills": ["deploy"]}
+  assert options(str(tmp_path / "elsewhere"), home) == {}
+  (tmp_path / "claude").rename(tmp_path / "home-claude")
+  (tmp_path / "home").mkdir()
+  (tmp_path / "home-claude").rename(tmp_path / "home" / ".claude")
+  assert options(str(tmp_path / "elsewhere"), home) == {"skills": ["tone"]}
+
+
 @pytest.mark.asyncio
 async def test_denied_tools_are_never_auto_allowed(monkeypatch):
   clients = _install_fake_client(monkeypatch)
@@ -4977,3 +5504,55 @@ async def test_denied_tools_are_never_auto_allowed(monkeypatch):
   # Owner MCP connections keep the callback.
   assert not [rule for rule in options.allowed_tools
               if rule.startswith("mcp__") and rule != "mcp__mobius_control"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env, reused, source, learned", [
+  ({}, False, "experiment", {"claude-x": 400_000}),
+  # A new process reports the full window until the remote value arrives.
+  ({}, False, "model-default", {}),
+  ({}, True, "model-default", {"claude-x": 400_000}),
+  # The owner's own limit says nothing about the default.
+  ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "700000"}, True, "env", {}),
+])
+async def test_claudes_default_compaction_size_is_learned_once_settled(
+  monkeypatch, env, reused, source, learned,
+):
+  from app import providers
+
+  class _Client:
+    async def get_context_usage(self):
+      return {"maxTokens": 400_000, "autocompactSource": source}
+
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  for client in (_Client(), object()):  # The second cannot answer: no change.
+    await claude_sdk_runner._learn_default_compact_window(
+      client, "claude-x", env, reused=reused,
+    )
+  sizes = {model: size for model, (size, _at) in providers._reported_compact_windows.items()}
+  assert sizes == learned
+
+
+@pytest.mark.asyncio
+async def test_a_recently_learned_compaction_size_is_not_asked_for_again(monkeypatch):
+  from app import providers
+
+  asked = []
+
+  class _Client:
+    async def get_context_usage(self):
+      asked.append(1)
+      return {"maxTokens": 400_000, "autocompactSource": "experiment"}
+
+  async def learn():
+    await claude_sdk_runner._learn_default_compact_window(
+      _Client(), "claude-x", {}, reused=True,
+    )
+
+  monkeypatch.setattr(providers, "_reported_compact_windows", {})
+  await learn()
+  await learn()
+  assert len(asked) == 1
+  monkeypatch.setattr(providers, "_COMPACT_WINDOW_RECHECK_SECONDS", 0)
+  await learn()
+  assert len(asked) == 2

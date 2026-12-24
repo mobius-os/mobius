@@ -262,7 +262,7 @@ test('unmount during start aborts its request and cannot create a later orphan p
   }
   const view = renderConnection()
   await tick(20)
-  const starting = findButton(view.result.current, 'Connect GitHub').props.onClick()
+  const starting = findButton(view.result.current, 'Get sign-in code').props.onClick()
   view.unmount()
   releaseStart()
   await starting

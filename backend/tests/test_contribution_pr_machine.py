@@ -267,7 +267,7 @@ def test_the_platform_refusal_is_the_reason_the_screen_shows():
 def test_the_agents_own_merge_keeps_the_full_readiness_rule_that_the_owners_tap_no_longer_carries():
   facts = next(case["facts"] for case in CASES if case["name"].startswith("Your PR, nobody approved"))
   assert machine.action_blocker(facts, "merge") == ""
-  assert machine.not_ready_to_merge(facts) == "Nobody but the author has approved it yet."
+  assert machine.not_ready_to_merge(facts) == "Nobody has approved it yet."
 
 
 def test_a_reply_alone_never_brings_their_pr_back_for_re_review_but_a_new_commit_does():

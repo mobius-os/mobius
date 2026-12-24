@@ -1,9 +1,12 @@
 // The real App over an in-page fake backend with one idle chat long enough to
 // scroll, for where a message sent during a live reply lands
-// (keyboardSteerPin.test.js). A send starts a turn whose reply stays live;
+// (keyboardSteerPin.test.js) and how a slow steer shows (steerSending.test.js).
+// A send starts a turn whose reply stays live;
 // `window.turn.say(text)` adds to it. A send during the turn is queued. A steer
 // is accepted first; its cut then seals the reply so far, adds the steered rows
-// after it and goes on in a new reply row. All content is invented.
+// after it and goes on in a new reply row; `window.turn.holdCut` keeps the cut
+// back until `window.turn.cutNow()`, and `window.turn.holdQueue` keeps a queued
+// send's answer back until `window.turn.queueNow()`. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream } from './ownerFakeServer.js'
 
 const CHAT = 'pin'
@@ -25,6 +28,8 @@ let replyId = null
 let reply = ''
 let pending = []
 let queueRevision = 1
+let heldCut = null
+let heldQueue = null
 const runtime = () => ({
   ...chat, running: !!replyId, run_id: replyId ? 'run' : null, run_status: replyId ? 'running' : null, runtime_revision: replyId ? 5 : 4,
   active_assistant_message_id: replyId, goal: null, handoff: null, pending_messages: pending, pending_revision: queueRevision, pending_question_id: null,
@@ -45,6 +50,12 @@ const runningStream = () => eventStream(controller => {
 window.turn = {
   get running() { return !!replyId },
   get queued() { return pending.map(row => row.content) },
+  holdCut: false,
+  holdQueue: false,
+  get steered() { return !!heldCut },
+  cutNow() { heldCut() },
+  queueNow() { heldQueue() },
+  event(event) { send(event) },
   say(content) { reply += content; text(content) },
 }
 
@@ -57,7 +68,8 @@ function queue(body) {
 
 // The rows stay queued in the reply to the request; the cut follows it.
 function steer(rows) {
-  setTimeout(() => cut(rows), 60)
+  if (window.turn.holdCut) heldCut = () => cut(rows)
+  else setTimeout(() => cut(rows), 60)
   return json({ status: 'steered', cut_deferred: true, pending_messages: pending, pending_revision: queueRevision }, 202)
 }
 
@@ -79,7 +91,8 @@ function post(body) {
   if (body.direct_steer) return steer([queue(body)])
   if (replyId) {
     const row = queue(body)
-    return json({ status: 'queued', position: pending.length, ts: row.ts, pending_message: row, pending_revision: queueRevision }, 202)
+    const answer = json({ status: 'queued', position: pending.length, ts: row.ts, pending_message: row, pending_revision: queueRevision }, 202)
+    return window.turn.holdQueue ? new Promise(resolve => { heldQueue = () => resolve(answer) }) : answer
   }
   replyId = 'run'
   reply = 'The new bed goes by the gate. '

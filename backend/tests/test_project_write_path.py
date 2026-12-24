@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from tests.memory_peaks import settled_traced_peak
 
 
 def _rev(text: str) -> str:
@@ -578,8 +579,8 @@ def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
   real = project_versions.keep_file
   done = []
 
-  def keep_then_edit(project_id, path):
-    kept = real(project_id, path)
+  def keep_then_edit(project_id, path, **planned):
+    kept = real(project_id, path, **planned)
     if path == target and not done:
       done.append(True)
       target.write_text(text)
@@ -812,8 +813,8 @@ def test_a_delete_never_removes_a_folder_put_in_place_of_the_file_it_decided_on(
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_swap(project, path):
-    kept = real(project, path)
+  def keep_then_swap(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and path.is_file():
       path.unlink()
       path.mkdir()
@@ -837,8 +838,8 @@ def test_a_failed_move_never_removes_a_file_it_did_not_write_at_its_new_name(cli
   project_id, _mo, root = _shared_file(client, auth, db, "first\n")
   real = project_versions.keep_file
 
-  def keep_then_interfere(project, path):
-    kept = real(project, path)
+  def keep_then_interfere(project, path, **planned):
+    kept = real(project, path, **planned)
     if path == root / "notes.txt" and not (root / "renamed.txt").exists():
       (root / "renamed.txt").write_text("written directly\n")
       path.write_text("edited meanwhile\n")
@@ -1103,6 +1104,111 @@ def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   assert [outcome.result for outcome in outcomes] == [pm.APPLIED, pm.APPLIED]
   rows = [row for row in _rows(db, project_id) if row.path in ("a.txt", "b.txt")]
   assert {row.txn_id for row in rows} == {txn}
+
+
+def _temps(root: Path) -> list[Path]:
+  return [path for path in root.rglob("*") if storage_io.is_atomic_write_temp_name(path.name)]
+
+
+def _saved_just_before_it_lands(monkeypatch, destination: Path) -> None:
+  """An editor saves ``destination`` right before a move puts its file there."""
+  real = project_versions.Attempt.put_back
+
+  def saved_meanwhile(attempt, slot, path):
+    if path == destination and not destination.exists():
+      destination.write_bytes(b"saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", saved_meanwhile)
+
+
+def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exactly_as_it_was(
+    client, auth, db, monkeypatch):
+  # Large (kept whole, not as a version) and executable, and moved with a mode change.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  inode = source.stat().st_ino
+  destination = root / "data" / "moved.csv"
+  _saved_just_before_it_lands(monkeypatch, destination)
+  with pytest.raises(pm.MoveBlocked):
+    _apply(db, project_id, pm.Change("data/moved.csv", b"small\n", big_revision, from_path="data/big.csv",
+                                     executable=False))
+  assert source.read_bytes() == big and source.stat().st_ino == inode
+  assert source.stat().st_mode & 0o777 == 0o755
+  assert destination.read_bytes() == b"saved directly\n"
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  os.chmod(root / "old.txt", 0o755)
+  before = len(_rows(db, project_id))
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  with pytest.raises(pm.MoveBlocked) as blocked:
+    _apply(db, project_id, pm.Change("other.txt", b"other\n", None),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt", executable=False))
+  assert blocked.value.path == "new.txt"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert (root / "old.txt").stat().st_mode & 0o777 == 0o755
+  assert not (root / "other.txt").exists()
+  assert len(_rows(db, project_id)) == before
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_is_a_named_conflict(client, auth, db, monkeypatch):
+  import base64
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "txn-taken-meanwhile", "changes": [{
+      "path": "new.txt", "content": base64.b64encode(b"new\n").decode(), "base_revision": base,
+      "from_path": "old.txt",
+    }],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "move_blocked"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(client, auth, db, monkeypatch):
+  # The move is refused, and the edit landed before it was saved over
+  # directly meanwhile, so its original cannot go back: not a clean refusal.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  other = _save(client, auth, project_id, "other.txt", "before\n", None)
+  real = project_versions.Attempt.put_back
+
+  def both_saved_meanwhile(attempt, slot, path):
+    if path == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
+      (root / "other.txt").write_bytes(b"other saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", both_saved_meanwhile)
+  with pytest.raises(project_writes.RollbackIncomplete) as incomplete:
+    _apply(db, project_id, pm.Change("other.txt", b"after\n", other),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert incomplete.value.paths == ["other.txt"]
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "other.txt").read_bytes() == b"other saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_file_named_like_a_temp_file_is_still_a_project_file():
+  # A person's own file may look like one (a workspace rename to
+  # .draft.20261221.tmp): leaving it out would publish its rename as a
+  # deletion and let reclaiming the workspace drop the edit.
+  from app import project_scan
+  assert project_scan.included(".draft.20261221.tmp", project_scan.IgnoreRules())
+  assert project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
 
 
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
@@ -1796,23 +1902,22 @@ def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeyp
 
 @pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
 def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
-  import tracemalloc
   import zlib
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"old\n")
   blob = project_versions._blob_path(project_id, revision)
   if damage == "inflates past the limit":
-    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+    damaged = zlib.compress(bytes(32 * 1024 * 1024), 9)
   else:
-    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+    damaged = os.urandom(8 * 1024 * 1024)
 
-  tracemalloc.start()
-  try:
-    assert project_versions.keep(project_id, b"old\n") == revision
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+  def keep_over_damage():
+    blob.write_bytes(damaged)
+    return project_versions.keep(project_id, b"old\n")
+
+  kept, peak = settled_traced_peak(keep_over_damage)
+  assert kept == revision
   assert peak < 1024 * 1024
   assert project_versions.read(project_id, revision) == b"old\n"
 
@@ -2089,24 +2194,118 @@ def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, 
   assert not (root / "b.txt").exists()
 
 
-def test_members_keep_a_fixed_reserve_free_not_the_volumes_constrained_line(monkeypatch):
+def test_members_keep_a_fixed_reserve_free_above_the_volumes_critical_line(monkeypatch):
   from types import SimpleNamespace
 
-  def disk(free):
-    return lambda _path: SimpleNamespace(free=free)
+  from app import resource_pressure
 
   mib = 1024 * 1024
+  total = 8800 * mib
+
+  def disk(free):
+    return lambda _path: SimpleNamespace(free=free, total=total)
+
+  critical = resource_pressure.disk_critical_below_bytes(total)
+  # A twentieth of the volume, the line below which every new agent turn of
+  # the owner's waits.
+  assert critical == total // 20
   assert project_member_storage.MEMBER_DISK_RESERVE_BYTES == 256 * mib
-  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(266 * mib))
-  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(266 * mib))
-  # An 8.8 GB volume with 600 MB free is below its constrained line (a tenth),
-  # yet members may still add to it.
-  assert project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+  line = critical + 256 * mib
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(line + 10 * mib))
+  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(line + 10 * mib))
+  # 600 MB free is above the critical line yet within the reserve over it:
+  # members filling it would stop her agents.
+  assert not project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+  # 800 MB free is below the constrained line (a tenth), yet members may
+  # still add to it.
+  assert project_member_storage.has_room_for(50 * mib, disk_usage=disk(800 * mib))
 
   def unreadable(_path):
     raise OSError("statvfs failed")
 
   assert project_member_storage.has_room_for(10 * mib, disk_usage=unreadable)
+
+
+def _versions_counted(project_id) -> int:
+  from app.config import get_settings
+  path = Path(get_settings().data_dir) / "project-knowledge" / project_id / "member-versions.json"
+  return sum(size for _at, size in json.loads(path.read_text())) if path.exists() else 0
+
+
+def test_the_versions_a_members_saves_keep_are_counted_and_refused_past_their_limit(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  # Rewriting one file never adds to what members hold, but every save keeps
+  # the version it writes.
+  revision = None
+  for letter in "abc":
+    _save(client, mo, project_id, "a.txt", letter * 400, revision)
+    revision = _rev(letter * 400)
+  assert sum(_counted(project_id).values()) == 400
+  three = _versions_counted(project_id)
+  assert three >= 3 * 400
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", three + three // 2)
+  for letter in "defghijk":
+    response = client.put(
+      f"/api/projects/{project_id}/file?path=a.txt", headers=mo,
+      json={"content": letter * 400, "expected_revision": revision},
+    )
+    if response.status_code != 200:
+      break
+    revision = _rev(letter * 400)
+  assert response.status_code == 413
+  assert response.json()["detail"]["code"] == "project_storage_limit"
+  assert "earlier versions" in response.json()["detail"]["message"]
+  assert (root / "a.txt").read_text() != letter * 400
+  counted = _versions_counted(project_id)
+  assert counted <= three + three // 2
+  # A removal still lands, so members can always make room.
+  removed = client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo)
+  assert removed.status_code == 200, removed.text
+  # The owner is held to neither limit, and her saves are not counted.
+  _save(client, auth, project_id, "a.txt", "o" * 2000, None)
+  _save(client, auth, project_id, "a.txt", "p" * 2000, _rev("o" * 2000))
+  assert _versions_counted(project_id) == counted
+
+
+def test_versions_a_member_hands_over_are_counted_and_refused_past_their_limit(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  first = client.put(f"/api/projects/{project_id}/versions/{_rev('v' * 1000)}", headers=mo, content=b"v" * 1000)
+  assert first.status_code == 204, first.text
+  one = _versions_counted(project_id)
+  assert one >= 1000
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", one * 2 + one // 2)
+  # Handing over one kept already keeps nothing more.
+  again = client.put(f"/api/projects/{project_id}/versions/{_rev('v' * 1000)}", headers=mo, content=b"v" * 1000)
+  assert again.status_code == 204, again.text
+  assert _versions_counted(project_id) == one
+  for letter in "wxyz":
+    response = client.put(
+      f"/api/projects/{project_id}/versions/{_rev(letter * 1000)}", headers=mo, content=letter.encode() * 1000,
+    )
+    if response.status_code != 204:
+      break
+  assert response.status_code == 413
+  assert response.json()["detail"]["code"] == "project_storage_limit"
+  assert project_versions.read(project_id, _rev(letter * 1000)) is None
+  # Hers are never counted.
+  owner = client.put(f"/api/projects/{project_id}/versions/{_rev('o' * 5000)}", headers=auth, content=b"o" * 5000)
+  assert owner.status_code == 204, owner.text
+
+
+def test_versions_kept_longer_ago_than_the_store_holds_them_no_longer_count(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "a" * 600, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", _versions_counted(project_id) + 100)
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=b.txt", headers=mo,
+    json={"content": "b" * 1000, "expected_revision": None},
+  ).status_code == 413
+  later = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  monkeypatch.setattr(project_member_storage.time, "time", lambda: later)
+  _save(client, mo, project_id, "b.txt", "b" * 1000, None)
 
 
 def test_while_the_disk_is_low_a_member_write_is_refused_and_the_owners_lands(client, auth, db, monkeypatch):
@@ -2292,13 +2491,14 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
   each pass on the same free space."""
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   block = storage_io.BLOCK_BYTES
-  # Room for one block each of a new file, its kept version, the count and
-  # the store folder that version may need.
-  free_above_reserve = 4 * block
+  # Room for one block each of a new file, its kept version and the store
+  # folder that version may need, and for each count two (as admitted, then
+  # as settled) and the project's state folder.
+  free_above_reserve = 9 * block
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
   assert client.put(
     f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
-    json={"content": "y" * (2 * block + 1), "expected_revision": None},
+    json={"content": "y" * (4 * block + 1), "expected_revision": None},
   ).status_code == 413
   _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
   with project_member_storage.reserved("member:other", 600):
@@ -2315,8 +2515,8 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
 def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db, monkeypatch):
   """What a member's write is admitted for covers the file, its version
   compressed (which can be larger than the file), the version it replaces
-  unless already kept, and the count itself. A removal of a kept file needs
-  no room, so members can still make some on a full disk."""
+  unless already kept, and the count itself. A removal of a kept file
+  needs room for the count alone, written once."""
   import zlib
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
   asked: list[int] = []
@@ -2332,10 +2532,10 @@ def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db,
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=direct.txt", headers=mo).status_code == 200
   assert asked and asked[-1] >= 30_000
-  # A file saved through the write path is kept already: its removal asks for nothing.
+  # A file saved through the write path is kept already: its removal only gives its count back.
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
-  assert asked == []
+  assert asked == [storage_io.on_volume(counts)]
 
 
 def _on_volume(project_id: str, root: Path) -> dict[Path, int]:
@@ -2352,6 +2552,208 @@ def _added(before: dict[Path, int], after: dict[Path, int]) -> int:
   """What landing added to the volume before freeing anything: every new
   or grown file and folder."""
   return sum(size for path, size in after.items() if size > before.get(path, 0))
+
+
+def _free(monkeypatch, above_critical: int):
+  """The volume has this much free above its critical line."""
+  room = above_critical - project_member_storage.MEMBER_DISK_RESERVE_BYTES
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda **_kwargs: room)
+
+
+def test_a_removal_lands_in_the_reserve_and_stops_at_the_critical_line(client, auth, db, monkeypatch):
+  """Within the reserve nothing can be added, but a removal that first keeps
+  what it removes still lands, down to the critical line and not past it."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  for name in ("a.bin", "b.bin"):
+    (root / name).write_bytes(os.urandom(20_000))  # never kept: a removal keeps it first
+  _free(monkeypatch, 1024 * 1024)
+  added = client.put(f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
+                     json={"content": "new", "expected_revision": None})
+  assert added.status_code == 413 and added.json()["detail"]["code"] == "storage_low"
+  removed = client.delete(f"/api/projects/{project_id}/file?path=a.bin", headers=mo)
+  assert removed.status_code == 200, removed.text
+  assert not (root / "a.bin").exists()
+  _free(monkeypatch, 10_000)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=b.bin", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "b.bin").exists()
+  assert project_member_storage._reserved == 0
+
+
+def test_giving_a_count_back_is_held_to_the_critical_line_too(client, auth, db, monkeypatch):
+  """Removing a kept file frees its blocks, but first the count file is
+  written anew beside the old one: a long one takes several blocks."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _free(monkeypatch, 10**12)
+  _save(client, mo, project_id, "small.txt", "tiny", None)
+  counts = _counted(project_id)
+  for n in range(600):
+    name = f"{n:03}-{'x' * 40}.txt"
+    (root / name).write_text("1")
+    counts[name] = 1
+  project_member_storage._store(project_id, counts)
+  # The new file, whole, before the old one goes.
+  taken = storage_io.on_volume(len(json.dumps(counts, sort_keys=True)))
+  assert taken > 4 * storage_io.BLOCK_BYTES
+  _free(monkeypatch, taken - 1)
+  refused = client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo)
+  assert refused.status_code == 413 and refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "small.txt").exists() and _counted(project_id) == counts
+  _free(monkeypatch, taken)
+  held: list[int] = []
+  give_back = project_member_storage._give_back
+  monkeypatch.setattr(project_member_storage, "_give_back",
+                      lambda *args: (held.append(project_member_storage._reserved), give_back(*args)))
+  assert client.delete(f"/api/projects/{project_id}/file?path=small.txt", headers=mo).status_code == 200
+  assert held == [taken]
+  assert "small.txt" not in _counted(project_id)
+  assert project_member_storage._reserved == 0
+
+
+@pytest.mark.parametrize("planned, found", [
+  pytest.param(b"one\n", b"edited directly", id="small"), pytest.param(b"one\n", b"L" * 5000, id="small-to-large"),
+  pytest.param(b"L" * 6000, b"edited directly", id="large-to-small"), pytest.param(b"L" * 6000, b"M" * 5000, id="large"),
+  pytest.param(None, b"new here", id="none"),
+])
+def test_an_edit_made_between_plan_and_backup_leaves_nothing_uncounted(client, auth, db, monkeypatch, planned, found):
+  """A direct editor changes the file after a member's save was planned: the
+  save is not made, the edit stays, and the store took nothing of it."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 2000)
+  target = root / "file.bin"
+  if planned is not None:
+    target.write_bytes(planned)
+  write = project_writes.Write(
+    project_id=project_id, root=root, path="file.bin", content=b"theirs",
+    replaces=project_versions.revision_of(planned) if planned is not None else None,
+    actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
+  )
+  before = _versions_counted(project_id)
+  landing = project_writes.plan([write])
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    with project_member_storage.counted(project_id, root, write.actor_key, landing) as count:
+      target.write_bytes(found)
+      count.report(project_writes.land_many(landing))
+  assert target.read_bytes() == found
+  assert project_versions.read(project_id, project_versions.revision_of(found)) is None
+  assert project_versions.originals_held(project_id) == {}
+  assert _versions_counted(project_id) == before
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_large_original_a_member_replaces_counts_while_the_store_holds_it(client, auth, db, monkeypatch, copied):
+  """A link takes no new room, yet once the file is replaced the store is
+  all that holds those bytes: it counts like a copy."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  if copied:
+    _on_another_volume(monkeypatch, free_bytes=10**9)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+  _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert (root / "big.bin").read_bytes() == b"small"
+  assert _versions_counted(project_id) - before >= 50_000
+  # Past the limit, replacing another is refused; removing it still lands.
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", _versions_counted(project_id) + 20_000)
+  (root / "next.bin").write_bytes(os.urandom(50_000))
+  base = project_versions.workspace_files.file_revision(root / "next.bin")
+  with pytest.raises(project_member_storage.StorageRefused):
+    _apply(db, project_id, pm.Change(path="next.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "next.bin").read_bytes()) == 50_000
+  assert client.delete(f"/api/projects/{project_id}/file?path=next.bin", headers=mo).status_code == 200
+
+
+def test_what_a_failed_change_leaves_in_the_store_stays_counted(client, auth, db, monkeypatch):
+  """A change whose record fails puts its files back, but the store keeps the
+  large original and the versions it took: they count, and nothing else."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  (root / "big.bin").write_bytes(os.urandom(50_000))
+  member = f"member:{_member_id(db, project_id)}"
+  before = _versions_counted(project_id)
+  base = project_versions.workspace_files.file_revision(root / "big.bin")
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("no record")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="big.bin", content=b"small", base_revision=base), actor=member, name="Mo")
+  assert len((root / "big.bin").read_bytes()) == 50_000
+  held = sum(project_versions.originals_held(project_id).values())
+  versions = project_versions.keeping_bytes("another", {_rev("small"): 5}) - 2 * storage_io.BLOCK_BYTES
+  counted = _versions_counted(project_id) - before
+  assert held <= counted <= held + versions + 3 * storage_io.BLOCK_BYTES
+
+
+def test_two_handing_over_the_same_version_at_once_pay_for_it_once(client, auth, db, monkeypatch):
+  """The second waits for the first and finds the version kept, rather than
+  being refused for room the same bytes would take twice. Other projects are
+  not kept waiting."""
+  import threading
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  content = os.urandom(5000)
+  revision = project_versions.revision_of(content)
+  one = project_versions.keeping_bytes(project_id, {revision: len(content)})
+  before = _versions_counted(project_id)
+  monkeypatch.setattr(project_member_storage, "MEMBER_VERSIONS_MAX_BYTES", before + one + one // 2)
+  original_keep = project_versions.keep
+  keeping, go = threading.Event(), threading.Event()
+
+  def slow_keep(kept_project, kept):
+    if kept_project == project_id:
+      keeping.set()
+      assert go.wait(10)
+    return original_keep(kept_project, kept)
+
+  monkeypatch.setattr(project_versions, "keep", slow_keep)
+  failures: list[BaseException] = []
+
+  def hand_over():
+    try:
+      project_member_storage.keep_handed_over(project_id, "member:mo", content)
+    except BaseException as exc:  # noqa: BLE001 - reported below
+      failures.append(exc)
+
+  first, second = threading.Thread(target=hand_over), threading.Thread(target=hand_over)
+  first.start()
+  assert keeping.wait(10)
+  second.start()
+  project_member_storage.keep_handed_over("elsewhere", "member:mo", b"other project")
+  second.join(0.2)
+  assert second.is_alive() and not failures
+  go.set()
+  first.join(10)
+  second.join(10)
+  assert failures == []
+  assert _versions_counted(project_id) - before == one
+
+
+def test_the_counts_and_their_new_folder_are_part_of_what_a_change_is_admitted_for(client, auth, db, monkeypatch):
+  """With exactly the room a handed-over version takes, but none for the
+  count of it, it is refused before anything is written."""
+  from app import project_knowledge
+  from app.config import get_settings
+  project_id, _mo, _root_ = _shared_file(client, auth, db, "one\n")
+  state = project_knowledge.state_dir(Path(get_settings().data_dir), "fresh")
+  assert not state.exists()
+  content = os.urandom(5000)
+  version = project_versions.keeping_bytes("fresh", {project_versions.revision_of(content): len(content)})
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), needed <= version)[1])
+  with pytest.raises(project_member_storage.StorageRefused):
+    project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert not state.exists()
+  assert asked[-1] >= version + 3 * storage_io.BLOCK_BYTES  # its folder, and the count twice
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= asked[0])
+  project_member_storage.keep_handed_over("fresh", "member:mo", content)
+  assert project_versions.read("fresh", project_versions.revision_of(content)) == content
 
 
 def test_admission_reserves_what_the_landing_plan_puts_on_the_volume(client, auth, db, monkeypatch):
@@ -2457,3 +2859,265 @@ def test_removing_a_folder_gives_back_what_members_added_in_it(client, auth, db,
   (root / "d").mkdir()
   (root / "d" / "x.txt").write_text("the owner's own file\n")
   assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"keep.txt": 10}
+
+
+def test_a_member_save_refused_for_room_counts_no_versions(client, auth, db, monkeypatch):
+  project_id, mo, _root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, False)
+  for _ in range(3):
+    refused = client.put(
+      f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+      json={"content": "two\n", "expected_revision": _rev("one\n")},
+    )
+    assert refused.json()["detail"]["code"] == "storage_low"
+  assert _versions_counted(project_id) == 0
+
+
+def test_a_member_change_that_fails_counts_only_the_versions_it_kept(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def fails(*_args, **_kwargs):
+    raise OSError(errno.EIO, "disk failed")
+
+  monkeypatch.setattr(project_writes, "land_many", fails)
+  with pytest.raises(OSError):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key=f"member:{_member_id(db, project_id)}", display_name="Mo",
+      changes=[pm.Change(path="notes.txt", content=b"two\n", base_revision=_rev("one\n"))],
+    )
+  assert _versions_counted(project_id) == 0
+
+
+# ── A save whose answer was lost, sent again ────────────────────────────────
+
+def _send(client, headers, project_id, path, content, expected, txn, opened=None):
+  return client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers={**headers, "X-Mobius-Transaction": txn},
+    json={"content": content, "expected_revision": expected, **({"opened_revision": opened} if opened else {})},
+  )
+
+
+def test_a_save_sent_again_after_it_landed_leaves_a_newer_edit_of_its_lines(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, member, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  _save(client, auth, project, "notes.md", "three\n", _rev("two\n"))
+  rows = len(_rows(db, project))
+  # The member never heard back, and sends the same save again.
+  again = _send(client, member, project, "notes.md", "two\n", first, "save-0001")
+  assert again.status_code == 200, again.text
+  assert (again.json()["revision"], again.json()["content"]) == (_rev("three\n"), "three\n")
+  assert (_root(db, project) / "notes.md").read_text() == "three\n"
+  assert len(_rows(db, project)) == rows
+  # Even when the newer edit put back exactly what the save replaced.
+  _save(client, auth, project, "notes.md", "one\n", _rev("three\n"))
+  undone = _send(client, member, project, "notes.md", "two\n", first, "save-0001")
+  assert undone.json()["content"] == "one\n"
+  assert (_root(db, project) / "notes.md").read_text() == "one\n"
+
+
+def test_only_the_same_save_by_the_same_person_counts_as_landed(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, member, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  _save(client, auth, project, "notes.md", "three\n", _rev("two\n"))
+  for headers, content, expected in (
+    (auth, "two\n", first), (member, "other\n", first), (member, "two\n", _rev("two\n")),
+  ):
+    refused = _send(client, headers, project, "notes.md", content, expected, "save-0001")
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "file_revision_conflict")
+  # One that never landed is an ordinary save.
+  assert _send(client, member, project, "notes.md", "four\n", _rev("three\n"), "save-0002").status_code == 200
+  assert (_root(db, project) / "notes.md").read_text() == "four\n"
+
+
+def test_a_landed_save_is_recognized_at_the_files_new_name_and_never_at_another_file(client, auth, db):
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  moved = client.post(f"/api/projects/{project}/move", headers=auth, json={"from_path": "notes.md", "to_path": "plan.md"})
+  assert moved.status_code == 200
+  _save(client, auth, project, "plan.md", "three\n", _rev("two\n"))
+  _save(client, auth, project, "notes.md", "someone else's\n", None)
+  old = _send(client, auth, project, "notes.md", "two\n", first, "save-0001")
+  assert (old.status_code, old.json()["detail"]["current_path"]) == (409, "plan.md")
+  there = _send(client, auth, project, "plan.md", "two\n", first, "save-0001")
+  assert there.json()["content"] == "three\n"
+  assert (_root(db, project) / "notes.md").read_text() == "someone else's\n"
+
+
+def test_a_save_sent_again_after_the_file_stopped_being_text_says_so(client, auth, db):
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  binary = b"\xff\xfe\x00"
+  client.put(
+    f"/api/projects/{project}/file-bytes?path=notes.md", content=binary,
+    headers={**auth, "Content-Type": "application/octet-stream", "If-Match": f'"{_rev("two\n")}"'},
+  ).raise_for_status()
+  again = _send(client, auth, project, "notes.md", "two\n", first, "save-0001").json()
+  assert again["not_text"] is True and "content" not in again
+  assert (_root(db, project) / "notes.md").read_bytes() == binary
+
+
+def test_a_json_file_that_is_not_text_is_not_served_as_an_answer_with_text(client, auth, db):
+  project = _project(client, auth)
+  _save(client, auth, project, "data.json", "{}\n", None)
+  path = f"/api/projects/{project}/file?path=data.json"
+  assert client.get(path, headers=auth).json()["content"] == "{}\n"
+  (_root(db, project) / "data.json").write_bytes(b"\xff\xfe{}")
+  raw = client.get(path, headers=auth)
+  assert (raw.headers["content-type"], raw.content) == ("application/octet-stream", b"\xff\xfe{}")
+
+
+def test_a_save_is_named_in_the_projects_changes(client, auth, db):
+  """What an editor that never heard back looks for (projectTextSave.js)."""
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  since = client.get(f"/api/projects/{project}/changes", headers=auth).json()["cursor"]
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  client.post(
+    f"/api/projects/{project}/move", headers=auth, json={"from_path": "notes.md", "to_path": "plan.md"},
+  ).raise_for_status()
+  page = client.get(f"/api/projects/{project}/changes?after={since}", headers=auth).json()
+  assert page["truncated"] is False
+  assert [(row["kind"], row["txn_id"] == "save-0001") for row in page["changes"]] == [("file_saved", True), ("path_moved", False)]
+  assert (page["changes"][1]["prior_path"], page["changes"][1]["path"]) == ("notes.md", "plan.md")
+
+
+def test_a_combined_save_sent_again_is_recognized_too(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project)
+  opened = _save(client, auth, project, "notes.md", "a\nb\nc\n", None)
+  newer = _save(client, auth, project, "notes.md", "A\nb\nc\n", opened)
+  # Typed on the first version, with the owner's line taken in.
+  assert _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened).status_code == 200
+  _save(client, auth, project, "notes.md", "A\nb\nlast\n", _rev("A\nb\nC\n"))
+  again = _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened)
+  assert again.json()["content"] == "A\nb\nlast\n"
+
+
+# -- the replaced person's note -----------------------------------------------------
+
+def _save_over(client, headers, project_id, path, content, *, current, opened):
+  """A save of text typed on ``opened`` that replaces ``current``."""
+  response = client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers=headers,
+    json={"content": content, "expected_revision": _rev(current), "opened_revision": _rev(opened)},
+  )
+  assert response.status_code == 200, response.text
+
+
+def _replaced(client, auth, db, opened, mine, theirs, path="AGENTS.md"):
+  """The owner's ``mine`` replaced by a member's ``theirs``, both typed on
+  ``opened``: the project, the member, its folder and the owner's note."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  _save(client, auth, project_id, path, opened, None)
+  _save(client, auth, project_id, path, mine, _rev(opened))
+  _save_over(client, mo, project_id, path, theirs, current=mine, opened=opened)
+  [note] = _notes(client, auth, project_id)
+  return project_id, mo, root / path, note
+
+
+def _notes(client, headers, project_id):
+  return client.get(f"/api/projects/{project_id}/clashes", headers=headers).json()["notes"]
+
+
+def _bring_back(client, headers, project_id, note):
+  response = client.post(f"/api/projects/{project_id}/clashes/{note['id']}", headers=headers, json={"action": "restore"})
+  assert response.status_code == 200, response.text
+
+
+def test_bringing_an_edit_back_returns_only_the_replaced_lines_and_the_note_quotes_them(client, auth, db):
+  from app import edit_clashes
+  project_id, mo, file, note = _replaced(
+    client, auth, db, "title\na\nb\nc\nend\n", "title\nmy a\nmy b\nc\nend\n",
+    "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n",
+  )
+  assert note["text"] == {"places": [{"mine": "my a\nmy b", "theirs": "sam a\nsam b"}], "cut": False}
+  row = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  assert edit_clashes.note_title(row) == "Your edit in Instructions was replaced"
+  db.rollback()
+  assert _notes(client, mo, project_id) == []  # only the person whose lines were replaced
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "TITLE\nmy a\nmy b\nsam c\nend\nsam's new rule\n"
+  # The other person is told the same way, and can answer the same way.
+  [theirs] = _notes(client, mo, project_id)
+  assert theirs["text"]["places"] == [{"mine": "sam a\nsam b", "theirs": "my a\nmy b"}]
+  _bring_back(client, mo, project_id, theirs)
+  assert file.read_text() == "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n"
+
+
+def test_an_edit_is_brought_back_into_a_file_that_changed_again(client, auth, db):
+  opened, theirs = "a\nb\nc\nd\n", "sam a\nb\nc\nd\n"
+  project_id, mo, file, note = _replaced(client, auth, db, opened, "my a\nb\nc\nd\n", theirs)
+  # Again on the same line, and on another one.
+  again = "sam a again\nb\nc\nsam d\n"
+  _save(client, mo, project_id, "AGENTS.md", again, _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nc\nsam d\n"
+  assert [note["text"]["places"] for note in _notes(client, mo, project_id)] == [[{"mine": "sam a again", "theirs": "my a"}]]
+
+
+def test_every_line_replaced_in_a_file_that_changed_again_can_be_brought_back(client, auth, db):
+  theirs = "sam a\nb\nsam c\n"
+  project_id, mo, file, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nmy c\n", theirs)
+  # Only one of the two replaced lines changes again.
+  _save(client, mo, project_id, "AGENTS.md", "sam a\nb\nsam c again\n", _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nmy c\n"
+  [answer] = _notes(client, mo, project_id)
+  assert answer["text"]["places"] == [{"mine": "sam a", "theirs": "my a"}, {"mine": "sam c again", "theirs": "my c"}]
+  _bring_back(client, mo, project_id, answer)
+  assert file.read_text() == "sam a\nb\nsam c again\n"
+
+
+def test_a_reworded_section_comes_back_once(client, auth, db):
+  section = "## Style\nshort\n{}\nno jargon\n"
+  _project_id, _mo, file, note = _replaced(
+    client, auth, db, "title\n", "title\n" + section.format("plain words"), "title\n" + section.format("simple words"),
+  )
+  assert note["text"]["places"] == [{"mine": "plain words", "theirs": "simple words"}]
+  _bring_back(client, auth, _project_id, note)
+  assert file.read_text() == "title\n" + section.format("plain words")
+
+
+def test_a_note_quotes_no_mere_blank_lines(client, auth, db):
+  *_rest, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nc\n\n", "sam a\nb\nc\n")
+  assert note["text"]["places"] == [{"mine": "my a", "theirs": "sam a"}]
+
+
+def test_a_line_brought_back_beside_an_added_one_replaces_nobody(client, auth, db):
+  project_id, mo, file, note = _replaced(client, auth, db, "a\n", "a\nmy line\n", "a\nsam's line\n")
+  assert note["text"]["places"] == [{"mine": "my line", "theirs": ""}]
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "a\nsam's line\nmy line\n"
+  assert _notes(client, mo, project_id) == []
+
+
+def test_a_long_replaced_text_is_quoted_in_part(client, auth, db):
+  long = "x" * 5000
+  *_rest, note = _replaced(client, auth, db, "a\n", f"{long}\n", "b\n")
+  assert note["text"] == {"places": [{"mine": "x" * 1000, "theirs": "b"}], "cut": True}
+
+
+def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(client, auth, db):
+  opened = '{\n"a": 1,\n"b": 2\n}\n'
+  mine = '{\n"a": [1,\n2],\n"b": 2\n}\n'
+  project_id, _mo, file, note = _replaced(client, auth, db, opened, mine, '{\n"a": 5\n}\n', path="data.json")
+  _bring_back(client, auth, project_id, note)
+  json.loads(file.read_text())
+
+
+@pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+  """Not text, no longer kept, or too long to compare: the note still shows."""
+  from app import edit_clashes
+  project_id = _project(client, auth)
+  mine = project_versions.keep(project_id, b"mine\n")
+  kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
+  row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
+  assert edit_clashes.note_view(row)["text"] is None

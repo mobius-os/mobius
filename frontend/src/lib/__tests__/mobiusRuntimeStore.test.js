@@ -147,6 +147,46 @@ test('an opaque frame delegates offline durability and subscriptions to the shel
   }
 })
 
+test('a delete the server refuses rejects through the shell storage bridge', async () => {
+  const { server } = freshEnv()
+  const { createAppStorageHost } = await import('../appStorageHost.js')
+  const token = appToken('1')
+  const host = createAppStorageHost({
+    appId: '1',
+    getCurrentToken: () => token,
+    getToken: async () => token,
+    tokenIdentity: () => ({ appId: '1', appInstanceId: null }),
+    createStorage: (options) => newStorage(options.appId, options),
+    send: () => true,
+  })
+  server.seed('approval.json', { approved: true })
+  server.forceWrite('approval.json', 403)
+
+  await assert.rejects(
+    host.handleRpc({}, 'remove', ['approval.json']),
+    (err) => err.code === 'dead_letter' && err.status === 403 && err.path === 'approval.json',
+  )
+  assert.deepEqual(server.serverValue('approval.json'), { approved: true })
+  host.destroy()
+})
+
+test('a frame write replaced by a newer one on its path reads not yet accepted, neither synced nor refused', async () => {
+  freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  globalThis.window.__mobiusStorageBridgeCall = async (method, [path]) => {
+    assert.equal(method, 'durableWrite')
+    throw Object.assign(new Error(`${path} was superseded`), { code: 'superseded' })
+  }
+  try {
+    const s = await newStorage()
+    assert.deepEqual(await s.set('note.json', { n: 1 }), { queued: true })
+  } finally {
+    delete globalThis.window.__mobiusStorageBridgeCall
+  }
+})
+
 test('a new frame runtime falls back safely when an older shell lacks listWithStatus', async () => {
   freshEnv()
   globalThis.indexedDB = {
@@ -1140,10 +1180,7 @@ test('a 4xx-poison write is dropped AND the mirror reconciles to the server valu
   assert.deepEqual(seen, [{ server: 'truth' }])
 
   server.forceWrite('p.json', 422)          // the next PUT is poison (fatal 4xx)
-  const r = await s.set('p.json', { client: 'bad' })
-  // settle() reports {synced} because the op was dead-lettered (removed) — the
-  // dead-letter reconcile is what actually re-syncs the mirror, below.
-  assert.deepEqual(r, { synced: true })
+  await assert.rejects(s.set('p.json', { client: 'bad' }), { code: 'dead_letter', status: 422 })
   // Wait on the reconcile END-STATE: the dead-letter must drop the pending op
   // AND the subscriber must observe the optimistic value then the reconcile
   // back to the server value (3 notifies total). Polling both conditions is
@@ -1258,15 +1295,96 @@ test('deleting the mobius-outbox DB (logout) purges the cache mirror too', async
 })
 
 
-test('legacy set() keeps an exact {synced}/{queued} shape over a dead-lettered write', async () => {
+// Holds the drain on an earlier write so a second set() on note.json replaces
+// the first before either is sent; `release(offline)` lets the drain go on.
+async function supersededWhileDraining(s, server) {
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  let gateSent = false
+  const serverFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'PUT' && String(url).endsWith('/gate.json')) {
+      gateSent = true
+      await held
+    }
+    return serverFetch(url, init)
+  }
+  const gate = s.set('gate.json', { gate: true }).catch(() => {})
+  await waitFor(() => gateSent)
+  const first = s.set('note.json', { n: 1 })
+  const second = s.set('note.json', { n: 2 })
+  await s.get('note.json')            // ordered after both local writes
+  return {
+    first,
+    second,
+    async release(offline) {
+      if (offline) server.setOnline(false)
+      release()
+      await gate
+    },
+  }
+}
+
+test('a replaced write that is still queued is not reported as synced', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
+  const run = await supersededWhileDraining(s, server)
+  await run.release(true)
+  assert.deepEqual(await run.first, { queued: true })
+  assert.deepEqual(await run.second, { queued: true })
+})
 
-  server.forceWrite('legacy.json', 413)
-  const r = await s.set('legacy.json', { too: 'large' })
-  assert.deepEqual(Object.keys(r), ['synced'])
-  assert.deepEqual(r, { synced: true })
+test('a replaced write whose replacement is refused is not reported as synced', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.forceWrite('note.json', 403)
+  const run = await supersededWhileDraining(s, server)
+  await run.release(false)
+  assert.deepEqual(await run.first, { queued: true })
+  await assert.rejects(run.second, { code: 'dead_letter', status: 403 })
+  assert.equal(server.serverHas('note.json'), false)
+})
+
+function denyIndexedDb() {
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+}
+
+test('without IndexedDB or a bridge, a refused write carries the refusal code and status', async () => {
+  const { server } = freshEnv()
+  denyIndexedDb()
+  const s = await newStorage()
+  server.seed('kept.json', { kept: true })
+  server.forceWrite('kept.json', 403)
+  await assert.rejects(s.remove('kept.json'), { code: 'dead_letter', status: 403 })
+  server.forceWrite('large.json', 413)
+  await assert.rejects(s.set('large.json', { too: 'large' }), { code: 'dead_letter', status: 413 })
+  assert.deepEqual(server.serverValue('kept.json'), { kept: true })
+})
+
+test('without IndexedDB or a bridge, a network failure is not reported as a refusal', async () => {
+  freshEnv()
+  denyIndexedDb()
+  const s = await newStorage()
+  globalThis.fetch = async () => { throw new TypeError('Failed to fetch') }
+  await assert.rejects(s.remove('note.json'), (err) => err instanceof TypeError && err.code === undefined)
+})
+
+test('set() and remove() reject when the server refuses the write', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const { DurableWriteError } = await runtimeExports()
+  server.seed('kept.json', { kept: true })
+
+  server.forceWrite('large.json', 413)
+  await assert.rejects(s.set('large.json', { too: 'large' }), (err) =>
+    err instanceof DurableWriteError && err.code === 'dead_letter' && err.status === 413)
+  server.forceWrite('kept.json', 403)
+  await assert.rejects(s.remove('kept.json'), (err) =>
+    err instanceof DurableWriteError && err.code === 'dead_letter' && err.status === 403)
   assert.equal(await s.pendingCount(), 0)
+  assert.deepEqual(server.serverValue('kept.json'), { kept: true })
 })
 
 test('a cancelled save waiting behind another edit cannot supersede the queued value', async () => {
@@ -1692,6 +1810,177 @@ test('getWithVersion retains its ETag for an offline CAS write and reconnect dra
   assert.equal(await s.pendingCount(), 0)
 })
 
+// An offline edit guarded by getWithVersion() needs the version of the mirrored
+// value. Without it the edit goes out as create-only and the server refuses it
+// as if someone else had changed the file.
+async function editOffline(s, path, value) {
+  const { version, offline } = await s.getWithVersion(path)
+  assert.equal(offline, true)
+  return s.durableWrite(path, value, version ? { ifMatch: version } : { ifNoneMatch: true })
+}
+
+test('an offline edit after only a first plain read is accepted on reconnect', async () => {
+  for (const [path, seeded, edited, kind, read] of [
+    ['note.json', { n: 1 }, { n: 2 }, 'json', 'get'],
+    ['note.txt', 'one', 'two', 'text', 'getText'],
+    ['note.bin', new Blob(['one']), new Blob(['two']), 'blob', 'getBlob'],
+  ]) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed(path, seeded, kind)
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    await s[read](path)
+
+    server.setOnline(false)
+    const { version } = await s.getWithVersion(path, kind)
+    assert.ok(version)
+    await s.durableWrite(path, edited, { ifMatch: version, kind })
+    server.setOnline(true)
+    await s._drain()
+    assert.equal(await s.pendingCount(), 0)
+    assert.deepEqual(server.serverValue(path), edited)
+    assert.deepEqual(conflicts, [])
+  }
+})
+
+test('an offline edit after a refused write was repaired is accepted on reconnect', async () => {
+  for (const refuse of ['conflict', 'rejected']) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    const { version } = await s.getWithVersion('note.json')
+    server.seed('note.json', { n: 'remote' })
+    if (refuse === 'rejected') server.forceWrite('note.json', 422)
+    await assert.rejects(s.durableWrite('note.json', { n: 2 }, { ifMatch: version }))
+    const before = conflicts.length
+
+    server.setOnline(false)
+    assert.deepEqual(await s.get('note.json'), { n: 'remote' })
+    await editOffline(s, 'note.json', { n: 3 })
+    server.setOnline(true)
+    await s._drain()
+    assert.deepEqual(server.serverValue('note.json'), { n: 3 }, refuse)
+    assert.equal(conflicts.length, before, refuse)
+  }
+})
+
+test('undoing an offline delete restores the file without a conflict', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+
+  server.setOnline(false)
+  await s.remove('note.json')
+  assert.equal((await s.getWithVersion('note.json')).value, null)
+  await editOffline(s, 'note.json', { n: 1 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 1 })
+  assert.deepEqual(conflicts, [])
+})
+
+test('an offline undo works whether or not a delete that failed reached the server', async t => {
+  for (const reached of [true, false]) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    const conflicts = []
+    s.onConflict((conflict) => { conflicts.push(conflict); return true })
+    await s.getWithVersion('note.json')
+    const fetch = globalThis.fetch
+    t.after(() => { globalThis.fetch = fetch })
+    globalThis.fetch = async (url, opts) => {
+      if (opts?.method !== 'DELETE') return fetch(url, opts)
+      if (reached) await fetch(url, opts)
+      throw new TypeError('Failed to fetch')
+    }
+    assert.deepEqual(await s.remove('note.json'), { queued: true })
+    assert.equal(server.serverHas('note.json'), !reached)
+
+    server.setOnline(false)
+    await editOffline(s, 'note.json', { n: 1 })
+    await editOffline(s, 'note.json', { n: 2 })
+    server.setOnline(true)
+    await s._drain()
+    assert.equal(await s.pendingCount(), 0)
+    assert.deepEqual(server.serverValue('note.json'), { n: 2 })
+    assert.deepEqual(conflicts, [])
+  }
+})
+
+test('an offline edit still conflicts when the file was deleted elsewhere meanwhile', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+  server.setOnline(false)
+  await editOffline(s, 'note.json', { n: 2 })
+  server.setOnline(true)
+  await globalThis.fetch('/api/storage/apps/1/note.json', { method: 'DELETE' })
+  await s._drain()
+  await waitFor(() => conflicts.length === 1)
+  assert.equal(server.serverHas('note.json'), false)
+})
+
+test('an offline undo still conflicts when the file changed elsewhere meanwhile', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  const conflicts = []
+  s.onConflict((conflict) => { conflicts.push(conflict); return true })
+  await s.getWithVersion('note.json')
+  server.setOnline(false)
+  await s.remove('note.json')
+  await editOffline(s, 'note.json', { n: 1 })
+  server.seed('note.json', { n: 'remote' })
+  server.setOnline(true)
+  await s._drain()
+  await waitFor(() => conflicts.length === 1)
+  assert.deepEqual(server.serverValue('note.json'), { n: 'remote' })
+})
+
+test('a file found removed elsewhere can be re-created offline', async () => {
+  for (const reread of ['get', 'getWithVersion']) {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    server.seed('note.json', { n: 1 })
+    await s.getWithVersion('note.json')
+    await globalThis.fetch('/api/storage/apps/1/note.json', { method: 'DELETE' })
+    await s[reread]('note.json')
+    await waitFor(async () => (await s.get('note.json')) === null)
+
+    server.setOnline(false)
+    await editOffline(s, 'note.json', { n: 2 })
+    server.setOnline(true)
+    await s._drain()
+    assert.deepEqual(server.serverValue('note.json'), { n: 2 }, reread)
+  }
+})
+
+test('a confirmed delete forgets the version, so an offline re-create stays create-only', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('note.json', { n: 1 })
+  await s.getWithVersion('note.json')
+  await s.remove('note.json')
+  assert.equal(server.serverHas('note.json'), false)
+  server.setOnline(false)
+  const { version } = await s.getWithVersion('note.json')
+  assert.equal(version, null)
+  await editOffline(s, 'note.json', { n: 2 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 2 })
+})
+
 test('durableWrite({ifMatch}) sends If-Match and succeeds when the version matches', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
@@ -1953,6 +2242,299 @@ test('useDocument path changes never seed the new document from the previous pat
   }])
 })
 
+test('useDocument ignores a superseded refresh on the same path', async t => {
+  freshEnv()
+  let reads = 0
+  let release
+  const older = new Promise(resolve => { release = resolve })
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2 ? older : { value: reads, version: String(reads) },
+    subscribe: () => () => {},
+  }, 'same.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  assert.equal(await doc.handle.refresh(), 3)
+  release({ value: 2, version: '2' })
+  await pending
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument keeps a subscription update received while refreshing', async t => {
+  freshEnv()
+  let notify
+  let release
+  let reads = 0
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 1
+      ? { value: 1, version: '1' }
+      : new Promise(resolve => { release = resolve }),
+    subscribe: (_, fn) => { notify = fn },
+  }, 'live.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  notify(7)
+  release({ value: 4, version: '4' })
+  await pending
+  assert.equal(doc.state().value, 7)
+  assert.equal(doc.state().controller.base, 7)
+})
+
+// Hold the responses of matching reads. Each held fetch observes the server at
+// call time, like a real request already answered and still in transit.
+// Each test uses its own path, so a previous test's late work never matches.
+// `requested` counts every matching read issued, held or not.
+function holdReads(path) {
+  const inner = globalThis.fetch
+  const held = []
+  let holding = false
+  let skip = 0
+  let requested = 0
+  globalThis.fetch = (url, init = {}) => {
+    const response = inner(url, init)
+    if ((init.method || 'GET') !== 'GET' || !String(url).endsWith(`/${path}`)) return response
+    requested += 1
+    if (!holding) return response
+    if (skip > 0) { skip -= 1; return response }
+    holding = false
+    return new Promise((resolve) => { held.push(() => resolve(response)) })
+  }
+  return {
+    holdNext(after = 0) { holding = true; skip = after },
+    get count() { return held.length },
+    get requested() { return requested },
+    release() { held.shift()() },
+  }
+}
+
+test('useDocument keeps a newer refresh over the older subscription snapshot', async t => {
+  const { server } = freshEnv()
+  server.seed('snapshot.json', { n: 'A' })
+  const s = await newStorage()
+  const reads = holdReads('snapshot.json')
+  reads.holdNext()
+  // The mount refresh reads A and is held; the subscription's initial snapshot
+  // queues behind it on the path lock.
+  const doc = await renderUseDocument(s, 'snapshot.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => reads.count === 1)
+  server.seed('snapshot.json', { n: 'B' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  // The snapshot (cached A) lands while the explicit read of B is pending. It
+  // is a read that began earlier, so it must not cancel the newer refresh.
+  assert.deepEqual(await explicit, { n: 'B' })
+  const latest = await s.getWithVersion('snapshot.json')
+  assert.deepEqual(doc.state().value, { n: 'B' })
+  assert.deepEqual(doc.state().controller.base, { n: 'B' })
+  assert.equal(doc.state().controller.version, latest.version)
+})
+
+test('useDocument keeps a newer refresh over the older snapshot without IndexedDB', async t => {
+  const { server } = freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  server.seed('online.json', { n: 'A' })
+  const s = await newStorage()
+  const reads = holdReads('online.json')
+  // The mount refresh reads A; the snapshot's own read of A is held.
+  reads.holdNext(1)
+  const doc = await renderUseDocument(s, 'online.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => reads.count === 1)
+  server.seed('online.json', { n: 'B' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  assert.deepEqual(await explicit, { n: 'B' })
+  assert.deepEqual(doc.state().value, { n: 'B' })
+  assert.equal(doc.state().controller.version, (await s.getWithVersion('online.json')).version)
+})
+
+test('useDocument keeps a newer refresh over an older background revalidation', async t => {
+  const { server } = freshEnv()
+  server.seed('revalidated.json', { n: 'A' })
+  const s = await newStorage()
+  const reads = holdReads('revalidated.json')
+  const doc = await renderUseDocument(s, 'revalidated.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().value?.n === 'A')
+  // The mount refresh reads A; the subscription's snapshot then serves the
+  // cached A and revalidates it in the background, a second read. That
+  // revalidation joins the path lock only once the snapshot reaches the cache,
+  // which can be after the value above shows A. Wait until it has started, so
+  // the read below queues behind it and it has settled before anything is held.
+  // Otherwise it is the read held below, and get() waits behind it for good.
+  await waitFor(() => reads.requested === 2)
+  await s.getWithVersion('revalidated.json')
+  server.seed('revalidated.json', { n: 'B' })
+  reads.holdNext()
+  // Another reader serves cached A and revalidates in the background; that
+  // fetch observes B and is held.
+  assert.deepEqual(await s.get('revalidated.json'), { n: 'A' })
+  await waitFor(() => reads.count === 1)
+  server.seed('revalidated.json', { n: 'C' })
+  const explicit = doc.handle.refresh()
+  reads.release()
+  assert.deepEqual(await explicit, { n: 'C' })
+  const latest = await s.getWithVersion('revalidated.json')
+  assert.deepEqual(doc.state().value, { n: 'C' })
+  assert.equal(doc.state().controller.version, latest.version)
+})
+
+test('useDocument lets only change deliveries cancel a pending refresh', async t => {
+  for (const [origin, expected] of [['read', 3], ['change', 7]]) {
+    freshEnv()
+    let notify
+    let release
+    let reads = 0
+    const doc = await renderUseDocument({
+      getWithVersion: () => ++reads === 1
+        ? { value: 1, version: '1' }
+        : new Promise(resolve => { release = resolve }),
+      subscribe: (_, fn) => { notify = fn },
+    }, 'tagged.json', { initial: 0 })
+    t.after(doc.cleanup)
+    const pending = doc.handle.refresh()
+    notify(7, { origin })
+    release({ value: 3, version: '3' })
+    await pending
+    assert.equal(doc.state().value, expected, origin)
+    assert.equal(doc.state().controller.base, expected, origin)
+  }
+})
+
+// Hold the response of the next PUT to `path`. The server applies the write at
+// call time; only the acknowledgement waits, like a save still in transit.
+function holdNextWrite(path) {
+  const inner = globalThis.fetch
+  let release = null
+  globalThis.fetch = (url, init = {}) => {
+    const response = inner(url, init)
+    if (release || init.method !== 'PUT' || !String(url).endsWith(`/${path}`)) return response
+    return new Promise((resolve) => { release = () => resolve(response) })
+  }
+  return {
+    get held() { return release != null },
+    release() { release() },
+  }
+}
+
+test('useDocument keeps a refresh queued behind its own pending save', async t => {
+  const { server } = freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  server.seed('acked.json', { n: 'A' })
+  const s = await newStorage()
+  const doc = await renderUseDocument(s, 'acked.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().value?.n === 'A')
+  const write = holdNextWrite('acked.json')
+  const saving = doc.handle.set({ n: 'B' })
+  await waitFor(() => write.held)
+  // Another writer stores C after B. The refresh reads behind the save on the
+  // path lock, so it observes C and must survive the save's acknowledgement
+  // (and the save's own change notification).
+  server.seed('acked.json', { n: 'C' })
+  const explicit = doc.handle.refresh()
+  write.release()
+  await saving
+  assert.deepEqual(await explicit, { n: 'C' })
+  const latest = await s.getWithVersion('acked.json')
+  assert.deepEqual(latest.value, { n: 'C' })
+  assert.deepEqual(doc.state().value, { n: 'C' })
+  assert.deepEqual(doc.state().controller.base, { n: 'C' })
+  assert.equal(doc.state().controller.version, latest.version)
+  assert.equal(doc.state().status, 'ready')
+})
+
+test('useDocument keeps a bridged refresh queued behind a pending save and its echo', async t => {
+  freshEnv()
+  let notify
+  let acknowledge
+  const acked = new Promise(resolve => { acknowledge = resolve })
+  let reads = 0
+  let writing = false
+  // Models the frame bridge: the save's change echo arrives just before its
+  // acknowledgement, and a read issued after the write runs behind both.
+  const doc = await renderUseDocument({
+    getWithVersion: async () => {
+      reads += 1
+      if (reads <= 2) return { value: 1, version: '1' }
+      await acked
+      return { value: 3, version: '3' }
+    },
+    subscribe: (_, fn) => { notify = fn; return () => {} },
+    durableWrite: async (_, value) => {
+      writing = true
+      await acked
+      notify(value, { origin: 'change' })
+      return { durability: 'synced', version: '2' }
+    },
+  }, 'bridged.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const saving = doc.handle.set(2)
+  await waitFor(() => writing)
+  const explicit = doc.handle.refresh()
+  acknowledge()
+  await saving
+  assert.equal(await explicit, 3)
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument still drops a refresh that reads before the save is written', async t => {
+  freshEnv()
+  let reads = 0
+  let releaseCasRead
+  let releaseRefresh
+  const doc = await renderUseDocument({
+    getWithVersion: () => {
+      reads += 1
+      if (reads === 1) return { value: 1, version: '1' }
+      if (reads === 2) return new Promise(resolve => { releaseCasRead = resolve })
+      return new Promise(resolve => { releaseRefresh = resolve })
+    },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'before-save.json', { initial: 0 })
+  t.after(doc.cleanup)
+  // The edit is applied and its version read is pending. A refresh issued now
+  // is ordered before the save's write, so it reads the pre-save document.
+  const saving = doc.handle.set(2)
+  await waitFor(() => reads === 2)
+  const explicit = doc.handle.refresh()
+  releaseCasRead({ value: 1, version: '1' })
+  await saving
+  releaseRefresh({ value: 1, version: '1' })
+  assert.equal(await explicit, 2)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().controller.version, '2')
+})
+
+test('useDocument keeps a finished save when an earlier refresh rejects', async t => {
+  freshEnv()
+  let reads = 0
+  let reject
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2
+      ? new Promise((_, fail) => { reject = fail })
+      : { value: 1, version: '1' },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'late.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  await doc.handle.set(2)
+  reject(new Error('old read'))
+  await assert.rejects(pending, /old read/)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
+})
+
 test('useDocument ignores a late refresh from the previous path', async () => {
   freshEnv()
   const { createUseDocument } = await runtimeExports()
@@ -2190,4 +2772,127 @@ test('storage names keep the server file they name today and refused names fail 
   requested.length = 0
   await other.get('langs/C#.json').catch(() => null)
   assert.deepEqual(requested, ['langs/C#.json'])
+})
+
+function storedOutcomes() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mobius-outbox')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const all = open.result.transaction('write_outcomes').objectStore('write_outcomes').getAll()
+      all.onsuccess = () => { open.result.close(); resolve(all.result) }
+    }
+  })
+}
+
+// Counts the records a walk of `storeName` copies onto the main thread while `run` works.
+async function recordsWalked(storeName, run) {
+  const real = IDBObjectStore.prototype.openCursor
+  let walked = 0
+  IDBObjectStore.prototype.openCursor = function openCursor(...args) {
+    const request = real.apply(this, args)
+    if (this.name === storeName) {
+      request.addEventListener('success', () => { if (request.result) walked += 1 })
+    }
+    return request
+  }
+  try { await run() } finally { IDBObjectStore.prototype.openCursor = real }
+  return walked
+}
+
+test('only a refused write keeps its value in its receipt', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  await s.set('saved.json', { big: true })
+  server.forceWrite('refused.json', 422)
+  await assert.rejects(s.set('refused.json', { mine: true }), (err) => err.code === 'dead_letter')
+  const byPath = Object.fromEntries((await storedOutcomes()).map((rec) => [rec.path, [rec.state, rec.refusedValue]]))
+  assert.deepEqual(byPath, { 'saved.json': ['confirmed', null], 'refused.json': ['rejected', { mine: true }] })
+})
+
+test('a save reads no receipts until there are too many, then drops the old ones and never an unhandled failure', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  await (await newStorage('10')).set('other.json', 1)
+  server.forceWrite('refused.json', 422)
+  await assert.rejects(s.set('refused.json', { mine: true }), (err) => err.code === 'dead_letter')
+  const save = async (count) => { for (let n = 0; n < count; n += 1) await s.set('a.json', n) }
+  assert.equal(await recordsWalked('write_outcomes', () => save(199)), 0)
+  assert.equal(await recordsWalked('write_outcomes', () => save(1)), 201, 'its own receipts, not the other app\'s')
+  const kept = await storedOutcomes()
+  assert.equal(kept.length, 101)
+  assert.ok(kept.some((rec) => rec.path === 'refused.json') && kept.some((rec) => rec.path === 'other.json'))
+  assert.equal(await recordsWalked('write_outcomes', () => save(50)), 0)
+})
+
+test('a folder listing reads the saved copies of that folder only, and none when it brings no bodies', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const other = await newStorage('10')
+  for (const path of ['notes/a.json', 'notes/b.json', 'notes-old/c.json', 'big.json']) await s.set(path, { path })
+  await other.set('mail/d.json', 1)
+  assert.equal(await recordsWalked('cache', () => s.list('notes')), 0)
+  assert.equal(await recordsWalked('cache', () => s.list('notes', { includeContent: true })), 2)
+  server.setOnline(false)
+  const offline = await s.list('notes', { includeContent: true })
+  assert.deepEqual(offline.map((entry) => [entry.name, entry.content.path]), [['a.json', 'notes/a.json'], ['b.json', 'notes/b.json']])
+  assert.equal(server.serverHas('big.json'), true)
+})
+
+// A drain that is held for as long as the caller likes, so writes queue behind it.
+function holdRequests() {
+  const real = globalThis.fetch
+  let release
+  let held = 0
+  const open = new Promise((resolve) => { release = resolve })
+  globalThis.fetch = async (...args) => { held += 1; await open; return real(...args) }
+  return { held: () => held, release: () => { globalThis.fetch = real; release() } }
+}
+
+function putOutcomes(records) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mobius-outbox')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const tx = open.result.transaction('write_outcomes', 'readwrite')
+      for (const record of records) tx.objectStore('write_outcomes').put(record)
+      tx.oncomplete = () => { open.result.close(); resolve() }
+    }
+  })
+}
+
+test('cutting back the receipts keeps the one a write is still waiting for', async () => {
+  freshEnv()
+  const s = await newStorage()
+  await s.set('seed.json', 0)
+  const [seed] = await storedOutcomes()
+  // Unhandled refusals are never dropped, so the cut reaches the newest disposable receipts.
+  await putOutcomes(Array.from({ length: 199 }, (_, n) => ({
+    ...seed, key: `${seed.key}-refused-${n}`, writeId: `refused-${n}`, path: `r${n}.json`, state: 'rejected',
+  })))
+  const requests = holdRequests()
+  const draining = s.set('other.json', 1)
+  await waitFor(() => requests.held() === 1)
+  const first = s.durableWrite('note.json', 'first')
+  const refused = assert.rejects(first, (err) => err.code === 'superseded')
+  await waitFor(async () => (await s.pendingCount()) === 2)
+  const second = s.durableWrite('note.json', 'second')
+  await waitFor(async () => (await storedOutcomes()).some((rec) => rec.path === 'note.json'))
+  requests.release()
+  await refused
+  assert.equal((await second).durability, 'synced')
+  await draining
+})
+
+test('a write whose receipt is gone is reported as unconfirmed, never as synced', async () => {
+  freshEnv()
+  const s = await newStorage()
+  const real = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function get(key) {
+    return real.call(this, this.name === 'write_outcomes' ? 'dropped by another tab' : key)
+  }
+  try {
+    await assert.rejects(s.durableWrite('note.json', 'mine'), (err) => err.code === 'unconfirmed' && err.retryable === true)
+    assert.deepEqual(await s.set('plain.json', 'mine'), { queued: true })
+  } finally { IDBObjectStore.prototype.get = real }
 })

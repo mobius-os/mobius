@@ -2,7 +2,7 @@
 import { createPortal } from 'react-dom'
 import { FolderShared } from '@openai/apps-sdk-ui/components/Icon'
 import useSharedFolders from '../../hooks/useSharedFolders.js'
-import { stopEverywhere } from '../../lib/sharedFolders/folderActions.js'
+import { withSharedFolderHost } from '../../lib/sharedFolders/deferredHost.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 export default function SharedFolderActivity() {
@@ -17,7 +17,7 @@ export default function SharedFolderActivity() {
       className="screen-control-button screen-control-button--active shared-folder-activity"
       aria-label={`Agent is using ${where}. Stop sharing folders on every device.`}
       title="Pause every shared folder, on every device"
-      onClick={() => { void stopEverywhere() }}
+      onClick={() => { void withSharedFolderHost(host => host.stopEverywhere()) }}
     >
       <FolderShared width={18} height={18} aria-hidden="true" />
       <span className="shared-folder-activity__label">

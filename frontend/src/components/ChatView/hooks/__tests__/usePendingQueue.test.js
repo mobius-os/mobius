@@ -192,6 +192,17 @@ test('confirmQueued can replace optimistic content with the server canonical row
   assert.equal(list[0].position, 2)
 })
 
+test('confirming an edit that removed the last file clears the row\'s file list', () => {
+  const { result } = renderHook(usePendingQueue)
+  result.current.add(fixtureMsg({ cid: 'edited', attachments: [{ name: 'photo.png' }] }))
+  result.current.confirmQueued('edited', { ts: 5 })
+  assert.equal(result.current.pendingMessagesRef.current[0].attachments.length, 1, 'a bare acknowledgement keeps the files')
+  result.current.confirmQueued('edited', { serverMsg: { role: 'user', cid: 'edited', ts: 5, content: 'text only' } })
+  const [row] = result.current.pendingMessagesRef.current
+  assert.equal(row.attachments, undefined)
+  assert.equal(row.content, 'text only')
+})
+
 test('promoteByCid returns the matching entry and removes it', () => {
   const { result } = renderHook(usePendingQueue)
   result.current.add(fixtureMsg({ cid: 'a', ts: 1 }))

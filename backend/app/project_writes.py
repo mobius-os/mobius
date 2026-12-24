@@ -19,7 +19,9 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
-   lands (``ChangedMeanwhile``). Before anything changes, the attempt makes
+   lands (``ChangedMeanwhile``). A move's new file never takes a name a file
+   was saved to directly meanwhile (``DestinationTaken``). Before anything
+   changes, the attempt makes
    sure it could take back whatever it writes or removes
    (``Attempt.prepare``); where it could not, nothing lands. If a write or
    the commit fails, every
@@ -144,9 +146,11 @@ class Landing:
   folders: frozenset[Path]
   # Held to this plan (a member's changeset; see the module docstring).
   held_to_plan: bool = False
-  # Held to the plan: the large originals kept as copies, by the write's
-  # place in ``writes``, with what each copy puts on the volume (the rest
-  # are links), and the writes left out because there is no room for theirs.
+  # Held to the plan, by the write's place in ``writes``: every large
+  # original kept, with the bytes the store then holds for it; those kept as
+  # copies, which put those bytes on the volume anew (the rest are links);
+  # and the writes left out because there is no room for their copy.
+  originals: dict[int, int] = field(default_factory=dict)
   copies: dict[int, int] = field(default_factory=dict)
   left_out: frozenset[int] = frozenset()
 
@@ -156,14 +160,15 @@ class Landing:
 
   def volume_bytes(self) -> int:
     """At most what landing puts on the volume before it frees anything:
-    the versions it keeps, the large originals it copies, every file it
-    writes in whole (a replaced file is freed only once the new one is in
-    place), and the folders it makes."""
+    the versions it keeps, the large originals it copies and the folder of
+    each one kept, every file it writes in whole (a replaced file is freed
+    only once the new one is in place), and the folders it makes."""
     if not self.writes:
       return 0
     return (
       project_versions.keeping_bytes(self.writes[0].project_id, self.kept)
       + sum(self.copies.values())
+      + project_versions.original_folders_bytes(self.writes[0].project_id, len(self.originals))
       + sum(storage_io.on_volume(len(write.content)) for write in self.made() if not write.deletes)
       + len(self.folders) * storage_io.BLOCK_BYTES
     )
@@ -176,6 +181,7 @@ def plan(writes: Sequence[Write]) -> Landing:
   replaced: list[str | None] = []
   kept: dict[str, int] = {}
   folders: set[Path] = set()
+  originals: dict[int, int] = {}
   copies: dict[int, int] = {}
   left_out: set[int] = set()
   for index, write in enumerate(writes):
@@ -190,17 +196,19 @@ def plan(writes: Sequence[Write]) -> Landing:
         size = 0  # removed directly meanwhile: landing refuses (``ChangedMeanwhile``)
       if project_versions.keeps_file_of(size):
         kept[before] = size
-      elif held and not project_versions.links_into_store(source):
-        if not project_versions.room_to_copy(size):
-          left_out.add(index)
-          continue
-        copies[index] = storage_io.on_volume(size)
+      elif held:
+        if not project_versions.links_into_store(source):
+          if not project_versions.room_to_copy(size):
+            left_out.add(index)
+            continue
+          copies[index] = storage_io.on_volume(size)
+        originals[index] = storage_io.on_volume(size)
     if not write.deletes:
       kept[project_versions.revision_of(write.content)] = len(write.content)
       folders.update(storage_io.missing_parent_folders(target))
   return Landing(
     tuple(writes), tuple(replaced), kept, frozenset(folders),
-    held_to_plan=held, copies=copies, left_out=frozenset(left_out),
+    held_to_plan=held, originals=originals, copies=copies, left_out=frozenset(left_out),
   )
 
 
@@ -208,6 +216,15 @@ class ChangedMeanwhile(RuntimeError):
   """A file changed between the caller's check and the write: only a
   process writing the folder directly (outside the source lock) can do that,
   and its edit is never written over unchecked."""
+
+
+class DestinationTaken(ChangedMeanwhile):
+  """A move's new path was taken directly after the caller checked it was
+  free: nothing of the changeset landed, and the file saved there stays."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} was created while a file was being moved there")
+    self.path = path
 
 
 class RollbackIncomplete(RuntimeError):
@@ -277,7 +294,7 @@ def land_many(
       may_copy = not landing.held_to_plan or index in landing.copies
       try:
         held = project_versions.keep_original(
-          write.project_id, source, txn_id=txn_id, path=write.path, may_copy=may_copy,
+          write.project_id, source, planned=before, txn_id=txn_id, path=write.path, may_copy=may_copy,
         )
       except project_versions.NoRoomToKeep:
         if landing.held_to_plan:
@@ -351,7 +368,11 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
               taken is not None and workspace_files.file_revision(taken) != write.replaces):
             raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
         if not write.deletes:
-          written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          mode = 0o755 if write.executable else 0o644
+          if write.moves_from:
+            written = _publish_new(write, target, mode, attempt)
+          else:
+            written = storage_io.atomic_write(target, write.content, mode=mode)
           landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
       with SessionLocal() as db:
         recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
@@ -391,6 +412,18 @@ class _Mutation:
   index: int
   taken: Path | None = None
   published: tuple[int, int] | None = None
+
+
+def _publish_new(write: Write, target: Path, mode: int, attempt: project_versions.Attempt) -> os.stat_result:
+  """Put a move's new file at ``target`` in one step that never replaces
+  anything (``DestinationTaken``). It waits in the attempt's folder until
+  then, so the project never shows it under another name."""
+  storage_io.make_parent_folders(target)
+  made = attempt.write(write.content, mode, target)
+  written = os.lstat(made)
+  if not attempt.put_back(made, target):
+    raise DestinationTaken(write.path)
+  return written
 
 
 def _takes_away(write: Write) -> bool:

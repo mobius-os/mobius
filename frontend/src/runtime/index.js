@@ -29,7 +29,10 @@
 //   window.mobius.ownerGrant.request(action, scope?, body?) -> Promise<boolean> (shell-confirmed; false = cancelled)
 //   window.mobius.keys.showRequestIn(element, key) -> unmark fn; Möbius draws its own card for the app's request for `key` there instead of in a dialog (keySpots.js)
 //   window.mobius.storage.setBlob(path, blob, opts?)-> {synced} | {queued}  opts.contentType; <=25 MiB
-//   window.mobius.storage.remove(path)            -> {synced} | {queued}
+//   window.mobius.storage.remove(path)            -> {synced} | {queued}   (removing an absent path is synced)
+//     set/setText/setBlob/remove reject with DurableWriteError{code:'dead_letter', status} when the server refuses the write;
+//     {queued} is not known to be accepted by the server: saved on this device only, replaced by a newer write on the path
+//     that reports its own outcome, or its receipt is gone.
 //   window.mobius.storage.list(prefix, opts?)     -> entries[]  (best-known compatibility view)
 //     opts.includeContent adds `content` to small JSON file entries in the
 //     server's bounded listing response; exceptional entries remain metadata-only.
@@ -49,6 +52,7 @@
 //     opts.ifMatch=version makes it a CONDITIONAL write; a 412 rejects with DurableWriteError{code:'conflict', retryable:true}.
 //     CAS a file with several writers (agent + cron + UI): getWithVersion -> merge -> durableWrite({ifMatch:version}); on a
 //     'conflict' error re-read + retry (the app owns its merge; the runtime does NOT retry for you). See building-apps.md.
+//     A write that left the queue but whose result was lost rejects with code:'unconfirmed': re-read before saving again.
 //   window.mobius.chat({mount, chatId?, picker?, ...}) -> Promise<handle>
 //     Embeds the real agent chat (ChatView) in a nested iframe inside
 //     `mount`. handle.on('ready'|'message-sent'|'turn-done'|'error', cb),

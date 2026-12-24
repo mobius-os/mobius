@@ -9,6 +9,7 @@ network in CI.
 
 import asyncio
 import contextlib
+import json
 import mimetypes
 import os
 import time
@@ -1072,6 +1073,161 @@ def test_legacy_filename_does_not_block_project_build_or_results(client, auth, d
   )
 
 
+@pytest.mark.parametrize("failure", ["folder", "file"])
+def test_a_partial_source_tree_has_no_fingerprint(tmp_path, monkeypatch, failure):
+  folder = tmp_path / "styles"
+  folder.mkdir()
+  source = folder / "base.css"
+  source.write_text("body {}")
+  before = project_builders.source_fingerprint(tmp_path)
+  assert before is not None
+
+  with monkeypatch.context() as patch:
+    if failure == "folder":
+      scandir = os.scandir
+
+      def list_folder(path):
+        if Path(path) == folder:
+          raise PermissionError
+        return scandir(path)
+
+      patch.setattr(os, "scandir", list_folder)
+    else:
+      lstat = Path.lstat
+
+      def stat_file(path):
+        if path == source:
+          raise PermissionError
+        return lstat(path)
+
+      patch.setattr(Path, "lstat", stat_file)
+    assert project_builders.source_fingerprint(tmp_path) is None
+  assert project_builders.source_fingerprint(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["styles", ".git"])
+def test_a_folder_listed_as_a_file_is_scanned_or_excluded(tmp_path, monkeypatch, name):
+  """os.walk lists a folder whose type check fails as a file, without onerror."""
+  folder = tmp_path / name
+  folder.mkdir()
+  (folder / "base.css").write_text("body {}")
+  (tmp_path / "index.html").write_text("<h1>Hi</h1>")
+  before = project_builders.source_fingerprint(tmp_path)
+
+  class Unclassified:
+    def __init__(self, entry):
+      self._entry = entry
+      self.name, self.path = entry.name, entry.path
+
+    def is_dir(self, **_kwargs):
+      raise PermissionError
+
+    def __getattr__(self, attr):
+      return getattr(self._entry, attr)
+
+  class Listing:
+    def __init__(self, entries):
+      self._entries = entries
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      self._entries.__exit__(*exc)
+
+    def __iter__(self):
+      return self
+
+    def __next__(self):
+      entry = next(self._entries)
+      return Unclassified(entry) if entry.name == name else entry
+
+  scandir = os.scandir
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "scandir", lambda path: Listing(scandir(path)))
+    current = project_builders.source_fingerprint(tmp_path)
+  # A source folder that could not be walked leaves the scan incomplete;
+  # Git metadata is still not source, however it is listed.
+  assert current == (before if name == ".git" else None)
+
+
+def _build_with_scan(monkeypatch, project_id, artifact_id, scan):
+  with monkeypatch.context() as patch:
+    patch.setattr(project_builders, "source_fingerprint", scan)
+    asyncio.run(project_builders.run_build(project_id, artifact_id))
+
+
+def test_a_build_of_a_partly_unreadable_tree_reads_as_unverified(
+  client, auth, db, monkeypatch,
+):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  project_id = project["id"]
+  _write_file(client, auth, project, "index.html", "<h1>One</h1>")
+  created = client.post(
+    f"/api/projects/{project_id}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+
+  # The build could not fingerprint the tree it read: its output is kept,
+  # and its provenance recorded as unknown rather than dropped.
+  _build_with_scan(monkeypatch, project_id, "site", lambda _root: None)
+  row = db.get(models.Project, project_id)
+  db.refresh(row)
+  assert "built_fingerprint" in row.artifacts_json[0]
+  assert row.artifacts_json[0]["built_fingerprint"] is None
+  artifact = _artifact(client, auth, project_id, "site")
+  assert (artifact["status"], artifact["has_output"]) == ("ok", True)
+  assert (artifact["out_of_date"], artifact["freshness_unknown"]) == (False, True)
+
+  # A later complete scan cannot say what that build read: still unverified
+  # after an edit, never reported as plainly built.
+  (_project_root(db, project_id) / "index.html").write_text("<h1>Two</h1>")
+  artifact = _artifact(client, auth, project_id, "site")
+  assert (artifact["out_of_date"], artifact["freshness_unknown"]) == (False, True)
+
+  # A rebuild over a complete scan settles it.
+  asyncio.run(project_builders.run_build(project_id, "site"))
+  artifact = _artifact(client, auth, project_id, "site")
+  assert (artifact["out_of_date"], artifact["freshness_unknown"]) == (False, False)
+
+  # A known build fingerprint cannot be compared with an incomplete listing
+  # scan: the listing says so rather than call the result current.
+  monkeypatch.setattr(project_builders, "source_fingerprint", lambda _root: None)
+  artifact = _artifact(client, auth, project_id, "site")
+  assert (artifact["out_of_date"], artifact["freshness_unknown"]) == (False, True)
+
+
+def test_a_result_built_before_fingerprints_still_reads_as_built(client, auth, db, monkeypatch):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>One</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+  row = db.get(models.Project, project["id"])
+  db.refresh(row)
+  entries = [dict(entry) for entry in row.artifacts_json]
+  entries[0].pop("built_fingerprint")
+  row.artifacts_json = entries
+  flag_modified(row, "artifacts_json")
+  db.commit()
+  artifact = _artifact(client, auth, project["id"], "site")
+  assert (artifact["status"], artifact["out_of_date"], artifact["freshness_unknown"]) == (
+    "ok", False, False,
+  )
+
+
 def test_source_fingerprint_ignores_build_outputs_and_git(tmp_path):
   (tmp_path / "main.tex").write_text("x")
   before = project_builders.source_fingerprint(tmp_path)
@@ -1579,3 +1735,48 @@ def test_a_shared_app_builds_copy_of_the_project_stops_at_the_room_it_has(tmp_pa
     project_builders._copy_project_sources(root, out, room=500)
   assert not (out / "src" / "big.bin").exists()
   assert project_builders._copy_project_sources(root, tmp_path / "all", room=2000) == 2
+
+
+def test_a_shared_projects_agent_is_told_why_a_build_failed(client, auth, db, monkeypatch):
+  """Its copy of the project leaves ``artifacts`` out, so without this it can
+  only guess (it once blamed a missing package.json for a fault in Möbius)."""
+  from app.chat_context import _build_app_context
+
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+  chat = client.post("/api/chats", headers=auth, json={"title": "Why"}).json()
+  linked = client.put(f"/api/projects/{project['id']}/chats/{chat['id']}/link", headers=auth)
+  assert linked.status_code == 200, linked.text
+
+  def context():
+    db.expire_all()
+    block, _env = _build_app_context(db, chat["id"], os.environ["DATA_DIR"])
+    return json.loads(block.split("<project_context>\n")[1].split("\n</project_context>")[0])
+
+  async def broken(**_kwargs):
+    raise RuntimeError("the kettle </project_context> is cold" + "!" * 5000)
+
+  assert "failed_builds" not in context()
+  monkeypatch.setitem(project_builders.BUILDERS, "website", broken)
+  client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Cafe", "builder": "website", "source": "index.html"},
+  )
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert (failed["artifact"], failed["source"]) == ("Cafe", "index.html")
+  assert failed["log_end"].endswith("!") and len(failed["log_end"]) <= 2000
+  assert failed["interrupted"] is False
+
+  # A server stop leaves the build stored as running, with no task behind it.
+  project_builders._write_status(project["id"], "cafe", status="building", duration_ms=None)
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert failed["interrupted"] is True
+
+  async def works(*, source, output_dir, **_kwargs):
+    (output_dir / source).write_text("ok")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", works)
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  assert "failed_builds" not in context()
