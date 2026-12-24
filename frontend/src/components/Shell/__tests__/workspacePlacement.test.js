@@ -881,7 +881,7 @@ test('a project chat tab gets the same chat services as a shell pane, /new inclu
   const projectProps = paneChatViewPropNames(projectChat)
   // Draft-first New chat lives only in the Möbius workspace: a project
   // creates its chats through the project before opening them.
-  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatRetry'])
+  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatChoice', 'onNewChatRetry'])
   const missing = [...paneChatViewPropNames(paneChat)]
     .filter(name => !paneOnly.has(name) && !projectProps.has(name))
   assert.deepEqual(missing, [], 'project chat tabs miss pane chat props')

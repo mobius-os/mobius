@@ -2893,3 +2893,126 @@ def test_a_combined_save_sent_again_is_recognized_too(client, auth, db):
   _save(client, auth, project, "notes.md", "A\nb\nlast\n", _rev("A\nb\nC\n"))
   again = _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened)
   assert again.json()["content"] == "A\nb\nlast\n"
+
+
+# -- the replaced person's note -----------------------------------------------------
+
+def _save_over(client, headers, project_id, path, content, *, current, opened):
+  """A save of text typed on ``opened`` that replaces ``current``."""
+  response = client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers=headers,
+    json={"content": content, "expected_revision": _rev(current), "opened_revision": _rev(opened)},
+  )
+  assert response.status_code == 200, response.text
+
+
+def _replaced(client, auth, db, opened, mine, theirs, path="AGENTS.md"):
+  """The owner's ``mine`` replaced by a member's ``theirs``, both typed on
+  ``opened``: the project, the member, its folder and the owner's note."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  _save(client, auth, project_id, path, opened, None)
+  _save(client, auth, project_id, path, mine, _rev(opened))
+  _save_over(client, mo, project_id, path, theirs, current=mine, opened=opened)
+  [note] = _notes(client, auth, project_id)
+  return project_id, mo, root / path, note
+
+
+def _notes(client, headers, project_id):
+  return client.get(f"/api/projects/{project_id}/clashes", headers=headers).json()["notes"]
+
+
+def _bring_back(client, headers, project_id, note):
+  response = client.post(f"/api/projects/{project_id}/clashes/{note['id']}", headers=headers, json={"action": "restore"})
+  assert response.status_code == 200, response.text
+
+
+def test_bringing_an_edit_back_returns_only_the_replaced_lines_and_the_note_quotes_them(client, auth, db):
+  from app import edit_clashes
+  project_id, mo, file, note = _replaced(
+    client, auth, db, "title\na\nb\nc\nend\n", "title\nmy a\nmy b\nc\nend\n",
+    "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n",
+  )
+  assert note["text"] == {"places": [{"mine": "my a\nmy b", "theirs": "sam a\nsam b"}], "cut": False}
+  row = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  assert edit_clashes.note_title(row) == "Your edit in Instructions was replaced"
+  db.rollback()
+  assert _notes(client, mo, project_id) == []  # only the person whose lines were replaced
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "TITLE\nmy a\nmy b\nsam c\nend\nsam's new rule\n"
+  # The other person is told the same way, and can answer the same way.
+  [theirs] = _notes(client, mo, project_id)
+  assert theirs["text"]["places"] == [{"mine": "sam a\nsam b", "theirs": "my a\nmy b"}]
+  _bring_back(client, mo, project_id, theirs)
+  assert file.read_text() == "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n"
+
+
+def test_an_edit_is_brought_back_into_a_file_that_changed_again(client, auth, db):
+  opened, theirs = "a\nb\nc\nd\n", "sam a\nb\nc\nd\n"
+  project_id, mo, file, note = _replaced(client, auth, db, opened, "my a\nb\nc\nd\n", theirs)
+  # Again on the same line, and on another one.
+  again = "sam a again\nb\nc\nsam d\n"
+  _save(client, mo, project_id, "AGENTS.md", again, _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nc\nsam d\n"
+  assert [note["text"]["places"] for note in _notes(client, mo, project_id)] == [[{"mine": "sam a again", "theirs": "my a"}]]
+
+
+def test_every_line_replaced_in_a_file_that_changed_again_can_be_brought_back(client, auth, db):
+  theirs = "sam a\nb\nsam c\n"
+  project_id, mo, file, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nmy c\n", theirs)
+  # Only one of the two replaced lines changes again.
+  _save(client, mo, project_id, "AGENTS.md", "sam a\nb\nsam c again\n", _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nmy c\n"
+  [answer] = _notes(client, mo, project_id)
+  assert answer["text"]["places"] == [{"mine": "sam a", "theirs": "my a"}, {"mine": "sam c again", "theirs": "my c"}]
+  _bring_back(client, mo, project_id, answer)
+  assert file.read_text() == "sam a\nb\nsam c again\n"
+
+
+def test_a_reworded_section_comes_back_once(client, auth, db):
+  section = "## Style\nshort\n{}\nno jargon\n"
+  _project_id, _mo, file, note = _replaced(
+    client, auth, db, "title\n", "title\n" + section.format("plain words"), "title\n" + section.format("simple words"),
+  )
+  assert note["text"]["places"] == [{"mine": "plain words", "theirs": "simple words"}]
+  _bring_back(client, auth, _project_id, note)
+  assert file.read_text() == "title\n" + section.format("plain words")
+
+
+def test_a_note_quotes_no_mere_blank_lines(client, auth, db):
+  *_rest, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nc\n\n", "sam a\nb\nc\n")
+  assert note["text"]["places"] == [{"mine": "my a", "theirs": "sam a"}]
+
+
+def test_a_line_brought_back_beside_an_added_one_replaces_nobody(client, auth, db):
+  project_id, mo, file, note = _replaced(client, auth, db, "a\n", "a\nmy line\n", "a\nsam's line\n")
+  assert note["text"]["places"] == [{"mine": "my line", "theirs": ""}]
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "a\nsam's line\nmy line\n"
+  assert _notes(client, mo, project_id) == []
+
+
+def test_a_long_replaced_text_is_quoted_in_part(client, auth, db):
+  long = "x" * 5000
+  *_rest, note = _replaced(client, auth, db, "a\n", f"{long}\n", "b\n")
+  assert note["text"] == {"places": [{"mine": "x" * 1000, "theirs": "b"}], "cut": True}
+
+
+def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(client, auth, db):
+  opened = '{\n"a": 1,\n"b": 2\n}\n'
+  mine = '{\n"a": [1,\n2],\n"b": 2\n}\n'
+  project_id, _mo, file, note = _replaced(client, auth, db, opened, mine, '{\n"a": 5\n}\n', path="data.json")
+  _bring_back(client, auth, project_id, note)
+  json.loads(file.read_text())
+
+
+@pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+  """Not text, no longer kept, or too long to compare: the note still shows."""
+  from app import edit_clashes
+  project_id = _project(client, auth)
+  mine = project_versions.keep(project_id, b"mine\n")
+  kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
+  row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
+  assert edit_clashes.note_view(row)["text"] is None

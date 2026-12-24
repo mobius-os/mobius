@@ -3,8 +3,10 @@ import { redactDiagnosticText } from './diagnosticRedaction.js'
 import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
+// Refusals the owner can clear by trying again: Git's lock usually goes away by
+// itself, and its message says what to ask an agent for when it does not.
 const REVIEW_AGAIN = new Set([
-  'update_plan_stale', 'update_plan_invalid', 'activation_changed',
+  'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'platform_source_locked',
 ])
 
 function repairTarget({ preview, platform }) {

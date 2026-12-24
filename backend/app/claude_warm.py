@@ -104,6 +104,7 @@ class TurnCallbacks:
   can_use_tool: Callable
   user_prompt_submit: Callable
   before_key_request: Callable
+  before_app_tool: Callable
   after_tool: Callable
   precompact: Callable
   session_start: Callable
@@ -161,6 +162,13 @@ class HookRouter:
       self._idle("a key request check")
       return {"continue_": True}
     return await turn.before_key_request(hook_input, tool_use_id, context)
+
+  async def before_app_tool(self, hook_input, tool_use_id, context):
+    turn = self._turn
+    if turn is None:
+      self._idle("an app tool check")
+      return {"continue_": True}
+    return await turn.before_app_tool(hook_input, tool_use_id, context)
 
   async def after_tool(self, hook_input, tool_use_id, context):
     turn = self._turn

@@ -26,6 +26,7 @@ import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/Gemin
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
+import ClaudeContextLimit from './ClaudeContextLimit.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
@@ -1128,6 +1129,7 @@ export default function SettingsView({
       onToggleExtraUsage: handleClaudeExtraUsage,
       extraUsageBusy: claudeExtraUsage.busy,
       extraUsageResult: claudeExtraUsage.result,
+      contextLimit: <ClaudeContextLimit />,
     } : {}
     const connection = selectedProvider === 'codex' ? (
       <ProviderConnection key={connectionEpoch} provider="codex" name="OpenAI Codex" connected={codexAuthenticated} onDisconnected={() => onProviderDisconnected('codex')}>

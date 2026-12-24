@@ -38,6 +38,7 @@ from app.restart_util import (
   prepare_container_cutover,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 # Event names the admin emit endpoint will accept. This is intentionally not
@@ -243,6 +244,7 @@ def restart_server(
   This owner-auth route is the everyday path for applying backend code/config
   changes. A broken main app is repaired from outside this process.
   """
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:
