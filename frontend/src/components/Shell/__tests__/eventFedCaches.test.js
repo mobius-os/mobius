@@ -8,7 +8,7 @@ const KEY = ['auth', 'providers', 'status']
 
 for (const queryKey of [
   ['theme'], ['models', 'registry'], KEY, ['settings'], ['app-source', '1'],
-  ['chat-app-artifacts', 'chat'], ['chat-activity', 'chat'],
+  ['chat-app-artifacts', 'chat'], ['chat-activity', 'chat'], ['notifications', 'approvals'],
   ['projects', 'files', 'project'], ['projects', 'git', 'project'],
 ]) {
   test(`reconnect refetches missed updates for ${queryKey.join('/')}`, async () => {

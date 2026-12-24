@@ -31,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import models
+from app.chat_message_content import strip_upload_augmentation
 from app.timeutil import now_naive_utc
 
 STAMP = "_owner_typed"
@@ -44,6 +45,7 @@ NOT_FOUND = "The cited message is not in this chat's transcript yet."
 AMBIGUOUS = "More than one message has that cid. Cite it by its index instead."
 NOT_OWNER_TYPED = ("The cited message was not typed by the owner in their own session, "
                    "or it changed since. Ask with an approval card instead.")
+NO_WORDS = "The cited message is only attached files. Ask with an approval card instead."
 
 
 class OwnerMessageCitation(BaseModel):
@@ -177,5 +179,9 @@ def verify(db: Session, principal, citation: OwnerMessageCitation) -> dict:
   if mark is None or mark["owner_id"] != principal.owner.id:
     raise HTTPException(403, NOT_OWNER_TYPED)
   content = _plain_owner_text(body)
+  words = strip_upload_augmentation(content)
+  if not words:
+    raise HTTPException(403, NO_WORDS)
   return {"chat_id": citation.chat_id, "cid": body["cid"], "index": index, "typed_at": mark["at"],
-          "content_sha256": content_sha256(content), "excerpt": content[:EXCERPT_CHARS]}
+          "content_sha256": content_sha256(content),
+          "excerpt": words[:EXCERPT_CHARS]}

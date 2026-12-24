@@ -86,7 +86,34 @@ def test_default_choices_remove_the_file(client, auth, shared):
   assert not (shared / "customization.json").exists()
 
 
-def test_offered_accents_come_from_existing_themes():
+def test_the_default_accent_is_the_one_the_theme_has(client, auth, shared):
+  read = lambda: client.get("/api/theme/customization", headers=auth).json()
+  assert read()["theme_accent"] == "#8b6cf7"
+  (shared / "theme.css").write_text(LOOK)
+  assert read()["theme_accent"] == "#ff0000"
+  # A choice laid over the theme never changes what its default is.
+  client.put("/api/theme/customization", headers=auth, json={"accent": "#8e8e93"})
+  assert read()["theme_accent"] == "#ff0000"
+
+
+@pytest.mark.parametrize("css, accent", [
+  (":root { --text: #111111; }", "#8b6cf7"),
+  (":root { --accent: oklch(0.7 0.2 40); }", None),
+  ("html { --accent: #ff0000; }", None),
+  ("@media (prefers-color-scheme: light) { :root { --accent: #ff0000; } }", None),
+  (":root { --accent: #ff0000;", None),
+])
+def test_an_accent_it_cannot_read_is_never_passed_off_as_the_default(css, accent):
+  assert theme_custom.theme_accent(css, "dark") == accent
+
+
+def test_gray_is_an_accent_of_its_own(client, auth, shared):
+  res = client.put("/api/theme/customization", headers=auth, json={"accent": "#8e8e93"})
+  assert res.status_code == 200, res.text
+  assert "--accent: #8e8e93" in res.json()["css"]
+
+
+def test_offered_choices():
   assert list(theme_custom.ACCENTS)[0] == "#8b6cf7"
   assert set(theme_custom.choices()["corners"]) == {"sharp", "default", "round"}
   assert theme_custom.choices()["sidebar"] == ["shown", "icons", "hidden", "auto"]

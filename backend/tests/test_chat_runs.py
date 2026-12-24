@@ -963,3 +963,50 @@ def test_physical_recovery_replays_device_context_without_synthetic_history():
       "reason": "restart", "control_id": "recovery-control",
       "supersedes_run_token": "recovery-park",
     }
+
+
+def test_a_hosted_helpers_cost_lands_after_its_turn_marked_as_an_estimate():
+  """The host reports a helper's cost after the turn's own metrics: it lands
+  on the same run, marked an estimate, and a compatible provider's engine
+  price is never kept."""
+  import concurrent.futures
+  from app.chat import _record_host_cost
+  from app.usage_metrics import cost_is_estimate, normalize_claude_helper_usage
+
+  class Claude:
+    def measured_run_accounting(self, cost, usage):
+      return cost, usage
+
+  class Compatible:
+    def measured_run_accounting(self, cost, usage):
+      return None, usage
+
+  _seed_chat("r-host-cost")
+  usage = normalize_claude_helper_usage([_helper_call()], duration_ms=5)
+  for run_id, provider in (("rt-hosted", Claude()), ("rt-compat", Compatible())):
+    _seed_run(run_id, "r-host-cost")
+    get_writer().submit(RecordRunMetrics(
+      chat_id="r-host-cost", run_token=run_id, provider_session_id=None,
+      cost_usd=None, usage=usage,
+    )).result(timeout=5)
+    report = concurrent.futures.Future()
+    report.set_result(0.25)
+    _record_host_cost(provider, "r-host-cost", run_id, usage, report)
+  get_writer().submit(RecordRunMetrics(
+    chat_id="r-host-cost", run_token="rt-compat", provider_session_id=None,
+  )).result(timeout=5)  # drains the writer behind the reports
+
+  db = SessionLocal()
+  try:
+    runs = {run.id: run for run in db.query(models.ChatRun).filter(
+      models.ChatRun.chat_id == "r-host-cost").all()}
+    hosted = runs["rt-hosted"]
+    assert (hosted.cost_usd, cost_is_estimate(hosted.usage_json)) == (0.25, True)
+    assert hosted.input_tokens == usage["input_tokens"]
+    assert runs["rt-compat"].cost_usd is None
+  finally:
+    db.close()
+
+
+def _helper_call():
+  return {"input_tokens": 5, "output_tokens": 2, "cache_read_input_tokens": 40}

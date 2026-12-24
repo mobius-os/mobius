@@ -11,7 +11,7 @@ import {
   wheelScrollPans,
   zoomImageAround,
 } from './imageTransform.js'
-import { gallerySwipeTarget } from './imageGallery.js'
+import { gallerySwipeTarget, imageDownloadName } from './imageGallery.js'
 import {
   captureLayoutSpace,
   clientLengthToLayout,
@@ -441,8 +441,7 @@ export default function ImageLightboxViewer({
       const response = await fetch(activeSrc)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const blob = await response.blob()
-      const urlPath = new URL(activeSrc, location.origin).pathname
-      saveBlobAs(blob, urlPath.split('/').pop() || 'image.png')
+      saveBlobAs(blob, imageDownloadName(activeSrc, activeAlt, location.origin))
     } catch {
       setDownloadError(true)
       setTimeout(() => setDownloadError(false), 3000)

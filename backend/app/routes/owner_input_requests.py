@@ -16,7 +16,10 @@ from sqlalchemy.orm import Session
 
 from app import models, owner_input_requests as requests
 from app.database import get_db
-from app.deps import Principal, get_agent_run_principal, refuse_app_agent, reject_cross_site
+from app.deps import (
+  Principal, get_agent_run_principal, get_principal, refuse_app_agent, reject_cross_site,
+  require_account_owner, require_owner_input_principal,
+)
 from app.agent_work_claims import claim_work
 from app.resource_access import get_active_chat_for_principal
 
@@ -56,6 +59,16 @@ class RequestEdit(BaseModel):
       },
       exclude_none=True,
     )
+
+
+@router.get("/input-requests/approvals", dependencies=[Depends(require_account_owner)])
+def list_open_approvals(
+  principal: Principal = Depends(get_principal), db: Session = Depends(get_db),
+):
+  """The owner's own list of the approvals open in every chat. Never an
+  agent's, an app's or a guest's: each asks and answers inside one chat."""
+  require_owner_input_principal(principal)
+  return requests.open_approvals(db)
 
 
 @router.post("/{chat_id}/input-requests", dependencies=[Depends(reject_cross_site)])

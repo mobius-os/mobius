@@ -175,7 +175,7 @@ test('one or many helpers start folded and reveal individually openable conversa
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
   // Rows open only under a chat's preview owner (HelperPanelHost).
-  const row = helper => renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
+  const row = helper => renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, isOpen: () => false } }, h(WaitingChip, {
     chatId: 'parent-chat', helpers: [helper], handoff: { kind: 'automatic', reason: 'helpers' },
   })))
   const running = { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' }

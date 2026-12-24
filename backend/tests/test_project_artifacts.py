@@ -9,6 +9,7 @@ network in CI.
 
 import asyncio
 import contextlib
+import json
 import mimetypes
 import os
 import time
@@ -1579,3 +1580,42 @@ def test_a_shared_app_builds_copy_of_the_project_stops_at_the_room_it_has(tmp_pa
     project_builders._copy_project_sources(root, out, room=500)
   assert not (out / "src" / "big.bin").exists()
   assert project_builders._copy_project_sources(root, tmp_path / "all", room=2000) == 2
+
+
+def test_a_shared_projects_agent_is_told_why_a_build_failed(client, auth, db, monkeypatch):
+  """Its copy of the project leaves ``artifacts`` out, so without this it can
+  only guess (it once blamed a missing package.json for a fault in Möbius)."""
+  from app.chat_context import _build_app_context
+
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+  chat = client.post("/api/chats", headers=auth, json={"title": "Why"}).json()
+  linked = client.put(f"/api/projects/{project['id']}/chats/{chat['id']}/link", headers=auth)
+  assert linked.status_code == 200, linked.text
+
+  def context():
+    db.expire_all()
+    block, _env = _build_app_context(db, chat["id"], os.environ["DATA_DIR"])
+    return json.loads(block.split("<project_context>\n")[1].split("\n</project_context>")[0])
+
+  async def broken(**_kwargs):
+    raise RuntimeError("the kettle </project_context> is cold" + "!" * 5000)
+
+  assert "failed_builds" not in context()
+  monkeypatch.setitem(project_builders.BUILDERS, "website", broken)
+  client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Cafe", "builder": "website", "source": "index.html"},
+  )
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  [failed] = context()["failed_builds"]["artifacts"]
+  assert (failed["artifact"], failed["source"]) == ("Cafe", "index.html")
+  assert failed["log_end"].endswith("!") and len(failed["log_end"]) <= 2000
+
+  async def works(*, source, output_dir, **_kwargs):
+    (output_dir / source).write_text("ok")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", works)
+  asyncio.run(project_builders.run_build(project["id"], "cafe"))
+  assert "failed_builds" not in context()

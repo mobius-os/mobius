@@ -2,14 +2,16 @@
    without a tap, in a fixed-height strip. */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { click, h, mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: ActivityStretch } = await vite.ssrLoadModule('/src/components/ChatView/ActivityStretch.jsx')
-const { viewedImagesLabel } = await vite.ssrLoadModule('/src/components/ChatView/ViewedImages.jsx')
+const { default: ViewedImages, viewedImagesLabel } = await vite.ssrLoadModule('/src/components/ChatView/ViewedImages.jsx')
+const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { groupActivityRuns } = await vite.ssrLoadModule('/src/components/ChatView/activityGrouping.js')
 
 const view = (path, status = 'done', id = path) => ({
@@ -88,4 +90,156 @@ test('a settled Codex turn read back compactly keeps a tile for each of its view
   assert.match(html, /Viewed 3 images/)
   assert.equal(html.match(/role="listitem"/g)?.length, 3)
   for (const i of [0, 1, 2]) assert.match(html, new RegExp(`logo-${i}\\.png, loading`))
+})
+
+// Mounts `render` over a server whose picture files are all gone; `stored`
+// answers the read of the step's own saved result.
+const picture = 'data:image/png;base64,aGVsbG8='
+const savedPicture = async () => new Response('{"type":"image","source":{"type":"base64","data":"aGVsbG8=","media_type":"image/png"}}')
+const deletedView = {
+  type: 'tool', tool: 'Read', status: 'done', tool_use_id: 'tu_1',
+  input: '/data/agent-scratch/chat-1/test-failed-1.png',
+  output_truncated: true, output: '{"type": "image", "source": {"type": "base64", "data": "aGV…',
+}
+const strip = item => h(ViewedImages, { entries: [{ item, idx: 0 }], chatId: 'chat-1', surfaceKey: 'm1' })
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+async function withoutFiles(stored, run) {
+  const requested = []
+  const saved = { fetch: globalThis.fetch, Image: window.Image }
+  globalThis.fetch = async (url, options) => {
+    const path = String(url)
+    requested.push(path)
+    if (path.includes('/media-token')) return Response.json({ token: 'media' })
+    if (path.includes('/chats/chat-1/tool-output/tu_1')) return stored(options)
+    return new Response('', { status: 404 })
+  }
+  window.Image = class {
+    async decode() {
+      if (this.src !== picture) throw new Error('gone')
+      Object.assign(this, { naturalWidth: 40, naturalHeight: 30, complete: true })
+    }
+  }
+  try {
+    await run(requested)
+  } finally {
+    unmountAll()
+    globalThis.fetch = saved.fetch
+    window.Image = saved.Image
+  }
+}
+const shown = view => view.container.querySelector('img')?.getAttribute('src')
+const tile = view => view.container.querySelector('.chat__viewed-thumb')?.getAttribute('aria-label')
+
+for (const [name, input] of [
+  ['whose file was deleted', deletedView.input],
+  ['from another chat', '/data/chats/chat-2/uploads/other.png'],
+]) test(`a picture ${name} still shows, from the step's own stored result`, () => withoutFiles(savedPicture, async requested => {
+  const view = mount(strip({ ...deletedView, input }))
+  await settle()
+  assert.equal(shown(view), picture)
+  assert.ok(!requested.some(path => path.includes('/chat-2/')), 'another chat is never asked')
+}))
+
+test('a picture whose stored result is gone too says it has expired, on its tile and in its step', () => (
+  withoutFiles(async () => new Response('', { status: 404 }), async () => {
+    const view = mount(strip(deletedView))
+    await settle()
+    assert.equal(shown(view), undefined)
+    assert.equal(tile(view), 'test-failed-1.png, preview expired')
+    assert.match(view.container.textContent, /Expired/)
+    const step = mount(h(ToolBlock, { t: deletedView, chatId: 'chat-1', disclosureKey: 'expired-step' }))
+    await act(async () => { click(step.container.querySelector('button')) })
+    await settle()
+    assert.match(step.container.textContent, /Preview expired/)
+  })
+))
+
+test('a view whose file was already gone while it ran shows its picture once it is done', () => withoutFiles(savedPicture, async () => {
+  const view = mount(strip({ ...deletedView, status: 'running', output: undefined, output_truncated: undefined }))
+  await settle()
+  assert.equal(shown(view), undefined)
+  assert.equal(tile(view), 'test-failed-1.png, loading', 'the agent may still be writing the file')
+  view.rerender(strip(deletedView))
+  await settle()
+  assert.equal(shown(view), picture)
+}))
+
+test('closing a step stops the download of its stored picture', async () => {
+  let signal
+  await withoutFiles(options => new Promise(() => { signal = options.signal }), async () => {
+    mount(strip(deletedView))
+    await settle()
+    assert.equal(signal.aborted, false)
+  })
+  assert.equal(signal.aborted, true)
+})
+
+test('the opened step shows the stored picture too', () => withoutFiles(savedPicture, async () => {
+  const view = mount(h(ToolBlock, { t: deletedView, chatId: 'chat-1', disclosureKey: 'step' }))
+  await act(async () => { click(view.container.querySelector('button')) })
+  await settle()
+  assert.equal(shown(view), picture)
+}))
+
+test('a step keeps the picture the agent saw after a later step reuses its file name', () => withoutFiles(savedPicture, async requested => {
+  // The path now holds another picture; asking for it would show the wrong one.
+  const view = mount(strip(deletedView))
+  await settle()
+  assert.equal(shown(view), picture)
+  assert.ok(!requested.some(path => path.includes('/media-token')), 'the replaced file is never asked for')
+}))
+
+test('opening the row lists exact paths and leaves the picture to its tile', () => withoutFiles(savedPicture, async () => {
+  const failed = { ...deletedView, tool_use_id: 'tu_2', input: '/tmp/missing.png', output_exit_code: 1 }
+  const view = mount(h(ViewedImages, {
+    entries: [{ item: deletedView, idx: 0 }, { item: failed, idx: 1 }], chatId: 'chat-1', surfaceKey: 'paths',
+  }))
+  await settle()
+  await act(async () => { click(view.container.querySelector('button')) })
+  await settle()
+  const paths = view.container.querySelectorAll('.chat__viewed-path').map(row => row.textContent)
+  assert.deepEqual(paths, [deletedView.input, '/tmp/missing.png (could not be viewed)'])
+  assert.equal(view.container.querySelectorAll('img').length, 1)
+}))
+
+test('opening the row leaves a picture that is still loading alone', async () => {
+  let asked = 0
+  let arrive
+  const arriving = new Promise(resolve => { arrive = resolve })
+  await withoutFiles(async () => { asked += 1; await arriving; return savedPicture() }, async () => {
+    const view = mount(strip(deletedView))
+    await settle()
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => { click(view.container.querySelector('button')) })
+      await settle()
+    }
+    arrive()
+    await settle()
+    assert.equal(asked, 1)
+    assert.equal(shown(view), picture)
+  })
+})
+
+test('a picture that failed to load is tried again when its row or step is opened again', async () => {
+  for (const row of [
+    h(ViewedImages, { entries: [{ item: deletedView, idx: 0 }], chatId: 'chat-1', surfaceKey: 'retry-row' }),
+    h(ToolBlock, { t: deletedView, chatId: 'chat-1', disclosureKey: 'retry-step' }),
+  ]) {
+    let up = false
+    await withoutFiles(() => (up ? savedPicture() : new Response('', { status: 503 })), async () => {
+      const view = mount(row)
+      const toggle = async () => {
+        await act(async () => { click(view.container.querySelector('button')) })
+        await settle()
+      }
+      await toggle()
+      assert.equal(shown(view), undefined)
+      assert.doesNotMatch(view.container.innerHTML || view.container.textContent, /expired/i, 'a busy server is not an expired picture')
+      up = true
+      await toggle()
+      await toggle()
+      assert.equal(shown(view), picture)
+    })
+  }
 })
