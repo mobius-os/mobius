@@ -1337,8 +1337,8 @@ class ModelEntry(BaseModel):
   # rather than waiting for the first provider event to establish the limit.
   context_window: int | None = None
   # Where the provider compacts this model's chats now, when that is a setting
-  # of its own rather than the model's window (Claude). It outranks a finished
-  # run's recorded window.
+  # of its own rather than the model's window (Claude). A finished run that
+  # recorded a smaller window wins over it.
   compact_window: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 

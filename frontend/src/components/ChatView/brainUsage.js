@@ -52,16 +52,16 @@ function positiveCount(value) {
     : null
 }
 
-/** The last finished turn's reading. A model with a compaction size of its own
- * counts up to that instead of the window the turn recorded, which is the
- * model's full one or predates a changed limit. */
+/** The last finished turn's reading, counted up to the smaller of the model's
+ * compaction size and the window the turn recorded. The recorded window ignores
+ * the limit, but Claude Code can use less than the model list's window. */
 function settledSnapshot(snapshot, registry, provider, model) {
   if (snapshot?.provider !== provider) return null
   const compactWindow = positiveCount(registryEntry(registry, provider, model)?.compact_window)
   const recorded = positiveCount(snapshot.context_window)
   return compactWindow === null || recorded === null
     ? snapshot
-    : { ...snapshot, context_window: compactWindow }
+    : { ...snapshot, context_window: Math.min(compactWindow, recorded) }
 }
 
 export function resolvedContextTokenCounts(

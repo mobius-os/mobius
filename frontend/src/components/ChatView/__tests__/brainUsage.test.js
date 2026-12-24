@@ -111,8 +111,11 @@ test('a model with its own compaction size counts up to that, not its full windo
   assert.equal(maximum(settled, 400_000, {
     live: { provider: 'claude', input_tokens: 120_000, context_window: null },
   }), 400_000)
-  // A raised limit applies to the chat's next turn, whatever the last recorded.
-  assert.equal(maximum({ ...settled, context_window: 400_000 }, 700_000), 700_000)
+  // A raised limit shows at once: the recorded window doesn't follow the limit.
+  assert.equal(maximum(settled, 700_000), 700_000)
+  // Claude Code may use less than the model list says; never promise more.
+  assert.equal(maximum({ ...settled, context_window: 200_000 }, 400_000), 200_000)
+  assert.equal(maximum({ ...settled, context_window: 200_000 }, 1_000_000), 200_000)
   // Unknown usage stays unknown.
   assert.equal(maximum({ ...settled, input_tokens: null, context_window: null }, 400_000), undefined)
 })
