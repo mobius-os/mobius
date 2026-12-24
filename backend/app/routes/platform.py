@@ -12,7 +12,8 @@ and merge it with local edits, or record a conflict),
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
 supervisor-handled path as the normal Settings restart),
 ``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
-``GET``/``PUT /channel`` (the release channel this instance follows), and
+``GET``/``PUT /channel`` (the release channel this instance follows),
+``GET``/``PUT /edit-mode`` (whether the agent may change Möbius itself), and
 ``GET /version`` with ``GET /version/diff`` (what the instance follows, the
 code it runs and its local changes, for Settings' Version rows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
@@ -35,17 +36,18 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update, platform_version,
+  platform_auto_update, platform_edit_mode, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
+  Principal,
   authorize_current_owner_detached,
   get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
-  reject_cross_site,
+  get_current_owner_for_full_access_control, get_owner_principal,
+  reject_cross_site, require_installation_owner_control, require_owner_input_principal,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -617,6 +619,33 @@ async def choose_release_channel(
     await asyncio.to_thread(platform_update.set_release_channel, choice.channel)
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  return choice
+
+
+class EditMode(BaseModel):
+  agent_may_change_mobius: bool
+
+
+@router.get("/edit-mode")
+async def get_edit_mode(_: models.Owner = Depends(get_current_owner)) -> EditMode:
+  """Whether the agent may change Möbius itself (``platform_edit_mode``)."""
+  return EditMode(
+    agent_may_change_mobius=await asyncio.to_thread(platform_edit_mode.agent_may_change_mobius),
+  )
+
+
+@router.put("/edit-mode", dependencies=[Depends(reject_cross_site)])
+async def save_edit_mode(
+  choice: EditMode, principal: Principal = Depends(get_owner_principal),
+) -> EditMode:
+  """Save the switch. Only the owner's own input sets it: an agent's or
+  helper's token is refused, so the agent can never turn it on itself, and a
+  shared-browser guest cannot decide it for the owner."""
+  require_owner_input_principal(principal)
+  require_installation_owner_control(principal)
+  await asyncio.to_thread(
+    platform_edit_mode.set_agent_may_change_mobius, choice.agent_may_change_mobius,
+  )
   return choice
 
 

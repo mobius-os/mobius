@@ -1875,3 +1875,104 @@ def test_a_build_a_members_save_queued_waits_until_the_agents_turn_settles(clien
   finally:
     project_autobuild.reset_for_tests()
   assert rounds == [project]
+
+
+# -- files a copy held before the scan could see them --------------------------------
+
+_LOGO_RULES = "assets/*\n!assets/logo.png\n"
+
+
+def _logo_project(client, auth, db):
+  project, mo = _project(client, auth, files={".gitignore": _LOGO_RULES, "app.py": "x\n"})
+  root = _root(db, project)
+  (root / "assets").mkdir()
+  (root / "assets" / "logo.png").write_bytes(b"project logo\n")
+  (root / "assets" / "other.png").write_bytes(b"ignored\n")
+  return project, mo, root
+
+
+def _as_copied_under_rule_2(ws, logo: bytes) -> str:
+  """Make ``ws`` what a copy made and synced under sharing rule 2 looks like:
+  its scan never entered ``assets/``, so the agent's own logo there has no
+  base."""
+  (ws.folder / "assets").mkdir(exist_ok=True)
+  (ws.folder / "assets" / "logo.png").write_bytes(logo)
+  bases = agent_workspaces._read_bases(ws)
+  bases.pop("assets/logo.png", None)
+  agent_workspaces._write_bases(ws, bases)
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": 2}))
+  return ws.chat_id
+
+
+def test_seeding_copies_a_file_included_inside_an_ignored_folder(client, auth, db):
+  project, _mo, _root_dir = _logo_project(client, auth, db)
+  ws = _ws(db, project, "agent-seed-logo")
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert not (ws.folder / "assets" / "other.png").exists()
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+
+
+def test_a_divergent_file_the_earlier_scan_never_saw_survives_the_first_sync(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  _step(ws, take_in=False, builds=True)
+  # Neither copy was made on the other: both stay as they are.
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert report.published == [] and report.incoming == []
+  assert report.kept_private == ["assets/logo.png"] and report.shadowing == ["assets/logo.png"]
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  assert agent_workspaces._holds_unpublished(ws)
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
+
+
+def test_a_held_file_stays_private_while_an_ignore_rule_hides_it_for_a_while(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-hidden"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  assert _step(ws).kept_private == ["assets/logo.png"]
+  # The project ignores the logo for a while, then shares it again.
+  (root / ".gitignore").write_text("assets/\n")
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  (root / ".gitignore").write_text(_LOGO_RULES)
+  report = _step(ws)
+  # The unchanged copy is still the agent's own: nothing of it reaches the project.
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  # An edit the agent makes publishes as usual.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
+
+
+def test_a_matching_file_the_earlier_scan_never_saw_is_agreed_without_publishing(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-same"), b"project logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert report.published == [] and report.incoming == [] and report.kept_private == []
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+  # Agreed, so the project's next version reaches the copy.
+  (root / "assets" / "logo.png").write_bytes(b"project logo v2\n")
+  assert "assets/logo.png" in _step(ws).incoming
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo v2\n"
+
+
+def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  ws = _ws(db, project, "agent-rule2-new")
+  chat_id = _as_copied_under_rule_2(ws, b"agent logo\n")
+  (ws.folder / "notes.md").write_text("new work\n")  # rule 2 published this
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert {o.path for o in report.published} == {"notes.md"}
+  assert (root / "notes.md").read_text() == "new work\n"

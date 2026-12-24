@@ -333,7 +333,7 @@ test('direct chat actions hand focus to the destination composer', () => {
     /focusComposer|beginTouchComposerFocusLease|newChatPresentationRef|requestComposer/,
     'programmatic creation cannot revive the former ID-less composer path')
   const startUserNewChatPresentation = shell.match(
-    /function startUserNewChatPresentation\(\{ forceNew = false \} = \{\}\) \{([\s\S]*?)\n  \}\n\n  \/\/ Materialize/,
+    /function startUserNewChatPresentation\(\{ forceNew = false, fromHistory = false \} = \{\}\) \{([\s\S]*?)\n  \}\n\n  \/\/ Materialize/,
   )?.[1] || ''
   assert.match(startUserNewChatPresentation,
     /if \(pendingNewChatRef\.current\) \{[\s\S]*newChatRequestSeqRef\.current \+= 1[\s\S]*pendingNewChatRef\.current = null[\s\S]*setPendingNewChatToken\(0\)/,
@@ -399,7 +399,7 @@ test('direct chat actions hand focus to the destination composer', () => {
   assert.match(shell, /beforeRestoreRouteRef,\s*beforeDrawerOpenRef,\s*navigationStorage:[\s\S]*?routePath:[\s\S]*?\}\)/)
   assert.match(
     navigationSource,
-    /if \(itemRoute\) \{\s*beforeRestoreRouteRef\?\.current\?\.\(itemRoute\)\s*applyModeDestination\(itemRoute\)/,
+    /\{\s*beforeRestoreRouteRef\?\.current\?\.\(itemRoute\)\s*applyModeDestination\(itemRoute\)/,
     'Back and Forward must reserve the draft keyboard before restoring the destination',
   )
   assert.match(
@@ -407,6 +407,35 @@ test('direct chat actions hand focus to the destination composer', () => {
     /function closeDrawer[\s\S]*beforeRestoreRouteRef\?\.current\?\.\(snapshotRoute\(\)\)[\s\S]*const userBackTraversal = !drawerClosePendingRef\.current[\s\S]*if \(drawerOpenRef\.current && drawerPushedRef\.current\)[\s\S]*beforeRestoreRouteRef\?\.current\?\.\(returnRoute\)/,
     'both explicit and Back-driven drawer closes must consult the prior keyboard state',
   )
+})
+
+test('Back to an empty Builder home shows its new chat before allocation settles', () => {
+  // useNavigation's Back calls this opener and expects the home in the same
+  // task; an awaited create left a cold-opened file on screen when it failed,
+  // was offline, or lost to a quick Forward/Back.
+  const opener = shell.match(
+    /openEmptyChatHomeRef\.current = \(\) => \{([\s\S]*?)\n  \}/,
+  )?.[1] || ''
+  assert.match(opener,
+    /^\s*startUserNewChatPresentation\(\{ forceNew: true, fromHistory: true \}\)\s*$/,
+    'Back opens the same synchronous draft-first chat as Builder New chat')
+  assert.doesNotMatch(opener, /await|newChat\(|resolveNewChatId/,
+    'Back never waits on chat creation to choose what is shown')
+  const presentation = shell.match(
+    /function startUserNewChatPresentation\(\{ forceNew = false, fromHistory = false \} = \{\}\) \{([\s\S]*?)\n  \}\n\n  \/\/ Materialize/,
+  )?.[1] || ''
+  const beforeMount = presentation.split('flushSync(')[0]
+  assert.doesNotMatch(beforeMount, /\bawait\b/,
+    'nothing is awaited before the client-minted chat enters the workspace')
+  assert.match(presentation,
+    /if \(!fromHistory\) recordChatNavigation\(chatId/,
+    'Back already owns its history entry, so it records none')
+  assert.match(presentation,
+    /const touchFocusLeased = !fromHistory && beginTouchComposerFocusLease\(/,
+    'a Back press does not summon the touch keyboard')
+  assert.match(presentation,
+    /if \(!fromHistory\) \{\s*closeDrawer\([^\n]*\n\s*requestComposer\(chatId, \{ focus: true, restoreExistingDraft: true \}\)\s*\}\s*void settleDraftFirstNewChat\(presentation\)/,
+    'allocation still starts after a Back, without focusing the composer')
 })
 
 test('every outgoing chat-entry surface becomes neutral until the atomic swap', () => {

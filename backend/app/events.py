@@ -564,6 +564,9 @@ def _process_question_event(event: dict, assistant_blocks: list) -> bool:
       # An agent's key ask (app/key_request_cards.py): names the vault request.
       if isinstance(event.get("key_request"), dict):
         new_block["key_request"] = copy.deepcopy(event["key_request"])
+      # A shared-project removal card (app/deletion_cards.py).
+      if event.get("deletion_confirmation") is True:
+        new_block["deletion_confirmation"] = True
     if question_id:
       new_block["question_id"] = question_id
     key = question_block_key(new_block)

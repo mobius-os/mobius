@@ -14,6 +14,7 @@ import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './compon
 const hooks = shimHooksFor({
   '/components/Projects/ProjectFinder.jsx?hooks': {
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    './DiffLayout.jsx': 'export function useDiffLayout() { return ["split", []] }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
   '/components/Projects/ProjectPdfPreview.jsx': {},
@@ -37,8 +38,10 @@ const revisionOf = async text => Array.from(
   byte => byte.toString(16).padStart(2, '0'),
 ).join('')
 
-// The project on its server: the file, whether its session holds typing
-// (each read says), the change pages the editor's checks get, and saves.
+// The project on its server: the file (missing when undefined, a picture
+// when `PICTURE`), whether its session holds typing (each read of a text file
+// says), the change pages the editor's checks get, and saves.
+const PICTURE = Symbol('picture')
 let server
 function fileSource() {
   const own = server
@@ -60,6 +63,14 @@ function fileSource() {
       // As the server does: whether it is held, then the file, both from
       // before the answer goes out.
       const { held, files: { [path]: content } } = own
+      if (content === undefined) {
+        await own.answer?.()
+        return json({ detail: 'Not found' }, 404)
+      }
+      if (content === PICTURE) {
+        await own.answer?.()
+        return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'content-type': 'image/png', etag: '"picture"' } })
+      }
       const revision = await revisionOf(content)
       await own.answer?.()
       return json({ content, revision, held })
@@ -201,6 +212,20 @@ test('a collaborator sees why the typing waits, and no save of their own', async
   assert.ok(text.includes('kept and saved once it can be'), text)
 })
 
+// The next read of the file leaves with what the server has then, and its
+// answer waits for `release()`.
+function stallNextRead() {
+  let release
+  let stalled = false
+  const late = new Promise(resolve => { release = resolve })
+  server.answer = () => {
+    if (stalled) return null
+    stalled = true
+    return late
+  }
+  return { release: () => release(), stalled: () => stalled }
+}
+
 test('a read from before the hold ended, answering last, takes nothing back', async () => {
   server.source = {
     saveHeld: async path => {
@@ -231,4 +256,62 @@ test('a read from before the hold ended, answering last, takes nothing back', as
   assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
   assert.equal(finder.editor().props.value, 'one\nshared\nmine\n')
   assert.ok(!finder.button('Load latest'), 'nothing to choose')
+})
+
+// Answers can arrive out of order. One that finds the file gone or no longer
+// text, from a read that left while it was so and the hold still on, is from
+// before that hold ended as much as a text answer is.
+for (const [what, then] of [['gone', undefined], ['no longer text', PICTURE]]) {
+  test(`a read from before the hold ended that found the file ${what}, answering last, takes nothing back`, async () => {
+    server.source = {
+      saveHeld: async path => {
+        server.files[path] = 'one\nshared\n'
+        server.held = null
+        return { held: null }
+      },
+    }
+    const finder = await openHeld()
+    assert.ok(await until(() => finder.button('Save it now')))
+    const before = server.files['notes.txt']
+    server.files['notes.txt'] = then
+    const read = stallNextRead()
+    assert.ok(await until(() => read.stalled()), 'a check reads the held file')
+    server.files['notes.txt'] = before
+    longestWait = 300
+    finder.button('Save it now').props.onClick()
+    assert.ok(await until(() => server.writes.length), 'her typing saves on top')
+    read.release()
+    // Every moment after the late answer: still her text, in the editor, with nothing to choose.
+    for (let look = 0; look < 40; look += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal(finder.editor()?.props.value, 'one\nshared\nmine\n', 'the editor stays on her saved text')
+      assert.ok(!finder.button('Load latest') && !finder.button('Close file'), shown(finder))
+    }
+    assert.deepEqual(server.writes, ['one\nshared\nmine\n'])
+  })
+}
+
+test('Load latest while typing is held shows the file as it is now, and the held typing stays the session\'s', async () => {
+  server.source = {
+    saveHeld: async path => {
+      server.files[path] = `${server.files[path]}shared\n`
+      server.held = null
+      return { held: null }
+    },
+  }
+  const finder = await openHeld()
+  // Replaced elsewhere while held: her typing waits for a choice.
+  server.files['notes.txt'] = PICTURE
+  assert.ok(await until(() => finder.button('Load latest')), 'the choice is asked')
+  server.files['notes.txt'] = 'other\n'
+  finder.button('Load latest').props.onClick()
+  assert.ok(await until(() => !finder.button('Load latest') && !finder.editor()), 'she gave up her typing for the file as it is now')
+  assert.ok(shown(finder).includes('other\n'), shown(finder))
+  assert.ok(finder.button('Save it now'), 'what the session holds is still offered, not given up with her typing')
+  // The session's typing then lands; nothing of hers is saved over it.
+  await finder.button('Save it now').props.onClick()
+  assert.ok(await until(() => !finder.button('Save it now')), 'nothing is held any more')
+  assert.ok(await until(() => shown(finder).includes('other\nshared\n')), 'the file shows the session\'s typing')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.deepEqual(server.writes, [], 'her given-up typing is not saved')
 })

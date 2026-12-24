@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
 // the shared Icon chunk every first paint downloads. Pin is already in it: the
 // Möbius sidebar draws the same heading.
@@ -24,6 +24,7 @@ import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
 import { hasProjectPlace, loadedTabs, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
+import { projectHistoryQuery } from '../../lib/projectHistory.js'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
@@ -32,11 +33,13 @@ import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectChatList, { pinnedInOrder } from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
+import { ProjectVersionList, ProjectVersionView, useVersionUndo } from './ProjectHistory.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
 import { knowledgeQuery } from './ProjectInstructions.jsx'
 import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import useNarrowerThan from './useNarrowerThan.js'
 import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
 import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import useProjectBackSteps from './useProjectBackSteps.js'
@@ -60,7 +63,8 @@ const LINKED_APP_ROW = 'linked-app'
 // in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'settings', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
+// Tab ids: 'results', 'settings', 'chat:<id>', 'artifact:<id>', 'file:<path>',
+// 'version:<id>' (one saved change).
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerName,
@@ -202,8 +206,8 @@ export default function ProjectWorkspace({
   const artifactsQuery = useQuery(projectArtifactsQuery(project.id))
   const artifacts = artifactsQuery.data || []
   const fileSource = useMemo(
-    () => (member ? memberFileSource(project.id, membership.role) : undefined),
-    [member, project.id, membership?.role],
+    () => (member ? memberFileSource(project.id, membership.role, membership.memberId) : undefined),
+    [member, project.id, membership?.role, membership?.memberId],
   )
   // What the finder reads: the member's source, or the project's own files.
   const searchSource = useMemo(() => fileSource || {
@@ -230,7 +234,14 @@ export default function ProjectWorkspace({
     queryFn: async ({ signal }) => jsonOrThrow(await api.projects.gitStatus(project.id, { signal }), 'Changes failed:'),
     staleTime: 5_000,
   })
-  const changedFiles = gitChangeCount(gitStatusQuery.data)
+  // The versions Möbius saves of the project by itself: its Changes. An app's
+  // own project (and one on a Möbius that saves none yet) shows its Git's.
+  const historyQuery = useInfiniteQuery(projectHistoryQuery(project.id))
+  const recorded = !!historyQuery.data?.pages[0]?.recorded
+  const versioned = recorded || historyQuery.isPending
+  const changedFiles = recorded ? 0 : gitChangeCount(gitStatusQuery.data)
+  const versionUndo = useVersionUndo(project.id)
+  const [versionJump, setVersionJump] = useState(null)
   const collaborationQuery = useQuery({
     queryKey: ['projects', 'collaboration', project.id],
     queryFn: async () => jsonOrThrow(
@@ -340,6 +351,17 @@ export default function ProjectWorkspace({
   function showTab(id) {
     setDrawerOpen(false)
     openTab(id)
+  }
+  // One change at a time: another takes its tab's place, as in reading down
+  // the list.
+  function openVersion(versionId, path = null) {
+    const id = `version:${versionId}`
+    setDrawerOpen(false)
+    setVersionJump(path ? { path, key: Date.now() } : null)
+    setTabs(current => (current.some(tab => tab.startsWith('version:'))
+      ? current.map(tab => (tab.startsWith('version:') ? id : tab))
+      : [...current, id]))
+    setActiveTab(id)
   }
   // Typing saves itself a moment after each pause, so a file closed mid-edit
   // waits briefly for that save; only one that still can't save asks.
@@ -460,6 +482,7 @@ export default function ProjectWorkspace({
   // Every title below (tabTitle) reads the open files, so they come first.
   const filePaths = tabs.filter(id => id.startsWith('file:')).map(id => id.slice(5))
   const activeFile = activeTab.startsWith('file:') ? activeTab.slice(5) : null
+  const activeVersion = activeTab.startsWith('version:') ? activeTab.slice(8) : null
 
   // A row that opens something here leaves a phone's drawer. One that leaves
   // the project (All projects, the linked app) keeps it, so a phone's Back
@@ -506,6 +529,9 @@ export default function ProjectWorkspace({
       const twin = filePaths.some(other => other !== path && other.split('/').pop() === name)
       const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
       return twin && folder ? `${name} · ${folder}` : name
+    }
+    if (id.startsWith('version:')) {
+      return historyQuery.data?.pages.flatMap(page => page.versions).find(version => version.id === id.slice(8))?.title || 'Change'
     }
     if (id.startsWith('shared:')) {
       return memberShared.find(chat => String(chat.id) === id.slice(7))?.title || 'Shared chat'
@@ -635,7 +661,7 @@ export default function ProjectWorkspace({
   // the top of the sidebar, or a phone's bar, which also says what is in front.
   // A phone's Back takes one step at a time: what is open, then the project's
   // own list, then out of the project.
-  const named = ['chat:', 'shared:', 'artifact:', 'file:'].some(kind => activeTab.startsWith(kind))
+  const named = ['chat:', 'shared:', 'artifact:', 'file:', 'version:'].some(kind => activeTab.startsWith(kind))
   const goBack = stepBack || onBack
   const goBackLabel = !stepBack ? backLabel
     : drawerOpen && filesView === 'changes' ? 'Back to Files'
@@ -703,7 +729,7 @@ export default function ProjectWorkspace({
         title: 'Files',
         aside: <div ref={setFilesAsideNode} className="project-nav__aside" />,
         onBack: () => setFilesIn(false),
-        items: changedFiles ? [{ id: 'changes', label: 'Changes', Icon: GitBranch, end: <>{changedFiles}<ChevronRight size={14} aria-hidden="true" /></>, onClick: () => setFilesView('changes') }] : [],
+        items: recorded || changedFiles ? [{ id: 'changes', label: 'Changes', Icon: GitBranch, end: <>{changedFiles || null}<ChevronRight size={14} aria-hidden="true" /></>, onClick: () => setFilesView('changes') }] : [],
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}
       inside={filesIn}
@@ -747,7 +773,7 @@ export default function ProjectWorkspace({
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
               <div className="project-workspace__results">
-                <h2>Artifacts</h2>
+                <h2 className="settings-subhead__title">Artifacts</h2>
                 <ProjectArtifacts
                   projectId={project.id}
                   linkedApp={linkedApp}
@@ -804,8 +830,33 @@ export default function ProjectWorkspace({
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
                     explorerView={filesView}
+                    versions={versioned ? (
+                      <ProjectVersionList
+                        history={historyQuery}
+                        working={listedChats.filter(chat => chat.running && (!member || chat.mine))}
+                        activeId={activeVersion}
+                        showFiles={!compact}
+                        undo={versionUndo}
+                        canUndo={canEdit}
+                        onOpen={openVersion}
+                      />
+                    ) : null}
                   />
                 </div>
+              </div>
+            )}
+            {activeVersion && (
+              <div className="project-tabs__panel">
+                <ProjectVersionView
+                  key={activeVersion}
+                  projectId={project.id}
+                  versionId={activeVersion}
+                  history={historyQuery}
+                  undo={versionUndo}
+                  canUndo={canEdit}
+                  jump={versionJump}
+                  onOpenFile={path => openTab(`file:${path}`)}
+                />
               </div>
             )}
             {/* Chats and results keep their state across tab switches; an
@@ -847,24 +898,7 @@ export default function ProjectWorkspace({
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
-      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
+      {quickOpen && <ProjectQuickOpen source={searchSource} projectName={project.name} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
     </section>
   )
-}
-
-// Whether `element` is narrower than `width`, kept current as it resizes. A
-// project can sit in a narrow pane on a wide screen, so this follows the
-// project's own width rather than the window's. Measured before paint, so a
-// narrow pane never flashes the wide layout. Null until first measured.
-function useNarrowerThan(element, width) {
-  const [narrow, setNarrow] = useState(null)
-  useLayoutEffect(() => {
-    if (!element || typeof ResizeObserver === 'undefined') return undefined
-    const measure = () => setNarrow(element.getBoundingClientRect().width < width)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [element, width])
-  return narrow
 }

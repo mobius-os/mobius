@@ -55,6 +55,7 @@ const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
 const platformAutoUpdateKey = ['platform', 'auto-update']
 const platformVersionKey = ['platform', 'version']
+const platformEditModeKey = ['platform', 'edit-mode']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -735,6 +736,20 @@ export const platformAutoUpdateQueries = {
     useQuery: usePlatformAutoUpdateQuery,
     refresh: refreshPlatformAutoUpdate,
   },
+}
+
+async function fetchPlatformEditMode() {
+  const res = await api.platform.editMode()
+  return jsonOrThrow(res, 'edit mode fetch failed:')
+}
+
+function usePlatformEditModeQuery({ enabled = true } = {}) {
+  // Read on every Settings visit: Turn on in a chat changes it too.
+  return useQuery({ queryKey: platformEditModeKey, queryFn: fetchPlatformEditMode, enabled, staleTime: 0 })
+}
+
+export const platformEditModeQueries = {
+  current: { key: platformEditModeKey, useQuery: usePlatformEditModeQuery },
 }
 
 async function fetchPlatformVersion() {
