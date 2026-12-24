@@ -20,7 +20,7 @@ from __future__ import annotations
 
 # Incremented on every reviewed change to a definition, a name, or which
 # roles are offered a tool. The snapshot test enforces it.
-CONTRACT_REVISION = 4
+CONTRACT_REVISION = 6
 
 PROMOTE_GOAL_TOOL = "promote_goal"
 UPDATE_GOAL_TOOL = "update_goal"
@@ -205,8 +205,10 @@ TOOL_DEFINITIONS = {
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
         },
         "task": {"type": "string", "minLength": 1},
+        # The control server lists the run's live providers as this enum
+        # (MOBIUS_HELPER_PROVIDERS): apps register providers at runtime.
         "provider": {
-          "type": "string", "enum": ["claude", "codex", "mobius"],
+          "type": "string",
           "description": "Omit to use this chat's provider.",
         },
         "model": {"type": "string", "description": "Exact live model id or supported alias. Omit for this turn's model or an explicit owner preference."},
@@ -725,7 +727,11 @@ TOOL_DEFINITIONS = {
     "description": (
       "List installed apps as id, name and slug. One exact filter (id, slug, "
       "name, source_dir, or chat_id) narrows it. Names are not unique: act on "
-      "the numeric id. with_source_dir adds each app's source directory."
+      "the numeric id. with_source_dir adds each app's source directory. "
+      "official lists the official App Store apps instead: check it when the "
+      "owner wants something a ready-made app could do, before building one, "
+      "and suggest the app that fits with a link to its store_page, where "
+      "they can install it."
     ),
     "inputSchema": {
       "type": "object", "additionalProperties": False,
@@ -733,6 +739,7 @@ TOOL_DEFINITIONS = {
         "id": {"type": "integer"}, "slug": {"type": "string"},
         "name": {"type": "string"}, "source_dir": {"type": "string"},
         "chat_id": {"type": "string"}, "with_source_dir": {"type": "boolean"},
+        "official": {"type": "boolean"},
       },
     },
   },
@@ -1149,5 +1156,7 @@ REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
   2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
   3: "6c2bade8b2d4cd58234a4b72d86fbd3aaed32f594769a90fdb3915dd8c0f3584",
-  4: "2c27f142a53a90ccc70b9e751c3c9cbd47d5e6c8d7ccb433d3b68d0e2f4f6af8",
+  4: "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
+  5: "032bf4c77e42070497b4754a53912a3b6ea31989adfdb6c20aed48145b9df888",
+  6: "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
 }

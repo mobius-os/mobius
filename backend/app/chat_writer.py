@@ -5005,7 +5005,7 @@ class ChatWriterActor:
     answer = row.answer_json if isinstance(row.answer_json, dict) else {}
     if (row.status == "answered" and row.answered_revision == cmd.revision
         and (answer.get("status") == requests.RESTART_PRESSED
-             or (answer.get("status") in requests.RESTARTED and answer.get("pressed")))):
+             or (answer.get("status") in requests.RESTART_OUTCOMES and answer.get("pressed")))):
       # This press, repeated (a lost response, a second tab): never a second
       # restart, before or after the one it asked for.
       db.rollback()
@@ -8571,7 +8571,6 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
   if (row is None or row.chat_id != chat.id
       or activation_wait.id != requests.restart_wait_id(row.id)):
     return False
-  status = requests.restart_outcome(activation_wait)
   if row.status == "open":
     # A restart completed by somebody else is not an owner press. Leave the
     # shown request's durable unanswered trace rather than inventing Yes.
@@ -8580,7 +8579,7 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
     requests.bump_owner_requests_version(db, chat.id)
     requests._stage_unanswered_record(db, chat.id, row)
   else:
-    requests.stage_restart_outcome(db, row, status)
+    requests.stage_restart_outcome(db, row, activation_wait)
   return True
 
 

@@ -923,6 +923,7 @@ export default function ProjectFinder({
   // `replacing`: the text the person chose to give up for the file as it is
   // now. Typing added while it was read was not part of that choice, so the
   // choice then stays open.
+  const refreshAgainRef = useRef(null)
   const refreshSelectedFromRemote = useCallback(async ({ replacing = null, change = null } = {}) => {
     const force = replacing !== null
     const typedSince = () => force && liveFileRef.current.content !== replacing
@@ -954,6 +955,9 @@ export default function ProjectFinder({
       // whatever this file's view: once it does not, typing on top saves as
       // usual, merged with this version below like any change from elsewhere.
       const hold = 'held' in data ? heldRef.current.settle(selectedAtStart, data.held, heldAtStart) : null
+      // The hold ended while this read was under way, so its file may be the
+      // one from before: read it again, also for a person's Load latest.
+      if (hold === 'outdated') { await refreshAgainRef.current({ replacing, change }); return }
       if (hold === 'released') {
         failedTextRef.current = null
         setNotSaved(current => (current?.path === selectedAtStart && current.held ? null : current))
@@ -1039,6 +1043,7 @@ export default function ProjectFinder({
     setRevision(nextRevision)
     if (force) setEditing(false)
   }, [askChoice, choiceMade, copies, noteTypedFrom, replaceObjectUrl, source, stay])
+  useEffect(() => { refreshAgainRef.current = refreshSelectedFromRemote }, [refreshSelectedFromRemote])
 
   // The durable cursor repairs missed owner events and gives invited editors
   // the same near-live file refresh without granting them the shell event

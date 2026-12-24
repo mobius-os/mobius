@@ -1,6 +1,6 @@
 {
- "revision": 4,
- "digest": "2c27f142a53a90ccc70b9e751c3c9cbd47d5e6c8d7ccb433d3b68d0e2f4f6af8",
+ "revision": 6,
+ "digest": "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
  "tools": [
   {
    "name": "spawn_agent",
@@ -19,11 +19,6 @@
      },
      "provider": {
       "type": "string",
-      "enum": [
-       "claude",
-       "codex",
-       "mobius"
-      ],
       "description": "Omit to use this chat's provider."
      },
      "model": {
@@ -659,7 +654,7 @@
   },
   {
    "name": "list_apps",
-   "description": "List installed apps as id, name and slug. One exact filter (id, slug, name, source_dir, or chat_id) narrows it. Names are not unique: act on the numeric id. with_source_dir adds each app's source directory.",
+   "description": "List installed apps as id, name and slug. One exact filter (id, slug, name, source_dir, or chat_id) narrows it. Names are not unique: act on the numeric id. with_source_dir adds each app's source directory. official lists the official App Store apps instead: check it when the owner wants something a ready-made app could do, before building one, and suggest the app that fits with a link to its store_page, where they can install it.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -680,6 +675,9 @@
       "type": "string"
      },
      "with_source_dir": {
+      "type": "boolean"
+     },
+     "official": {
       "type": "boolean"
      }
     }
