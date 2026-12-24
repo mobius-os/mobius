@@ -3463,7 +3463,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       void chatQueries.list.invalidate(queryClient)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_touched') {
-      // A project's chats, people or results changed (backend project_feed).
+      // A project's chats, versions, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })

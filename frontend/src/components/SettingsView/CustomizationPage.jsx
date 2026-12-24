@@ -1,6 +1,8 @@
-/* Settings → Customization: light or dark, the accent, corners, text size,
-   chat width, sidebar and density, laid over whatever theme Möbius wears
-   (backend theme_custom.py).
+/* Settings → Customization: light or dark, the accent, a background from one
+   of the Looks, contrast, corners, text size, chat width, sidebar and density,
+   laid over whatever theme Möbius wears (backend theme_custom.py). "Group
+   recents by date" sits with the sidebar but is a choice of this device that
+   applies at once (SidebarSettings.jsx), outside Save and Cancel.
 
    Edit mode: every pick paints at once from the server's preview, and a bar
    offers Cancel or Save; leaving the page without saving puts the saved theme
@@ -30,6 +32,7 @@ import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { api } from '../../api/client.js'
 import { themeQueries } from '../../hooks/queries.js'
 import * as themeService from '../../lib/themeService.js'
+import GroupRecentsRow from './SidebarSettings.jsx'
 import './CustomizationPage.css'
 
 // Each choice is a segmented row; the first value is the default and is
@@ -38,6 +41,8 @@ const GROUPS = [
   { key: 'corners', section: 'appearance', title: 'Corner style', desc: 'Menus, windows and switches.',
     values: ['sharp', 'default', 'round'], defaultValue: 'default',
     labels: { sharp: 'Sharp', default: 'Default', round: 'Round' } },
+  { key: 'contrast', section: 'appearance', title: 'Contrast', desc: 'High makes letters, helper text and edges stronger.',
+    values: ['default', 'high'], labels: { default: 'Default', high: 'High' } },
   { key: 'text', section: 'conversation', title: 'Text size', desc: 'Chat messages and the message field.',
     values: ['default', 'large'], labels: { default: 'Default', large: 'Large' } },
   { key: 'chat_width', section: 'conversation', title: 'Chat width', desc: 'Applies to larger screens.',
@@ -50,13 +55,13 @@ const GROUPS = [
 const SECTIONS = [
   { key: 'appearance', title: 'Appearance' },
   { key: 'conversation', title: 'Conversation' },
-  { key: 'sidebar', title: 'Sidebar and density' },
+  { key: 'sidebar', title: 'Sidebar' },
 ]
 // A light swatch takes a dark check mark, a deep one a white check.
 const LIGHT_SWATCH = new Set(['#22d3ee', '#cba6f7', '#ebbcba'])
 const groupDefault = (group) => group.defaultValue || group.values[0]
 
-const same = (a, b) => (a.accent || '') === (b.accent || '')
+const same = (a, b) => (a.accent || '') === (b.accent || '') && (a.background || '') === (b.background || '')
   && GROUPS.every((group) => (a[group.key] || groupDefault(group)) === (b[group.key] || groupDefault(group)))
 
 // apiFetch answers with the Response; a refusal carries the server's reason.
@@ -180,7 +185,7 @@ export default function CustomizationPage({ appearanceToggle }) {
     body(api.theme.customization()).then((res) => {
       if (!live) return
       const accents = res.accents || []
-      setChoices({ accents, themeAccent: res.theme_accent || '', ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
+      setChoices({ accents, themeAccent: res.theme_accent || '', backgrounds: res.backgrounds || [], ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
       // A write that finished after this request left may be newer than its answer.
       const current = writes.count !== countAtOpen ? writes.saved : res.customization || {}
       setSaved(current)
@@ -292,6 +297,13 @@ export default function CustomizationPage({ appearanceToggle }) {
     : `${accentLabels.get(themeAccent) || 'Theme'} (default)`
   const pickAccent = (value) => pick({ accent: value })
 
+  // Each background swatch shows its page and panel in the mode Möbius is in.
+  const background = draft.background || ''
+  const backgroundValues = ['', ...(choices?.backgrounds || []).map(({ value }) => value)]
+  const pickBackground = (value) => pick({ background: value })
+  const backgroundLabel = background ? (choices?.backgrounds || []).find(({ value }) => value === background)?.label || background : 'Theme'
+  const light = typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light'
+
   function choiceRow(group) {
     const current = draft[group.key] || groupDefault(group)
     const titleId = `customize-${group.key}-title`
@@ -390,9 +402,45 @@ export default function CustomizationPage({ appearanceToggle }) {
                   </div>
                   <span className="customize__selected" aria-hidden="true">Selected: {accentName(accent)}</span>
                 </div>
+                <div className="settings-item settings-item--block customize__row customize__row--accent">
+                  <span className="settings-item__body">
+                    <span className="settings-item__title" id="customize-background-title">Background</span>
+                    <span className="settings-item__sub settings-item__sub--wrap">The page, panels and letters of a Look from the Design System. The accent stays.</span>
+                  </span>
+                  <div className="customize__swatches" role="radiogroup" aria-labelledby="customize-background-title">
+                    {backgroundValues.map((value, index) => {
+                      const entry = value ? choices.backgrounds[index - 1] : null
+                      const label = entry ? entry.label : 'Theme'
+                      return (
+                        <button
+                          key={value || 'theme'}
+                          type="button"
+                          role="radio"
+                          aria-checked={background === value}
+                          aria-label={entry ? label : "Theme's own background"}
+                          title={entry ? label : "Theme's own background"}
+                          tabIndex={background === value ? 0 : -1}
+                          className={`customize__swatch customize__swatch--bg${entry ? '' : ' customize__swatch--theme'}${entry && light ? ' customize__swatch--light' : ''}`}
+                          style={entry ? { '--swatch-page': light ? entry.light : entry.dark, '--swatch-panel': light ? entry.light_panel : entry.dark_panel } : undefined}
+                          onClick={() => pickBackground(value)}
+                          onKeyDown={(event) => radioKeys(event, backgroundValues, index, pickBackground)}
+                          disabled={locked}
+                        >
+                          <span className="customize__dot" aria-hidden="true">
+                            {background === value && (
+                              <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                            )}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <span className="customize__selected" aria-hidden="true">Selected: {backgroundLabel}</span>
+                </div>
               </>
             )}
             {GROUPS.filter((group) => group.section === section.key).map(choiceRow)}
+            {section.key === 'sidebar' && <GroupRecentsRow />}
           </div>
         </section>
       ))}
