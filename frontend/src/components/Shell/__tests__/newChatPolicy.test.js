@@ -14,6 +14,7 @@ import {
   clearNewChatIntent,
   mergeChatListWithCreatedGuards,
   mintNewChatIntentId,
+  nextNewChatIntent,
   newChatIsAllocating,
   newChatPresentationIsCurrent,
   resumedNewChatPresentation,
@@ -28,6 +29,7 @@ import {
   reusableProjectEmptyChat,
   startingChatReusesBlank,
   validNewChatIntentId,
+  withNewChatChoice,
   writeNewChatIntent,
 } from '../newChatPolicy.js'
 import { chatQueries } from '../../../hooks/queries.js'
@@ -157,7 +159,7 @@ test('a superseded create waiter cannot rotate the reopened New Chat draft', () 
   const durableDraftRead = rotate.indexOf('await readComposerDraftAsync(intentId)')
   const draftCopy = rotate.indexOf('persistComposerDraft(')
   const pointerMove = rotate.indexOf(
-    "rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating' })",
+    "rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating', replaces: intentId })",
   )
 
   assert.ok(ownerCheck >= 0, 'rotation must claim the live presentation')
@@ -1053,4 +1055,84 @@ test('the restore deletion probe defers to New Chat before probing and before cl
   const close = effect.indexOf("type: 'CLOSE_TAB'")
   assert.ok(guardBeforeProbe >= 0 && guardBeforeProbe < probe)
   assert.ok(probe < guardAfterProbe && guardAfterProbe < close)
+})
+
+const pickOf = model => ({ provider: 'codex', agent_settings_json: { model } })
+const savedPick = pick => Response.json({
+  provider: pick.provider, agent_settings_json: pick.agent_settings_json, effective: pick.agent_settings_json,
+})
+
+test('a model picked before the chat row exists becomes the created chat, last pick winning', async () => {
+  const created = { ...empty('early-pick'), detail: { provider: 'claude', messages: [] } }
+  let choice = pickOf('first')
+  const saves = []
+  const chat = await withNewChatChoice(created, () => choice, async pick => {
+    saves.push(pick.agent_settings_json.model)
+    // Another tap lands while the first pick is being saved.
+    if (saves.length === 1) choice = pickOf('second')
+    return savedPick(pick)
+  })
+  assert.deepEqual(saves, ['first', 'second'])
+  assert.equal(chat.provider, 'codex')
+  assert.deepEqual(chat.detail.effective_agent_settings, { model: 'second' })
+  assert.deepEqual(chat.detail.messages, [])
+})
+
+test('creating a chat without a pick saves nothing', async () => {
+  const created = empty('no-pick')
+  assert.equal(await withNewChatChoice(created, () => null, () => assert.fail('saved')), created)
+})
+
+test('only 409 and 422 refuse a pick; sign-in, timeout, rate and server errors keep it', async () => {
+  const choice = pickOf('gone')
+  const failWith = status => withNewChatChoice(
+    empty('refused'), () => choice, async () => new Response('', { status }),
+  )
+  for (const status of [409, 422]) await assert.rejects(failWith(status), { refused: true })
+  for (const status of [401, 408, 429, 500, 503]) {
+    await assert.rejects(failWith(status), { refused: false })
+  }
+})
+
+test('refusing a pick the owner has already replaced saves the newer one instead', async () => {
+  let choice = pickOf('first')
+  const chat = await withNewChatChoice(empty('superseded'), () => choice, async pick => {
+    if (pick.agent_settings_json.model !== 'first') return savedPick(pick)
+    choice = pickOf('second')
+    return new Response('', { status: 409 })
+  })
+  assert.deepEqual(chat.detail.effective_agent_settings, { model: 'second' })
+})
+
+test('a pick survives a reload, a status change and an id rotation with its creation', () => {
+  const storage = new MemoryStorage()
+  const first = '99999999-9999-4999-8999-999999999999'
+  const rotated = '88888888-8888-4888-8888-888888888888'
+  const choice = pickOf('early')
+
+  let intent = nextNewChatIntent(null, { chatId: first, status: 'allocating' })
+  intent = nextNewChatIntent(intent, { ...intent, choice })
+  writeNewChatIntent(intent, storage)
+  intent = readNewChatIntent(storage)
+  assert.deepEqual(intent.choice, choice)
+
+  intent = nextNewChatIntent(intent, { chatId: first, status: 'failed' })
+  intent = nextNewChatIntent(intent, { chatId: rotated, status: 'allocating', replaces: first })
+  assert.deepEqual(intent, { chatId: rotated, status: 'allocating', choice })
+})
+
+test('a pick never reaches another New Chat or outlives the created chat', () => {
+  const previous = { chatId: 'mine', status: 'failed', choice: pickOf('early') }
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'other', status: 'allocating' }),
+    { chatId: 'other', status: 'allocating' },
+  )
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'mine', status: 'materialized' }),
+    { chatId: 'mine', status: 'materialized' },
+  )
+  assert.deepEqual(
+    nextNewChatIntent(previous, { chatId: 'mine', status: 'failed', choice: null }),
+    { chatId: 'mine', status: 'failed' },
+  )
 })

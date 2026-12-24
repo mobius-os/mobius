@@ -586,6 +586,18 @@ def _presence_actor(principal: ProjectPrincipal) -> str:
   return f"member:{principal.member_id}" if principal.member_id else "owner"
 
 
+def _is_room_agents_own_claim(request: Request, chat_id: str | None) -> bool:
+  """Whether a locked-down project agent (``project_agent_access``) makes this
+  request. Its key carries the owner's authority, so it may claim only as its
+  own chat: never as a person or as another agent."""
+  key = getattr(request.state, "agent_key", None)
+  if key is None:
+    return False
+  if chat_id != key.chat:
+    raise HTTPException(403, "An agent can claim work only for its own chat: send your CHAT_ID as chat_id.")
+  return True
+
+
 def _claim_view(row: models.ProjectWorkClaim) -> dict[str, Any]:
   return {
     "id": row.id,
@@ -1959,7 +1971,15 @@ def list_project_work_claims(
     models.ProjectWorkClaim.project_id == project.id,
     models.ProjectWorkClaim.expires_at > now,
   ).order_by(models.ProjectWorkClaim.updated_at.desc()).limit(24).all()
-  return {"claims": [_claim_view(row) for row in rows]}
+  from app.agent_coordination import private_names_for
+  private = private_names_for(
+    db, "owner" if principal.is_owner else f"member:{principal.member_id}",
+    [str(row.chat_id) for row in rows if row.chat_id],
+  )
+  return {"claims": [
+    {**_claim_view(row), "display_name": private.get(str(row.chat_id), row.display_name)}
+    for row in rows
+  ]}
 
 
 @router.put(
@@ -1968,15 +1988,22 @@ def list_project_work_claims(
 def put_project_work_claim(
   project_id: str,
   body: ProjectWorkClaimWrite,
+  request: Request,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
   now = now_naive_utc()
+  # A member's agent claims for itself; to the owner, members' chats do not exist.
+  own_claim = _is_room_agents_own_claim(request, body.chat_id)
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = _owner_project_chats(db).filter(
+    chats = (
+      db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+      if own_claim else _owner_project_chats(db)
+    )
+    chat = chats.filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
     ).first()
@@ -2048,11 +2075,13 @@ def put_project_work_claim(
 )
 def delete_project_work_claim(
   project_id: str,
+  request: Request,
   chat_id: str | None = Query(default=None, max_length=64),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
+  _is_room_agents_own_claim(request, chat_id)
   if chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can release an agent claim.")
@@ -3110,6 +3139,15 @@ def read_project_file(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
+  held = None
+  if not download:
+    from app import text_sessions
+    # Whether the file's co-editing session holds typing it could not write
+    # yet: an editor keeps its own typing on top unsaved until it is not.
+    # Asked before the file is read: asked after, typing written in between
+    # would be missing from this text with nothing held any more, which reads
+    # as someone having removed it.
+    held = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
   try:
     payload, media_type = workspace_files.read_file(target, path)
   except FileNotFoundError as exc:
@@ -3117,10 +3155,7 @@ def read_project_file(
   except OverflowError as exc:
     raise HTTPException(413, "File is too large to open in Projects.")
   if not download and payload is not None:
-    from app import text_sessions
-    # Whether the file's co-editing session holds typing it could not write
-    # yet: an editor keeps its own typing on top unsaved until it is not.
-    payload["held"] = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
+    payload["held"] = held
     return payload
   revision = workspace_files.file_revision(target)
   return FileResponse(

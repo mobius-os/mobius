@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-from app import app_python_env, applied_app_runtime, models, platform_update, fs_locks, settled
+from app import app_consent, app_jobs, app_python_env, applied_app_runtime, models, platform_update, fs_locks, settled
 from app.config import get_settings
 from app.database import SessionLocal
 from app.manifest_contract import job_interpreter, validate_setup
@@ -18,6 +18,7 @@ from app.process_groups import terminate_process_group
 
 log = logging.getLogger(__name__)
 _runner = None
+_NOT_ALLOWED = "Skipped: the app no longer has the owner's permission"
 
 
 def request_run(*, cancel: bool = False) -> None:
@@ -95,6 +96,29 @@ async def apt(requirements, action) -> tuple[int, str]:
   return await command(["sudo", "-n", *args[:1], "--yes", *args[1:]])
 
 
+def allowed(app_id: int | None) -> bool:
+  """Whether this declaration may still act. The owner can take an app's access
+  back, or an update can ask for more, while a pass is running."""
+  if app_id is None:
+    return True  # the instance's own declaration
+  with SessionLocal() as db:
+    app = db.get(models.App, app_id)
+    return app is not None and app.deleted_at is None and not app_consent.dormant(app)
+
+
+def start_first_run(app_id: int, acceptance: str | None) -> None:
+  """Start the job an install held back, once the app is allowed and set up."""
+  try:
+    with SessionLocal() as db:
+      app = app_consent.take_first_run(db, app_id, acceptance)
+      job = app_consent.install_time_job(app) if app is not None else None
+      source_dir = Path(app.source_dir) if job else None
+    if job:
+      app_jobs.launch_app_job(app_id, source_dir / job, source_dir)
+  except Exception:
+    log.exception("First run failed to start for app %s", app_id)
+
+
 class Runner:
   def __init__(self):
     self.wake = asyncio.Event()
@@ -133,6 +157,7 @@ class Runner:
     data = Path(get_settings().data_dir)
     with SessionLocal() as db:
       ids = [row.id for row in db.query(models.App.id).filter(models.App.deleted_at.is_(None)).order_by(models.App.id)]
+    first_runs = {}
     with ExitStack() as pins:
       declarations, errors = [], {}
       for app_id in ids:
@@ -143,7 +168,13 @@ class Runner:
             # this version) and lifecycle lock (Apply cannot roll it back).
             with SessionLocal() as db:
               app = db.get(models.App, app_id)
-              if app is None or app.deleted_at or not app.runtime_revision:
+              if app is None or app.deleted_at:
+                continue
+              if app_consent.dormant(app):
+                continue  # Accepting the app's request queues another pass.
+              if app_consent.first_run_due(app):
+                first_runs[app_id] = app_consent.session_id(app)
+              if not app.runtime_revision:
                 continue
               root = await settled.run_settled(applied_app_runtime.runtime_root, app)
             path = root / "mobius.json"
@@ -161,15 +192,22 @@ class Runner:
           declarations.append(("instance", root, manifest, None))
         except Exception as exc:
           errors["instance"] = {"state": "failed", "output": str(exc)}
-      requirements = [r for _, _, m, _ in declarations for r in m.get("setup", {}).get("apt", [])]
+      packages = [(i, r) for _, _, m, i in declarations for r in m.get("setup", {}).get("apt", [])]
       jobs = []
       if errors:
         errors["apt"] = {"state": "failed", "output": "Cannot solve all requirements: a declaration is unreadable"}
-      elif requirements:
-        jobs.append(("apt", lambda action: apt(requirements, action)))
+      elif packages:
+        async def install(action):
+          requirements = [r for app_id, r in packages if allowed(app_id)]
+          if not requirements:
+            raise PermissionError(_NOT_ALLOWED)
+          return await apt(requirements, action)
+        jobs.append(("apt", install))
       for owner, root, manifest, app_id in declarations:
         for script in manifest.get("setup", {}).get("steps", []):
-          async def run(action, root=root, script=script):
+          async def run(action, root=root, script=script, app_id=app_id):
+            if not allowed(app_id):
+              raise PermissionError(_NOT_ALLOWED)
             path = root / script
             if not path.resolve().is_relative_to(root.resolve()):
               raise ValueError("Setup script escapes its source")
@@ -184,6 +222,8 @@ class Runner:
               # The lock can wait out a long Apply; an update may have
               # started meanwhile.
               await self.wait_settled()
+              if not allowed(app_id):
+                raise PermissionError(_NOT_ALLOWED)
               code, output = await command([
                 sys.executable, "-m", "app.app_python_env", str(data), str(app_id), str(root),
               ])
@@ -195,6 +235,9 @@ class Runner:
       self.save()  # publish the COMPLETE pass before any step can hang
       for key, run in jobs:
         await self.step(key, run)
+    # Their setup had its turn in this pass, whether or not it succeeded.
+    for app_id, acceptance in first_runs.items():
+      await settled.run_settled(start_first_run, app_id, acceptance)
 
   async def wait_settled(self):
     # A timed-out observer is NOT a settlement decision. Keep waiting for

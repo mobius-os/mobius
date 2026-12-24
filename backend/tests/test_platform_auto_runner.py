@@ -18,6 +18,8 @@ from app.broadcast import get_system_broadcast
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.routes import platform as platform_routes
 
+_REAL_START_RESTART = runner._start_restart
+
 PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "image_digest": None}
 
 
@@ -91,7 +93,7 @@ def world(tmp_path, monkeypatch):
   monkeypatch.setattr(runner.restart_util, "validate_restart_source", lambda: None)
   monkeypatch.setattr(runner, "running_chat_ids", lambda db: state["running"])
   monkeypatch.setattr(runner, "_notify", notify)
-  monkeypatch.setattr(runner, "_start_restart", lambda: calls.append(("restart",)))
+  monkeypatch.setattr(runner, "_start_restart", lambda *_: calls.append(("restart",)))
   return state, calls
 
 
@@ -387,6 +389,73 @@ def test_turning_off_does_not_cancel_observation_of_a_started_restart(world):
 
   assert record.read_state()["pending"] == pending
   assert calls == []
+
+
+def _refused_restart(monkeypatch, before=lambda: None):
+  """The last check refuses the restart after the run was saved as restarting."""
+  async def refuse():
+    before()
+    return runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  monkeypatch.setattr(runner, "_start_restart", _REAL_START_RESTART)
+  monkeypatch.setattr(runner.restart_util, "restart_this_worker", refuse)
+
+
+def test_a_restart_refused_at_the_last_check_ends_its_run_and_can_be_retried(world, monkeypatch):
+  """No boot will come: the owner hears why now, not a day later, and the
+  prepared update is finished by the next run."""
+  state, calls = world
+  prepared = {"stage": "finish", "action": "restart", "target_sha": PLAN["target_sha"]}
+  state["status"] = _status(unfinished_update=prepared)
+  _refused_restart(monkeypatch)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", PLAN["target_sha"])})
+
+  async def tick_and_restart():
+    await runner.tick(_Session)
+    assert record.read_state()["pending"]["stage"] == "restarting"
+    await runner._restart_task
+
+  asyncio.run(tick_and_restart())
+
+  saved = record.read_state()
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["detail"] == "Restart stopped: Git has it locked."
+  assert calls == [("notify", "needs_help")]
+  assert _run().pending["stage"] == "restart"
+
+
+def test_a_refused_restart_settles_only_its_own_attempt(world, monkeypatch):
+  _, calls = world
+  mine = record.pending_step("restarting", PLAN["target_sha"])
+  newer = {**mine, "since": record.iso(record.now() + timedelta(seconds=5))}
+  record.write_state({"schedule": _schedule(), "pending": newer})
+  refusal = runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  asyncio.run(runner._settle_refused_restart(_Session, mine, refusal))
+
+  saved = record.read_state()
+  assert saved["pending"] == newer and "last_run" not in saved
+  assert calls == []
+
+
+def test_a_tick_watching_a_restart_does_not_bring_back_its_refused_attempt(world, monkeypatch):
+  """The tick read the attempt before the refusal settled it."""
+  _, calls = world
+  mine = record.pending_step("restarting", PLAN["target_sha"])
+  record.write_state({"schedule": _schedule(), "pending": mine})
+  refusal = runner.restart_util.RestartSourceInvalid("Restart stopped: Git has it locked.")
+
+  async def settled_meanwhile(_factory, _state):
+    await runner._settle_refused_restart(_Session, mine, refusal)
+    return runner.RunResult(None, pending=mine)
+
+  monkeypatch.setattr(runner, "advance_pending", settled_meanwhile)
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "needs_help"
+  assert calls == [("notify", "needs_help")]
 
 
 def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
