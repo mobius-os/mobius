@@ -7041,6 +7041,17 @@ async def _run_chat_impl_with_db(
     if block:
       user_message = f"{block}\n\n{user_message}"
 
+  # What others did in a shared project since this chat's last turn. Its files
+  # already hold it; without this the agent works from what it read back then.
+  if room_role is not None:
+    from app import agent_workspaces
+    changed_since = agent_workspaces.opening_note(chat_id)
+    if changed_since:
+      user_message = (
+        "[Context — the project since your last turn here, from Möbius, not from the user: "
+        f"{changed_since}]\n\n{user_message}"
+      )
+
   # Coordination is a peer-network context surface, not transcript history.
   # Every durable child has its own chat address.
   coordination_context = ""

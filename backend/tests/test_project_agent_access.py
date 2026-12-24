@@ -297,6 +297,25 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
 
 
 @pytest.mark.asyncio
+async def test_a_turn_starts_with_what_others_changed_since_the_last_one(client, auth, db, monkeypatch):
+  from app import agent_workspaces
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  async with agent_workspaces.session(chat.id):
+    pass
+  saved = client.put(f"/api/projects/{project['id']}/file?path=menu.txt", headers=auth, json={
+    "content": "soup\n", "expected_revision": None,
+  })
+  assert saved.status_code == 200, saved.text
+  async with agent_workspaces.session(chat.id):
+    call = await _run_turn(chat.id, monkeypatch)
+  changed, rest = call["user_message"].split("menu.txt (by ")
+  assert "the project since your last turn here, from Möbius, not from the user" in changed
+  assert rest.endswith("Look.")
+
+
+@pytest.mark.asyncio
 async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
   client, auth, db, monkeypatch,
 ):

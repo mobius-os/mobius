@@ -66,12 +66,13 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import AsyncIterator
 
 from app import (
   line_merge, project_autobuild, project_member_storage, project_scan, project_versions, project_writes, settled,
-  storage_io,
+  storage_io, workspace_files,
 )
 from app.config import get_settings
 
@@ -126,6 +127,9 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+  left_out: dict = field(default_factory=dict)  # files made here that are never shared: path -> why (last publish)
+  since: datetime | None = None  # when the previous run ended: what others did meanwhile is news
+  opening: str | None = None  # what the run's first step found, for the agent's first message (``opening_note``)
 
   @property
   def actor_key(self) -> str:
@@ -165,6 +169,14 @@ class StepReport:
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
+  # Files made in this copy that the project never holds, with why (``project_scan.left_out``).
+  left_out: dict[str, str] = field(default_factory=dict)
+  # Of ``incoming`` and ``waiting``, for the note (``_details``): who made each
+  # change, which files are gone, and whose newer edit replaced lines written
+  # by the person this agent works for.
+  by: dict[str, str] = field(default_factory=dict)
+  removed: frozenset[str] = frozenset()
+  replaced: dict[str, str] = field(default_factory=dict)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -175,6 +187,10 @@ class StepReport:
     refused = [o.path for o in self.published if o.result == pm.REFUSED]
     in_the_way = [o.path for o in self.published if o.result == pm.BLOCKED]
     no_room = [o.path for o in self.published if o.result == pm.NO_ROOM]
+    followed = [f"{o.path} (was {o.moved_from})" for o in self.published
+                if o.moved_from and o.result in (pm.APPLIED, pm.MERGED, pm.CLASH)]
+    if followed:
+      parts.append(f"Renamed by others meanwhile, and your changes are in the renamed file: {_names(followed)}.")
     if merged:
       parts.append(f"Combined with others' edits: {_names(merged)} (your workspace now has the combined text).")
     if clashed:
@@ -199,9 +215,11 @@ class StepReport:
         "change replaces or removes it needs more free space than there is. Your change stays in your copy "
         "and publishes on a later step once there is room."
       )
-    if self.kept_newer:
+    # A clash is already told above, and there yours did replace theirs.
+    kept_newer = [path for path in self.kept_newer if path not in clashed]
+    if kept_newer:
       parts.append(
-        f"You wrote {_names(self.kept_newer)} from a version older than the one in your workspace; others' newer "
+        f"You wrote {_names(kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
       )
     if self.held_deletions:
@@ -257,16 +275,45 @@ class StepReport:
         f"Not updated in your copy, because a link stands where the file or one of its folders should be: "
         f"{_names(self.blocked)}. Others' version stays in the project."
       )
-    if self.incoming:
-      parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
+    if self.left_out:
+      why = {}
+      for path, reason in self.left_out.items():
+        why.setdefault(reason, []).append(path)
+      parts.append(
+        "Only in your copy, never in the project: "
+        + "; ".join(f"{_names(paths)} ({reason})" for reason, paths in why.items())
+        + ". Nobody else can see or open these there. Give one the others need, and that holds no secret, "
+        "another name; and say in your reply what did not reach the project."
+      )
+    here = [self._named(path) for path in self.incoming if path not in self.removed]
+    if here:
+      parts.append(f"Others changed, now updated in your workspace: {_names(here)}. Read them again before editing.")
+    if self.removed:
+      parts.append(f"Others removed, so also gone from your workspace: {_names([self._named(path) for path in sorted(self.removed)])}.")
+    if self.replaced:
+      lost = [f"{path} (by {who})" for path, who in self.replaced.items()]
+      parts.append(
+        f"A newer edit replaced lines you or the person you work for wrote: {_names(lost)}. Both versions are kept, "
+        "and that person is asked whether to bring theirs back. Do not write yours over it again: check whether "
+        "the file still does what you were asked, and say so if it does not."
+      )
     if self.waiting:
-      parts.append(f"Changed both by you and by others: {_names(self.waiting)}; they are combined when your changes publish.")
+      parts.append(
+        f"Changed both by you and by others: {_names([self._named(path) for path in self.waiting])}; "
+        "they are combined when your changes publish."
+      )
     if self.out_of_time:
       parts.append("Your copy may not have everything others changed yet. This is tried again after your next command.")
     return " ".join(parts) or None
 
+  def _named(self, path: str) -> str:
+    return f"{path} (by {self.by[path]})" if path in self.by else path
 
-def _names(paths: list[str], limit: int = 10) -> str:
+
+NAMES_SHOWN = 10
+
+
+def _names(paths: list[str], limit: int = NAMES_SHOWN) -> str:
   shown = paths[:limit]
   return ", ".join(shown) + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
 
@@ -885,6 +932,10 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.reused, ws.reused_moves = [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
+  ws.left_out = {
+    **{path: project_scan.A_LINK for path in sorted(seen.links) if _publishes(path, rules)},
+    **{path: why for path, why in sorted(seen.left_out.items()) if not path.endswith(_TEMP_SUFFIX)},
+  }
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
   # became ignored, not deleted (project_scan never deletes on exclusion):
@@ -1305,7 +1356,7 @@ async def step(
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out))
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
@@ -1322,11 +1373,71 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
       "Your latest changes may not be published yet, and your copy may not have what others changed. "
       "This is tried again after your next command."
     )
+  return await asyncio.to_thread(_note, ws, report)
+
+
+def _note(ws: Workspace, report: StepReport) -> str | None:
+  """What the agent is told of a step. A file that is never shared may stay in
+  the copy for good, so it is told once per chat, not once per run."""
+  told = _meta_json(ws, "left-out-told.json")
+  if told.keys() != report.left_out.keys():
+    _write_meta_json(ws, "left-out-told.json", report.left_out)
   return dataclasses.replace(
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),
     large_behind=_untold(ws, "large_behind", report.large_behind),
+    left_out={path: why for path, why in report.left_out.items() if path not in told},
+    **_details(ws, report),
   ).note()
+
+
+def _details(ws: Workspace, report: StepReport) -> dict:
+  """Who made the changes a note names, which of those files are gone, and
+  whose edit replaced lines of the person this agent works for."""
+  changed = [*report.incoming, *report.waiting]
+  if not changed:
+    return {}
+  from app import edit_clashes, models
+  from app.database import SessionLocal
+  by, replaced = {}, {}
+  with SessionLocal() as db:
+    log = models.ProjectChange
+    for path in changed[:2 * NAMES_SHOWN]:
+      row = db.query(log).filter(
+        log.project_id == ws.project_id, (log.path == path) | (log.prior_path == path),
+      ).order_by(log.id.desc()).first()
+      if row is None:
+        continue
+      # Only the change that made the file what it is now, or took it away:
+      # moving a folder logs no row for the files in it.
+      try:
+        now = workspace_files.file_revision(ws.root / path)
+      except OSError:
+        continue
+      if now is not None:
+        if row.path == path and row.revision == now:
+          by[path] = edit_clashes.author_name(db, row)
+      elif row.kind == "path_deleted":
+        by[path] = edit_clashes.author_name(db, row)
+      elif row.kind == "path_moved" and row.prior_path == path:
+        by[path] = f"{edit_clashes.author_name(db, row)}, now {row.path}"
+    for clash in edit_clashes.open_notes(db, ws.project_id, edit_clashes.person_actor(ws.actor_key)):
+      if clash.path in changed and (ws.since is None or clash.created_at > ws.since) and _untold(ws, "clash", [clash.id]):
+        replaced[clash.path] = clash.kept_by
+  return {
+    "by": by, "replaced": replaced,
+    "removed": frozenset(path for path in report.incoming if not os.path.lexists(ws.folder / path)),
+  }
+
+
+def opening_note(chat_id: str) -> str | None:
+  """What changed in the project since this chat's last run, once: for the
+  agent's first message, before it reads or changes anything."""
+  ws = active(chat_id)
+  if ws is None:
+    return None
+  note, ws.opening = ws.opening, None
+  return note
 
 
 def _untold(ws: Workspace, kind: str, paths: list[str]) -> list[str]:
@@ -1383,7 +1494,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       _clean_marker(ws).unlink(missing_ok=True)
     watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
-      await step(ws)
+      ws.since = await asyncio.to_thread(_last_used, ws)
+      ws.opening = await asyncio.to_thread(_note, ws, await step(ws))
       yield ws
     finally:
       watcher.cancel()
@@ -1406,6 +1518,14 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       _in_use.pop(chat_id, None)
     else:
       _in_use[chat_id] -= 1
+
+
+def _last_used(ws: Workspace) -> datetime | None:
+  """When the copy was made or its last run ended (``session``)."""
+  try:
+    return datetime.fromtimestamp(_identity_path(ws).stat().st_mtime, UTC).replace(tzinfo=None)
+  except OSError:
+    return None
 
 
 _RECLAIMING = ".reclaiming-"

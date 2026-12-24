@@ -27,7 +27,7 @@ import hashlib
 import os
 import re
 from stat import S_ISREG
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from app import workspace_files
@@ -38,13 +38,19 @@ from app.project_git import PROJECT_VISIBILITY
 # and credentials. Saved data, uploads, build output and chats are ordinary
 # project files to the people working on it; a project keeps generated output
 # out with its .gitignore.
-EXCLUDED = frozenset({
-  ".git", ".hg", ".svn",
-  "node_modules", "__pycache__", ".venv", "venv",
+TOOL_FOLDERS = frozenset({".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv"})
+EXCLUDED = TOOL_FOLDERS | frozenset({
   ".ssh", ".aws", ".env", "credentials", "cli-auth", "app-secrets", ".vault",
 })
 # A .pem file can hold a private key.
 CREDENTIAL_SUFFIXES = (".pem",)
+
+# Why a path is never one of the project's files (``left_out``), as an agent
+# that made one is told.
+LOOKS_SECRET = "names like these hold keys or passwords"
+MANAGED = "Möbius fills artifacts/ itself"
+BAD_NAME = "names with : or \\ are not shared"
+A_LINK = "links are not shared"
 
 MAX_FILE_BYTES = workspace_files.WRITE_MAX
 MAX_TRACKED_FILES = 2000
@@ -61,7 +67,8 @@ class Scan:
   ``unread_folders`` are the unread paths that are (or, when not even their
   kind could be told, may be) folders, as the walk saw them. ``executable``
   holds the included files with an execute bit set; ``links`` the symbolic
-  links passed over.
+  links passed over; ``left_out`` what it passed over for its name, a folder
+  with a ``/`` at its end, with why (``left_out``), except tools' own folders.
 
   Only a successful observation of absence makes a file gone (``gone``):
   a file the scan could not look at is unknown, never deleted."""
@@ -72,6 +79,7 @@ class Scan:
   unread_folders: frozenset[str] = frozenset()
   executable: frozenset[str] = frozenset()
   links: frozenset[str] = frozenset()
+  left_out: dict[str, str] = field(default_factory=dict)
 
   def unknown(self, path: str) -> bool:
     """Whether the scan could not look at ``path``: over the size limit,
@@ -169,19 +177,27 @@ class IgnoreRules:
     return False
 
 
-def eligible(path: str) -> bool:
-  """Whether a project-relative path may ever be one of the project's files
-  (``.gitignore`` aside)."""
+def left_out(path: str) -> str | None:
+  """Why a project-relative path is never one of the project's files
+  (``.gitignore`` aside), or None when it may be."""
   rel = PurePosixPath(path)
   if (not path or len(path) > 2048 or path != rel.as_posix() or rel.is_absolute()
       or any(ord(char) < 32 or ord(char) == 127 or char in ":\\" for char in path)
-      or any(part in {".", ".."} for part in rel.parts) or PROJECT_VISIBILITY.hides(rel)):
-    return False
+      or any(part in {".", ".."} for part in rel.parts)):
+    return BAD_NAME
+  if PROJECT_VISIBILITY.hides(rel):
+    return MANAGED
   for part in rel.parts:
     lower = part.lower()
     if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(CREDENTIAL_SUFFIXES):
-      return False
-  return not is_credential_file(rel.name)
+      return LOOKS_SECRET
+  return LOOKS_SECRET if is_credential_file(rel.name) else None
+
+
+def eligible(path: str) -> bool:
+  """Whether a project-relative path may ever be one of the project's files
+  (``.gitignore`` aside)."""
+  return left_out(path) is None
 
 
 def included(path: str, rules: IgnoreRules) -> bool:
@@ -257,6 +273,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   unread_folders: set[str] = set()
   executable: set[str] = set()
   links: set[str] = set()
+  passed_over: dict[str, str] = {}
   complete = True
   try:
     is_folder = root.is_dir()
@@ -293,8 +310,15 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         # Prune whole excluded folders (node_modules, .git, ignored builds).
         if enters(path, rules):
           stack.append(Path(entry.path))
+        elif not rules.ignores(path, folder=True) and entry.name.lower() not in TOOL_FOLDERS:
+          passed_over[f"{path}/"] = left_out(f"{path}/x")
         continue
-      if not is_file or not included(path, rules):
+      if not is_file or rules.ignores(path):
+        continue
+      why = left_out(path)
+      if why is not None:
+        if entry.name.lower() not in TOOL_FOLDERS:
+          passed_over[path] = why
         continue
       try:
         stat = entry.stat(follow_symlinks=False)
@@ -325,4 +349,4 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
-              frozenset(executable), frozenset(links))
+              frozenset(executable), frozenset(links), passed_over)

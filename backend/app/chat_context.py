@@ -333,7 +333,7 @@ def _build_app_context(
         "everything there (it is your working directory, with its own Git). After "
         "every tool call your changes there are published to the project, combined "
         "with others' edits when needed, and their changes are brought into files "
-        "you have not changed; a note after the tool call says what moved. "
+        "you have not changed; a note after the tool call, or at the start of your turn, says what moved. "
         "Your copy starts with only the files the project shares: install "
         "dependencies and build what you need there. Dependencies, .env, files the "
         "project's .gitignore leaves out and other files the project does not "

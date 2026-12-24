@@ -73,6 +73,14 @@ def _owner_name(db: Session) -> str:
   return (owner.username if owner is not None and owner.username else "") or "The owner"
 
 
+def author_name(db: Session, row: models.ProjectChange) -> str:
+  """Who made a logged change, as anyone in the project may be told: never the
+  title of the owner's chat it came from."""
+  if str(row.actor_key).startswith("agent:"):
+    return f"{_owner_name(db)}’s assistant"
+  return str(row.display_name or "Someone")
+
+
 def last_edit(db: Session, project_id: str, path: str, target: Path | None) -> tuple[str, str, datetime]:
   """Who made a project file's current version and when: (actor, name, time).
 
@@ -82,10 +90,7 @@ def last_edit(db: Session, project_id: str, path: str, target: Path | None) -> t
     models.ProjectChange.project_id == project_id, models.ProjectChange.path == path,
   ).order_by(models.ProjectChange.id.desc()).first()
   if row is not None:
-    actor = person_actor(row.actor_key)
-    if str(row.actor_key).startswith("agent:"):
-      return actor, f"{_owner_name(db)}’s assistant", row.created_at
-    return actor, str(row.display_name or "Someone"), row.created_at
+    return person_actor(row.actor_key), author_name(db, row), row.created_at
   at = now_naive_utc()
   try:
     if target is not None and target.is_file():
@@ -185,8 +190,7 @@ def replaced_person(project_id: str, path: str, revision: str) -> tuple[str, str
     ).order_by(models.ProjectChange.id.desc()).first()
     if row is None:
       return ("owner", _owner_name(db), now_naive_utc())
-    by = f"{_owner_name(db)}’s assistant" if str(row.actor_key).startswith("agent:") else str(row.display_name or "Someone")
-    return person_actor(row.actor_key), by, row.created_at
+    return person_actor(row.actor_key), author_name(db, row), row.created_at
 
 
 def clash_for(

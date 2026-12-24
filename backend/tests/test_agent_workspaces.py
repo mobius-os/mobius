@@ -1855,3 +1855,88 @@ def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db)
   report = _step(ws)
   assert {o.path for o in report.published} == {"notes.md"}
   assert (root / "notes.md").read_text() == "new work\n"
+
+
+# -- what the agent is told ----------------------------------------------------------
+
+def _run_once(ws, work=lambda: None) -> str | None:
+  """One agent run around ``work``: what it opens with."""
+  async def run():
+    async with agent_workspaces.session(ws.chat_id):
+      opening = agent_workspaces.opening_note(ws.chat_id)
+      assert agent_workspaces.opening_note(ws.chat_id) is None  # said once
+      await asyncio.to_thread(work)
+      return opening
+  return asyncio.run(run())
+
+
+def _save(client, who, project, path, text, base):
+  saved = client.put(f"/api/projects/{project}/file?path={path}", headers=who, json={
+    "content": text, "expected_revision": _rev(base) if base is not None else None,
+    "opened_revision": _rev(base) if base is not None else None,
+  })
+  assert saved.status_code == 200, saved.text
+
+
+def test_a_run_opens_with_what_others_changed_since_the_last_one_and_who(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n", "old.txt": "old\n", "name.txt": "a name\n"})
+  ws = _ws(db, project, "opening")
+  assert _run_once(ws) is None  # nothing happened: no note
+  _save(client, mo, project, "menu.txt", "stew\n", "soup\n")
+  assert client.delete(f"/api/projects/{project}/file?path=old.txt", headers=mo).status_code == 200
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "name.txt", "to_path": "title.txt"}).status_code == 200
+  opening = _run_once(ws)
+  assert "menu.txt (by Mo)" in opening
+  assert "gone from your workspace: name.txt (by Mo, now title.txt), old.txt (by Mo)." in opening
+  assert _run_once(ws) is None
+
+
+def test_the_agent_whose_lines_were_replaced_is_told_once(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "replaced")
+  _run_once(ws, lambda: (ws.folder / "menu.txt").write_text("the agent's\n"))
+  # Mo typed on the version before the agent's: the newer edit stands.
+  current = client.get(f"/api/projects/{project}/file?path=menu.txt", headers=mo).json()["revision"]
+  assert client.put(f"/api/projects/{project}/file?path=menu.txt", headers=mo, json={
+    "content": "Mo's\n", "expected_revision": current, "opened_revision": _rev("soup\n"),
+  }).status_code == 200
+  assert len(_clashes(db, project)) == 1
+  opening = _run_once(ws)
+  assert "A newer edit replaced lines you or the person you work for wrote: menu.txt (by Mo)" in opening
+  _save(client, mo, project, "menu.txt", "Mo's\nmore\n", "Mo's\n")
+  assert "replaced lines" not in _run_once(ws)
+
+
+def test_files_made_in_a_copy_that_are_never_shared_are_named_with_the_reason_once(client, auth, db):
+  project, _mo = _project(client, auth, files={".gitignore": "build/\nlocal.key\n", "app.py": "x\n"})
+  ws = _ws(db, project, "left-out")
+  told = []
+
+  def work():
+    for path in (".env.example", "credentials/readme.txt", "server.pem", "report: final.txt", "artifacts/result.txt",
+                 "node_modules/a/index.js", "build/out.js", "local.key", "kept.txt"):
+      (ws.folder / path).parent.mkdir(parents=True, exist_ok=True)
+      (ws.folder / path).write_text("text\n")
+    (ws.folder / "latest").symlink_to("kept.txt")
+    told.extend(asyncio.run(agent_workspaces.step_note(ws.chat_id)) or "" for _ in range(2))
+  _run_once(ws, work)
+  first, second = told
+  assert first.split("never in the project: ")[1].split(". Nobody")[0] == (
+    "latest (links are not shared); .env.example, credentials/, server.pem (names like these hold keys or passwords); "
+    "artifacts/ (Möbius fills artifacts/ itself); report: final.txt (names with : or \\ are not shared)"
+  )
+  assert "never in the project" not in second
+  assert _run_once(ws) is None  # nor at every later turn
+  assert (_root(db, project) / "kept.txt").exists() and not (_root(db, project) / ".env.example").exists()
+
+
+def test_an_edit_that_followed_a_rename_says_where_it_is_now(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\nbread\ncake\n"})
+  ws = _ws(db, project, "renamed")
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "menu.txt", "to_path": "food.txt"}).status_code == 200
+  (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
+  report = _step(ws)
+  assert "in the renamed file: food.txt (was menu.txt)" in report.note()
+  assert (_root(db, project) / "food.txt").read_text().endswith("tea\n")
