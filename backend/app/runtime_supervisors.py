@@ -344,6 +344,7 @@ class RuntimeSupervisors:
   async def _start_chat_supervisors(self) -> None:
     from app.agent_scratch import sweep_idle_scratch
     from app.broadcast import get_system_broadcast
+    from app.chat_archive import archive_finished_chats
     from app.chat import (
       ContinuationSweepResult,
       sweep_idle_pending_chats,
@@ -361,6 +362,7 @@ class RuntimeSupervisors:
           with SessionLocal() as db:
             await sweep_wedged_runs(db)
             await sweep_idle_pending_chats(db)
+            archive_finished_chats(db)
         except asyncio.CancelledError:
           raise
         except Exception as exc:
