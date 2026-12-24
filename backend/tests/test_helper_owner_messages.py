@@ -495,6 +495,7 @@ def test_only_the_owners_own_input_may_message_a_helper(client, db, child_turns,
 @pytest.mark.parametrize("state,reason", [
   ("cancelled", "helper_stopped"),
   ("read_only", "helper_cannot_resume"),
+  ("host_lost", "helper_cannot_resume"),
   ("awaiting_parent", "helper_awaiting_parent"),
   ("ended_work", "followup_owner_unavailable"),
 ])
@@ -507,6 +508,9 @@ def test_a_helper_that_cannot_take_the_message_keeps_the_parent_link_refusal(
     stored.cancelled_at = now_naive_utc()
   elif state == "read_only":
     stored.scope = "read"
+  elif state == "host_lost":
+    # Its helper host died with it: the session names no agent to message.
+    db.get(models.Chat, row.child_chat_id).session_id = "claude-host:saved-host::"
   elif state == "awaiting_parent":
     # Its parent owes it an answer (ask_parent); the answer is the parent's.
     monkeypatch.setattr(

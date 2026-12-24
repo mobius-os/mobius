@@ -142,3 +142,44 @@ test('the note follows the reader: to the row, and away from it again', { skip }
   await assertDelivered(page)
   assert.equal(await height(), waiting, 'the row keeps its height when the agent takes it')
 }))
+
+// Fast-forward first waits for the queued message's save. Where the reader
+// pressed decides where the message lands, even when the reply grows under
+// their held view during that wait. A finger resting on the transcript keeps
+// the bottom gesture unsettled, as the moment between a swipe and its settling
+// does.
+test('a message steered from the end while its save is slow still goes to the top', { skip }, () => duringReply(0, async page => {
+  await page.evaluate(() => { window.turn.holdQueue = true })
+  await type(page, NEXT)
+  await page.locator(`${chat} .chat__send`).tap()
+  await page.locator(`${chat} .chat__steer:not([disabled])`).waitFor()
+  const scroller = page.locator(`${chat} .chat__scroll`)
+  // One task: the finger takes the transcript to its end and Fast-forward is pressed.
+  await scroller.evaluate((node, steer) => {
+    const touches = [new Touch({ identifier: 1, target: node, clientX: 200, clientY: 300 })]
+    node.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', button: 0, clientX: 200, clientY: 300 }))
+    node.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches, targetTouches: touches, changedTouches: touches }))
+    node.scrollTop = node.scrollHeight
+    node.dispatchEvent(new Event('scroll'))
+    document.querySelector(steer).click()
+  }, `${chat} .chat__steer`)
+  await page.evaluate(() => window.turn.say(' The far corner stays damp after rain, so the mint goes there.'.repeat(12)))
+  await scroller.evaluate(node => new Promise(done => {
+    const grown = () => node.scrollHeight - node.scrollTop - node.clientHeight > 100 ? done() : requestAnimationFrame(grown)
+    grown()
+  }))
+  await page.evaluate(() => window.turn.queueNow())
+  await page.waitForFunction(() => window.turn.steered)
+  await page.evaluate(() => window.turn.cutNow())
+  await page.locator(`${chat} .chat__msg--user:not([data-steer-pending])`).filter({ hasText: NEXT }).waitFor({ state: 'attached' })
+  await scroller.evaluate(node => {
+    const touches = [new Touch({ identifier: 1, target: node, clientX: 200, clientY: 300 })]
+    node.dispatchEvent(new TouchEvent('touchend', { bubbles: true, touches: [], targetTouches: [], changedTouches: touches }))
+  })
+  await settled(page)
+  const landed = await scroller.evaluate(node => {
+    const row = [...node.querySelectorAll('.chat__msg--user')].at(-1)
+    return { text: row.textContent.trim(), top: Math.round(row.getBoundingClientRect().top - node.getBoundingClientRect().top), mode: node.dataset.scrollMode }
+  })
+  assert.ok(landed.text.startsWith(NEXT) && landed.top >= 0 && landed.top <= 12, `the steered message is at the top: ${JSON.stringify(landed)}`)
+}))

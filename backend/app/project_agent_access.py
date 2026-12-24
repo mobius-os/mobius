@@ -54,6 +54,7 @@ server.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -295,8 +296,9 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   """What a project room's key (``agent_roles.AgentKey``) may call beyond an
   app room's, given the run's own chat as a regex. An agent that may change
   files works in its own copy: Codex's tool hook publishes it and hears of
-  others' changes (``routes/project_agent``), and the agent asks before the
-  copy removes many files at once (``deletion_cards``)."""
+  others' changes (``routes/project_agent``), the agent says which file it is
+  working on (a work claim, ``routes/projects``: its own chat's only), and it
+  asks before the copy removes many files at once (``deletion_cards``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
   if role is None:
@@ -313,5 +315,6 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   return [
     *peers,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
+    (frozenset({"PUT", "DELETE"}), rf"/api/projects/{re.escape(key.project)}/work-claim"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

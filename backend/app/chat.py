@@ -161,6 +161,7 @@ from app.providers import (
   get_skill_path,
   provider_runtime_kind,
   registered_provider,
+  selectable_provider_ids,
 )
 from app.runner_registry import registry
 from app.runtime_types import prompt_not_sent_result
@@ -5955,8 +5956,10 @@ async def run_chat(
     # In a shared project the agent works in its own copy and publishes
     # through the project's write path (agent_workspaces). (Imported here:
     # the project modules import this one.)
-    from app import agent_workspaces
-    async with agent_workspaces.session(chat_id):
+    # Its work, that last publish included, becomes a version of the
+    # project's history.
+    from app import agent_workspaces, project_history
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6730,6 +6733,19 @@ def _read_turn_context(
     )
 
 
+def helper_providers_env(data_dir: str, *, confined: bool) -> str:
+  """The providers spawn_agent offers this run (``MOBIUS_HELPER_PROVIDERS``).
+
+  An app's confined agent may start helpers only on the room providers
+  (``routes/delegations.py``); a confined project room is offered no helpers.
+  """
+  from app.agent_roles import ROOM_PROVIDERS
+  return ",".join(
+    pid for pid in selectable_provider_ids(data_dir)
+    if not confined or pid in ROOM_PROVIDERS
+  )
+
+
 def _coordination_tools_enabled(room_role) -> bool:
   """Whether this turn's agent is offered the peer tools.
 
@@ -7102,7 +7118,9 @@ async def _run_chat_impl_with_db(
   # Every agent but a confined app or project agent keeps its chat's note by
   # writing chat-note blocks in its reply text (app.silent_chat_note); its sink
   # saves them and hides them from the owner.
-  silent_chat_note = bool(chat_id) and room_role is None
+  # A shared project's agent keeps none, but names its turn's version there.
+  names_change_only = room_project is not None and room_role.spec.data == "write"
+  silent_chat_note = bool(chat_id) and (room_role is None or names_change_only)
 
   # Waiting is not a lock: owner messages do not cancel an armed condition.
   # Only the top-level chat owns durable waits; delegated children return any
@@ -7325,6 +7343,9 @@ async def _run_chat_impl_with_db(
   base_env[RUN_MARKER_ENV] = run_marker(run_token)
   # Helpers default to the delegating agent's own provider (spawn_agent).
   base_env["MOBIUS_AGENT_PROVIDER"] = provider_id or DEFAULT_PROVIDER
+  base_env["MOBIUS_HELPER_PROVIDERS"] = helper_providers_env(
+    get_settings().data_dir, confined=room_role is not None,
+  )
   if run_policy is None:
     base_env["MOBIUS_RUN_TOKEN"] = run_token
   else:
@@ -7462,6 +7483,15 @@ async def _run_chat_impl_with_db(
         )
         db.rollback()
 
+  # A Claude-runtime turn (owner or helper) checks the model's effort support
+  # against a catalog no older than its TTL right before the CLI starts, which
+  # waits on a remote model-list request whenever the catalog has expired.
+  # Start that refresh now so it overlaps the prompt, connector and memory
+  # setup below; the check still waits for it (app.providers).
+  if agent_settings.get("model") and provider_runtime_kind(provider) == "claude_sdk":
+    from app.providers import prefetch_model_catalog
+    prefetch_model_catalog(settings.data_dir, provider_id)
+
   # A per-chat custom prompt replaces the base constitution, but installed-app
   # contributions are still part of the ONE prompt snapshot selected when the
   # chat starts. Provider SDKs receive those same immutable bytes on every
@@ -7579,7 +7609,7 @@ async def _run_chat_impl_with_db(
   # started before the instruction existed, or a custom prompt replaced the
   # constitution), plus a one-time report of blocks the last turn could not
   # save.
-  if silent_chat_note:
+  if silent_chat_note and not names_change_only:
     from app.silent_chat_note import turn_context as note_turn_context
     note_context = await asyncio.to_thread(
       note_turn_context, settings.data_dir, chat_id, run_token,
@@ -7770,6 +7800,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7960,7 +7991,7 @@ async def _run_chat_impl_with_db(
       session_ids=(session_id, (branch_fork or {}).get("session_id")),
     )
     claude_session_id = session_id
-    # A helper on a shared host resumes through its host (or is reseeded
+    # A helper on a shared host resumes through its host (or is refused
     # there); only a private Claude session needs a resumable transcript.
     if helper_host_key is None and session_id and (session_retired or not _resumable(
       session_id, cwd, sdk_env.get("CLAUDE_CONFIG_DIR")
@@ -7990,6 +8021,7 @@ async def _run_chat_impl_with_db(
       agent_activity_binding=agent_activity_binding,
       provider_id=provider_id,
       silent_chat_note=silent_chat_note,
+      names_change_only=names_change_only,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider

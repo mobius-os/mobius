@@ -266,6 +266,27 @@ def _skill_name_from_input(input_data: Any) -> str:
   return name.strip() if isinstance(name, str) else ""
 
 
+def _with_earlier_phases(
+  usage: dict[str, Any] | None, earlier: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+  """One turn's token counts across every result Claude gave for it.
+
+  A steer or a native helper can end one phase and start another in the same
+  turn. Each result counts only its own phase's tokens, while its cost already
+  covers the whole process.
+  """
+  if not usage or not earlier:
+    return dict(usage or earlier) if usage or earlier else None
+  return {**earlier, **usage, **{
+    field: (earlier.get(field) or 0) + (usage.get(field) or 0)
+    for field in (
+      "input_tokens", "cache_creation_input_tokens",
+      "cache_read_input_tokens", "output_tokens", "reasoning_tokens",
+    )
+    if field in earlier or field in usage
+  }}
+
+
 def _result_error_message(result: ResultMessage) -> str:
   """Builds a user-facing error string from an SDK result."""
   if isinstance(result.result, str) and result.result.strip():
@@ -874,12 +895,15 @@ def dispatch_sdk_message(
         "type": "stop_reason",
         "reason": sdk_msg.stop_reason,
       })
+    usage = _with_earlier_phases(
+      sdk_msg.usage, (usage_state or {}).get("earlier_phases_usage"),
+    )
     return current_session_id, {
       "session_id": current_session_id,
       "cost_usd": sdk_msg.total_cost_usd,
-      "usage": dict(sdk_msg.usage) if sdk_msg.usage else None,
+      "usage": usage,
       "usage_metrics": normalize_claude_usage(
-        sdk_msg.usage,
+        usage,
         sdk_msg.model_usage,
         (usage_state or {}).get("latest_model_usage"),
       ),

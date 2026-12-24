@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from tests.memory_peaks import settled_traced_peak
 
 
 def _rev(text: str) -> str:
@@ -1105,6 +1106,111 @@ def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   assert {row.txn_id for row in rows} == {txn}
 
 
+def _temps(root: Path) -> list[Path]:
+  return [path for path in root.rglob("*") if storage_io.is_atomic_write_temp_name(path.name)]
+
+
+def _saved_just_before_it_lands(monkeypatch, destination: Path) -> None:
+  """An editor saves ``destination`` right before a move puts its file there."""
+  real = project_versions.Attempt.put_back
+
+  def saved_meanwhile(attempt, slot, path):
+    if path == destination and not destination.exists():
+      destination.write_bytes(b"saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", saved_meanwhile)
+
+
+def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exactly_as_it_was(
+    client, auth, db, monkeypatch):
+  # Large (kept whole, not as a version) and executable, and moved with a mode change.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  inode = source.stat().st_ino
+  destination = root / "data" / "moved.csv"
+  _saved_just_before_it_lands(monkeypatch, destination)
+  with pytest.raises(pm.MoveBlocked):
+    _apply(db, project_id, pm.Change("data/moved.csv", b"small\n", big_revision, from_path="data/big.csv",
+                                     executable=False))
+  assert source.read_bytes() == big and source.stat().st_ino == inode
+  assert source.stat().st_mode & 0o777 == 0o755
+  assert destination.read_bytes() == b"saved directly\n"
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  os.chmod(root / "old.txt", 0o755)
+  before = len(_rows(db, project_id))
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  with pytest.raises(pm.MoveBlocked) as blocked:
+    _apply(db, project_id, pm.Change("other.txt", b"other\n", None),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt", executable=False))
+  assert blocked.value.path == "new.txt"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert (root / "old.txt").stat().st_mode & 0o777 == 0o755
+  assert not (root / "other.txt").exists()
+  assert len(_rows(db, project_id)) == before
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_is_a_named_conflict(client, auth, db, monkeypatch):
+  import base64
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _saved_just_before_it_lands(monkeypatch, root / "new.txt")
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "txn-taken-meanwhile", "changes": [{
+      "path": "new.txt", "content": base64.b64encode(b"new\n").decode(), "base_revision": base,
+      "from_path": "old.txt",
+    }],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "move_blocked"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(client, auth, db, monkeypatch):
+  # The move is refused, and the edit landed before it was saved over
+  # directly meanwhile, so its original cannot go back: not a clean refusal.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  other = _save(client, auth, project_id, "other.txt", "before\n", None)
+  real = project_versions.Attempt.put_back
+
+  def both_saved_meanwhile(attempt, slot, path):
+    if path == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
+      (root / "other.txt").write_bytes(b"other saved directly\n")
+    return real(attempt, slot, path)
+
+  monkeypatch.setattr(project_versions.Attempt, "put_back", both_saved_meanwhile)
+  with pytest.raises(project_writes.RollbackIncomplete) as incomplete:
+    _apply(db, project_id, pm.Change("other.txt", b"after\n", other),
+           pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert incomplete.value.paths == ["other.txt"]
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "other.txt").read_bytes() == b"other saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_file_named_like_a_temp_file_is_still_a_project_file():
+  # A person's own file may look like one (a workspace rename to
+  # .draft.20261221.tmp): leaving it out would publish its rename as a
+  # deletion and let reclaiming the workspace drop the edit.
+  from app import project_scan
+  assert project_scan.included(".draft.20261221.tmp", project_scan.IgnoreRules())
+  assert project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
+
+
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   _apply(db, project_id, pm.Change(path="a.txt", content=b"a1\n", base_revision=None))
@@ -1796,23 +1902,22 @@ def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeyp
 
 @pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
 def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
-  import tracemalloc
   import zlib
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"old\n")
   blob = project_versions._blob_path(project_id, revision)
   if damage == "inflates past the limit":
-    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+    damaged = zlib.compress(bytes(32 * 1024 * 1024), 9)
   else:
-    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+    damaged = os.urandom(8 * 1024 * 1024)
 
-  tracemalloc.start()
-  try:
-    assert project_versions.keep(project_id, b"old\n") == revision
-    peak = tracemalloc.get_traced_memory()[1]
-  finally:
-    tracemalloc.stop()
+  def keep_over_damage():
+    blob.write_bytes(damaged)
+    return project_versions.keep(project_id, b"old\n")
+
+  kept, peak = settled_traced_peak(keep_over_damage)
+  assert kept == revision
   assert peak < 1024 * 1024
   assert project_versions.read(project_id, revision) == b"old\n"
 
@@ -2893,3 +2998,126 @@ def test_a_combined_save_sent_again_is_recognized_too(client, auth, db):
   _save(client, auth, project, "notes.md", "A\nb\nlast\n", _rev("A\nb\nC\n"))
   again = _send(client, member, project, "notes.md", "A\nb\nC\n", newer, "save-0001", opened=opened)
   assert again.json()["content"] == "A\nb\nlast\n"
+
+
+# -- the replaced person's note -----------------------------------------------------
+
+def _save_over(client, headers, project_id, path, content, *, current, opened):
+  """A save of text typed on ``opened`` that replaces ``current``."""
+  response = client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers=headers,
+    json={"content": content, "expected_revision": _rev(current), "opened_revision": _rev(opened)},
+  )
+  assert response.status_code == 200, response.text
+
+
+def _replaced(client, auth, db, opened, mine, theirs, path="AGENTS.md"):
+  """The owner's ``mine`` replaced by a member's ``theirs``, both typed on
+  ``opened``: the project, the member, its folder and the owner's note."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  _save(client, auth, project_id, path, opened, None)
+  _save(client, auth, project_id, path, mine, _rev(opened))
+  _save_over(client, mo, project_id, path, theirs, current=mine, opened=opened)
+  [note] = _notes(client, auth, project_id)
+  return project_id, mo, root / path, note
+
+
+def _notes(client, headers, project_id):
+  return client.get(f"/api/projects/{project_id}/clashes", headers=headers).json()["notes"]
+
+
+def _bring_back(client, headers, project_id, note):
+  response = client.post(f"/api/projects/{project_id}/clashes/{note['id']}", headers=headers, json={"action": "restore"})
+  assert response.status_code == 200, response.text
+
+
+def test_bringing_an_edit_back_returns_only_the_replaced_lines_and_the_note_quotes_them(client, auth, db):
+  from app import edit_clashes
+  project_id, mo, file, note = _replaced(
+    client, auth, db, "title\na\nb\nc\nend\n", "title\nmy a\nmy b\nc\nend\n",
+    "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n",
+  )
+  assert note["text"] == {"places": [{"mine": "my a\nmy b", "theirs": "sam a\nsam b"}], "cut": False}
+  row = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  assert edit_clashes.note_title(row) == "Your edit in Instructions was replaced"
+  db.rollback()
+  assert _notes(client, mo, project_id) == []  # only the person whose lines were replaced
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "TITLE\nmy a\nmy b\nsam c\nend\nsam's new rule\n"
+  # The other person is told the same way, and can answer the same way.
+  [theirs] = _notes(client, mo, project_id)
+  assert theirs["text"]["places"] == [{"mine": "sam a\nsam b", "theirs": "my a\nmy b"}]
+  _bring_back(client, mo, project_id, theirs)
+  assert file.read_text() == "TITLE\nsam a\nsam b\nsam c\nend\nsam's new rule\n"
+
+
+def test_an_edit_is_brought_back_into_a_file_that_changed_again(client, auth, db):
+  opened, theirs = "a\nb\nc\nd\n", "sam a\nb\nc\nd\n"
+  project_id, mo, file, note = _replaced(client, auth, db, opened, "my a\nb\nc\nd\n", theirs)
+  # Again on the same line, and on another one.
+  again = "sam a again\nb\nc\nsam d\n"
+  _save(client, mo, project_id, "AGENTS.md", again, _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nc\nsam d\n"
+  assert [note["text"]["places"] for note in _notes(client, mo, project_id)] == [[{"mine": "sam a again", "theirs": "my a"}]]
+
+
+def test_every_line_replaced_in_a_file_that_changed_again_can_be_brought_back(client, auth, db):
+  theirs = "sam a\nb\nsam c\n"
+  project_id, mo, file, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nmy c\n", theirs)
+  # Only one of the two replaced lines changes again.
+  _save(client, mo, project_id, "AGENTS.md", "sam a\nb\nsam c again\n", _rev(theirs))
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "my a\nb\nmy c\n"
+  [answer] = _notes(client, mo, project_id)
+  assert answer["text"]["places"] == [{"mine": "sam a", "theirs": "my a"}, {"mine": "sam c again", "theirs": "my c"}]
+  _bring_back(client, mo, project_id, answer)
+  assert file.read_text() == "sam a\nb\nsam c again\n"
+
+
+def test_a_reworded_section_comes_back_once(client, auth, db):
+  section = "## Style\nshort\n{}\nno jargon\n"
+  _project_id, _mo, file, note = _replaced(
+    client, auth, db, "title\n", "title\n" + section.format("plain words"), "title\n" + section.format("simple words"),
+  )
+  assert note["text"]["places"] == [{"mine": "plain words", "theirs": "simple words"}]
+  _bring_back(client, auth, _project_id, note)
+  assert file.read_text() == "title\n" + section.format("plain words")
+
+
+def test_a_note_quotes_no_mere_blank_lines(client, auth, db):
+  *_rest, note = _replaced(client, auth, db, "a\nb\nc\n", "my a\nb\nc\n\n", "sam a\nb\nc\n")
+  assert note["text"]["places"] == [{"mine": "my a", "theirs": "sam a"}]
+
+
+def test_a_line_brought_back_beside_an_added_one_replaces_nobody(client, auth, db):
+  project_id, mo, file, note = _replaced(client, auth, db, "a\n", "a\nmy line\n", "a\nsam's line\n")
+  assert note["text"]["places"] == [{"mine": "my line", "theirs": ""}]
+  _bring_back(client, auth, project_id, note)
+  assert file.read_text() == "a\nsam's line\nmy line\n"
+  assert _notes(client, mo, project_id) == []
+
+
+def test_a_long_replaced_text_is_quoted_in_part(client, auth, db):
+  long = "x" * 5000
+  *_rest, note = _replaced(client, auth, db, "a\n", f"{long}\n", "b\n")
+  assert note["text"] == {"places": [{"mine": "x" * 1000, "theirs": "b"}], "cut": True}
+
+
+def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(client, auth, db):
+  opened = '{\n"a": 1,\n"b": 2\n}\n'
+  mine = '{\n"a": [1,\n2],\n"b": 2\n}\n'
+  project_id, _mo, file, note = _replaced(client, auth, db, opened, mine, '{\n"a": 5\n}\n', path="data.json")
+  _bring_back(client, auth, project_id, note)
+  json.loads(file.read_text())
+
+
+@pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+  """Not text, no longer kept, or too long to compare: the note still shows."""
+  from app import edit_clashes
+  project_id = _project(client, auth)
+  mine = project_versions.keep(project_id, b"mine\n")
+  kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
+  row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
+  assert edit_clashes.note_view(row)["text"] is None

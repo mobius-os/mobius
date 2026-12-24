@@ -118,10 +118,12 @@ import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
+import useChatPanels from './hooks/useChatPanels.js'
 import useSideQuestion from './hooks/useSideQuestion.js'
 import useChatCommands from './hooks/useChatCommands.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
+import ChatPanels from './ChatPanels.jsx'
 import BrainUsageButton from './BrainUsageButton.jsx'
 import ConnectionStatus from './ConnectionStatus.jsx'
 import ProgressRail from './ProgressRail.jsx'
@@ -294,6 +296,7 @@ import {
 } from './composerTextareaSizing.js'
 import {
   needsModelSelection,
+  newChatInfo,
   selectedChatModel,
 } from './modelSelectionPolicy.js'
 import { collectChatDiffs } from './chatDiffs.js'
@@ -314,14 +317,6 @@ import {
 import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
 import './ChatView.css'
 
-// Inspectors and side panels that open only on request stay off the startup
-// path and load on first open, each inside its own LazySurface.
-const AgentContextInspector = lazy(() => import('./AgentContextInspector.jsx'))
-const ContextPanel = lazy(() => import('./ContextPanel.jsx'))
-const ChatSummaryViewer = lazy(() => import('./ChatSummaryViewer.jsx'))
-const ChatDiffViewer = lazy(() => import('./ChatDiffViewer.jsx'))
-const ChatUsageInspector = lazy(() => import('./ChatUsageInspector.jsx'))
-const ChatNetworkInspector = lazy(() => import('./ChatNetworkInspector.jsx'))
 // Cards above the chat box that only a `/btw` question or a large upload opens.
 const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
 const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
@@ -434,6 +429,7 @@ export default function ChatView({
   chatId,
   newChatSession = null,
   onNewChatSubmit,
+  onNewChatChoice,
   onNewChatRetry,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
@@ -946,12 +942,8 @@ export default function ChatView({
   // observer hook (useOffscreenNudge, below); their booleans are computed near
   // hasPendingQuestion / hasPendingResume, alongside the callback refs the
   // cards themselves use to publish the node being observed.
-  const [showInspector, setShowInspector] = useState(false)
-  const [showContextPanel, setShowContextPanel] = useState(false)
-  const [showSummary, setShowSummary] = useState(false)
-  const [showChanges, setShowChanges] = useState(false)
-  const [showUsage, setShowUsage] = useState(false)
-  const [showNetwork, setShowNetwork] = useState(false)
+  const panels = useChatPanels()
+  const { show: showPanel } = panels
   // What this chat may do here. Outside an embed: everything its owner may.
   // An embedded session reads its own usage only with `chat:usage`, and
   // condenses (or changes provider) only with `chat:lifecycle`. Its summary,
@@ -1443,6 +1435,7 @@ export default function ChatView({
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
+    readSendIntent,
     captureSendIntent,
     commitSendIntent,
     cancelQuestionSubmission,
@@ -2155,6 +2148,15 @@ export default function ChatView({
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
     setChatInfo(newChatSession.chatInfo)
   }, [newChatSession?.chatInfo, newChatSession?.materialized, setChatInfo])
+
+  // Until its row exists, a New Chat shows the agent it will be created with.
+  const modelPrefs = modelQueries.prefs.useQuery({ enabled: provisionalNewChat }).data
+  const agentInfo = chatInfo
+    ?? (newChatSession ? newChatInfo(modelPrefs?.selected_agent, newChatSession.choice) : null)
+
+  // Still true once the row exists, so an empty chat's context keeps reading 0.
+  const neverStarted = provisionalNewChat
+    || (!!chatInfo && !chatInfo.has_assistant_turns && messages.length === 0)
 
   // The running turn's latest context reading. The pane is keyed by chat, so
   // it never outlives this chat's stream.
@@ -5098,7 +5100,7 @@ export default function ChatView({
   const { dispatchMobiusChatCommand } = useChatCommands({
     chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
     setSendFailure, setComposerInput, inputValueRef,
-    openContextPanel: () => setShowContextPanel(true),
+    openContextPanel: () => showPanel('context'),
   })
 
   const branchFromReply = useCallback(
@@ -5689,7 +5691,7 @@ export default function ChatView({
   // durable rows stay in pendingQueue until the backend commits the transcript
   // cut; only their tray presentation is hidden in that window. A rejected
   // request releases the reservation and shows the unchanged queue again.
-  async function steerRows(steerRowsList) {
+  async function steerRows(steerRowsList, { pressIntent = null } = {}) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
     // The steered rows leave the tray on the live stream's split event, which
@@ -5699,10 +5701,24 @@ export default function ChatView({
       setSendFailure(latestFailure)
       return
     }
-    await steerRowsImpl(steerRowsList)
+    await steerRowsImpl(steerRowsList, pressIntent)
   }
 
-  async function steerRowsImpl(steerRowsList) {
+  // Where the reader was when they pressed Fast-forward decides whether the
+  // steered row goes to the top. Read it before any wait: a live reply keeps
+  // growing under a held view while the queued row's save settles.
+  function readSteerPressIntent(cid) {
+    if (!cid) return null
+    return {
+      cid,
+      intent: readSendIntent({
+        isFirstUserMsg: isFirstVisibleUserMessage(),
+        previousIntent: sendIntentByCidRef.current.get(cid) || null,
+      }),
+    }
+  }
+
+  async function steerRowsImpl(steerRowsList, pressIntent = null) {
     const steerTexts = steerRowsList
       .map(m => (m.content || '').trim())
       .filter(Boolean)
@@ -5726,11 +5742,14 @@ export default function ChatView({
     let previousSendIntent = null
     try {
       previousSendIntent = sendIntentByCidRef.current.get(steerCid) || null
-      // Preserve queue-time intent through tray reflow. The controller replaces
-      // it after real reader movement and retires any older gesture settlement.
+      // Preserve the press-time (else queue-time) intent through the waits and
+      // tray reflow. The controller replaces it after real reader movement and
+      // retires any older gesture settlement.
       explicitSteerIntent = captureSendIntent({
         isFirstUserMsg: isFirstVisibleUserMessage(),
-        previousIntent: previousSendIntent,
+        previousIntent: pressIntent?.cid === steerCid
+          ? pressIntent.intent
+          : previousSendIntent,
       })
       cancelOlderPage()
       rememberSendIntent(steerCid, explicitSteerIntent)
@@ -5822,6 +5841,9 @@ export default function ChatView({
   // the cut until their live handle settles delivery.
   async function handleSteer() {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(
+      cidOf(pendingQueue.getSteerCandidates()[0] || {}),
+    )
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5858,7 +5880,7 @@ export default function ChatView({
         m => typeof m.ts === 'number' && m.serverTs === true,
       )
       if (!allServerConfirmed) return
-      await steerRows(confirmedSnapshot)
+      await steerRows(confirmedSnapshot, { pressIntent })
     } finally {
       handlingSteerRef.current = false
       setSteerBusy(false)
@@ -5875,6 +5897,7 @@ export default function ChatView({
   // a stale mounted client whose local confirmation flag lagged the server.
   async function handleSteerOne(cid) {
     if (handlingSteerRef.current) return
+    const pressIntent = readSteerPressIntent(cid)
     handlingSteerRef.current = true
     setSteerBusy(true)
     try {
@@ -5891,7 +5914,7 @@ export default function ChatView({
           row = findRow()
         }
         if (!row || !(typeof row.ts === 'number' && row.serverTs === true)) return
-        await steerRows([row])
+        await steerRows([row], { pressIntent })
       })
     } finally {
       handlingSteerRef.current = false
@@ -5918,8 +5941,8 @@ export default function ChatView({
 
   const handleOpenChanges = useCallback((returnFocus = null) => {
     changesReturnFocusRef.current = returnFocus || document.activeElement
-    setShowChanges(true)
-  }, [])
+    showPanel('changes')
+  }, [showPanel])
 
   useEffect(() => {
     if (embedded || hidden) return undefined
@@ -6184,19 +6207,21 @@ export default function ChatView({
 
   const newChatStatusMessage = !provisionalNewChat
     ? null
-    : newChatSession.submitted
-      ? (newChatSession.failure === 'offline'
-          ? 'Queued — your message will send when Möbius reconnects.'
-          : (newChatSession.failure
-              ? 'Queued — waiting to start this chat.'
-              : 'Queued — starting this chat…'))
-      : (newChatSession.failure === 'offline'
-          ? 'You’re offline — your draft is safe.'
-          : (newChatSession.failure === 'queue'
-              ? 'Couldn’t queue this message — your draft is safe.'
-              : (newChatSession.failure
-                  ? 'Couldn’t start a new chat — your draft is safe.'
-                  : null)))
+    : newChatSession.failure === 'refused'
+      ? `${newChatSession.submitted ? 'Queued — your' : 'Your'} chosen model wasn’t accepted. Pick another, or Retry to use your default.`
+      : newChatSession.submitted
+        ? (newChatSession.failure === 'offline'
+            ? 'Queued — your message will send when Möbius reconnects.'
+            : (newChatSession.failure
+                ? 'Queued — waiting to start this chat.'
+                : 'Queued — starting this chat…'))
+        : (newChatSession.failure === 'offline'
+            ? 'You’re offline — your draft is safe.'
+            : (newChatSession.failure === 'queue'
+                ? 'Couldn’t queue this message — your draft is safe.'
+                : (newChatSession.failure
+                    ? 'Couldn’t start a new chat — your draft is safe.'
+                    : null)))
 
   // Collect the question keys currently live in streamItems so MsgContent
   // can suppress any persisted question block that is already rendered by
@@ -7278,62 +7303,18 @@ export default function ChatView({
       >
         {buildPhaseStatus}
       </div>
-      {!embedded && showInspector && (
-        <LazySurface key={chatId} label="agent-context-inspector" onDismiss={() => setShowInspector(false)}>
-          <AgentContextInspector
-            chatId={chatId}
-            onClose={() => setShowInspector(false)}
-          />
-        </LazySurface>
-      )}
-      {showContextPanel && (
-        <LazySurface key={chatId} label="context-panel" onDismiss={() => setShowContextPanel(false)}>
-          <ContextPanel
-            chatId={chatId}
-            started={!provisionalNewChat}
-            provider={chatInfo?.provider}
-            providerSessionId={chatInfo?.session_id}
-            model={selectedChatModel(chatInfo)}
-            liveContext={liveContext}
-            onClose={() => setShowContextPanel(false)}
-            onCompact={() => {
-              setShowContextPanel(false)
-              void runCompactCommand('', null)
-            }}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showSummary && (
-        <LazySurface key={chatId} label="chat-summary-viewer" onDismiss={() => setShowSummary(false)}>
-          <ChatSummaryViewer
-            chatId={chatId}
-            onClose={() => setShowSummary(false)}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showChanges && (
-        <LazySurface key={chatId} label="chat-diff-viewer" onDismiss={() => setShowChanges(false)}>
-          <ChatDiffViewer
-            chatId={chatId}
-            initialEntries={chatDiffEntries}
-            onClose={() => setShowChanges(false)}
-            returnFocusRef={changesReturnFocusRef}
-          />
-        </LazySurface>
-      )}
-      {!embedded && showNetwork && (
-        <LazySurface key={chatId} label="chat-network-inspector" onDismiss={() => setShowNetwork(false)}>
-          <ChatNetworkInspector chatId={chatId} onClose={() => setShowNetwork(false)} />
-        </LazySurface>
-      )}
-      {canReadUsage && showUsage && (
-        <LazySurface key={chatId} label="chat-usage-inspector" onDismiss={() => setShowUsage(false)}>
-          <ChatUsageInspector
-            chatId={chatId}
-            onClose={() => setShowUsage(false)}
-          />
-        </LazySurface>
-      )}
+      <ChatPanels
+        panels={panels}
+        chatId={chatId}
+        chatInfo={chatInfo}
+        embedded={embedded}
+        canReadUsage={canReadUsage}
+        started={!neverStarted}
+        liveContext={liveContext}
+        onCompact={() => { void runCompactCommand('', null) }}
+        diffEntries={chatDiffEntries}
+        changesReturnFocusRef={changesReturnFocusRef}
+      />
       {showEmpty && (
         <div className="chat__empty-wrap">
           {embedded && !embedGreeting ? (
@@ -7845,18 +7826,18 @@ export default function ChatView({
               // does); it reads usage when it is shown again.
               usageEnabled={!embedded && (!hidden || keepTranscriptPainted)}
               chatId={chatId}
-              provider={chatInfo?.provider}
-              providerSessionId={chatInfo?.session_id}
-              model={selectedChatModel(chatInfo)}
+              provider={agentInfo?.provider}
+              providerSessionId={agentInfo?.session_id}
+              model={selectedChatModel(agentInfo)}
               liveContext={liveContext}
-              started={!provisionalNewChat}
+              started={!neverStarted}
             >
               {({ icon, ariaLabel, providerUsage }) => (
               <ComposerPopover
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? agentInfo : null}
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
@@ -7883,15 +7864,16 @@ export default function ChatView({
                   embedded ? undefined : handleAutoResumeSettingsChange
                 }
                 onChangeChatInfo={mergeChatInfo}
+                onNewChatChoice={provisionalNewChat ? onNewChatChoice : null}
                 onOpenProviderSettings={onOpenProviderSettings}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
                 modelSelectionRequest={modelSelectionRequest}
-                onOpenInspector={embedded ? undefined : () => setShowInspector(true)}
-                onOpenSummary={embedded ? undefined : () => setShowSummary(true)}
-                onOpenUsage={canReadUsage ? () => setShowUsage(true) : undefined}
-                onOpenNetwork={() => setShowNetwork(true)}
+                onOpenInspector={embedded ? undefined : () => showPanel('inspector')}
+                onOpenSummary={embedded ? undefined : () => showPanel('summary')}
+                onOpenUsage={canReadUsage ? () => showPanel('usage') : undefined}
+                onOpenNetwork={() => showPanel('network')}
                 onOpenChanges={handleOpenChanges}
                 initialChangeEntries={chatDiffEntries}
                 artifactsAppId={artifactsAppId}

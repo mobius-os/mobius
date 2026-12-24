@@ -100,11 +100,12 @@ router = APIRouter(
 )
 _pair_limiter = Limiter(key_func=rate_limit_client)
 
-# A pairing code has no time limit: the owner may send the command to someone
-# who runs it days later. It stays redeemable until it is used once, replaced
-# with a new code, or its host entry is removed. A paired host's credential only
-# reaches the runner endpoints below, so a leaked unused code can at worst pair
-# the wrong machine into that visible, removable entry.
+# A pairing code stays redeemable for a week, since the owner may send the
+# command to someone who runs it days later, unless it is used once, replaced
+# with a new code, or its host entry is removed first. A paired host's
+# credential only reaches the runner endpoints below, so a leaked unused code
+# can at worst pair the wrong machine into that visible, removable entry.
+_PAIRING_TTL_SECONDS = 7 * 24 * 60 * 60
 # SSE heartbeat cadence; also the granularity at which we notice a dropped
 # runner connection.
 _HEARTBEAT_SECONDS = 15
@@ -1002,39 +1003,41 @@ async def _await_command_result(
   return command.result
 
 
-def _pairing_code(host: dict) -> str | None:
-  """The host's redeemable code, if any.
+def _pairing_deadline(host: dict) -> float:
+  """When the host's code lapses. A code saved without a time limit counts from
+  its host entry, so one that was forgotten lapses too."""
+  return float(
+    host.get("pairing_expires_at") or (host.get("created_at") or 0) + _PAIRING_TTL_SECONDS
+  )
 
-  Records written before codes became time-unlimited carry
-  `pairing_expires_at`; a code that had already lapsed then stays lapsed rather
-  than reviving a link the owner believed was dead.
-  """
+
+def _pairing_code(host: dict) -> str | None:
+  """The host's redeemable code, if any."""
   code = host.get("pairing_code")
-  legacy_deadline = host.get("pairing_expires_at")
-  if code and legacy_deadline is not None and _now() > float(legacy_deadline):
-    return None
-  return code
+  return code if code and _now() < _pairing_deadline(host) else None
 
 
 def _issue_pairing(host: dict, *, replace: bool = False) -> dict:
   """Show an unpaired host's one-time install command.
 
-  The existing code is kept so re-opening the command never breaks a link the
-  owner already sent; `replace` mints a new code and the old link stops working.
+  The existing code and its deadline are kept so re-opening the command never
+  breaks a link the owner already sent; `replace` mints a new code and the old
+  link stops working. A lapsed code is replaced the same way.
   """
   with _host_record_lock:
     # The caller's copy may predate a save made in a worker thread. A new
     # machine has no saved record yet.
     host = _load_host(host["id"]) or host
-    code = (None if replace else _pairing_code(host)) or _new_code()
-    if host.get("pairing_code") != code or "pairing_expires_at" in host:
-      host["pairing_code"] = code
-      host.pop("pairing_expires_at", None)
+    code = None if replace else _pairing_code(host)
+    if code is None:
+      code = host["pairing_code"] = _new_code()
+      host["pairing_expires_at"] = _now() + _PAIRING_TTL_SECONDS
       _save_host(host)
   return {
     "id": host["id"],
     "name": host["name"],
     "pairing_code": code,
+    "expires_at": _pairing_deadline(host),
     "install_command": _install_command(_base_url(), code),
     "windows_install_command": _windows_install_command(_base_url(), code),
   }
@@ -1781,7 +1784,7 @@ async def install_script(code: str) -> PlainTextResponse:
   Collapsing the fetch, pipe, and flags into one URL removes the quotes and
   arguments that get mangled when the command is copied and pasted. The code is
   normalized to its shell-safe canonical form before it is interpolated; an
-  unknown or already-used code still fails clearly at the runner's pairing step.
+  unknown, used or lapsed code still fails clearly at the runner's pairing step.
   """
   normalized = _normalize_code(code)
   if normalized is None:

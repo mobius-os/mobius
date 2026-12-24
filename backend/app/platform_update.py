@@ -885,7 +885,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
-  require_update_branch(repo)
+  wait_for_swappable_source(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -992,10 +992,75 @@ MAIN_HELD_ELSEWHERE_MESSAGE = (
   "changes, then review the update again. Leave Möbius's own source as it "
   "is: the update moves it back to main and keeps its work."
 )
+SOURCE_LOCKED_MESSAGE = (
+  "Git has Möbius's own source locked, so this update can't install yet. "
+  "Nothing was changed. Try again in a minute. If you see this again, a Git "
+  "command was probably cut off and left its lock behind: ask an agent in "
+  "chat to check that no Git command is still using Möbius's source and move "
+  "the leftover index.lock aside, then review the update again."
+)
 SOURCE_REFUSAL_MESSAGES = {
   "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
   "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+  "platform_source_locked": SOURCE_LOCKED_MESSAGE,
 }
+
+# Every Git command that writes the index, ``git status`` included, holds its
+# lock for a moment. One still there after this long belongs to a command that
+# is stuck or was cut off.
+_INDEX_LOCK_GRACE_SECONDS = 5.0
+_INDEX_LOCK_POLL_SECONDS = 0.1
+
+
+def _index_lock_path(repo: Path) -> Path:
+  """Where Git holds the live index's lock, whether or not it is held."""
+  return repo / _git("rev-parse", "--git-path", "index.lock", repo=repo).stdout.strip()
+
+
+def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse now, without waiting, a swap that could not run on the live checkout.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
+  lock, which it takes to carry working edits. For an image update it runs in
+  the new container's boot, so a lock left by a Git command that was cut off
+  fails every boot of that image until the host rolls the container back.
+  Nothing here can prove such a lock dead, so it is reported, never removed.
+
+  A Git command in progress refuses too: ``wait_for_swappable_source`` first
+  gives it time to finish, wherever sleeping is allowed.
+  """
+  require_update_branch(repo)
+  if _index_lock_path(repo).exists():
+    raise PlatformUpdateError("platform_source_locked")
+
+
+def wait_for_swappable_source(repo: Path = PLATFORM_REPO) -> None:
+  """``require_swappable_source``, once a Git command in progress had time to
+  finish. The branch is read after the wait, because that command may be the
+  one switching it. Sleeps (``wait_for_git_to_finish``)."""
+  wait_for_git_to_finish(repo)
+  require_swappable_source(repo)
+
+
+def wait_for_git_to_finish(repo: Path = PLATFORM_REPO) -> None:
+  """Give a Git command holding the live index a few seconds to finish.
+
+  Decides nothing: the caller checks the source afterwards. It sleeps, so it
+  must not run on the event loop or in the chat writer. A branch switch frees
+  the index just before it moves HEAD, so the lock has to be gone on two
+  looks, one poll apart, before the branch can be trusted.
+  """
+  try:
+    lock = _index_lock_path(repo)
+  except subprocess.CalledProcessError:
+    return  # Git can't read this checkout; the caller's check refuses it.
+  if not lock.exists():
+    return
+  deadline = time.monotonic() + _INDEX_LOCK_GRACE_SECONDS
+  free_looks = 0
+  while free_looks < 2 and (free_looks or time.monotonic() < deadline):
+    time.sleep(_INDEX_LOCK_POLL_SECONDS)
+    free_looks = 0 if lock.exists() else free_looks + 1
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -4703,9 +4768,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    # The swap this replacement leads to needs main; a work branch checked
-    # out since the update was prepared would refuse it on every boot.
-    require_update_branch(repo)
+    # A work branch checked out, or a Git lock left behind, since the update
+    # was prepared would refuse this replacement's swap on every boot.
+    wait_for_swappable_source(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -7168,8 +7233,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
-  # Finish leads to the swap, which needs main: say so before the owner confirms.
-  require_update_branch(repo)
+  # Finish leads to the swap: say what would stop it before the owner confirms.
+  wait_for_swappable_source(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -7396,7 +7461,7 @@ def platform_update_preview(
     # Say so at review rather than letting Apply refuse a plan the owner
     # already approved. Nothing to do leaves a work branch alone.
     if preview["actionable"]:
-      require_update_branch(repo)
+      wait_for_swappable_source(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(
@@ -8163,7 +8228,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8172,8 +8240,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8222,7 +8294,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)
