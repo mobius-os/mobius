@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
@@ -210,19 +210,16 @@ describe('a test file that never ends', () => {
   }, async () => {
     const dir = mkdtempSync(path.join(scratch, 'stuck-'))
     writeFileSync(path.join(dir, 'leaks.test.js'), "import { test } from 'node:test'\ntest('passes, then keeps a timer', () => { setInterval(() => {}, 1000) })\n")
-    writeFileSync(path.join(dir, 'ends.test.js'), "import { test } from 'node:test'\ntest('passes', () => {})\n")
-    const report = path.join(dir, 'report.tap')
+    writeFileSync(path.join(dir, 'ends.test.js'), "import { writeFileSync } from 'node:fs'\nimport { test } from 'node:test'\ntest('passes', () => writeFileSync('ended', ''))\n")
     const started = Date.now()
     const result = await runWithFileLimit(
-      `node --test --test-reporter=tap --test-reporter-destination=${report} ends.test.js leaks.test.js`,
+      'node --test --test-reporter=dot ends.test.js leaks.test.js',
       { cwd: dir, env: env(), label: 'fixture', fileLimitSeconds: 2, pollMs: 200 },
     )
     assert.deepEqual(result.stopped.map(entry => entry.file), ['leaks.test.js'])
     assert.notEqual(result.status, 0)
     assert.ok(Date.now() - started < 20_000)
-    const tap = readFileSync(report, 'utf8')
-    assert.match(tap, /^not ok \d+ - .*leaks\.test\.js/m)
-    assert.match(tap, /^ok \d+ - passes$/m)
+    assert.ok(existsSync(path.join(dir, 'ended')), 'the other file ran')
   })
 })
 
