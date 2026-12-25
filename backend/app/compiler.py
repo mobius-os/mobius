@@ -428,6 +428,32 @@ async def compile_jsx(
     compile_cwd = str(entry_path.parent)
   command_entry = entry_path.name if compile_cwd is not None else entry_path
 
+  try:
+    await _compile(
+      command_entry, out, source_root=root, cwd=compile_cwd, source_path=entry_path,
+    )
+  finally:
+    if tmp_dir is not None:
+      shutil.rmtree(tmp_dir, ignore_errors=True)
+
+  return str(out)
+
+
+async def compile_page_parts(
+  parts: dict[str, str], *, out_path: Path, source_root: Path,
+) -> None:
+  """Compile the parts of Möbius an app draws (name -> file in ``source_root``)
+  into the one script the shell's page runs. Raises like ``compile_jsx``."""
+  await _compile(
+    source_root, out_path, source_root=source_root, cwd=str(source_root),
+    source_path=source_root / next(iter(parts.values())), page_parts=parts,
+  )
+
+
+async def _compile(
+  entry: str | Path, out: Path, *, source_root: Path, cwd: str | None,
+  source_path: Path, page_parts: dict[str, str] | None = None,
+) -> None:
   report_fd, report_name = tempfile.mkstemp(
     prefix="mobius-rolldown-", suffix=".json",
   )
@@ -436,32 +462,29 @@ async def compile_jsx(
   try:
     returncode, stderr = await _run_rolldown(
       rolldown_command(
-        command_entry, out, report=report_path, source_root=root,
+        entry, out, report=report_path, source_root=source_root,
+        page_parts=page_parts,
       ),
-      cwd=compile_cwd,
+      cwd=cwd,
     )
     if returncode != 0:
       raise CompileError(
         "Compilation failed.",
         stderr=compile_failure_detail(returncode, stderr),
-        source_path=entry_path,
+        source_path=source_path,
       )
     try:
       report = json.loads(report_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
       raise RuntimeError(f"Could not read Rolldown report: {exc}") from exc
-    contract_error = rolldown_report_contract_error(report)
+    contract_error = rolldown_report_contract_error(report, page=page_parts is not None)
     if contract_error:
       _remove_unsupported_output(out)
       raise CompileError(
-        "Compilation failed.", stderr=contract_error, source_path=entry_path,
+        "Compilation failed.", stderr=contract_error, source_path=source_path,
       )
   finally:
     report_path.unlink(missing_ok=True)
-    if tmp_dir is not None:
-      shutil.rmtree(tmp_dir, ignore_errors=True)
-
-  return str(out)
 
 
 async def recompile_app_bundle(db, app, jsx_source: str) -> None:

@@ -16,6 +16,7 @@ import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
 import ReplyExtras, { ReplyMenu } from '../AppExtras/ReplyExtras.jsx'
+import { part } from '../AppExtras/part.jsx'
 import { replySlot } from '../../lib/openedExtras.js'
 
 // Both the component and payload stay memoized: a composer edit must not
@@ -257,4 +258,4 @@ function AssistantReply({
   </li></PeerTimelineContext.Provider>
 }
 
-export default memo(AssistantReply)
+export default part('reply', memo(AssistantReply))

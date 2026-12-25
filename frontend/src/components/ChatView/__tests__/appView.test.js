@@ -1,5 +1,5 @@
 /* An app's own view in a reply: who draws it, and what the reply says
-   without it. The mounted behaviour is in tests/app-extras.spec.mjs. */
+   without it. The mounted behaviour is in tests/app-blocks.spec.mjs. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
@@ -18,7 +18,7 @@ const parse = fields => appBlockFromToken({ type: 'code', lang: 'mobius-app', te
 const fence = (fields, ticks = '```') => `${ticks}mobius-app\n${JSON.stringify({ ...value, ...fields })}\n${ticks}`
 const app = {
   id: 80, slug: 'example', name: 'Example',
-  contributes: { frame_digest: 'a'.repeat(64), actions: [],
+  contributes: { frame_digest: 'a'.repeat(64), page_version: null, actions: [], parts: [],
     components: [{ id: 'player', title: 'Player', in: ['reply'] }] },
 }
 

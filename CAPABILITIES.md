@@ -1280,6 +1280,13 @@ it is in use, and that it is done. Idle ones share the session frames' cap; one
 in use, or opened from a button, keeps its frame until it stops, is closed or
 its chat leaves the screen, and only one per app may be in use.
 
+**Parts** (`contributes.parts`) are outside this boundary by design: their code
+wraps or replaces a named piece of the shell, in its page and as the owner, and
+no grant can hold it back. Only an app made on this Möbius has any
+(`page_code_allowed`), only the owner's own session can fetch the script
+(`GET /api/apps/{id}/page-code`), and safe mode (`/shell/?safe=1`) leaves every
+contribution out.
+
 Each frame document has a host-assigned generation, echoed by the frame in
 `frame-mounted` and every `app-block-state`. Negotiation, reported state
 and owner events are bound to it; a reload or version promotion resets idle

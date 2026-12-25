@@ -14,7 +14,7 @@ const activeSurface = readFileSync(
 )
 
 test('composer edits cannot recreate the active assistant payload', () => {
-  assert.match(activeSurface, /export default memo\(AssistantReply\)/)
+  assert.match(activeSurface, /export default part\('reply', memo\(AssistantReply\)\)/)
   assert.match(activeSurface, /const msg = useMemo\(/)
   assert.match(activeSurface, /streamItemsToAssistantPayload\(streamItems/)
   assert.match(chatView, /<AssistantReply/)

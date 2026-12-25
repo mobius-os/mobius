@@ -233,14 +233,26 @@ def rolldown_runner_path() -> Path:
   return Path(__file__).with_name("rolldown_compile.mjs")
 
 
+# The parts of Möbius an app draws share the shell's own copies of these, from
+# ``globalThis.__mobiusPage`` (frontend/src/lib/pageCode.js; keep equal).
+PAGE_HOST_MODULES = (
+  "react", "react/jsx-runtime", "react-dom", "react-dom/client", "mobius/page",
+)
+
+
 def rolldown_command(
   entry: str | Path,
   output: str | Path,
   *,
   report: str | Path,
   source_root: str | Path,
+  page_parts: Mapping[str, str] | None = None,
 ) -> list[str]:
   """Return the canonical production/preflight Rolldown adapter argv.
+
+  ``page_parts`` (part name -> its file under ``source_root``) builds
+  the script the shell's page runs instead of the app's own module; ``entry``
+  is then unused.
 
   ``source_root`` is the app's own source tree. The adapter refuses to read
   any module outside it and the platform runtime packages, so a package or
@@ -250,6 +262,10 @@ def rolldown_command(
     ("mobius-runtime", str(mobius_runtime_path())),
     *((specifier, str(path)) for specifier, path in runtime_library_aliases()),
   ]
+  if page_parts is not None:
+    # The page has no window.mobius, and must not carry a second React.
+    host = {"mobius-runtime", *PAGE_HOST_MODULES}
+    aliases = [alias for alias in aliases if alias[0] not in host]
   config = {
     "entry": str(entry),
     "output": str(output),
@@ -263,6 +279,10 @@ def rolldown_command(
     "cssImportError": CSS_IMPORT_ERROR,
     "outsideImportError": OUTSIDE_IMPORT_ERROR,
   }
+  if page_parts is not None:
+    config["page"] = {
+      "parts": dict(page_parts), "hostModules": list(PAGE_HOST_MODULES),
+    }
   return [
     "node",
     str(rolldown_runner_path()),
@@ -298,8 +318,9 @@ def compile_failure_detail(returncode: int, stderr: bytes) -> str:
   )
 
 
-def rolldown_report_contract_error(report: Mapping) -> str | None:
+def rolldown_report_contract_error(report: Mapping, *, page: bool = False) -> str | None:
   """Return the first compile-contract error in Rolldown's report, if any.
+  A ``page`` script exports nothing; an app's own module must have a default.
 
   Rolldown's generated chunks, rather than a source regex, are authoritative.
   This recognizes default re-exports and cannot be fooled by comments or string
@@ -343,7 +364,7 @@ def rolldown_report_contract_error(report: Mapping) -> str | None:
     for specifier in [*imports, *dynamic_imports]
   ):
     return "Mini-app bundles cannot contain external module imports."
-  if not any(
+  if not page and not any(
     "default" in (details.get("exports") or []) for details in entry_outputs
   ):
     return NO_DEFAULT_EXPORT_ERROR

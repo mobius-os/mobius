@@ -17,6 +17,10 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   memory, storage, network, and agent usage. Pursue material, evidenced
   efficiency gains as user-facing improvements, but never at the cost of
   behavior, correctness, maintainability, or future flexibility.
+- A change one owner wants to the message box, the sidebar, replies, code
+  blocks or the new-chat screen belongs in an app that wraps that part
+  (`building-apps.md`, "Changing a part of Möbius"), not in platform source:
+  updates then never conflict with it. Edit the source for what no part covers.
 - Fix forward inside the platform. Preserve compatibility for owner data and the
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.

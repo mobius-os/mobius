@@ -43,6 +43,7 @@ from app.app_compile_contract import (  # noqa: E402
   rolldown_command,
   rolldown_report_contract_error,
 )
+from app import app_contributions, app_page_code  # noqa: E402
 from app.build_admission import build_lease  # noqa: E402
 from app.manifest_contract import (  # noqa: E402
   MANIFEST_MAX_BYTES,
@@ -95,38 +96,49 @@ def _compile(
       target = staged_root / "static" / dest
       target.parent.mkdir(parents=True, exist_ok=True)
       shutil.copy2(root / source_path, target)
-    report_path = Path(tmp) / "report.json"
-    command = rolldown_command(
-      staged_root / entry, Path(tmp) / "app.js", report=report_path,
-      source_root=staged_root,
+    parts = app_page_code.part_files(app_contributions.normalize(manifest))
+    return _build(staged_root / entry, staged_root) or (
+      _build(staged_root, staged_root, page_parts=parts) if parts else None
     )
-    try:
-      # In a running container this is the same lease shell Vite and mini-app
-      # compilation take; without a runtime directory it is a no-op, so the
-      # CLI stays zero-configuration in a developer checkout.
-      with build_lease():
-        result = subprocess.run(
-          command, capture_output=True, text=True,
-          timeout=ROLLDOWN_WALL_LIMIT_SECS, check=False,
-        )
-    except FileNotFoundError:
-      return (
-        "Node.js is not installed or not on PATH; install it before validating "
-        "an app"
+
+
+def _build(
+  entry: Path, staged_root: Path, *, page_parts: dict[str, str] | None = None,
+) -> str | None:
+  """Compile one of the app's bundles; the first problem, or None."""
+  output = staged_root.parent
+  report_path = output / "report.json"
+  command = rolldown_command(
+    entry, output / "app.js", report=report_path,
+    source_root=staged_root, page_parts=page_parts,
+  )
+  try:
+    # In a running container this is the same lease shell Vite and mini-app
+    # compilation take; without a runtime directory it is a no-op, so the
+    # CLI stays zero-configuration in a developer checkout.
+    with build_lease():
+      result = subprocess.run(
+        command, capture_output=True, text=True,
+        timeout=ROLLDOWN_WALL_LIMIT_SECS, check=False,
       )
-    except subprocess.TimeoutExpired:
-      # run() has already killed and reaped the build.
-      raise RolldownStalled() from None
-    if result.returncode != 0:
-      detail = compile_failure_detail(result.returncode, result.stderr.encode())
-      return " ".join(detail.strip().splitlines()) or (
-        f"Rolldown exited {result.returncode}"
-      )
-    try:
-      report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-      return f"cannot read Rolldown report: {exc}"
-    return rolldown_report_contract_error(report)
+  except FileNotFoundError:
+    return (
+      "Node.js is not installed or not on PATH; install it before validating "
+      "an app"
+    )
+  except subprocess.TimeoutExpired:
+    # run() has already killed and reaped the build.
+    raise RolldownStalled() from None
+  if result.returncode != 0:
+    detail = compile_failure_detail(result.returncode, result.stderr.encode())
+    return " ".join(detail.strip().splitlines()) or (
+      f"Rolldown exited {result.returncode}"
+    )
+  try:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError) as exc:
+    return f"cannot read Rolldown report: {exc}"
+  return rolldown_report_contract_error(report, page=page_parts is not None)
 
 
 def _symlink_component(root: Path, rel: str) -> Path | None:
