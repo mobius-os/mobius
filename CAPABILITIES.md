@@ -1272,12 +1272,13 @@ not a runtime capability and ask for no permission of their own: admission is
 the accepted contract's `contributes` and the immutable applied manifest's, and
 `AppOut.contributes.frame_digest` names the bundle. The frame is visible and
 takes input, so the app's other grants work in it as in its ordinary view; it
-may navigate only as a view opened in a transcript may. Its session lists
+may navigate only as a view opened in a transcript may, and one in an answer
+only right after a press or key in it. Its session lists
 `component-v1` and carries `{component, place, data}` unread; `data` is
 untrusted, like an intent. It reports a height, which the host bounds, whether
 it is in use, and that it is done. Idle ones share the session frames' cap; one
-in use keeps its frame until it stops or its chat leaves the screen, and only
-one per app may be in use.
+in use, or opened from a button, keeps its frame until it stops, is closed or
+its chat leaves the screen, and only one per app may be in use.
 
 Each frame document has a host-assigned generation, echoed by the frame in
 `frame-mounted` and every `app-block-state`. Negotiation, reported state
