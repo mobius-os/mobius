@@ -1388,6 +1388,47 @@ def test_local_manifest_names_each_privileged_grant_it_cannot_hold(client, auth)
   assert repeated.json()["warnings"] == expected
 
 
+def test_a_local_app_can_review_for_the_store_and_nothing_more(client, auth, monkeypatch):
+  from app.routes import community
+
+  asked = []
+
+  async def answer(method, path, **_kwargs):
+    asked.append((method, path))
+    return {}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", answer)
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  revision = "rev_" + "a" * 64
+  calls = (
+    ("submissions/next", None),
+    (f"submissions/{revision}/decision", {"commit_sha": "b" * 40, "decision": "approved"}),
+    ("official-apps", {"repository": "mobius-os/app-notes"}),
+  )
+
+  def statuses(permissions):
+    (source / "mobius.json").write_text(json.dumps({**manifest, "permissions": permissions}))
+    applied = _apply(client, auth, source)
+    assert applied.status_code == 200, applied.text
+    app_id = applied.json()["app"]["id"]
+    minted = client.post("/api/auth/app-token", json={"app_id": app_id}, headers=auth).json()
+    as_app = {"Authorization": f"Bearer {minted['token']}"}
+    reviews = [
+      client.post(
+        f"/api/community/{path}", json=body,
+        headers={**as_app, "Idempotency-Key": f"store-reviewer-{n:04d}"},
+      ).status_code for n, (path, body) in enumerate(calls)
+    ]
+    return reviews, client.delete(f"/api/apps/{app_id}", headers=as_app).status_code
+
+  assert statuses({}) == ([403] * 3, 403)
+  assert asked == []
+  assert statuses({"store_review": True}) == ([200] * 3, 403)
+  assert asked == [("POST", f"/v1/community/{path}") for path, _ in calls]
+  assert statuses({}) == ([403] * 3, 403)
+
+
 def test_local_package_flag_requires_an_installed_store_app(client, auth, db):
   source = _source()
 
@@ -1580,7 +1621,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert updated.json()["app"]["name"] == "Local package name"
   assert updated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
   row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
   assert row.manifest_url == store_manifest_url
@@ -1616,7 +1658,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert repeated.json()["mode"] == "unchanged"
   assert repeated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
 
   # Ordinary Store apply must recover the approved skill list from the durable
@@ -1985,3 +2028,39 @@ def test_local_apply_refuses_the_protected_broker_model_transport(
   assert refused.status_code == 422, refused.text
   assert refused.json()["detail"]["code"] == "local_model_broker"
   assert db.query(models.App).count() == 0
+
+
+def test_apply_records_and_reports_a_changed_agent_tool_surface_without_holding_it(client, auth, db):
+  """App tools get Möbius's version check: a changed surface is recorded as
+  the app's next tool revision and named in the apply result, never refused."""
+  from app import app_tool_revisions
+
+  source = _source()
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  app_id = created.json()["app"]["id"]
+  assert app_tool_revisions.latest_revision(db, app_id) is None  # never offered a tool
+
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["service"] = {"entry": "service.py"}
+  manifest["source_files"] = ["service.py"]
+  manifest["tools"] = [{
+    "name": "search", "description": "Search things.",
+    "input_schema": {"type": "object", "properties": {}},
+  }]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  (source / "service.py").write_text("# local service\n")
+  updated = _apply(client, auth, source)
+  assert updated.status_code == 200, updated.text
+  assert updated.json()["mode"] == "updated"
+  assert any("agent tools are now tool revision 1" in warning and "added demo_search" in warning
+             for warning in updated.json()["warnings"]), updated.json()["warnings"]
+  db.expire_all()
+  row = app_tool_revisions.latest_revision(db, app_id)
+  assert row.revision == 1 and [tool["name"] for tool in row.tools] == ["demo_search"]
+
+  # The same surface applied again records and reports nothing.
+  (source / "index.jsx").write_text("export default function App() { return <div>again</div> }\n")
+  repeated = _apply(client, auth, source)
+  assert not any("tool revision" in warning for warning in repeated.json()["warnings"])
+  assert app_tool_revisions.latest_revision(db, app_id).revision == 1

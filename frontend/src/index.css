@@ -115,6 +115,27 @@ body,
    --m-pad-page        a page's edge padding (16px)
    --m-gap             space between controls in a row (8px)
    --m-icon            an icon in a control (20px)
+   --m-dot-ring        the soft ring around a status dot (3px)
+   --m-dot-ring-mix    how much of the dot's own colour the ring carries
+                       (22%; 16% on a light page)
+   --m-dot-accent, --m-dot-green, --m-dot-danger, --m-dot-warning
+                       a marker's colour: the vivid role on a dark page; on
+                       a light page the role with 35% of --text, so a 6px
+                       dot keeps 3:1 against its ring and a selected row,
+                       and the "needs you" diamond stays amber (4.2:1+)
+
+   A status dot is a filled disc in its colour with that ring around it:
+   colour: <role>; background: currentColor;
+   box-shadow: 0 0 0 var(--m-dot-ring)
+     color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
+   A dot drawn over an icon mixes the ring into the colour under it instead
+   of transparent, so the icon never shows through the ring. Shape still
+   carries meaning where colour alone would not: the hollow "finished" ring
+   stays hollow and the "you are needed" diamond stays a diamond.
+   A marker's colour is its --m-dot-* token, never a *-text role: those are
+   darkened for reading on a light page, which turns a small dot or diamond
+   brown, and never the raw vivid role on a light page, which is too pale
+   for a 6px shape next to its own ring.
 
    Menus and dialogs have their own, read in ui/Menu.css and ui/Dialog.css:
    --m-radius-menu, --m-radius-menu-row, --m-menu-fill, --m-menu-line,
@@ -125,12 +146,91 @@ body,
    SDK and Tailwind, so ours always start with --m- or --own-.) */
 @layer mobius-defaults {
   :where(:root) {
+    /* Shape */
     --m-radius-control: 8px;
+    --m-radius-row: 8px;
     --m-radius-card: 12px;
-    --m-control-h: 44px;
+    --m-radius-chip: 6px;
+    --m-radius-pill: 999px;
+    --m-radius-seg: 8px;
+    --m-radius-seg-thumb: 5px;
+    /* --m-radius-sheet and --m-radius-dialog are not set here on purpose:
+       today's sheets draw 16, 18 or 20px and dialogs 16 or 18px, each from
+       its own fallback. One value is a design decision, not a refactor. */
+    --m-border-width: 1px;
+
+    /* Space: one 4px step. 5 and 7 are left out on purpose. */
+    --m-space-1: 4px;
+    --m-space-2: 8px;
+    --m-space-3: 12px;
+    --m-space-4: 16px;
+    --m-space-5: 20px;
+    --m-space-6: 24px;
+    --m-space-8: 32px;
     --m-pad-page: 16px;
     --m-gap: 8px;
+
+    /* Size */
+    --m-control-h: 44px;
+    --m-control-md: 36px;
+    --m-control-sm: 32px;
+    --m-control-lg: 44px;
+    --m-touch-min: 44px;
     --m-icon: 20px;
+    --m-icon-sm: 16px;
+    --m-icon-lg: 24px;
+
+    /* Text: size / line height pairs, read as a role, never a raw number */
+    --m-text-secondary: 12px;   --m-leading-secondary: 16px;
+    --m-text-row: 13px;         --m-leading-row: 20px;
+    --m-text-body: 14px;        --m-leading-body: 20px;
+    --m-text-read: 15px;        --m-leading-read: 24px;
+    --m-text-input-touch: 16px;
+    --m-text-sheet-title: 18px; --m-leading-sheet-title: 24px;
+    --m-text-page-title: 20px;  --m-leading-page-title: 28px;
+    --m-text-large-title: 28px; --m-leading-large-title: 34px;
+    --m-fs-12: 12px;
+    --m-lh-12: 16px;
+    --m-weight-regular: 400;
+    --m-weight-medium: 500;
+    --m-weight-semibold: 600;
+
+    /* Focus. The ring's colour is read where it is drawn
+       (var(--m-focus-ring, 2px solid var(--accent))), not fixed here, so a
+       project or app that sets its own --accent gets its own ring. */
+    --m-focus-ring-width: 2px;
+    --m-focus-gap: 2px;
+
+    /* States (colour-based states such as --m-surface-pressed are read with a
+       fallback for the same reason as the ring) */
+    --m-disabled-opacity: 0.6;
+
+    /* Motion: durations live with the motion rules below */
+    --m-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --m-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+    /* Layers, lowest to highest */
+    --m-z-raised: 1;
+    --m-z-sticky: 5;
+    --m-z-popover: 100;
+    --m-z-sheet: 1000;
+    --m-z-toast: 1100;
+    --m-backdrop: rgba(0, 0, 0, 0.4);
+
+    /* Status dots */
+    --m-dot-ring: 3px;
+    --m-dot-ring-mix: 22%;
+    --m-dot-accent: var(--accent);
+    --m-dot-green: var(--green);
+    --m-dot-danger: var(--danger);
+    --m-dot-warning: var(--warning-fill, var(--warning));
+  }
+  :where([data-theme="light"]) {
+    --m-dot-ring-mix: 16%;
+    --m-dot-accent: color-mix(in srgb, var(--accent) 65%, var(--text));
+    --m-dot-green: color-mix(in srgb, var(--green) 65%, var(--text));
+    --m-dot-danger: color-mix(in srgb, var(--danger) 65%, var(--text));
+    --m-dot-warning: color-mix(in srgb, var(--warning-fill, var(--warning)) 65%, var(--text));
   }
 }
 
@@ -355,6 +455,12 @@ body {
     -moz-osx-font-smoothing: auto;
   }
 }
+/* Code keeps the thinner grayscale rendering in both modes, so a monospace
+   block beside that fuller dark prose does not bloat. */
+:is(pre, code, kbd, samp) {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 
 button {
   cursor: pointer;
@@ -378,17 +484,30 @@ input, textarea {
   font-size: inherit;
 }
 
-/* Accessibility: keyboard-only focus ring on text inputs. Forms across
-   the app (Setup, Login, Settings) remove the native
-   outline and only swap border-color — fine for mouse/touch focus,
-   but invisible to keyboard users on themes where the border color
-   is close to the background. :focus-visible only fires for keyboard
-   navigation (or screen-reader / programmatic focus), so the click
-   path stays unchanged. */
+/* Keep the original focus indication on typing surfaces. Unlike buttons,
+   text inputs can match :focus-visible even on a pointer press. */
 input:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* focusRings.js marks focus that keyboard navigation did not cause. Override
+   component outlines (including ones painted on a wrapper or glyph), not
+   selection, press feedback or the browser's high-contrast indicators. */
+@media (forced-colors: none) {
+  [data-quiet-focus]:focus-visible,
+  .workspace__strip:has(.shell__tab-open[data-quiet-focus]:focus-visible),
+  :is(.qcard__opt, .owner-requests__opt):has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
+  label:has(> input[data-quiet-focus]:focus-visible),
+  .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop {
+    outline-style: none !important;
+  }
+
+  /* Only these controls use a shadow instead of an outline for the ring. */
+  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back)[data-quiet-focus]:focus-visible {
+    box-shadow: none;
+  }
 }
 
 /* ── Visual refinements ──
@@ -410,10 +529,13 @@ textarea:focus-visible {
    36px tall with a 14px label, a 9px corner and 16px sides, at the card's
    trailing edge. On a touch screen its tap area reaches 4px above and below
    (an absolutely placed ::after, or a transparent border where the button
-   clips), so a thumb still gets 44px without a taller drawn button. */
+   clips), so a thumb still gets 44px without a taller drawn button. An
+   outlined button's ::after is placed from its padding box, inside its 1px
+   border, so it reaches one border further (--card-action-outlined-reach). */
 :root {
   --card-action-height: 36px;
   --card-action-touch-reach: 4px;
+  --card-action-outlined-reach: calc(var(--card-action-touch-reach) + 1px);
   --card-action-min-width: 104px;
   --card-action-pad: 16px;
   --card-action-radius: 9px;
@@ -495,10 +617,22 @@ textarea:focus-visible {
   --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
   --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+  /* Shell dividers stay deliberately faint: they mark structure (the
+     sidebar's edge, the header and tab row seams) without reading as ruled
+     lines. Decorative, so not held to the 3:1 of a control's outline. */
+  --sidebar-edge: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --shell-divider: color-mix(in srgb, var(--text) 5%, var(--bg));
   /* The pigment of a lifted surface's soft exterior shadow. A shadow is
      darker than the page: on a dark page a light pigment reads as a
      white-grey glow, so dark mode casts black, like --lift above. */
   --lift-shadow-tone: rgb(0 0 0);
+}
+/* Asked for more contrast, the shell dividers return to the theme's border. */
+@media (prefers-contrast: more) {
+  :root {
+    --sidebar-edge: var(--border);
+    --shell-divider: var(--border);
+  }
 }
 [data-theme="light"] {
   --surface-rim: var(--surface-rim-light);
@@ -559,14 +693,6 @@ textarea:focus-visible {
 .shell__brand,
 .shell__connection-status,
 .shell__wordmark {
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-/* Legacy tool-block chrome stays non-selectable. Current chat tool
-   disclosures own their selection behavior in ChatView.css so the visible
-   call text can participate in an ordinary transcript selection. */
-.tool-block__header {
   user-select: none;
   -webkit-user-select: none;
 }

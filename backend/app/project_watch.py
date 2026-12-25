@@ -15,7 +15,14 @@ A look taken while a tool runs is no baseline: the files may already hold
 that tool's edit. So no look is taken at a tool's start, and the first look
 at a project (nothing to compare with yet) records a change anyway: the first
 edit of a turn is always seen, at the cost of at most one refresh-only row
-per project after a restart. Cheap and bounded: nothing for chats outside a project, one pending
+per project after a restart. A look that cannot fingerprint the whole tree
+(too many files, or one it cannot read) cannot rule out an edit either: it
+records a change and keeps the last complete fingerprint as the baseline,
+so the next complete look compares with that. The first complete look after
+an incomplete one records a change even when the files match that baseline:
+results read while the tree could not be scanned said their freshness was
+unknown, and only a refresh lets screens learn that it is known again. Cheap
+and bounded: nothing for chats outside a project, one pending
 look per project, the projects of recently active chats, and only the last
 fingerprint per project in memory.
 """
@@ -33,6 +40,8 @@ log = logging.getLogger(__name__)
 QUIET_S = 1.0
 
 _fingerprints: dict[str, str] = {}
+# Projects whose last recorded look could not fingerprint the whole tree.
+_incomplete: set[str] = set()
 _pending: dict[str, asyncio.TimerHandle] = {}
 _looking: set[str] = set()
 
@@ -92,9 +101,10 @@ async def _look(project_id: str, chat_id: str) -> None:
 
 def look(project_id: str, chat_id: str) -> bool:
   """Compare the project's files with the last look; record one change when
-  they moved, or when there is no earlier look: every look follows a tool
-  step, whose edit may already be in the files. True when a change was
-  recorded."""
+  they moved, when there is no earlier look, when this look could not
+  fingerprint them, or when it is the first complete look since one that
+  could not: every look follows a tool step, whose edit may already be in the
+  files. True when a change was recorded."""
   from app import models
   from app.database import SessionLocal
   from app.project_activity import append_project_change
@@ -104,13 +114,13 @@ def look(project_id: str, chat_id: str) -> bool:
     project = db.get(models.Project, project_id)
     if project is None or project.deleted_at is not None:
       _fingerprints.pop(project_id, None)
+      _incomplete.discard(project_id)
       return False
     current = project_builders.source_fingerprint(_project_root(project))
-    if current is None:
-      return False
-    before = _fingerprints.get(project_id)
-    _fingerprints[project_id] = current
-    if before == current:
+    if (
+      current is not None and project_id not in _incomplete
+      and _fingerprints.get(project_id) == current
+    ):
       return False
     chat = db.get(models.Chat, chat_id)
     row = append_project_change(
@@ -120,6 +130,14 @@ def look(project_id: str, chat_id: str) -> bool:
       builds=False,
     )
     db.commit()
+    # Only a durable change can serve as the next look’s baseline, and only
+    # a complete look: an incomplete one keeps the last complete baseline and
+    # leaves the recovery to be told by the next complete look.
+    if current is None:
+      _incomplete.add(project_id)
+    else:
+      _fingerprints[project_id] = current
+      _incomplete.discard(project_id)
     _publish_project_change(project_id, row)
     return True
 
@@ -130,4 +148,5 @@ def reset_for_tests() -> None:
   _pending.clear()
   _chat_project.cache_clear()
   _fingerprints.clear()
+  _incomplete.clear()
   _looking.clear()

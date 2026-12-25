@@ -246,8 +246,12 @@ def _results(project_id: str) -> tuple[list[tuple[str, bool]], set[asyncio.Task]
 def _source_present(root, source) -> bool:
   if not isinstance(source, str) or not source:
     return False
-  path = (root / source).resolve()
-  return path.is_relative_to(root) and path.is_file()
+  try:
+    path = (root / source).resolve()
+    return path.is_relative_to(root) and path.is_file()
+  except (OSError, ValueError, RuntimeError):
+    # A bad path or link loop affects only this result, not its siblings.
+    return False
 
 
 def reset_for_tests() -> None:

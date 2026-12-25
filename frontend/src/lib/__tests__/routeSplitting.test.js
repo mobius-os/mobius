@@ -16,8 +16,13 @@ const LOGIN_CSS = readFileSync(
   'utf8',
 )
 const SHELL = readFileSync(new URL('../../components/Shell/Shell.jsx', import.meta.url), 'utf8')
-const CHAT_VIEW = readFileSync(
-  new URL('../../components/ChatView/ChatView.jsx', import.meta.url),
+const CHAT_PANELS = readFileSync(
+  new URL('../../components/ChatView/ChatPanels.jsx', import.meta.url),
+  'utf8',
+)
+const DRAWER = readFileSync(new URL('../../components/Drawer/Drawer.jsx', import.meta.url), 'utf8')
+const IMAGE_LIGHTBOX = readFileSync(
+  new URL('../../components/ChatView/markdown/ImageLightbox.jsx', import.meta.url),
   'utf8',
 )
 const INDEX_HTML = readFileSync(new URL('../../../index.html', import.meta.url), 'utf8')
@@ -71,16 +76,19 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       'AppCanvas', 'ProjectsDirectory', 'ProjectWorkspace', 'AppSourceWorkspace',
       'ArtifactWorkspace', 'ProjectCopyImport',
     ]],
-    [CHAT_VIEW, [
+    [CHAT_PANELS, [
       'AgentContextInspector', 'ContextPanel', 'ChatSummaryViewer', 'ChatDiffViewer',
       'ChatUsageInspector', 'ChatNetworkInspector',
     ]],
+    [DRAWER, ['AppsDirectory', 'InstallSheet', 'ShareAppSheet']],
+    [IMAGE_LIGHTBOX, ['ImageLightboxViewer']],
   ]
   for (const [source, components] of deferred) {
     for (const component of components) {
       assert.match(
         source,
-        new RegExp(`const ${component} = lazy\\(\\(\\) => import\\('[^']*/${component}\\.jsx'\\)\\)`),
+        // `const X = lazy(() => import(…))`, or its import named `loadX` and used again.
+        new RegExp(`const (?:${component} = lazy\\(|load${component} = )\\(\\) => import\\('[^']*/${component}\\.jsx'\\)`),
         `${component} must load on demand`,
       )
       assert.doesNotMatch(
@@ -90,6 +98,29 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       )
     }
   }
+})
+
+// A chunk that fails to download must stay inside the pane or sheet that asked
+// for it: each opens in its own LazySurface, and a sheet passes onDismiss so
+// the failure is a small closable notice over the chat or drawer.
+test('on-request drawer sheets and the image viewer keep a failed download local', () => {
+  const surrounding = (source, component) => {
+    const at = source.indexOf(`<${component}`)
+    assert.ok(at > 0, `${component} must render`)
+    return source.slice(source.lastIndexOf('<LazySurface', at), at)
+  }
+  for (const [source, component, label] of [
+    [DRAWER, 'InstallSheet', 'install-sheet'],
+    [DRAWER, 'ShareAppSheet', 'share-app-sheet'],
+    [IMAGE_LIGHTBOX, 'ImageLightboxViewer', 'image-lightbox'],
+  ]) {
+    const wrapper = surrounding(source, component)
+    assert.match(wrapper, new RegExp(`^<LazySurface label="${label}" onDismiss=\\{`), component)
+    assert.doesNotMatch(wrapper, /<\/LazySurface>/, `${component} must sit inside its own LazySurface`)
+  }
+  const directory = surrounding(DRAWER, 'AppsDirectory')
+  assert.match(directory, /^<LazySurface label="apps-directory">/)
+  assert.doesNotMatch(directory, /<\/LazySurface>/)
 })
 
 test('route loading and the theme-matched launch cover contain no artwork', () => {
@@ -186,6 +217,8 @@ const INLINE_SCRIPTS = [...INDEX_BODY.matchAll(/<script>([\s\S]*?)<\/script>/g)]
 const BOOT_SCRIPT = INLINE_SCRIPTS.find(source => source.includes('function checkBoot'))
 const ENTRY = 'https://mobius.test/assets/index.js'
 const PRELOAD = 'https://mobius.test/assets/client.js'
+const SHELL_PRELOAD = 'https://mobius.test/assets/Shell.js'
+const BOOT_ENTRY_SELECTOR = BOOT_SCRIPT.match(/document\.querySelectorAll\('([^']+)'\)/)[1]
 
 function fakeElement(tagName, props = {}) {
   return {
@@ -213,9 +246,15 @@ function bootPage() {
   const splash = fakeElement('DIV')
   const entryScript = fakeElement('SCRIPT', { type: 'module', src: ENTRY })
   const preloadLink = fakeElement('LINK', { href: PRELOAD })
+  // scripts/shell-preload.mjs adds these on a signed-in shell load.
+  const shellPreloadLink = fakeElement('LINK', { href: SHELL_PRELOAD, shellPreload: true })
   const document = {
     getElementById: id => (id === 'root' ? root : id === 'splash' && splash.isConnected ? splash : null),
-    querySelectorAll: () => [entryScript, preloadLink],
+    querySelectorAll: (selector) => {
+      assert.equal(selector, BOOT_ENTRY_SELECTOR)
+      const skipsShellPreload = selector.includes(':not([data-mobius-shell-preload])')
+      return [entryScript, preloadLink, shellPreloadLink].filter(el => !(skipsShellPreload && el.shellPreload))
+    },
     createElement: tag => fakeElement(tag.toUpperCase()),
     body: { appendChild: node => notices.push(node) },
   }
@@ -307,6 +346,17 @@ test('entry modules that arrived but mounted nothing surface the reload notice',
   page.advanceTo(8_000)
   assert.equal(page.failureShown, true)
   assert.equal(page.coverPresent, false, 'the notice must not sit under the launch cover')
+})
+
+test('the boot check counts the entry modules but not the preloaded Shell route', () => {
+  assert.match(BOOT_ENTRY_SELECTOR, /link\[rel="modulepreload"\]\[href\]:not\(\[data-mobius-shell-preload\]\)/)
+  // Shell's chunks are still downloading; the entry arrived and mounted
+  // nothing, which is a failure exactly as it was before the preload.
+  const page = bootPage()
+  page.finishDownload(ENTRY, 3_000)
+  page.finishDownload(PRELOAD, 3_000)
+  page.advanceTo(8_000)
+  assert.equal(page.failureShown, true)
 })
 
 test('modules that just finished downloading get a mount grace before counting as broken', () => {

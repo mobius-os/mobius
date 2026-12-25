@@ -37,7 +37,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import (
-  app_consent, auth, models, owner_provision, runtime_identity, schemas, setup_code,
+  app_consent, auth, models, owner_provision, platform_edit_mode, runtime_identity, schemas,
+  setup_code,
 )
 from app.broadcast import get_system_broadcast
 from app.config import _validated_origin, get_settings
@@ -278,6 +279,9 @@ def _ensure_managed_owner(db: Session, settings=None):
     db.rollback()
     return db.query(models.Owner).first()
   db.refresh(owner)
+  # The managed instance's first owner: a new install, so its edit mode
+  # starts off, as owner_provision does for the self-hosted doors.
+  platform_edit_mode.mark_new_install()
   try:
     auth.write_service_token(owner.username, owner.token_epoch)
   except OSError as exc:
@@ -711,7 +715,8 @@ def set_model_connection_enabled(
     },
   }):
     raise HTTPException(500, "Could not save model connection preference.")
-  get_system_broadcast().publish({"type": "model_providers_changed"})
+  # Named: a switched-off connection has no allowance reading to show.
+  get_system_broadcast().publish({"type": "model_providers_changed", "provider": provider_id})
   return {"enabled": body.enabled}
 
 

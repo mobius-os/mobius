@@ -1,6 +1,5 @@
-// The Files area of a project: the tree's filter, the name row, file search
-// coverage, and the Finder's file actions (ProjectFileTree, ProjectSearch,
-// ProjectFinder).
+// The Files area of a project: the tree's filter, the name row, and the
+// Finder's file actions (ProjectFileTree, ProjectFinder).
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
@@ -10,7 +9,6 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const { default: ProjectFileTree, CODE_EXTS, ProjectNameRow } = await vite.ssrLoadModule('/src/components/Projects/ProjectFileTree.jsx')
-const { TEXT_EXTS } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx')
 const { default: ProjectFinder, alreadyExists } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx')
 const { folderAfterToggle } = await vite.ssrLoadModule('/src/lib/projectFinderNav.js')
 after(() => vite.close())
@@ -76,12 +74,11 @@ test('closing a folder stops it being where new files go', () => {
   assert.equal(folderAfterToggle('notes', 'data', true), 'notes')
 })
 
-test('search reads line-oriented data and notebooks; they read as code with line numbers', () => {
-  for (const ext of ['jsonl', 'tsv', 'ipynb']) assert.ok(TEXT_EXTS.has(ext), ext)
+test('line-oriented data reads as code with line numbers', () => {
   assert.ok(CODE_EXTS.has('jsonl'))
 })
 
-test('Move… names the item, and an empty destination is the top level', () => {
+test('Move… names the item it moves', () => {
   const markup = renderToStaticMarkup(React.createElement(ProjectNameRow, {
     label: 'Move notes.md to folder', value: '', placeholder: 'the top level', submitLabel: 'Move',
     allowEmpty: true, prefix: 'notes.md to', onChange() {}, onSubmit() {}, onCancel() {},
@@ -129,20 +126,20 @@ test('the view switch shows only with something to switch to', () => {
   const inProject = { file: 'readme.md', onOpenFile() {}, openFiles: ['readme.md'] }
   // Only the file's changes to show, and they are not chosen: no switch.
   const plain = renderFinder({ ...inProject, status: changed([{ path: 'readme.md', status: 'modified' }]) })
-  assert.match(plain, /<strong>readme\.md<\/strong>/)
-  assert.doesNotMatch(plain, /project-finder__view-switch/)
+  assert.match(plain, /class="project-toolbar"/)
+  assert.doesNotMatch(plain, /aria-label="File view"/)
   // A removed file opens on its changes: the switch is there to show them.
   const removed = renderFinder({ ...inProject, status: changed([{ path: 'readme.md', status: 'deleted' }]) })
-  assert.match(removed, /class="project-finder__view-switch" role="group" aria-label="File view"/)
+  assert.match(removed, /role="group" aria-label="File view"/)
   assert.match(removed, /aria-pressed="true"[^>]*>Changes</)
 })
 
 test('a member committing is told the owner publishes; the owner is not told about her own publishing', () => {
   const status = changed([{ path: 'readme.md', status: 'modified' }])
   const member = renderFinder({ sourceId: 'member:7', status })
-  assert.match(member, /Commit locally/)
+  assert.match(member, />Commit</)
   assert.match(member, /<small>The owner controls publishing separately\.<\/small>/)
   const owner = renderFinder({ sourceId: 'project-1', status })
-  assert.match(owner, /Commit locally/)
+  assert.match(owner, />Commit</)
   assert.doesNotMatch(owner, /The owner controls publishing separately/)
 })

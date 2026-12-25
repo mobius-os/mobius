@@ -10,6 +10,8 @@
 export const SETTINGS_SECTIONS = Object.freeze([
   'ai-providers',
   'background-agents',
+  // Colors and layout, and "Let the agent change Möbius itself".
+  'customization',
   'github',
   // Accounts › Google: Gmail, Calendar and Drive (connection_managers).
   'google',

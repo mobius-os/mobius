@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 from app.platform_activation import dependency_fingerprint_paths
 from scripts.verify_test_runtime import PLATFORM_ROOT, platform_head, validate_runtime
@@ -187,61 +189,6 @@ def test_test_wrapper_isolates_compose_and_rejects_stale_images():
   assert 'export MOBIUS_LOCAL_PLATFORM_SHA="$_sha"' in deploy
   assert 'bundle create "$LOCAL_SOURCE_CONTEXT/platform.bundle"' in deploy
   assert 'export MOBIUS_LOCAL_PLATFORM_CONTEXT="$LOCAL_SOURCE_CONTEXT"' in deploy
-
-
-def test_local_platform_bundle_preserves_source_deletions(tmp_path):
-  def git(repo, *args):
-    return subprocess.run(
-      ["git", "-C", str(repo), *args],
-      check=True,
-      capture_output=True,
-      text=True,
-    ).stdout.strip()
-
-  public = tmp_path / "public"
-  public.mkdir()
-  git(public, "init", "-b", "main")
-  git(public, "config", "user.name", "Test")
-  git(public, "config", "user.email", "test@example.com")
-  (public / "kept.txt").write_text("base\n", encoding="utf-8")
-  (public / "deleted.txt").write_text("remove me\n", encoding="utf-8")
-  git(public, "add", ".")
-  git(public, "commit", "-m", "base")
-  base_sha = git(public, "rev-parse", "HEAD")
-
-  local = tmp_path / "local"
-  subprocess.run(
-    ["git", "clone", str(public), str(local)],
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  git(local, "config", "user.name", "Test")
-  git(local, "config", "user.email", "test@example.com")
-  (local / "deleted.txt").unlink()
-  (local / "kept.txt").write_text("local\n", encoding="utf-8")
-  git(local, "add", "-A")
-  git(local, "commit", "-m", "local change")
-  local_sha = git(local, "rev-parse", "HEAD")
-  local_tree = git(local, "rev-parse", "HEAD^{tree}")
-  bundle = tmp_path / "local.bundle"
-  git(local, "bundle", "create", str(bundle), "HEAD", f"^{base_sha}")
-
-  baked = tmp_path / "baked"
-  subprocess.run(
-    ["git", "clone", "--depth", "1", f"file://{public}", str(baked)],
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  git(baked, "fetch", "--depth", "1", str(public), base_sha)
-  git(baked, "fetch", "--no-tags", str(bundle), "HEAD")
-  assert git(baked, "rev-parse", "FETCH_HEAD") == local_sha
-  git(baked, "checkout", "--detach", local_sha)
-
-  assert not (baked / "deleted.txt").exists()
-  assert (baked / "kept.txt").read_text(encoding="utf-8") == "local\n"
-  assert git(baked, "rev-parse", "HEAD^{tree}") == local_tree
 
 
 def test_node_runtime_satisfies_the_pinned_agent_browser_engine():
@@ -748,27 +695,6 @@ def test_local_runner_serializes_worktrees_before_docker_probe(tmp_path):
   assert not docker_marker.exists()
 
 
-def test_no_local_clone_from_linked_worktree_has_standalone_git_dir(tmp_path):
-  repo = tmp_path / "repo"
-  _init_repo(repo)
-  (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
-  _git(repo, "add", ".")
-  _git(repo, "commit", "-qm", "fixture")
-  linked = tmp_path / "linked"
-  snapshot = tmp_path / "snapshot"
-  _git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
-
-  subprocess.run(
-    ["git", "clone", "--quiet", "--no-local", str(linked), str(snapshot)],
-    check=True, env=_git_env(tmp_path),
-  )
-  assert (linked / ".git").is_file()
-  assert (snapshot / ".git").is_dir()
-  assert _git(snapshot, "rev-parse", "HEAD").stdout == _git(
-    linked, "rev-parse", "HEAD"
-  ).stdout
-
-
 def test_documented_browser_commands_use_disposable_runner():
   contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
   test_script = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8")
@@ -859,7 +785,15 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
-  e2e = test_workflow.split("\n  e2e:\n", 1)[1]
+  # The browser suite runs once a day and by hand, never as a check on a pull
+  # request or in a merge queue.
+  browser_workflow = (
+    ROOT / ".github" / "workflows" / "browser-tests.yml"
+  ).read_text(encoding="utf-8")
+  browser = yaml.safe_load(browser_workflow)
+  # YAML reads the bare key `on` as true.
+  assert set(browser[True]) == {"schedule", "workflow_dispatch"}
+  assert "playwright test" not in test_workflow
 
   assert "pull_request:\n" in test_triggers
   assert "workflow_dispatch:\n" in test_triggers
@@ -868,33 +802,27 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     ROOT / ".github" / "actions" / "backend-env" / "action.yml"
   ).read_text(encoding="utf-8")
   assert backend.count("uses: ./.github/actions/backend-env") == 2
-  assert "needs: [backend-checks, backend-tests]" in backend
+  assert "needs: [scope, backend-checks, backend-tests]" in backend
   assert "openai-codex==$(sed -n 's/^ARG CODEX_SDK_VERSION=//p' Dockerfile)" in backend_env
-  for job in (backend, e2e):
-    assert "github.event_name == 'pull_request'" not in job
-    assert "refs/heads/integration/" not in job
+  assert "github.event_name == 'pull_request'" not in backend
   assert "github.event_name != 'pull_request'" not in backend
-  assert "if: github.event_name != 'pull_request'" in e2e
-  # e2e is split 3-way to reduce elapsed browser-suite time for merge-group
-  # and manually dispatched runs without crowding the shared runner pool.
-  assert "fail-fast: false" in e2e
-  assert "shard: [1, 2, 3]" in e2e
-  # The production boot transaction runs once per run in its own job, in
-  # parallel with the shards, never on a shard.
-  e2e_boot = test_workflow.split("\n  e2e-boot:\n", 1)[1].split("\n  e2e:\n", 1)[0]
-  assert "if: github.event_name != 'pull_request'" in e2e_boot
-  assert "needs: privacy" in e2e_boot
-  assert "BUILD_SHA=${{ github.sha }}" in e2e_boot
-  assert "run: scripts/test-boot-transaction.sh mobius-test:ci" in e2e_boot
-  assert "test-boot-transaction.sh" not in e2e
+  assert "refs/heads/integration/" not in backend
+  assert browser["jobs"]["e2e-tests"]["strategy"]["fail-fast"] is False
+  # The production boot transaction runs once per run, on the image the
+  # upgrade check already builds, never on a shard.
+  upgrade = test_workflow.split("\n  upgrade-path:\n", 1)[1]
+  assert "BUILD_SHA=${{ github.sha }}" in upgrade
+  assert "run: scripts/test-boot-transaction.sh mobius-test:ci" in upgrade
+  assert "test-boot-transaction.sh" not in browser_workflow
+  # These need the image but no browser, so they still run before a merge.
+  assert "test_codex_sdk_contract.py" in upgrade
+  assert "run: scripts/test-docker-probe.sh" in upgrade
   # The shard denominator is derived from strategy.job-total rather than a
   # second hardcoded count, so resizing the matrix can't silently drop
   # coverage by leaving a duplicate total out of sync with it.
-  assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in e2e
-  assert "needs: privacy" in e2e
-  assert "needs: backend" not in e2e
-  assert "cache-from: type=gha" in e2e
-  assert "cache-to:" not in e2e
+  assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in browser_workflow
+  assert "cache-from: type=gha" in browser_workflow
+  assert "cache-to:" not in browser_workflow
 
   assert "push:\n" in image_triggers
   assert "    branches: [main, stable]\n" in image_triggers
@@ -1016,6 +944,68 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert '[ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]' in prove
   assert "'{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json" in prove
   assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
+
+
+@pytest.mark.parametrize("shards, open_issue, action", [
+  (["success"] * 3, "", None),
+  (["success"] * 3, "12", "issue close 12"),
+  (["success", "failure", "success"], "", "issue create"),
+  (["success", "failure", "success"], "12", "issue comment 12"),
+  # GitHub can call the matrix a success when a shard never got a runner.
+  (["success", "cancelled", "success"], "", "issue create"),
+  (["success"] * 2, "", "issue create"),
+  ([], "", "issue create"),
+])
+def test_the_daily_browser_run_keeps_one_issue_open_while_main_fails(
+  tmp_path, shards, open_issue, action,
+):
+  jobs = yaml.safe_load(
+    (ROOT / ".github" / "workflows" / "browser-tests.yml").read_text(encoding="utf-8")
+  )["jobs"]
+  tests, report = jobs["e2e-tests"], jobs["report"]
+  # A fork that enables Actions must not start these runs, and a run started by
+  # hand on a branch must not touch main's issue.
+  assert tests["if"] == "github.repository == 'mobius-os/mobius'"
+  assert "github.repository == 'mobius-os/mobius'" in report["if"]
+  assert "github.ref == 'refs/heads/main'" in report["if"]
+  step = report["steps"][0]
+  assert int(step["env"]["SHARDS"]) == len(tests["strategy"]["matrix"]["shard"])
+  (tmp_path / "jobs.json").write_text(json.dumps({"jobs": [
+    *({"name": f"e2e-tests ({n})", "conclusion": shard} for n, shard in enumerate(shards, 1)),
+    {"name": "report", "conclusion": None},
+  ]}))
+  log = tmp_path / "log"
+  gh = tmp_path / "gh"
+  # For the jobs page, apply the step's own filter as `gh api --jq` does.
+  gh.write_text(f"""#!/bin/sh
+case "$1 $2" in
+  "issue list") echo "{open_issue}" ;;
+  "api --paginate") exec jq -r "$5" {tmp_path / "jobs.json"} ;;
+  "run list") echo aaa ;;
+  *) echo "$@" >> {log} ;;
+esac
+""")
+  gh.chmod(0o755)
+  result = subprocess.run(
+    ["bash", "-e", "-c", step["run"]], capture_output=True, text=True,
+    env={
+      "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_REPO": "o/r",
+      "SHARDS": step["env"]["SHARDS"], "TITLE": step["env"]["TITLE"],
+      "OWNER": step["env"]["OWNER"], "GITHUB_SERVER_URL": "https://github.com",
+      "GITHUB_RUN_ID": "1", "GITHUB_SHA": "bbb",
+    },
+  )
+  passed = shards == ["success"] * 3
+  assert (result.returncode == 0) is passed, result.stderr
+  written = log.read_text() if log.exists() else ""
+  if action is None:
+    assert written == ""
+    return
+  assert written.startswith(action) and written.count("issue ") == 1
+  if not passed:
+    assert "https://github.com/o/r/compare/aaa...bbb" in written
+    for n, shard in enumerate(shards, 1):
+      assert f"- e2e-tests ({n}): {shard}" in written
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

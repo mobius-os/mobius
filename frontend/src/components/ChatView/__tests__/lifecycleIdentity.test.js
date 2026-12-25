@@ -48,10 +48,16 @@ test('automatic resume markers explain what caused the continuation', () => {
  const goalHandoff = render(h(Resume, { msg: { continuation_reason: 'goal_handoff' } }))
  const recovered = render(h(Resume, { msg: {} }))
 
- assert.match(restarted, /Server restarted — continuing automatically/)
+ assert.match(restarted, /Server restarted/)
  assert.match(goalHandoff, /Continuing Goal/)
  assert.match(goalHandoff, /Continuing toward the Goal/)
- assert.match(recovered, /Interrupted work recovered — continuing automatically/)
+ assert.match(recovered, /Interrupted work recovered/)
+ for (const html of [restarted, recovered]) assert.doesNotMatch(html, /continuing automatically/, 'the title already says it resumed automatically')
+
+ // A Goal its last answer left open was not interrupted, so it never says so.
+ const settlement = render(h(Resume, { msg: { continuation_reason: 'goal_settlement' } }))
+ assert.match(settlement, /The Goal was still open/)
+ assert.doesNotMatch(settlement, /[Ii]nterrupted/)
 })
 
 test('in-conversation Waiting follows the compact handoff identity instead of a tile or badge', async () => {
@@ -162,7 +168,7 @@ test('a settled pause names its cause and offers no recovery action', () => {
  const storage = record({ type: 'error', resumable: true, pause: { kind: 'storage' } })
  const legacyLimit = record({ type: 'error', resumable: true, pause: { kind: 'limit' } })
  const crash = record({ type: 'error', resumable: true, message: 'Interrupted.' })
- assert.match(update, /Paused for a platform update/)
+ assert.match(update, /Paused for a restart/)
  assert.match(storage, /Paused while storage was low/)
  assert.match(legacyLimit, /Paused at a usage limit/, 'legacy notes keep the live card classification')
  assert.match(crash, /Work interrupted/)
@@ -188,7 +194,7 @@ test('a resume marker shows when the work continued', () => {
  const today = new Date(); today.setHours(9, 5, 0, 0)
  const earlier = new Date(2026, 0, 3, 14, 30)
  const html = render(h(Resume, { msg: { continuation_reason: 'restart', ts: today.getTime() } }))
- assert.match(html, /Resumed automatically · <time dateTime="[^"]+"[^>]*>09:05<\/time>/)
+ assert.match(html, /chat__marker-meta"><time dateTime="[^"]+"[^>]*>09:05<\/time>/)
  const older = render(h(Resume, { msg: { continuation_reason: 'restart', ts: earlier.getTime() } }))
  assert.match(older, /3rd Jan 2026, 14:30<\/time>/, 'an earlier day keeps its date')
  assert.doesNotMatch(render(h(Resume, { msg: { continuation_reason: 'restart' } })), /<time/)
@@ -230,7 +236,7 @@ test('combined recovery notice keeps cause visible and offers dated history', ()
    ],
  } }))
  assert.match(html, /Resumed manually/)
- assert.match(html, /Paused for a platform update/)
+ assert.match(html, /Paused for a restart/)
  assert.match(html, /aria-expanded="false"/)
  assert.doesNotMatch(html, /Interrupted work continued/)
  assert.match(html, /datetime=/i)

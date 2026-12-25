@@ -59,7 +59,12 @@ def _v1_controller_dirs(controller: str) -> list[Path]:
     parts = line.split(":", 2)
     if len(parts) != 3 or controller not in parts[1].split(","):
       continue
-    for name in (parts[1], controller):
+    # A combined v1 CPU mount can list its controllers in the opposite
+    # order to /proc/self/cgroup. Prefer the actual membership spelling.
+    names = [parts[1], controller]
+    if parts[1] in ("cpu,cpuacct", "cpuacct,cpu"):
+      names.append(",".join(reversed(parts[1].split(","))))
+    for name in names:
       mount = _CGROUP / name
       if mount.is_dir():
         leaf = mount / parts[2].lstrip("/")
@@ -118,6 +123,11 @@ def _cpu_quota_cores(groups: dict[str, list[Path]]) -> float | None:
     if quota_us > 0 and period_us > 0:
       limits.append(quota_us / period_us)
   return min(limits) if limits else None
+
+
+def cpu_quota_cores() -> float | None:
+  """The container's CPU allowance in cores, or None when it has none."""
+  return _cpu_quota_cores(_container_cgroups())
 
 
 def _cpu_limit(groups: dict[str, list[Path]]) -> tuple[float, bool]:
@@ -202,21 +212,25 @@ def _net_totals() -> tuple[int, int] | None:
   if text is None:
     return None
   rx = tx = 0
+  saw_interface = False
   for line in text.splitlines():
     if ":" not in line:
       continue
-    name, rest = line.split(":", 1)
+    name, rest = line.rsplit(":", 1)
+    saw_interface = True
     if name.strip() == "lo":
       continue
+    # A partial sum would turn the missing bytes into a spike on the next poll.
     fields = rest.split()
-    if len(fields) < 9:
-      continue
     try:
-      rx += int(fields[0])
-      tx += int(fields[8])
-    except ValueError:
-      continue
-  return rx, tx
+      received, sent = int(fields[0]), int(fields[8])
+    except (IndexError, ValueError):
+      return None
+    if received < 0 or sent < 0:
+      return None
+    rx += received
+    tx += sent
+  return (rx, tx) if saw_interface else None
 
 
 def _take_sample(groups: dict[str, list[Path]]) -> _Sample:

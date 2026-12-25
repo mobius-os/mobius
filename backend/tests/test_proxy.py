@@ -1466,6 +1466,10 @@ def test_drip_fed_upstream_cannot_hold_a_pool_slot_past_the_deadline(monkeypatch
   from app.pinned_http_clients import PinnedHostClientPool
 
   class DripFeed(BaseHTTPRequestHandler):
+    # The upstream ends after about four seconds and closes the connection, so
+    # a missing deadline fails with a 502 for the cut-short body instead of
+    # hanging. The outer limit below only ends a hung test; it is far too long
+    # to race the deadline under test.
     def do_GET(self):
       self.send_response(200)
       self.send_header("Content-Length", "1000000")
@@ -1502,7 +1506,7 @@ def test_drip_fed_upstream_cannot_hold_a_pool_slot_past_the_deadline(monkeypatch
       await pool.close()
 
   try:
-    asyncio.run(asyncio.wait_for(exercise(), timeout=3))
+    asyncio.run(asyncio.wait_for(exercise(), timeout=60))
   finally:
     server.shutdown()
 

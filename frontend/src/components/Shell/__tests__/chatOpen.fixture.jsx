@@ -26,7 +26,6 @@ const chatRow = (id, offset) => ({
   running: live.has(id), has_messages: true, provider: 'claude', model: null,
 })
 const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000)]
-if (new URLSearchParams(location.search).has('pinned')) chats.push({ ...chatRow('pinned', 0), pinned_at: iso(0) })
 const message = (chatId, i) => i % 2
   ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: `Reply ${i}` }] }
   : { role: 'user', id: `${chatId}-u${i}`, ts: now / 1000 - 100 + i, content: `Question ${i}` }

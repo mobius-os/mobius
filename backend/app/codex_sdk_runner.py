@@ -339,6 +339,10 @@ def _codex_config_overrides() -> list[str]:
   # One provider turn per Möbius admission; never enable a competing loop.
   overrides.append("features.goals=false")
   overrides += CODEX_NATIVE_HELPERS_OFF
+  # Codex lists skills by name alone unless this is off (0.179 turned it on).
+  # The description is what says when to read a skill, and this list replaces
+  # Möbius's own (chat._build_provider_skills_block).
+  overrides.append("features.omit_skill_descriptions=false")
   return overrides
 
 
@@ -1771,7 +1775,9 @@ async def _run_codex_sdk_turn(
   # runner also serves the mobius provider (provider_runtime_kind == codex_sdk),
   # so validate against the active provider_id rather than a hardcoded 'codex' —
   # otherwise a legitimate mobius model would be rejected as cross-provider.
-  from app.providers import _model_belongs_to_other_provider, get_provider
+  from app.providers import (
+    _model_belongs_to_other_provider, get_provider, registered_provider,
+  )
   if model and _model_belongs_to_other_provider(model, provider_id):
     raise ValueError(
       f"Selected model {model!r} does not belong to provider {provider_id!r}."
@@ -1863,12 +1869,17 @@ async def _run_codex_sdk_turn(
   config_overrides = _codex_config_overrides()
   if app_room is not None:
     # A confined app agent: only its declared control tools, no platform
-    # hooks, and the model reached through the gateway (agent_roles.Room).
+    # hooks but those a project copy and a compaction need, and the model
+    # reached through the gateway (agent_roles.Room).
     connector_thread_config = codex_turn_mcp_config(
       None, control_enabled=app_room.offers_tools,
       app_agent_tools=app_room.control_tools, app_tool_names=app_room.app_tools,
     )
     config_overrides.extend(app_room.codex_overrides(provider_overrides))
+    if app_room.works_in_copy:
+      config_overrides.append(_codex_owner_card_hook_override())
+    if compaction_refresh is not None:
+      config_overrides.append(_codex_goal_brief_hook_override())
     if codex_bin is None:
       raise RuntimeError("Codex is not installed, so this app's agent cannot start.")
     launch_args = app_room.codex_launch_args(codex_bin, config_overrides)
@@ -1881,6 +1892,7 @@ async def _run_codex_sdk_turn(
       app_tool_names=tuple(
         tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
       ),
+      app_tools_on_demand=not registered_provider(provider_id).searches_tools(model),
     )
     config_overrides.extend(provider_overrides)
     config_overrides.extend(_codex_platform_hook_overrides())
@@ -2020,6 +2032,7 @@ async def _run_codex_sdk_turn(
       cost = codex_cost_usd(model, metrics)
       if cost is not None:
         result["cost_usd"] = cost
+        metrics["cost_estimate"] = "rate_card"
     return result
 
   def aborted_result() -> RunnerResult:
@@ -2066,12 +2079,18 @@ async def _run_codex_sdk_turn(
       # keyed without per-turn facts); this thread trusts only the ones it
       # uses. Every turn needs its recorded-result end hook; a lazy Goal
       # refresher also covers coordinator promotion after provider entry.
-      # A room has no Goals and no turn-ending result: asking the owner
+      # A room has no turn-ending result: asking the owner
       # (owner_input) never ends a turn, and it has no helper or key request.
-      required_hooks = [_codex_owner_card_hook_override()] if app_room is None else []
+      # An agent in its own copy of a project needs the same hook for its step
+      # after each command (agent_workspaces): nothing else brings in what
+      # others changed before the next one.
+      required_hooks = (
+        [_codex_owner_card_hook_override()]
+        if app_room is None or app_room.works_in_copy else []
+      )
       brief_hooks = (
         [_codex_goal_brief_hook_override()]
-        if compaction_refresh is not None and app_room is None else []
+        if compaction_refresh is not None else []
       )
       if required_hooks or brief_hooks:
         connector_thread_config = await _codex_platform_hook_thread_config(
@@ -2663,6 +2682,7 @@ async def _run_codex_sdk_turn(
             snapshots = await asyncio.to_thread(
               viewed_images.bind_turn_views,
               runtime_data_dir, chat_id, view_mark, image_view_ids,
+              turn_id=getattr(completed_turn, "id", None),
             )
             for view_id, snapshot in snapshots.items():
               bc.publish({

@@ -3,8 +3,9 @@
 // Chromium against the quiet-turn fake backend (ownerBlockQuiet.fixture.jsx).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, mkdir } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { FOLLOW_STICK_BAND_PX } from '../scroll/policy.js'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted mute test')
@@ -42,53 +43,71 @@ const blockFacts = page => block(page).evaluate(row => {
   }
 })
 
-for (const [device, viewport, mobile] of SIZES) {
-  // Captures for the readability change: the same open block at rest, every
-  // entry shape at once. Only written when QA_SHOTS_DIR is set.
-  test(`readable open block capture (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '&readable=1', async page => {
-      const row = block(page)
-      assert.equal(await row.locator('[data-request-id]').count(), 4)
-      if (!process.env.QA_SHOTS_DIR) return
-      // The served theme (QA_THEME_CSS, e.g. the output of theme.get_theme_css)
-      // and the shell's fonts, which this harness page does not link itself.
-      if (process.env.QA_THEME_CSS) await page.addStyleTag({ content: await readFile(process.env.QA_THEME_CSS, 'utf8') })
-      // The shell's base stylesheet comes with main.jsx, which this page skips.
-      await page.addStyleTag({ url: '/src/index.css?direct' })
-      await page.addStyleTag({ url: '/vendor/fonts/mobius-fonts.css' })
-      await page.addStyleTag({ content: 'body { background: var(--bg); }' })
-      await page.evaluate(() => document.fonts?.ready)
-      await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
-      const prefix = process.env.QA_SHOTS_PREFIX || 'shot'
-      // Where the chat opens (its end), then with the block's top in view.
-      await settled(page)
-      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-end-${device}.png`) })
-      await row.evaluate(node => {
-        const scroller = node.closest('.chat__scroll')
-        scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
-        scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
-      })
-      await settled(page)
-      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-top-${device}.png`) })
-      // Muted, where the build has the control: the same block, the icon on.
-      if (await muteButton(page).count()) {
-        await row.evaluate(node => {
-          const scroller = node.closest('.chat__scroll')
-          scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 600, bubbles: true }))
-          scroller.scrollTop = scroller.scrollHeight
-        })
-        await page.mouse.move(0, 0)
-        await settled(page)
-        await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-unmuted-${device}.png`) })
-        await muteButton(page).click()
-        await page.waitForFunction(() => document.querySelector('.owner-requests__mute')?.getAttribute('aria-pressed') === 'true')
-        await page.mouse.move(0, 0)
-        await settled(page)
-        await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-muted-${device}.png`) })
-      }
+test('phone arrow yields to a visible final owner Submit, but returns for clipping and newer rows', { skip }, async () => {
+  const [, viewport, mobile] = SIZES[0]
+  await withPage(viewport, mobile, '&readable=1', async page => {
+    const submit = block(page).locator('.owner-requests__foot .qcard__submit')
+    const arrow = page.locator('.chat__jump-latest')
+    await submit.waitFor()
+    await settled(page)
+    // Submit sits just above the composer with only the reply's footer row
+    // left below: the reader is far enough up that the arrow would show, on a
+    // page whose one control is already in reach.
+    const away = await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true }))
+      scroller.scrollTop += node.getBoundingClientRect().bottom
+        - document.querySelector('.chat__foot').getBoundingClientRect().top + 4
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
     })
-  })
+    assert.ok(away > FOLLOW_STICK_BAND_PX, `the reader is away from the latest row: ${away}`)
+    await settled(page)
+    const geometry = () => submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      const target = node.getBoundingClientRect()
+      return { top: target.top, bottom: target.bottom,
+        scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight,
+        viewportTop: scroller.getBoundingClientRect().top,
+        footTop: document.querySelector('.chat__foot').getBoundingClientRect().top }
+    })
+    const visible = await geometry()
+    assert.ok(visible.top >= visible.viewportTop && visible.bottom < visible.footTop,
+      `Submit should fit above composer: ${JSON.stringify(visible)}`)
+    assert.equal(await arrow.count(), 0, 'visible final Submit owns the phone footer')
+    if (process.env.QA_SHOTS_DIR) {
+      await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-visible.png') })
+    }
 
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -140, bubbles: true }))
+      scroller.scrollTop -= 140
+    })
+    const clipped = await geometry()
+    assert.ok(clipped.bottom > clipped.footTop, `Submit should be clipped: ${JSON.stringify(clipped)}`)
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-submit-clipped.png') })
+    }
+
+    await submit.evaluate(node => {
+      const scroller = node.closest('.chat__scroll')
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 140, bubbles: true }))
+      scroller.scrollTop += 140
+      const newer = document.createElement('li')
+      newer.className = 'chat__msg'
+      newer.textContent = 'Newer transcript row'
+      node.closest('.chat__list').append(newer)
+    })
+    await arrow.waitFor({ state: 'visible' })
+    if (process.env.QA_SHOTS_DIR) {
+      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, 'phone-owner-newer-row.png') })
+    }
+  })
+})
+
+for (const [device, viewport, mobile] of SIZES) {
   test(`muting leaves the questions, picks and drafts exactly as they were, and unmutes (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '&mixed=1&owner=1', async page => {
       const row = block(page)

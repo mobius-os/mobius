@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -26,16 +26,19 @@ import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/Gemin
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
+import ClaudeContextLimit from './ClaudeContextLimit.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
-import SidebarSettings from './SidebarSettings.jsx'
+import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
+import AgentEditModeRow from './AgentEditModeRow.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
+import CustomizationPage from './CustomizationPage.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -52,6 +55,7 @@ import './SettingsPage.css'
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
+const CUSTOMIZATION_PAGE = 'customization'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
@@ -156,6 +160,7 @@ function BackgroundProviderRow({
   index,
   models,
   usage,
+  usagePending = false,
   dragging,
   dropTarget,
   dragStyle,
@@ -184,7 +189,8 @@ function BackgroundProviderRow({
     <div
       ref={rowRef}
       className={
-        'settings-bg-row settings-bg-row--reordering'
+        'settings-bg-row'
+        + (configured ? ' settings-bg-row--reordering' : '')
         + (enabled ? '' : ' settings-bg-row--off')
         + (configured ? '' : ' settings-bg-row--disconnected')
         + (dragging ? ' settings-bg-row--dragging' : '')
@@ -193,7 +199,7 @@ function BackgroundProviderRow({
       style={dragStyle}
       aria-label={configured ? `${label} background priority ${index + 1}` : `${label}, ${offLabel.toLowerCase()}`}
     >
-      {configured ? (
+      {configured && (
         <button
           type="button"
           className="settings-bg-row__drag-handle"
@@ -222,7 +228,7 @@ function BackgroundProviderRow({
           {/* The SDK has no drag/reorder glyph; DotsVertical is a menu action. */}
           <GripVertical size={18} strokeWidth={2} aria-hidden="true" />
         </button>
-      ) : <span className="settings-bg-row__drag-spacer" aria-hidden="true" />}
+      )}
       <div className="settings-bg-row__body">
         {/* The row opens the provider's own page, so it carries no arrow:
             arrows in Settings mean "expands here". */}
@@ -240,7 +246,7 @@ function BackgroundProviderRow({
               : <small>{configured ? `Background: ${modelLabel}` : offLabel}</small>}
           </span>
           {configured
-            ? <UsageMeter usage={usage} />
+            ? <UsageMeter usage={usage} pending={usagePending} />
             : status?.available !== false && connectPrompt && <Button as="span" variant="outline" size="sm" className="settings-item__cta">{connectPrompt}</Button>}
         </button>
       </div>
@@ -248,24 +254,44 @@ function BackgroundProviderRow({
   )
 }
 
-function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLabel = 'Back to Settings' }) {
+// Usage readings exist for these providers; their placeholder rows reserve the
+// bar so the list keeps its height when the real rows and figures arrive.
+const USAGE_PROVIDERS = new Set(['claude', 'codex', 'mobius'])
+
+/** The provider list's shape while it loads: same rows, no text yet.
+ * `connected` is the set of connected providers once known (null before): a
+ * provider known to be unconnected gets no usage bar, as its loaded row has none. */
+export function ProviderRowsSkeleton({ providers, connected = null }) {
+  const rows = providers.length ? providers : ['claude', 'codex', 'mobius', 'gemini']
   return (
-    <header className="settings-subhead">
-      <button type="button" className="settings-subhead__back" aria-label={backLabel} onClick={onBack}>
-        <ArrowLeft width={18} height={18} aria-hidden="true" />
-      </button>
-      {mark && <span className={`settings-subhead__mark${round ? ' settings-subhead__mark--round' : ''}`} aria-hidden="true">{mark}</span>}
-      <div className="settings-subhead__copy">
-        <h1 className="settings-subhead__title">{title}</h1>
-        {subtitle && <div className="settings-subhead__sub">{subtitle}</div>}
+    <>
+      {/* Outside the list: its first row draws the card's rounded top. */}
+      <span className="settings-sr-only" role="status">Loading providers…</span>
+      <div className="settings-list settings-bg-list" aria-hidden="true">
+        {rows.map(provider => (
+          <div key={provider} className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton">
+            <span className="settings-bg-row__drag-spacer" />
+            <div className="settings-bg-row__body">
+              <span className="settings-provider-summary">
+                <span className="settings-provider-summary__icon settings-skeleton" />
+                <span className="settings-provider-summary__copy">
+                  <span><span className="settings-skeleton settings-skeleton__text" style={{ width: '32%' }} /></span>
+                  <small><span className="settings-skeleton settings-skeleton__text" style={{ width: '52%' }} /></small>
+                </span>
+                {USAGE_PROVIDERS.has(provider) && (connected?.has(provider) ?? true) && <UsageMeter usage={null} pending />}
+              </span>
+            </div>
+          </div>
+        ))}
       </div>
-    </header>
+    </>
   )
 }
 
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  onStartChat,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -308,13 +334,14 @@ export default function SettingsView({
   const [detailPage, setDetailPage] = useState(null)
   const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
+  const customizationOpen = detailPage === CUSTOMIZATION_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
   const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
   // One wallet for the account page's Credits row and the Credits page: read
   // once per visit, and a checkout keeps being watched across the two pages.
-  const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
     if (active) rememberSettingsPage(detailPage)
@@ -990,11 +1017,29 @@ export default function SettingsView({
       ? 'Not signed in'
       : mobiusAccount.status === 'loading' ? 'Checking…' : 'Account and deployments'
 
+  const appearanceToggle = (
+    <button
+      type="button"
+      className="settings__appearance-toggle"
+      role="switch"
+      aria-label="Dark mode"
+      aria-checked={themeMode === 'dark'}
+      aria-busy={themeSwitching}
+      disabled={themeSwitching}
+      onClick={toggleTheme}
+    >
+      <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Sun width={17} height={17} />
+      </span>
+      <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Moon width={17} height={17} />
+      </span>
+    </button>
+  )
+
   let subhead = null
   let detailBody = null
   if (mobiusAccountOpen) {
-    // The page's own Photo row shows the avatar, so the header carries the
-    // Möbius mark and the account's state rather than a second copy of it.
     const accountState = mobiusAccount.status === 'linked'
       ? 'Linked to mobius.you'
       : mobiusAccount.status === 'managed'
@@ -1005,8 +1050,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Möbius"
-        mark={MobiusLogo && <MobiusLogo />}
-        subtitle={<span>{accountState}</span>}
+        logo={MobiusLogo && <MobiusLogo />}
+        status={<span>{accountState}</span>}
         onBack={closeDetailPage}
       />
     )
@@ -1023,15 +1068,13 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title="Credits"
-        mark={<Credits width={20} height={20} />}
-        subtitle={<span>Balance and activity</span>}
-        backLabel="Back to Möbius"
+        parent="Möbius"
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
     detailBody = <AccountCredits wallet={wallet} />
   } else if (keysOpen) {
-    subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (
       <KeysGate>
         <KeysPage
@@ -1042,7 +1085,7 @@ export default function SettingsView({
       </KeysGate>
     )
   } else if (keyPage !== null) {
-    subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    subhead = <SettingsSubhead title={keyPage || 'New key'} status={<KeyPageSubtitle name={keyPage} />} parent="Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
     detailBody = (
       <KeysGate>
         <KeyPage
@@ -1052,8 +1095,11 @@ export default function SettingsView({
         />
       </KeysGate>
     )
+  } else if (customizationOpen) {
+    subhead = <SettingsSubhead title="Customization" onBack={closeDetailPage} />
+    detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
-    subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
+    subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
   } else if (selectedProvider) {
     const row = effectiveBackgroundDraft.find(candidate => candidate.provider === selectedProvider)
@@ -1064,8 +1110,8 @@ export default function SettingsView({
     subhead = (
       <SettingsSubhead
         title={info?.label || selectedProvider}
-        mark={Logo ? <Logo /> : (selectedProvider[0] || '?').toUpperCase()}
-        subtitle={configured
+        logo={Logo && <Logo />}
+        status={configured
           ? (planName ? <span>{planName}</span> : null)
           : <span className="settings-badge">{providerOffLabel(selectedProvider, providerStatusQuery.data?.[selectedProvider])}</span>}
         onBack={closeDetailPage}
@@ -1083,6 +1129,7 @@ export default function SettingsView({
       onToggleExtraUsage: handleClaudeExtraUsage,
       extraUsageBusy: claudeExtraUsage.busy,
       extraUsageResult: claudeExtraUsage.result,
+      contextLimit: <ClaudeContextLimit />,
     } : {}
     const connection = selectedProvider === 'codex' ? (
       <ProviderConnection key={connectionEpoch} provider="codex" name="OpenAI Codex" connected={codexAuthenticated} onDisconnected={() => onProviderDisconnected('codex')}>
@@ -1160,23 +1207,7 @@ export default function SettingsView({
       <div className="settings__content">
         {subhead || <header className="settings__header">
           <h1 className="settings__title">Settings</h1>
-          <button
-            type="button"
-            className="settings__appearance-toggle"
-            role="switch"
-            aria-label="Dark mode"
-            aria-checked={themeMode === 'dark'}
-            aria-busy={themeSwitching}
-            disabled={themeSwitching}
-            onClick={toggleTheme}
-          >
-            <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Sun width={17} height={17} />
-            </span>
-            <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Moon width={17} height={17} />
-            </span>
-          </button>
+          {appearanceToggle}
         </header>}
         {themeError && <Alert color="danger" variant="soft" description={themeError} />}
 
@@ -1213,6 +1244,7 @@ export default function SettingsView({
               onToggle={toggleGoogle}
               onExpand={expandGoogle}
               onOpenKey={name => openDetailPage(`key:${name}`)}
+              onStartChat={onStartChat}
               focusRef={(node) => setSetupFocusRef('google', node)}
               attention={attentionSection === 'google'}
             />
@@ -1249,6 +1281,7 @@ export default function SettingsView({
                   index={index}
                   models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
+                  usagePending={!!usageQueries[row.provider]?.isPending}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={
                     backgroundDrag?.toIndex === index
@@ -1276,16 +1309,43 @@ export default function SettingsView({
           ) : providerError ? (
             <Alert color="danger" variant="soft" description={providerErrorMsg} actions={<button className="settings__btn settings__btn--outline settings__btn--sm" type="button" onClick={retryProviders}>Retry</button>} />
           ) : (
-            <div className="settings__notice" role="status">Loading providers…</div>
+            <ProviderRowsSkeleton
+              providers={effectiveBackgroundDraft.map(row => row.provider)}
+              connected={providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY ? configuredProviders : null}
+            />
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
+        </section>
+
+        <section
+          className={`settings-group${attentionSection === 'customization' ? ' settings-setup-target' : ''}`}
+          id="settings-customization"
+          ref={(node) => setSetupFocusRef('customization', node)}
+          tabIndex={-1}
+          aria-labelledby="settings-customization-title"
+        >
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
+              <p className="settings-group__desc">How Möbius looks, and whether the agent may change it.</p>
+            </div>
+          </div>
+          <div className="settings-list">
+            {/* Opens its own page, so no arrow: arrows in Settings mean "expands here". */}
+            <button type="button" className="settings-item" onClick={() => openDetailPage(CUSTOMIZATION_PAGE)} aria-label="Customization: colors, text size and layout">
+              <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
+              <span className="settings-item__body">
+                <span className="settings-item__title">Colors and layout</span>
+                <span className="settings-item__sub">Accent, background, contrast, text, sidebar</span>
+              </span>
+            </button>
+            {showOwnerAccounts && <AgentEditModeRow active={active} />}
+          </div>
         </section>
 
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
-
-        <SidebarSettings />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} />

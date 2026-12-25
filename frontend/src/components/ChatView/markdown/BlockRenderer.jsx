@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { MemoBlock } from './blocks.jsx'
 import InlineContent from './InlineContent.jsx'
 import { createAppendTokenizer, inlineTokens } from './markdownParser.js'
@@ -7,7 +7,14 @@ import ImageGallery from './ImageGallery.jsx'
 import AppLinkCard from './AppLinkCard.jsx'
 import { appLinkCardFromParagraph } from './appLinkCard.js'
 import { markdownRangeTokens } from './steerMarkdownRange.js'
+import { speechFromToken } from './speechCarrier.js'
 import '../markdown.css'
+
+// Most replies have nothing to read aloud, so the control loads with the first
+// one that does. It keeps its height meanwhile.
+const SpokenReply = lazy(() => import('../spokenReply/SpokenReply.jsx').catch(() => ({
+  default: () => <p className="md-notice" role="status">Couldn’t load Listen. Reload the page to try again.</p>,
+})))
 
 /**
  * InlineMarkdown — one-line agent text such as a choice label: emphasis, code
@@ -74,6 +81,14 @@ export function StandardMarkdown({
         if (token.type === 'ownerBlankLines') {
           return <div key={i} className="md-owner-blank-lines" aria-hidden="true"
             style={{ '--md-blank-lines': token.blankLines }} />
+        }
+        const speech = allowAppBlocks && !writtenByOwner && !isStreaming ? speechFromToken(token) : null
+        if (speech) {
+          return (
+            <Suspense key={i} fallback={<div style={{ height: 50 }} />}>
+              <SpokenReply document={speech} onInternalNav={onInternalNav} />
+            </Suspense>
+          )
         }
         const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
         if (appCard) {

@@ -12,7 +12,10 @@ and merge it with local edits, or record a conflict),
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
 supervisor-handled path as the normal Settings restart),
 ``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
-``GET``/``PUT /channel`` (the release channel this instance follows). Read failures are
+``GET``/``PUT /channel`` (the release channel this instance follows),
+``GET``/``PUT /edit-mode`` (whether the agent may change Möbius itself), and
+``GET /version`` with ``GET /version/diff`` (what the instance follows, the
+code it runs and its local changes, for Settings' Version rows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -25,7 +28,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -33,17 +36,18 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update,
+  platform_auto_update, platform_edit_mode, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
+  Principal,
   authorize_current_owner_detached,
   get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
-  reject_cross_site,
+  get_current_owner_for_full_access_control, get_owner_principal,
+  reject_cross_site, require_installation_owner_control, require_owner_input_principal,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -53,6 +57,7 @@ from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
   validate_restart_source,
+  wait_for_restart_source,
 )
 
 log = logging.getLogger("mobius.platform")
@@ -67,7 +72,7 @@ _PLAN_ERROR_MESSAGES = {
   "finish_update_first": (
     "Another update is not finished yet. Finish it in Settings before starting a new one."
   ),
-  "platform_source_off_main": platform_update.SOURCE_OFF_MAIN_MESSAGE,
+  **platform_update.SOURCE_REFUSAL_MESSAGES,
   "update_plan_stale": (
     "Möbius changed since this preview. Refresh and review the update again."
   ),
@@ -117,6 +122,11 @@ _PLAN_ERROR_MESSAGES = {
   ),
   "stable_channel_not_hosted": (
     "Stable releases are not available on hosted Möbius yet."
+  ),
+  "resolver_nested_checkout": (
+    "A Git folder was made inside the copy where the conflict is resolved, "
+    "and finishing or cancelling would delete that copy. Move the folder out, "
+    "then try again; nothing was changed."
   ),
 }
 
@@ -295,6 +305,32 @@ async def get_platform_update_preview(
     ) from exc
 
 
+@router.get("/update-preview/file-diff")
+async def get_platform_update_file_diff(
+  base: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  target: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  path: str = Query(min_length=1, max_length=4096),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_update.PlatformFileDiff:
+  """One file's diff from a reviewed update whose combined diff was cut short,
+  loaded when the owner opens that file in the review."""
+  try:
+    return await asyncio.to_thread(
+      platform_update.preview_file_diff, base=base, target=target, path=path,
+    )
+  except platform_update.PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  except Exception as exc:
+    log.warning("platform update file diff failed: %r", exc)
+    raise HTTPException(
+      status_code=503,
+      detail={
+        "code": "platform_preview_unavailable",
+        "message": "Couldn’t load this file’s changes. Try again.",
+      },
+    ) from exc
+
+
 @router.get("/update-progress")
 async def get_platform_update_progress(
   _: models.Owner = Depends(get_current_owner),
@@ -405,7 +441,9 @@ async def cancel_unfinished_platform_update(
   try:
     # A replacement that already ended must not keep the update bound.
     await deployment_control.release_ended_binding()
-    await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    dropped = await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    if dropped:
+      await asyncio.to_thread(platform_auto_update.drop_cancelled_update, dropped["target_sha"])
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
@@ -516,6 +554,7 @@ def restart_platform(
 
 
 def _restarting_response() -> JSONResponse:
+  wait_for_restart_source()
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:
@@ -581,6 +620,76 @@ async def choose_release_channel(
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
   return choice
+
+
+class EditMode(BaseModel):
+  agent_may_change_mobius: bool
+
+
+@router.get("/edit-mode")
+async def get_edit_mode(_: models.Owner = Depends(get_current_owner)) -> EditMode:
+  """Whether the agent may change Möbius itself (``platform_edit_mode``)."""
+  return EditMode(
+    agent_may_change_mobius=await asyncio.to_thread(platform_edit_mode.agent_may_change_mobius),
+  )
+
+
+@router.put("/edit-mode", dependencies=[Depends(reject_cross_site)])
+async def save_edit_mode(
+  choice: EditMode, principal: Principal = Depends(get_owner_principal),
+) -> EditMode:
+  """Save the switch. Only the owner's own input sets it: an agent's or
+  helper's token is refused, so the agent can never turn it on itself, and a
+  shared-browser guest cannot decide it for the owner."""
+  require_owner_input_principal(principal)
+  require_installation_owner_control(principal)
+  await asyncio.to_thread(
+    platform_edit_mode.set_agent_may_change_mobius, choice.agent_may_change_mobius,
+  )
+  return choice
+
+
+@router.get("/version")
+async def get_platform_version(
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionView:
+  """The channel, the running version and the size of the local changes.
+  Fetch-free: it compares with the release the last check recorded."""
+  try:
+    return await asyncio.to_thread(platform_version.version_view)
+  except Exception as exc:
+    log.warning("platform version failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not read the running version. Try again.",
+    }) from exc
+
+
+@router.get("/version/diff")
+async def get_platform_version_diff(
+  head: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  comparison: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  tree: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionDiff:
+  """The local changes ``GET /version`` summarized, as a file list and one
+  bounded unified diff. Refused when the code moved since that summary,
+  uncommitted files included."""
+  try:
+    return await asyncio.to_thread(
+      platform_version.version_diff, head=head, comparison=comparison, tree=tree,
+    )
+  except platform_version.VersionSnapshotChanged as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "version_changed",
+      "message": "Möbius changed since these changes were read.",
+    }) from exc
+  except Exception as exc:
+    log.warning("platform version diff failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not show the local changes. Try again.",
+    }) from exc
 
 
 class LauncherSideOut(BaseModel):

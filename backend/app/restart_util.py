@@ -149,7 +149,14 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
   the fallback as a delayed test result. See ``run_candidate_startup_check``
   for what the check covers. A missing editable backend is valid for a
   baked-only installation; first-boot seeding remains owned by the entrypoint.
+  For the live source (no ``platform_root``), a restart that installs a
+  prepared update also needs main and an unlocked index
+  (``_refuse_an_impossible_swap``). That check never waits for a Git command
+  in progress, because the chat writer runs this inside its approval
+  transaction: callers let one finish first (``wait_for_restart_source``).
   """
+  if platform_root is None:
+    _refuse_an_impossible_swap()
   platform_root = platform_root or Path(
     os.environ.get("MOBIUS_PLATFORM_DIR", "/data/platform")
   )
@@ -168,6 +175,51 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
     "Ask Möbius to repair it before restarting. "
     f"Details: {failure}"
   )
+
+
+def wait_for_restart_source() -> None:
+  """Before ``validate_restart_source``, let a Git command that holds the live
+  source finish when this restart installs a prepared update.
+
+  It refuses nothing. It can sleep for seconds, so it runs in a worker thread,
+  never on the event loop or in the chat writer.
+  """
+  from app import platform_update
+
+  if platform_update.restart_swaps_prepared_update():
+    platform_update.wait_for_git_to_finish()
+
+
+def _refuse_an_impossible_swap() -> None:
+  """A restart that installs a prepared update needs a source it can swap.
+
+  The swap carries working edits through ``app_git.commit_local``, which
+  refuses any branch but main, so the restart would leave the update behind
+  without saying why: at shutdown the swap fails, and the update image's own
+  boot leaves it prepared (``_work_branch_holds_the_swap``). A Git lock left
+  on the index fails the swap too, and in that image's boot it fails the
+  boot. Refusing here says why while nothing has stopped. A plain restart
+  installs nothing and is affected by neither.
+  """
+  from app import platform_update
+
+  if not platform_update.restart_swaps_prepared_update():
+    return
+  try:
+    platform_update.require_swappable_source()
+  except platform_update.PlatformUpdateError as exc:
+    if str(exc) == "platform_source_locked":
+      raise RestartSourceInvalid(
+        f"Restart stopped: {platform_update.SOURCE_LOCKED_MESSAGE}",
+        {"reason": "platform_source_locked"},
+      ) from exc
+    raise RestartSourceInvalid(
+      "Restart stopped: Möbius's own source is on a work branch instead of "
+      "main, so the prepared update can't be installed at this restart. Ask "
+      "an agent in chat to switch it back to main (your work on that branch "
+      "is kept), then restart again.",
+      {"reason": "platform_source_off_main"},
+    ) from exc
 
 
 _PACKAGE_CHECK_PROTOCOL = re.compile(r"^PACKAGE_CHECK_PROTOCOL = (\d+)$", re.MULTILINE)
@@ -346,10 +398,91 @@ async def _drain_exact_restart(
   return boot_id, restart_nonce, restart_runs
 
 
+_host_stop_pause: asyncio.Task | None = None
+
+
+def pause_chats_on_host_stop() -> None:
+  """Pause live chats, resumably, when the host stops this server.
+
+  A machine reboot, ``docker restart`` or redeploy sends SIGTERM without the
+  drain a restart from Möbius performs. The signal reaches uvicorn's handler as
+  before; this only starts the pause next to it. A planned restart has drained
+  by the time its own SIGTERM arrives, so nothing happens twice.
+  """
+  if threading.current_thread() is not threading.main_thread():
+    return
+  serve_stop = signal.getsignal(signal.SIGTERM)
+  if not callable(serve_stop):
+    return  # Not served by uvicorn.
+  loop = asyncio.get_running_loop()
+
+  def on_stop(signum, frame) -> None:
+    loop.call_soon_threadsafe(_start_host_stop_pause)
+    serve_stop(signum, frame)
+
+  signal.signal(signal.SIGTERM, on_stop)
+
+
+def _start_host_stop_pause() -> None:
+  global _host_stop_pause
+  from app import chat
+
+  if chat.is_draining():
+    return
+  chat.begin_drain()
+  _host_stop_pause = asyncio.get_running_loop().create_task(
+    _pause_chats_for_host_stop()
+  )
+
+
+async def _pause_chats_for_host_stop() -> None:
+  """Stamp and take over every live turn at once, then park what time allows.
+
+  The container supervisor kills the server five seconds after the signal, and
+  a machine shutdown signals the providers' processes at the same moment. So the
+  stamp that lets
+  the next boot continue a turn is submitted first, and the drain takes the
+  turns over without waiting for it: a provider that dies meanwhile cannot
+  record its turn as failed.
+  """
+  from app import chat, restart_ledger
+
+  nonce = restart_ledger.new_nonce()
+
+  async def authorize() -> None:
+    if await chat.prepare_restart_intents(nonce):
+      restart_ledger.request_host_stop_continuation(
+        boot_id=restart_ledger.current_boot_id(), nonce=nonce,
+      )
+
+  results = await asyncio.gather(
+    authorize(),
+    chat.drain_all_for_restart(
+      restart_nonce=nonce, prepared_runs=[],
+      message=chat.PAUSED_FOR_HOST_STOP_MESSAGE,
+    ),
+    return_exceptions=True,
+  )
+  for error in results:
+    if isinstance(error, BaseException):
+      log.warning("pausing chats for a host stop failed", exc_info=error)
+
+
+async def finish_host_stop_pause() -> None:
+  """Let a started pause finish before the services it writes through stop."""
+  if _host_stop_pause is not None:
+    await _host_stop_pause
+
+
 async def restart_this_worker(
   ready_path: Path | None = None,
-) -> None:
+) -> RestartSourceInvalid | None:
   """Drain live turns, then restart this uvicorn worker with the current code.
+
+  Returns the refusal when the last check stops the restart: nothing was
+  drained, and whoever recorded an accepted restart must settle it as refused,
+  because no boot will. Returns None once a restart is under way, this one or
+  one already admitted, whose boot then answers this request too.
 
   Runs as an async BackgroundTask (after the response is flushed), so the drain
   executes on the event loop where the runner handles + writer acks live. The
@@ -383,14 +516,20 @@ async def restart_this_worker(
   # The synchronous owner-facing paths run this before acknowledging the
   # action; repeating it here closes the short source-change window without
   # draining or interrupting work when the source is invalid.
+  # It can take seconds, so it runs off the event loop, which keeps serving.
   try:
-    validate_restart_source()
-  except RestartSourceInvalid:
+    await asyncio.to_thread(wait_for_restart_source)
+    await asyncio.to_thread(validate_restart_source)
+  except RestartSourceInvalid as exc:
+    if restart_admission_in_progress():
+      # Another request's restart got in first. Its own drain changes the
+      # source this check reads, and takes Git's lock to do it.
+      return None
     log.error("planned restart rejected by startup preflight", exc_info=True)
-    return
+    return exc
 
   if not _claim_in_process_restart():
-    return
+    return None
 
   # An approved restart of source that passed its startup check is an explicit
   # retry: a commit that boot set aside for not finishing its start gets new
@@ -439,6 +578,7 @@ async def restart_this_worker(
       exc_info=True,
     )
     _fail_this_boot(pid)
+  return None
 
 
 async def prepare_container_cutover(

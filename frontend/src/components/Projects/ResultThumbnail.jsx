@@ -15,7 +15,7 @@ function canShowThumbnail(artifact) {
   return !!artifact?.has_output && ['html', 'pdf', 'image'].includes(artifactPreviewKind(artifact))
 }
 
-export default function ResultThumbnail({ projectId, artifact }) {
+export default function ResultThumbnail({ projectId, artifact, template }) {
   const boxRef = useRef(null)
   const [scale, setScale] = useState(0)
   const [seen, setSeen] = useState(false)
@@ -43,7 +43,7 @@ export default function ResultThumbnail({ projectId, artifact }) {
           <ResultPreview projectId={projectId} artifact={artifact} version={version} thumbnail />
         </div>
       ) : (
-        <div className="result-thumbnail__empty"><ArtifactIdentityIcon artifact={artifact} size={34} /></div>
+        <div className="result-thumbnail__empty"><ArtifactIdentityIcon artifact={artifact} template={template} /></div>
       )}
     </div>
   )

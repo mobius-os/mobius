@@ -69,8 +69,13 @@ const theme = EditorView.theme({
  * `languageFor(ext)` resolves a file extension's language support
  * (codeEditorLanguages.js).
  */
-export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, onUpdate, languageFor, lineBreak = 'lf' }) {
+export function createCodeEditor({ parent, doc, ext, label, spellCheck, wrap = false, onChange, onSave, onUpdate, languageFor, lineBreak = 'lf' }) {
   const language = new Compartment()
+  // Long lines wrap (CodeEditor.jsx decides when); the choice outlives a
+  // fresh start from new text, which builds a new state.
+  const wrapping = new Compartment()
+  let wrapped = wrap
+  const wrapExtension = () => wrapping.of(wrapped ? EditorView.lineWrapping : [])
   // Co-editing adds CodeMirror's collaboration extension here (liveDocument.js).
   const live = new Compartment()
   let applyingOutside = false
@@ -98,8 +103,15 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
     live.of([]),
     peerCursors,
   ]
-  const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, separator()], ...more })
+  const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, wrapExtension(), separator()], ...more })
   const view = new EditorView({ parent, state: stateFor(doc) })
+  // CodeMirror reads a selection the browser made itself (touch handles, the
+  // context menu's Select all, assistive technology) only when the browser's
+  // selectionchange event arrives, a task later, and an update dispatched in
+  // between drops that pending read and puts the old selection back. Before
+  // applying someone else's edit or cursor, read it the way that event would
+  // (CodeMirror's DOM observer; no public API does this).
+  const readInput = () => view.observer?.flush?.()
   const setLanguage = async nextExt => {
     currentExt = nextExt
     const support = await languageFor(nextExt)
@@ -110,6 +122,11 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
   return {
     view,
     setLanguage,
+    setWrap(next) {
+      if (next === wrapped) return
+      wrapped = next
+      view.dispatch({ effects: wrapping.reconfigure(next ? EditorView.lineWrapping : []) })
+    },
     // Replace the text when it changed outside the editor (reload, merge,
     // another tab), without echoing the change back as an edit.
     setDoc(next) {
@@ -126,6 +143,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       }
       style = nextStyle
       next = toEditorText(next, style)
+      readInput()
       const current = view.state.doc.toString()
       if (next === current) return
       applyingOutside = true
@@ -141,7 +159,8 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       state: () => view.state,
       dispatch: spec => view.dispatch(spec),
       enable: extension => view.dispatch({ effects: live.reconfigure(extension) }),
-      showPeers: peers => showPeers(view, peers),
+      showPeers: peers => { readInput(); showPeers(view, peers) },
+      readInput,
       // The session's style: true when the editor must start again from
       // the session's text (it splits lines differently).
       lineBreakChanges(next) {
@@ -153,7 +172,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       replace(text, extension, nextStyle) {
         if (nextStyle) style = nextStyle
         const anchor = Math.min(view.state.selection.main.head, text.length)
-        view.setState(EditorState.create({ doc: text, extensions: [...extensions, separator()], selection: { anchor } }))
+        view.setState(EditorState.create({ doc: text, extensions: [...extensions, wrapExtension(), separator()], selection: { anchor } }))
         emit(text)
         view.dispatch({ effects: live.reconfigure(extension) })
         void setLanguage(currentExt)

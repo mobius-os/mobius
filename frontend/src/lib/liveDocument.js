@@ -52,10 +52,13 @@ function textOf(value) { return Text.of(value.split('\n')) }
  * Follow one file's session.
  *
  * `host` is the editor: `{ state(), dispatch(spec), enable(extension),
- * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak) }`,
- * where `enable` adds the collaboration extension in place and `replace`
- * starts a fresh state with it. `opened` is the text the editor was opened
- * with (what typing before the session answered was based on). `token()`
+ * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak),
+ * readInput?() }`, where `enable` adds the collaboration extension in place,
+ * `replace` starts a fresh state with it, and `readInput` takes in input the
+ * editor has not read yet before a message from the session is applied.
+ * `opened` is the text the editor was opened with (what typing before the
+ * session answered was based on), or a function for it: a newer version can
+ * reach the editor before the session. `token()`
  * gives the bearer each connection opens with (or a promise of it);
  * `renewToken()` renews it after the server refused it.
  */
@@ -91,9 +94,10 @@ export function openLiveDocument({
   let cursorTimer = null
   let accessRetried = false // since the last document: renewed once already
 
+  const openedText = () => (typeof opened === 'function' ? opened() : opened)
   const state = () => editor.state()
   const currentText = () => state().doc.toString()
-  const pending = () => (enabled ? sendableUpdates(state()).length > 0 : currentText() !== opened)
+  const pending = () => (enabled ? sendableUpdates(state()).length > 0 : currentText() !== openedText())
   const report = () => {
     const waiting = pending()
     if (waiting !== lastPending) { lastPending = waiting; onPending(waiting) }
@@ -171,7 +175,7 @@ export function openLiveDocument({
       reason,
       pending: pending(),
       // What the typing not yet confirmed was made on, and the text with it.
-      base: mirror ? mirror.toString() : opened,
+      base: mirror ? mirror.toString() : openedText(),
       text: currentText(),
     }
     if (socket) {
@@ -181,6 +185,16 @@ export function openLiveDocument({
       try { closing.close() } catch { /* already closed */ }
     }
     onEnd(handoff)
+  }
+
+  // The server will not write the session's typing as it stands (`message`
+  // says why). That typing stays with the session, to be written once it
+  // can: it is the base handed back, never this editor's own edit, and the
+  // caller keeps the typing on top unsaved until it is in the file
+  // (heldTyping.js). An editor told before it joined hands back the text it
+  // opened with.
+  const finishHeld = message => {
+    finish('held', { base: mirror ? mirror.toString() : openedText(), text: currentText(), message })
   }
 
   const push = () => {
@@ -209,9 +223,9 @@ export function openLiveDocument({
   // (lineBreaks.js); the editor follows it.
   const join = (text, version, lineBreak) => {
     const mine = currentText()
-    const merge = mine === text ? null : mergeText(opened, mine, text)
+    const merge = mine === text ? null : mergeText(openedText(), mine, text)
     if (merge && merge.clashes.length) {
-      finish('conflict', { base: opened, text: mine })
+      finish('conflict', { base: openedText(), text: mine })
       return
     }
     mirror = textOf(text)
@@ -223,6 +237,8 @@ export function openLiveDocument({
       if (merge) typeOnTop(text, merge.text)
     }
     enabled = true
+    // From here `onPending` is about the session: it says again what waits.
+    lastPending = null
     onUp(currentText())
     cursorSoon()
   }
@@ -240,7 +256,7 @@ export function openLiveDocument({
   // to an ordinary save instead, as in `join`.
   const reset = (text, version, lineBreak) => {
     const mine = currentText()
-    const base = mirror ? mirror.toString() : opened
+    const base = mirror ? mirror.toString() : openedText()
     const merge = pending() ? mergeText(base, mine, text) : null
     if (merge && merge.clashes.length) {
       finish('conflict', { base, text: mine })
@@ -277,6 +293,10 @@ export function openLiveDocument({
   const onMessage = event => {
     let message = null
     try { message = JSON.parse(event.data) } catch { return }
+    // What the person just did in the page that the editor has not read yet
+    // (a selection the browser made itself) goes in first: else anyone
+    // else's change or cursor would put the editor's older selection back.
+    editor.readInput?.()
     switch (message?.type) {
       case 'doc':
         refused = 0
@@ -303,6 +323,11 @@ export function openLiveDocument({
         return
       case 'push-result':
         inFlight = false
+        if (!message.ok && message.refused === 'held') {
+          // The session holds typing it has not written: as `held` below.
+          finishHeld(message.message)
+          return
+        }
         if (!message.ok && message.refused) {
           // Refused for good (too large, or a label someone else uses): the
           // ordinary save takes the typing.
@@ -321,6 +346,9 @@ export function openLiveDocument({
           }
         }
         break
+      case 'held':
+        finishHeld(message.message)
+        return
       case 'unavailable':
         finish('unavailable')
         return
@@ -366,7 +394,9 @@ export function openLiveDocument({
 
   const connect = () => {
     if (finished || typeof WebSocketImpl !== 'function') { finish('unavailable'); return }
-    const current = new WebSocketImpl(url)
+    let current
+    // A connection the browser refuses to open (a URL it will not take).
+    try { current = new WebSocketImpl(url) } catch { finish('unavailable'); return }
     socket = current
     const hello = bearer => {
       if (socket === current && open) current.send(JSON.stringify({ type: 'hello', token: bearer, path }))
@@ -405,6 +435,10 @@ export function openLiveDocument({
       if (update?.transactions.some(tr => !tr.annotation(Transaction.remote) && (tr.selection || tr.docChanged))) cursorSoon()
     },
     pending,
+    // The text everyone has: what typing not yet confirmed was made on.
+    confirmed: () => (mirror ? mirror.toString() : openedText()),
+    // End now, handing back typing not yet confirmed.
+    stop() { finish('closed') },
     // The editor is closing: keep the connection only until its typing is
     // confirmed, then end (handing back anything that never was).
     detach() {

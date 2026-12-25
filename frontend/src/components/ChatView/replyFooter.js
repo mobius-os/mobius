@@ -68,11 +68,12 @@ function earlierReplyRows(groups) {
  *  References its last reply shows; `start` is the index of its first row
  *  after the owner's, so a hidden carrier opening it stays with it; and
  *  `truncated` says it may have begun before the loaded page (whose first row
- *  is at `offset`). */
+ *  is at `offset`). With `endsBeforeLatest` (the page stops short of the
+ *  latest message) the stretch reaching the page's end has no footer. */
 export function replyFooters({
   messages, replyGroups, liveIndex = -1, lastVisibleIndex, offset = 0,
   turnStarting = false, settledEnd = null, runningRoot = null, questionPending = false,
-  thinkingShown = false,
+  thinkingShown = false, endsBeforeLatest = false,
 }) {
   let currentGroup = replyGroups.get(liveIndex >= 0 ? liveIndex : lastVisibleIndex)
   if (currentGroup && currentGroup.end < lastVisibleIndex) currentGroup = null
@@ -86,6 +87,9 @@ export function replyFooters({
     const continues = runningRoot ? writtenByRun : questionPending
     let next = group.end + 1
     while (messages[next]?.hidden) next += 1
+    // A window that stops short of the latest message may cut its last reply
+    // mid-way: it gets no footer until a newer page shows where it ends.
+    if (endsBeforeLatest && next >= messages.length) continue
     // The live reply is never closed by an owner row after it: a DB refresh
     // can commit a steer before the stream's cut reaches the socket, and
     // ChatView keeps the live row in its slot above that steer meanwhile.

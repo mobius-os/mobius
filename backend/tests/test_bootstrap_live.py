@@ -12,11 +12,16 @@ check below asks api.github.com so that list cannot drift from the default
 apps. Shared CI runners exhaust GitHub's unauthenticated rate limit, so CI
 passes its workflow token as GITHUB_TOKEN and the tests send it on
 api.github.com requests only.
+
+GitHub also answers a read with a passing gateway error now and then. A new
+instance retries those (`retry_bootstrap_apps`), so these tests do too; any
+other failure, or one that outlasts the waits, still fails them.
 """
 
 import asyncio
 import logging
 import os
+import time
 
 import httpx
 import pytest
@@ -24,15 +29,16 @@ import pytest
 from app import models
 from app.bootstrap import _CORE_BOOTSTRAP_APPS, ensure_bootstrap_apps_installed
 from app.install import (
+  _TRANSIENT_STATUS_CODES,
   _TRUSTED_CATALOG_REPOSITORY_IDS,
-  _github_root_manifest_identity,
 )
+from app.manifest_identity import parse_root_manifest
 
 _LIVE = pytest.mark.skipif(
   os.environ.get("MOBIUS_LIVE_BOOTSTRAP") != "1",
   reason="fetches the first-boot apps from GitHub",
 )
-
+_RETRY_WAITS_SECS = (5, 20, 60)
 
 
 class _GitHubApiToken(httpx.Auth):
@@ -61,6 +67,45 @@ def _authenticate_github_api(monkeypatch, token: str) -> None:
       super().__init__(*args, **kwargs)
 
   monkeypatch.setattr(httpx, "AsyncClient", AuthenticatedClient)
+
+
+def _get(cli: httpx.Client, url: str, **kwargs) -> httpx.Response:
+  for wait in (*_RETRY_WAITS_SECS, None):
+    try:
+      response = cli.get(url, **kwargs)
+    except httpx.TransportError:
+      if wait is None:
+        raise
+    else:
+      if wait is None or response.status_code not in _TRANSIENT_STATUS_CODES:
+        return response.raise_for_status()
+    time.sleep(wait)
+
+
+@pytest.mark.parametrize("answers, waits", [
+  ([503, 200], [5]),
+  ([httpx.ConnectError("refused"), 200], [5]),
+  ([404], []),
+  ([503, 503, 503, 503], [5, 20, 60]),
+])
+def test_only_a_passing_failure_is_read_again(monkeypatch, answers, waits):
+  slept = []
+  monkeypatch.setattr(time, "sleep", slept.append)
+  left = list(answers)
+
+  def answer(_request: httpx.Request) -> httpx.Response:
+    result = left.pop(0)
+    if isinstance(result, Exception):
+      raise result
+    return httpx.Response(result)
+
+  with httpx.Client(transport=httpx.MockTransport(answer)) as cli:
+    if answers[-1] == 200:
+      assert _get(cli, "https://example.test/").status_code == 200
+    else:
+      with pytest.raises(httpx.HTTPStatusError):
+        _get(cli, "https://example.test/")
+  assert (left, slept) == ([], waits)
 
 
 def test_github_api_token_reaches_only_api_github_com(monkeypatch):
@@ -99,7 +144,17 @@ def test_empty_instance_installs_every_bootstrap_app(
     _authenticate_github_api(monkeypatch, token)
   caplog.set_level(logging.ERROR, logger="mobius.bootstrap")
 
-  asyncio.run(ensure_bootstrap_apps_installed(db))
+  outcome = asyncio.run(ensure_bootstrap_apps_installed(db))
+  for wait in _RETRY_WAITS_SECS:
+    if not outcome.pending:
+      break
+    # Only the apps still pending are tried again, as in the product; one that
+    # failed for good stays missing, which the check below sees.
+    time.sleep(wait)
+    caplog.clear()
+    outcome = asyncio.run(
+      ensure_bootstrap_apps_installed(db, retry=outcome.pending),
+    )
 
   assert [record.getMessage() for record in caplog.records] == []
   installed = {
@@ -119,15 +174,18 @@ def test_every_default_package_identity_is_in_the_trusted_table():
   expected = {}
   with httpx.Client(timeout=30, follow_redirects=True) as cli:
     for app in _CORE_BOOTSTRAP_APPS:
-      manifest = cli.get(app.manifest_url)
-      manifest.raise_for_status()
+      root = parse_root_manifest(app.manifest_url)
+      owner, repo = root.repository
+      api = f"https://api.github.com/repos/{owner}/{repo}"
+      # The manifest comes from the host asked for the id, so this check does
+      # not also need the raw-content host.
+      manifest = _get(
+        cli, f"{api}/contents/{root.filename}", params={"ref": root.ref},
+        headers={**headers, "Accept": "application/vnd.github.raw+json"},
+      )
       if not manifest.json().get("package_id"):
         continue
-      owner, repo = _github_root_manifest_identity(app.manifest_url)
-      metadata = cli.get(
-        f"https://api.github.com/repos/{owner}/{repo}", headers=headers,
-      )
-      metadata.raise_for_status()
+      metadata = _get(cli, api, headers=headers)
       assert metadata.json()["full_name"].lower() == f"{owner}/{repo}"
       expected[(owner, repo)] = metadata.json()["id"]
 

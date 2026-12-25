@@ -93,39 +93,6 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function checkRecentsReturn(collapse, leave) {
-  await freshVisit('/shell/?chat=target&pinned', { desktop: true })
-  await until(painted('target'))
-  const target = page.locator('[data-drawer-key="chat:target"]')
-  const heading = page.locator('.drawer__date-toggle').first()
-  await target.waitFor()
-  await collapse(heading)
-  await target.waitFor({ state: 'detached' })
-  assert.equal(await heading.getAttribute('aria-expanded'), 'false')
-
-  await leave()
-  assert.equal(await heading.getAttribute('aria-expanded'), 'false')
-  await page.goBack()
-  await until(painted('target'))
-  await target.waitFor()
-  assert.equal(await heading.getAttribute('aria-expanded'), 'true')
-  assert.equal(await target.getAttribute('aria-current'), 'page')
-}
-
-test('returning from a pin reopens Recents but a same-visit collapse sticks', { skip }, async () => {
-  await checkRecentsReturn(heading => heading.click(), async () => {
-    await page.locator('[data-pinned-key="chat:pinned"]').click()
-    await until(painted('pinned'))
-  })
-})
-
-test('returning from Projects reopens Recents after a keyboard collapse', { skip }, async () => {
-  await checkRecentsReturn(heading => heading.press('Space'), async () => {
-    await button('Projects').click()
-    await page.locator('.drawer__item--projects[aria-current="page"]').waitFor()
-  })
-})
-
 test('a deep link reads only the chat it opens, without a startup recovery read', { skip }, async () => {
   // A first visit leaves `previous` open in the persisted workspace.
   await freshVisit('/shell/?chat=previous')

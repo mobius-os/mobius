@@ -99,17 +99,25 @@ means everything it can check is live but image or host work remains to verify.
    are durability metadata, not an activation action: they reach installations
    through the release that contains them. Committed only locally, they never
    reach an image and never block updates.
-4. To keep a local or app install across container replacements, declare a
-   setup step: `{"setup":{"steps":["restore.sh"],"apt":["poppler-utils (>= 25)"]}}`
+4. An apt, pip or npm install outside `/data` exists only in the current
+   container: the next image drops it. If an app or this instance still needs
+   it, declare it in the same turn; an undeclared install is unfinished work.
+   Use a setup step:
+   `{"setup":{"steps":["restore.sh"],"apt":["poppler-utils (>= 25)"]}}`
    in the app's accepted `mobius.json` (ship scripts through `source_files`,
-   then Apply) or in `/data/customizations/mobius.json` for the instance. A
-   step script gets `check` (exit 0 ready, 1 needs apply, 2 conflict) or an
-   idempotent `apply`, runs as `mobius` from its manifest's directory (sudo as needed),
-   and writes persistent output under `/data`. Version syntax belongs to the
+   then Apply) or in `/data/customizations/mobius.json` for the instance, and
+   for a Store app, whose local manifest edits an ordinary Apply ignores.
+   Debian packages go in `apt`. Python packages that an app's service or jobs
+   import go in its `python` lock (`building-apps.md`). npm, other pip and all
+   other installs need a step script. It starts with a `#!` line, gets `check`
+   (exit 0 ready, 1 needs apply, 2 conflict) or an idempotent `apply`, runs as
+   `mobius` from its manifest's directory (sudo as needed), and writes
+   persistent output under `/data`. Version syntax belongs to the
    underlying manager; all `apt` entries are solved together by
    `apt-get satisfy`, never forcing removals. Restoration runs after readiness
    and update settlement on every boot and accepted declaration, and never
-   holds up boot or updates. `GET /api/setup` shows each step's state and the
+   holds up boot or updates. A Store app's setup waits until the owner allows
+   the app's access request, which names it. `GET /api/setup` shows each step's state and the
    running one; `POST /api/setup/rerun` cancels it and starts a fresh pass.
    A root script can still disrupt the platform: this is restoration, not a
    sandbox.
@@ -173,7 +181,7 @@ the instance's own files, its database when a scan left more than a budget of it
 cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
-the platform's own warnings, such as slow database checkouts. The container's
+the platform's own warnings, such as slow requests. The container's
 raw stdout is not stored anywhere an agent can read.
 
 `sleep-status` answers "could this instance have slept right now, and what falls

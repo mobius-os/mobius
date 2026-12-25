@@ -1047,6 +1047,19 @@ def is_owner_input_principal(principal: Principal) -> bool:
   )
 
 
+def is_owner_typed_principal(principal: Principal) -> bool:
+  """Whether a message this principal sends is the owner typing in their own session.
+
+  Narrower than ``is_owner_input_principal``: an embedded chat session and a
+  shared-browser guest are excluded too, so only the owner's own signed-in
+  shell qualifies. The chat writer stamps such messages
+  (``owner_typed_messages``); a guarded action may cite one as the owner's
+  approval.
+  """
+  return (principal.scope == "owner" and is_owner_input_principal(principal)
+          and not acts_for_guest(principal))
+
+
 def require_owner_input_principal(principal: Principal) -> None:
   """Admit human owner input, including an exact server-verified chat embed."""
   if is_owner_input_principal(principal):
@@ -1530,6 +1543,17 @@ def get_owner_or_app_with_connect_manage(
   )
 
 
+def get_connect_manager_before_a_wait(
+  owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The same check, for a route that then waits on another machine, for up to
+  a command's whole run, and holds no database connection meanwhile. ``owner``
+  leaves the session, so such a route must not use it there."""
+  db.close()
+  return owner
+
+
 def require_account_owner(principal: Principal = Depends(get_principal)) -> None:
   """The owner's own accounts (the Möbius account's profile, sign-in email,
   deployments and credit; the GitHub connection; their public Store
@@ -1664,6 +1688,35 @@ def get_owner_or_app_with_channels_manage(
     detail=(
       "This app needs permissions.channels_manage=true in its manifest "
       "to manage or post to your outside channels."
+    ),
+  )
+
+
+def get_owner_or_app_with_store_review(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The owner or their top-level agent, or an app holding ``store_review``.
+
+  Its own permission, so the app that reviews for the Store does not also get
+  to install and remove apps. mobius.you still answers only the one Möbius
+  named as the Store's reviewer.
+  """
+  require_account_owner_control(principal)
+  if principal.app_id is None:
+    return principal.owner
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data") if isinstance(contract.get("data"), dict) else {}
+  if data.get("store_review") is True:
+    return principal.owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.store_review=true in its manifest "
+      "to review apps for the App Store."
     ),
   )
 
@@ -1827,6 +1880,18 @@ def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
   return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
 
 
+def stable_creator_can_be_paid(app: models.App, creator: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay a durable ``seller:`` creator.
+
+  The creator id names one account at one credits service, so a rename never
+  changes who the grant pays. ``"*/<app>"`` covers it as it covers a handle.
+  """
+  if app_consent.dormant(app):
+    return False
+  targets = spend_credits_targets(app)
+  return f"{creator}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
 def get_credits_spender(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
@@ -1919,7 +1984,7 @@ def get_credits_receipt_reader(
 def get_credits_price_reader(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
-) -> models.Owner:
+) -> models.Owner | models.App:
   """Owner JWT, or a consented Store app's credits-management/spending grant.
 
   A paying app reads the seller's published price to show the owner before it
@@ -1936,7 +2001,7 @@ def get_credits_price_reader(
   if app_consent.gated(app):
     _require_credits_app_consent(app)
   if app_manages_credits(app) or spend_credits_targets(app):
-    return owner
+    return app
   raise HTTPException(
     status_code=403,
     detail="This app needs permissions.spend_credits in its manifest to read credit prices.",

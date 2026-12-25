@@ -288,8 +288,12 @@ cd "$ROOT/backend" || exit 1
 # and mutate this checkout's .git (flip core.bare / append "Initialize app
 # repo" commits). Verified safe: no backend test relies on implicit discovery
 # of the enclosing repo, and the app-git tests use explicit -C <tmp_path>.
+# PYTHONDONTWRITEBYTECODE=1: the shared venv and checkout may live on /data,
+# and a bytecode write there during a run trips the data-volume write guard
+# (tests/data_write_guard.py) as a teardown ERROR on the first test.
 TEST_ENV=(env \
   GIT_CEILING_DIRECTORIES="$ROOT" \
+  PYTHONDONTWRITEBYTECODE=1 \
   DOMAIN=localhost \
   FRONTEND_ORIGIN=http://localhost:5173 \
   DATABASE_URL="sqlite:///$TEST_RUNTIME_ROOT/test.db" \
@@ -303,6 +307,7 @@ TEST_ENV=(env \
   TMPDIR="$TEST_RUNTIME_ROOT/tmp" \
   MOBIUS_TEST_RUNTIME=1 \
   MOBIUS_TEST_DATABASE_ISOLATED=1 \
+  MOBIUS_TEST_ADMITTED=1 \
   MOEBIUS_SKIP_BOOTSTRAP=1 \
   API_BASE_URL=http://127.0.0.1:9 \
   PATH="$NODE_BIN_DIR:${PATH:-}" \

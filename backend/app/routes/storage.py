@@ -48,10 +48,11 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.resource_access import recheck_app_identity
-from app import activity, fs_locks, models
+from app import activity, fs_locks, models, providers
 from app.config import get_settings
 from app.database import get_db
 from app import storage_io
+from app.settled import run_settled
 from app.storage_response import StorageFileResponse
 from app.theme import THEME_CSS_LOCK, save_theme_css
 from app.storage_io import (
@@ -193,6 +194,19 @@ def _check_cross_app(
       ),
     )
   return target
+
+
+async def _load_changed_model_choice(app: models.App, data_dir: str, *paths: str) -> None:
+  """After a committed change to ``paths``: when one is the file holding the
+  owner's chosen models, load it now, which tells open pickers.
+
+  Without this an idle workspace keeps offering the old list until something
+  else reads the registry. The anonymous public lane needs no such step: it
+  writes only below ``public/``, never the top-level file.
+  """
+  chosen = providers.chosen_models_file(app.capability_contract)
+  if chosen is not None and Path(chosen) in map(Path, paths):
+    await providers.refresh_app_model_providers(data_dir, force=True)
 
 
 # The write/delete core shared by the owner routes and the anonymous public
@@ -450,21 +464,26 @@ def _list_directory_page(
   """
   limit = max(1, min(limit, _LIST_MAX_LIMIT))
   after = _decode_cursor(cursor)
+  # Missing directories are normal, but a failed read is not proof of an
+  # empty directory: callers persist successful listings for offline use.
   try:
-    scan = os.scandir(dir_path)
-  except OSError:
-    return [], None
-  with scan:
-    # Filter to listable entries (cheap: dirent type cache + name regex, no
-    # stat) BEFORE selection, so symlinks/unsafe names never occupy a page
-    # slot. nsmallest then keeps only limit+1 in a heap → O(limit) memory
-    # even for a directory of millions; the +1 tells us a next page exists
-    # without a second pass.
-    candidates = (
-      Path(e.path) for e in scan
-      if (after is None or e.name > after) and _is_listable_dirent(e)
-    )
-    page_plus = heapq.nsmallest(limit + 1, candidates, key=lambda c: c.name)
+    try:
+      scan = os.scandir(dir_path)
+    except (FileNotFoundError, NotADirectoryError):
+      return [], None
+    with scan:
+      # Filter to listable entries (cheap: dirent type cache + name regex, no
+      # stat) BEFORE selection, so symlinks/unsafe names never occupy a page
+      # slot. nsmallest then keeps only limit+1 in a heap → O(limit) memory
+      # even for a directory of millions; the +1 tells us a next page exists
+      # without a second pass.
+      candidates = (
+        Path(e.path) for e in scan
+        if (after is None or e.name > after) and _is_listable_dirent(e)
+      )
+      page_plus = heapq.nsmallest(limit + 1, candidates, key=lambda c: c.name)
+  except OSError as exc:
+    raise HTTPException(status_code=503, detail="Directory listing unavailable.") from exc
   has_more = len(page_plus) > limit
   page = page_plus[:limit]
   # _list_entry still runs (it does the stat for size/mtime and re-checks the
@@ -765,7 +784,8 @@ async def move_app_file(
   rejected with 409 rather than silently overwritten — the FileExplorer
   asks before clobbering.
   """
-  expected_nonce = _check_cross_app(db, principal, app_id, mode="write").token_nonce
+  app = _check_cross_app(db, principal, app_id, mode="write")
+  expected_nonce = app.token_nonce
   data_dir = get_settings().data_dir
   base = Path(data_dir) / "apps" / str(app_id)
   src = _resolve(base, body.from_path)
@@ -787,6 +807,7 @@ async def move_app_file(
     move_content_type(
       data_dir, Path("apps") / str(app_id), body.from_path, body.to
     )
+  await _load_changed_model_choice(app, data_dir, body.from_path, body.to)
   if activity.should_emit_storage_write(app_id, body.to):
     activity.log_event(
       "storage_write", app_id=app_id, path=body.to, size_delta=0
@@ -863,7 +884,8 @@ async def write_app_file(
   principal: Principal = Depends(get_principal),
 ):
   """Writes content to a file in an app's data directory."""
-  expected_nonce = _check_cross_app(db, principal, app_id, mode="write").token_nonce
+  app = _check_cross_app(db, principal, app_id, mode="write")
+  expected_nonce = app.token_nonce
   data_dir = get_settings().data_dir
   base = Path(data_dir) / "apps" / str(app_id)
   file_path = _resolve(base, path)
@@ -881,10 +903,12 @@ async def write_app_file(
   async with fs_locks.app_storage_lock(app_id):
     recheck_app_identity(db, app_id, expected_nonce)
     before_size = check_write_precondition(file_path, if_match, if_none_match)
-    version = commit_write(
-      data_dir, app_id, path, file_path, content, stored_mime,
+    # The save waits for the disk, which can take most of a second.
+    version = await run_settled(
+      commit_write, data_dir, app_id, path, file_path, content, stored_mime,
       before_size=before_size,
     )
+  await _load_changed_model_choice(app, data_dir, path)
   # storage_write: debounced per (app_id, path) to ≤1 event per
   # minute. Agents writing many small files in a single chat shouldn't
   # flood the log. size_delta uses post-write size minus pre-write
@@ -918,7 +942,8 @@ async def delete_app_file(
   principal: Principal = Depends(get_principal),
 ):
   """Deletes a file from an app's data directory. 404 if missing."""
-  expected_nonce = _check_cross_app(db, principal, app_id, mode="write").token_nonce
+  app = _check_cross_app(db, principal, app_id, mode="write")
+  expected_nonce = app.token_nonce
   data_dir = get_settings().data_dir
   base = Path(data_dir) / "apps" / str(app_id)
   file_path = _resolve(base, path)
@@ -930,6 +955,7 @@ async def delete_app_file(
   async with fs_locks.app_storage_lock(app_id):
     recheck_app_identity(db, app_id, expected_nonce)
     deleted_size = remove_file(data_dir, app_id, path, file_path)
+  await _load_changed_model_choice(app, data_dir, path)
   if activity.should_emit_storage_write(app_id, path):
     activity.log_event(
       "storage_write",
@@ -1091,7 +1117,7 @@ async def write_shared_file(
     # off the event loop.
     await asyncio.to_thread(save_theme_css, settings.data_dir, content)
   else:
-    atomic_write(file_path, content)
+    await run_settled(atomic_write, file_path, content)
   # storage_write for shared/* — debounced per (0, path) to match the
   # per-app rate-limit. app_id=0 is the documented platform-level
   # sentinel (see activity.py docstring); scope="shared" disambiguates

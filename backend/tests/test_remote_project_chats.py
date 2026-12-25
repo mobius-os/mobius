@@ -8,6 +8,7 @@ looped back into the app with the headers and body the relay sent.
 from __future__ import annotations
 
 import contextlib
+import uuid
 from urllib.parse import urlsplit
 
 import httpx
@@ -173,6 +174,96 @@ def test_the_session_still_reaches_only_its_own_chat(client, auth, db, peers, jo
   assert client.get(f"{root}/chats/{other['id']}", headers=headers).status_code == 403
 
 
+def test_only_a_chat_the_owner_acts_in_can_run_on_their_subscription(client, auth, db, peers, joined):
+  from app import agent_relay
+
+  grant = agent_relay.set_grant_secret(db, db.get(models.ReceivedProjectInvite, joined["invite"]), "r" * 40)
+  db.commit()
+  chat_id, root, _session, headers = _open_chat(client, auth, joined)
+
+  def ticket(chat):
+    return client.post(
+      "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat},
+      headers={"X-Mobius-Relay": "r" * 40},
+    ).status_code
+
+  # Opening and reading a chat is not acting in it.
+  client.get(f"{root}/chats/{chat_id}", headers=headers)
+  assert ticket(chat_id) == 403
+  client.post(f"{root}/chats/{chat_id}/messages", headers=headers, json={"content": "hi"})
+  db.expire_all()
+  assert [row.chat_id for row in db.query(models.AgentRelayChat).filter_by(grant_id=grant.id)] == [chat_id]
+  assert ticket(chat_id) == 200
+  other = client.post(f"/api/remote-projects/{joined['invite']}/guest-chats", headers=auth).json()["id"]
+  assert other != chat_id
+  assert ticket(other) == 403
+
+
+def test_a_chat_under_an_earlier_invitation_cannot_open_a_newer_memberships_relay(client, auth, db, peers, joined):
+  """After the owner rejoins a project, the frame of a chat opened under the
+  earlier invitation still works here until this Möbius learns of the
+  removal; asking for work there opens nothing for the new membership."""
+  import uuid
+  from datetime import timedelta
+
+  from app import agent_relay
+  from app.timeutil import now_naive_utc
+
+  chat_id, root, _session, headers = _open_chat(client, auth, joined)
+  rejoined = models.ReceivedProjectInvite(
+    id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
+    from_handle="ana", from_host=HOST, project_name="Garden",
+    status="accepted", remote_project=True, remote_project_id=joined["project"],
+    access_token_sealed=invites._seal("n" * 40),
+    access_expires_at=now_naive_utc() + timedelta(days=30),
+    received_at=now_naive_utc(), expires_at=now_naive_utc(),
+    responded_at=now_naive_utc() + timedelta(seconds=1),
+  )
+  db.add(rejoined)
+  db.commit()
+  grant = agent_relay.set_grant_secret(db, rejoined, "r" * 40)
+  db.commit()
+
+  client.post(f"{root}/chats/{chat_id}/messages", headers=headers, json={"content": "hi"})
+  db.expire_all()
+  assert db.query(models.AgentRelayChat).filter_by(grant_id=grant.id).count() == 0
+  for chat in (chat_id, None):
+    body = {"run": "run-1", "provider": "claude", **({"chat": chat} if chat else {})}
+    assert client.post(
+      "/api/agent-relay/ticket", json=body, headers={"X-Mobius-Relay": "r" * 40},
+    ).status_code == 403
+
+
+def test_pausing_a_chats_work_neither_opens_nor_extends_its_relay(client, auth, db, peers, joined):
+  from datetime import timedelta
+
+  from app import agent_relay
+
+  grant = agent_relay.set_grant_secret(db, db.get(models.ReceivedProjectInvite, joined["invite"]), "r" * 40)
+  db.commit()
+  chat_id, root, _session, headers = _open_chat(client, auth, joined)
+
+  def acted():
+    db.expire_all()
+    return db.query(models.AgentRelayChat).filter_by(grant_id=grant.id).all()
+
+  # Stopping work is not asking for it: nothing opens.
+  client.post(f"{root}/chats/{chat_id}/compact-stop", headers=headers)
+  assert acted() == []
+  client.post(f"{root}/chats/{chat_id}/messages", headers=headers, json={"content": "hi"})
+  [row] = acted()
+  row.acted_at -= agent_relay.ACTION_WINDOW + timedelta(minutes=1)
+  db.commit()
+  expired_at = row.acted_at
+  # Nor does pausing a lapsed window renew it.
+  client.post(f"{root}/chats/{chat_id}/compact-stop", headers=headers)
+  assert [r.acted_at for r in acted()] == [expired_at]
+  assert client.post(
+    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat_id},
+    headers={"X-Mobius-Relay": "r" * 40},
+  ).status_code == 403
+
+
 def test_a_reply_is_passed_on_as_it_arrives(client, auth, peers, joined):
   root = _root(client, auth, joined["invite"])
   peers["chunks"] = [b"event: delta\ndata: {\"text\": \"Hel\"}\n\n", b"event: delta\ndata: {\"text\": \"lo\"}\n\n"]
@@ -259,6 +350,17 @@ def test_a_new_chat_starts_on_the_members_own_model(client, auth, db, peers, joi
     json={"provider": "nonsense", "model": "x"},
   )
   assert refused.status_code == 422
+
+
+def test_a_member_starts_as_many_chats_as_they_ask_for(client, auth, db, peers, joined):
+  start = f"/api/remote-projects/{joined['invite']}/guest-chats"
+  named = [str(uuid.uuid4()) for _ in range(3)]
+  # The page names each New chat before it exists, and may ask again for one.
+  for chat_id in [*named, named[0]]:
+    started = client.post(start, headers=auth, json={"id": chat_id})
+    assert started.status_code == 201, started.text
+    assert started.json()["id"] == chat_id
+  assert {row.chat_id for row in db.query(models.ProjectGuestChat)} == set(named)
 
 
 def test_a_new_chat_refuses_a_model_a_project_chat_cannot_run(client, auth, db, peers, joined):

@@ -140,8 +140,8 @@ jobs:
           [ -n "$previous" ] || { echo "no published release at or before $base"; exit 1; }
           # One platform only: the disposable registry stores what is pushed, and
           # a partially pulled multi-platform index cannot be pushed whole.
-          docker pull -q --platform linux/amd64 "$image:sha-$previous"
-          docker pull -q registry:2
+          scripts/docker-pull.sh -q --platform linux/amd64 "$image:sha-$previous"
+          scripts/docker-pull.sh -q registry:2
           certs=$(mktemp -d)
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=ghcr.io" \
             -addext "subjectAltName=DNS:ghcr.io" -keyout "$certs/ghcr.key" -out "$certs/ghcr.crt" 2>/dev/null
@@ -208,7 +208,36 @@ jobs:
       - name: Check documentation links
         run: python3 scripts/check-doc-links.py
 
+  scope:
+    # A pull request runs only the suites its files can affect; the merge queue
+    # runs all of them on the commit it merges. Everywhere else this job is
+    # skipped, so its outputs are empty and nothing waits for it. The jobs
+    # below run unless an output is exactly 'false', so a failure here runs
+    # everything rather than nothing. GitHub counts a skipped job as a pass
+    # for a required check.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.scope.outputs.backend }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      upgrade: ${{ steps.scope.outputs.upgrade }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        # HEAD is GitHub's merge of the pull request, so its first parent is
+        # the base and the difference is exactly the pull request. Outputs are
+        # written only once every answer is known.
+        run: |
+          paths=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          scope=$(scripts/ci-test-scope.sh <<<"$paths")
+          echo "$scope" | tee -a "$GITHUB_OUTPUT"
+
   backend-checks:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -247,6 +276,10 @@ jobs:
         run: |
           ruff check app tests
           mypy
+      - name: Check root ownership of the installed boot gate
+        # The pytest shards run unprivileged, so they skip these tests.
+        working-directory: backend
+        run: sudo env PATH="$PATH" pytest -q -k as_root tests/test_boot_admission_install.py
       - name: Verify recovery timer and queued-request dispatch on real systemd
         run: sudo env GITHUB_ACTIONS=true python3 scripts/test-rebuild-recovery-units.py
       - name: Prove rebuild recovery against disposable Docker and the real ledger
@@ -260,7 +293,12 @@ jobs:
           python3 scripts/test-rebuild-recovery-docker.py
       - name: Audit locked Python runtime dependencies
         working-directory: backend
-        run: pip-audit --strict --disable-pip -r requirements.lock
+        # CVE-2026-137940 (Pillow 13.0.0 and earlier) has no fixed release yet.
+        # It needs an ImageMath divide or modulo, and nothing here uses
+        # ImageMath. Remove the exception with the update to Pillow's next release.
+        run: >-
+          pip-audit --strict --disable-pip -r requirements.lock
+          --ignore-vuln CVE-2026-137940
       - name: Run serviceability contracts
         working-directory: backend
         env:
@@ -285,16 +323,19 @@ jobs:
         # Caddy expands these placeholders inside its container. Keep the
         # validation values non-empty and production-shaped so both site
         # blocks and the cross-origin CSP are actually parsed.
-        run: >-
-          scripts/docker-probe.sh --timeout 30 --
-          -e DOMAIN=mobius.example.test
-          -e FRONTEND_ORIGIN=https://mobius.example.test
-          -e MOBIUS_SERVICE_GATEWAY_ORIGIN=https://services.example.test
-          -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro"
-          caddy:2.9-alpine
-          caddy validate --config /etc/caddy/Caddyfile
+        run: |
+          scripts/docker-pull.sh -q caddy:2.9-alpine
+          scripts/docker-probe.sh --timeout 30 -- \
+            -e DOMAIN=mobius.example.test \
+            -e FRONTEND_ORIGIN=https://mobius.example.test \
+            -e MOBIUS_SERVICE_GATEWAY_ORIGIN=https://services.example.test \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine \
+            caddy validate --config /etc/caddy/Caddyfile
 
   backend-tests:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     # Every job waits for one of the organization's shared hosted runners and
     # spends about a minute starting pytest and collecting the suite. Five
@@ -339,9 +380,9 @@ jobs:
   backend:
     # The required backend check. It fails unless every backend job passed (a
     # skipped or cancelled dependency must not read as success), then applies
-    # the coverage floor to the combined shards.
-    if: always()
-    needs: [backend-checks, backend-tests]
+    # the coverage floor to the combined shards. Only `scope` leaves it out.
+    if: ${{ always() && needs.scope.outputs.backend != 'false' }}
+    needs: [scope, backend-checks, backend-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -382,9 +423,9 @@ jobs:
     # with package.json's thresholds, exactly as one unsharded run would.
     # Previously these tests were documented as run-by-hand and silently
     # rotted — drift in themeService.js + DOM-stub gaps cascaded for ~5 days
-    # before anyone noticed. CI guards that gap.
-    if: always()
-    needs: [frontend-checks, frontend-lib-tests]
+    # before anyone noticed. CI guards that gap. Only `scope` leaves it out.
+    if: ${{ always() && needs.scope.outputs.frontend != 'false' }}
+    needs: [scope, frontend-checks, frontend-lib-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -418,6 +459,8 @@ jobs:
     # under the same command as test:lib:coverage, minus the thresholds that
     # only the combined coverage can meet. vite-env-loader rewrites
     # import.meta.env.* literals for these tests.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     # A cold hosted runner may spend several minutes provisioning Node and the
     # npm cache before its slice of the suite starts.
@@ -453,9 +496,11 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Install Playwright browsers
         # Shell/__tests__/chatOpenRequests.test.js and the mounted ChatView
-        # tests drive the real app in Chromium and fail in CI without it;
-        # same install as the e2e job. Any shard may draw them.
-        run: npx playwright install --with-deps chromium
+        # tests drive the real app in Chromium and fail in CI without it.
+        # Any shard may draw them. Hosted runners already have every library
+        # Chromium needs, so no --with-deps: it would only add fonts for
+        # other scripts, through an apt download that can stall for minutes.
+        run: npx playwright install chromium
       - name: Run frontend lib unit test shard
         working-directory: frontend
         # Hosted runners have four CPUs; the script's default of one leaves
@@ -481,6 +526,8 @@ jobs:
     # Everything in the frontend check except the lib suite, in parallel with
     # its shards: dependency audit, lint, the generated-runtime and
     # structural-test checks, the ChatView hook suite, and the script tests.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -553,33 +600,6 @@ jobs:
       - name: Run browser harness unit tests
         run: npm run test:e2e-harness
 
-  e2e-boot:
-    runs-on: ubuntu-latest
-    # The e2e shards run the disposable test runtime, which skips the image's
-    # boot transaction. Boot the production path on real restarts once per run
-    # so a broken transaction cannot reach main, in parallel with the shards.
-    if: github.event_name != 'pull_request'
-    timeout-minutes: 40
-    needs: privacy
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build test image (with GHA cache)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: mobius-test:ci
-          build-args: |
-            BUILD_SHA=${{ github.sha }}
-          cache-from: type=gha
-
-      - name: Verify the production boot transaction
-        run: scripts/test-boot-transaction.sh mobius-test:ci
-
   upgrade-path:
     runs-on: ubuntu-latest
     # Existing instances update from the release they run, with that release's
@@ -589,10 +609,10 @@ jobs:
     # run, through the same HTTP calls Settings makes, then press Restart now
     # and require the boot to rerun inside the same container. The host helper
     # is stood in for (its own code is not exercised here) and the Settings UI
-    # is not driven. Pull requests that cannot affect this path finish at once,
-    # so the job can be required.
+    # is not driven.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.upgrade != 'false' }}
     timeout-minutes: 40
-    needs: privacy
     permissions:
       contents: read
       actions: read  # read the base's main-image publication
@@ -601,26 +621,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Decide whether this change can affect updating existing instances
-        id: scope
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          run=true
-          if [ "$EVENT" = pull_request ]; then
-            git diff --name-only "$PR_BASE" HEAD \
-              | grep -qE '^(Dockerfile|\.dockerignore|backend/requirements\.(txt|lock)|backend/runtime/|backend/scripts/(entrypoint\.sh|install_platform_release\.py|prepare-container-cutover\.py)|backend/app/(platform_update|platform_boot|platform_activation|deployment_control|restart_util|restart_ledger|main|startup|auth)\.py|backend/app/routes/(platform|admin|auth)\.py|backend/app/(transcript_rows|chat_writer|schema_migrations|models|chat_search)\.py|scripts/(mobius-rebuild-host\.py|test-upgrade-path\.sh|test-transcript-rollback\.sh|transcript_rollback_probe\.py)|deployment/|\.github/workflows/test\.yml)' \
-              || run=false
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
       - name: Set up Docker Buildx
-        if: steps.scope.outputs.run == 'true'
         uses: docker/setup-buildx-action@v4
 
       - name: Build candidate image (with GHA cache)
-        if: steps.scope.outputs.run == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -630,8 +634,33 @@ jobs:
             BUILD_SHA=${{ github.sha }}
           cache-from: type=gha
 
+      - name: Validate production Codex SDK contract
+        # The SDK is pinned and installed only in the production image. Run its
+        # focused, offline contract tests there so slim host CI cannot silently
+        # skip the exact provider surface Mobius serves.
+        # The container is disposable, so its database is too; say so, or
+        # app.database refuses to create an engine in a test process. Settings
+        # also need a key; a throwaway one fits a container that serves nothing.
+        run: >-
+          docker run --rm
+          --entrypoint python
+          -e MOBIUS_TEST_DATABASE_ISOLATED=1
+          -e DATABASE_URL=sqlite:////tmp/codex-contract.db
+          -e SECRET_KEY=codex-contract-throwaway-key-0123456789abcdef
+          -v "$PWD/backend/tests/test_codex_sdk_contract.py:/app/test_codex_sdk_contract.py:ro"
+          mobius-test:ci
+          -m pytest -q /app/test_codex_sdk_contract.py
+
+      - name: Verify timed Docker probe cleanup
+        run: scripts/test-docker-probe.sh
+
+      - name: Verify the production boot transaction
+        # The browser tests run the disposable test runtime, which skips the
+        # image's boot transaction. Boot the production path on real restarts
+        # here, where the image is already built.
+        run: scripts/test-boot-transaction.sh mobius-test:ci
+
       - name: Verify the previous release can install this one
-        if: steps.scope.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
@@ -663,244 +692,9 @@ jobs:
             if published "$sha"; then previous=$sha; break; fi
           done
           [ -n "$previous" ] || { echo "infrastructure: no published image at or before $base"; exit 1; }
-          docker pull -q "ghcr.io/mobius-os/mobius:sha-$previous"
+          scripts/docker-pull.sh -q "ghcr.io/mobius-os/mobius:sha-$previous"
           scripts/test-upgrade-path.sh "ghcr.io/mobius-os/mobius:sha-$previous" mobius-test:ci .
           echo "PREVIOUS_IMAGE=ghcr.io/mobius-os/mobius:sha-$previous" >> "$GITHUB_ENV"
 
       - name: Roll back to the previous release and return without losing a chat
-        if: steps.scope.outputs.run == 'true'
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
-
-  e2e:
-    runs-on: ubuntu-latest
-    # Keep the browser suite available for manual dispatches and any future
-    # merge-group runs, but do not block ordinary pull requests while the
-    # merge queue is disabled. Backend, frontend-unit, privacy, and
-    # upgrade-path remain required. Sharding reduces elapsed browser-suite time for the runs that
-    # do execute.
-    if: github.event_name != 'pull_request'
-    # A cold hosted build can spend roughly 20 minutes populating the GHA cache
-    # before Playwright starts. Leave enough room for one shard's third of the
-    # browser suite and its diagnostic uploads instead of cancelling a healthy
-    # run mid-test.
-    timeout-minutes: 40
-    # The backend and browser suites are independent and each takes roughly
-    # seven minutes. Serializing them doubled every review cycle without adding
-    # coverage. Keep the short privacy job fail-closed, then run both expensive
-    # gates in parallel so a submission completes in one suite-length.
-    needs: privacy
-    strategy:
-      # A shard's own regression must not be hidden by cancelling its siblings,
-      # and each shard runs an independent container — one hanging shard has no
-      # reason to take down the others' results.
-      fail-fast: false
-      matrix:
-        # Each shard first spends a few minutes building the image and
-        # installing browsers. Three shards run about seven minutes of tests
-        # each, well inside the 12-minute Playwright cap below.
-        shard: [1, 2, 3]
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build test image (with GHA cache)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: mobius-test:ci
-          # The runtime seeds /data/platform from the image's baked clone and
-          # its warm frontend watcher immediately builds from that checkout.
-          # Pin the clone to this exact push/PR merge; leaving BUILD_SHA at its
-          # `unknown` default silently seeds origin/main, so Playwright runs the
-          # checked-out PR's tests against main's backend and rebuilt frontend.
-          build-args: |
-            BUILD_SHA=${{ github.sha }}
-          # Pull requests consume the default branch cache. Exporting from a
-          # short-lived merge ref duplicates large browser and CLI layers that
-          # subsequent pull requests cannot restore.
-          cache-from: type=gha
-
-      - name: Validate production Codex SDK contract
-        # The SDK is pinned and installed only in the production image. Run its
-        # focused, offline contract tests there so slim host CI cannot silently
-        # skip the exact provider surface Mobius serves.
-        # The container is disposable, so its database is too; say so, or
-        # app.database refuses to create an engine in a test process. Settings
-        # also need a key; a throwaway one fits a container that serves nothing.
-        run: >-
-          docker run --rm
-          --entrypoint python
-          -e MOBIUS_TEST_DATABASE_ISOLATED=1
-          -e DATABASE_URL=sqlite:////tmp/codex-contract.db
-          -e SECRET_KEY=codex-contract-throwaway-key-0123456789abcdef
-          -v "$PWD/backend/tests/test_codex_sdk_contract.py:/app/test_codex_sdk_contract.py:ro"
-          mobius-test:ci
-          -m pytest -q /app/test_codex_sdk_contract.py
-
-      - name: Verify timed Docker probe cleanup
-        run: scripts/test-docker-probe.sh
-
-      - name: Start test container
-        run: |
-          # Image is already built and loaded above — compose uses it.
-          docker compose -p mobius-test -f docker-compose.test.yml up -d --no-build
-          echo "Waiting for container to be healthy..."
-          timeout 120 bash -c '
-            until docker inspect --format="{{.State.Health.Status}}" mobius-test 2>/dev/null | grep -q healthy; do
-              sleep 3
-            done
-          '
-          echo "Container is healthy"
-
-          # Fail before Playwright if the running platform drifted from the
-          # checkout under test. Checking both the baked identity and the
-          # actively served clone prevents a future seed/fallback change from
-          # reintroducing false-green or false-red PR checks.
-          # Compose starts Caddy immediately after the app healthcheck turns
-          # green. On a cold hosted runner, Caddy can accept the first TCP
-          # connection while its upstream transport is still settling and
-          # reset that one request. Treat public proxy readiness as its own
-          # bounded gate instead of assuming app health makes the proxy
-          # synchronously ready.
-          version_file="$RUNNER_TEMP/mobius-test-version.json"
-          identity_ready=0
-          for _ in $(seq 1 30); do
-            if curl -fsS --connect-timeout 2 --max-time 4 \
-                 http://localhost:8001/api/version >"$version_file" 2>/dev/null \
-               && python3 - "$version_file" <<'PY'
-          import json, os, sys
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              version = json.load(handle)
-          expected = os.environ["GITHUB_SHA"]
-          fields = ("sha", "served_sha", "platform_sha")
-          wrong = {name: version.get(name) for name in fields if version.get(name) != expected}
-          if wrong:
-              raise SystemExit(f"runtime identity mismatch: expected {expected}; got {wrong}")
-          PY
-            then
-              identity_ready=1
-              break
-            fi
-            sleep 1
-          done
-          if [ "$identity_ready" != 1 ]; then
-            echo "Public test proxy did not expose the expected runtime identity." >&2
-            exit 1
-          fi
-          echo "Runtime identity matches checkout: $GITHUB_SHA"
-
-      - name: Set up Node with npm cache
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: 'npm'
-          cache-dependency-path: |
-            package-lock.json
-            frontend/package-lock.json
-
-      - name: Install test deps
-        # Browsers come from the next step, so no package needs its install script.
-        run: npm ci --ignore-scripts
-
-      - name: Install frontend deps for component specs
-        # Some specs mount real components through Vite from frontend/node_modules.
-        # Playwright loads every spec in every shard, so one unresolved import
-        # fails the whole suite before any test runs. The test container seeds
-        # from `git archive HEAD`, so this host-only tree never reaches it.
-        working-directory: frontend
-        run: npm ci --ignore-scripts
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
-
-      - name: Run tests
-        id: pw
-        # Inner timeout BELOW the job's timeout-minutes (40) so a hang ends
-        # as a captured failure, NOT a hard job cancel that skips the
-        # diagnostics below. That skip is exactly why CI kept losing the
-        # backend logs on the e2e hang — a cancelled job runs no further
-        # steps. INT lets Playwright write its report before exiting; the
-        # captured exit code is converted back to pass/fail at the end.
-        run: |
-          set +e
-          # --kill-after sends SIGKILL 30s after the SIGINT if Playwright
-          # ignores the interrupt, so the step can't hang past the cap.
-          timeout --signal=INT --kill-after=30s 12m npx playwright test \
-            --shard=${{ matrix.shard }}/${{ strategy.job-total }}
-          echo "exit=$?" >> "$GITHUB_OUTPUT"
-          exit 0
-        env:
-          CI: '1'
-          MOBIUS_URL: http://localhost:8001
-          MOBIUS_TEST_INTERNAL_API: http://localhost:8012
-          MOBIUS_USER: admin
-          MOBIUS_PASS: admin
-
-      - name: Container logs
-        if: failure() || (steps.pw.outcome != 'skipped' && steps.pw.outputs.exit != '0')
-        run: |
-          # Preserve the complete backend history for later clustering. Merely
-          # printing the last 400 lines lost an early traceback after the suite
-          # continued for several minutes; keep stdout bounded but archive the
-          # full disposable-test log below.
-          docker logs --timestamps mobius-test > e2e-container.log 2>&1 || true
-          tail -n 400 e2e-container.log
-
-      - name: Upload compact E2E failure history
-        if: always() && steps.pw.outcome != 'skipped' && steps.pw.outputs.exit != '0'
-        uses: actions/upload-artifact@v7
-        with:
-          name: e2e-failure-history-${{ matrix.shard }}
-          path: |
-            playwright-results.xml
-            e2e-container.log
-          # Rich traces remain short-lived below. These small text artifacts
-          # retain the failing tests and their backend causes across a month.
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload Playwright HTML report
-        if: always() && steps.pw.outcome != 'skipped' && steps.pw.outputs.exit != '0'
-        uses: actions/upload-artifact@v7
-        with:
-          name: playwright-report-${{ matrix.shard }}
-          path: playwright-report/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Report e2e result
-        # If setup or image construction failed, preserve that real failure
-        # instead of adding a misleading "playwright exit" error with an
-        # empty output from a step that never ran.
-        if: always() && steps.pw.outcome != 'skipped'
-        env:
-          PW_EXIT: ${{ steps.pw.outputs.exit }}
-        run: |
-          if [ "$PW_EXIT" = '124' ]; then
-            echo "::error::e2e hit the inner 12m timeout — see the 'Container logs' step above and the playwright-report artifact for where it wedged."
-            exit 1
-          fi
-          if [ "$PW_EXIT" != '0' ]; then
-            echo "::error::e2e tests failed (playwright exit $PW_EXIT)."
-            exit 1
-          fi
-          echo "e2e passed"
-
-      - name: Upload Playwright test-results (on failure or a kept first-attempt trace)
-        # A spec that fails its first attempt and passes its retry leaves the
-        # run green, so also upload whenever a first-failure trace was kept.
-        if: always() && (failure() || hashFiles('test-results/**/trace*.zip') != '')
-        uses: actions/upload-artifact@v7
-        with:
-          name: playwright-test-results-${{ matrix.shard }}
-          path: test-results/
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Stop test container
-        if: always()
-        run: docker compose -p mobius-test -f docker-compose.test.yml down -v

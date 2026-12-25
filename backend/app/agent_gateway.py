@@ -72,6 +72,34 @@ class GatewayError(Exception):
     self.status, self.message = status, message
 
 
+# The providers whose sign-in can end, by the name people know.
+_SIGN_INS = {"claude": "Claude", "codex": "Codex"}
+# For a member whose chat runs on the owner's sign-in: they have no Settings here.
+OWNER_AI_NOT_CONNECTED = (
+  "The project owner's AI is not connected right now, so this chat cannot "
+  "answer. Ask them to reconnect it in their Möbius, then send your message again."
+)
+
+
+def _login_ended(provider: str, *, relayed: bool) -> str:
+  name = _SIGN_INS[provider]
+  whose = f"Your {name} sign-in on your own Möbius" if relayed else f"The {name} sign-in on the Möbius this chat runs on"
+  return f"{whose} has ended. Reconnect it in Settings there, then send your message again."
+
+
+class LoginEnded(GatewayError):
+  """The sign-in a request would use is missing or no longer works.
+
+  A 403, which a provider's CLI reports at once: it retries a 5xx, and Claude
+  Code a 401, for minutes before it says anything. ``relayed`` is what the
+  guest whose Möbius this is reads in their chat on the host; ``told_in_chat``
+  words it for a guest who uses this Möbius's sign-in."""
+
+  def __init__(self, provider: str):
+    super().__init__(403, _login_ended(provider, relayed=False))
+    self.relayed = _login_ended(provider, relayed=True)
+
+
 @dataclass(frozen=True)
 class Upstream:
   url: str
@@ -206,6 +234,12 @@ def _refuse_provider_fetches(body: dict) -> None:
 
 def prepare_body(key: AgentKey, raw: bytes) -> tuple[bytes, list[str]]:
   """The request body with undeclared provider-run tools removed."""
+  return filter_body(raw, web=provider_web(key.tools))
+
+
+def filter_body(raw: bytes, *, web: bool) -> tuple[bytes, list[str]]:
+  """The request body with every provider-run tool removed but web search
+  when ``web``, and refused when it asks the provider to fetch content."""
   try:
     body = json.loads(raw or b"{}")
   except ValueError as exc:
@@ -213,7 +247,6 @@ def prepare_body(key: AgentKey, raw: bytes) -> tuple[bytes, list[str]]:
   if not isinstance(body, dict):
     raise GatewayError(400, "The request body must be a JSON object.")
   _refuse_provider_fetches(body)
-  web = provider_web(key.tools)
   removed = [field for field in _SERVER_FIELDS if body.pop(field, None) is not None]
   if "tools" in body:
     if not isinstance(body["tools"], list):
@@ -251,14 +284,16 @@ async def provider_upstream(
   out = _forwarded(headers)
   suffix = f"?{query}" if query else ""
   if provider == "claude":
-    from app.providers import claude_access_token
+    from app.providers import claude_access_token, get_provider
 
     try:
       token = await claude_access_token(data_dir)
     except Exception as exc:  # noqa: BLE001 - reported to the agent as a clean error
-      raise GatewayError(
-        503, "Claude is not connected or its login has expired."
-      ) from exc
+      refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (400, 401, 403)
+      if refused or get_provider("claude").check_auth(data_dir):
+        raise LoginEnded("claude") from exc
+      # Only the refresh failed: the CLI's own retries may get through.
+      raise GatewayError(503, "Claude's sign-in could not be refreshed just now.") from exc
     out["Authorization"] = f"Bearer {token}"
     beta = out.get("anthropic-beta", "")
     if "oauth-2025-04-20" not in beta:
@@ -275,15 +310,11 @@ async def provider_upstream(
   try:
     auth = json.loads((Path(data_dir) / "cli-auth" / "codex" / "auth.json").read_text())
   except (OSError, ValueError) as exc:
-    raise GatewayError(503, "Codex is not connected.") from exc
+    raise LoginEnded("codex") from exc
   tokens = auth.get("tokens") if isinstance(auth, dict) else None
   if isinstance(tokens, dict) and tokens.get("access_token"):
     if _jwt_expired(tokens["access_token"]):
-      raise GatewayError(
-        401,
-        "The Codex login has expired. Run any Codex chat to refresh it, "
-        "or sign in again.",
-      )
+      raise LoginEnded("codex")
     out["Authorization"] = f"Bearer {tokens['access_token']}"
     if tokens.get("account_id"):
       out["chatgpt-account-id"] = tokens["account_id"]
@@ -291,12 +322,32 @@ async def provider_upstream(
       f"https://chatgpt.com/backend-api/codex/{path.removeprefix('v1/')}{suffix}",
       out,
     )
-  if (
-    isinstance(auth, dict) and auth.get("OPENAI_API_KEY") and path not in WEB_ENDPOINTS
-  ):
+  if isinstance(auth, dict) and auth.get("OPENAI_API_KEY"):
+    if path in WEB_ENDPOINTS:
+      raise GatewayError(403, "Web search is not available while Codex is connected with an API key.")
     out["Authorization"] = f"Bearer {auth['OPENAI_API_KEY']}"
     return Upstream(f"https://api.openai.com/{path}{suffix}", out)
-  raise GatewayError(503, "Codex is not connected.")
+  raise LoginEnded("codex")
+
+
+def login_refused(provider: str, status: int) -> LoginEnded | None:
+  """The provider itself refused the sign-in added to a request."""
+  return LoginEnded(provider) if status == 401 and provider in _SIGN_INS else None
+
+
+async def told_in_chat(key: AgentKey, ended: LoginEnded) -> GatewayError:
+  """``ended`` as this chat's reader can act on it. A guest's chat that uses
+  this Möbius's sign-in belongs to one who joined by link (any other relays)."""
+  def guests_chat() -> bool:
+    from app.database import SessionLocal
+    from app import project_guest_chats
+
+    with SessionLocal() as db:
+      return project_guest_chats.member_of(db, key.chat) is not None
+
+  if key.chat and await asyncio.to_thread(guests_chat):
+    return GatewayError(ended.status, OWNER_AI_NOT_CONNECTED)
+  return ended
 
 
 # One relay ticket per run, asked of the guest's Möbius once and reused for
@@ -330,11 +381,42 @@ RELAY_BUSY = (
   "Too many of your runs started here recently, so your own Möbius is "
   "pausing new ones. Try again shortly."
 )
+RELAY_IDLE = (
+  "Your own Möbius did not let this run use your AI login. It allows that "
+  "only within 12 hours of your last message in this chat: send a message "
+  "here to continue."
+)
+RELAY_REFUSED = (
+  "Your own Möbius did not let this run use your AI login: it no longer "
+  "has current access to this project."
+)
 
 
-async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str | None:
-  """This run's ticket on the guest's Möbius, asked for once per run. Passes
-  the guest's limit on how fast runs start through as a 429 of its own."""
+def plain_refusal(text: str) -> str | None:
+  """The sentence of this module that a provider CLI's error text carries, for
+  the chat to show without the CLI's codes and addresses around it."""
+  sentences = [RELAY_IDLE, RELAY_REFUSED, OWNER_AI_NOT_CONNECTED, *(
+    _login_ended(provider, relayed=relayed) for provider in _SIGN_INS for relayed in (True, False)
+  )]
+  return next((sentence for sentence in sentences if sentence in text), None)
+
+
+def _refused_as_idle(response: httpx.Response) -> bool:
+  from app.agent_relay import OWNER_INACTIVE
+
+  try:
+    detail = response.json().get("detail")
+  except (ValueError, AttributeError):
+    return False
+  return isinstance(detail, dict) and detail.get("code") == OWNER_INACTIVE
+
+
+async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: str) -> str | None:
+  """This run's ticket on the guest's Möbius, asked for once per run of the
+  guest's ``chat``. Passes the guest's limit on how fast runs start through
+  as a 429 of its own, and its refusal as a 403: one the guest lifts by
+  sending in the chat (``RELAY_IDLE``) when the guest's Möbius says so, any
+  other (an unknown or ended grant, or an older guest) as no access."""
   cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
@@ -345,13 +427,15 @@ async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str |
   try:
     response = await federation_request(
       "POST", f"{url}/api/agent-relay/ticket",
-      json={"run": run, "provider": provider},
+      json={"run": run, "provider": provider, "chat": chat},
       headers={"X-Mobius-Relay": secret}, timeout_seconds=15.0,
     )
   except (FederationTransportError, ValueError, httpx.HTTPError, HTTPException):
     return None
   if response.status_code == 429:
     raise GatewayError(429, RELAY_BUSY)
+  if response.status_code == 403:
+    raise GatewayError(403, RELAY_IDLE if _refused_as_idle(response) else RELAY_REFUSED)
   if response.status_code != 200:
     return None
   try:
@@ -376,7 +460,7 @@ async def _guest_relay(
   if member is None:
     return None
   url, secret = member
-  ticket = await _relay_ticket(url, secret, key.run or key.chat, key.provider)
+  ticket = await _relay_ticket(url, secret, key.run or key.chat, key.provider, key.chat)
   if ticket is None:
     raise GatewayError(
       503, "The guest's Möbius could not start this run's relay."
@@ -414,7 +498,7 @@ async def summary_relay(chat_id: str, provider: str) -> str | None:
     await asyncio.to_thread(validate_url_safe, url)
   except HTTPException as exc:
     raise GatewayError(502, RELAY_UNREACHABLE) from exc
-  ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider)
+  ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider, chat_id)
   if ticket is None:
     raise GatewayError(503, "The guest's Möbius could not start this summary's relay.")
   return f"{url}/api/agent-relay/{ticket}"

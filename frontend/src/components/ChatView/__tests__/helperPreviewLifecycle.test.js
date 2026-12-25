@@ -30,11 +30,16 @@ afterEach(() => { unmountAll(); delete globalThis.__previewRead })
 
 const helper = { delegation_id: 'helper', task_key: 'Review', provider: 'codex', status: 'running' }
 const dialog = () => document.body.querySelector('[role="dialog"]')
-const row = container => container.querySelectorAll('button').find(node => node.getAttribute('aria-label')?.startsWith('Review:'))
+function openHelper(container) {
+  const summary = container.querySelector('.chat__handoff-summary').querySelector('button')
+  if (summary.getAttribute('aria-expanded') === 'false') click(summary)
+  click(container.querySelectorAll('button').find(node => node.getAttribute('aria-label')?.startsWith('Review:')))
+}
 const flush = () => act(async () => {})
 const closeButton = () => dialog().querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close conversation preview')
-// The chat view: its preview owner around the foot tray, in a wide chat so
-// the preview docks and Close takes effect at once.
+// The chat view: its preview owner around the foot tray, with reduced motion so
+// closing takes effect at once.
+window.matchMedia = query => ({ matches: query.includes('reduce') })
 const hostRef = { current: null }
 const setHost = node => {
   if (node) node.clientWidth = 1200
@@ -61,7 +66,7 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
       return { ok: true, json: async () => ({ status, provider: 'codex', blocks: [], child_chat_id: 'child' }) }
     }
     const view = mountChatView([{ ...helper, status: initialStatus }])
-    click(row(view.container))
+    openHelper(view.container)
     await flush()
     const opened = dialog()
     assert.match(opened.textContent, initialStatus === 'running' ? /Working/ : initialStatus === 'paused' ? /On hold/ : /Waiting for coordinating agent/)
@@ -85,9 +90,12 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
     assert.equal(dialog(), null, 'returning does not reopen the preview')
     for (const action of ['close', 'switch']) {
       status = initialStatus
-      click(row(view.container))
+      openHelper(view.container)
       await flush()
-      if (action === 'close') click(closeButton())
+      if (action === 'close') {
+        assert.equal(closeButton(), undefined, 'the row itself closes what it raised')
+        openHelper(view.container)
+      }
       else view.rerender(chatView({ chatId: 'another-parent', helpers: [] }))
       assert.equal(dialog(), null)
       const before = reads.length
@@ -117,7 +125,7 @@ for (const [initialStatus, finalStatus] of [['running', 'completed'], ['needs_in
       return { ok: true, status: 200, json: async () => detail }
     }
     const view = mountChatView([{ ...helper, child_chat_id: 'child', status: initialStatus }])
-    click(row(view.container))
+    openHelper(view.container)
     await flush()
     const opened = dialog()
     assert.equal(reads[0].url, '/chats/child?limit=20&compact=1', 'it reads the helper’s own chat')

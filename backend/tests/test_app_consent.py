@@ -225,6 +225,11 @@ def test_helper_activity_read_has_a_non_critical_row():
   assert "helper_activity_read" in app_consent.HANDLED_DATA_KEYS
 
 
+def test_reviewing_for_the_store_is_a_critical_row_of_its_own():
+  rows = app_consent.rows_from_contract(_contract(store_review=True))
+  assert [(r["id"], r["critical"]) for r in rows] == [("store_review", True)]
+
+
 def test_spending_credits_is_a_critical_row_naming_who_it_pays():
   rows = app_consent.rows_from_contract(_contract(spend_credits=["ana/prompts"]))
   assert [(r["id"], r["title"], r["critical"], r["scope"]) for r in rows] == [
@@ -427,6 +432,35 @@ def test_notes_never_name_an_app_that_was_not_accepted(db):
   assert "Silent" not in row["note"] and "No installed app holds this yet" in row["note"]
 
 
+def test_a_local_app_that_runs_setup_scripts_counts_as_holding_them(client, auth, db):
+  from tests.test_app_apply import _apply, _source
+
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest.update(setup={"steps": ["restore.sh"]}, source_files=["restore.sh"])
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  (source / "restore.sh").write_text("#!/bin/sh\nexit 0\n")
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  local = db.query(models.App).filter_by(id=created.json()["app"]["id"]).one()
+  newcomer = _app(db, "asker", contract={**_contract(), "setup": {"steps": ["own.sh"]}})
+
+  def note():
+    db.expire_all()
+    (row,) = app_consent.build_request(db, newcomer)["rows"]
+    return row["note"]
+
+  assert note() == f"Also held by {local.name}."
+  # Another change to the app keeps it, and a manifest without setup drops it.
+  assert client.patch(
+    f"/api/apps/{local.id}", json={"pinned": True}, headers=auth).status_code == 200
+  assert note() == f"Also held by {local.name}."
+  del manifest["setup"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  assert _apply(client, auth, source).status_code == 200
+  assert note() == "No installed app holds this yet."
+
+
 def test_widening_from_app_only_to_public_asks_again(db):
   def contract(**exposure):
     c = _contract()
@@ -462,10 +496,8 @@ def test_revoke_and_reaccept_keep_the_apps_identity(client, owner_token, db):
 
 
 def test_first_acceptance_starts_the_install_time_run(client, owner_token, db, monkeypatch):
-  from app.routes import app_consent as route
-
   launched = []
-  monkeypatch.setattr(route, "launch_app_job", lambda *a, **k: launched.append(a))
+  monkeypatch.setattr(app_jobs, "launch_app_job", lambda *a, **k: launched.append(a))
   headers = _owner_headers(client, owner_token)
   contract = _contract()
   contract["background"] = {"job": "job.sh", "mode": "on_demand", "cron": None,
@@ -479,6 +511,71 @@ def test_first_acceptance_starts_the_install_time_run(client, owner_token, db, m
   digest = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()["digest"]
   client.post(f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=headers)
   assert len(launched) == 2  # revoke returns it to never-accepted, so it is a first acceptance again
+
+
+def test_setup_is_a_critical_row_naming_every_script_and_package(db):
+  def contract(**setup):
+    return {**_contract(), "setup": setup}
+  (row,) = app_consent.rows_from_contract(
+    contract(steps=["restore.sh"], apt=["poppler-utils (>= 25)"]))
+  assert row["critical"] and row["title"] == "Run setup scripts"
+  assert "restore.sh" in row["text"] and "poppler-utils (>= 25)" in row["text"]
+  (row,) = app_consent.rows_from_contract(contract(apt=["ffmpeg"]))
+  assert row["title"] == "Install system packages" and "scripts" not in row["text"]
+  assert app_consent.rows_from_contract(contract()) == []
+
+  app = _app(db, "setupapp", contract=contract(steps=["restore.sh"], apt=["ffmpeg"]))
+  app.accepted_consent = app_consent._record(app_consent.current_rows(app), "owner")
+  for wider in ({"steps": ["restore.sh", "more.sh"], "apt": ["ffmpeg"]},
+                {"steps": ["restore.sh"], "apt": ["ffmpeg", "nmap"]}):
+    app.capability_contract = contract(**wider)
+    assert app_consent.dormant(app)
+  app.capability_contract = contract(steps=["restore.sh"])
+  assert not app_consent.dormant(app)
+
+
+def test_accepting_an_app_starts_its_waiting_setup(client, owner_token, db, monkeypatch):
+  from app.routes import app_consent as route
+
+  passes = []
+  monkeypatch.setattr(route.app_setup, "request_run", lambda: passes.append(True))
+  headers = _owner_headers(client, owner_token)
+  app = _app(db, "setuprun", contract={**_contract(), "setup": {"steps": ["restore.sh"]}})
+  view = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()
+  assert view["status"] == "required" and [r["id"] for r in view["rows"]] == ["setup"]
+  client.post(f"/api/apps/{app.id}/consent", json={"digest": "nope"}, headers=headers)
+  assert passes == []
+  accepted = client.post(
+    f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=headers)
+  assert accepted.status_code == 200 and passes == [True]
+
+
+def test_the_first_run_of_an_app_with_setup_is_left_to_the_setup_pass(
+  client, owner_token, db, monkeypatch,
+):
+  launched = []
+  monkeypatch.setattr(app_jobs, "launch_app_job", lambda *a, **k: launched.append(a))
+  headers = _owner_headers(client, owner_token)
+  contract = {**_contract(), "setup": {"steps": ["restore.sh"]}, "background": {
+    "job": "job.sh", "mode": "on_demand", "cron": None, "initialize_on_install": True}}
+  app = _app(db, "setupfirst", contract=contract)
+
+  def answer():
+    digest = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()["digest"]
+    return client.post(f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=headers)
+
+  assert answer().status_code == 200
+  db.refresh(app)
+  assert launched == [] and app_consent.first_run_due(app)
+  # An update that asks for more before the pass ran keeps it due.
+  app.capability_contract = {**contract, "setup": {"steps": ["restore.sh", "more.sh"]}}
+  db.commit()
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is None
+  assert answer().status_code == 200
+  db.refresh(app)
+  assert launched == [] and app_consent.first_run_due(app)
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is not None
+  assert app_consent.take_first_run(db, app.id, app_consent.session_id(app)) is None
 
 
 def test_an_update_that_widens_exposure_blocks_service_calls_until_accepted(db):
@@ -614,6 +711,28 @@ def test_a_runtime_limit_change_changes_the_row_text():
     "Download verified assets. Limits: up to 256 MiB."
   )
   assert rows(2 * 1024 ** 3)["device.asset-cache"].endswith("up to 2 GiB.")
+
+
+def test_asset_download_sites_are_shown_whether_named_or_read_from_network_sites():
+  from app.app_capabilities import contract_and_digest
+
+  def row(**capabilities):
+    manifest = {"id": "assets", "name": "Assets", "version": "1.0.0", "entry": "index.jsx",
+                "capabilities": capabilities}
+    rows = app_consent.rows_from_contract(contract_and_digest(manifest)[0])
+    return next(r for r in rows if r["id"] == "device.asset-cache")
+
+  cache = {"version": 1}
+  direct = {"version": 1, "origins": ["https://cdn.example.com"]}
+  named = row(**{"device.asset-cache": {**cache, "origins": ["https://models.example.com"]}})
+  inherited = row(**{"device.asset-cache": cache, "network.direct": direct})
+  neither = row(**{"device.asset-cache": cache})
+
+  assert named["scope"] == ["https://models.example.com"]
+  assert " Sites: models.example.com. " in named["text"]
+  assert inherited["scope"] == ["https://cdn.example.com"]
+  assert " Sites: cdn.example.com. " in inherited["text"]
+  assert neither["scope"] is None and "Sites:" not in neither["text"]
 
 
 def _runtime_contract(**limits):

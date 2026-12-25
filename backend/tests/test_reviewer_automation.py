@@ -1,13 +1,20 @@
+import asyncio
 import hashlib
 import json
+import threading
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import event
 
 from app import models, reviewer_automation
 from app.config import get_settings
+from app.database import SessionLocal
+from app.timeutil import now_naive_utc
 
 
 GUIDE = hashlib.sha256(b"guide").hexdigest()
@@ -258,12 +265,15 @@ def test_guarded_comment_route_posts_comment_only_once(
     lambda repo, number, head, base: live_checks.append((repo, number, head, base)) or {},
   )
   calls = []
-  monkeypatch.setattr(
-    "app.routes.reviewer._gh",
-    lambda *args: calls.append(args) or SimpleNamespace(
-      stdout='{"html_url":"https://github.test/review/1"}',
-    ),
-  )
+
+  def gh(*args):
+    # GitHub may take many seconds; the event loop must not wait for it.
+    with pytest.raises(RuntimeError):
+      asyncio.get_running_loop()
+    calls.append(args)
+    return SimpleNamespace(stdout='{"html_url":"https://github.test/review/1"}')
+
+  monkeypatch.setattr("app.routes.reviewer._gh", gh)
   payload = {
     "identity": "9" * 64, "repository": "mobius-os/mobius",
     "pr_number": 77, "head_sha": "a" * 40, "base_sha": "b" * 40,
@@ -330,6 +340,149 @@ def test_second_freshness_failure_closes_identity_without_charging_slot(
   assert claim.status == "superseded"
   assert grant.daily_posts_used == 0
   assert grant.rounds_json == {}
+
+
+def _regrant(session, app_id):
+  row = reviewer_automation.stamp_grant(
+    session, app_id, repositories=["mobius-os/app-memory"], guide_hash=GUIDE,
+    max_rounds_per_pr=2, daily_post_ceiling=4,
+  )
+  row.daily_posts_used = 1  # already used by another comment under the new grant
+  session.commit()
+
+
+def _uninstall(session, app_id):
+  session.get(models.App, app_id).deleted_at = now_naive_utc()
+  session.commit()
+
+
+@pytest.mark.parametrize("withdraw,status,posts_used", [
+  (lambda session, app_id: reviewer_automation.set_enabled(session, app_id, False), 403, 0),
+  (_regrant, 403, 1),
+  (_uninstall, 404, 0),
+])
+def test_a_permission_withdrawn_during_the_last_live_check_stops_the_comment(
+  client, auth, db, monkeypatch, withdraw, status, posts_used,
+):
+  app = _app(db)
+  client.post(
+    f"/api/github/reviewer/{app.id}/grant", headers=auth, json={
+      "repositories": ["mobius-os/mobius"], "guide_hash": GUIDE,
+      "max_rounds_per_pr": 2, "daily_post_ceiling": 4,
+    },
+  )
+  checks, calls = [], []
+
+  def live(*_args):
+    checks.append(True)
+    if len(checks) == 2:  # another request is served while GitHub answers
+      with SessionLocal() as session:
+        withdraw(session, app.id)
+
+  monkeypatch.setattr("app.routes.reviewer._reviewer_assert_live_revision", live)
+  monkeypatch.setattr("app.routes.reviewer._gh", lambda *args: calls.append(args))
+  response = client.post(
+    f"/api/github/reviewer/{app.id}/comment", headers=auth, json={
+      "identity": "8" * 64, "repository": "mobius-os/mobius", "pr_number": 77,
+      "head_sha": "a" * 40, "base_sha": "b" * 40, "guide_hash": GUIDE, "body": "One issue.",
+    },
+  )
+  assert (response.status_code, calls) == (status, [])
+  db.expire_all()
+  claim = db.query(models.ReviewerAutomationPost).filter_by(app_id=app.id).one()
+  grant = db.query(models.ReviewerAutomationGrant).filter_by(app_id=app.id).one()
+  assert claim.status == "superseded"
+  assert grant.daily_posts_used == posts_used
+
+
+def test_a_refund_does_not_overwrite_a_claim_made_while_it_runs(db):
+  """The refund runs in a worker thread, so other claims can commit beside it."""
+  app_id = _app(db).id
+  reviewer_automation.stamp_grant(
+    db, app_id, repositories=["mobius-os/mobius"], guide_hash=GUIDE,
+    max_rounds_per_pr=3, daily_post_ceiling=9,
+  )
+  stopped = _claim(db, app_id)
+
+  def claim_beside():
+    with SessionLocal() as session:
+      _claim(session, app_id, identity="2" * 64)
+
+  other = threading.Thread(target=claim_beside)
+
+  def start_other_claim(_grant, _context):
+    # The refund has just read the counts. Give the other claim time to commit:
+    # it can only do so if the refund holds no write lock.
+    if other.ident is None:
+      other.start()
+      other.join(1)
+
+  event.listen(models.ReviewerAutomationGrant, "load", start_other_claim)
+  event.listen(models.ReviewerAutomationGrant, "refresh", start_other_claim)
+  try:
+    reviewer_automation.supersede_post(db, stopped, error="revision moved")
+  finally:
+    event.remove(models.ReviewerAutomationGrant, "load", start_other_claim)
+    event.remove(models.ReviewerAutomationGrant, "refresh", start_other_claim)
+  other.join(10)
+  db.expire_all()
+  grant = db.query(models.ReviewerAutomationGrant).filter_by(app_id=app_id).one()
+  assert grant.daily_posts_used == 1
+  assert grant.rounds_json == {"mobius-os/mobius#7": 1}
+
+
+def test_a_refund_after_the_day_changed_leaves_the_new_days_count(db):
+  app_id = _app(db).id
+  reviewer_automation.stamp_grant(
+    db, app_id, repositories=["mobius-os/mobius"], guide_hash=GUIDE,
+    max_rounds_per_pr=3, daily_post_ceiling=9,
+  )
+  stopped = _claim(db, app_id)
+  stopped.claimed_at += timedelta(seconds=1)  # still after the grant
+  grant = db.query(models.ReviewerAutomationGrant).filter_by(app_id=app_id).one()
+  # Another comment opened the next day's count while this one was being checked.
+  grant.daily_window = (stopped.claimed_at + timedelta(days=1)).date().isoformat()
+  db.commit()
+  reviewer_automation.supersede_post(db, stopped, error="revision moved")
+  db.refresh(grant)
+  assert grant.daily_posts_used == 1
+  assert grant.rounds_json == {}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_manual_comment_still_answers_its_claim(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  app, payload, _source, _storage, _ledger = _manual_case(db, tmp_path)
+  checks, calls, checking, resume = [], [], asyncio.Event(), threading.Event()
+  loop = asyncio.get_running_loop()
+
+  def live(*_args):
+    checks.append(True)
+    if len(checks) == 2:
+      loop.call_soon_threadsafe(checking.set)
+      assert resume.wait(10)
+
+  monkeypatch.setattr("app.routes.reviewer._reviewer_assert_live_revision", live)
+  monkeypatch.setattr(
+    "app.routes.reviewer._gh",
+    lambda *args: calls.append(args) or SimpleNamespace(
+      stdout='{"html_url":"https://github.test/review/manual"}',
+    ),
+  )
+  transport = httpx.ASGITransport(app=client.app)
+  async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+    url = f"/api/github/reviewer/{app.id}/comment/manual"
+    request = asyncio.create_task(http.post(url, headers=auth, json=payload))
+    await asyncio.wait_for(checking.wait(), 10)
+    request.cancel()
+    await asyncio.sleep(0.05)
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+      await request
+    retry = await http.post(url, headers=auth, json=payload)
+  assert (retry.status_code, retry.json()["url"]) == (200, "https://github.test/review/manual")
+  assert len(calls) == 1
 
 
 def test_manual_comment_posts_once_without_grant_and_exposes_audit(

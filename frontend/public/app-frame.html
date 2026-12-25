@@ -125,7 +125,9 @@
     if (msg.type === 'moebius:storage-change') {
       var callback = subscriptions.get(msg.subscriptionId);
       if (callback) {
-        try { callback(msg.value); } catch (error) {}
+        // Only the two known origins cross into the app; anything else is a change.
+        var info = { origin: msg.origin === 'read' ? 'read' : 'change' };
+        try { callback(msg.value, info); } catch (error) {}
       }
       return;
     }
@@ -228,6 +230,57 @@
     event.stopImmediatePropagation();
     forward(shortcut.actionId);
   }, true);
+})();</script>
+      <!-- Focus rings: the exact source of installFocusRings
+           (src/lib/focusRings.js), which owns the rule. The shell cannot see
+           focus inside this document, so it needs its own copy. The
+           data-quiet-focus styles are in this file's <style>. -->
+      <script data-mobius-focus-rings>(function installFocusRings() {
+  const QUIET = 'data-quiet-focus'
+  // Typing surfaces always show where the text goes.
+  const fields = 'textarea, [role=textbox], input:not([type=checkbox], [type=radio], [type=file], [type=range], [type=button], [type=submit])'
+  // Arrow keys belong to these widgets. On a plain button they only scroll.
+  const widgets = '[role=tablist], [role=menu], [role=menubar], [role=listbox], [role=radiogroup], [role=toolbar], [role=tree], [role=grid], [role=separator], [role=slider]'
+  const steps = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
+  let navigating = false // Tab (or operating a control by key) since the last pointer press
+  let stepping = false // an arrow, Home or End is down: focus it moves is navigation
+  let kept = null // focused when the window was left, and still focused on return
+
+  const reveal = target => {
+    navigating = true
+    target.removeAttribute?.(QUIET)
+  }
+
+  document.addEventListener('focusin', ({ target }) => {
+    if (target === kept) return
+    kept = null
+    if (stepping) navigating = true
+    if (target.isContentEditable || target.matches(fields)) return
+    target.toggleAttribute(QUIET, !navigating)
+  }, true)
+  document.addEventListener('focusout', ({ target }) => {
+    // Leaving the window blurs the control but leaves it the active element.
+    kept = document.activeElement === target ? target : null
+    if (!kept) target.removeAttribute(QUIET)
+  }, true)
+  document.addEventListener('pointerdown', () => { navigating = stepping = false }, true)
+
+  document.addEventListener('keydown', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
+    const { key, target } = event
+    if (steps.includes(key)) {
+      stepping = true
+      if (target.closest?.(widgets)) reveal(target)
+    } else if (key === 'Tab') reveal(target)
+    else if ((key === 'Enter' || key === ' ') && target.hasAttribute?.(QUIET)) reveal(target)
+  }, true)
+  document.addEventListener('keyup', ({ key, target }) => {
+    if (steps.includes(key)) stepping = false
+    // Tab from another document (an app frame, the address bar) is pressed
+    // there and released here. Alt+Tab returns to the kept control instead.
+    if (key === 'Tab' && target !== kept && target.hasAttribute?.(QUIET)) reveal(target)
+  }, true)
+  window.addEventListener('blur', () => { stepping = false })
 })();</script>
       <!-- Background pause. The shell keeps recently used apps loaded but
            hidden so they reopen instantly. Hiding a shell ancestor does not
@@ -744,6 +797,32 @@
       --strong-fill: var(--text); --strong-fg: var(--bg);
       --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
       --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
+      /* Shape, space, size, type, focus, state, motion and layer tokens: a
+         copy of the shell's (src/index.css), so an app can read the same
+         numbers as Möbius. scripts/check-app-frame-tokens.mjs keeps them equal.
+         Sheet/dialog radii are left out there and here on purpose. */
+      --m-radius-control: 8px; --m-radius-row: 8px; --m-radius-card: 12px;
+      --m-radius-chip: 6px; --m-radius-pill: 999px; --m-radius-seg: 8px;
+      --m-radius-seg-thumb: 5px; --m-border-width: 1px; --m-space-1: 4px;
+      --m-space-2: 8px; --m-space-3: 12px; --m-space-4: 16px; --m-space-5: 20px;
+      --m-space-6: 24px; --m-space-8: 32px; --m-pad-page: 16px; --m-gap: 8px;
+      --m-control-h: 44px; --m-control-md: 36px; --m-control-sm: 32px;
+      --m-control-lg: 44px; --m-touch-min: 44px; --m-icon: 20px; --m-icon-sm: 16px;
+      --m-icon-lg: 24px; --m-text-secondary: 12px; --m-leading-secondary: 16px;
+      --m-text-row: 13px; --m-leading-row: 20px; --m-text-body: 14px;
+      --m-leading-body: 20px; --m-text-read: 15px; --m-leading-read: 24px;
+      --m-text-input-touch: 16px; --m-text-sheet-title: 18px;
+      --m-leading-sheet-title: 24px; --m-text-page-title: 20px;
+      --m-text-large-title: 28px; --m-leading-large-title: 34px;
+      --m-leading-page-title: 28px; --m-fs-12: 12px; --m-lh-12: 16px;
+      --m-weight-regular: 400; --m-weight-medium: 500; --m-weight-semibold: 600;
+      --m-focus-ring-width: 2px; --m-focus-gap: 2px; --m-disabled-opacity: 0.6;
+      --m-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+      --m-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --m-dur-micro: 160ms; --m-dur-ui: 320ms; --m-dur-reveal: 700ms;
+      --m-z-raised: 1; --m-z-sticky: 5;
+      --m-z-popover: 100; --m-z-sheet: 1000; --m-z-toast: 1100;
+      --m-backdrop: rgba(0, 0, 0, 0.4);
     }
     /* Mode-aware fallback (defense in depth). Gated on data-theme="light" (zero specificity, inside the same defaults layer, so the served theme still wins),
        set by the pre-paint <head> script (shared IIFE) from the owner's persisted
@@ -777,6 +856,17 @@
     }
     /* No grey/blue tap-flash on any interactive element across mini-apps (mobile). */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    /* Focus that keyboard navigation did not cause draws no ring, whether the
+       app paints it on the control, its label, its glyph or a custom switch.
+       High-contrast mode keeps every ring. */
+    @media (forced-colors: none) {
+      [data-quiet-focus]:focus-visible,
+      [data-quiet-focus]:focus-visible::before,
+      [data-quiet-focus]:focus-visible::after,
+      [data-quiet-focus]:focus-visible > *,
+      input[data-quiet-focus]:focus-visible + *,
+      label:has(> input[data-quiet-focus]:focus) { outline-style: none !important; }
+    }
     /* Content is selectable by default. Limit accidental touch selection to
        controls and drag handles; app styles can still opt specific surfaces out. */
     body { -webkit-user-select: text; user-select: text; }

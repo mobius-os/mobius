@@ -19,7 +19,7 @@ function marker(status) {
   return null
 }
 
-function ArtifactTile({ artifact, active, onOpen, showTip, hideTip }) {
+function ArtifactTile({ artifact, template, active, onOpen, showTip, hideTip }) {
   const status = artifactRowStatus(artifact)
   const name = artifact.name || 'Artifact'
   const mark = marker(status)
@@ -37,14 +37,15 @@ function ArtifactTile({ artifact, active, onOpen, showTip, hideTip }) {
     >
       {artifact.app
         ? <AppIcon item={artifact.app} label={name} className="icon-strip__icon" />
-        : <ArtifactIdentityIcon artifact={artifact} size={36} className="icon-strip__icon" />}
+        : <ArtifactIdentityIcon artifact={artifact} template={template} />}
       {mark && <span className={`drawer__apps-card-dot drawer__apps-card-dot--${mark}`} aria-hidden="true" />}
     </button>
   )
 }
 
-// `activeId` is the artifact whose tab is in front; `pageOpen` the Artifacts page.
-export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, pageOpen, onOpenAll }) {
+// `template` is the project's type; `activeId` the artifact whose tab is in
+// front; `pageOpen` the Artifacts page.
+export default function ProjectArtifactRows({ artifacts, template, activeId = '', onOpen, pageOpen, onOpenAll }) {
   const sectionRef = useRef(null)
   const rowRef = useRef(null)
   const [expanded, setExpanded] = useState(false)
@@ -73,13 +74,13 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
         <h2 id="project-artifacts-label" className="icon-strip__title">
           <button
             type="button"
-            className={`drawer__apps-card-open${pageOpen ? ' drawer__apps-card-open--active' : ''}`}
+            className="drawer__apps-card-open"
             aria-current={pageOpen ? 'page' : undefined}
             aria-label={`Artifacts, ${artifacts.length}. Open all artifacts`}
             onClick={onOpenAll}
           >
-            <Grid className="icon-strip__title-icon" width={16} height={16} aria-hidden="true" />
-            Artifacts <span className="icon-strip__count">{artifacts.length}</span>
+            <Grid className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+            <span className="drawer__apps-card-name">Artifacts<span className="icon-strip__count">{artifacts.length}</span></span>
           </button>
         </h2>
         {artifacts.length > perRow && (
@@ -101,6 +102,7 @@ export default function ProjectArtifactRows({ artifacts, activeId = '', onOpen, 
           <li key={artifact.id}>
             <ArtifactTile
               artifact={artifact}
+              template={template}
               active={String(artifact.id) === activeId}
               onOpen={onOpen}
               showTip={showTip}

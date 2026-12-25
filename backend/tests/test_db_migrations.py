@@ -1,10 +1,11 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2002,6 +2003,15 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_badge_kind",
     "0136_app_runtime_models",
+    "0138_app_source_reviews",
+    "0137_bound_remote_project_access",
+    "0140_bind_agent_relay_grants_to_invites",
+    "0139_retire_saved_copy_sessions",
+    "0141_credits_stable_installations",
+    "0142_retire_standing_pull_grants",
+    "0142_project_invite_kind",
+    "0143_project_change_authors",
+    "0144_chat_room_start",
   ]
   assert second == first
 
@@ -2022,6 +2032,98 @@ def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tm
     for table in ("project_members", "project_invites"):
       roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
       assert roles == ["maintainer"] * 3
+
+
+def test_chats_already_in_a_shared_projects_room_keep_where_their_agent_began(tmp_path, monkeypatch):
+  """Only where that is certain. Counting too few messages as unseen would let
+  a later handover carry them into the room."""
+  from app import project_agent_access
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  hour = timedelta(hours=1)
+  shared = datetime(2026, 12, 1, 9)
+  eng = create_engine(f"sqlite:///{tmp_path / 'rooms.db'}")
+  models.Base.metadata.create_all(eng)
+
+  def talk(db, chat_id, project, runs, *, room=None, copied=0):
+    """``copied`` rows, then a question and a reply at each hour of ``runs``
+    since the share; its room was made in the run at ``room``."""
+    messages = [
+      {"id": f"copy-{n}", "role": role, "content": "x", "ts": n}
+      for n, role in enumerate(["user", "assistant"] * (copied // 2))
+    ]
+    for at in runs:
+      started = shared + at * hour
+      ts = int(started.replace(tzinfo=UTC).timestamp() * 1000)
+      db.add(models.ChatRun(id=f"{chat_id}{at}", chat_id=chat_id, started_at=started))
+      messages += [
+        {"id": f"q{at}", "role": "user", "content": "x", "ts": ts},
+        {"id": f"{chat_id}{at}", "role": "assistant", "content": "x", "ts": ts + 1},
+      ]
+    db.add(create_chat(id=chat_id, title="c", project_id=project, messages=messages))
+    if room is not None:
+      folder = tmp_path / "chats" / chat_id / "agent-rooms"
+      folder.mkdir(parents=True)
+      made = (shared + room * hour).replace(tzinfo=UTC).timestamp() + 5
+      os.utime(folder, (made, made))
+
+  with Session(eng) as db:
+    for project, trusted, left in (("shared", None, None), ("private", 9, 8), ("again", 20, None)):
+      db.add(models.Project(
+        id=project, name=project, project_type="blank", root_path=project,
+        trusted_at=trusted and shared + trusted * hour,
+      ))
+      db.add(models.ProjectMember(
+        id=f"m-{project}", project_id=project, display_name="Sam", role="maintainer",
+        joined_at=shared + (30 if project == "again" else 0) * hour, revoked_at=left and shared + left * hour,
+      ))
+    talk(db, "went-on", "shared", [-2, 21, 22], room=21)
+    talk(db, "begun-there", "shared", [21, 22], room=21)
+    talk(db, "no-turn-since", "shared", [-2])
+    # Written outside the project since it was shared, then added to it.
+    talk(db, "added", "shared", [21, 22])
+    talk(db, "added-and-used", "shared", [21, 22, 23], room=23)
+    talk(db, "branch", "shared", [21, 22], room=21, copied=2)
+    # Its room may be from another project that the owner trusted since.
+    talk(db, "moved", "shared", [3, 21], room=3)
+    # Its room is from before the project was shared again.
+    talk(db, "older-share", "again", [1, 31], room=1)
+    talk(db, "trusted", "private", [1, 10], room=1)
+    db.commit()
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN room_start"))
+  migrations._add_chat_room_start(eng)
+  migrations._add_chat_room_start(eng)
+  with Session(eng) as db:
+    unseen = {
+      chat.id: project_agent_access.unseen_messages(db, chat, 100) for chat in db.query(models.Chat)
+    }
+  everything = 100
+  assert unseen == {
+    "went-on": 2, "begun-there": 0, "no-turn-since": everything, "added": everything, "added-and-used": 4,
+    "branch": 2, "moved": everything, "older-share": everything, "trusted": 0,
+  }
+
+
+def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = create_engine(f"sqlite:///{tmp_path / 'source-reviews.db'}")
+  migrations._add_app_source_reviews(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE projects (id VARCHAR(8) PRIMARY KEY, root_path VARCHAR(512))"))
+    conn.execute(text("CREATE TABLE project_members (id VARCHAR(8) PRIMARY KEY, project_id VARCHAR(8))"))
+    conn.execute(text(
+      "INSERT INTO projects (id, root_path) VALUES ('left', 'apps/clock'), "
+      f"('absolute', '{tmp_path}/apps/notes'), ('private', 'apps/timer'), ('folder', 'projects/plain')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_members (id, project_id) VALUES ('a', 'left'), ('b', 'left'), "
+      "('c', 'absolute'), ('d', 'folder')"
+    ))
+  migrations._add_app_source_reviews(eng)
+  migrations._add_app_source_reviews(eng)
+  with eng.connect() as conn:
+    sources = conn.execute(text("SELECT source_dir FROM app_source_reviews ORDER BY source_dir")).scalars().all()
+  assert sources == [str(tmp_path.resolve() / "apps" / name) for name in ("clock", "notes")]
 
 
 def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
@@ -5416,3 +5518,35 @@ def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
       "ORDER BY ended_at DESC LIMIT 1"
     ), {"end": "2026-12-10"}).one()
   assert "ix_chat_runs_ended_at" in plan[-1]
+
+
+def test_credits_stable_installations_records_only_installations_present_at_upgrade(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'credits-stable.db'}")
+  migrations._record_credits_stable_installations(eng)  # no apps table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY, install_id VARCHAR(32))"))
+    conn.execute(text("INSERT INTO apps (id, install_id) VALUES (1, 'a1'), (2, NULL), (3, 'c3')"))
+  migrations._record_credits_stable_installations(eng)
+  migrations._record_credits_stable_installations(eng)  # idempotent retry
+  with eng.connect() as conn:
+    rows = conn.execute(text(
+      "SELECT install_id, app_id FROM credits_stable_installations ORDER BY app_id")).all()
+  assert [tuple(row) for row in rows] == [("a1", 1), ("c3", 3)]
+
+
+def test_retiring_standing_pull_grants_drops_both_tables_once(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'standing.db'}")
+  migrations._retire_standing_pull_grants(eng)  # fresh database: nothing to drop
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE github_standing_pull_grants (id VARCHAR(36) PRIMARY KEY)"))
+    conn.execute(text(
+      "CREATE TABLE github_standing_pull_grant_uses (id VARCHAR(36) PRIMARY KEY, "
+      "grant_id VARCHAR(36) REFERENCES github_standing_pull_grants(id))"
+    ))
+    conn.execute(text("INSERT INTO github_standing_pull_grants (id) VALUES ('g')"))
+    conn.execute(text("INSERT INTO github_standing_pull_grant_uses (id, grant_id) VALUES ('u', 'g')"))
+  migrations._retire_standing_pull_grants(eng)
+  migrations._retire_standing_pull_grants(eng)
+  from sqlalchemy import inspect as sa_inspect
+  assert not {"github_standing_pull_grants", "github_standing_pull_grant_uses"} & set(
+    sa_inspect(eng).get_table_names())

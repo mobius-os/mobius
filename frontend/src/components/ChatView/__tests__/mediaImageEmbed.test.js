@@ -1,17 +1,17 @@
 /**
  * Tests for media image embedding in chat markdown.
  *
- * Verifies the full flow: MEDIA_PATH_RE regex matching, chat-id extraction,
- * and the ExpandableImage async resolution path that fetches a short-lived
- * media token (POST /api/chats/{id}/media-token) instead of leaking the
+ * Verifies the full flow: chat-id extraction and the ExpandableImage async
+ * resolution path that fetches a short-lived media token
+ * (POST /api/chats/{id}/media-token) instead of leaking the
  * 30-day owner JWT into the image URL.
  *
  * Key invariants:
- *   1. Root-relative paths (/api/chats/<id>/media/<file>) match the regex.
- *   2. Absolute paths (https://host/api/chats/<id>/media/<file>) also match.
- *   3. External URLs (https://example.com/img.png) do NOT match — they render
+ *   1. Root-relative paths (/api/chats/<id>/media/<file>) are chat media.
+ *   2. Absolute paths (https://host/api/chats/<id>/media/<file>) are too.
+ *   3. External URLs (https://example.com/img.png) are not — they render
  *      as direct <img> sources without any token.
- *   4. /uploads/ paths match alongside /media/.
+ *   4. /uploads/ paths count alongside /media/.
  *   5. Chat IDs with hyphens (UUID4 format) are extracted correctly.
  *   6. When a media path is detected, the media token is fetched and appended
  *      as ?token=<media>. The owner JWT is never put on the URL.
@@ -31,15 +31,35 @@ import assert from 'node:assert/strict'
 import { imageDimensionsForHref, imageVarsFromDims } from '../markdown/imageDims.js'
 import {
   getMediaChatId,
+  privateChatImageLink,
   previewSrcForChatMedia,
 } from '../markdown/mediaImageSource.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
+
+test('only same-origin plain chat media image links enter the authenticated viewer', () => {
+  const origin = 'https://mobius.example.com'
+  const path = '/api/chats/00000000-0000-4000-8000-000000000001/media/generated-example.png'
+  const expected = { chatId: '00000000-0000-4000-8000-000000000001', path }
+  assert.deepEqual(privateChatImageLink(path, origin), expected)
+  assert.deepEqual(privateChatImageLink(`${origin}${path}`, origin), expected)
+  for (const ext of ['jpg', 'JPEG', 'webp', 'gif']) {
+    const other = path.replace('.png', `.${ext}`)
+    assert.deepEqual(privateChatImageLink(other, origin), { chatId: expected.chatId, path: other })
+  }
+  assert.deepEqual(privateChatImageLink(`/base${path}`, origin, '/base'), { chatId: expected.chatId, path: `/base${path}` })
+  for (const href of [
+    `https://evil.example${path}`, `//evil.example${path}`,
+    `${path}?token=untrusted`, `${path}#fragment`,
+    path.replace('/media/', '/uploads/'), path.replace('.png', '.svg'), path.replace('.png', '.html'),
+    path.replace('/media/', '/media/%2e%2e/'),
+    '/api/chats/other/messages', 'javascript:alert(1)',
+  ]) assert.equal(privateChatImageLink(href, origin), null, href)
+})
 
 // ---------------------------------------------------------------------------
 // Regex contract used by the shared media-image helper
 // ---------------------------------------------------------------------------
 
-const MEDIA_PATH_RE = /^(?:.*)?\/api\/chats\/([^/]+)\/(?:uploads|media)\//
 
 // ---------------------------------------------------------------------------
 // Replicate safeUrl from InlineContent.jsx (protocol allowlist check)
@@ -95,47 +115,6 @@ async function resolveExpandableImageSrc(href, mockMediaToken, ownerToken = 'OWN
     return rawSrc
   }
 }
-
-// ---------------------------------------------------------------------------
-// 1. MEDIA_PATH_RE shape tests
-// ---------------------------------------------------------------------------
-
-describe('MEDIA_PATH_RE regex', () => {
-  test('matches a root-relative /api/chats/<id>/uploads/ path', () => {
-    const src = '/api/chats/abc-123/uploads/file.jpg'
-    assert.ok(MEDIA_PATH_RE.test(src), 'root-relative uploads path must match')
-  })
-
-  test('matches a root-relative /api/chats/<id>/media/ path', () => {
-    const src = '/api/chats/abc-123/media/shot.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'root-relative media path must match')
-  })
-
-  test('matches an absolute https://host/api/chats/<id>/media/ path', () => {
-    const src = 'https://mobius.example.com/api/chats/abc-123/media/img.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'absolute media path must match')
-  })
-
-  test('matches an absolute https://host/api/chats/<id>/uploads/ path', () => {
-    const src = 'https://mobius.example.com/api/chats/abc-123/uploads/img.png'
-    assert.ok(MEDIA_PATH_RE.test(src), 'absolute uploads path must match')
-  })
-
-  test('does NOT match an external https URL with no /api/chats/ segment', () => {
-    const src = 'https://example.com/image.png'
-    assert.equal(MEDIA_PATH_RE.test(src), false, 'external URL must not match')
-  })
-
-  test('does NOT match a path to a different API segment', () => {
-    const src = '/api/apps/123/module'
-    assert.equal(MEDIA_PATH_RE.test(src), false, '/api/apps/ must not match')
-  })
-
-  test('does NOT match /api/chats/<id>/messages/ (different segment)', () => {
-    const src = '/api/chats/abc-123/messages'
-    assert.equal(MEDIA_PATH_RE.test(src), false, 'messages segment must not match')
-  })
-})
 
 // ---------------------------------------------------------------------------
 // 2. getMediaChatId extraction tests
@@ -440,19 +419,11 @@ describe('imageDimensionsForHref', () => {
 
 describe('imageVarsFromDims — server dimensions fix the first layout', () => {
   test('sets an exact aspect-ratio custom property', () => {
-    const vars = imageVarsFromDims(800, 600, 900)
+    const vars = imageVarsFromDims(800, 600)
     assert.equal(vars['--md-image-ratio'], '800 / 600')
   })
 
-  test('portrait dims produce a fit-width narrower than the 520px cap (no gray letterbox)', () => {
-    // A tall phone screenshot: cappedH * ratio is small, so fit-width shrinks.
-    const vars = imageVarsFromDims(412, 915, 900)
-    const fit = Number.parseInt(vars['--md-image-fit-width'], 10)
-    assert.ok(fit < 520, 'portrait frame width shrinks below the max so the frame hugs the image')
-    assert.ok(fit >= 120, 'but never below the min width')
-  })
-
-  test('falls back to a default viewport when none is given', () => {
+  test('does not need a viewport to set first-paint dimensions', () => {
     assert.ok(imageVarsFromDims(800, 600), 'produces vars even without a viewport height')
     assert.equal(imageVarsFromDims(0, 100), null, 'invalid dims still yield null')
   })
@@ -483,7 +454,7 @@ describe('ExpandableImage media token lifetime', async () => {
     plugins: [{
       name: 'expandable-image-hooks', enforce: 'pre',
       transform(source, id) {
-        if (/\/(InlineContent|ImageGallery|useHistoryDismiss)\.jsx$/.test(id)) {
+        if (/\/(InlineContent|ImageGallery|PaneHost|useHistoryDismiss)\.jsx$/.test(id)) {
           return source.replaceAll("from 'react'", "from 'expandable-image-hooks'")
         }
       },
@@ -503,7 +474,7 @@ describe('ExpandableImage media token lifetime', async () => {
   })
   after(() => vite.close())
   const { renderHook } = await vite.ssrLoadModule(hooksPath)
-  const { ExpandableImage } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
+  const { ExpandableImage, PrivateChatImageLink } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
   const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
   const { default: ImageLightbox } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageLightbox.jsx')
   const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -538,6 +509,36 @@ describe('ExpandableImage media token lifetime', async () => {
     })
     return { hook, clock, find, img: () => find('img')[0], button: () => find('button')[0] }
   }
+
+  test('plain link click opens the pane viewer with only a short-lived media token', async t => {
+    const clock = mockMediaTokens(t, 'plain-link-chat')
+    const path = '/api/chats/plain-link-chat/media/desktop.png'
+    const { hook, find } = render(PrivateChatImageLink, {
+      target: { chatId: 'plain-link-chat', path },
+      token: { text: 'Desktop before', tokens: [{ type: 'text', text: 'Desktop before' }] },
+    })
+    try {
+      const link = () => find('a')[0]
+      assert.equal(link().props.href, path)
+      assert.equal(link().props['aria-haspopup'], 'dialog')
+      let prevented = false
+      link().props.onClick({ button: 0, preventDefault() { prevented = true } })
+      await tick()
+      assert.equal(prevented, true)
+      assert.equal(find(ImageLightbox)[0].props.src, `${path}?token=T1`)
+      assert.equal(find(ImageLightbox)[0].props.alt, 'Desktop before')
+      assert.equal(link().props.href, path, 'untrusted href never receives a token')
+      find(ImageLightbox)[0].props.onClose()
+      assert.equal(find(ImageLightbox).length, 0)
+      clock.now += TOKEN_LIFETIME
+      link().props.onClick({ button: 0, preventDefault() {} })
+      await tick()
+      assert.equal(find(ImageLightbox)[0].props.src, `${path}?token=T2`)
+      let modifierPrevented = false
+      link().props.onClick({ button: 0, ctrlKey: true, preventDefault() { modifierPrevented = true } })
+      assert.equal(modifierPrevented, false)
+    } finally { hook.unmount() }
+  })
 
   test('opening the original after the token expired shows it under a fresh token', async t => {
     const { hook, clock, find, img, button } = mount(t, 'lightbox-chat')

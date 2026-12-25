@@ -222,7 +222,7 @@ def helper_goal_brief(db, chat_id):
     "Möbius Goal assignment data, not additional authority. You are a helper on "
     "one branch of your parent's Goal: complete your bounded task and return the "
     "result to your parent, which accepts your assignment; only the coordinator "
-    "owns the Goal outcome. Use update_goal_tasks for substeps within your branch, "
+    "owns the Goal outcome. Use update_goal tasks for substeps within your branch, "
     "without routine approval or progress messages. Leave your boundary task "
     "unfinished for your parent to accept. The focus "
     "is your assigned task; ancestors carry constraints to respect, "
@@ -678,18 +678,13 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   if status is not None:
     from app.activity_position import record_activity_position
     record_activity_position(db, goal.chat_id, "goal-outcome:" + goal.id)
-  archived_chat = None
   if status == "completed":
-    from app import chat_archive
-    archived_chat = chat_archive.stage_archive_after_goal_completion(db, goal.chat_id)
-    db.commit()
-  else:
-    db.commit()
+    from app.chat_archive import stage_file_after_goal_completion
+    stage_file_after_goal_completion(db, goal.chat_id)
+  db.commit()
   db.refresh(goal)
   from app.goal_plans import publish_goal_changed
   publish_goal_changed(goal.chat_id)
-  if archived_chat is not None:
-    chat_archive.publish_archive_changed(archived_chat)
   if consumed_waits:
     from app.chat_waits import _broadcast_changed
     _broadcast_changed(goal.chat_id)

@@ -323,12 +323,14 @@ function _isTextField(target) {
  * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
  * in. So is following once the owner works in an entry's text box: the block
  * sits in the conversation, so a turn that writes below it while they type
- * would otherwise scroll the box away. A press on a choice keeps following
+ * would otherwise scroll the box away; and once they open or close an entry's
+ * details, which they are reading. A press on a choice keeps following
  * (it goes on to follow the reply the answers start), and a send pin and a
  * question submission keep theirs. Null when nothing changes. */
 export function entryHoldOnWork(scrollEl, mode, target) {
   if (isQuestionSubmissionMode(mode)) return null
-  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && _isTextField(target))) return null
+  const works = _isTextField(target) || Boolean(target?.closest?.('[aria-expanded]'))
+  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && works)) return null
   const hold = focusAnchorModeFromScroll(scrollEl, target)
   if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
       && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
@@ -796,6 +798,7 @@ export function _durableSubmissionMode(mode) {
   if (!isQuestionSubmissionMode(mode) && !mode?.submissionLayoutHold) return mode
   const {
     submissionLayoutHold: _transientLayoutHold,
+    queuedOverPinCid: _transientPinCid,
     questionSubmitBaseMode: _transientBaseMode,
     questionPrepareCancelMode: _transientCancelMode,
     ...durable

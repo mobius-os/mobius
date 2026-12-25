@@ -61,8 +61,9 @@ test('changes and touches after the first answer refresh what they name, and a d
   assert.ok(client.invalidated.includes('projects/artifacts/remote-inv1'))
 
   client.invalidated.length = 0
-  socket.frame({ type: 'touched', topics: ['chats', 'members'] })
+  socket.frame({ type: 'touched', topics: ['chats', 'history', 'members'] })
   await settle()
+  assert.ok(client.invalidated.includes('projects/history/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/guest-chats/remote-inv1'))
   assert.ok(client.invalidated.includes('projects/collaboration/remote-inv1'))
 
@@ -74,6 +75,53 @@ test('changes and touches after the first answer refresh what they name, and a d
 
   sockets[1].onclose({ code: 4403 })
   assert.equal(timers.length, 1, 'access that ended is not retried')
+  feed.stop()
+})
+
+test('when the pass a stream said hello with runs out after the page renewed it, the stream follows on with the current pass from its cursor', async () => {
+  const client = fakeClient()
+  const { sockets, FakeSocket } = fakeSockets()
+  const timers = []
+  let pass = 'pass-1'
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => pass, setTimer: fn => timers.push(fn), clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  await settle()
+
+  // The page renewed its pass; the server ends the stream on the old one.
+  pass = 'pass-2'
+  sockets[0].frame({ type: 'ended' })
+  await sockets[0].onclose({ code: 4403 })
+  assert.equal(timers.length, 0, 'followed on at once, not after a back-off')
+  assert.equal(sockets.length, 2)
+  await sockets[1].onopen()
+  assert.deepEqual(sockets[1].sent, [{ type: 'hello', token: 'pass-2', after: 7 }])
+
+  // The current pass ending too means access ended: nothing follows.
+  sockets[1].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  sockets[1].frame({ type: 'ended' })
+  await sockets[1].onclose({ code: 4403 })
+  assert.equal(sockets.length, 2)
+  assert.equal(timers.length, 0)
+  feed.stop()
+})
+
+test('a member removed while the page held a renewed pass stops following when that pass is refused too', async () => {
+  const { sockets, FakeSocket } = fakeSockets()
+  const timers = []
+  let pass = 'pass-1'
+  const feed = followProject('p1', fakeClient(), {
+    WebSocketImpl: FakeSocket, token: () => pass, setTimer: fn => timers.push(fn), clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  pass = 'pass-2'
+  await sockets[0].onclose({ code: 4403 })
+  await sockets[1].onopen()
+  await sockets[1].onclose({ code: 4401 })
+  assert.equal(sockets.length, 2)
+  assert.equal(timers.length, 0, 'a refused pass is not retried')
   feed.stop()
 })
 
@@ -205,4 +253,39 @@ test('the owner’s change events refresh Knowledge the same way', async () => {
   refreshProjectKnowledge(queryClient, 7)
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.deepEqual(read.sort(), [JSON.stringify(['projects', 'knowledge', '7']), JSON.stringify(['projects', 'knowledge-file', '7'])].sort())
+})
+
+test('hints that keep coming while a read is in flight let it land and share one read after them', async () => {
+  // An agent's tool steps on a project too large to fingerprint each send a
+  // change while the previous read is still on its way.
+  const { QueryClient, QueryObserver } = await import('@tanstack/query-core')
+  const client = new QueryClient()
+  const started = []
+  const observer = new QueryObserver(client, {
+    queryKey: ['projects', 'artifacts', 'p1'],
+    queryFn: () => {
+      started.push(Date.now())
+      const read = started.length
+      return new Promise(resolve => setTimeout(() => resolve(read), 60))
+    },
+  })
+  const unsubscribe = observer.subscribe(() => {})
+  try {
+    const hints = []
+    for (let i = 0; i < 6; i++) {
+      hints.push(Date.now())
+      applyProjectChanges(client, 'p1', [{ kind: 'agent_edited', path: null }])
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(client.getQueryData(['projects', 'artifacts', 'p1']) != null, 'a read landed while the hints kept coming')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const last = started.length
+    // The screen's own first read and one per hint would be 7.
+    assert.ok(last <= 5, `hints in flight share reads (${last} reads for 6 hints)`)
+    assert.ok(started[last - 1] >= hints[hints.length - 1], 'the read that lands last started after the last hint')
+    assert.equal(client.getQueryData(['projects', 'artifacts', 'p1']), last)
+  } finally {
+    unsubscribe()
+    client.clear()
+  }
 })

@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
+  activity, app_activity, app_apply, app_badge, app_source_review, app_capability_acceptance, app_consent,
   app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
@@ -57,7 +57,9 @@ from app.storage_io import (
   delete_content_type_tree,
   make_parent_folders,
   read_capped_body,
+  require_existing_parent_folder,
   require_parent_folders,
+  require_same_source,
   rmtree_strict as _rmtree_strict,
 )
 from app.terminal_output import readable_output
@@ -90,7 +92,8 @@ from app.deps import (
   require_owner_or_full_access_control,
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
-  Principal, revocable_browser_stream,
+  Principal, revocable_browser_stream, acts_for_guest, get_owner_principal,
+  is_owner_input_principal,
   get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
   update_reads_signed_in,
   require_nondelegated_owner_control, require_nondelegated_owner_or_app_control,
@@ -152,6 +155,11 @@ class AppSourcePathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # As for a project move: False refuses a missing destination folder.
+  create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _app_source_root(db: Session, app_id: int) -> tuple[models.App, Path]:
@@ -343,11 +351,15 @@ async def move_app_source_path(
       raise HTTPException(400, "The app source root cannot be moved.")
     if destination == source or destination.is_relative_to(source):
       raise HTTPException(400, "Cannot move a path into itself or a descendant.")
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if destination.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(destination)
+    if body.create_parents:
+      make_parent_folders(destination)
+    else:
+      require_existing_parent_folder(destination, source=source)
     try:
       os.replace(source, destination)
     except OSError as exc:
@@ -791,6 +803,42 @@ def list_uninstalled_apps(
       background_color=row.background_color, theme_color=row.theme_color,
       manifest_url=row.manifest_url, package_id=row.package_id,
     )
+    for row in rows
+  ]
+
+
+@router.get("/tool-surface")
+def app_tool_surface(
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> dict:
+  """The exact app tool set live runs are offered, beside Möbius's own
+  contract revision: what a run or training example names as its tools."""
+  from app.app_tool_revisions import app_tool_set
+  return app_tool_set(db)
+
+
+@router.get("/{app_id}/tool-revisions")
+def app_tool_revisions(
+  app_id: int,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+) -> list[dict]:
+  """Every recorded revision of one app's agent tools, newest first: what
+  changed, from which app version, with the full surface agents saw."""
+  rows = (
+    db.query(models.AppToolRevision)
+    .filter(models.AppToolRevision.app_id == app_id)
+    .order_by(models.AppToolRevision.revision.desc())
+    .all()
+  )
+  return [
+    {
+      "revision": row.revision, "digest": row.digest, "app_slug": row.app_slug,
+      "app_version": row.app_version, "source_commit": row.source_commit,
+      "changes": row.changes, "tools": row.tools,
+      "created_at": row.created_at.replace(tzinfo=UTC).isoformat() if row.created_at else None,
+    }
     for row in rows
   ]
 
@@ -2354,9 +2402,13 @@ async def create_conflict_resolver_chat(
 async def apply_app_source(
   body: schemas.AppApply,
   db: Session = Depends(get_db),
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ):
   """Accept and publish one coherent revision from an app source directory."""
+  if body.reviewed_tree is not None and (
+    acts_for_guest(principal) or not is_owner_input_principal(principal)
+  ):
+    raise HTTPException(403, "Only the owner can confirm reviewed app source.")
   source_dir = _validate_source_dir(body.source_dir, get_settings().data_dir)
   source_path = Path(source_dir)
   if not source_path.is_dir():
@@ -2371,13 +2423,18 @@ async def apply_app_source(
   # Settled under the locks: a cancelled request must not release them while
   # Apply's threads still write, nor cut Apply short before its rollback.
   async def _apply(app: models.App | None):
-    return await _apply_source_or_http(
+    checked_at = now_naive_utc()
+    result = await _apply_source_or_http(
       db,
       source_dir=source_dir,
       app=app,
       chat_id=body.chat_id,
       accept_local_package=body.accept_local_package,
+      expected_tree=await _owner_reviewed_tree(db, source_path, app, body.reviewed_tree),
     )
+    # What it built has been through review, built anew or not.
+    await settled.run_settled(app_source_review.reviewed, db, source_path, checked_at)
+    return result
 
   async with fs_locks.install_uninstall_lock():
     matched = (
@@ -2422,11 +2479,80 @@ async def apply_app_source(
 
   _publish_apply_events(result, body.chat_id)
   warnings = list(result.warnings)
+  # A changed agent tool surface is recorded, never held (app_tool_revisions).
+  from app.app_tool_revisions import describe, recorded_for
+  warnings += [describe(row) for row in recorded_for(db, result.app.id)]
   if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
       "Some of this app's running agents did not stop after its agent access changed."
     )
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
+
+
+# Enough of a diff to read in a confirmation; the changed files are always
+# listed in full.
+_SOURCE_REVIEW_DIFF_LIMIT = 256 * 1024
+
+
+async def _owner_reviewed_tree(
+  db: Session, source: Path, app: models.App | None, reviewed_tree: str | None,
+) -> app_git.WorktreeTree | None:
+  """The candidate Apply may accept, pinned, while this source needs the
+  owner's review (``app_source_review``) or the owner confirmed a tree.
+
+  Apply runs a revision's service, schedule, skills and Python packages as
+  the backend user, and members of a project on this folder can write all
+  of them. So source that differs from the last accepted revision is
+  published only as the exact tree the owner saw and confirmed; any other
+  source is refused with what changed. A confirmed tree is held to even
+  when the source no longer needs review (another build cleared it since).
+  None (no pin) when neither applies. Runs under Apply's locks.
+  """
+  if reviewed_tree is None and not await settled.run_settled(app_source_review.required, db, source):
+    return None
+  accepted = app.source_commit if app is not None else None
+
+  def review():
+    candidate = app_git.snapshot_worktree(source)
+    if candidate.tree_oid == reviewed_tree:
+      return candidate, set(), None
+    base = accepted or app_git.empty_tree(source)
+    files = app_git.endpoint_diff_paths(source, base, candidate.tree_oid, read_only=True)
+    diff = app_git.readable_diff(source, base, candidate.tree_oid, limit=_SOURCE_REVIEW_DIFF_LIMIT) if files else None
+    return candidate, files, diff
+
+  try:
+    candidate, files, diff = await settled.run_settled(review)
+  except app_git.SourceTreeChanged as exc:
+    # Apply's own wording, which says how to fix it (``_apply_source_or_http``).
+    raise HTTPException(409, {"code": "source_changed", "message": str(exc)}) from exc
+  except (OSError, RuntimeError, subprocess.SubprocessError):
+    files = diff = None
+  if files == set():
+    if reviewed_tree not in (None, candidate.tree_oid):
+      # A confirmation of other source, even with nothing new to show.
+      raise HTTPException(409, {
+        "code": "source_changed",
+        "message": "App source changed after it was reviewed. Build it again to see what changed.",
+      })
+    return candidate
+  if diff is None:
+    raise HTTPException(409, {
+      "code": "source_review_unavailable",
+      "message": "Could not read what changed in this app's shared source, so nothing was built.",
+    })
+  raise HTTPException(409, {
+    "code": "source_review_required",
+    "message": (
+      "Someone the owner shared this app's project with may have changed its "
+      "source, so nothing was built. The owner checks what changed since the "
+      "last build and confirms it with Build & update app in that project."
+    ),
+    "tree": candidate.tree_oid,
+    "files": sorted(files),
+    "diff": diff[0],
+    "diff_truncated": diff[1],
+  })
 
 
 @asynccontextmanager
@@ -3873,6 +3999,9 @@ async def delete_app_data(
     app.updated_at = now_naive_utc()
     db.commit()
 
+  # The owner's chosen models were in the erased storage.
+  if providers.chosen_models_file(app.capability_contract):
+    await providers.refresh_app_model_providers(data_dir, force=True)
   # Refetch the drawer and bust any cached iframe so the app reloads against
   # its now-empty storage (Shell's app_updated handler refreshes the list).
   get_system_broadcast().publish(

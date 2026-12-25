@@ -4,6 +4,7 @@ import {
   letSystemStreamOwnListRefresh,
 } from './shellListReconciliation.js'
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
+import { workspaceFileLink, workspaceFileName } from '../../lib/workspaceFile.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
 import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
@@ -20,6 +21,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import Drawer from '../Drawer/Drawer.jsx'
+import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
 import {
   copyChatSettings as copyNewChatSettings,
@@ -28,18 +30,14 @@ import {
 } from './newChatCommand.js'
 import NotificationCenter from '../NotificationBell/NotificationCenter.jsx'
 import {
-  api, apiFetch, jsonOrThrow, probeDeletion, clearAppRuntimeData,
+  api, apiFetch, chatPath, jsonOrThrow, probeDeletion, clearAppRuntimeData,
   invalidateShellListCache, remoteProjectId, remoteProjectInvite,
 } from '../../api/client.js'
 import usePushSubscription from '../../hooks/usePushSubscription.js'
 import useNativePush from '../../hooks/useNativePush.js'
 import useNavigation, { deepLink, recoveringFromCrash } from '../../hooks/useNavigation.js'
 import useLatch from '../../hooks/useLatch.js'
-import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
-import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
-import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
-import { handleAppProjectsRequest } from '../../lib/appProjectControl.js'
 import { subscribeShellLaunchTargets } from '../../lib/shellLaunchTargets.js'
 import { requestChatQuestionReveal } from '../../lib/chatQuestionReveal.js'
 import { requestedSettingsSection, settingsFocusRequest, settingsSectionOrNull } from '../../lib/settingsSections.js'
@@ -49,6 +47,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -68,6 +67,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -75,7 +75,8 @@ import {
 import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/projectCopies.js'
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
-import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -85,7 +86,6 @@ import {
   linkedProjectAppId,
   parseAppSourceProjectId,
 } from '../../lib/appSourceProject.js'
-import { projectSourceAction } from '../../lib/projectSourceAction.js'
 import { immersiveReducer, isImmersiveActive } from '../../lib/immersive.js'
 import { invalidateChatChangesQueries } from '../ChatView/chatChangesQueries.js'
 import {
@@ -127,6 +127,8 @@ import {
 } from './chatFailureAttention.js'
 import {
   addCreatedChatToList,
+  cachedDetailHoldsMessages,
+  cachedDetailShowsBlank,
   clearNewChatIntent,
   createdChatDetailCache,
   currentReusableEmptyChat,
@@ -134,11 +136,13 @@ import {
   mergeChatListWithCreatedGuards,
   newChatIsAllocating,
   newChatPresentationIsCurrent,
+  nextNewChatIntent,
   readNewChatIntent,
   reconcileCreatedChatGuard,
   reconcileNewChatIntentCreate,
   rememberCreatedChat,
   resolveNewChatIntentId,
+  resumableNewChatIntent,
   resumedNewChatPresentation,
   reusableChatDetailVerdict,
   reusableProjectChatDetailVerdict,
@@ -146,6 +150,7 @@ import {
   shouldRetryNewChatAllocation,
   stageVerifiedNewChatHandoff,
   startingChatReusesBlank,
+  withNewChatChoice,
   writeNewChatIntent,
 } from './newChatPolicy.js'
 import { saveDrawerRename } from '../Drawer/drawerRename.js'
@@ -223,7 +228,15 @@ import {
   PaneTab, panePanelDomId, paneTabDomId, scrollStripWheel, stripKeyDown,
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
+import useProjectTarget from './useProjectTarget.js'
+import useRecencyMarks from './useRecencyMarks.js'
+import useTabMenu from './useTabMenu.js'
+import WorkspaceTabMenu from './WorkspaceTabMenu.jsx'
+import { watchSidebarPeek } from './sidebarPeek.js'
+import { useCustomizationPref } from '../../lib/customizationPrefs.js'
+import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
 import useDesktopSidebar, {
+  DESKTOP_RAIL_WIDTH,
   DesktopSidebarContext,
   desktopContentWidthAfterSidebarToggle,
 } from './useDesktopSidebar.js'
@@ -237,10 +250,8 @@ import {
   SHARED_FOLDER_ACTIVITY_EVENT,
   SHARED_FOLDER_COMMAND_EVENT,
   SHARED_FOLDER_PAUSE_EVENT,
-  handleSharedFolderCommand,
-  showSharedFolderActivity,
-} from '../../lib/sharedFolders/folderHost.js'
-import { applyRemotePause } from '../../lib/sharedFolders/folderActions.js'
+  withSharedFolderHost,
+} from '../../lib/sharedFolders/deferredHost.js'
 import useAppFrameCache from './useAppFrameCache.js'
 import useShellVisualViewport from './useShellVisualViewport.js'
 import useShellShortcuts from '../../hooks/useShellShortcuts.js'
@@ -288,8 +299,10 @@ const SettingsView = lazy(() => import('../SettingsView/SettingsView.jsx'))
 // local to that surface and holds the launch cover while a visible one loads.
 const AppCanvas = lazy(() => import('../AppCanvas/AppCanvas.jsx'))
 const ProjectsDirectory = lazy(() => import('../Projects/ProjectsDirectory.jsx'))
-const ProjectWorkspace = lazy(() => import('../Projects/ProjectWorkspace.jsx'))
+const loadProjectWorkspace = () => import('../Projects/ProjectWorkspace.jsx')
+const ProjectWorkspace = lazy(loadProjectWorkspace)
 const AppSourceWorkspace = lazy(() => import('../Projects/AppSourceWorkspace.jsx'))
+const FileWorkspace = lazy(() => import('./FileWorkspace.jsx'))
 const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx'))
 // A project that lives on another Möbius, its results and its chats.
 const RemoteProject = lazy(() => import('../Projects/RemoteProject.jsx'))
@@ -340,6 +353,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     desktop: desktopSidebarMode,
     open: desktopSidebarOpen,
     setOpen: setDesktopSidebarOpen,
+    followPref: followDesktopSidebarPref,
     width: desktopSidebarWidth,
     setWidth: setDesktopSidebarWidth,
   } = useDesktopSidebar(workspaceStorage)
@@ -376,6 +390,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // outgoing surface becomes inert. The callback is filled after the shared
   // composer handoff exists below.
   const beforeRestoreRouteRef = useRef(null)
+  const openEmptyChatHomeRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
   const {
@@ -384,6 +399,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     activeAppId,
     activeChatId,
     activeProjectId,
+    activeFilePath,
     activeArtifactRef,
     activeRemoteChatRef,
     bootRouteApplied,
@@ -391,7 +407,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo, recordChatNavigation, navigateBackward, navigateForward,
     tabRevealRevision, applyModeDestination, dismissSettings,
     backFiredRef, drawerPushedRef, navStackRef, navigationEpochRef,
-    activeViewRef, activeChatIdRef, activeAppIdRef,
+    activeViewRef, activeChatIdRef,
     drawerOpenRef,
     appNavPush, appNavPop, appNavReset, appNavForwardResult,
     retireAppHistory, tombstoneRoute,
@@ -404,6 +420,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     blobValid,
     replaceImplicitBootTab,
     dragActiveRef,
+    openEmptyChatHomeRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
     navigationStorage: workspaceStorage,
@@ -427,7 +444,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // only once it closes does the desktop layout become interactive.
   const persistentDrawer = desktopSidebarMode && !drawerOpen
   const drawerModeTransitioning = desktopSidebarMode && drawerOpen
-  const navigationOpen = persistentDrawer ? desktopSidebarOpen : drawerOpen
+  // Settings → Customization sidebar choice (customizationPrefs.js). "hidden"
+  // drops the closed rail for a slim edge handle; "auto" also slides the
+  // sidebar over the content while the pointer is at the left edge (a peek:
+  // nothing is reserved, so panes never reflow).
+  const sidebarPref = useCustomizationPref('sidebar')
+  const railless = sidebarPref === 'hidden' || sidebarPref === 'auto'
+  const [sidebarPeek, setSidebarPeek] = useState(false)
+  const railHidden = persistentDrawer && !desktopSidebarOpen && railless
+  const peekActive = railHidden && sidebarPref === 'auto' && sidebarPeek
+  const navigationOpen = persistentDrawer ? (desktopSidebarOpen || peekActive) : drawerOpen
   const modalDrawerOpen = !persistentDrawer && drawerOpen
   const [appsDirectoryHost, setAppsDirectoryHost] = useState(null)
   // A project in front is its own workspace: it covers the content area and
@@ -456,10 +482,26 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       currentReserved: desktopSidebarReserved,
       nextReserved,
       sidebarWidth: desktopSidebarWidth,
+      railWidth: railless ? 0 : DESKTOP_RAIL_WIDTH,
     })
     const h = Math.round(el.clientHeight)
     primeContentRect({ w, h })
-  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect])
+  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect, railless])
+  // A new sidebar choice (saved or previewed) folds the sidebar away, or for
+  // "shown" brings back the remembered open/closed state; it never writes it.
+  // A preview is told apart from a saved choice, so Cancel can restore the
+  // open/closed state from before the preview (useDesktopSidebar).
+  const savedSidebarPref = useCustomizationPref('sidebar', { committed: true })
+  const sidebarPrefRef = useRef(sidebarPref)
+  useEffect(() => {
+    if (sidebarPrefRef.current !== sidebarPref) setSidebarPeek(false)
+    sidebarPrefRef.current = sidebarPref
+    followDesktopSidebarPref(sidebarPref, savedSidebarPref)
+  }, [sidebarPref, savedSidebarPref, followDesktopSidebarPref])
+  // The peek closes when the pointer leaves it (at its own boundary, so an app
+  // frame cannot keep it open), on a press outside it, Escape, or focus moving
+  // into a frame (sidebarPeek.js).
+  useEffect(() => (peekActive ? watchSidebarPeek(() => setSidebarPeek(false)) : undefined), [peekActive])
   const closeDrawerRef = useRef(closeDrawer)
   closeDrawerRef.current = closeDrawer
   useEffect(() => {
@@ -722,115 +764,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Before the list queries below mount: the system stream's open barrier is
   // their live read (see reconcileSystemStateOnOpen).
   useState(() => letSystemStreamOwnListRefresh(queryClient, [appQueries, chatQueries]))
-  const recencyMarkedAppRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'canvas' || activeAppId == null) {
-      recencyMarkedAppRef.current = null
-      return
-    }
-    const appId = Number(activeAppId)
-    if (!Number.isSafeInteger(appId) || appId <= 0) return
-    const key = String(appId)
-    if (recencyMarkedAppRef.current === key) return
-    recencyMarkedAppRef.current = key
-
-    // The navigation is already authoritative locally, so move the app in
-    // Recents immediately while the durable cross-session marker catches up.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedApp = () => {
-      queryClient.setQueryData(appQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(app => (
-            Number(app.id) === appId
-              ? { ...app, last_opened_at: lastOpenedAt }
-              : app
-          ))
-          : rows
-      ))
-    }
-    promoteCachedApp()
-    void api.apps.markOpened(appId)
-      .then(response => {
-        if (response.ok) {
-          promoteCachedApp()
-          void chatAppArtifactQueries.invalidateAll(queryClient)
-        } else {
-          appQueries.list.invalidate(queryClient)
-        }
-      })
-      // Offline navigation remains useful and keeps the optimistic order for
-      // this session; the next live list fetch restores server truth.
-      .catch(() => {})
-  }, [activeAppId, activeView, queryClient])
-  const recencyMarkedProjectRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'project' || activeProjectId == null) {
-      recencyMarkedProjectRef.current = null
-      return
-    }
-    const projectId = String(activeProjectId)
-    if (!projectId || recencyMarkedProjectRef.current === projectId) return
-    recencyMarkedProjectRef.current = projectId
-    // Recents are this Möbius's own projects: a remote project's opening is
-    // not recorded on its owner's Möbius.
-    if (parseAppSourceProjectId(projectId) || remoteProjectInvite(projectId)) return
-
-    // Projects join the exact same Recents contract as apps: focused opening
-    // promotes locally first, then a tiny navigation-state write makes it
-    // durable without changing the project's content updated_at timestamp.
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedProject = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows)
-          ? rows.map(project => (
-            String(project.id) === projectId
-              ? { ...project, last_opened_at: lastOpenedAt }
-              : project
-          ))
-          : rows
-      ))
-    }
-    promoteCachedProject()
-    void api.projects.markOpened(projectId)
-      .then(response => {
-        if (response.ok) promoteCachedProject()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeProjectId, activeView, queryClient])
-  const recencyMarkedArtifactRef = useRef(null)
-  useEffect(() => {
-    if (activeView !== 'artifact' || !activeArtifactRef) {
-      recencyMarkedArtifactRef.current = null
-      return
-    }
-    const parsed = tabModel.parseArtifactTabId(activeArtifactRef)
-    if (!parsed || recencyMarkedArtifactRef.current === activeArtifactRef) return
-    recencyMarkedArtifactRef.current = activeArtifactRef
-    if (remoteProjectInvite(parsed.projectId)) return
-    const lastOpenedAt = new Date().toISOString()
-    const promoteCachedArtifact = () => {
-      queryClient.setQueryData(projectQueries.keys.all, rows => (
-        Array.isArray(rows) ? rows.map(project => (
-          String(project.id) !== parsed.projectId ? project : {
-            ...project,
-            artifacts: (project.artifacts || []).map(artifact => (
-              String(artifact.id) === parsed.artifactId
-                ? { ...artifact, last_opened_at: lastOpenedAt }
-                : artifact
-            )),
-          }
-        )) : rows
-      ))
-    }
-    promoteCachedArtifact()
-    void api.projects.markArtifactOpened(parsed.projectId, parsed.artifactId)
-      .then(response => {
-        if (response.ok) promoteCachedArtifact()
-        else projectQueries.list.invalidate(queryClient)
-      })
-      .catch(() => {})
-  }, [activeArtifactRef, activeView, queryClient])
+  useRecencyMarks({ activeView, activeAppId, activeProjectId, activeArtifactRef, queryClient })
   const notificationCenterActionsRef = useRef(null)
   const reconcileNotifications = useCallback(() => {
     notificationCenterActionsRef.current?.reconcile()
@@ -942,28 +876,51 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const composerFocusLeaseRef = useRef(null)
   const composerFocusLeaseDraftIdRef = useRef(null)
   const composerFocusLeaseDirtyRef = useRef(false)
-  // One creation session owns the client id until allocation finishes, even
-  // while another route is visible. Its presentation hints only authorize
-  // focus/navigation; leaving that presentation must not erase row ownership.
-  // The tiny focus lease carries mobile activation, never user text.
-  const [newChatPresentation, setNewChatPresentation] = useState(null)
-  const newChatPresentationRef = useRef(null)
-  const newChatPresentationSeqRef = useRef(0)
-  const newChatAllocationPromisesRef = useRef(new Map())
-  const settleDraftFirstNewChatRef = useRef(null)
-  const rotateDraftFirstNewChatRef = useRef(null)
-  const builderNewChatRequestRef = useRef(null)
   const newChatIntentLoadedRef = useRef(false)
   const newChatIntentRef = useRef(null)
   if (!newChatIntentLoadedRef.current) {
     newChatIntentLoadedRef.current = true
     newChatIntentRef.current = readNewChatIntent()
   }
-  const rememberOpenNewChatIntent = useCallback((intent) => {
-    const next = {
-      chatId: String(intent.chatId),
-      status: intent.status,
+  // One creation session owns the client id until allocation finishes, even
+  // while another route is visible. Its presentation hints only authorize
+  // focus/navigation; leaving that presentation must not erase row ownership.
+  // The tiny focus lease carries mobile activation, never user text.
+  //
+  // A reload forgets the session but not the intent. An id still allocating or
+  // failed was never created, so its session comes back: a 404 for it stays
+  // "not created yet", and its creation is retried once below, with the same
+  // id, when its chat is open. A materialized intent was created; a 404 for it
+  // really is deletion.
+  const [newChatPresentation, setNewChatPresentation] = useState(() => {
+    const intent = newChatIntentRef.current
+    if (!intent || intent.status === 'materialized') return null
+    const ws = workspaceStateRef.current.ws
+    const paneKey = `chat:${intent.chatId}`
+    const panes = ws.viewMode === 'panes'
+    return {
+      token: 1,
+      chatId: intent.chatId,
+      materialized: false,
+      chatInfo: null,
+      choice: intent.choice ?? null,
+      failure: null,
+      failedAtRecoveryGeneration: null,
+      submitted: readComposerHandoff(intent.chatId).autoSendDraft != null,
+      leaseOwner: {},
+      viewMode: ws.viewMode,
+      paneId: panes ? (paneModel.paneOf(ws, paneKey)?.id ?? null) : null,
+      paneActiveKey: panes ? paneKey : null,
     }
+  })
+  const newChatPresentationRef = useRef(newChatPresentation)
+  const newChatPresentationSeqRef = useRef(newChatPresentation ? 1 : 0)
+  const restoredNewChatRetryRef = useRef(newChatPresentation)
+  const newChatAllocationPromisesRef = useRef(new Map())
+  const settleDraftFirstNewChatRef = useRef(null)
+  const rotateDraftFirstNewChatRef = useRef(null)
+  const rememberOpenNewChatIntent = useCallback((intent) => {
+    const next = nextNewChatIntent(newChatIntentRef.current, intent)
     newChatIntentRef.current = next
     writeNewChatIntent(next)
     return next
@@ -1169,6 +1126,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // instead so we always demote to the current most-recent chat.
   const chatsRef = useRef(chats)
   useEffect(() => { chatsRef.current = chats }, [chats])
+  // Whether a live list read has landed since mount. Until then a chat the
+  // list lacks may only be unlisted yet, not gone (see the demotion below).
+  // A later failed read does not undo it.
+  const chatListLiveRef = useRef(false)
+  if (chatsQuery.isSuccess && chatsQuery.isFetchedAfterMount) chatListLiveRef.current = true
   // Always-current apps, read by the STABLE handleAppError callback (below) so
   // it can stay `useCallback([])` — required to keep AppCanvas's message
   // listener registered once per appId mount (it lists onAppError in its deps).
@@ -1734,11 +1696,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     combine: combineRemoteChatTitles,
   })
   const [projectRenameId, setProjectRenameId] = useState(null)
-  const [projectEntryFile, setProjectEntryFile] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
   // { projectId, tab, key }: the shell asking a project to show one of its
   // own tabs ('chat:<id>' or 'artifact:<id>').
   const [projectTabRequest, setProjectTabRequest] = useState(null)
+  // A request is met once: its project shows it and lets it go, so closing
+  // what it opened and reopening the project returns to the saved place.
+  const handledProjectTabRequest = useCallback(request => {
+    setProjectTabRequest(current => settleTabRequest(current, request))
+  }, [])
   const projectChatLookup = useMemo(() => {
     const next = { ...projectChatMeta }
     for (const project of projects) {
@@ -1766,6 +1732,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         ? projectChatTabLabel({ title: liveTitle || projectChat.title, projectName: projectChat.projectName })
         : liveTitle || 'Chat'
     }
+    if (tab.kind === 'file') return workspaceFileName(tab.id)
     if (tab.kind === 'project') {
       const project = projectById.get(tab.id)
       const sourceApp = sourceAppByWorkspaceId.get(tab.id)
@@ -1789,6 +1756,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     return appById.get(tab.id)?.name || 'App'
   }, [chatById, appById, projectById, projectArtifactByRef, projectChatLookup, sourceAppByWorkspaceId, remoteProjectById, remoteChatTitles])
+
+  // What an artifact tab's icon is drawn from: its result and its project's type.
+  const resultForTab = useCallback(tab => (tab.kind === 'artifact' ? {
+    artifact: projectArtifactByRef.get(tab.id),
+    template: projectById.get(tabModel.parseArtifactTabId(tab.id)?.projectId)?.template,
+  } : null), [projectArtifactByRef, projectById])
 
   const renderedProjectIds = useMemo(() => {
     const ids = new Set(
@@ -1821,71 +1794,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return [...ids].sort()
   }, [openTabs, workspace.singleScreen, activeRemoteChatRef])
 
+  // A project opens in the world the owner is in: Standard shows it as its one
+  // screen, Builder as a tab. Fresh, it opens on a chat (ProjectWorkspace),
+  // whose landing names the project and offers its main result.
   function openProject(project) {
     if (!project?.id) return
     navTo('project', { projectId: project.id })
     dispatchWorkspace({
       type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const projectKey = tabModel.tabKey(tabModel.projectTab(project.id))
-        if (!paneModel.paneOf(next, projectKey)) {
-          next = paneModel.openTab(next, tabModel.projectTab(project.id))
-        }
-        const projectPane = paneModel.paneOf(next, projectKey)
-        if (!projectPane) return next
-        next = paneModel.setActiveTab(next, projectPane.id, projectKey)
-        return paneModel.focusPane(next, projectPane.id)
-      },
-    })
-  }
-
-  // An ordinary entry (the list, Recents, a launcher, a new project) that opens
-  // a project's tab fresh shows its main result, or else its main file, rather
-  // than an empty pane. Re-entering an open tab, Back to project, chips, and
-  // restored tabs keep whatever the project already shows.
-  function enterProject(project) {
-    if (!project?.id) return
-    const projectId = String(project.id)
-    const alreadyOpen = openTabs.some(tab => tab.kind === 'project' && String(tab.id) === projectId)
-    openProject(project)
-    const row = projectById.get(projectId) || project
-    if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
-    const target = projectEntryTarget(row)
-    if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
-    else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
-  }
-
-  function openAppSource(app) {
-    if (app?.id != null) openProject({ id: appSourceProjectId(app.id) })
-  }
-
-  // Open a project artifact in its OWN workspace tab (website iframe / latex
-  // pdf preview). Mirrors openProject: reveal builder, open/activate the
-  // artifact tab, focus its pane.
-  function openArtifact(project, artifactId) {
-    const projectId = typeof project === 'object' ? project?.id : project
-    if (projectId == null || artifactId == null) return
-    const sourceApp = sourceAppByWorkspaceId.get(String(projectId))
-    if (sourceApp) {
-      openAppSource(sourceApp)
-      return
-    }
-    navTo('artifact', { projectId, artifactId })
-    const artifactRef = tabModel.artifactTabId(projectId, artifactId)
-    dispatchWorkspace({
-      type: 'APPLY_PLACEMENT',
-      resolve: (current) => {
-        let next = paneModel.setViewMode(current, 'panes')
-        const artifactKey = tabModel.tabKey(tabModel.makeTab('artifact', artifactRef))
-        if (!paneModel.paneOf(next, artifactKey)) {
-          next = paneModel.openTab(next, tabModel.makeTab('artifact', artifactRef))
-        }
-        const pane = paneModel.paneOf(next, artifactKey)
-        if (!pane) return next
-        next = paneModel.setActiveTab(next, pane.id, artifactKey)
-        return paneModel.focusPane(next, pane.id)
-      },
+      resolve: current => paneModel.revealInBuilder(current, tabModel.projectTab(project.id)),
     })
   }
 
@@ -1934,10 +1851,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo('projects')
   }
 
-  // One created project chat joins the project's caches before it opens.
-  function publishProjectChat(project, chat) {
+  // One created project chat joins the project's caches before it opens. The
+  // project closes the tab of a chat its list no longer has, so a list read
+  // that began before this chat existed must not land after it.
+  async function publishProjectChat(project, chat) {
     knownExistingOffListChatIdsRef.current.add(String(chat.id))
-    queryClient.setQueryData(projectQueries.keys.chats(project.id), current => [
+    const chatsKey = projectQueries.keys.chats(project.id)
+    await queryClient.cancelQueries({ queryKey: chatsKey, exact: true })
+    queryClient.setQueryData(chatsKey, current => [
       chat,
       ...(Array.isArray(current)
         ? current.filter(row => String(row.id) !== String(chat.id))
@@ -1956,6 +1877,30 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : row)
         : current
     ))
+    void queryClient.invalidateQueries({ queryKey: chatsKey, exact: true })
+  }
+
+  // Create New chat's chat under the id its project tab already opened with
+  // (useProjectNewChats), or find it there: a repeated request is the same chat.
+  async function createNamedProjectChat(project, id, { title = 'New chat' } = {}) {
+    const response = await api.projects.createChat(project.id, { id, title })
+    const chat = await jsonOrThrow(response, 'Project chat creation failed:')
+    await publishProjectChat(project, chat)
+    adoptProjectChat(project, chat)
+    return chat
+  }
+
+  // As New chat does everywhere: the cursor is in the composer at once, and on
+  // a touch screen the keyboard comes up with the tap.
+  function focusNewProjectChat(chatId, { draft } = {}) {
+    if (draft == null && reserveTouchComposer(chatId)) return
+    requestComposer(chatId, { draft, focus: true, restoreExistingDraft: draft == null })
+  }
+
+  function moveComposerDraft(from, to) {
+    const saved = readComposerDraft(from)
+    persistComposerDraft(to, saved.input, saved.attachments)
+    focusNewProjectChat(to)
   }
 
   async function createProjectChat(project, {
@@ -1986,7 +1931,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const created = await jsonOrThrow(response, 'Project chat creation failed:')
     const copy = await copyChatSettings(created.id, settings)
     const chat = withCopiedSettings(created, copy.saved)
-    publishProjectChat(project, chat)
+    await publishProjectChat(project, chat)
     return { chat, settingsCopied: copy.ok }
   }
 
@@ -2020,18 +1965,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       })
     } catch {}
     return { chat: candidate, verdict }
-  }
-
-  // A project page's New chat reopens that project's untouched chat rather
-  // than piling up another blank, unless the owner kept that blank by pinning
-  // or renaming it. Only a verdict proving it is still empty reuses it.
-  async function newProjectChat(project) {
-    const blank = await projectBlankChatCandidate(project)
-    if (blank?.verdict === 'empty') {
-      openProjectChat(project, blank.chat)
-      return blank.chat
-    }
-    return createProjectChat(project)
   }
 
   // The chat a project opens on when it comes to the front with no tabs (after
@@ -2124,7 +2057,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     queryClient.setQueryData(projectQueries.keys.all, projectsRef.current)
     // A project named in the New project dialog opens ready; otherwise invite a rename.
     if (!name) setProjectRenameId(String(project.id))
-    enterProject(project)
+    openProject(project)
     return project
   }
 
@@ -2246,8 +2179,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }
   const openProjectRef = useRef(openProject)
   openProjectRef.current = openProject
-  const enterProjectRef = useRef(enterProject)
-  enterProjectRef.current = enterProject
 
   // Per-chat repair callback for a mounted chat pane (design §2 M13). A pane
   // whose chat reports a real 404 drops its tab; the derived triple follows the
@@ -2285,91 +2216,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retireOpenNewChatIntent(chatId)
   }, [retireOpenNewChatIntent])
 
-  // Tabs expose one compact browser-style close menu without adding permanent
-  // chrome: right-click or the keyboard menu key on desktop, and a stationary
-  // hold on touch. Movement after the touch hold still enters tab dragging. The
-  // same state drives both the single strip and tiled pane strips.
-  const [tabMenu, setTabMenu] = useState(null)
-  const tabMenuRef = useRef(null)
-  const tabMenuReturnFocusRef = useRef(null)
-  const openTabMenu = useCallback((event, tab, paneId) => {
-    event.preventDefault()
-    const owner = paneId || paneModel.paneOf(workspace, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    const triggerRect = event.currentTarget.getBoundingClientRect()
-    const keyboardPlacement = event.clientX === 0 && event.clientY === 0
-    tabMenuReturnFocusRef.current = event.currentTarget
-    setTabMenu({
-      x: keyboardPlacement
-        ? triggerRect.left + Math.min(triggerRect.width / 2, 28)
-        : event.clientX,
-      y: keyboardPlacement ? triggerRect.bottom : event.clientY,
-      tab,
-      tabKey: tabModel.tabKey(tab),
-      paneId: owner,
-    })
-  }, [workspace])
-  const openTabMenuAt = useCallback((x, y, tab, paneId) => {
-    if (!tab) return
-    const owner = paneId
-      || paneModel.paneOf(workspaceStateRef.current.ws, tabModel.tabKey(tab))?.id
-    if (!owner) return
-    tabMenuReturnFocusRef.current = null
-    setTabMenu({ x, y, tab, tabKey: tabModel.tabKey(tab), paneId: owner })
-  }, [])
-  const closeTabMenu = useCallback((restoreFocus = true) => {
-    setTabMenu(null)
-    if (!restoreFocus) return
-    const returnTarget = tabMenuReturnFocusRef.current
-    queueMicrotask(() => returnTarget?.focus?.({ preventScroll: true }))
-  }, [])
-  const closeTabMenuFromOutside = useCallback(() => {
-    closeTabMenu(false)
-  }, [closeTabMenu])
-  const tabImportSources = projectQueries.importSources.useQuery(Boolean(tabMenu && ['app', 'artifact'].includes(tabMenu.tab.kind)))
-  const tabProjectAction = projectSourceAction(projects, tabImportSources.data, tabMenu?.tab?.kind, tabMenu?.tab?.id)
-
-  useContextMenuOutsideDismiss({
-    open: Boolean(tabMenu),
-    menuRef: tabMenuRef,
-    onDismiss: closeTabMenuFromOutside,
-  })
-  useLayoutEffect(() => {
-    if (!tabMenu || !tabMenuRef.current) return
-    const menu = tabMenuRef.current
-    const root = document.documentElement
-    const rootSpace = captureLayoutSpace(root)
-    const position = placeContextMenu({
-      point: clientPointToLayout({ x: tabMenu.x, y: tabMenu.y }, rootSpace),
-      viewport: { width: rootSpace.width, height: rootSpace.height },
-      menuSize: { width: menu.offsetWidth, height: menu.offsetHeight },
-    })
-    menu.style.setProperty('--workspace-menu-x', `${position.x}px`)
-    menu.style.setProperty('--workspace-menu-y', `${position.y}px`)
-    menu.dataset.positioned = 'true'
-    if (!menu.contains(document.activeElement)) menu.querySelector('[role="menuitem"]')?.focus()
-  }, [tabMenu, tabProjectAction?.label])
-  const handleTabMenuKeyDown = useCallback((event) => {
-    const items = [...(tabMenuRef.current?.querySelectorAll('[role="menuitem"]') || [])]
-    if (items.length === 0) return
-    const current = Math.max(0, items.indexOf(document.activeElement))
-    let next = null
-    if (event.key === 'ArrowDown') next = (current + 1) % items.length
-    else if (event.key === 'ArrowUp') next = (current - 1 + items.length) % items.length
-    else if (event.key === 'Home') next = 0
-    else if (event.key === 'End') next = items.length - 1
-    if (next == null) return
-    event.preventDefault()
-    items[next].focus()
-  }, [])
-  useEffect(() => {
-    if (!tabMenu) return undefined
-    const onKey = (event) => {
-      if (event.key === 'Escape') closeTabMenu()
-    }
-    document.addEventListener('keydown', onKey, true)
-    return () => document.removeEventListener('keydown', onKey, true)
-  }, [closeTabMenu, tabMenu])
+  const {
+    tabMenu, tabMenuRef, tabProjectAction, openTabMenu, openTabMenuAt, closeTabMenu, handleTabMenuKeyDown,
+  } = useTabMenu({ workspace, workspaceStateRef, projects })
 
   // ── Workspace drag controller wiring (design §3, PR3) ─────────────────────
   // One shared controller owns the shipped workspace's document-level gesture.
@@ -2471,6 +2320,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const nextOpen = !desktopSidebarOpen
       // A project in front keeps the sidebar's space either way.
       primeDesktopSidebarContentRect(nextOpen && !projectFocus)
+      // The logo on a peeking sidebar pins it open.
+      setSidebarPeek(false)
       setDesktopSidebarOpen(nextOpen)
       return
     }
@@ -2868,6 +2719,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3179,12 +3032,40 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setSettingsFocusTarget(settingsFocusRequest(section, { page }))
     if (activeViewRef.current !== 'settings') navToRef.current('settings')
   }, [activeViewRef])
+  // What's new after an update (lib/whatsNew.js): one bell notice per entry,
+  // until the owner has seen it there or used its action.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      for (const entry of unseenWhatsNew()) {
+        const seen = () => markWhatsNewSeen(entry.id)
+        notifyShell(entry.title, {
+          noticeKey: `whats-new:${entry.id}`,
+          body: entry.body,
+          onSeen: seen,
+          action: entry.settingsPage ? {
+            label: entry.actionLabel,
+            doneStatus: 'Opened',
+            onAction: () => {
+              seen()
+              notificationCenterActionsRef.current?.close?.()
+              openSettingsSection(null, { page: entry.settingsPage })
+              return true
+            },
+          } : undefined,
+        })
+      }
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [notifyShell, openSettingsSection])
+  const openCreditsSettings = useCallback(() => {
+    openSettingsSection(null, { page: 'credits' })
+  }, [openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
   }, [openSettingsSection])
 
-  const { openAppWithIntent, handleChatInternalNav } = useAppIntentNavigation({
+  const { openAppWithIntent, handleChatInternalNav: handleAppOrChatLink } = useAppIntentNavigation({
     appsRef,
     refreshApps,
     notifyShell,
@@ -3194,7 +3075,28 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection,
   })
 
+  const handleChatInternalNav = useCallback((url, composer) => {
+    const filePath = workspaceFileLink(url)
+    if (!filePath) return handleAppOrChatLink(url, composer)
+    if (sharedBrowserAccess) return
+    const contentRect = contentRectRef.current
+    navToRef.current('file', { filePath, contentRect })
+  }, [contentRectRef, handleAppOrChatLink, sharedBrowserAccess])
+
+  const openProjectTarget = useProjectTarget({
+    initialId: deepLink?.view === 'project' ? deepLink.projectId : null,
+    findProject: id => projectsRef.current.find(row => String(row.id) === String(id))
+      || (remoteProjectInvite(id) ? { id: String(id) } : null),
+    projects,
+    listSettled: projectsQuery.isSuccess && !projectsQuery.isFetching,
+    bootRouteApplied,
+    navigationEpochRef,
+    open: project => openProjectRef.current(project),
+    openList: () => navToRef.current('projects'),
+  })
+
   const openShellTarget = useCallback((target) => {
+    openProjectTarget(target?.view === 'project' ? target.projectId : null)
     if (target?.view === 'settings') {
       openSettingsSection(target.section)
     } else if (target?.view === 'canvas') {
@@ -3205,16 +3107,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (target.focusComposer === true && supportsDesktopPaneComposerFocus()) {
         requestComposer(target.chatId, { focus: true })
       }
-    } else if (target?.view === 'project') {
-      const project = projectsRef.current.find(
-        row => String(row.id) === String(target.projectId),
-      ) || (remoteProjectInvite(target.projectId) ? { id: String(target.projectId) } : null)
-      if (project) openProjectRef.current(project)
-      else navToRef.current('projects')
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
     }
-  }, [openAppWithIntent, openSettingsSection, requestComposer])
+  }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
   const coldDeepLinkHandledRef = useRef(false)
   useEffect(() => {
@@ -3242,18 +3138,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       () => navigationEpochRef.current === startedAtEpoch,
     )
   }, [navigationEpochRef, openAppWithIntent])
-
-  const coldProjectDeepLinkHandledRef = useRef(false)
-  useEffect(() => {
-    if (coldProjectDeepLinkHandledRef.current) return
-    if (deepLink?.view !== 'project' || !deepLink.projectId || !projectsQuery.isSuccess) return
-    coldProjectDeepLinkHandledRef.current = true
-    const project = projectsRef.current.find(
-      row => String(row.id) === String(deepLink.projectId),
-    ) || (remoteProjectInvite(deepLink.projectId) ? { id: String(deepLink.projectId) } : null)
-    if (project) openProjectRef.current(project)
-    else navToRef.current('projects')
-  }, [projectsQuery.isSuccess])
 
   // Route a mini-app crash report to the chat that built the app (its
   // `chat_id`), falling back to a new chat when that chat was deleted or
@@ -3304,13 +3188,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         return appChatControllerRef.current(appId, request)
       }
       if (request.type === 'moebius:projects') {
+        const { handleAppProjectsRequest } = await import('../../lib/appProjectControl.js')
         const app = appsRef.current.find(row => String(row.id) === String(appId))
         return handleAppProjectsRequest({
           app,
           client: api.projects,
           readJson: jsonOrThrow,
           browseProjects: () => navToRef.current('projects'),
-          openProject: project => enterProjectRef.current(project),
+          openProject: project => openProjectRef.current(project),
           publishProjects: rows => {
             projectsRef.current = rows
             queryClient.setQueryData(projectQueries.keys.all, rows)
@@ -3544,11 +3429,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     observeManagedAppEvent(ev)
     if (ev.type === SHARED_FOLDER_COMMAND_EVENT) {
       // Addressed to this tab's stream only: the folder lives in this browser.
-      void handleSharedFolderCommand(ev)
+      void withSharedFolderHost(host => host.handleSharedFolderCommand(ev))
     } else if (ev.type === SHARED_FOLDER_ACTIVITY_EVENT) {
-      showSharedFolderActivity(ev)
+      void withSharedFolderHost(host => host.showSharedFolderActivity(ev))
     } else if (ev.type === SHARED_FOLDER_PAUSE_EVENT) {
-      void applyRemotePause(ev)
+      void withSharedFolderHost(host => host.applyRemotePause(ev))
     } else if (ev.type === 'agent_coordination_message') {
       // Mailbox hints refresh owner views without polling a model inbox.
       const affected = new Set([ev.senderChatId, ...(ev.recipientChatIds || [])])
@@ -3596,23 +3481,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.chatId) confirmChatRecovered(ev.chatId)
       void invalidateShellListCache('chats').then(refreshChats)
     } else if (ev.type === 'project_deleted') {
-      if (ev.projectId) {
-        const projectId = String(ev.projectId)
-        queryClient.setQueryData(projectQueries.keys.all, current => (
-          Array.isArray(current)
-            ? current.filter(project => String(project.id) !== projectId)
-            : current
-        ))
-        navStackRef.current = navStackRef.current.filter(
-          entry => String(entry.projectId ?? '') !== projectId,
-        )
-        tombstoneRoute('project', projectId)
-        dispatchWorkspace({
-          type: 'CLOSE_TAB',
-          tabKey: tabModel.tabKey(tabModel.projectTab(projectId)),
-          reason: 'deleted',
-        })
-      }
+      // It reads live refs, so it is no dependency of this handler.
+      if (ev.projectId) closeRemovedProject(ev.projectId)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
       void projectQueries.list.invalidate(queryClient)
@@ -3629,7 +3499,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       void chatQueries.list.invalidate(queryClient)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_touched') {
-      // A project's chats, people or results changed (backend project_feed).
+      // A project's chats, versions, people or results changed (backend project_feed).
       if (ev.projectId != null) refreshProjectTopics(queryClient, ev.projectId, ev.topics)
     } else if (ev.type === 'project_invites_changed') {
       void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
@@ -3831,6 +3701,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_wait_changed') {
       const changedChatId = ev.chat_id ?? ev.chatId
+      if (ev.source === 'owner_requests') void notificationQueries.approvals.invalidate(queryClient)
       if (changedChatId) {
         // Goal and Wait invalidations use the same always-live reconciliation owner.
         markChatRunReconcile(changedChatId)
@@ -3934,6 +3805,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+    } else if (ev.type === 'platform_auto_update_changed') {
+      // Keeps the Settings dot and an open Automatic updates row current.
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -3949,7 +3823,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     markChatOwnerInput, markChatRunState, markShellUpdateAvailable,
     markStreamingAcknowledged, markStreamingEnd, notifyShell, observeManagedAppEvent,
     onNotificationCreated, openSettingsSection, placeInWorkspace, projectChatLookup,
-    queryClient, refreshApps, refreshChatRows, refreshChats, tombstoneRoute, warmAppCode,
+    queryClient, refreshApps, refreshChatRows, refreshChats, warmAppCode,
   ])
 
   // Shell-level SSE subscription for system events. Stays open for
@@ -4169,8 +4043,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         status: response.status,
         detail: chat.detail,
       })
-      if (verdict === 'empty') publishCreatedChat(chat)
-      return { verdict, chat }
+      if (verdict !== 'empty') return { verdict, chat }
+      const saved = await saveNewChatChoice(chat)
+      if (saved.chat) publishCreatedChat(saved.chat)
+      return saved
     })()
     newChatAllocationPromisesRef.current.set(id, promise)
     try {
@@ -4179,6 +4055,32 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (newChatAllocationPromisesRef.current.get(id) === promise) {
         newChatAllocationPromisesRef.current.delete(id)
       }
+    }
+  }
+
+  // Puts the pick on the created chat. When that fails, the creation fails
+  // visibly rather than opening on another model: a retry saves the pick again,
+  // and a refused one is reported as such.
+  async function saveNewChatChoice(chat) {
+    const session = () => {
+      const current = newChatPresentationRef.current
+      return String(current?.chatId ?? '') === String(chat.id) ? current : null
+    }
+    try {
+      const saved = await withNewChatChoice(chat, () => session()?.choice, choice => (
+        apiFetch(chatPath(chat.id), { method: 'PATCH', body: JSON.stringify(choice) })
+      ))
+      // The pick is now the owner's default too, which the next New Chat shows.
+      if (saved !== chat) void modelQueries.prefs.invalidate(queryClient)
+      return { verdict: 'empty', chat: saved }
+    } catch (error) {
+      if (!error.refused) return { verdict: 'uncertain', chat: null }
+      // Dropped from this session only, so Retry can go on with the default.
+      // The stored pick stays: after a reload the server is asked again, rather
+      // than the chat starting on another model unasked.
+      const current = session()
+      if (current) newChatPresentationRef.current = { ...current, choice: null }
+      return { verdict: 'refused', chat: null }
     }
   }
 
@@ -4261,7 +4163,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       stageComposerHandoff(rotatedId, autoSendDraft, { autoSend: true })
       if (readComposerHandoff(rotatedId).autoSendDraft !== autoSendDraft) {
         consumeComposerHandoff(intentId, autoSendDraft, { autoSend: true })
-        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed' })
+        rememberOpenNewChatIntent({ chatId: rotatedId, status: 'failed', replaces: intentId })
         const current = newChatPresentationRef.current
         const failed = {
           ...current,
@@ -4293,7 +4195,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         return
       }
     }
-    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating' })
+    rememberOpenNewChatIntent({ chatId: rotatedId, status: 'allocating', replaces: intentId })
     const current = newChatPresentationRef.current
     const replacement = {
       ...current,
@@ -4434,6 +4336,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     void settleDraftFirstNewChatRef.current?.(retrying)
   }, [rememberOpenNewChatIntent])
 
+  // A model or effort picked in a New Chat before its row exists. It stays with
+  // the creation, so it survives navigation, a reload and an id rotation.
+  const chooseNewChatAgent = useCallback((choice) => {
+    const presentation = newChatPresentationRef.current
+    if (!presentation || presentation.materialized) return
+    // A new pick answers a refusal, so the ordinary retry rules apply again.
+    const failure = presentation.failure === 'refused' ? 'error' : presentation.failure
+    const chosen = { ...presentation, choice, failure }
+    newChatPresentationRef.current = chosen
+    setNewChatPresentation(chosen)
+    const intent = newChatIntentRef.current
+    if (intent?.chatId === String(chosen.chatId)) rememberOpenNewChatIntent({ ...intent, choice })
+  }, [rememberOpenNewChatIntent])
+
   const queueDraftFirstNewChat = useCallback((input) => {
     const presentation = newChatPresentationRef.current
     if (!presentation) return
@@ -4485,7 +4401,27 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retryDraftFirstNewChat()
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
-  function startUserNewChatPresentation({ forceNew = false } = {}) {
+  // A session restored after a reload lost its request with the old page. Ask
+  // once, when delivery is ready and its chat is open; a chat closed or left
+  // waits for the next New chat, which takes the session over. No focus: a
+  // reload must not summon the keyboard.
+  useEffect(() => {
+    const restored = restoredNewChatRetryRef.current
+    if (!deliveryReady || !restored) return
+    // The live workspace, which a link that opened this page may just have moved.
+    const { ws } = workspaceStateRef.current
+    const open = ws.viewMode === 'panes'
+      ? paneModel.paneOf(ws, `chat:${restored.chatId}`) != null
+      : ws.singleScreen?.kind === 'chat' && String(ws.singleScreen.id) === restored.chatId
+    const superseded = newChatPresentationRef.current?.token !== restored.token
+    if (!open && !superseded) return
+    restoredNewChatRetryRef.current = null
+    if (!superseded) retryDraftFirstNewChat()
+  }, [deliveryReady, workspace, workspaceStateRef, retryDraftFirstNewChat])
+
+  // fromHistory: Back already moved to the entry this chat now fills, so it
+  // records no navigation and, with no tap to answer, summons no keyboard.
+  function startUserNewChatPresentation({ forceNew = false, fromHistory = false } = {}) {
     const ws = workspaceStateRef.current.ws
     // An explicit owner action supersedes the automatic null-slot repair. Its
     // late result must never replace the UUID-backed composer mounted below.
@@ -4497,6 +4433,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
+      if (fromHistory) return
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
       requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,
@@ -4504,7 +4442,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return
     }
 
-    const openIntent = newChatIntentRef.current
+    const holdsMessages = id => cachedDetailHoldsMessages(
+      queryClient.getQueryData(chatMessagesQueryKey(id)),
+    )
+    const openIntent = resumableNewChatIntent(newChatIntentRef.current, chatsRef.current, {
+      recoveredChatIds: recoveredChatIdsRef.current,
+      streamingChatIds: streamingChatIdsRef.current,
+      holdsMessages,
+    })
     const openIntentDraft = openIntent ? readComposerDraft(openIntent.chatId) : null
     // A genuinely visible untouched row is already the right destination.
     // Refocus it instead of manufacturing a second empty chat, unless an
@@ -4527,6 +4472,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           activeChatId: activeChatIdRef.current,
           recoveredChatIds: recoveredChatIdsRef.current,
           streamingChatIds: streamingChatIdsRef.current,
+          holdsMessages,
+          listLoaded: chatListLiveRef.current,
+          intent: openIntent,
+          showsBlank: id => cachedDetailShowsBlank(
+            queryClient.getQueryData(chatMessagesQueryKey(id)),
+          ),
         })
       : null
     if (visibleBlank) {
@@ -4553,12 +4504,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const pending = materializedIntentAlreadyOpen ? null : openIntent
     const saved = pending ? openIntentDraft : null
     const chatId = resolveNewChatIntentId(pending)
-    rememberOpenNewChatIntent({ chatId, status: 'allocating' })
+    // Reopening the same unfinished chat keeps the model picked in it.
+    const { choice = null } = rememberOpenNewChatIntent({ chatId, status: 'allocating' })
 
     newChatPresentationSeqRef.current += 1
     const token = newChatPresentationSeqRef.current
     const leaseOwner = {}
-    const touchFocusLeased = beginTouchComposerFocusLease(
+    const touchFocusLeased = !fromHistory && beginTouchComposerFocusLease(
       composerFocusLeaseRef.current,
       { owner: leaseOwner, initialValue: saved?.input || '' },
     )
@@ -4571,6 +4523,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       chatId,
       materialized: false,
       chatInfo: null,
+      choice,
       failure: null,
       failedAtRecoveryGeneration: null,
       submitted: readComposerHandoff(chatId).autoSendDraft != null,
@@ -4585,7 +4538,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     // before the destination is applied, while the route being left is still
     // current. A later id rotation needs no retag here: the current entry is
     // re-stamped from the active route when the replacement is applied.
-    recordChatNavigation(chatId, { paneId: ws.focusedPaneId })
+    if (!fromHistory) recordChatNavigation(chatId, { paneId: ws.focusedPaneId })
     // The client-minted id is the workspace destination immediately. This
     // mounts ChatView's one canonical composer before the tap task ends; row
     // allocation only unlocks its server runtime and never swaps its owner.
@@ -4599,8 +4552,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         paneId: ws.focusedPaneId,
       })
     })
-    closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
-    requestComposer(chatId, { focus: true, restoreExistingDraft: true })
+    if (!fromHistory) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
+      requestComposer(chatId, { focus: true, restoreExistingDraft: true })
+    }
     void settleDraftFirstNewChat(presentation)
   }
 
@@ -4849,8 +4804,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,
@@ -5002,9 +4960,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       confirmChatDeleted(chatId)
       clearComposerDraft(chatId)
       chatQueries.messages.remove(queryClient, chatId)
+      tombstoneRoute('chat', chatId)
     }
     navStackRef.current = navStackRef.current.filter(entry => !chatIds.includes(String(entry.chatId ?? '')))
-    for (const chatId of chatIds) tombstoneRoute('chat', chatId)
     closeRemovedProject(projectId, { showProjects: true })
     for (const chatId of chatIds) {
       dispatchWorkspace({
@@ -5038,7 +4996,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     ))
     navStackRef.current = navStackRef.current.filter(entry => String(entry.projectId ?? '') !== id)
     tombstoneRoute('project', id)
-    if (showProjects || showing) navTo('projects')
+    // Text its Settings still held unsaved has no project left to be saved in.
+    void loadProjectWorkspace().then(project => project.forgetDrafts(id))
+    if (showProjects || showing) navToRef.current('projects')
     dispatchWorkspace({ type: 'CLOSE_PROJECT_TABS', projectId: id })
   }
 
@@ -5222,11 +5182,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
 
+  // Back reached Builder's home with no previous chat. Show the home now, as
+  // Builder's New chat does: its client-minted chat becomes the focused pane's
+  // tab in this same task, before and regardless of allocation, so offline, a
+  // failed create, or a later Forward/Back cannot leave the file on screen.
+  // Allocation then settles (or fails and retries) on that visible chat.
+  openEmptyChatHomeRef.current = () => {
+    startUserNewChatPresentation({ forceNew: true, fromHistory: true })
+  }
+
   // A project's chat tab hosts the same chat view a shell pane would, wired to
   // the same shell services (keep its props in step with the pane's
   // PaneChatView below). The project keeps the tab mounted while hidden, so
   // `active` pauses its runtime instead of unmounting it.
-  function renderProjectChat(chatId, { active, paneId }) {
+  function renderProjectChat(chatId, { active, newChat, paneId }) {
     // As in a pane: a settings overlay or a modal drawer owns focus, so the
     // composer request waits until the chat is interactive again.
     const interactive = active && !settingsOverlay && !modalDrawerOpen
@@ -5235,6 +5204,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         <PaneChatView
           chatId={chatId}
           paneId={paneId}
+          newChatSession={newChat}
+          onNewChatSubmit={newChat?.onSubmit}
+          onNewChatRetry={newChat?.onRetry}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
           artifactsAppId={artifactsAppId}
@@ -5293,7 +5265,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : peekActive ? ' shell--drawer-docked shell--drawer-peek' : railHidden ? ' shell--rail-hidden' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5344,6 +5316,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           mobile drawer is modal. Keep the workspace inert below, but do not inert
           the header: doing so lets the scrim intercept the toggle and strands the
           drawer without the close path its label and aria-expanded state promise. */}
+      {railHidden && !peekActive && !projectFocus && !immersiveActive && (
+        // Customization "hidden" / "auto": the only trace of the closed
+        // sidebar is this edge handle. Hidden opens it in place; auto slides
+        // it over the content as soon as the pointer reaches the edge.
+        <button
+          type="button"
+          className="shell__sidebar-handle"
+          aria-label="Open sidebar"
+          title="Open sidebar"
+          onPointerEnter={sidebarPref === 'auto' ? (event) => { if (event.pointerType === 'mouse') setSidebarPeek(true) } : undefined}
+          onClick={() => (sidebarPref === 'auto' ? setSidebarPeek(true) : handleToggleNavigation())}
+        />
+      )}
       <header
         className="shell__bar"
         style={brandBeatStyle || undefined}
@@ -5397,6 +5382,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             className={`shell__rail-action shell__rail-action--bottom${activeView === 'settings' ? ' shell__rail-action--active' : ''}`}
             aria-label="Settings shortcut"
             title="Settings"
+            aria-describedby={updateNeedsOwner ? 'rail-update-waiting' : undefined}
             aria-current={activeView === 'settings' ? 'page' : undefined}
             onClick={() => {
               setSettingsFocusTarget(null)
@@ -5404,6 +5390,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             }}
           >
             <SettingsNavIcon aria-hidden="true" />
+            {updateNeedsOwner && <UpdateWaitingDot id="rail-update-waiting" />}
           </button>
         </nav>
         <div className="shell__bar-actions">
@@ -5456,7 +5443,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         activeAppId={activeAppId}
         projects={projects}
         activeProjectChatProjectId={activeProjectChatProjectId}
-        onProject={enterProject}
+        onProject={openProject}
         onProjectsOpen={() => navTo('projects')}
         chats={chats}
         chatsStatus={chatsStatus}
@@ -5492,6 +5479,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />
@@ -5551,6 +5539,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 key={key}
                 tab={tab}
                 label={labelForTab(tab)}
+                {...resultForTab(tab)}
                 active={active}
                 revealKey={tabRevealRevision}
                 tabIndex={active ? 0 : -1}
@@ -5685,6 +5674,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onNavReset={appNavReset}
                 onAppFocus={focusAppPane}
                 onNavForwardResult={appNavForwardResult}
+                onAddCredits={openCreditsSettings}
                 onImmersive={handleImmersive}
                 onIntentDelivered={handleAppIntentDelivered}
                 onAppError={handleAppError}
@@ -5805,6 +5795,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 paneId={paneId}
                 newChatSession={newChatSession}
                 onNewChatSubmit={queueDraftFirstNewChat}
+                onNewChatChoice={chooseNewChatAgent}
                 onNewChatRetry={retryDraftFirstNewChat}
                 onNewChatCommand={handleNewChatCommand}
                 onBranchChat={handleBranchChat}
@@ -5936,13 +5927,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
                     liveStates={projectLiveStates}
+                    liveChatById={chatById}
+                    pinnedChatIds={pinnedChatIds}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
                       projectsQuery.refetch(),
                       projectTemplatesQuery.refetch(),
                     ])}
-                    onOpen={enterProject}
+                    onOpen={openProject}
                     onCreate={createProjectFromTemplate}
                     onImportGithub={importProjectFromGithub}
                     onImportSource={importProjectSource}
@@ -6022,8 +6015,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === projectId ? projectEntryFile : null}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === projectId ? null : current))}
+                    onTabRequestHandled={handledProjectTabRequest}
                   />
                 ) : (
                   <ProjectWorkspace
@@ -6032,25 +6024,26 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onOpenApp={() => navTo('canvas', { appId: linkedProjectAppId(project) })}
                     onOpenChat={chat => openProjectChat(project, chat)}
                     liveChatById={chatById}
-                    onCreateChat={options => (options
-                      ? createProjectChat(project, options)
-                      : newProjectChat(project))}
+                    onCreateChat={(chatId, options) => createNamedProjectChat(project, chatId, options)}
+                    onFocusComposer={focusNewProjectChat}
+                    onReplaceChat={moveComposerDraft}
+                    chatIsBusy={chatId => streamingChatIdsRef.current.has(chatId) || recoveredChatIdsRef.current.has(chatId)}
                     onStartChat={() => projectStartingChat(project)}
                     onChatOnScreenChange={chatId => reportProjectChatOnScreen(project.id, chatId)}
                     pinnedChatIds={pinnedChatIds}
                     ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
                     allowOpenInNewTab={!sharedBrowserAccess}
-                    renderChat={(chatId, { active }) => renderProjectChat(chatId, {
+                    renderChat={(chatId, { active, newChat }) => renderProjectChat(chatId, {
                       active: active && visible,
+                      newChat,
                       paneId: paned?.paneId ?? null,
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
-                    entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
-                    onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
+                    onTabRequestHandled={handledProjectTabRequest}
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
                     onRenameEnd={() => setProjectRenameId(null)}
@@ -6059,6 +6052,38 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 )}
               </LazySurface>
               </PaneHostProvider>
+            </div>
+          )
+        })}
+        {!sharedBrowserAccess && [...new Set([
+          ...openTabs.filter(tab => tab.kind === 'file').map(tab => tab.id),
+          activeFilePath,
+        ])].filter(Boolean).map(filePath => {
+          const key = tabModel.tabKey(tabModel.fileTab(filePath))
+          const paned = workspaceChromeActive ? visibleTabRects.get(key) : null
+          const fullBleed = !paned && fullBleedKey === key
+          // File reads only happen for visible panes; closing or switching away
+          // releases the read and image/PDF resources instead of caching bytes.
+          if (!paned && !fullBleed) return null
+          return (
+            <div
+              key={key}
+              id={paned ? panePanelDomId(paned.paneId, key) : undefined}
+              role={paned ? 'tabpanel' : undefined}
+              aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
+              data-tab-key={paned ? key : undefined}
+              data-mode-pane-vt={paned ? paned.paneId : undefined}
+              className={paned ? 'shell__view shell__view--paned' : 'shell__view shell__view--active'}
+              style={paned ? {
+                top: paned.y, left: paned.x, width: paned.w, height: paned.h,
+                ...modeViewTransitionStyle('pane', paned.paneId, key),
+              } : undefined}
+              onPointerDownCapture={paned && !modeBeatActive
+                ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId }) : undefined}
+            >
+              <LazySurface label="file-workspace" recoveryKey={key}>
+                <FileWorkspace path={filePath} onBack={fullBleed && !shellTabStripVisible ? navigateBackward : undefined} />
+              </LazySurface>
             </div>
           )
         })}
@@ -6236,6 +6261,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               <SettingsView
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
+                onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}
@@ -6282,6 +6308,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             dispatchWorkspace={dispatchWorkspace}
             navTo={navTo}
             labelForTab={labelForTab}
+            resultForTab={resultForTab}
             onTabContextMenu={openTabMenu}
             // The ONE shared user-close action — WorkspaceChrome owns no private
             // close dispatcher or transition timing.
@@ -6307,102 +6334,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           <CollapseSm width={18} height={18} aria-hidden="true" />
         </button>
       )}
-      {tabMenu && (() => {
-        const menuPane = workspace.panes[tabMenu.paneId]
-        const menuTabIndex = menuPane?.tabs.findIndex(
-          tab => tabModel.tabKey(tab) === tabMenu.tabKey,
-        ) ?? -1
-        const hasSiblingTabs = Boolean(menuPane && menuPane.tabs.length > 1)
-        const hasTabsToLeft = Boolean(
-          menuPane && menuTabIndex > 0,
-        )
-        const hasTabsToRight = Boolean(
-          menuPane && menuTabIndex >= 0 && menuTabIndex < menuPane.tabs.length - 1,
-        )
-        return (
-          <div className="workspace__menu-layer">
-            <div
-              ref={tabMenuRef}
-              className="workspace__menu"
-              role="menu"
-              aria-label="Tab actions"
-              style={{
-                '--workspace-menu-x': `${tabMenu.x}px`,
-                '--workspace-menu-y': `${tabMenu.y}px`,
-              }}
-              onKeyDown={handleTabMenuKeyDown}
-            >
-              <div className="workspace__menu-items">
-                {tabProjectAction && <button type="button" role="menuitem" className="workspace__menu-item" onClick={() => {
-                  if (tabProjectAction.project) openProject(tabProjectAction.project)
-                  else void addSourceToProjects(tabProjectAction.source)
-                  closeTabMenu()
-                }}>{tabProjectAction.label}</button>}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="workspace__menu-item"
-                  onClick={() => {
-                    closeTab(tabMenu.tab)
-                    closeTabMenu()
-                  }}
-                >
-                  Close tab
-                </button>
-                {hasSiblingTabs && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_OTHER_TABS',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close all other tabs
-                  </button>
-                )}
-                {hasTabsToLeft && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_LEFT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the left
-                  </button>
-                )}
-                {hasTabsToRight && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="workspace__menu-item"
-                    onClick={() => {
-                      dispatchWorkspace({
-                        type: 'CLOSE_TABS_TO_RIGHT',
-                        tabKey: tabMenu.tabKey,
-                      })
-                      closeTabMenu()
-                    }}
-                  >
-                    Close tabs to the right
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )
-      })()}
+      {tabMenu && (
+        <WorkspaceTabMenu
+          menu={tabMenu}
+          menuRef={tabMenuRef}
+          pane={workspace.panes[tabMenu.paneId]}
+          projectAction={tabProjectAction}
+          onKeyDown={handleTabMenuKeyDown}
+          onClose={closeTabMenu}
+          onCloseTab={closeTab}
+          dispatchWorkspace={dispatchWorkspace}
+          onOpenProject={openProject}
+          onAddSource={addSourceToProjects}
+        />
+      )}
     </div>
     </HistoryDismissProvider>
     </WaitingPaymentsPushedContext.Provider>

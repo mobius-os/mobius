@@ -163,15 +163,12 @@ test('ChatView wires the shared live/saved recovery surface to the separate Resu
   }
 })
 
-test('Resume button has styling', () => {
-  assert.match(css, /\.chat__resume\s*\{/,
-    'a .chat__resume style must exist for the Resume button')
-})
-
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(block, /min-height:\s*44px/,
-    'the Resume button must be at least 44px tall (touch floor)')
+  assert.match(block, /min-height:\s*32px/,
+    'the Resume button is drawn at the shared row-action size')
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-action::after \{[^}]*inset: -7px 0;/,
+    'a thumb still gets 44px (touch floor): 30px inside the border plus 7px on each side')
   assert.match(block, /background:\s*var\(--btn-fill\b/,
     'Resume carries the neutral button fill so it reads as the primary action')
   assert.match(block, /font-weight:\s*6\d\d/,
@@ -183,8 +180,9 @@ test('Resume button clears the 44px touch floor with press feedback', () => {
 test('ChatView routes both offscreen attention nudges through the controller', () => {
   assert.match(chatView, /hasPendingResume/,
     'ChatView detects a tail resumable pause/park block')
-  assert.match(chatView, /const pendingResumeBlock = tailResumableBlock\(recoveryMessages\)/,
-    'the recovery cue uses the same superseded pause projection as the visible transcript')
+  assert.match(chatView, /const pendingResumeBlock = hasUnloadedNewer \? null : tailResumableBlock\(recoveryMessages\)/,
+    'the recovery cue uses the same superseded pause projection as the visible transcript, '
+    + 'and a window detached from the latest message has no tail to resume')
   assert.match(chatView, /hasPendingResume && resumeCardOffscreen/,
     'the nudge shows only when the resume card is offscreen')
   assert.match(chatView, /Turn paused — tap to resume/,
@@ -236,7 +234,7 @@ test('viewport-derived nudges never participate in footer geometry', () => {
   const layerCss = css.match(/\.chat__offscreen-nudges\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.doesNotMatch(layerCss, /position:\s*absolute|bottom:/,
     'the cue uses the shared floating stack instead of overlapping sibling cards')
-  assert.match(layerCss, /width:\s*min\(100%,\s*720px\)/,
+  assert.match(layerCss, /width:\s*min\(100%,\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)\)/,
     'the cue stays inside the composer column')
   assert.match(layerCss, /pointer-events:\s*none/,
     'the overlay lane itself must not block transcript interaction')
@@ -359,4 +357,42 @@ test('runtime-only refresh waits for Resume acknowledgement without blocking tra
     chatView.indexOf('const settleAmbiguousSendConfirmation ='),
   )
   assert.doesNotMatch(transcriptRead, /resumeRequestRef/)
+})
+
+test('Resume from a window detached from the latest message installs that message first', () => {
+  const sendResume = chatView.match(/const sendResume = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
+  assert.match(sendResume,
+    /const latestFailure = await installLatestBeforeSend\(\)\s*if \(latestFailure\) throw new Error\(latestFailure\)/,
+    'the transcript card and the Goal rail resume through sendResume, so its started rows '
+    + 'and stream must land at the real tail, as a composer send does')
+  assert.ok(sendResume.indexOf('installLatestBeforeSend()') < sendResume.indexOf('sendRecoveryResume('),
+    'the latest message is installed before the resume request is sent')
+})
+
+test('Every turn-starting path installs the latest message first and says why when it cannot', () => {
+  const install = chatView.match(/const installLatestBeforeSend = useCallback\(async[\s\S]*?\n  \}, \[/)?.[0] || ''
+  assert.match(install, /LATEST_STILL_LOADING_MESSAGE : LATEST_LOAD_FAILED_MESSAGE/,
+    'a concurrent load and a failed load each get their own reason')
+  for (const [name, start] of [
+    ['composer send', 'const doSend = useCallback('],
+    ['owner-request answers', 'const submitOwnerAnswers = useCallback('],
+    ['queue continuation', 'async function handleSendQueue('],
+    ['steer', 'async function steerRows('],
+  ]) {
+    const at = chatView.indexOf(start)
+    assert.ok(at >= 0, `${name} exists`)
+    const body = chatView.slice(at, at + 4000)
+    assert.match(body, /await installLatestBeforeSend\(\)/, `${name} installs the latest message first`)
+  }
+})
+
+test('Installing the latest page cancels history pages still loading in either direction', () => {
+  const follow = chatView.match(/const followLatestIncludingUnloaded = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
+  const install = follow.indexOf('applyMessagesToView(latest.messages')
+  for (const pageRef of ['newerPageRef', 'olderPageRef']) {
+    const cancel = follow.indexOf(`cancelOlderPageWork({\n      pageRef: ${pageRef},`)
+    assert.ok(cancel >= 0 && cancel < install,
+      `${pageRef} work is cancelled before the latest page replaces the window, `
+      + 'so no batch of the old window lands on top of the latest messages')
+  }
 })

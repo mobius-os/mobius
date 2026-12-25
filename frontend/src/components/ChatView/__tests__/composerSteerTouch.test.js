@@ -91,24 +91,24 @@ test('per-row fast-forward appears with the optimistic row and dispatches on tou
   )
 })
 
-test('fast-forward preserves queue-time scroll intent through layout reflow', () => {
+test('fast-forward preserves press-time (else queue-time) scroll intent through layout reflow', () => {
   const steerPath = chatView.match(
-    /async function steerRowsImpl\(steerRowsList\) \{[\s\S]*?\n  \/\/ STEER \(fast-forward\): inject/,
+    /async function steerRowsImpl\(steerRowsList, pressIntent = null\) \{[\s\S]*?\n  \/\/ STEER \(fast-forward\): inject/,
   )?.[0] || ''
   assert.match(
     steerPath,
-    /previousSendIntent = sendIntentByCidRef\.current\.get\(steerCid\) \|\| null[\s\S]*?captureSendIntent\(\{[\s\S]*?previousIntent: previousSendIntent[\s\S]*?rememberSendIntent\(steerCid, explicitSteerIntent\)/,
+    /previousSendIntent = sendIntentByCidRef\.current\.get\(steerCid\) \|\| null[\s\S]*?captureSendIntent\(\{[\s\S]*?previousIntent: pressIntent\?\.cid === steerCid[\s\S]*?: previousSendIntent,[\s\S]*?rememberSendIntent\(steerCid, explicitSteerIntent\)/,
   )
 })
 
 test('touch steer dismisses the keyboard only after its committed row is positioned', () => {
   assert.match(
     chatView,
-    /async function steerRowsImpl\(steerRowsList\) \{[\s\S]*?explicitSteerIntent = captureSendIntent\(\{[\s\S]*?rememberSendIntent\(steerCid, explicitSteerIntent\)[\s\S]*?steerKeyboardDismissRequestRef\.current = \{[\s\S]*?pendingQueue\.reserveForSteer\(consumePendingCids\)/,
+    /async function steerRowsImpl\(steerRowsList, pressIntent = null\) \{[\s\S]*?explicitSteerIntent = captureSendIntent\(\{[\s\S]*?rememberSendIntent\(steerCid, explicitSteerIntent\)[\s\S]*?steerKeyboardDismissRequestRef\.current = \{[\s\S]*?pendingQueue\.reserveForSteer\(consumePendingCids\)/,
     'the tap should retain focus while the provider is still settling the cut',
   )
   const requestToCut = chatView.match(
-    /async function steerRowsImpl\(steerRowsList\) \{[\s\S]*?\n  \/\/ STEER \(fast-forward\): inject/,
+    /async function steerRowsImpl\(steerRowsList, pressIntent = null\) \{[\s\S]*?\n  \/\/ STEER \(fast-forward\): inject/,
   )?.[0] || ''
   assert.doesNotMatch(
     requestToCut,
@@ -148,8 +148,8 @@ test('a held queue turns the idle primary action into one empty Send of the queu
   )
   assert.match(
     chatView,
-    /pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current/,
-    'the stream-end refetch waits while Stop promotes the partial',
+    /!handlingStopRef\.current\s*&& \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\)/,
+    'the stream-end refetch (queue and Goal alike) waits while Stop promotes the partial',
   )
   assert.match(
     chatView,

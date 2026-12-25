@@ -9,12 +9,10 @@ import { makeChat } from '../../runtime/chat.js'
 import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
 // The chat pane's own layout (.project-share__chat, .remote-project-chat).
 import './ProjectShare.css'
-import { writeClipboardText } from '../../runtime/clipboard.js'
-import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
+import ChatGreeting from './ChatGreeting.jsx'
+import { supportsDesktopPaneComposerFocus } from '../Shell/paneChatFocus.js'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
-import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
-import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
-import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
+import { ChatRows, chatLabel, copyChatName, useChatRowMenu } from './ProjectChatList.jsx'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // A project member's own assistant chats, and those others shared. A chat
@@ -80,7 +78,7 @@ export function ProjectChatTabs({ tab, onTab, extra = null, id }) {
               onClick={() => onTab(key)}
             >
               <Icon className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
-              {label}
+              <span className="drawer__tab-name">{label}</span>
             </button>
           </Fragment>
         ))}
@@ -95,7 +93,7 @@ function pinsKey(projectId) {
   return `mobius:project-chat-pins:${projectId}`
 }
 
-function readPins(projectId) {
+export function readPins(projectId) {
   try {
     const saved = JSON.parse(window.localStorage.getItem(pinsKey(projectId)) || '[]')
     return new Set(Array.isArray(saved) ? saved.map(String) : [])
@@ -131,28 +129,13 @@ function pinnedFirst(chats, pins) {
 // member's own chats, their changes (routes/project_guest_chats).
 export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat, onError, empty = null }) {
   const queryClient = useQueryClient()
-  const [menu, setMenu] = useState(null)
   const [renamingId, setRenamingId] = useState(null)
   const [pins, setPinned] = usePinnedChats(projectId)
-  const restoreFocusRef = useRef(null)
-  const { open: openMenuHistory, close: closeMenu } = useHistoryDismiss(() => setMenu(null))
-  const menuChat = menu ? chats.find(chat => String(chat.id) === menu.chatId) || null : null
-  // Untouched blanks stay out of the list, as in the Möbius sidebar (Start a
-  // chat reopens them), except the one open now.
-  const listed = chats.filter(chat => (
-    chat.has_messages !== false || String(chat.id) === String(activeChatId) || pins.has(String(chat.id))
-  ))
+  // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
+  // reopens them.
+  const listed = chats.filter(chat => chat.has_messages !== false || pins.has(String(chat.id)))
   const ordered = pinnedFirst(listed, pins)
-
-  useEffect(() => {
-    if (menu && !menuChat) closeMenu()
-  }, [menu, menuChat, closeMenu])
-
-  function openMenu(chat, point, trigger, { focusFirstAction = false } = {}) {
-    openMenuHistory()
-    restoreFocusRef.current = trigger
-    setMenu({ chatId: String(chat.id), placement: itemMenuPlacement(point, trigger), focusFirstAction })
-  }
+  const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
 
   async function change(chat, patch) {
     try {
@@ -177,49 +160,32 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
 
   if (!ordered.length) return empty
 
-  const label = menuChat?.title || 'New chat'
+  const label = chatLabel(menuChat)
   const own = !!menuChat?.mine
   const pinned = menuChat ? pins.has(String(menuChat.id)) : false
   return (
     <>
-      <div className="project-chats__list">
-        {ordered.map(chat => (String(chat.id) === renamingId ? (
-          <div key={chat.id} className="drawer__item drawer__item--editing">
-            <InlineRenameInput
-              className="drawer__rename-input"
-              initialValue={chat.title || ''}
-              maxLength={drawerNameMaxLength('chat')}
-              ariaLabel="Rename chat"
-              onSubmit={title => {
-                setRenamingId(null)
-                if (title.trim() && title.trim() !== chat.title) void change(chat, { title: title.trim() })
-              }}
-              onCancel={() => setRenamingId(null)}
-            />
-          </div>
-        ) : (
-          <GuestChatRow
-            key={chat.id}
-            chat={chat}
-            active={String(chat.id) === activeChatId}
-            onOpen={onOpenChat}
-            onOpenMenu={openMenu}
-          />
-        )))}
-      </div>
+      <ChatRows
+        chats={ordered}
+        activeChatId={activeChatId}
+        renamingId={renamingId}
+        // In My chats a shared chat says so; in Shared chats, whose it is.
+        status={chat => (chat.mine ? (chat.shared ? 'Shared' : null) : chat.author)}
+        onOpenChat={onOpenChat}
+        onOpenMenu={openMenu}
+        onRename={(chat, title) => {
+          setRenamingId(null)
+          if (title.trim() && title.trim() !== chat.title) void change(chat, { title: title.trim() })
+        }}
+        onCancelRename={() => setRenamingId(null)}
+      />
       <DrawerItemActionMenu
-        open={Boolean(menuChat)}
+        {...menuProps}
         itemKind="chat"
         itemName={label}
         pinned={pinned}
-        placement={menu?.placement}
-        focusFirstAction={menu?.focusFirstAction === true}
-        restoreFocusRef={restoreFocusRef}
-        onClose={closeMenu}
         onPin={() => menuChat && setPinned(menuChat.id, !pinned)}
-        onCopy={() => void writeClipboardText(label).then(copied => {
-          if (!copied) onError?.("Couldn't copy the name.")
-        })}
+        onCopy={() => copyChatName(label, onError)}
         onRename={own ? () => setRenamingId(String(menuChat.id)) : undefined}
         shareAction={own ? {
           label: menuChat.shared ? 'Stop sharing' : 'Share with project',
@@ -232,40 +198,23 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   )
 }
 
-function GuestChatRow({ chat, active, onOpen, onOpenMenu }) {
-  const { triggerProps, consumeHeldClick } = useItemMenuGestures(
-    (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
-  )
-  // In My chats a shared chat says so; in Shared chats, whose it is.
-  const status = chat.mine ? (chat.shared ? 'Shared' : null) : chat.author
-  return (
-    <button
-      type="button"
-      className={`drawer__item project-chat-row${active ? ' drawer__item--active' : ''}`}
-      aria-current={active ? 'page' : undefined}
-      onClick={() => {
-        if (consumeHeldClick()) return
-        onOpen(chat)
-      }}
-      {...triggerProps}
-    >
-      <span className="drawer__item-text">{chat.title}</span>
-      {status && <small className="project-chat-row__status">{status}</small>}
-    </button>
-  )
-}
-
 // One chat in the embedded chat frame. In a project tab it is the frame alone:
 // the tab names it, and Share and Delete are in its sidebar row's menu. A
 // shell tab of its own (a layout saved before chats opened in the project)
 // keeps a bar with Back and its title.
 //
 // `owner` opens a chat a member shared, for the project's owner to read.
-export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onError, owner = false }) {
+// `focus` puts the cursor in the composer once the frame is up (New chat).
+export function GuestChatPane({ projectId, chat, canWrite, focus = false, onBack = null, onError, owner = false }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
   onErrorRef.current = onError
+  const focusRef = useRef(focus)
+  focusRef.current = focus
+  // Until its frame is up, a chat nobody has written in shows the greeting the
+  // frame will show in the same place.
+  const [framed, setFramed] = useState(false)
   // The chat as the list last saw it: the server titles a new chat from its
   // first message and may retitle it when that turn ends, so the list is
   // refetched on both and the header follows it.
@@ -283,10 +232,18 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onErro
     })
     let handle = null
     let gone = false
+    const takesFocus = focusRef.current && supportsDesktopPaneComposerFocus()
+    const focusedBefore = takesFocus ? document.activeElement : null
+    const onReady = () => {
+      if (gone) return
+      setFramed(true)
+      // Unless the person went somewhere else meanwhile.
+      if (takesFocus && [document.body, focusedBefore].includes(document.activeElement)) mount.querySelector('iframe')?.focus()
+    }
     const refreshList = () => queryClient.invalidateQueries({ queryKey: owner ? memberChatsKey(projectId) : guestChatsKey(projectId) })
     embed({
       mount, chatId: chat.id, picker: !owner && chat.mine && canWrite,
-      onMessageSent: refreshList, onTurnDone: refreshList,
+      focus: takesFocus, onReady, onMessageSent: refreshList, onTurnDone: refreshList,
     })
       .then(opened => { if (gone) opened.destroy(); else handle = opened })
       .catch(cause => onErrorRef.current(cause?.message || 'Could not open the chat.'))
@@ -305,6 +262,7 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onErro
         </div>
       )}
       <div className="project-share__chat-frame" ref={mountRef} />
+      {!framed && current.has_messages === false && <ChatGreeting className="project-share__chat-greeting" />}
     </section>
   )
 }

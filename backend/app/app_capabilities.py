@@ -294,6 +294,8 @@ def public_access_declaration_from_contract(
 # its own integer version, so adding (say) camera v2 never forces every storage
 # or microphone consumer onto a new global runtime version.
 NETWORK_DIRECT_CAPABILITY = "network.direct"
+DEVICE_ASSET_CAPABILITY = "device.asset-cache"
+_ASSET_ORIGINS_KEY = "download_origins"
 _DIRECT_ORIGIN_LIMIT = 8
 _ICE_SERVER_LIMIT = 4
 _PUBLIC_HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
@@ -360,7 +362,12 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {"max_bytes": 64 * 1024},
     "hard_limits": {"max_bytes": (1024, 1024 * 1024)},
   },
-  "device.asset-cache": {
+  # The server fetches each file for the shell, so the sites it may contact are
+  # the grant, like `network.direct`'s: the manifest's `origins` names them
+  # (every redirect hop must stay on one), and an omitted list falls back to
+  # the app's own `network.direct` origins, read when needed (see
+  # `device_asset_origins`) so nothing is reachable that was not reviewed.
+  DEVICE_ASSET_CAPABILITY: {
     "version": 1,
     "kind": "session",
     "title": "Store large files on this device",
@@ -379,6 +386,14 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "max_asset_bytes": (1 * 1024 * 1024, 1 * 1024 * 1024 * 1024),
       "max_chunk_bytes": (256 * 1024, 16 * 1024 * 1024),
     },
+    # Exact HTTPS origins (`_normalize_direct_origins`); see the note above.
+    # Stored in the contract as `download_origins`, not `origins`: a release
+    # that predates this grant re-parses every stored contract on a metadata
+    # edit and refuses an `origins` list on this capability, which would stop
+    # the owner renaming the app after a rollback. It ignores unknown keys.
+    "origins": "https",
+    "origins_optional": True,
+    "origins_key": _ASSET_ORIGINS_KEY,
   },
   "device.speech-models": {
     "version": 1,
@@ -605,8 +620,12 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
       "limits": limits,
     }
     if definition.get("origins"):
-      normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
-      entry["origins"] = normalize_origins(capability_id, raw.get("origins"))
+      omitted = raw.get("origins") is None and definition.get("origins_optional")
+      if not omitted:
+        normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
+        entry[definition.get("origins_key", "origins")] = normalize_origins(
+          capability_id, raw.get("origins"),
+        )
     elif "origins" in raw:
       raise ValueError(f"Capability `{capability_id}` does not take origins.")
     normalized[capability_id] = entry
@@ -779,6 +798,7 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
       "credits_manage": bool(perms.get("credits_manage", False)),
       "railway_manage": bool(perms.get("railway_manage", False)),
       "channels_manage": bool(perms.get("channels_manage", False)),
+      "store_review": bool(perms.get("store_review", False)),
       "helper_activity_read": bool(perms.get("helper_activity_read", False)),
       "location_history_read": bool(perms.get("location_history_read", False)),
     },
@@ -813,6 +833,12 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     # Freeze the reviewed declaration; editable source is never consulted by
     # the model picker or a running agent.
     contract["model_provider"] = deepcopy(manifest["model_provider"])
+  setup = {
+    key: list(items) for key, items in (manifest.get("setup") or {}).items() if items
+  }
+  if setup:
+    # Present only when declared, so other apps keep their review digest.
+    contract["setup"] = setup
   if isinstance(service, dict):
     accepted_service = {
       "id": service.get("id", manifest.get("id")),
@@ -884,23 +910,52 @@ def runtime_declaration_from_contract(
           del declaration[capability_id]
           continue
       declaration[capability_id]["origins"] = origins
+  # A grant's origins stored under another key are the manifest's `origins`
+  # again when the declaration is rebuilt.
+  cache_origins = _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
+  if cache_origins and DEVICE_ASSET_CAPABILITY in declaration:
+    declaration[DEVICE_ASSET_CAPABILITY]["origins"] = cache_origins
   return declaration
+
+
+def _granted_origins(
+  contract: dict[str, Any] | None, capability_id: str, key: str = "origins",
+) -> list[str]:
+  """The HTTPS origins a contract's grant for ``capability_id`` names under
+  ``key``, if any."""
+  runtime = contract.get("runtime") if isinstance(contract, dict) else None
+  grant = runtime.get(capability_id) if isinstance(runtime, dict) else None
+  if not isinstance(grant, dict) or grant.get("version") != 1:
+    return []
+  origins = grant.get(key)
+  if not isinstance(origins, list):
+    return []
+  # Re-validate: a stored contract is data, and this feeds a CSP header or the
+  # device-asset relay's host check.
+  try:
+    return _normalize_direct_origins(capability_id, origins)
+  except ValueError:
+    return []
 
 
 def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
   """The outside origins a contract's ``network.direct`` grant names, if any."""
-  runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  grant = runtime.get(NETWORK_DIRECT_CAPABILITY) if isinstance(runtime, dict) else None
-  if not isinstance(grant, dict) or grant.get("version") != 1:
-    return []
-  origins = grant.get("origins")
-  if not isinstance(origins, list):
-    return []
-  # Re-validate: a stored contract is data, and this feeds a CSP header.
-  try:
-    return _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, origins)
-  except ValueError:
-    return []
+  return _granted_origins(contract, NETWORK_DIRECT_CAPABILITY)
+
+
+def named_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The download sites a contract's asset grant names itself, if any."""
+  return _granted_origins(contract, DEVICE_ASSET_CAPABILITY, _ASSET_ORIGINS_KEY)
+
+
+def device_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The origins the device-asset relay may fetch for this contract's app.
+
+  A grant that names none falls back to its reviewed ``network.direct``
+  sites, read here rather than copied into the contract; with neither,
+  nothing is reachable.
+  """
+  return named_asset_origins(contract) or direct_network_origins(contract)
 
 
 def agent_tools_from_contract(contract: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -922,6 +977,7 @@ def contract_from_app_state(
   tools: list[dict[str, Any]] | None = None,
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  setup: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
@@ -970,6 +1026,7 @@ def contract_from_app_state(
       "credits_manage": bool(contract_grants.get("credits_manage", False)),
       "railway_manage": bool(contract_grants.get("railway_manage", False)),
       "channels_manage": bool(contract_grants.get("channels_manage", False)),
+      "store_review": bool(contract_grants.get("store_review", False)),
       "helper_activity_read": bool(
         contract_grants.get("helper_activity_read", False)
       ),
@@ -1024,6 +1081,11 @@ def contract_from_app_state(
     )
   if isinstance(agent_access, dict):
     manifest["agent"] = agent_access
+  if setup is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    setup = accepted.get("setup") if isinstance(accepted, dict) else None
+  if isinstance(setup, dict):
+    manifest["setup"] = setup
   contract = contract_from_manifest(manifest)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:
@@ -1146,6 +1208,14 @@ def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
   public = normalized.get("public")
   if isinstance(public, dict) and "storage" in public:
     public["storage"] = storage_grant(public.get("storage"))
+
+  # Compare the sites asset downloads may reach, not just the ones the grant
+  # names: dropping an explicit list falls back to `network.direct`'s sites,
+  # which can be wider.
+  runtime = normalized.get("runtime")
+  cache = runtime.get(DEVICE_ASSET_CAPABILITY) if isinstance(runtime, dict) else None
+  if isinstance(cache, dict):
+    cache[_ASSET_ORIGINS_KEY] = device_asset_origins(normalized)
 
   def prune_closed(value: Any) -> Any:
     if isinstance(value, dict):
@@ -1283,13 +1353,13 @@ _BOOLEAN_GRANTS = {
   "data.manage_skills", "data.github_access", "data.github_connect",
   "data.connections_manage", "data.connect_manage", "data.identity_manage",
   "data.credits_manage", "data.railway_manage", "data.channels_manage",
-  "data.helper_activity_read",
+  "data.store_review", "data.helper_activity_read",
   "data.location_history_read", "public.storage.read",
 }
 
 _LIST_GRANTS = {
   "agent.skills", "agent.tools", "data.spend_credits",
-  "data.check_credits_charges", "public.network",
+  "data.check_credits_charges", "public.network", "setup.steps", "setup.apt",
 }
 
 
@@ -1398,7 +1468,7 @@ def _widens(path: str, before: Any, after: Any, after_leaves: dict) -> bool:
     suffix = path.removeprefix(prefix)
     if suffix == "reason":
       return False  # Explanatory copy grants no additional access.
-    if suffix == "origins":
+    if suffix == definition.get("origins_key", "origins"):
       # Dropping a site narrows the grant, down to none (media.call may name no
       # call server); any new site widens it.
       if after is None or after == []:

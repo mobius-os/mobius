@@ -44,7 +44,11 @@ class _GitHandler(BaseHTTPRequestHandler):
   def _serve(self):
     server = self.server
     path, _, query = self.path.partition("?")
+    name = path.strip("/").split("/")[0].removesuffix(".git")
     body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+    if name in server.forbidden:
+      self.send_error(403)
+      return
     out = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env={
       "PATH": os.environ["PATH"], "HOME": str(server.root), "GIT_CONFIG_NOSYSTEM": "1",
       "GIT_PROJECT_ROOT": str(server.root), "GIT_HTTP_EXPORT_ALL": "1",
@@ -66,7 +70,6 @@ class _GitHandler(BaseHTTPRequestHandler):
     for key, value in headers:
       self.send_header(key, value)
     self.end_headers()
-    name = path.strip("/").split("/")[0].removesuffix(".git")
     pack = path.endswith("/git-upload-pack")
     if pack:
       with server.lock:
@@ -100,6 +103,7 @@ class _GitServer(ThreadingHTTPServer):
     self.flowing.set()
     self.waiting = threading.Event()
     self.pause_next: set[str] = set()
+    self.forbidden: set[str] = set()
     self.rate = 0
     self.packs = collections.Counter()
 
@@ -1017,6 +1021,36 @@ def test_permanent_fetch_failures_are_not_retryable(
   assert _no_leftovers()
 
 
+def test_a_forbidden_public_download_is_retryable_and_then_succeeds(
+  client, auth, git_server, bypass_url_validation,
+):
+  # GitHub may refuse anonymous Git reads for a while, then serve them again.
+  name = "forbidden-for-now"
+  manifest = git_server.publish(name)
+  git_server.forbidden.add(name)
+  with pytest.raises(app_git.GitTransferFailed) as raised:
+    asyncio.run(_stage_clone(git_server.url(name)))
+  assert install.transient_failure(raised.value) == (True, None)
+  # It does not claim that someone removed the owner's access.
+  assert raised.value.access_denied is False
+
+  def request():
+    with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(
+      _responses(name, manifest),
+    )):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": _base(name) + "mobius.json",
+      })
+
+  refused = request()
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["retryable"] is True
+  git_server.forbidden.clear()
+  installed = request()
+  assert installed.status_code == 201, installed.text
+  assert _no_leftovers()
+
+
 def test_unreachable_and_stalled_transfers_stay_retryable(git_server, monkeypatch):
   with socket.socket() as closed:
     closed.bind(("127.0.0.1", 0))
@@ -1041,6 +1075,8 @@ def test_unreachable_and_stalled_transfers_stay_retryable(git_server, monkeypatc
    "terminal prompts disabled", False),
   ("fatal: unable to access 'x': The requested URL returned error: 404", False),
   ("fatal: write error: No space left on device", False),
+  ("fatal: unable to access 'x': The requested URL returned error: 401", False),
+  ("fatal: unable to access 'x': The requested URL returned error: 403", True),
   ("fatal: unable to access 'x': The requested URL returned error: 503", True),
   ("fatal: unable to access 'x': Failed to connect to host port 443", True),
   ("error: RPC failed; curl 56 Recv failure: Connection reset by peer", True),

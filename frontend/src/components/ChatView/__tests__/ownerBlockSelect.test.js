@@ -1,5 +1,5 @@
-// Mounted contract for picking an answer in the open question block: a chosen
-// answer reads bolder without moving (ink, not width, as the drawer marks its
+// Mounted contract for picking an answer in the open question block: a picked
+// option reads bolder without moving (ink, not width, as the drawer marks its
 // current row), and a tap on a phone changes nothing but the pick, in one
 // frame: no press dip, no transient background, no remount, no size change.
 // The real App runs in Chromium against the quiet-turn fake backend
@@ -39,7 +39,7 @@ const block = page => page.locator('.owner-requests-row:not(.owner-requests-row-
 const option = (page, id, index) => block(page).locator(`[data-request-id="${id}"] .owner-requests__opt`).nth(index)
 
 // Every answer row of the block: its row box, its label box and ink.
-const rowFacts = page => block(page).evaluate(row => [...row.querySelectorAll('.owner-requests__opt, .owner-requests__own')].map(node => {
+const rowFacts = page => page.locator('.owner-requests:visible').evaluate(row => [...row.querySelectorAll('.owner-requests__opt, .owner-requests__own')].map(node => {
   const label = node.querySelector('.qcard__opt-label, textarea')
   const box = node.getBoundingClientRect()
   const text = label.getBoundingClientRect()
@@ -55,7 +55,7 @@ const rowFacts = page => block(page).evaluate(row => [...row.querySelectorAll('.
 const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
 for (const [device, viewport, mobile] of SIZES) {
-  test(`a chosen answer reads bolder without moving (${device})`, { skip }, async () => {
+  test(`picked options and submitted replies gain emphasis without moving (${device})`, { skip }, async () => {
     await withPage({ viewport, mobile }, async page => {
       const at = async (id, index) => {
         const target = option(page, id, index)
@@ -87,20 +87,19 @@ for (const [device, viewport, mobile] of SIZES) {
       // A different choice moves the ink, and nothing else.
       const rows = await at('r-tone', 0)
       assert.deepEqual(rows.filter(row => row.entry === 'r-tone').map(row => row.stroke), ['0.38px', '0px', '0px'])
-      // The reply, when its text is the answer: the same ink, and its box
-      // is the one it has with the same text unmarked.
+      // While editing, spellcheck can paint marked words without the stroke.
+      // Only the read-only reply gets it, without moving the row.
       const reply = block(page).locator('[data-request-id="r-note"] textarea')
       await reply.scrollIntoViewIfNeeded()
       await reply.fill('Thank the beta testers')
-      await page.waitForFunction(() => document.querySelector('[data-request-id="r-note"] .owner-requests__own--on'))
-      const inked = await rowFacts(page)
-      const unmark = await page.addStyleTag({ content: '.owner-requests__own--on .qcard__input { -webkit-text-stroke: 0 !important }' })
-      const plain = await rowFacts(page)
-      await unmark.evaluate(node => node.remove())
-      const note = rows => rows.find(row => row.entry === 'r-note')
-      assert.equal(note(inked).stroke, '0.38px')
-      assert.equal(note(plain).stroke, '0px')
-      assert.deepEqual({ ...note(inked), stroke: 0 }, { ...note(plain), stroke: 0 })
+      await page.waitForSelector('[data-request-id="r-note"] .owner-requests__own--on')
+      const note = async () => (await rowFacts(page)).find(row => row.entry === 'r-note')
+      const editing = await note()
+      assert.equal(editing.stroke, '0px')
+      assert.equal(await reply.evaluate(input => getComputedStyle(input).fontWeight), '400')
+      await block(page).locator('.qcard__submit').click()
+      await page.waitForSelector('[data-request-id="r-note"][data-state="sent"] textarea[readonly]')
+      assert.deepEqual(await note(), { ...editing, stroke: '0.38px' })
     })
   })
 }
@@ -242,6 +241,12 @@ for (const [device, viewport, mobile] of SIZES) {
     await withPage({ viewport, mobile, scale: mobile ? 3 : 1, query: 'chat=asks&oldMark=1' }, async page => {
       const trace = page.locator('.owner-requests-row--aside').first()
       await trace.waitFor()
+      const toggle = trace.locator('button.chat__tool-header')
+      const list = trace.locator('.owner-requests__trace-list')
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.isVisible(), false)
+      await toggle.click()
+      await list.waitFor({ state: 'visible' })
       // Captured first, so a build without the change still leaves its picture.
       if (process.env.QA_SHOTS_DIR) {
         await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
@@ -275,43 +280,10 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.equal(facts.overflow, 'ellipsis')
       const muted = await page.evaluate(value => { const probe = document.createElement('i'); probe.style.color = value; document.body.append(probe); const rgb = getComputedStyle(probe).color; probe.remove(); return rgb }, facts.muted)
       assert.equal(facts.color, muted, 'the prompts are grey')
-    })
-  })
-}
-
-// Before/after captures of picked answers, open and answered (only written
-// when QA_SHOTS_DIR is set; QA_SHOTS_PREFIX names them).
-for (const [device, viewport, mobile] of SIZES) {
-  test(`picked answers capture (${device})`, { skip: skip || (!process.env.QA_SHOTS_DIR && 'QA_SHOTS_DIR not set') }, async () => {
-    await withPage({ viewport, mobile, scale: mobile ? 3 : 1 }, async page => {
-      for (const [id, index] of [['r-tone', 1], ['r-publish', 0], ['r-channels', 0], ['r-channels', 2]]) {
-        const target = option(page, id, index).locator('.qcard__opt-label')
-        await target.scrollIntoViewIfNeeded()
-        await (mobile ? target.tap() : target.click())
-      }
-      await block(page).locator('[data-request-id="r-note"] textarea').fill('Thank the beta testers')
-      await page.evaluate(() => document.activeElement?.blur())
-      await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
-      const prefix = process.env.QA_SHOTS_PREFIX || 'select'
-      await block(page).evaluate(node => {
-        const scroller = node.closest('.chat__scroll')
-        scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
-        scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
-      })
-      await page.mouse.move(0, 0)
-      await settled(page)
-      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-open-${device}.png`) })
-      await block(page).locator('.qcard__submit').click()
-      await page.waitForSelector('[data-request-id="r-tone"][data-state="sent"]')
-      await settled(page)
-      const sent = page.locator('[data-request-id="r-tone"][data-state="sent"]').first()
-      await sent.evaluate(node => {
-        const scroller = node.closest('.chat__scroll')
-        scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
-        scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24
-      })
-      await settled(page)
-      await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-sent-${device}.png`) })
+      await toggle.press('Enter')
+      await list.waitFor({ state: 'hidden' })
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await block(page).isVisible(), true, 'the open requests remain actionable')
     })
   })
 }

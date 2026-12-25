@@ -405,6 +405,17 @@ test('a new turn leaves the old answer’s line to its own reply', () => {
   assert.deepEqual([...footers.byGroup.values()].map(footer => [footer.group.start, footer.state]), [[3, 'working']])
 })
 
+test('a page that stops short of the latest message gives its cut-off last reply no footer', () => {
+  const messages = [ownerRow, row('a'), ownerRow, row('b')]
+  const replyGroups = assistantReplyGroups(messages)
+  // Detached windows report no last visible row (ChatView's tail-only rule).
+  const detached = replyFooters({ messages, replyGroups, lastVisibleIndex: -1, endsBeforeLatest: true })
+  assert.deepEqual([...detached.byGroup.values()].map(footer => [footer.group.start, footer.state]), [[1, 'settled']],
+    'the reply an owner row closes keeps its footer; the one at the page end waits for the next page')
+  const attached = replyFooters({ messages, replyGroups, lastVisibleIndex: 3 })
+  assert.deepEqual([...attached.byGroup.values()].map(footer => footer.group.start), [1, 3])
+})
+
 test('a visible owner send leaves the earlier answer complete, even under a stale live selection', () => {
   const messages = [ownerRow, row('a'), ownerRow]
   const replyGroups = assistantReplyGroups(messages)

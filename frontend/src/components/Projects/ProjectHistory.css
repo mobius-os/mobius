@@ -1,0 +1,49 @@
+/* A project's saved versions: rows as the sidebar's change rows, with who made
+   each under its title, and one opened in the main pane. */
+.project-finder-side .project-versions .project-versions__row { min-height: 44px; }
+.project-finder-side .project-versions .project-versions__row > .project-tree__main { padding-left: 12px; cursor: default; }
+.project-finder-side .project-versions button.project-tree__main { cursor: pointer; }
+.project-versions .project-tree__name { white-space: normal; }
+.project-versions__title { display: block; line-height: 1.35; overflow-wrap: anywhere; }
+.project-versions__row .project-tree__name small { display: block; overflow: hidden; color: var(--muted); font-size: 12px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+.project-versions__row--undone .project-versions__title { color: var(--muted); text-decoration: line-through; font-weight: 400; }
+.project-versions__row--undone .project-finder__diff-total { opacity: .45; }
+.project-versions__more { align-self: flex-start; margin: 6px 0 0; padding: 8px 12px; border: 0; border-radius: 6px; color: var(--muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
+.project-versions__more:hover { color: var(--text); background: var(--surface); }
+
+.project-version { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.project-version__title { flex: 1 1 96px; min-width: 0; display: flex; align-items: baseline; gap: 10px; padding: 0 6px; overflow: hidden; white-space: nowrap; }
+.project-version__title strong { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-version__title span { overflow: hidden; color: var(--muted); text-overflow: ellipsis; }
+.project-version__files { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 32px; }
+.project-version__files > :first-child { margin-top: 12px; }
+/* The files are the shared change viewer's cards (DiffView), as in a chat's
+   Changes and the update review, in one scrolling pane: an open file's row
+   stays in view while its lines are read. */
+.project-version .file-diff-list { overflow: clip; }
+.project-version .file-diff-list__item > :first-child { position: sticky; top: 0; z-index: 1; background: var(--bg); box-shadow: 0 1px var(--border); }
+.project-version .file-diff-list__panel { max-height: none; overflow: visible; }
+.project-version .project-file-diff { padding: 0; overflow: visible; }
+.project-version .project-file-diff > p { margin: 0; padding: 10px 12px; }
+.project-version .project-file-diff .diff-view { border: 0; border-radius: 0; }
+.project-version .project-split-diff { overflow: auto hidden; background: var(--bg); }
+.project-version__file-actions { flex: none; display: flex; gap: 2px; }
+.project-version__file-actions button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px; color: var(--muted); background: transparent; cursor: pointer; }
+.project-version__file-actions button:hover { color: var(--text); background: var(--surface-2); }
+.project-version__file-actions button[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
+.project-version--undone .file-diff-list__panel { opacity: .5; }
+.project-version__aside { overflow-wrap: anywhere; }
+.project-version__note { display: grid; gap: 10px; justify-items: start; margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--surface); font-size: 13px; line-height: 1.5; }
+.project-version__note p { margin: 0; }
+.project-version__note button { min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-2); font: inherit; font-weight: 500; cursor: pointer; }
+/* A phone's bar already names the change. */
+.project-workspace--compact .project-version__title strong { display: none; }
+@media (hover: none) {
+  .project-version__note button, .project-versions__more { min-height: 44px; }
+  .project-version__file-actions button { width: 44px; height: 44px; }
+}
+
+/* What the project's own Git has not committed yet: one quiet row above the
+   saved changes, in their type. */
+.project-finder__changes-view > .project-finder__changes { margin-bottom: 6px; }
+.project-finder__changes-view > .project-finder__changes > summary { min-height: 40px; padding: 0 12px; font-size: 14px; font-weight: 400; }

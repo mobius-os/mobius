@@ -12,8 +12,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app import activity, app_consent, models, theme
-from app.app_capabilities import passive_block_module_digest
+from app import activity, app_consent, app_git, models, theme
+from app.app_capabilities import (
+  device_asset_origins,
+  named_asset_origins,
+  normalize_runtime_capabilities,
+  passive_block_module_digest,
+)
 from app.config import get_settings
 from app.database import get_db
 from app.deps import authorize_app_module_token, get_current_owner
@@ -28,22 +33,117 @@ router = APIRouter()
 _DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _SPEECH_MODEL_CAPABILITY = "device.speech-models"
 _DEVICE_ASSET_USER_AGENT = "Mobius/1.0 (device asset relay)"
+# The shell, not the app, picks the speech-model URLs: the public Voice release
+# on GitHub, which answers with a redirect to GitHub's release-asset CDN. These
+# hosts are the redirect policy for those catalog URLs only; they are never
+# merged into an app's own reviewed asset origins.
+_SPEECH_MODEL_ORIGINS = (
+  "https://github.com",
+  "https://release-assets.githubusercontent.com",
+  "https://objects.githubusercontent.com",
+)
+# The files of the shell's speech catalog (`speechModelAssets.js`), the only
+# URLs the speech redirect policy covers. A release attachment that is not
+# listed here gets no special treatment however its path looks; a test pins
+# this list to the shell's catalog.
+_SPEECH_RELEASE_ROOT = "https://github.com/mobius-os/app-voice/releases/download/models-v2"
+_SPEECH_MODEL_FILES = (
+  "english-alba.safetensors",
+  "english-azelma.safetensors",
+  "english-cosette.safetensors",
+  "english-eponine.safetensors",
+  "english-fantine.safetensors",
+  "english-javert.safetensors",
+  "english-jean.safetensors",
+  "english-marius.safetensors",
+  "english-q8.gguf",
+  "english-tokenizer.model",
+  "german-juergen.safetensors",
+  "german-q8.gguf",
+  "german-tokenizer.model",
+  "italian-giovanni.safetensors",
+  "italian-q8.gguf",
+  "italian-tokenizer.model",
+  "portuguese-q8.gguf",
+  "portuguese-rafael.safetensors",
+  "portuguese-tokenizer.model",
+  "spanish-lola.safetensors",
+  "spanish-q8.gguf",
+  "spanish-tokenizer.model",
+)
+_SPEECH_MODEL_URLS = frozenset(f"{_SPEECH_RELEASE_ROOT}/{name}" for name in _SPEECH_MODEL_FILES)
 
 
-def _device_asset_declaration(app: models.App) -> dict:
+def _declared_v1(value: object) -> dict | None:
+  return value if isinstance(value, dict) and value.get("version") == 1 else None
+
+
+def _app_asset_origins(app: models.App) -> list[str]:
+  """The origins this app's own asset requests may use.
+
+  The stored contract answers, except for a local app whose contract names no
+  download sites: the previous release's metadata save rebuilds that contract
+  without `download_origins`, which would swap the reviewed sites for the
+  `network.direct` ones. The save leaves `source_commit` alone, so the applied
+  `mobius.json` still says whether sites were named. If it cannot be read,
+  nothing is reachable until the source is applied (reviewed) again.
+  """
+  contract = app.capability_contract
+  if app.manifest_url or not app.source_commit or named_asset_origins(contract):
+    return device_asset_origins(contract)
+  raw = app_git.ref_file(app.source_dir, app.source_commit, "mobius.json")
+  if raw is None:
+    return []
+  try:
+    applied = {"runtime": normalize_runtime_capabilities(json.loads(raw))}
+  except ValueError:
+    return []
+  return named_asset_origins(applied) or device_asset_origins(contract)
+
+
+def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
+  """The app's reviewed asset declaration, the origins its own asset requests
+  may fetch from, and whether it may also download shell-owned speech models."""
   contract = app.capability_contract
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  declaration = None
-  if isinstance(runtime, dict):
-    declaration = runtime.get(_DEVICE_ASSET_CAPABILITY)
-    if not isinstance(declaration, dict):
-      declaration = runtime.get(_SPEECH_MODEL_CAPABILITY)
-  if not isinstance(declaration, dict) or declaration.get("version") != 1:
+  runtime = runtime if isinstance(runtime, dict) else {}
+  cache = _declared_v1(runtime.get(_DEVICE_ASSET_CAPABILITY))
+  speech = _declared_v1(runtime.get(_SPEECH_MODEL_CAPABILITY))
+  declaration = cache or speech
+  if declaration is None:
     raise HTTPException(
       status_code=403,
       detail="This app has not declared device asset storage or speech-model management.",
     )
-  return declaration
+  origins = _app_asset_origins(app) if cache else []
+  return declaration, origins, speech is not None
+
+
+def _origins_for_download(url: str, app_origins: list[str], speech_models: bool) -> list[str]:
+  """The origins ``url`` and its redirects may use.
+
+  A speech-model manager gets the release-CDN policy only for the exact
+  catalog files the shell downloads; every other request, including one from
+  an app that also holds speech access, stays on the app's reviewed origins.
+  """
+  if speech_models and url in _SPEECH_MODEL_URLS:
+    return list(_SPEECH_MODEL_ORIGINS)
+  return app_origins
+
+
+def _origin_of(url: str) -> str:
+  """``url``'s origin in the form reviewed origins use, or "" if it has none."""
+  parsed = urlparse(url)
+  try:
+    port = parsed.port
+  except ValueError:
+    return ""
+  host = (parsed.hostname or "").lower()
+  return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
+
+
+def _origin_allowed(url: str, allowed_origins: list[str]) -> bool:
+  return _origin_of(url) in allowed_origins
 
 
 def _parse_content_range(value: str | None) -> tuple[int, int, int | None] | None:
@@ -68,12 +168,26 @@ def _is_https_device_asset_url(url: str) -> bool:
   )
 
 
+def _origin_not_reviewed(message: str) -> HTTPException:
+  """The 403 for a host outside the app's reviewed download origins.
+
+  The code is what lets the shell tell this policy refusal from any other
+  403, without reading the message.
+  """
+  return HTTPException(403, {"code": "origin_not_reviewed", "message": message})
+
+
 async def _open_device_asset_range(
   url: str,
   offset: int,
   length: int,
+  allowed_origins: list[str],
 ) -> tuple[httpx.AsyncClient, httpx.Response, int | None]:
-  """Open one exact public byte range without retaining it on the server."""
+  """Open one exact public byte range without retaining it on the server.
+
+  Every redirect hop must stay on a reviewed origin, or the first reviewed
+  host could bounce the owner's server to any public site.
+  """
   current_url = url
   client = pinned_client(
     timeout=httpx.Timeout(60.0, connect=20.0),
@@ -114,6 +228,8 @@ async def _open_device_asset_range(
         current_url = urljoin(current_url, location)
         if not _is_https_device_asset_url(current_url):
           raise HTTPException(502, "Device asset redirect requires a public HTTPS URL.")
+        if not _origin_allowed(current_url, allowed_origins):
+          raise _origin_not_reviewed("Device asset redirect left the reviewed hosts.")
         continue
 
       content_encoding = upstream.headers.get("content-encoding", "identity")
@@ -171,7 +287,10 @@ async def relay_device_asset_range(
   before retaining each chunk in browser Cache Storage.
   """
   app = live_app_or_404(db, app_id)
-  declaration = _device_asset_declaration(app)
+  # Off the event loop: the grant may read the app's applied source.
+  declaration, app_origins, speech_models = await asyncio.to_thread(
+    _device_asset_grant, app,
+  )
   limits = declaration.get("limits") or {}
   max_asset_bytes = int(limits.get("max_asset_bytes") or 0)
   max_chunk_bytes = int(limits.get("max_chunk_bytes") or 0)
@@ -179,9 +298,14 @@ async def relay_device_asset_range(
     raise HTTPException(413, "Requested device asset range exceeds its reviewed limit.")
   if not _is_https_device_asset_url(url):
     raise HTTPException(400, "Device assets require a public HTTPS URL.")
+  allowed_origins = _origins_for_download(url, app_origins, speech_models)
+  if not _origin_allowed(url, allowed_origins):
+    raise _origin_not_reviewed("This asset host was not reviewed for this app.")
   db.close()
 
-  client, upstream, total_bytes = await _open_device_asset_range(url, offset, length)
+  client, upstream, total_bytes = await _open_device_asset_range(
+    url, offset, length, allowed_origins,
+  )
   if total_bytes is not None and total_bytes > max_asset_bytes:
     await upstream.aclose()
     await client.aclose()

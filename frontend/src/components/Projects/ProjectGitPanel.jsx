@@ -14,9 +14,9 @@ import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import Spinner from '../ui/Spinner.jsx'
 import './ProjectGitPanel.css'
 
-// Project settings' Version control section. `onClose` leaves settings once a
-// contribution chat has opened beside it.
-export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
+// Project settings' History and GitHub page. A contribution chat opens as its
+// own tab.
+export default function ProjectGitPanel({ project, onOpenChat }) {
   const preparationIntent = useRef(null)
   const queryClient = useQueryClient()
   const [repository, setRepository] = useState('')
@@ -46,7 +46,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
       const chat = await prepareProjectContribution(api, project, preparationIntent.current)
       await queryClient.invalidateQueries({ queryKey: ['chats'] })
       onOpenChat?.(chat)
-      onClose?.()
     } catch (cause) {
       setError(cause?.message || 'Could not prepare this Project privately.')
     } finally { setBusy('') }
@@ -65,21 +64,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
       setNotice('GitHub repository connected. Fetch to compare its branch.')
     } catch (cause) {
       setError(cause?.message || 'Could not connect that repository.')
-    } finally { setBusy('') }
-  }
-
-  async function initialize() {
-    if (busy) return
-    setBusy('initialize'); setError(''); setNotice('')
-    try {
-      await jsonOrThrow(await api.projects.initGit(project.id), 'Versioning failed:')
-      await Promise.all([
-        statusQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ['projects', 'git', project.id] }),
-      ])
-      setNotice('Local versioning is ready. Commit a snapshot from Files, then connect a repository here.')
-    } catch (cause) {
-      setError(cause?.message || 'Could not start versioning for this project.')
     } finally { setBusy('') }
   }
 
@@ -111,20 +95,20 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
   return (
     <div className="project-git">
         <div className="project-git__body">
-          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading project history…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
+          {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading GitHub status…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
             <section className={`project-git__summary is-${summary.tone}`}>
               <span>{summary.tone === 'ready' ? <Check size={16} /> : <GitBranch size={16} />}</span>
               <div><strong>{summary.title}</strong><p>{summary.copy}</p></div>
             </section>
 
-            {!status?.available ? <section className="project-git__guidance"><h3>Start with local versioning</h3><p>Create a private project history first. You can review and commit the current files before anything is connected or published.</p><button type="button" disabled={!!busy} onClick={() => void initialize()}><GitBranch size={14} /> {busy === 'initialize' ? 'Starting…' : 'Start versioning'}</button></section> : !status.connected ? <section>
+            {!status?.connected ? <section>
               <div className="project-git__section-head"><h3>Connect repository</h3><span>Owner only</span></div>
               <form className="project-git__connect" onSubmit={connect}>
                 <label htmlFor="project-git-repository">GitHub repository</label>
                 <div><Github size={16} /><input id="project-git-repository" value={repository} maxLength={200} placeholder="owner/repository" onChange={event => setRepository(event.target.value)} /></div>
                 <button type="submit" disabled={busy === 'connect' || !repository.trim()}>{busy === 'connect' ? 'Connecting…' : 'Connect repository'}</button>
               </form>
-              {!status.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
+              {!status?.github_connected && <p className="project-git__boundary">GitHub sign-in is not connected yet. You can attach the repository now, but Fetch and Push stay locked until you connect GitHub in Contribute.</p>}
             </section> : <>
               <section className="project-git__guidance">
                 <h3>Propose changes</h3>
@@ -147,7 +131,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
                   <button type="button" className="is-primary" disabled={!!busy || !actions.push} aria-expanded={pushReview} onClick={() => setPushReview(true)}><ArrowUp size={14} />{busy === 'push' ? 'Pushing…' : 'Review & push'}</button>
                 </div>
                 {pushReview && <div className="project-git__push-review" role="group" aria-label="Confirm GitHub push">
-                  <div><strong>Publish {status.ahead} {status.ahead === 1 ? 'commit' : 'commits'}?</strong><p>Destination: <code>{status.repository}:{status.push_branch}</code>. Uncommitted files and generated build output stay local.</p></div>
+                  <div><strong>Publish {status.ahead} {status.ahead === 1 ? 'commit' : 'commits'}?</strong><p>Destination: <code>{status.repository}:{status.push_branch}</code>. Uncommitted changes stay local; anything already committed, including generated output, is published.</p></div>
                   <div><button type="button" disabled={!!busy} onClick={() => setPushReview(false)}>Cancel</button><button type="button" className="is-primary" disabled={!!busy} onClick={() => void run('push')}>{busy === 'push' ? 'Pushing…' : `Push ${status.ahead}`}</button></div>
                 </div>}
                 </details>
@@ -156,7 +140,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
               {status.commits?.length > 0 && <section>
                 <div className="project-git__section-head"><h3>Outgoing commits</h3><span>{status.commits.length}{status.ahead > status.commits.length ? ` of ${status.ahead}` : ''}</span></div>
                 <div className="project-git__commits">{status.commits.map(commit => <div key={commit.id}><code>{commit.id}</code><span>{commit.subject}</span></div>)}</div>
-                <p className="project-git__review-note">Only these committed snapshots are published. Uncommitted files and generated build output are never included.</p>
+                <p className="project-git__review-note">Push publishes every outgoing commit in full, including any generated output already committed. Uncommitted changes stay local.</p>
               </section>}
             </>}
           </>}

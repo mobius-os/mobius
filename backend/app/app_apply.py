@@ -70,7 +70,8 @@ _STATIC_ASSETS_BACKUP_ASSET_PREFIX = "assets"
 _STATIC_ASSETS_BACKUP_METADATA_PREFIX = "metadata"
 _LOCAL_PACKAGE_WARNING = (
   "Local package declarations are active, including permissions, schedules, "
-  "and skills; a future reviewed Store update may replace them."
+  "and skills; a Store update merges its changes into them until mobius.json "
+  "is edited again."
 )
 
 STORE_LOCAL_PACKAGE_DIVERGED = (
@@ -603,6 +604,7 @@ def _apply_local_manifest_runtime(
     tools=list(manifest.get("tools") or []),
     model_provider=manifest.get("model_provider"),
     agent_access=manifest.get("agent"),
+    setup=manifest.get("setup"),
   )
 
 

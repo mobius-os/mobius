@@ -21,6 +21,22 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.
 
+## Interface details
+
+For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`).
+
+- **Text and the control opposite it share one centre line.** Centre the row
+  (`align-items: center`). Never align a heading to the bottom of a taller
+  button, or pin a button to the top of its row; rows of one list use one rule.
+- **A control looks like its neighbours.** Same height, text size, weight and
+  outline: a picker beside small buttons is drawn as a small button.
+- **The touch area is not the drawn size.** On coarse pointers extend it to
+  44px invisibly. In new controls drawn with smaller text, put the 16px that
+  stops iOS zooming on focus behind `@supports (-webkit-touch-callout: none)`,
+  not behind a width query.
+- **Measure, don't eyeball.** Compare the centres from `getBoundingClientRect()`
+  at phone and desktop width, for every row on the screen you changed.
+
 ## Code invariants
 
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
@@ -46,12 +62,26 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   experiments) in a separate worktree (`git -C /data/platform worktree add
   <dir> <branch>`) or the checkouts `scripts/upstream-prep.sh` and Contribute
   create, and remove it when done. Never `git checkout` or `git switch`
-  another branch in the served clone itself.
+  another branch in the served clone itself, and never check `main` out in
+  another worktree: the updater can then no longer put the served clone back
+  on it. If an update refuses because `main` is open elsewhere, free it in
+  that worktree without discarding its changes and leave a detached served
+  clone as it is; the updater reattaches it and keeps its commits.
+  Several chats may edit the served clone at once, so its uncommitted changes
+  may be another chat's: never stash, hard-reset, clean or check files out
+  over them. To compare or test without your change, use a separate worktree.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner
-  settles an approval, restart or secret. Do not add a second answer role or
-  token hierarchy.
+  settles an approval, restart, edit mode request or secret. Do not add a
+  second answer role or token hierarchy.
+- **Owner-typed provenance.** A message counts as the owner's own words
+  (citable as their approval of a guarded GitHub action) only through the
+  `_owner_typed` stamp the chat writer puts on the stored row when the send
+  passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
+  owner and the exact words (`owner_typed_messages.py`). Only the writer
+  stamps; it strips any stamp a caller supplies, and a whole-transcript
+  replacement keeps only stamps already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the
@@ -65,6 +95,19 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   agent to replay the restart. Any later ready boot resumes every chat with a
   linked restart independently, and each resumed agent verifies whether its
   changes loaded.
+- **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
+  itself" (Settings › Customization) covers the working tree of
+  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  it: no `/data/.platform-edit-mode.json` means on (an instance that existed
+  before the switch), and creating the first owner writes it off. Only the
+  owner's own input turns it on, from Settings or with Turn on on an
+  `edit_mode` request; an owner's typed message asking for a Möbius change
+  allows it in that chat and its helpers only, until they pick Not now there
+  or turn the switch off again. While it is off, each turn
+  says so and Claude's file tools refuse to write the tree; Bash and Codex
+  get the turn's words only. Platform-owned writers stay outside it: the
+  updater runs as server code, and the chat an update binds to merge its
+  changes is allowed.
 - **Schema migrations.** SQLAlchemy `create_all` creates missing tables but never
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
@@ -126,7 +169,9 @@ reason to hide or skip validation. Inside Möbius:
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
-  plans run only focused tests, never a full suite or coverage;
+  plans run only focused tests, never a full suite or coverage. When the
+  browser test dependencies are installed, `wt-npm.sh` uses the image's
+  managed Chromium unless you set `CHROME_BIN` yourself;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
@@ -139,7 +184,9 @@ reason to hide or skip validation. Inside Möbius:
   `-n`, `MOBIUS_TEST_CONCURRENCY` or `MOBIUS_TEST_WORKERS` to push past them.
   A refusal (exit 75), `Terminated`, `node down` or an OOM kill means stop and
   report, not retry harder; never detach a run with `nohup` or `setsid` to
-  outlive a stop. A component test that
+  outlive a stop. Stop only processes you started, by exact PID: a broad
+  `pkill -f` pattern such as `pytest`, `node` or `vite` also kills other
+  chats' runs in the same container. A component test that
   renders through Vite creates its server with `createSsrRenderServer` from
   `frontend/src/lib/__tests__/ssrRenderServer.mjs`, never with `createServer`
   directly;
@@ -148,16 +195,22 @@ reason to hide or skip validation. Inside Möbius:
   lock-matched environment or hosted checks for that contract. When it refuses
   because the checkout locks different backend Node tools, set
   `MOBIUS_WT_PYTEST_NODE_DRIFT=1` only for tests that never compile an app, and
-  say so in the PR text; and
+  say so in the PR text;
+- when a test or probe runs a provider CLI (`claude`, `codex`), point it at
+  scratch state: `CLAUDE_CONFIG_DIR="$(mktemp -d)" CODEX_HOME="$(mktemp -d)"
+  <command>`. The inherited values are the live sign-in every chat uses, and a
+  probe can rewrite or sign out of it; and
 - for concurrency or ordering, persistence, auth or security, migrations,
   provider protocols, dependency/runtime changes, or broad cross-cutting work,
   explicitly recommend opening or updating a **Draft PR** through Contribute,
   letting its hosted checks run, and using **Request review** once they pass.
 
 `scripts/test.sh --backend` remains for a Docker-capable contributor host. The
-hosted pull-request checks give full-suite evidence for the exact reviewed
-commit without merging it, and the merge queue remains the unconditional
-authoritative gate. To diagnose failed checks, run
+hosted pull-request checks run the backend and frontend suites the change can
+affect, and the merge queue runs both in full. Neither runs the browser suite:
+`browser-tests.yml` runs it on `main` once a day. When a change could break what
+a browser test covers, or edits one, start that workflow on its branch before
+merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
 ## Preparing a change for upstream
@@ -228,9 +281,11 @@ maintainer steps behind them.
   Both open a root-owned cutover challenge, ask the running worker to park and
   nonce-bind exact active chat runs, then let Docker perform the only stop. A
   failed replacement re-arms the same receipt for one rollback boot. A raw
-  `docker compose up --force-recreate`, `docker restart`, or direct replacement
-  bypasses that handoff and falls back to manual Resume after boot. Unexpected
-  crashes stay manual by design; never make arbitrary boots look planned.
+  `docker compose up --force-recreate`, `docker restart`, machine reboot or
+  direct replacement bypasses that handoff: active chats get about five seconds
+  to pause, and continue only if the next boot follows within ten minutes.
+  Unexpected crashes stay manual by design; never make arbitrary boots look
+  planned.
 - **Cutover helper.** The running image must already contain the frozen
   `external-cutover-v1` helper. The first upgrade from an older image cannot
   manufacture that root capability; `deploy-prod.sh` reports when it uses the

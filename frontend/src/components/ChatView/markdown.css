@@ -59,6 +59,34 @@
   line-height: 1.6;
 }
 
+/* A live block is only a window onto what the agent drew: the chat shows
+   through, and one quiet line below names it. */
+.md-live { margin: 4px 0; padding: 0 8px; }
+/* The page inside keeps 2px clear for focus rings. */
+.md-live__view { position: relative; margin: 0 -2px; overflow: hidden; transition: height .15s ease-out; }
+.md-live__view iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+.md-live__by {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.md-live__by button {
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+@media (pointer: coarse) { .md-live__by button { min-height: 44px; } }
+@media (prefers-reduced-motion: reduce) { .md-live__view { transition: none; } }
+.chat__text--assistant:has(.md-live) { align-self: stretch; width: 100%; }
+
 .md-code-copy {
   position: absolute;
   right: 7px;
@@ -170,10 +198,11 @@
   background: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
+/* Automatic width: the table fills the chat and its columns wrap to fit, so
+   only a table whose unbreakable content is wider than the chat scrolls. */
 .md-table {
   border-collapse: collapse;
   font-size: 13px;
-  width: max-content;
   min-width: 100%;
 }
 
@@ -188,13 +217,22 @@
 }
 
 .md-table-cell {
-  /* Bound prose without squeezing short columns or letting unbroken code
-     spill over its neighbours: min-content keeps those spans inside the cell. */
+  /* Shrink-to-fit: a prose column asks for at most 32ch, so long prose cannot
+     squeeze short columns, yet a narrow chat can still wrap it down to its
+     longest word. min-content keeps unbroken code inside its own cell, and
+     inline-block lets the cell's text-align place it. */
   display: inline-block;
   vertical-align: top;
-  width: max-content;
   max-width: 32ch;
   min-width: min-content;
+}
+
+/* A table that cannot fit even with its prose wrapped to the longest word
+   scrolls anyway, so its cells take their natural width up to the 32ch cap
+   rather than one or two words per line (useTableScrollbar sets the class). */
+.md-table-wrap--scrolls .md-table,
+.md-table-wrap--scrolls .md-table-cell {
+  width: max-content;
 }
 
 /* Prose wraps, but ids, versions and commands in code spans stay whole; a
@@ -278,10 +316,14 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   display: block;
   /* A definite preferred width participates in a short reply's intrinsic
      sizing; a percentage inside min() collapses until image bytes arrive. */
+  /* One height drives both the portrait fit and the hard cap. A missing
+     ratio invalidates the fit variable, leaving the permanent fallback. */
+  --md-image-cap: min(480px, calc(var(--keyboard-free-height, 100dvh) * 0.6));
+  --md-image-fit-width: clamp(120px, calc(var(--md-image-cap) * var(--md-image-ratio)), 520px);
   width: var(--md-image-fit-width, 520px);
   max-width: 100%;
   aspect-ratio: var(--md-image-ratio, 4 / 3);
-  max-height: min(60dvh, 480px);
+  max-height: var(--md-image-cap);
   border-radius: 8px;
   background: transparent;
   border: 0;
@@ -377,9 +419,9 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 /* Assistant rows use align-items:flex-start so ordinary prose stays only as
    wide as its contents. An image-only reply has no intrinsic text width,
-   though, and a percentage-sized rail would otherwise collapse to 0px (or to
-   the width of a short lead-in sentence). Stretch only gallery-bearing reply
-   blocks so the rail can use the transcript's available width. */
+   though, and a percentage-sized rail would otherwise collapse to 0px (or
+   to the width of a short lead-in sentence). Stretch only gallery-bearing
+   reply blocks so they can use the transcript's width. */
 .chat__text--assistant:has(.md-image-gallery) {
   align-self: stretch;
   width: 100%;
@@ -647,12 +689,21 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   .md-app-card__visual { height: 7.5rem; min-height: 7.5rem; }
 }
 
+.md-notice {
+  margin: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+}
+
 /* Native generated pictures share Markdown's full-size viewer, not upload thumbs.
    They align with the prose column (.md-paragraph's inset) and sit as their
    own reading block under the step that made them. */
 .chat__generated-image { display: block; width: 100%; padding-left: 8px; }
 .chat__attach-images:has(.chat__generated-image) { flex-direction: column; width: 100%; }
-.chat__tools + .chat__attachments:has(.chat__generated-image) {
+.chat__tools + .chat__attachments:has(.chat__generated-image),
+.chat__reply-fold-part + .chat__attachments:has(.chat__generated-image) {
   margin-top: var(--activity-row-gap, 4px);
 }
 .chat__attachments:has(.chat__generated-image) + * { margin-top: 0.75rem; }

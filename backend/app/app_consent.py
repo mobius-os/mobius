@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from app import cron_tz, models
+from app.app_capabilities import DEVICE_ASSET_CAPABILITY, device_asset_origins
 
 ROWS_VERSION = 1
 
@@ -35,8 +36,8 @@ BASELINE = (
 CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-  "channels_manage", "spend_credits",
-  "agent_start", "project_builders", "workspace.screen-control",
+  "channels_manage", "store_review", "spend_credits",
+  "agent_start", "project_builders", "setup", "workspace.screen-control",
 })
 
 _CHAT_TEXT = {
@@ -88,6 +89,10 @@ _FLAGS = (
   ("channels_manage", "channels_manage", "Manage your outside channels",
    "Can add and remove the Slack, Discord, ntfy and webhook channels Möbius "
    "posts to, choose which notifications they get, and post to them."),
+  ("store_review", "store_review", "Review apps for the App Store",
+   "Can take the app versions that wait for the App Store's review, approve or "
+   "reject them, and list official apps. mobius.you accepts this only from the "
+   "Möbius it named as the Store's reviewer."),
   ("location_history_read", "location_history_read", "See your location history",
    "Can read the locations your phone recorded."),
   ("helper_activity_read", "helper_activity_read", "Read helper activity",
@@ -202,6 +207,29 @@ def _agent_tool(name: str, private_data: bool) -> dict[str, Any]:
           "warning": tool.sends_out if tool.sends_out and private_data else None}
 
 
+def _setup_row(setup: dict[str, Any]) -> dict[str, Any] | None:
+  """The scripts and system packages an app restores after every start.
+
+  ``scope`` keeps each one exactly as declared, so a new script, a new package
+  or another version requirement asks again and a dropped one asks nothing.
+  """
+  steps, packages = setup.get("steps") or [], setup.get("apt") or []
+  text = []
+  if steps:
+    text.append(
+      f"Runs {', '.join(steps)} as soon as you allow it and each time Möbius "
+      "starts, with the same access as Möbius itself."
+    )
+  if packages:
+    text.append(f"Installs system packages: {', '.join(packages)}.")
+  if not text:
+    return None
+  return _row(
+    "setup", "Run setup scripts" if steps else "Install system packages", " ".join(text),
+    scope=[*(f"step:{path}" for path in steps), *(f"apt:{package}" for package in packages)],
+  )
+
+
 def rows_from_contract(
   contract: dict[str, Any] | None,
   *,
@@ -266,6 +294,9 @@ def rows_from_contract(
       rank=2 if scheduled else 1,
       scope=["initialize_on_install"] if initialize else None,
     ))
+  setup_row = _setup_row(contract.get("setup") or {})
+  if setup_row is not None:
+    rows.append(setup_row)
   agent_row = _agent_row(agent)
   if agent_row is not None:
     rows.append(agent_row)
@@ -312,6 +343,10 @@ def rows_from_contract(
   for capability, declaration in sorted((contract.get("runtime") or {}).items()):
     if not isinstance(declaration, dict):
       continue
+    if capability == DEVICE_ASSET_CAPABILITY:
+      # The sites downloads may reach include the `network.direct` ones an
+      # omitted list falls back to, so the owner reads them either way.
+      declaration = {**declaration, "origins": device_asset_origins(contract) or None}
     origins = declaration.get("origins")
     rows.append(_row(
       capability, str(declaration.get("title") or capability),
@@ -672,34 +707,117 @@ def _agent_update(
   }
 
 
-def build_request(db: Session, app: models.App) -> dict[str, Any]:
-  """What the popup shows: only the rows not yet accepted, with context."""
+def creator_review_targets(app: models.App) -> list[str]:
+  """The ``seller:`` creators this review names, whose labels the service supplies."""
+  return sorted({
+    target for row in needed_rows(app) if row["id"] == "spend_credits"
+    for target in row.get("scope", []) if target.startswith("seller:")
+  })
+
+
+def _review_digest(rows: list[dict[str, Any]], labels: dict | None) -> str:
+  scope = request_digest(rows)
+  if not labels:
+    return scope
+  # The stable grant survives later renames, but this answer attests to the
+  # credits wallets and service shown on this review.
+  message = json.dumps([scope, sorted(labels.items())], separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def _bind_review(app: models.App, contract: str) -> str:
+  """Bind the full contract and wallet labels to this particular update.
+
+  The owner sees only the additions. Pin the earlier acceptance as well:
+  a revocation, replacement or new answer must never expand an old review.
+  Context notes and wording are not permissions.
+  """
+  message = json.dumps([
+    app.install_id, app.package_id, app.token_nonce, app.accepted_consent,
+    contract, request_digest(needed_rows(app)),
+  ], sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def accept_review(app: models.App, digest: str, *, creator_labels: dict) -> bool:
+  """Verify the owner's review on the locked installation before accepting."""
+  contract = _review_digest(current_rows(app), creator_labels)
+  if not app.install_id or digest != _bind_review(app, contract):
+    return False
+  return accept(app, contract, creator_labels=creator_labels)
+
+
+def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
+  """A ``spend_credits`` row naming each creator by its trusted wallet label.
+
+  A ``seller:`` creator missing from ``labels`` could not be checked at the
+  credits service, so it is named as unverified, never by anything the app
+  sent.
+  """
+  names = []
+  for target in row["scope"]:
+    priced_app = target.partition("/")[2]
+    if target in labels:
+      alias, host, _pairing = labels[target]
+      names.append(f"the credits wallet @{alias} on {host} ({priced_app})")
+    elif target.startswith("seller:"):
+      names.append(f"a creator not yet verified ({priced_app})")
+    elif target.startswith("*/"):
+      names.append(_payee(target))
+    else:
+      names.append(f"{target} (legacy handle; not eligible for listing-bound Pay)")
+  return {**row, "text": "Its service can request Pay for: " + ", ".join(names) + "."}
+
+
+def build_request(db: Session, app: models.App, *, creator_labels: dict | None = None,
+                  creator_issue: dict | None = None) -> dict[str, Any]:
+  """What the popup shows: only the rows not yet accepted, with context.
+
+  ``creator_labels`` (``credits_client.creator_review_labels``) names each
+  ``seller:`` creator by the credits wallet the paired service knows now.
+  ``creator_issue`` (``{code, message}``) says why they could not be read:
+  the review still shows, as ``blocked``, and cannot be accepted until the
+  creators can be checked again.
+  """
   held = _holders(db, app)
+  rows = [
+    _agent_update(row, accepted_rows(app)) if row.get("group")
+    else {**row, "note": _note(row, held)}
+    for row in needed_rows(app)
+  ]
+  if creator_review_targets(app):
+    rows = [_creator_names(row, creator_labels or {}) if row["id"] == "spend_credits" else row
+            for row in rows]
   return {
     "app_id": app.id,
     "app_name": app.name,
     "app_description": app.description,
-    "digest": request_digest(current_rows(app)),
+    "digest": _bind_review(app, _review_digest(current_rows(app), creator_labels)),
     "is_update": accepted_rows(app) is not None,
-    "rows": [
-      _agent_update(row, accepted_rows(app)) if row.get("group")
-      else {**row, "note": _note(row, held)}
-      for row in needed_rows(app)
-    ],
+    "rows": rows,
     "baseline": BASELINE,
+    **({"blocked": creator_issue} if creator_issue else {}),
   }
 
 
-def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
-  """Record acceptance if the digest still names the app's current request.
+def accept(app: models.App, digest: str, *, via: str = "owner",
+           creator_labels: dict | None = None) -> bool:
+  """Record a matching contract. Owner answers go through ``accept_review``
+  first to check the installation and the permissions already granted.
 
   The owner's one-by-one answers about optional connections survive it, except
   for a connection the request now asks for outright: accepting the request
   answers that one. An optional connection allowed only because an earlier
   version asked for it outright keeps that yes as its own answer, since the
-  new record no longer holds the row it came from."""
+  new record no longer holds the row it came from.
+
+  A review naming ``seller:`` creators needs ``creator_labels`` for exactly
+  those creators, read again now: a wallet alias or service changed since the
+  review was shown changes the digest, so the owner reviews the new label."""
   rows = current_rows(app)
-  if digest != request_digest(rows):
+  if set(creator_labels or {}) != set(creator_review_targets(app)):
+    return False
+  if digest != _review_digest(rows, creator_labels):
     return False
   answers = _answers(app)
   inherited = {
@@ -707,10 +825,43 @@ def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
     for name in granted_connections(app) if name not in answers
   }
   record = _record(rows, via)
+  if install_time_job(app) and (never_accepted(app) or first_run_due(app)):
+    record["first_run_due"] = True
   required = next((set(r.get("scope") or ()) for r in rows if r["id"] == "agent_connections"), set())
   kept = {name: answer for name, answer in {**inherited, **answers}.items() if name not in required}
   app.accepted_consent = {**record, "connection_answers": kept} if kept else record
   return True
+
+
+def install_time_job(app: models.App) -> str | None:
+  """The job an install starts by itself. A dormant app's waits for the answer."""
+  background = (app.capability_contract or {}).get("background") or {}
+  if not (background.get("initialize_on_install") and app.source_dir):
+    return None
+  return background.get("job")
+
+
+def first_run_due(app: models.App) -> bool:
+  """Whether the owner allowed the app but its install-time job has not started.
+
+  It is kept on the acceptance, so a restart while the app's setup still runs
+  does not lose it, and taking the access back forgets it."""
+  record = app.accepted_consent
+  return isinstance(record, dict) and record.get("first_run_due") is True
+
+
+def take_first_run(db: Session, app_id: int, acceptance: str | None) -> models.App | None:
+  """The app if its first run is due under ``acceptance``, claimed so that it
+  starts once. A later acceptance needs a setup pass of its own."""
+  app = locked_app(db, app_id)
+  if app is None or dormant(app) or not first_run_due(app) or session_id(app) != acceptance:
+    db.rollback()
+    return None
+  app.accepted_consent = {
+    key: value for key, value in app.accepted_consent.items() if key != "first_run_due"
+  }
+  db.commit()
+  return app
 
 
 def locked_app(db: Session, app_id: int) -> models.App | None:

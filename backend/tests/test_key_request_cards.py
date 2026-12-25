@@ -101,10 +101,58 @@ def test_a_saved_key_card_is_the_turn_ending_result_of_its_own_turn(
     assert get_active_sink(chat.id) is sink
     assert turn_end_receipt_id(asked.text) == receipt["question_id"]
     assert sink.ends_turn(receipt["question_id"]) is True
-    assert sink.has_key_card("some-other-card") is False
+    assert sink.has_saved_card("some-other-card") is False
     sink.publish({"type": "tool_output", "tool_use_id": "key-call", "content": asked.text,
                   "output_complete": True, "output_exit_code": 0})
     tool = next(b for b in sink.assistant_blocks if b.get("tool_use_id") == "key-call")
+    assert tool["owner_card_question_id"] == receipt["question_id"]
+  finally:
+    unregister_active_sink(chat.id, sink)
+
+
+def test_a_saved_removal_card_is_the_turn_ending_result_of_its_own_turn(
+  client, chat, monkeypatch,
+):
+  """The shared-project removal card is saved mid-turn like the key card: its
+  receipt ends the turn, names the removal card, and its tool folds into it."""
+  from app import agent_workspaces, deletion_cards
+  from app.chat_event_sink import get_active_sink
+  from app.owner_card_receipts import turn_end_receipt_id
+
+  monkeypatch.setattr(agent_workspaces, "active", lambda chat_id: object())
+  monkeypatch.setattr(agent_workspaces, "held_deletions", lambda workspace: ["src/old.txt"])
+  monkeypatch.setattr(agent_workspaces, "deletion_digest", lambda paths: "digest-1")
+  monkeypatch.setattr(agent_workspaces, "removed_earlier", lambda workspace: 0)
+  monkeypatch.setattr(deletion_cards, "remember", lambda *args: None)
+  run_id = f"removal-turn-end-{chat.id}"
+  get_writer().submit(StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", "content": "Tidy the project", "ts": 1},
+  )).result(timeout=5)
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
+  register_active_sink(chat.id, sink)
+  try:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      token = auth_mod.create_agent_token(
+        chat_id=chat.id, owner_username=owner.username,
+        token_epoch=owner.token_epoch, run_id=run_id,
+        expires_delta=timedelta(minutes=5),
+      )
+    headers = {"Authorization": f"Bearer {token}"}
+    tool_name = "mcp__mobius_control__request_deletion_confirmation"
+    sink.publish({"type": "tool_start", "tool": tool_name, "tool_use_id": "removal-call", "input": {}})
+    asked = client.post(f"/api/chats/{chat.id}/deletion-confirmation", headers=headers)
+    assert asked.status_code == 200, asked.text
+    receipt = asked.json()
+    assert get_active_sink(chat.id) is sink
+    assert turn_end_receipt_id(asked.text) == receipt["question_id"]
+    assert sink.ends_turn(receipt["question_id"]) is True
+    assert "removal card was saved" in receipt["next_action"]
+    assert "key" not in receipt["next_action"]
+    sink.publish({"type": "tool_output", "tool_use_id": "removal-call", "content": asked.text,
+                  "output_complete": True, "output_exit_code": 0})
+    tool = next(b for b in sink.assistant_blocks if b.get("tool_use_id") == "removal-call")
     assert tool["owner_card_question_id"] == receipt["question_id"]
   finally:
     unregister_active_sink(chat.id, sink)

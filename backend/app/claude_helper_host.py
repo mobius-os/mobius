@@ -19,8 +19,10 @@ helper's exact task and model:
 - Stop is a control request (``stop_task``), no model involved.
 
 The host remembers its Claude session id, so a follow-up can reach an earlier
-helper by id even after the host restarted; a helper the new host cannot
-reach is reseeded from its chat history instead.
+helper by id even after the host restarted. Möbius never replays a helper's
+work: a helper lost with its host cannot take a follow-up
+(``follow_up_cannot_resume``), and one the new host cannot reach returns for
+its parent's review.
 """
 
 from __future__ import annotations
@@ -39,11 +41,12 @@ from pathlib import Path
 from typing import Any
 
 from app import helper_hosts
+from app.claude_costs import turn_cost
 from app.helper_hosts import Host, HostKey, TurnEnvFile
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.runtime_types import prompt_not_sent_result
 from app.silent_chat_note import split_notes
-from app.usage_metrics import normalize_claude_helper_usage
+from app.usage_metrics import claude_call_input_tokens, normalize_claude_helper_usage
 
 log = logging.getLogger(__name__)
 
@@ -81,8 +84,8 @@ def resume_reference(host_session_id: str | None, turn: "HelperTurn") -> str:
   """The session reference a helper's next follow-up resumes from.
 
   A helper lost with its host keeps no agent: messaging that agent in a new
-  host would start it fresh without its task, so the follow-up instead
-  reseeds it from its own durable chat history.
+  host would start it fresh without its task, and replaying the task could
+  repeat finished work, so its follow-ups are refused.
   """
   if turn.host_lost:
     return f"{SESSION_PREFIX}{host_session_id or ''}::"
@@ -110,6 +113,17 @@ async def record_reference(chat_id: str, reference: str) -> None:
     log.warning(
       "helper session reference not saved chat_id=%s", chat_id, exc_info=True,
     )
+
+
+def follow_up_cannot_resume(session_id: str | None) -> bool:
+  """Whether a helper's saved session names a host but no agent to message.
+
+  Its next turn would only be refused once started (``run_claude_host_turn``;
+  a private runner refuses a delegated turn it cannot resume too), so a
+  follow-up is refused before it starts (``delegations.followup_refusal``).
+  """
+  return bool(session_id and session_id.startswith(SESSION_PREFIX)
+              and parse_session(session_id)[1] is None)
 
 
 def parse_session(
@@ -253,6 +267,28 @@ class HelperReport:
     return self.stop_message if self.stop_message else self.candidate
 
 @dataclasses.dataclass
+class HostCostShare:
+  """One helper turn's part of the spend its host process reports.
+
+  The host's ResultMessages carry the Claude CLI's running cost for the whole
+  process (its dispatcher and every helper, output counted in full), and one
+  normally follows each helper's end, when Claude wakes the dispatcher with its
+  notification. Each report's increase goes to the helpers that ran since the
+  previous one, split by their own calls' input there. A share is therefore an
+  estimate, though the shares add up to what the host spent.
+  """
+  weight: int = 0  # this turn's call input since the host's last report
+  usd: float = 0.0
+  known: bool = True
+  # Resolves to the USD, or None when unknown, once the turn settles.
+  settled: asyncio.Future | None = None
+
+  def settle(self) -> None:
+    if self.settled is not None and not self.settled.done():
+      self.settled.set_result(round(self.usd, 6) if self.known else None)
+
+
+@dataclasses.dataclass
 class HelperTurn:
   """One helper turn dispatched into the host."""
   dispatch_id: str
@@ -262,12 +298,16 @@ class HelperTurn:
   env_file: TurnEnvFile
   agent_id: str | None = None
   launch_tool_use_id: str | None = None
+  # The helper's own chat, which decides whether it may change Möbius
+  # (platform_edit_mode follows it to the chat that started it).
+  chat_id: str = ""
   status: str | None = None
   summary: str | None = None
   # Provider report, distinct from task lifecycle summaries and closing text.
   report: HelperReport = dataclasses.field(default_factory=HelperReport)
   # Per-call usage of this turn's own model calls, by Claude message id.
   call_usage: dict = dataclasses.field(default_factory=dict)
+  cost: HostCostShare = dataclasses.field(default_factory=HostCostShare)
   dispatch_error: str | None = None
   dispatch_tool_error: bool = False
   dispatch_consumed: bool = False
@@ -394,6 +434,10 @@ class ClaudeHelperHost(Host):
     self.dispatcher_last: str | None = None
     self.session_id: str | None = None
     self.process_group_id: int | None = None
+    # The process's last reported running cost (None: the next report is only a
+    # baseline), and the started turns still owed a share, by dispatch id.
+    self._reported_cost: float | None = None
+    self._costed: dict[str, HelperTurn] = {}
 
   # ------------------------------------------------------------------ life
 
@@ -459,6 +503,8 @@ class ClaudeHelperHost(Host):
       )) from exc
     self._client = client
     self.session_id = resume
+    # A resumed session may restore its earlier total; a fresh one starts at 0.
+    self._reported_cost = None if resume else 0.0
     self._oom_kills_at_start = cgroup_oom_kill_count()
     self.process_group_id = _claude_process_group_id(client)
     lower_process_group_priority(
@@ -474,6 +520,7 @@ class ClaudeHelperHost(Host):
       dispatch.cancel()
     for turn in list(self._turn_by_dispatch.values()):
       turn.finish("failed", "The helper host shut down.")
+    self._settle_costs_unknown()
     if self._reader is not None:
       self._reader.cancel()
     client, self._client = self._client, None
@@ -515,10 +562,12 @@ class ClaudeHelperHost(Host):
     if name == "Bash" and isinstance(tool_input.get("command"), str):
       command = f". {shlex.quote(str(turn.env_file.path))} && {tool_input['command']}"
       return _allow({**tool_input, "command": command})
+    if name in PLATFORM_WRITE_TOOLS:
+      return await _platform_write_check(turn, input_data)
     if name.startswith("mcp__mobius_control__"):
       # Read by mobius_control_mcp's _CallerEnv inside a helper host.
       return _allow({
-        **tool_input, "_mobius_caller_env_file": str(turn.env_file.path),
+        **tool_input, helper_hosts.CALLER_ENV_ARGUMENT: str(turn.env_file.path),
       })
     return {}
 
@@ -712,6 +761,7 @@ class ClaudeHelperHost(Host):
           continue
         if isinstance(message, ResultMessage):
           self._save_session(getattr(message, "session_id", None))
+          self._on_cost_report(message.total_cost_usd)
           self._dispatcher_replied(message)
           continue
         parent = getattr(message, "parent_tool_use_id", None)
@@ -739,6 +789,8 @@ class ClaudeHelperHost(Host):
           # Claude repeats one model call's message per content block; the
           # latest copy carries that call's most complete usage.
           if message.message_id and isinstance(message.usage, dict):
+            if message.message_id not in turn.call_usage:
+              turn.cost.weight += claude_call_input_tokens(message.usage)
             turn.call_usage[message.message_id] = message.usage
           turn.refused = message.stop_reason == "refusal"
           if error:
@@ -790,6 +842,38 @@ class ClaudeHelperHost(Host):
       if not turn.done.is_set():
         turn.host_lost = True
       turn.finish("failed", summary)
+    self._settle_costs_unknown()
+
+  def _on_cost_report(self, total) -> None:
+    """Credit the host's spend since its last report to the helpers that ran."""
+    if not isinstance(total, (int, float)) or isinstance(total, bool):
+      return
+    previous, delta = self._reported_cost, turn_cost(total, self._reported_cost)
+    # A regression (a zeroed stand-in result) is no baseline: the next report
+    # starts a fresh one. A turn that already made calls before a baseline has
+    # an unknown share.
+    self._reported_cost = None if previous is not None and delta is None else float(total)
+    turns = list(self._costed.values())
+    if delta is None:
+      for turn in turns:
+        if turn.cost.weight or previous is not None:
+          turn.cost.known = False
+    else:
+      recipients = [turn for turn in turns if turn.cost.weight] or turns
+      weight = sum(turn.cost.weight for turn in recipients)
+      for turn in recipients:
+        turn.cost.usd += delta * (turn.cost.weight / weight if weight else 1 / len(recipients))
+    for turn in turns:
+      turn.cost.weight = 0
+      if turn.done.is_set():
+        del self._costed[turn.dispatch_id]
+        turn.cost.settle()
+
+  def _settle_costs_unknown(self) -> None:
+    for turn in self._costed.values():
+      turn.cost.known = False
+      turn.cost.settle()
+    self._costed.clear()
 
   def _turn_for_parent(self, tool_use_id: str) -> HelperTurn | None:
     agent = self._agent_of_tool_use.get(tool_use_id)
@@ -823,6 +907,7 @@ class ClaudeHelperHost(Host):
       if turn.launch_tool_use_id is None:
         turn.launch_tool_use_id = message.tool_use_id
     turn.started.set()
+    self._costed[turn.dispatch_id] = turn
     identity = self._agent_identity.pop(message.task_id, None)
     if identity is not None and not identity.done():
       identity.set_result(turn)
@@ -1038,6 +1123,22 @@ def _message_text(message) -> str:
   ).strip()
 
 
+# The file tools that write a path, checked as in a private Claude turn
+# (claude_sdk_runner.platform_write_hook).
+PLATFORM_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+
+
+async def _platform_write_check(turn: HelperTurn, input_data: dict) -> dict:
+  from app import platform_edit_mode
+
+  tool_input = input_data.get("tool_input") or {}
+  path = tool_input.get("file_path") or tool_input.get("notebook_path")
+  refusal = await asyncio.to_thread(
+    platform_edit_mode.platform_write_refusal, turn.chat_id, path, input_data.get("cwd"),
+  )
+  return {} if refusal is None else _deny(refusal)
+
+
 def _allow(updated: dict) -> dict:
   return {"hookSpecificOutput": {
     "hookEventName": "PreToolUse",
@@ -1125,9 +1226,10 @@ def _host_options(
   from app.claude_sdk_runner import (
     _CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
     _CLAUDE_NATIVE_SCHEDULING_TOOLS,
-    _CLAUDE_UNUSED_BUILTINS,
+    CLAUDE_BUILTIN_TOOLS,
     _claude_cli_path,
     _system_prompt_with_register,
+    claude_setting_sources,
   )
   from app.connectors import claude_mcp_config_handle
   from app.platform_tools import CONTROL_SERVER_NAME, claude_control_servers
@@ -1142,7 +1244,7 @@ def _host_options(
     *BUILTIN_HELPER_TOOLS,
     *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
     *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-    *_CLAUDE_UNUSED_BUILTINS,
+    "SendMessage",
   ]
 
   # The Agent tool accepts only model aliases, so the exact model lives on
@@ -1176,7 +1278,7 @@ def _host_options(
       env=host_env,
       resume=resume,
       strict_mcp_config=True,
-      setting_sources=["user", "project"] if skills_enabled else None,
+      setting_sources=claude_setting_sources(skills_enabled),
       include_partial_messages=True,
       # Without this the SDK forwards helper tools, but not the text that
       # owns its visible answer.
@@ -1184,10 +1286,13 @@ def _host_options(
       # Pinned like the chat runner: an unset mode is auto mode on newer CLIs.
       permission_mode="default",
       can_use_tool=allow_all,
+      # The pool every helper draws from, plus the two the dispatcher uses.
+      # Never `Skill`: the SDK's skill filter covers only the dispatcher, so
+      # helpers would be sent every bundled skill.
+      tools=[*CLAUDE_BUILTIN_TOOLS, "Agent", "SendMessage"],
       disallowed_tools=[
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
         *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
-        *_CLAUDE_UNUSED_BUILTINS,
         "Workflow",
       ],
       agents=agents,
@@ -1214,8 +1319,6 @@ def _host_options(
       extra_args={"settings": json.dumps({"disableWorkflows": True}),
                   "replay-user-messages": None},
     )
-    if skills_enabled:
-      options["skills"] = "all"
     # tools/list precedes any child call, so it cannot use a child's bearer.
     # Share reviewed metadata only, for this host's lifetime. Execution still
     # fetches the live catalogue with the hook-stamped exact child identity.
@@ -1267,6 +1370,10 @@ async def run_claude_host_turn(
   from app.runner_registry import registry, RunnerKind
 
   host_env, turn_env = helper_hosts.split_env(base_env)
+  # A new compaction limit restarts an idle host, which resumes its session.
+  helper_host_key = dataclasses.replace(
+    helper_host_key, launch_config=host_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+  )
   host_env[helper_hosts.HOST_MARKER_ENV] = helper_hosts.host_marker(helper_host_key.digest)
   marker = turn_env.get(RUN_MARKER_ENV, "")
   env_file = TurnEnvFile(Path(turn_env.get("TMPDIR") or data_dir), marker, turn_env)
@@ -1299,7 +1406,7 @@ async def run_claude_host_turn(
       spec={"to": agent_id, "summary": dispatch_id, "message": user_message},
       sink=bc, env_file=env_file, agent_id=agent_id,
       launch_tool_use_id=launch_tool_use_id,
-      compaction_refresh=compaction_refresh,
+      compaction_refresh=compaction_refresh, chat_id=chat_id,
     )
   else:
     # A first turn may spawn; a lost provider agent must not replay work.
@@ -1318,8 +1425,10 @@ async def run_claude_host_turn(
     turn = HelperTurn(
       dispatch_id=dispatch_id, kind="spawn", spec=spawn_spec(user_message),
       sink=bc, env_file=env_file, compaction_refresh=compaction_refresh,
+      chat_id=chat_id,
     )
 
+  turn.cost.settled = asyncio.get_running_loop().create_future()
   factory = _host_options(
     key=helper_host_key, host_env=host_env, skill_text=skill_text,
     connector_plan=connector_plan, skills_enabled=skills_enabled, model=model,
@@ -1375,6 +1484,8 @@ async def run_claude_host_turn(
         "session_id": resume_reference(host.session_id, turn),
         "cost_usd": None,
         "error": None,
+        # The host reports this turn's cost after it ends; see HostCostShare.
+        "cost_report": turn.cost.settled,
       }
       if turn.provider_responded:
         result["provider_responded"] = True

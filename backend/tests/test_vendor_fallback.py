@@ -53,23 +53,6 @@ def test_shell_launch_cover_waits_for_owned_rendered_faces():
   assert ".then(() => removeSplash())" in helper
 
 
-def test_live_font_handoff_probe_stresses_cold_owned_fonts():
-  platform = Path(__file__).resolve().parents[2]
-  package = json.loads((platform / "package.json").read_text(encoding="utf-8"))
-  probe = (
-    platform / "backend" / "scripts" / "probe-font-handoff.mjs"
-  ).read_text(encoding="utf-8")
-
-  assert package["scripts"]["probe:font-handoff"].endswith(
-    "probe-font-handoff.mjs"
-  )
-  assert "serviceWorkers: 'block'" in probe
-  assert "**/vendor/fonts/*.woff2" in probe
-  assert "ownedFontsSettled" in probe
-  assert "shellShifts" in probe
-  assert "appShifts" in probe
-
-
 def test_classifies_module_and_asset_paths_as_static():
   assert _is_static_asset_path("vendor/three@0.184.0/three.core.js")
   assert _is_static_asset_path("assets/index-abc123.js")

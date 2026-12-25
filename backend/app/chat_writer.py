@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import chat_archive, models, schemas, transcript_rows
+from app import chat_archive, models, owner_typed_messages, schemas, transcript_rows
 from app.chat_message_identity import assistant_message_run_id
 from app.owner_input_requests import set_pending_question_id
 from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
@@ -68,7 +68,7 @@ from app.goals import admit_goal
 from app.chat_titles import apply_generated_title, first_message_title
 from app.continuations import (
   DEPENDENCY_RESULT_MESSAGE_KIND, SIDE_QUESTION_MESSAGE_KIND, has_runnable_pending,
-  release_holds, releases_holds,
+  is_owner_typed, release_holds, releases_holds,
 )
 from app.json_safety import json_safe
 from app.upload_lifecycle import claim_uploads, release_uploads
@@ -778,6 +778,10 @@ class StartTurn(_Command):
   allow_low_storage: bool = False
   restore_archived: bool = False
   owner_input: bool = False
+  # The owner's id when the owner typed this in their own session
+  # (deps.is_owner_typed_principal): the writer stamps the stored message as
+  # citable provenance (owner_typed_messages). None for every other sender.
+  owner_typed_by: int | None = None
   resume_goal_id: str | None = None
   resume_goal_revision: int | None = None
   # (app_id, scope) when POST /api/app-chats/start sent this turn: see
@@ -1054,6 +1058,8 @@ class AppendPending(_Command):
   initiated_by_app_id: int | None = None
   browser_grant_id: str | None = None
   owner_input: bool = False
+  # As on StartTurn: the owner's id for a message they typed themselves.
+  owner_typed_by: int | None = None
   front: bool = False
   require_answer_match: bool = False
   restore_archived: bool = False
@@ -1192,7 +1198,8 @@ class UpdatePending(_Command):
   """Edit one queued message without changing its identity.
 
   The stable `cid`, ordering `ts`, and queue position stay untouched;
-  attachments change only when the caller passes the full new list. The
+  attachments change only when the caller passes the full new list, and files
+  that list drops become drafts again unless something else names them. The
   latest editor decides the row's provenance, as if it had queued the text
   itself. Returns `{"updated", "pending"}`; `updated` is False when a racing
   promotion or cancellation already pulled the row from the queue, so the
@@ -1208,6 +1215,8 @@ class UpdatePending(_Command):
   # Whether the editor is direct owner input; any other editor's text loses
   # the row's owner-input proof and becomes an agent's row.
   owner_input: bool = False
+  # As on StartTurn: the owner's id when they typed the new words themselves.
+  owner_typed_by: int | None = None
   # The guest grant a browser guest's own send would stamp; a non-owner may
   # only rewrite a row carrying exactly this grant (None: no guest's row).
   browser_grant_id: str | None = None
@@ -3121,7 +3130,7 @@ class ChatWriterActor:
     from app.chat_waits import stage_wait_results_delivered
     stage_wait_results_delivered(db, cmd.chat_id, cmd.wait_results, run_id=run.id)
     from app.goal_dependencies import stage_dependency_results_delivered
-    # Includes settled cards returned by wait_for_decision during this turn,
+    # Includes settled cards returned by declare_wait(decision) during this turn,
     # not only the result ids snapshotted before provider entry.
     stage_dependency_results_delivered(db, cmd.chat_id,
       run.admitted_dependency_results_json or (), run_id=run.id)
@@ -3970,6 +3979,9 @@ class ChatWriterActor:
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
+      # Only this writer stamps owner-typed provenance, never message data.
+      ensure_user_cid(cmd.user_msg)
+      owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
       self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
@@ -3997,7 +4009,7 @@ class ChatWriterActor:
     if not resuming:
       chat.activity_at = datetime.now(UTC)
     chat_archive.restore_on_accepted_input(
-      chat, cmd.restore_archived and not resuming,
+      chat, cmd.restore_archived and not resuming, typed=is_owner_typed(cmd.user_msg),
     )
     # The durable run row is inserted in the SAME commit as the user message.
     # Its id is the one identity the sink and FinishRun also carry.
@@ -4473,6 +4485,12 @@ class ChatWriterActor:
           source_work_id=cmd.source_work_id,
           goal_id=goal_id,
           supersedes_run_token=cmd.supersedes_run_token,
+          # A physical retry continues the same follow-up, so it keeps that
+          # follow-up's progress mark; only the owner's Resume clears it.
+          goal_follow_up=(
+            (superseded.continuation_json or {}).get("goal_follow_up")
+            if superseded is not None and cmd.reason != "manual" else None
+          ),
         )
         if control_only else None
       ),
@@ -4987,7 +5005,7 @@ class ChatWriterActor:
     answer = row.answer_json if isinstance(row.answer_json, dict) else {}
     if (row.status == "answered" and row.answered_revision == cmd.revision
         and (answer.get("status") == requests.RESTART_PRESSED
-             or (answer.get("status") in requests.RESTARTED and answer.get("pressed")))):
+             or (answer.get("status") in requests.RESTART_OUTCOMES and answer.get("pressed")))):
       # This press, repeated (a lost response, a second tab): never a second
       # restart, before or after the one it asked for.
       db.rollback()
@@ -5132,6 +5150,9 @@ class ChatWriterActor:
       # Stop drops it, and it never releases the owner's held rows.
       new_msg["_agent_input"] = True
     ensure_user_cid(new_msg)
+    # Only this writer stamps owner-typed provenance, never message data; an
+    # agent-queued row (`_agent_input`) is never stamped.
+    owner_typed_messages.stamp(cmd.chat_id, new_msg, cmd.owner_typed_by)
     incoming_cid = new_msg.get("cid")
     existing_message = None
     if incoming_cid is not None:
@@ -5144,10 +5165,11 @@ class ChatWriterActor:
         if seq is not None:
           existing_message = transcript_rows.at(db, chat, seq)
 
+    edit_mode_turned_on = False
     if cmd.owner_answers is not None:
       applied = False
       if existing_message is None:
-        _stage_owner_answers(db, chat, cmd, new_msg)
+        edit_mode_turned_on = _stage_owner_answers(db, chat, cmd, new_msg)
     else:
       metadata = {}
       if cmd.selected_options is not None:
@@ -5203,9 +5225,14 @@ class ChatWriterActor:
         chat.active_assistant_message_id = None
     chat.updated_at = datetime.now(UTC)
     chat.activity_at = datetime.now(UTC)
-    chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.restore_archived, typed=not applied and is_owner_typed(new_msg),
+    )
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
+    if edit_mode_turned_on:
+      from app import platform_edit_mode
+      platform_edit_mode.turn_on_by_owner_answer()
     return {"stored": new_msg, "pending": pending, "duplicate": False}
 
   def _append_steered_user_message(
@@ -5943,7 +5970,9 @@ class ChatWriterActor:
     returned_promoted["_pending_revision"] = _replace_pending(
       chat, rejected + remaining_pending,
     )
-    chat_archive.restore_on_accepted_input(chat, cmd.owner_send and cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.owner_send and cmd.restore_archived, typed=True,
+    )
     assistant_ts = next_message_ts(
       existing + stored_messages + list(chat.pending_messages or [])
     )
@@ -6077,7 +6106,7 @@ class ChatWriterActor:
     return prior
 
   def _settle_unhanded_goal(self, db, chat, cmd: PromotePending) -> dict | None:
-    """Keep exact clean Goal responsibility, bounded to one settlement pass.
+    """Keep exact clean Goal responsibility, bounded by checklist progress.
 
     This is attempt admission at the existing queue drain, not a Goal worker
     or a reconstruction of promises from prose. Owner queue/card barriers win
@@ -6093,13 +6122,19 @@ class ChatWriterActor:
       or chat.dismissed_goal_id == goal.id
     ):
       return None
-    from app.chat_handoffs import goal_handoffs
-    # Presentation and settlement share native ownership; admission remains
-    # authoritative here and at each receiving run's provider boundary.
-    if goal_handoffs(db, goal).prevents_settlement:
+    from app.chat_handoffs import after_clean_end, goal_handoffs
+    from app.continuations import goal_follow_up_allowed, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
+    # The Goal status reads this same owner; admission remains authoritative
+    # here and at each receiving run's provider boundary. The ending run is
+    # still the chat's live attempt in this transaction, but owns nothing once
+    # it ends.
+    owner = replace(goal_handoffs(db, goal), running=False).next_step_owner
+    outcome = after_clean_end(
+      owner, follow_up_allowed=goal_follow_up_allowed(db, prior, goal),
+    )
+    if outcome == "owned":
       return None
-    from app.continuations import recovery_attempted, GOAL_SETTLEMENT_UNFINISHED_MESSAGE
-    if recovery_attempted(db, prior, reason="goal_settlement"):
+    if outcome == "unfinished_note":
       # A broken execution is not a declaration that the owner's outcome is
       # impossible. Preserve intent and surface technical recovery, with no
       # unlimited provider loop and no manufactured success/capitulation.
@@ -6129,9 +6164,9 @@ class ChatWriterActor:
     return self._admit_goal_settlement(db, chat, prior, goal=goal)
 
   def _admit_goal_settlement(self, db, chat, prior, *, goal) -> dict:
-    """One actor-owned admission for the bounded, provider-only Goal settlement."""
+    """One actor-owned admission for a bounded, provider-only Goal follow-up."""
     from app.continuations import (
-      continuation_control_envelope, continuation_protocol_source,
+      continuation_control_envelope, continuation_protocol_source, goal_follow_up_mark,
     )
     token = "goal-settlement-" + hashlib.sha256(prior.id.encode()).hexdigest()[:48]
     source = continuation_protocol_source(
@@ -6175,6 +6210,7 @@ class ChatWriterActor:
       continuation_json=continuation_control_envelope(
         reason="goal_settlement", control_id=token, source_work_id=prior.id,
         goal_id=goal.id if goal else None, supersedes_run_token=prior.id,
+        goal_follow_up=goal_follow_up_mark(goal) if goal else None,
       ),
     )
     chat.updated_at = now
@@ -6304,6 +6340,7 @@ class ChatWriterActor:
     pending = list(chat.pending_messages or [])
     updated = False
     changed = False
+    replaced = None
     next_pending = []
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
@@ -6317,13 +6354,17 @@ class ChatWriterActor:
           }
         updated = True
         if message.get("content") == cmd.content and (
-          cmd.attachments is None or message.get("attachments") == cmd.attachments
+          cmd.attachments is None or (message.get("attachments") or []) == cmd.attachments
         ):
           next_pending.append(message)
         else:
           replacement = {**message, "content": cmd.content}
           if cmd.attachments is not None:
-            replacement["attachments"] = cmd.attachments
+            replaced = message
+            if cmd.attachments:
+              replacement["attachments"] = cmd.attachments
+            else:
+              replacement.pop("attachments", None)
             claim_uploads(chat, cmd.attachments)
           # Same provenance AppendPending gives a row this editor queues.
           if cmd.owner_input:
@@ -6335,6 +6376,8 @@ class ChatWriterActor:
                 and replacement.get("_browser_grant_id") is None
                 and not replacement.get("hidden")):
               replacement["_agent_input"] = True
+          # Owner-typed only when the owner typed both the queued text and the edit.
+          owner_typed_messages.restamp_edit(cmd.chat_id, message, replacement, cmd.owner_typed_by)
           next_pending.append(replacement)
           changed = True
       else:
@@ -6342,6 +6385,9 @@ class ChatWriterActor:
     revision = chat.pending_revision
     if changed:
       revision = _replace_pending(chat, next_pending)
+      if replaced is not None:
+        # Reads the queue just written, so files the row kept stay claimed.
+        release_uploads(chat, [replaced])
       chat.updated_at = datetime.now(UTC)
       if not _commit_or_rollback(db):
         raise _PersistFailed("UpdatePending did not persist")
@@ -6373,7 +6419,6 @@ class ChatWriterActor:
     from app.continuations import (
       DELEGATION_RESULT_MESSAGE_KIND,
       helper_answer_question_id,
-      is_owner_typed,
       is_retired_goal_handoff,
     )
 
@@ -6405,7 +6450,7 @@ class ChatWriterActor:
     released = sum(1 for row in pending if isinstance(row, dict) and row.get("held"))
     if released:
       _replace_pending(chat, release_holds(pending, datetime.now(UTC).isoformat()))
-      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived, typed=True)
       if not _commit_or_rollback(db):
         raise _PersistFailed("ReleaseHeld did not persist")
     return {"released": released}
@@ -6425,6 +6470,9 @@ class ChatWriterActor:
       chat.title = cmd.title
     if cmd.messages is not None:
       from app.decision_cards import stage_replace_decisions
+      # A caller-supplied transcript cannot revive a dropped owner-typed row.
+      cmd.messages = owner_typed_messages.keep_only_stored_stamps(
+        transcript_rows.iterate(db, chat), cmd.messages)
       stage_replace_decisions(db, chat, cmd.messages, _tail_open_question_id(cmd.messages))
       transcript_rows.replace_all(db, chat, cmd.messages)
       chat.live_assistant = None
@@ -6460,6 +6508,9 @@ class ChatWriterActor:
         run_id=current.id if current else None, actor_id=cmd.actor_id,
       ):
         _settle_ended_goal_claims(db, goal)
+    if latest is not None and latest.status == "running":
+      # A server that is killed before this turn settles must not continue it.
+      latest.restart_nonce = None
     count = _cancel_activation_owners(db, chat)
     if not _commit_or_rollback(db):
       raise _PersistFailed("PrepareChatStop did not persist")
@@ -7773,9 +7824,10 @@ def _stamp_past_owner_requests(db, chat_id: str, msg: dict, owner_input: bool) -
     msg["_past_request_card"] = True
 
 
-def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
+def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   """Record the owner's answers to open requests on the continuation that
-  carries them to the agent, in its commit.
+  carries them to the agent, in its commit; whether they turn on changing
+  Möbius itself, which the caller saves only after that commit.
 
   The continuation's text says what was picked and what was typed, apart,
   and keeps any upload note the route added (each attached file is named
@@ -7784,7 +7836,10 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   transcript keeps as the answered block, where it was answered. Its Goal and
   source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, asked_entry, owner_record, owner_requests, stage_owner_answers, validated_answer_site
+  from app.owner_input_requests import (
+    answers_message, asked_entry, owner_record, owner_requests, stage_owner_answers,
+    turns_on_edit_mode, validated_answer_site,
+  )
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
@@ -7795,7 +7850,8 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   # aggregate asking anchor. Validate within this same transcript transaction.
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
-    db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
+    db, chat, cmd.owner_answers, owner=cmd.owner_input,
+    guest=cmd.browser_grant_id is not None, files=files,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
@@ -7811,6 +7867,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
                content="\n\n".join(part for part in (
                  answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
                ) if part))
+  return turns_on_edit_mode(reports)
 
 
 def _stamp_provider_batch(messages: list[dict]) -> None:
@@ -8520,7 +8577,6 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
   if (row is None or row.chat_id != chat.id
       or activation_wait.id != requests.restart_wait_id(row.id)):
     return False
-  status = requests.restart_outcome(activation_wait)
   if row.status == "open":
     # A restart completed by somebody else is not an owner press. Leave the
     # shown request's durable unanswered trace rather than inventing Yes.
@@ -8529,7 +8585,7 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
     requests.bump_owner_requests_version(db, chat.id)
     requests._stage_unanswered_record(db, chat.id, row)
   else:
-    requests.stage_restart_outcome(db, row, status)
+    requests.stage_restart_outcome(db, row, activation_wait)
   return True
 
 

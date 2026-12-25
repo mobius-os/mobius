@@ -35,7 +35,12 @@ def _frame_blocks() -> tuple[dict[str, str], dict[str, str]]:
   dark = re.search(r"\n\s*:where\(:root\) \{(.*?)\n\s*\}", html, re.S)
   light = re.search(r':where\(:root\[data-theme="light"\]\) \{(.*?)\}', html, re.S)
   assert dark and light
-  frame_dark = {k: v for k, v in _vars(dark.group(1)).items() if not k.startswith("--mobius-")}
+  # The --m- shape, space and type tokens beside the palette mirror
+  # src/index.css, and scripts/check-app-frame-tokens.mjs compares those.
+  frame_dark = {
+    k: v for k, v in _vars(dark.group(1)).items()
+    if not k.startswith(("--mobius-", "--m-"))
+  }
   return frame_dark, _vars(light.group(1))
 
 
@@ -418,8 +423,10 @@ def _composed_states():
   # The provider sign-in action is the shell's one Button, filled.
   pa_btn = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   amount_on = _rule("components/SettingsView/WalletSection.css", ".settings__btn.credits__amount-choice--on")
-  sheet_selected = _rule("components/ui/ModelSheet.css", ".model-sheet__row--sel,\n.model-sheet__row--sel:hover:not(:disabled)")
-  sheet_row = _rule("components/ui/ModelSheet.css", ".model-sheet__row")
+  # A model picker's row (chat and Settings' sheets): ui/ModelOption.css.
+  model_row = _rule("components/ui/ModelOption.css", ".model-option")
+  model_selected = _rule("components/ui/ModelOption.css", ".model-option--selected")
+  model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
   queued_row = _rule(chat, ".queued__row--in-composer")
   queued_label = _rule(chat, ".queued__in-composer")
   nudge = _rule("components/ChatView/ChatView.css", ".chat__question-nudge,\n.chat__resume-nudge")
@@ -479,7 +486,8 @@ def _composed_states():
     ("provider sign-in primary hover", _prop(pa_btn, "color"),
      _prop(settings_hover, "background"),
      "var(--bg)"),
-    ("selected model-sheet row", _prop(sheet_row, "color"), _prop(sheet_selected, "background"), "var(--surface)"),
+    ("selected model row", _prop(model_row, "color"), _prop(model_selected, "background"), "var(--surface)"),
+    ("selected model row hover", _prop(model_row, "color"), _prop(model_selected_hover, "background"), "var(--surface)"),
     ("queued message open in the composer", _prop(queued_label, "color"), _prop(queued_row, "background"), "var(--surface)"),
     ("question submit", _prop(submit, "color"), _prop(submit, "background"), "var(--surface)"),
     ("question submit hover", _prop(submit, "color"),

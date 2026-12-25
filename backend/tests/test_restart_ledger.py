@@ -105,6 +105,67 @@ def test_exact_accepted_restart_is_bound_to_immediately_following_boot(
   assert _authorized(tmp_path, source_boot) is None
 
 
+def _host_stop(boot: str, nonce: str, now: float) -> None:
+  platform_ledger.request_host_stop_continuation(boot_id=boot, nonce=nonce, now=now)
+
+
+def test_a_host_stop_continues_chats_in_the_next_boot(tmp_path, monkeypatch):
+  supervisor = _load_supervisor()
+  _bind(supervisor, tmp_path, monkeypatch)
+  now = time.time()
+  supervisor.begin_boot("boot-source-1234", now=now)
+  _host_stop("boot-source-1234", "nonce-12345678", now)
+
+  assert supervisor.accept_host_stop(now=now + 2) is True
+  assert supervisor.begin_boot("boot-target-1234", now=now + 150) is True
+  assert _authorized(tmp_path, "boot-target-1234") == "nonce-12345678"
+
+
+def test_a_crash_after_a_pause_for_a_host_stop_stays_manual(tmp_path, monkeypatch):
+  # Only the supervisor, which received the stop signal, can accept the pause.
+  supervisor = _load_supervisor()
+  _bind(supervisor, tmp_path, monkeypatch)
+  now = time.time()
+  supervisor.begin_boot("boot-source-1234", now=now)
+  _host_stop("boot-source-1234", "nonce-12345678", now)
+
+  assert supervisor.accept("boot-source-1234", now=now + 1) is False
+  _host_stop("boot-source-1234", "nonce-12345678", now)
+  assert supervisor.begin_boot("boot-target-1234", now=now + 2) is False
+  assert _authorized(tmp_path, "boot-target-1234") is None
+  assert supervisor.accept_host_stop(now=now + 3) is False
+
+
+def test_repeated_host_stops_do_not_keep_relaunching_the_same_work(tmp_path, monkeypatch):
+  supervisor = _load_supervisor()
+  _bind(supervisor, tmp_path, monkeypatch)
+  now = time.time()
+  supervisor.begin_boot("boot-first-1234", now=now)
+  _host_stop("boot-first-1234", "nonce-first-123", now)
+  assert supervisor.accept_host_stop(now=now) is True
+  supervisor.begin_boot("boot-second-123", now=now + 60)
+
+  _host_stop("boot-second-123", "nonce-second-12", now + 120)
+  assert supervisor.accept_host_stop(now=now + 120) is False
+  later = now + supervisor.HOST_STOP_REPEAT_SECONDS + 1
+  _host_stop("boot-second-123", "nonce-third-123", later)
+  assert supervisor.accept_host_stop(now=later) is True
+
+
+def test_a_host_stop_leaves_an_accepted_planned_restart_alone(tmp_path, monkeypatch):
+  supervisor = _load_supervisor()
+  _bind(supervisor, tmp_path, monkeypatch)
+  now = time.time()
+  supervisor.begin_boot("boot-source-1234", now=now)
+  _request(boot="boot-source-1234", nonce="nonce-planned-1", now=now)
+  supervisor.accept("boot-source-1234", now=now)
+  _host_stop("boot-source-1234", "nonce-host-stop", now)
+
+  assert supervisor.accept_host_stop(now=now + 1) is False
+  supervisor.begin_boot("boot-target-1234", now=now + 2)
+  assert _authorized(tmp_path, "boot-target-1234") == "nonce-planned-1"
+
+
 def test_root_opened_cutover_binds_replacement_boot_without_self_restart(
   tmp_path, monkeypatch,
 ):

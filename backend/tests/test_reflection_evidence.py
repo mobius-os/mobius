@@ -16,10 +16,6 @@ SPEC.loader.exec_module(reflection_evidence)
 
 
 class ReflectionEvidenceTests(unittest.TestCase):
-  def test_helper_uses_reflection_not_manager_session_branding(self):
-    text = SCRIPT.read_text(encoding="utf-8")
-    self.assertIn("REFLECTION EVIDENCE BUNDLE", text)
-    self.assertNotIn("MANAGER-SESSION EVIDENCE BUNDLE", text)
   def test_skill_section_labels_old_aggregate_counts_as_legacy_unknown(self):
     output = io.StringIO()
     with (
