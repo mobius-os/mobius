@@ -23,7 +23,12 @@ export const Button = forwardRef(function Button(
     ...rest,
   }
   const content = <>{icon}{children}{iconEnd}{loading ? <Spinner size={16} label="" /> : null}</>
-  if (href) return <a href={href} aria-disabled={disabled || undefined} {...props}>{content}</a>
+  if (href) {
+    // A link has no disabled state of its own: without an address and a click
+    // handler it neither opens nor runs anything, and still reads as a link.
+    if (disabled || loading) return <a {...props} role="link" aria-disabled="true" onClick={undefined}>{content}</a>
+    return <a href={href} {...props}>{content}</a>
+  }
   return <button type={type} disabled={disabled || loading} {...props}>{content}</button>
 })
 

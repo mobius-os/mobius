@@ -28,9 +28,11 @@ export function AppHeader({ title, subtitle, icon, actions, back, children, clas
   return (
     <header className={cx('m-app-header', className)} data-back={back ? '' : undefined} {...rest}>
       {back ? (
-        <button ref={back.ref} type="button" className="m-back" aria-label={`Back to ${back.label}`} onClick={back.onClick}>
-          <ChevronLeft aria-hidden="true" /><span>{back.label}</span>
-        </button>
+        <div className="m-app-header__lead">
+          <button ref={back.ref} type="button" className="m-back" aria-label={`Back to ${back.label}`} onClick={back.onClick}>
+            <ChevronLeft aria-hidden="true" /><span>{back.label}</span>
+          </button>
+        </div>
       ) : <div className="m-app-header__lead">
         {icon ? <span className="m-app-header__icon" aria-hidden="true">{icon}</span> : null}
         <div className="m-app-header__titles">
@@ -67,7 +69,7 @@ export function ContentContainer({ width, className, children, ...rest }) {
 export function Section({ title, description, actions, children, className, ...rest }) {
   return (
     <section className={cx('m-section', className)} {...rest}>
-      {title || actions ? (
+      {title || description || actions ? (
         <div className="m-section__head">
           <div>
             {title ? <h3 className="m-section__title">{title}</h3> : null}

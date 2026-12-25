@@ -33,7 +33,9 @@ const KIT_CSS = css`
     padding-top: calc(var(--m-space-2, 8px) + var(--mobius-safe-top, 0px));
     background: var(--bg);
   }
-  .m-app-header__lead { display: flex; align-items: center; gap: var(--m-space-3, 12px); flex: 1 1 auto; min-width: 0; }
+  /* From a zero basis, so a long title is cut short instead of pushing the
+     actions to a second row. */
+  .m-app-header__lead { display: flex; align-items: center; gap: var(--m-space-3, 12px); flex: 1 1 0; min-width: min(120px, 100%); }
   /* Back: the arrow itself, not its button, sits on the content's line. */
   .m-app-header__lead > .m-btn[data-icon-only]:first-child { margin-left: -9px; }
   .m-app-header__icon { flex: none; width: 34px; height: 34px; display: grid; place-items: center; }
@@ -76,6 +78,7 @@ const KIT_CSS = css`
 
   /* Header and content share one column, so the title, the list and the
      buttons start on the same line at every width. */
+  .m-container[data-width="read"] { --m-container-max: 760px; }
   .m-app[data-width="wide"], .m-container[data-width="wide"] { --m-container-max: 1100px; }
   .m-app[data-width="full"], .m-container[data-width="full"] { --m-container-max: 100%; }
   .m-container, .m-app-header { --m-edge: var(--m-pad-page, 16px); }
@@ -99,7 +102,9 @@ const KIT_CSS = css`
     outline: var(--m-focus-ring, 2px solid var(--accent)); outline-offset: var(--m-focus-gap, 2px);
   }
 
-  /* ---------- Buttons (same rules as the shell's ui/Button.css) ---------- */
+  /* ---------- Buttons (same rules as the shell's ui/Button.css) ----------
+     Variant, size, tone and state sit in :where(), so each rule weighs one
+     class and the order below decides: loading last, over every colour. */
   .m-btn {
     position: relative; display: inline-flex; align-items: center; justify-content: center;
     gap: var(--m-gap, 8px); min-height: var(--m-control-md, 36px); padding: 6px 16px;
@@ -113,30 +118,34 @@ const KIT_CSS = css`
   .m-btn svg { flex: none; width: 18px; height: 18px; }
   .m-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.97); }
   .m-btn:disabled, .m-btn[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
-  .m-btn[data-size="sm"] { min-height: var(--m-control-sm, 32px); padding: 5px 12px; font-size: 13px; }
-  .m-btn[data-size="lg"] { min-height: var(--m-control-h, 44px); padding: 10px 18px; }
-  .m-btn[data-block] { display: flex; width: 100%; }
-  .m-btn[data-variant="outline"] { border-color: var(--border); background: transparent; color: var(--text); font-weight: 500; }
-  .m-btn[data-variant="ghost"] { border-color: transparent; background: transparent; color: var(--text); font-weight: 500; }
-  .m-btn[data-variant="strong"] { border-color: transparent; background: var(--strong-fill, var(--text)); color: var(--strong-fg, var(--bg)); }
-  .m-btn[data-color="danger"] { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: transparent; color: var(--danger-text, var(--danger)); }
-  .m-btn[data-color="danger"][data-variant="ghost"] { border-color: transparent; }
-  .m-btn[data-loading] { color: transparent; }
-  .m-btn[data-loading] > .m-spinner { position: absolute; inset: 0; margin: auto; color: var(--text); }
-  .m-btn[data-icon-only] { padding: 0; width: var(--m-control-md, 36px); }
-  .m-btn[data-icon-only][data-size="sm"] { width: var(--m-control-sm, 32px); }
-  .m-btn[data-icon-only][data-size="lg"] { width: var(--m-control-h, 44px); }
-  .m-btn[data-icon-only][data-variant="ghost"] { color: var(--muted); }
+  .m-btn:where([data-size="sm"]) { min-height: var(--m-control-sm, 32px); padding: 5px 12px; font-size: 13px; }
+  .m-btn:where([data-size="lg"]) { min-height: var(--m-control-h, 44px); padding: 10px 18px; }
+  .m-btn:where([data-block]) { display: flex; width: 100%; }
+  .m-btn:where([data-icon-only]) { padding: 0; width: var(--m-control-md, 36px); }
+  .m-btn:where([data-icon-only][data-size="sm"]) { width: var(--m-control-sm, 32px); }
+  .m-btn:where([data-icon-only][data-size="lg"]) { width: var(--m-control-h, 44px); }
+  .m-btn:where([data-variant="outline"]) { border-color: var(--border); background: transparent; color: var(--text); font-weight: 500; }
+  .m-btn:where([data-variant="ghost"]) { border-color: transparent; background: transparent; color: var(--text); font-weight: 500; }
+  .m-btn:where([data-variant="ghost"][data-icon-only]) { color: var(--muted); }
+  .m-btn:where([data-variant="strong"]) { border-color: transparent; background: var(--strong-fill, var(--text)); color: var(--strong-fg, var(--bg)); }
+  .m-btn:where([data-color="danger"]) { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: transparent; color: var(--danger-text, var(--danger)); }
+  .m-btn:where([data-color="danger"][data-variant="ghost"]) { border-color: transparent; }
   @media (hover: hover) and (pointer: fine) {
-    .m-btn:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
-    .m-btn:is([data-variant="outline"], [data-variant="ghost"]):hover:not(:disabled):not([aria-disabled="true"]) { background: var(--hover-wash, var(--surface-2)); color: var(--text); }
-    .m-btn[data-variant="strong"]:hover:not(:disabled) { background: color-mix(in srgb, var(--strong-fill, var(--text)) 88%, var(--bg)); }
-    .m-btn[data-color="danger"]:hover:not(:disabled):not([aria-disabled="true"]) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+    .m-btn:where(:hover:not(:disabled):not([aria-disabled="true"])) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
+    .m-btn:where([data-variant="outline"], [data-variant="ghost"]):where(:hover:not(:disabled):not([aria-disabled="true"])) { background: var(--hover-wash, var(--surface-2)); }
+    .m-btn:where([data-variant="ghost"][data-icon-only]:not([data-color])):where(:hover:not(:disabled):not([aria-disabled="true"])) { color: var(--text); }
+    .m-btn:where([data-variant="strong"]):where(:hover:not(:disabled):not([aria-disabled="true"])) { background: color-mix(in srgb, var(--strong-fill, var(--text)) 88%, var(--bg)); }
+    .m-btn:where([data-color="danger"]):where(:hover:not(:disabled):not([aria-disabled="true"])) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
   }
+  .m-btn:where([data-loading]) { color: transparent; }
+  .m-btn > .m-spinner { position: absolute; inset: 0; margin: auto; color: var(--text); }
+  .m-btn:where([data-variant="strong"]) > .m-spinner { color: var(--strong-fg, var(--bg)); }
+  /* A thumb gets 44px without a taller drawn button. The inset is measured
+     from inside the 1px border, so it reaches one pixel further. */
   @media (pointer: coarse) {
-    .m-btn:not([data-size="lg"])::after { position: absolute; inset: -4px 0; content: ""; }
-    .m-btn[data-size="sm"]::after { inset: -6px 0; }
-    .m-btn[data-icon-only]::after { inset: max(0px, calc((var(--m-touch-min, 44px) - 100%) / -2)); }
+    .m-btn:where(:not([data-size="lg"]))::after { position: absolute; inset: -5px 0; content: ""; }
+    .m-btn:where([data-size="sm"])::after { inset: -7px 0; }
+    .m-btn:where([data-icon-only])::after { inset: min(0px, calc((var(--m-touch-min, 44px) - 100%) / -2)); }
   }
 
   /* ---------- Feedback ---------- */
@@ -148,10 +157,11 @@ const KIT_CSS = css`
   @media (prefers-reduced-motion: reduce) {
     .m-app * { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
     .m-spinner { animation: m-spin 1.6s linear infinite !important; }
-    .m-btn:active:not(:disabled) { transform: none; }
+    .m-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: none; }
   }
   @media (forced-colors: active) {
     .m-btn { border-color: ButtonText; }
+    .m-btn:disabled, .m-btn[aria-disabled="true"] { border-color: GrayText; color: GrayText; opacity: 1; }
   }
 `;
 
@@ -194,13 +204,16 @@ function AppHeader({ title, subtitle, icon, actions, back, children, className, 
 		"data-back": back ? "" : void 0,
 		...rest,
 		children: [
-			back ? /* @__PURE__ */ jsxs("button", {
-				ref: back.ref,
-				type: "button",
-				className: "m-back",
-				"aria-label": `Back to ${back.label}`,
-				onClick: back.onClick,
-				children: [/* @__PURE__ */ jsx(ChevronLeft, { "aria-hidden": "true" }), /* @__PURE__ */ jsx("span", { children: back.label })]
+			back ? /* @__PURE__ */ jsx("div", {
+				className: "m-app-header__lead",
+				children: /* @__PURE__ */ jsxs("button", {
+					ref: back.ref,
+					type: "button",
+					className: "m-back",
+					"aria-label": `Back to ${back.label}`,
+					onClick: back.onClick,
+					children: [/* @__PURE__ */ jsx(ChevronLeft, { "aria-hidden": "true" }), /* @__PURE__ */ jsx("span", { children: back.label })]
+				})
 			}) : /* @__PURE__ */ jsxs("div", {
 				className: "m-app-header__lead",
 				children: [icon ? /* @__PURE__ */ jsx("span", {
@@ -266,7 +279,7 @@ function Section({ title, description, actions, children, className, ...rest }) 
 	return /* @__PURE__ */ jsxs("section", {
 		className: cx("m-section", className),
 		...rest,
-		children: [title || actions ? /* @__PURE__ */ jsxs("div", {
+		children: [title || description || actions ? /* @__PURE__ */ jsxs("div", {
 			className: "m-section__head",
 			children: [/* @__PURE__ */ jsxs("div", { children: [title ? /* @__PURE__ */ jsx("h3", {
 				className: "m-section__title",
@@ -348,12 +361,20 @@ const Button = forwardRef(function Button({ variant = "filled", color, size = "m
 			label: ""
 		}) : null
 	] });
-	if (href) return /* @__PURE__ */ jsx("a", {
-		href,
-		"aria-disabled": disabled || void 0,
-		...props,
-		children: content
-	});
+	if (href) {
+		if (disabled || loading) return /* @__PURE__ */ jsx("a", {
+			...props,
+			role: "link",
+			"aria-disabled": "true",
+			onClick: void 0,
+			children: content
+		});
+		return /* @__PURE__ */ jsx("a", {
+			href,
+			...props,
+			children: content
+		});
+	}
 	return /* @__PURE__ */ jsx("button", {
 		type,
 		disabled: disabled || loading,
