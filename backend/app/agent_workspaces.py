@@ -1007,7 +1007,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws.no_room = exc.message
     return []
   sources = {dest: source for source, dest in renames.items()}
-  for outcome in outcomes:
+  for change, outcome in zip(changes, outcomes):
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # Moved in the project as here: the old name is gone.
       bases.pop(sources[outcome.path], None)
@@ -1028,6 +1028,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       # result reaches the workspace when it next takes in.
       if outcome.path in sent:
         bases[outcome.path] = sent[outcome.path]
+        # A removal that followed a rename onto a file sent beside it has no version.
+        if change.content is not None and outcome.revision != sent[outcome.path]:
+          await asyncio.to_thread(_keep_sent, ws, outcome.path, change.content)
         if sent_executable[outcome.path]:
           agreed_executable.add(outcome.path)
         else:
@@ -1051,6 +1054,19 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   ws.kept_newer = [outcome.path for outcome in outcomes
                    if outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale]
   return outcomes
+
+
+def _keep_sent(ws: Workspace, path: str, content: bytes) -> None:
+  """Keep the version this workspace sent when the project holds it only
+  combined with others' edits, so no change row names it. It is the base of
+  what the agent changes next in that file, and without it that change and
+  every later one could not publish (``project_mutations.BaseMissing``)."""
+  try:
+    project_member_storage.keep_handed_over(ws.project_id, ws.actor_key, content)
+  except (OSError, project_member_storage.StorageRefused):
+    # What was sent is in the project all the same. The base is needed only if
+    # the file changes again before the combined text is taken in.
+    log.warning("could not keep %s as the workspace of chat %s sent it", path, ws.chat_id, exc_info=True)
 
 
 RENAME_SIMILARITY = 0.5

@@ -447,6 +447,69 @@ def test_a_background_publish_is_followed_by_the_combined_file_at_the_next_tool_
   assert (codex.folder / "app.py").read_text() == "ONE by Claude\ntwo\nthree\nfour\nFIVE by Codex\n"
 
 
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_a_file_changed_again_before_the_combined_text_is_taken_in_still_publishes(client, auth, db, members_agent):
+  """A command writes a file twice while the watcher publishes, and someone
+  else's edit was combined with the first write."""
+  project, mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  db.rollback()
+  agent = _ws(db, project, "agent")
+  if members_agent:
+    agent.author_key = f"member:{member}"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": FILE.replace("five", "five by Mo"), "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  for line in ("ONE", "ONE again"):
+    (agent.folder / "app.py").write_text(FILE.replace("one", line))
+    [outcome] = _step(agent, take_in=False).published
+    assert outcome.result == pm.MERGED
+  (agent.folder / "later.md").write_text("later\n")
+  _step(agent)
+  combined = FILE.replace("one", "ONE again").replace("five", "five by Mo")
+  assert (_root(db, project) / "app.py").read_text() == (agent.folder / "app.py").read_text() == combined
+  assert (_root(db, project) / "later.md").read_text() == "later\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_file_someone_renamed_meanwhile_still_publishes_when_changed_again(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-renamed")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": FILE.replace("five", "five by Mo"), "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  (agent.folder / "app.py").write_text(FILE.replace("one", "ONE"))
+  _step(agent, take_in=False)
+  (agent.folder / "main.py").write_text(FILE.replace("one", "ONE again"))  # its copy followed the rename
+  _step(agent, take_in=False)
+  assert (_root(db, project) / "main.py").read_text() == FILE.replace("one", "ONE again").replace("five", "five by Mo")
+
+
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_a_file_replaced_by_one_under_the_name_someone_renamed_it_to_publishes(client, auth, db, members_agent):
+  """The agent removes a file and writes an unrelated one under the name the
+  project's file was renamed to meanwhile: the removal follows the rename onto
+  the path of the new file."""
+  project, mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  db.rollback()
+  agent = _ws(db, project, "agent-replaced")
+  if members_agent:
+    agent.author_key = f"member:{member}"
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  (agent.folder / "app.py").unlink()
+  (agent.folder / "main.py").write_text("something else entirely\n")
+  _step(agent)
+  assert not (_root(db, project) / "app.py").exists()
+  assert (_root(db, project) / "main.py").read_text() == "something else entirely\n"
+  (agent.folder / "main.py").write_text("something else again\n")
+  _step(agent)
+  assert (_root(db, project) / "main.py").read_text() == (agent.folder / "main.py").read_text() == "something else again\n"
+
+
 def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_silently_stale(client, auth, db):
   project, mo = _project(client, auth)
   claude = _ws(db, project, "claude")
