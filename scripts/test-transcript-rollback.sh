@@ -115,7 +115,7 @@ docker volume create "$db_volume" >/dev/null
 conversion=$(git -C "$ROOT" log --first-parent --diff-filter=A --format=%H -- backend/app/transcript_rows.py | tail -1)
 [ -n "$conversion" ] || fail "cannot find the release that introduced message rows"
 BEFORE_ROWS="${LATEST%%:*}:sha-$(git -C "$ROOT" rev-parse "$conversion^")"
-docker pull -q "$BEFORE_ROWS" >/dev/null || fail "cannot pull $BEFORE_ROWS"
+"$ROOT/scripts/docker-pull.sh" -q "$BEFORE_ROWS" >/dev/null || fail "cannot pull $BEFORE_ROWS"
 
 echo "1. the release before message rows ($BEFORE_ROWS) seeds history"
 round=1

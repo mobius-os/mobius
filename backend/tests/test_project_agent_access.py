@@ -295,10 +295,11 @@ def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp
   assert "secret" not in empty and "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch):
+async def _run_turn(chat_id, monkeypatch, *, queued=False):
+  """One turn: a new message, or what waits in the queue."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
-  from app.chat_writer import StartTurn, get_writer
+  from app.chat_writer import PromotePending, StartTurn, get_writer
   from tests.test_retired_provider_sessions import _Provider
 
   calls = []
@@ -318,16 +319,16 @@ async def _run_turn(chat_id, monkeypatch):
   monkeypatch.setattr(chat_module, "_complete_turn", fake_complete)
   monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
   monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
-  run_id = f"run-{chat_id}"
-  get_writer().submit(StartTurn(
+  run_id = str(uuid.uuid4())
+  started = get_writer().submit(PromotePending(chat_id=chat_id, run_token=run_id) if queued else StartTurn(
     chat_id=chat_id, run_token=run_id,
-    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{chat_id}"},
+    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{run_id}"},
     title_source="Look.", default_provider="claude",
   )).result(timeout=5)
   create_broadcast(chat_id)
   try:
     await chat_module._run_chat_impl(
-      messages=[schemas.ChatMessage(role="user", content="Look.")],
+      messages=started["history"],
       chat_id=chat_id, session_id=None, provider_id="claude", run_token=run_id,
     )
   finally:
@@ -383,6 +384,144 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", PACKAGES, "web"]
   assert "Edit access" in call["skill_text"] and "Pixel game" in call["skill_text"]
   assert "install packages" in call["skill_text"] and "cannot install" not in call["skill_text"]
+
+
+def _talked(db, project_id, *rows, branch_origin=None):
+  """A project chat holding ``(role, ts)`` rows."""
+  chat = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Project chat", project_id=project_id,
+    messages=[{"id": f"{role}-{ts}", "role": role, "content": "Hi.", "ts": ts} for role, ts in rows],
+  )
+  chat.branch_origin = branch_origin
+  db.add(chat)
+  db.commit()
+  return chat
+
+
+def _unseen(client, auth, chat):
+  detail = client.get(f"/api/chats/{chat.id}", headers=auth)
+  assert detail.status_code == 200, detail.text
+  return detail.json()["agent_unseen_count"]
+
+
+NOT_GIVEN = "you were not given them"
+
+
+@pytest.mark.asyncio
+async def test_a_chat_marks_which_messages_a_shared_projects_agent_never_got(client, auth, db, monkeypatch):
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
+  assert _unseen(client, auth, chat) == 0
+  member = _share(client, auth, project["id"])
+  assert _unseen(client, auth, chat) == 2
+  # Its first turn in the room began after those two, and stays the place.
+  for _ in range(2):
+    call = await _run_turn(chat.id, monkeypatch)
+    assert NOT_GIVEN in call["skill_text"] and "<resumed_context>" not in call["user_message"]
+    assert _unseen(client, auth, chat) == 2
+  # Trusted again, its agents get the whole conversation back; shared once
+  # more, they start over from there.
+  _unshare(client, auth, project["id"], member)
+  assert _unseen(client, auth, chat) == 2
+  _trust(client, auth, project["id"])
+  assert _unseen(client, auth, chat) == 0
+  _share(client, auth, project["id"])
+  everything = client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
+  assert _unseen(client, auth, chat) == everything > 2
+
+  # A chat begun in the shared project has nothing its agent lacks.
+  begun = _bare_chat(db, project["id"])
+  for _ in range(2):
+    assert NOT_GIVEN not in (await _run_turn(begun.id, monkeypatch))["skill_text"]
+    assert _unseen(client, auth, begun) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_message_no_agent_was_started_for_counts_as_unseen(client, auth, db, monkeypatch):
+  """The next turn does not bring it along either: a room gets no replay."""
+  from tests.test_retired_provider_sessions import _Provider
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  with monkeypatch.context() as signed_out:
+    signed_out.setattr(_Provider, "check_auth", lambda *_args: "Not signed in.", raising=False)
+    with pytest.raises(ValueError):  # no agent was started
+      await _run_turn(chat.id, signed_out)
+  total = lambda: client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
+  assert _unseen(client, auth, chat) == total() > 0
+  assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
+  assert _unseen(client, auth, chat) == total() - 2  # all but the second question and its reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", [False, True])
+async def test_messages_newer_than_the_share_are_unseen_when_the_chat_came_later(
+  client, auth, db, monkeypatch, branch,
+):
+  """A chat added to a project shared before it was written, or branched there."""
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  after = int(time.time() * 1000) + 60_000
+  chat = _talked(
+    db, project["id"] if branch else None, ("user", after), ("assistant", after + 1),
+    branch_origin={"chat_id": "source", "title": "x", "through_count": 2} if branch else None,
+  )
+  if not branch:
+    filed = client.put(f"/api/projects/{project['id']}/chats/{chat.id}/link", headers=auth)
+    assert filed.status_code == 200, filed.text
+  assert _unseen(client, auth, chat) == 2
+  assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
+  assert _unseen(client, auth, chat) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [0, 2])
+async def test_a_message_queued_while_the_project_was_shared_reaches_the_rooms_agent(
+  client, auth, db, monkeypatch, answered,
+):
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], *[("user", 1), ("assistant", 2)][:answered])
+  chat.pending_messages = [{"role": "user", "content": "And this?", "ts": 3, "cid": "queued"}]
+  db.commit()
+  _share(client, auth, project["id"])
+  call = await _run_turn(chat.id, monkeypatch, queued=True)
+  assert "And this?" in call["user_message"]
+  assert (NOT_GIVEN in call["skill_text"]) is bool(answered)
+  assert _unseen(client, auth, chat) == answered
+
+
+@pytest.mark.asyncio
+async def test_a_handover_in_a_shared_project_holds_only_what_its_agent_may_know(client, auth, db, monkeypatch):
+  """After a provider switch the next agent gets the conversation the room's
+  agent had, never what was said before the project was shared."""
+  from app import transcript_rows
+  from app.chat_continuity import note_path
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
+  _share(client, auth, project["id"])
+  await _run_turn(chat.id, monkeypatch)
+  note = note_path(os.environ["DATA_DIR"], chat.id)
+  note.parent.mkdir(parents=True, exist_ok=True)
+  note.write_text("## Summary\n\nThe private plan.\n\n## Digest\n\n- The private plan.\n")
+  db.expire_all()
+
+  def handed_over(*rows):
+    transcript_rows.append_many(db, db.get(models.Chat, chat.id), [
+      *rows, {"role": "assistant", "kind": "compaction", "content": "The private plan.", "ts": 6, "id": str(uuid.uuid4())},
+    ])
+    db.commit()
+
+  handed_over({"role": "assistant", "content": "The shared answer.", "ts": 5, "id": "answer"})
+  message = (await _run_turn(chat.id, monkeypatch))["user_message"]
+  brief = message.split("<compacted_chat>", 1)[1].split("</compacted_chat>", 1)[0]
+  assert "The shared answer." in brief and "Look." in brief
+  assert "private plan" not in message and "Hi." not in message
+
+  # With nothing before it to keep back, the whole briefing is handed over.
+  chat = _bare_chat(db, project["id"])
+  await _run_turn(chat.id, monkeypatch)
+  handed_over()
+  assert "The private plan." in (await _run_turn(chat.id, monkeypatch))["user_message"]
 
 
 @pytest.mark.asyncio
