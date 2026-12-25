@@ -52,86 +52,110 @@ async function addressOf(reference, signal) {
 
 /** Hands `show` the picture's address as soon as it is known, so the reader
  * can step to it at once, and settles when it has painted. Rejects when neither
- * the file nor the step's own copy can be shown. */
-async function loadPicture({ reference, fallback }, show, signal) {
-  const load = async from => {
-    const src = await addressOf(from, signal)
+ * the file nor the step's own copy can be shown. `renderedSrc` is the address
+ * the tapped picture already shows from, for when no current one can be had. */
+async function loadPicture({ reference, fallback, renderedSrc }, show, signal) {
+  let image = null
+  signal.addEventListener('abort', () => { if (image && !image.complete) image.src = '' }, { once: true })
+  const load = async address => {
+    const src = await address
+    signal.throwIfAborted()
     show(src)
-    await decodeImage(src, () => {})
+    await decodeImage(src, value => { image = value })
   }
-  return load(reference).catch(error => {
+  const address = addressOf(reference, signal)
+  return load(renderedSrc ? address.catch(() => renderedSrc) : address).catch(error => {
     if (signal.aborted || !fallback) throw error
-    return load(fallback)
+    return load(addressOf(fallback, signal))
   })
 }
 
-function ChatPictureViewer({ chatId, opened, readTranscript, readUnloaded, onClose }) {
-  const [loaded] = useState(readTranscript)
+/** `opened` is one opening: the tapped picture, the messages the chat had
+ * loaded, and whether it is still the pane's latest. Mount one per opening. */
+function ChatPictureViewer({ chatId, opened, readUnloaded, onClose }) {
+  const { transcript } = opened
   const [unloaded, setUnloaded] = useState(null)
-  const [current, setCurrent] = useState(opened)
-  // By picture key: its address once ready, or null when it cannot be shown.
-  const [sources, setSources] = useState(() => new Map(opened.src ? [[opened.key, opened.src]] : []))
-  const pendingRef = useRef(new Set())
-  const lifeRef = useRef(null)
+  const [current, setCurrent] = useState(opened.picture)
+  // By picture key: its address once known, or null when it cannot be shown.
+  const [sources, setSources] = useState(() => (
+    new Map(opened.picture.src ? [[opened.picture.key, opened.picture.src]] : [])
+  ))
+  const requestsRef = useRef(new Map())
+  const shownRef = useRef(!!opened.picture.src)
   const currentKeyRef = useRef(current.key)
   currentKeyRef.current = current.key
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
-  const items = useMemo(() => {
-    const pictures = uniquePictures([
-      ...(unloaded?.before || []), ...chatPictures(loaded.messages, chatId), ...(unloaded?.after || []),
-    ]).filter(picture => sources.get(picture.key) !== null)
-    const known = pictures.some(picture => picture.key === current.key) ? pictures : [current]
-    return known.map(picture => ({ ...picture, src: sources.get(picture.key) }))
-  }, [chatId, current, loaded, sources, unloaded])
+  // Reading the messages parses their Markdown, so it happens once per opening
+  // and not each time a picture loads or the reader steps.
+  const loaded = useMemo(() => chatPictures(transcript.messages, chatId), [chatId, transcript])
+  const listed = loaded.some(picture => picture.key === opened.picture.key)
+  const pictures = useMemo(() => (
+    listed ? uniquePictures([...(unloaded?.before || []), ...loaded, ...(unloaded?.after || [])]) : [opened.picture]
+  ), [listed, loaded, opened, unloaded])
+  const items = useMemo(() => pictures
+    .map(picture => ({ ...picture, src: sources.get(picture.key) }))
+    .filter(picture => picture.src !== null), [pictures, sources])
   const index = items.findIndex(item => item.key === current.key)
 
   useEffect(() => {
-    const life = new AbortController()
-    lifeRef.current = life
-    const pending = pendingRef.current
-    readUnloaded(loaded, life.signal).then(
-      found => { if (!life.signal.aborted) setUnloaded(found) },
+    if (!listed) return undefined
+    const request = new AbortController()
+    readUnloaded(transcript, request.signal).then(
+      found => { if (!request.signal.aborted) setUnloaded(found) },
       // The loaded messages' pictures stay browsable; opening again retries.
       () => {},
     )
+    return () => request.abort()
+  }, [listed, readUnloaded, transcript])
+
+  useEffect(() => {
+    const requests = requestsRef.current
     return () => {
-      life.abort()
-      pending.clear()
+      for (const request of requests.values()) request.abort()
+      requests.clear()
     }
-  }, [loaded, readUnloaded])
+  }, [])
 
   useEffect(() => {
     const near = items.slice(Math.max(0, index - READY_BESIDE), index + READY_BESIDE + 1)
     const nearKeys = new Set(near.map(item => item.key))
+    const requests = requestsRef.current
+    for (const [key, request] of requests) {
+      if (nearKeys.has(key)) continue
+      request.abort()
+      requests.delete(key)
+    }
     if ([...sources].some(([key, src]) => src && !nearKeys.has(key))) {
       setSources(known => new Map([...known].filter(([key, src]) => !src || nearKeys.has(key))))
     }
-    const { signal } = lifeRef.current
-    const pending = pendingRef.current
     const settle = (key, src) => setSources(known => new Map(known).set(key, src))
     for (const picture of near) {
       const { key } = picture
-      if (picture.src || pending.has(key)) continue
-      pending.add(key)
-      let shown = false
-      loadPicture(picture, src => {
-        if (signal.aborted) return
-        // Another viewer opened in this pane while this one waited.
-        if (!opened.isCurrent()) { onCloseRef.current(); return }
-        shown = true
+      if (picture.src || requests.has(key)) continue
+      const request = new AbortController()
+      requests.set(key, request)
+      const tapped = key === opened.picture.key
+      loadPicture(tapped ? { ...picture, renderedSrc: opened.picture.renderedSrc } : picture, src => {
+        if (tapped && !shownRef.current) {
+          // Another viewer opened in this pane while this one waited.
+          if (!opened.isCurrent()) { onCloseRef.current(); return }
+          shownRef.current = true
+        }
         settle(key, src)
-      }, signal).catch(() => {
-        if (signal.aborted) return
+      }, request.signal).catch(() => {
+        if (request.signal.aborted) return
         // The picture on show is never taken away from under the reader.
         if (key !== currentKeyRef.current) settle(key, null)
-        else if (!shown) onCloseRef.current()
-      }).finally(() => pending.delete(key))
+        else if (!shownRef.current) onCloseRef.current()
+      }).finally(() => {
+        if (requests.get(key) === request) requests.delete(key)
+      })
     }
   }, [index, items, opened, sources])
 
-  const src = items[index].src
+  const src = items[index]?.src
   return src ? (
     <PanePortal>
       <ImageLightbox
@@ -148,18 +172,19 @@ function ChatPictureViewer({ chatId, opened, readTranscript, readUnloaded, onClo
 
 /** `readTranscript` returns what the chat has loaded when a picture is opened:
  * `{ messages, offset, end, newer }`, the window's bounds in the whole chat and
- * whether messages exist past its end. */
+ * whether messages exist past its end. Mount one per chat. */
 export default function ChatPictures({ chatId, readTranscript, children }) {
   const [opened, setOpened] = useState(null)
+  const openingRef = useRef(0)
   const readTranscriptRef = useRef(readTranscript)
   readTranscriptRef.current = readTranscript
   // Older messages do not change, so the next opening reuses their pictures.
   const olderRef = useRef(null)
-  const readUnloaded = useCallback(async (loaded, signal) => {
+  const readUnloaded = useCallback(async (transcript, signal) => {
     const known = olderRef.current
-    if (!loaded.newer && known?.chatId === chatId && loaded.offset <= known.offset) return known.found
-    const found = await unloadedPictures(chatId, loaded, signal)
-    if (!loaded.newer) olderRef.current = { chatId, offset: loaded.offset, found }
+    if (!transcript.newer && known && transcript.offset <= known.offset) return known.found
+    const found = await unloadedPictures(chatId, transcript, signal)
+    if (!transcript.newer) olderRef.current = { offset: transcript.offset, found }
     return found
   }, [chatId])
   const claimViewer = usePaneViewerTurn()
@@ -167,7 +192,8 @@ export default function ChatPictures({ chatId, readTranscript, children }) {
   const openPicture = useCallback(picture => {
     const isCurrent = claimViewer()
     openHistory()
-    setOpened({ ...picture, isCurrent })
+    openingRef.current += 1
+    setOpened({ id: openingRef.current, picture, transcript: readTranscriptRef.current(), isCurrent })
   }, [claimViewer, openHistory])
 
   return (
@@ -175,9 +201,9 @@ export default function ChatPictures({ chatId, readTranscript, children }) {
       {children}
       {opened && (
         <ChatPictureViewer
+          key={opened.id}
           chatId={chatId}
           opened={opened}
-          readTranscript={() => readTranscriptRef.current()}
           readUnloaded={readUnloaded}
           onClose={close}
         />

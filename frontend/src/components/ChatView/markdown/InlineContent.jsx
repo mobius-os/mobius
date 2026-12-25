@@ -492,7 +492,7 @@ export function ExpandableImage({
           if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
           else if (openChatPicture) {
             const reference = pictureReferenceForSrc(rawSrc)
-            openChatPicture({ key: pictureKey(reference), reference, fallback: null, alt })
+            openChatPicture({ key: pictureKey(reference), reference, fallback: null, alt, renderedSrc: resolvedSrc })
           } else openInlineViewer()
         }}
       >

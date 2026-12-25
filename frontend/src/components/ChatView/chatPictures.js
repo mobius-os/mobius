@@ -5,6 +5,7 @@
  * `{ key, reference, fallback, alt }`; `key` is the same wherever the picture
  * appears, so one that was viewed and then posted is listed once, and a tapped
  * picture finds its own place. */
+import { attachmentIsGalleryImage } from './Attachments.jsx'
 import { generatedFilesOf } from './hooks/useGeneratedFiles.js'
 import { markdownImages } from './markdown/markdownParser.js'
 import { pictureReferenceForSrc } from './markdown/mediaImageSource.js'
@@ -61,7 +62,7 @@ function generatedPicture(file, chatId) {
 function messagePictures(msg, chatId) {
   if (msg?.role !== 'assistant' || msg.hidden) return []
   const files = generatedFilesOf(msg)
-  const images = files.filter(file => file.previewable === true && file.mime_type?.startsWith('image/'))
+  const images = files.filter(attachmentIsGalleryImage)
   const blocks = msg.blocks?.length ? msg.blocks : [{ type: 'text', content: msg.content }]
   const steps = new Set(blocks.map(block => block?.type === 'tool' && block.tool_use_id).filter(Boolean))
   const pictures = blocks.flatMap(block => {

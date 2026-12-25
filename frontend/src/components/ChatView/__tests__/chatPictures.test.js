@@ -3,7 +3,7 @@
    here it only records what it was given. */
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { act } from 'react'
+import { act, useContext } from 'react'
 import { h, click, mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
@@ -25,6 +25,7 @@ const vite = await createSsrRenderServer({
 after(() => vite.close())
 const { chatPictures } = await vite.ssrLoadModule('/src/components/ChatView/chatPictures.js')
 const { default: ChatPictures } = await vite.ssrLoadModule('/src/components/ChatView/ChatPictures.jsx')
+const { OpenChatPictureContext } = await vite.ssrLoadModule('/src/components/ChatView/chatPicturesContext.js')
 const { default: ViewedImages } = await vite.ssrLoadModule('/src/components/ChatView/ViewedImages.jsx')
 const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
 
@@ -59,17 +60,20 @@ test('a picture only its step kept has one name while it runs and once it is sav
 })
 
 /** Serves the chat's messages and its picture files, all but `gone`. */
-async function withChat({ messages, from = 0, gone = [], slow = false }, run) {
+async function withChat({ messages, from = 0, gone = [], slow = false, token = 'T', output }, run) {
   const requested = []
+  const images = []
   const saved = { fetch: globalThis.fetch, Image: window.Image }
   globalThis.fetch = async address => {
     const path = String(address)
-    if (path.includes('/media-token')) return Response.json({ token: 'T' })
+    if (path.includes('/media-token')) return token ? Response.json({ token }) : new Response('', { status: 503 })
+    if (path.includes('/tool-output/')) return output()
     requested.push(path)
     const before = Number(new URL(path, 'http://localhost').searchParams.get('before'))
     return Response.json({ messages: messages.slice(0, before), offset: 0, total: messages.length })
   }
   window.Image = class {
+    constructor() { images.push(this) }
     async decode() {
       if (slow) await new Promise(() => {})
       if (gone.some(name => this.src.includes(name))) throw new Error('gone')
@@ -79,7 +83,7 @@ async function withChat({ messages, from = 0, gone = [], slow = false }, run) {
   const readTranscript = () => ({ messages: messages.slice(from), offset: from, end: messages.length, newer: false })
   const chat = children => mount(h(ChatPictures, { chatId: 'c1', readTranscript }, children))
   try {
-    await run(chat, requested)
+    await run(chat, requested, images)
   } finally {
     unmountAll()
     globalThis.fetch = saved.fetch
@@ -150,6 +154,70 @@ test('the next picture can be stepped to before it has finished loading', () => 
     await act(async () => { click(page.container.querySelector('.md-image-frame')) })
     await settle()
     assert.ok(viewer.items[1].src)
+  })
+})
+
+test('stepping and loading do not read the messages again', () => {
+  let reads = 0
+  const blocks = Array.from({ length: 12 }, (_, i) => view(`p${i}.png`))
+  const counted = { role: 'assistant', get blocks() { reads += 1; return blocks } }
+  return withChat({ messages: [counted] }, async chat => {
+    const page = chat(h(ViewedImages, { entries: [{ item: blocks[0], idx: 0 }], chatId: 'c1', surfaceKey: 's' }))
+    await settle()
+    await act(async () => { click(page.container.querySelector('.chat__viewed-thumb-button')) })
+    await settle()
+    const opening = reads
+    for (let i = 1; i <= 5; i += 1) {
+      await act(async () => { viewer.onNavigate(i) })
+      await settle()
+    }
+    assert.equal(reads, opening)
+  })
+})
+
+test('the latest tap wins while an earlier picture is still on its way', () => {
+  const kept = { ...view('kept'), input: '/tmp/kept.png', output_truncated: true }
+  const messages = [reply(kept, say(`![Posted](${url('posted.png')})`))]
+  return withChat({ messages, output: () => new Promise(() => {}) }, async chat => {
+    const open = {}
+    const Opener = () => { open.picture = useContext(OpenChatPictureContext); return null }
+    chat(h(Opener))
+    const [slow, posted] = chatPictures(messages, 'c1')
+    await act(async () => { open.picture(slow) })
+    await settle()
+    assert.equal(viewer, null)
+    await act(async () => { open.picture(posted) })
+    await settle()
+    assert.equal(viewer.alt, 'Posted')
+  })
+})
+
+test('a picture already on screen opens even when no fresh address can be had', () => (
+  withChat({ messages: [], token: '' }, async chat => {
+    const open = {}
+    const Opener = () => { open.picture = useContext(OpenChatPictureContext); return null }
+    chat(h(Opener))
+    const [picture] = chatPictures([reply(say(`![Shown](/api/chats/c2/media/x.png)`))], 'c1')
+    await act(async () => { open.picture({ ...picture, renderedSrc: '/shown.png' }) })
+    await settle()
+    assert.equal(viewer.src, '/shown.png')
+  })
+))
+
+test('pictures stepped past stop loading', () => {
+  const messages = [reply(...Array.from({ length: 20 }, (_, i) => view(`p${i}.png`)))]
+  return withChat({ messages, slow: true }, async (chat, requested, images) => {
+    const open = {}
+    const Opener = () => { open.picture = useContext(OpenChatPictureContext); return null }
+    chat(h(Opener))
+    await act(async () => { open.picture(chatPictures(messages, 'c1')[0]) })
+    await settle()
+    for (let i = 1; i <= 8; i += 1) {
+      await act(async () => { viewer.onNavigate(i) })
+      await settle()
+    }
+    const loading = images.map(image => image.src).filter(Boolean).map(src => src.match(/p(\d+)\.png/)[1])
+    assert.deepEqual(loading, ['5', '6', '7', '8', '9', '10', '11'])
   })
 })
 
