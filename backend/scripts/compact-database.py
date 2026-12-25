@@ -9,8 +9,7 @@ needs about twice the compacted database free while it runs (measured 2.00x:
 the rewritten copy goes through the WAL, and SQLite keeps a temporary copy of
 the same size, which this script keeps beside the database so the estimate
 holds). So Möbius never runs it by itself, and this script runs it only when
-all of these hold (it also switches the database to incremental mode, from
-which Möbius returns later free pages itself, see ``app/database_compaction.py``):
+all of these hold:
 
 * the service is stopped. Two gates, both required: nothing answers the health
   URL (the same fail-safe gate as ``backup-data.py``; a hung server counts as
@@ -21,6 +20,9 @@ which Möbius returns later free pages itself, see ``app/database_compaction.py`
   file;
 * the volume has the room VACUUM needs; and
 * there is something worth reclaiming: at least 64 MiB and 5% of the file.
+
+The VACUUM also switches the database to incremental mode, in which Möbius
+returns later free pages itself (``app/database_compaction.py``).
 
 The report is read-only and safe to run while the service is up (an agent may);
 ``--vacuum`` is for the owner, from Recovery or a host shell with the service

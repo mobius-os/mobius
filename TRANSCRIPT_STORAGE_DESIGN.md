@@ -234,7 +234,7 @@ write a chat: it is no longer a rollback target.
 ### Space
 
 Dropping the column frees its pages for reuse inside the file; the migration
-does not shrink the file. A database created since then returns them in small
-steps while serving (`backend/app/database_compaction.py`). An older one needs
-the owner's `scripts/compact-database.py --vacuum` once, which needs about
+does not shrink the file. A database in incremental mode, which new ones start
+in, returns them in small steps while serving
+(`backend/app/database_compaction.py`). An older one needs the owner's `scripts/compact-database.py --vacuum` once, which needs about
 twice the compacted database free.

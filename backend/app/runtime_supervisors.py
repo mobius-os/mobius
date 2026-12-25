@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -637,7 +638,11 @@ class RuntimeSupervisors:
           from app.database_compaction import release_free_pages
           path = main_database_file()
           if path is not None:
-            result = await asyncio.to_thread(release_free_pages, path)
+            stop = threading.Event()
+            try:
+              result = await asyncio.to_thread(release_free_pages, path, stop)
+            finally:
+              stop.set()  # Cancelling the await does not stop the thread.
             if result["released_bytes"]:
               self.log.info(
                 "database returned %d free bytes (%s)",

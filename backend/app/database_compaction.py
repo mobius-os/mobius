@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -54,10 +55,10 @@ def prepare_new_database(path: str | Path) -> bool:
     connection.close()
 
 
-def release_free_pages(path: str | Path) -> dict:
+def release_free_pages(path: str | Path, stop: threading.Event) -> dict:
   """Return free pages in small committed steps while Möbius keeps serving.
 
-  Bounded by ``RELEASE_SECONDS``; the next pass continues where this one
+  Bounded by ``RELEASE_SECONDS`` and ended early by ``stop``; the next pass continues where this one
   stopped. A no-op on a database that is not in incremental mode.
   """
   if not os.path.isfile(path):
@@ -78,15 +79,16 @@ def release_free_pages(path: str | Path) -> dict:
       free = _pragma(connection, "freelist_count")
       if free <= keep:
         return {"status": "completed", "released_bytes": released}
-      if time.monotonic() > deadline:
+      if stop.is_set() or time.monotonic() > deadline:
         return {"status": "incomplete", "released_bytes": released}
       # The statement steps once per page, so it must be run to its end.
       connection.execute(f"PRAGMA incremental_vacuum({min(step, free - keep)})").fetchall()
-      # Counted from the file, which also loses the pages that indexed them.
+      # Counted from the page count, which also loses the pages that indexed
+      # them. The file itself shrinks at the next complete WAL checkpoint.
       left = _pragma(connection, "page_count")
       released += max(0, pages - left) * page_size
       pages = left
-      time.sleep(RELEASE_PAUSE_SECONDS)
+      stop.wait(RELEASE_PAUSE_SECONDS)
   except sqlite3.OperationalError as exc:
     if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
       raise
