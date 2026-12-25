@@ -25,3 +25,12 @@ test('section requests keep their existing destinations', () => {
     page: null, anchor: 'github',
   })
 })
+
+test('customization is a known section focused on the overview, where the edit-mode switch sits', async () => {
+  const { settingsSectionOrNull, settingsDeepLink } = await import('../../lib/settingsSections.js')
+  assert.equal(settingsSectionOrNull('customization'), 'customization')
+  assert.equal(settingsDeepLink('customization'), '/shell/?settings=customization')
+  assert.deepEqual(settingsFocusDestination({ section: 'customization' }, 'codex'), {
+    page: null, anchor: 'customization',
+  })
+})

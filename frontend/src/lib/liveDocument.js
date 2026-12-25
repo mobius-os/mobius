@@ -388,7 +388,9 @@ export function openLiveDocument({
 
   const connect = () => {
     if (finished || typeof WebSocketImpl !== 'function') { finish('unavailable'); return }
-    const current = new WebSocketImpl(url)
+    let current
+    // A connection the browser refuses to open (a URL it will not take).
+    try { current = new WebSocketImpl(url) } catch { finish('unavailable'); return }
     socket = current
     const hello = bearer => {
       if (socket === current && open) current.send(JSON.stringify({ type: 'hello', token: bearer, path }))

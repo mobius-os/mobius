@@ -174,7 +174,7 @@
   }
 }
 
-.drawer__resize-handle:focus-visible > span,
+.drawer__resize-handle:focus-visible:not([data-quiet-focus]) > span,
 .drawer--resizing .drawer__resize-handle > span {
   background: var(--accent);
 }
