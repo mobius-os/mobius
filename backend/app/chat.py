@@ -6946,7 +6946,8 @@ async def _run_chat_impl_with_db(
   room_unseen, room_place = 0, None
   if room_project is not None:
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
-    room_place = project_agent_access.place_in_room(db, chat_row, run_token or "", len(messages) - 1)
+    room_place = project_agent_access.place_in_room(
+      db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7181,16 +7182,15 @@ async def _run_chat_impl_with_db(
   # Side questions the owner added to the chat ("/btw", then Add to chat)
   # reach the agent once: on this turn, recorded delivered only when the
   # provider call succeeds (AcknowledgeProviderSuccess), like Wait results.
+  # A shared project's agent gets none: each was answered from a session of the
+  # owner's own agent, never the room's, so they stay owed to that agent.
   side_question_cids: tuple[str, ...] = ()
-  if run_policy is None and chat_row is not None:
+  if run_policy is None and chat_row is not None and room_project is None:
     from app.side_questions import owed_side_questions_context
     try:
       owed_side_rows = [
-        body for seq, body in transcript_rows.owed_side_questions(db, chat_row)
-        # One added before a shared project's agent came was answered from the
-        # conversation it was not given (``room_unseen``), so it stays owed.
-        if seq >= room_unseen
-        and isinstance(body, dict) and isinstance(body.get("cid"), str)
+        body for _seq, body in transcript_rows.owed_side_questions(db, chat_row)
+        if isinstance(body, dict) and isinstance(body.get("cid"), str)
       ]
     except Exception:
       # Advisory context: an unreadable row must not cost the owner's turn.

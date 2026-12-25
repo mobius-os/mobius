@@ -996,6 +996,7 @@ def recover_start_continuation(
     ]
     history.append(schemas.ChatMessage(
       role="user", content=agent_message.get("content", "") or "",
+      cid=expected_tail_cids[0],
     ))
   except Exception:
     return None
@@ -3984,6 +3985,7 @@ class ChatWriterActor:
       owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
+      history[-1].cid = cid_of(cmd.user_msg)
       self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
       existing.append(cmd.user_msg)
     if not resuming:
@@ -4421,6 +4423,7 @@ class ChatWriterActor:
       ]
       history.append(schemas.ChatMessage(
         role="user", content=agent_message.get("content", "") or "",
+        cid=cid_of(stored_rows[0]) if stored_rows else None,
       ))
     except Exception as exc:
       raise _PersistFailed(
@@ -5945,6 +5948,7 @@ class ChatWriterActor:
         schemas.ChatMessage(
           role=agent_pending.get("role", "user"),
           content=agent_pending.get("content", "") or "",
+          cid=cid_of(stored_messages[0]) if stored_messages else None,
         )
       )
     except Exception as exc:

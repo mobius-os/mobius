@@ -497,7 +497,7 @@ async def test_a_message_queued_while_the_project_was_shared_reaches_the_rooms_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("landed", ["above", "below", "above, while the turn loads"])
+@pytest.mark.parametrize("landed", ["above", "below", "above, while the turn loads", "above, as the agent starts"])
 async def test_a_reply_from_before_sharing_that_is_saved_late_stays_out_of_the_room(
   client, auth, db, monkeypatch, landed,
 ):
@@ -521,9 +521,10 @@ async def test_a_reply_from_before_sharing_that_is_saved_late_stays_out_of_the_r
     get_writer().submit(Finalize(
       chat_id=chat.id, run_token=stopped, snapshot={**reply, "id": stopped},
     )).result(timeout=5)
-  if landed == "above, while the turn loads":
-    start = project_agent_access.start_in_room
-    monkeypatch.setattr(project_agent_access, "start_in_room", lambda *args: (save_late(), start(*args)))
+  hooked = {"above, while the turn loads": "place_in_room", "above, as the agent starts": "start_in_room"}.get(landed)
+  if hooked:
+    step = getattr(project_agent_access, hooked)
+    monkeypatch.setattr(project_agent_access, hooked, lambda *args: (save_late(), step(*args))[1])
   await _run_turn(chat.id, monkeypatch, ts=now + (1 if landed == "below" else 1000))
   if landed in ("above", "below"):
     assert _unseen(client, auth, chat) == 1
@@ -544,9 +545,11 @@ async def test_a_reply_from_before_sharing_that_is_saved_late_stays_out_of_the_r
 
 
 @pytest.mark.asyncio
-async def test_a_side_answer_from_before_sharing_waits_for_the_owners_own_agent(client, auth, db, monkeypatch):
-  """A side question is answered from the chat as it was, so an answer added
-  before the project was shared holds what the room's agent must not get."""
+async def test_a_side_answer_waits_for_the_owners_own_agent(client, auth, db, monkeypatch):
+  """A side question is answered from a session of the owner's own agent, so
+  the room's agent is given none: neither one added before the project was
+  shared, nor one asked before and added after, nor by a handover."""
+  from app import transcript_rows
   from app.chat_writer import AppendSideQuestion, get_writer
 
   def added(cid, answer):
@@ -554,18 +557,29 @@ async def test_a_side_answer_from_before_sharing_waits_for_the_owners_own_agent(
       chat_id=chat.id, cid=cid, question="And?", answer=answer, provider="claude",
     )).result(timeout=5)
     assert stored["status"] == "stored"
+
+  async def told():
+    return (await _run_turn(chat.id, monkeypatch))["user_message"]
   project = _project(client, auth)
   chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
-  added("early", "The private aside.")
+  added("early", "The early aside.")
   member = _share(client, auth, project["id"])
-  assert "private aside" not in (await _run_turn(chat.id, monkeypatch))["user_message"]
-  added("later", "The shared aside.")
-  message = (await _run_turn(chat.id, monkeypatch))["user_message"]
-  assert "The shared aside." in message and "private aside" not in message
+  assert "aside" not in await told()
+  added("later", "The later aside.")
+  assert "aside" not in await told()
+  db.expire_all()
+  transcript_rows.append(db, db.get(models.Chat, chat.id), {
+    "role": "assistant", "kind": "compaction", "content": "All of it.",
+    "ts": int(time.time() * 1000), "id": str(uuid.uuid4()),
+  })
+  db.commit()
+  handed_over = await told()
+  assert "<compacted_chat>" in handed_over and "aside" not in handed_over
 
   _unshare(client, auth, project["id"], member)
   _trust(client, auth, project["id"])
-  assert "The private aside." in (await _run_turn(chat.id, monkeypatch))["user_message"]
+  delivered = await told()
+  assert "The early aside." in delivered and "The later aside." in delivered
 
 
 @pytest.mark.asyncio

@@ -153,20 +153,17 @@ def runs_before_room(db: Any, chat: Any) -> set[str]:
   )}
 
 
-def place_in_room(db: Any, chat: Any, run_id: str, earlier: int) -> dict[str, Any] | None:
-  """Where run ``run_id`` enters the project's room, with ``earlier``
-  transcript rows before its turn's own messages; None once the chat has a
-  place there. Read while the turn loads: by the time its agent starts, a
-  late reply can have moved those rows."""
-  from app.chat_writer import cid_of
+def place_in_room(
+  db: Any, chat: Any, run_id: str, earlier: int, cid: str | None,
+) -> dict[str, Any] | None:
+  """Where run ``run_id`` enters the project's room: at its own message
+  ``cid``, with ``earlier`` transcript rows before it when the turn was
+  saved; None once the chat has a place there. ``cid`` comes from the writer
+  because a late reply can move those rows at any time after that."""
   access = _room_access(db, chat)
   if access is None or (chat.room_start or {}).get("access") == access:
     return None
-  asked = transcript_rows.at(db, chat, earlier) or {}
-  return {
-    "access": access, "rows": earlier, "run": run_id,
-    "cid": cid_of(asked) if asked.get("role") == "user" else None,
-  }
+  return {"access": access, "rows": earlier, "run": run_id, "cid": cid}
 
 
 def start_in_room(db: Any, chat_id: str, place: dict[str, Any]) -> None:

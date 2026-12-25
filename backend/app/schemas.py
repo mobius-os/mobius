@@ -811,6 +811,9 @@ class ChatMessage(BaseModel):
   # single-writer rules in ARCHITECTURE.md (Chat persistence — single-writer actor).
   role: str
   content: str
+  # Set by the chat writer on the message a run starts with: the cid of its
+  # first stored row, since the row's position can change while the turn loads.
+  cid: str | None = None
 
 
 class ChatRequest(BaseModel):
