@@ -40,6 +40,7 @@ from app import contribution_pr_machine as pr_machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_merge_actions as merge_actions
 from app import contribution_review_verdicts as verdicts
+from app.chat_handoffs import chat_handoff as _chat_handoff
 from app.chat_start import start_programmatic_chat_turn
 from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
@@ -1380,39 +1381,6 @@ def _listed_chat_handoffs(db, chat_ids):
     return {"kind": "none", "reason": None}
 
   return handoff_for
-
-
-def _chat_handoff(db, chat) -> dict:
-  """The chat list's handoff projection for one chat: kind "none" when nothing will move it again."""
-  from app import secure_inputs
-  from app.chat import continuation_handoff_for_chat, is_chat_running
-  from app.chat_handoffs import project_handoff
-  from app.chat_waits import outstanding_waits_for_chat, serialize_wait
-  from app.delegations import background_helper_chat_ids
-  from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import owner_waiting as shown_requests_wait
-  from app.questions import owner_waiting
-  if chat is None:
-    return {"kind": "none", "reason": None}
-  chat_ids = [chat.id]
-  running = is_chat_running(chat.id)
-  live = project_handoff(
-    owner_input=owner_waiting(
-      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
-    ) or chat.id in secure_inputs.pending_chat_ids(),
-    running=running,
-    waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
-    helper_count=bool(background_helper_chat_ids(db, chat_ids)),
-    park=continuation_handoff_for_chat(db, chat.id),
-  )
-  if live["kind"] != "none":
-    return live
-  # The drawer and review list both need the status of a handoff, not an
-  # entire Goal plan and all its helper transcripts just to see if one exists.
-  goal = (presented_deferred_goals(db, chat_ids).get(chat.id)
-          or presented_dependency_goals(db, chat_ids).get(chat.id))
-  return project_handoff(owner_input=False, running=False, waits=[],
-    helper_count=0, park=live, goal=goal)
 
 
 def _parent(db, row, principal):

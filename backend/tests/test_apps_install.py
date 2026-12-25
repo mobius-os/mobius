@@ -9,7 +9,7 @@ and force failure modes.
 
 import asyncio
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import json
@@ -31,6 +31,7 @@ from app import (
   transcript_rows,
 )
 from app.config import get_settings
+from app.timeutil import now_naive_utc
 from test_app_fixtures import accept_app_consent, create_local_app
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
@@ -4394,16 +4395,50 @@ def test_update_check_reports_the_live_chat_working_on_a_pending_update(
   opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
   assert opened.status_code == 200, opened.text
   chat_id = opened.json()["chat_id"]
-  assert resolver() == {"chat_id": chat_id, "running": False, "awaiting_owner": False}
+  def says(handoff, **flags):
+    return {"chat_id": chat_id, "handoff": handoff, "running": False,
+            "awaiting_owner": False, "needs_owner": False, **flags}
+
+  assert resolver() == says("none")
 
   running.add(chat_id)
-  assert resolver() == {"chat_id": chat_id, "running": True, "awaiting_owner": False}
+  assert resolver() == says("working", running=True)
 
+  # Stopped at a usage limit: it is not working, and by default only the
+  # owner's Resume in that chat moves it.
   running.clear()
+  with SessionLocal() as db:
+    db.add(models.ChatRun(
+      id="resolver-run", chat_id=chat_id, status="parked", park_reason="limit",
+      parked_until=now_naive_utc() + timedelta(days=2),
+    ))
+    db.commit()
+  assert resolver() == says("recovery")
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, "resolver-run").status = "completed"
+    db.commit()
+
+  # Its turn ended on a saved wait it continues from by itself.
+  with SessionLocal() as db:
+    db.add(models.ChatWait(
+      id="resolver-wait", chat_id=chat_id, description="the build",
+      kind="timer", status="armed", next_check_at=now_naive_utc() + timedelta(hours=1),
+      deadline_at=now_naive_utc() + timedelta(hours=1),
+    ))
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.delete(db.get(models.ChatWait, "resolver-wait"))
+    db.commit()
+
   with SessionLocal() as db:
     db.get(models.Chat, chat_id).pending_question_id = "question-1"
     db.commit()
-  waiting = {"chat_id": chat_id, "running": False, "awaiting_owner": True}
+  waiting = says("owner_input", awaiting_owner=True, needs_owner=True)
   assert resolver() == waiting
 
   monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)

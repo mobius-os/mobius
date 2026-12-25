@@ -1565,8 +1565,10 @@ def _pending_update_resolver(
   app_id: int, upstream_commit: str,
 ) -> schemas.UpdateResolverOut | None:
   """The live chat bound to exactly this pending update, if one was opened."""
-  from app import database, owner_input_requests, questions
-  from app.chat import is_chat_busy, is_chat_running
+  from app import database, owner_input_requests, questions, secure_inputs
+  from app.chat import is_chat_running
+  from app.chat_handoffs import chat_handoff
+  from app.run_state import running_chat_ids
 
   with database.SessionLocal() as db:
     row = db.get(models.App, app_id)
@@ -1575,15 +1577,21 @@ def _pending_update_resolver(
     chat = db.get(models.Chat, row.conflict_resolver_chat_id or "")
     if chat is None or chat.deleted_at is not None:
       return None
-    awaiting_owner = questions.owner_waiting(
-      chat.pending_question_id,
-      owner_input_requests.owner_waiting(db, chat.id),
-      running=is_chat_running(chat.id),
-    )
+    running = is_chat_running(chat.id) or bool(running_chat_ids(db, [chat.id]))
+    handoff = chat_handoff(db, chat, running=running)["kind"]
+    awaiting_owner = handoff == "owner_input"
     return schemas.UpdateResolverOut(
       chat_id=chat.id,
-      running=not awaiting_owner and is_chat_busy(db, chat),
+      handoff=handoff,
+      running=running and not awaiting_owner,
       awaiting_owner=awaiting_owner,
+      needs_owner=awaiting_owner and (
+        chat.id in secure_inputs.pending_chat_ids()
+        or questions.owner_waiting(
+          chat.pending_question_id,
+          owner_input_requests.needs_owner(db, chat.id), running=running,
+        )
+      ),
     )
 
 
