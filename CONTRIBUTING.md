@@ -129,7 +129,9 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. Instances do not read Stable releases yet.
+release is a version tag on it. New self-hosted installs follow Stable; the
+owner chooses Latest or Stable in Settings › Updates › Version. Instances on
+Railway follow `main`.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.

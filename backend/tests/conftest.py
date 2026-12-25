@@ -488,6 +488,8 @@ def fresh_db():
   # no record, so on (platform_edit_mode).
   from app import platform_edit_mode as _edit_mode
   _edit_mode.state_path().unlink(missing_ok=True)
+  # Nor a release channel record, so it follows Main (platform_channel).
+  _platform_channel.STATE_PATH.unlink(missing_ok=True)
   # The shared Möbius provider holds broker identity/balance reads briefly;
   # one test's linked account must not answer the next test's auth check.
   from app.providers import mobius_account_changed as _forget_mobius_reads
