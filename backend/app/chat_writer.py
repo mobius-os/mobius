@@ -68,7 +68,7 @@ from app.goals import admit_goal
 from app.chat_titles import apply_generated_title, first_message_title
 from app.continuations import (
   DEPENDENCY_RESULT_MESSAGE_KIND, SIDE_QUESTION_MESSAGE_KIND, has_runnable_pending,
-  release_holds, releases_holds,
+  is_owner_typed, release_holds, releases_holds,
 )
 from app.json_safety import json_safe
 from app.upload_lifecycle import claim_uploads, release_uploads
@@ -4009,7 +4009,7 @@ class ChatWriterActor:
     if not resuming:
       chat.activity_at = datetime.now(UTC)
     chat_archive.restore_on_accepted_input(
-      chat, cmd.restore_archived and not resuming,
+      chat, cmd.restore_archived and not resuming, typed=is_owner_typed(cmd.user_msg),
     )
     # The durable run row is inserted in the SAME commit as the user message.
     # Its id is the one identity the sink and FinishRun also carry.
@@ -5225,7 +5225,9 @@ class ChatWriterActor:
         chat.active_assistant_message_id = None
     chat.updated_at = datetime.now(UTC)
     chat.activity_at = datetime.now(UTC)
-    chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.restore_archived, typed=not applied and is_owner_typed(new_msg),
+    )
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
     if edit_mode_turned_on:
@@ -5968,7 +5970,9 @@ class ChatWriterActor:
     returned_promoted["_pending_revision"] = _replace_pending(
       chat, rejected + remaining_pending,
     )
-    chat_archive.restore_on_accepted_input(chat, cmd.owner_send and cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.owner_send and cmd.restore_archived, typed=True,
+    )
     assistant_ts = next_message_ts(
       existing + stored_messages + list(chat.pending_messages or [])
     )
@@ -6415,7 +6419,6 @@ class ChatWriterActor:
     from app.continuations import (
       DELEGATION_RESULT_MESSAGE_KIND,
       helper_answer_question_id,
-      is_owner_typed,
       is_retired_goal_handoff,
     )
 
@@ -6447,7 +6450,7 @@ class ChatWriterActor:
     released = sum(1 for row in pending if isinstance(row, dict) and row.get("held"))
     if released:
       _replace_pending(chat, release_holds(pending, datetime.now(UTC).isoformat()))
-      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived, typed=True)
       if not _commit_or_rollback(db):
         raise _PersistFailed("ReleaseHeld did not persist")
     return {"released": released}
