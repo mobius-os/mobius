@@ -299,7 +299,7 @@ async def _run_turn(chat_id, monkeypatch, *, queued=False):
   """One turn: a new message, or what waits in the queue."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
-  from app.chat_writer import PromotePending, StartTurn, get_writer
+  from app.chat_writer import Barrier, PromotePending, StartTurn, get_writer
   from tests.test_retired_provider_sessions import _Provider
 
   calls = []
@@ -309,6 +309,8 @@ async def _run_turn(chat_id, monkeypatch, *, queued=False):
     return {"session_id": "s", "cost_usd": 0.0, "error": None}
 
   async def fake_complete(**kwargs):
+    # Like the real one, end the turn only after what it published is saved.
+    get_writer().submit(Barrier()).result(timeout=5)
     kwargs["db"].close()
     return chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
 
