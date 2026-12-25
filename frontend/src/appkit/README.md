@@ -67,6 +67,17 @@ Every part takes `className` and passes other props to its element.
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
 | `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |
 
+### Overlays
+| Part | Props |
+|---|---|
+| `Modal` | `open`, `onClose`, `title`, `footer`, `placement` `auto` (sheet under 520px)/`center`/`bottom`, `width`, `initialFocus`, `dismissible`. Native `<dialog>`: focus stays inside, Escape closes, focus returns. Without `onClose` (work in progress) it stays open and its × is disabled. |
+| `BottomSheet` | `Modal` from the bottom |
+| `ConfirmDialog` | `open`, `title`, `message`, `confirmLabel`, `cancelLabel`, `tone` (`danger`), `onConfirm`, `onCancel`, `busy`. Cancel has focus first. |
+| `Popover` | `open`, `onClose`, `anchorRef` or `point`, `align`, `label`, `role`. Takes focus when it opens; opens above a dialog when its anchor is in one. |
+| `DropdownMenu` | `trigger` (an element), `items` `[{ id, label, icon, onSelect, danger, disabled } \| { separator: true }]`, `label`, `align` |
+| `ContextMenu` | `items`, `label`; right click, long press, Shift+F10 |
+| `Tooltip` | `content`; on hover and keyboard focus only |
+
 ### Feedback
 | Part | Props |
 |---|---|
