@@ -46,7 +46,8 @@ def test_a_failed_pull_is_tried_again_until_the_waits_run_out(
 
 
 def test_no_check_calls_docker_pull_directly():
-  files = [ROOT / ".github" / "workflows" / "test.yml"]
+  workflows = ROOT / ".github" / "workflows"
+  files = [workflows / "test.yml", workflows / "browser-tests.yml"]
   files += sorted((ROOT / "scripts").glob("test-*.sh"))
   direct = [
     f"{path.name}: {line.strip()}"
