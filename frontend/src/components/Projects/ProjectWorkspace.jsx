@@ -15,10 +15,11 @@ import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
+import { mintNewChatIntentId, reusableProjectEmptyChat } from '../Shell/newChatPolicy.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
+import { listedProjectChats, liveProjectChat, projectChatActionsFor, withUnsentChats } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
-import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
+import { GuestChatList, GuestChatPane, ProjectChatTabs, readPins } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
@@ -30,6 +31,7 @@ import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import ChatGreeting from './ChatGreeting.jsx'
 import ProjectChatList, { pinnedInOrder } from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
@@ -40,9 +42,9 @@ import { knowledgeQuery } from './ProjectInstructions.jsx'
 import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import useNarrowerThan from './useNarrowerThan.js'
-import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
 import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import useProjectBackSteps from './useProjectBackSteps.js'
+import useProjectNewChats from './useProjectNewChats.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -79,7 +81,17 @@ export default function ProjectWorkspace({
   onOpenApp,
   onOpenChat,
   liveChatById,
+  // (chatId, { title }) => creates the chat under that id, or answers with the
+  // one there, and resolves once it is in the project's list. New chat's tab is
+  // already open.
   onCreateChat,
+  // (chatId, { draft }) => put the cursor in that chat's composer.
+  onFocusComposer,
+  // (from, to) => New chat's chat got another id: its draft moves along.
+  onReplaceChat,
+  // (chatId) => this browser is sending in that chat or recovering it, so New
+  // chat leaves it alone.
+  chatIsBusy,
   // () => the chat this project opens on when it comes to the front with no
   // tabs, made the project's own without navigating; it opens here as a tab.
   onStartChat,
@@ -90,7 +102,8 @@ export default function ProjectWorkspace({
   ownerInputChatIds,
   chatActions,
   allowOpenInNewTab = true,
-  // (chatId, { active }) => the shell's chat view for one of this project's chats.
+  // (chatId, { active, newChat }) => the shell's chat view for one of this
+  // project's chats; `newChat` is its session while it is being created.
   renderChat,
   // { tab, key }: the shell asking this project to show one of its tabs.
   requestedTab = null,
@@ -119,7 +132,8 @@ export default function ProjectWorkspace({
   const [renaming, setRenaming] = useState(false)
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
-  const [creatingChat, setCreatingChat] = useState(false)
+  // The chat an empty project opens on is on its way.
+  const [startingChat, setStartingChat] = useState(false)
   // The page Settings shows ('' is its list), kept while its tab is open.
   const [settingsSection, setSettingsSection] = useState('')
   const openSettings = (section = '') => { setSettingsSection(section); showTab('settings') }
@@ -273,10 +287,15 @@ export default function ProjectWorkspace({
     onTabRequestHandled?.(requestedTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedTab?.key])
+  const newChats = useProjectNewChats({
+    saved: restored.newChats,
+    onCreate: onCreateChat,
+    onReplace: (from, to) => { onReplaceChat?.(from, to); replaceTab(`chat:${from}`, `chat:${to}`) },
+  })
   useEffect(() => {
     // Until the layout is measured, a restored drawer is still in front.
-    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen })
-  }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen])
+    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen, newChats: [...newChats.sessions.values()] })
+  }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen, newChats.sessions])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -290,7 +309,7 @@ export default function ProjectWorkspace({
   useEffect(() => {
     if (chatIdsKey == null) return
     const known = new Set(chatIdsKey.split('\n'))
-    const gone = tabs.filter(id => id.startsWith('chat:') && !known.has(id.slice(5)))
+    const gone = tabs.filter(id => id.startsWith('chat:') && !known.has(id.slice(5)) && !newChats.sessions.has(id.slice(5)))
     gone.forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatIdsKey])
@@ -314,11 +333,7 @@ export default function ProjectWorkspace({
     if (!inFront || openedOnChatRef.current) return
     openedOnChatRef.current = true
     if (tabs.length || requestedTab) return
-    void withChatCreation(async () => {
-      const chat = await onStartChat?.()
-      // Something the owner opened meanwhile stays in front.
-      if (chat?.id != null && !tabsRef.current.length) openTab(`chat:${chat.id}`)
-    })
+    void openOnChat()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inFront, project.id, tabs.length])
   // The chat in front while the project is visible is on screen.
@@ -386,6 +401,7 @@ export default function ProjectWorkspace({
   }
 
   function removeTab(id) {
+    if (id.startsWith('chat:')) newChats.forget(id.slice(5))
     setTabs(current => {
       const index = current.indexOf(id)
       if (index < 0) return current
@@ -393,6 +409,11 @@ export default function ProjectWorkspace({
       setActiveTab(active => (active === id ? (next[index] || next[index - 1] || '') : active))
       return next
     })
+  }
+
+  function replaceTab(from, to) {
+    setTabs(current => (current.includes(to) ? current.filter(id => id !== from) : current.map(id => (id === from ? to : id))))
+    setActiveTab(active => (active === from ? to : active))
   }
 
   async function saveProjectName() {
@@ -429,20 +450,49 @@ export default function ProjectWorkspace({
     }
   }
 
-  function createChat(options) {
-    return withChatCreation(() => onCreateChat?.(options))
+  // New chat, as in the Möbius sidebar's tabs: every press opens another chat
+  // at once, ready to type in. The untouched blank it left behind in a closed
+  // tab comes back first, with whatever was typed there; a starter's chat is
+  // always its own. A phone draws no tabs and lists no blanks, so there New
+  // chat is the way back to one still open too.
+  function newChat({ title, prompt } = {}) {
+    setError('')
+    const isOpen = id => tabsRef.current.includes(`chat:${id}`)
+    const reusable = rows => reusableProjectEmptyChat(
+      rows
+        .filter(chat => (!member || chat.mine) && !chatIsBusy?.(String(chat.id)) && !newChats.sessions.get(String(chat.id))?.submitted)
+        .map(chat => liveProjectChat(chat, liveChatById?.get(String(chat.id)))),
+      { pinnedChatIds: member ? readPins(project.id) : pinnedChatIds },
+    )
+    if (compact && !prompt) {
+      const making = [...newChats.sessions.values()].find(session => !session.submitted && !session.options.title)
+      const inFront = chats.filter(chat => `chat:${chat.id}` === activeTab)
+      const left = making?.chatId ?? reusable([...inFront, ...chats.filter(chat => isOpen(chat.id))])?.id
+      if (left) {
+        showTab(`chat:${left}`)
+        making?.onRetry()
+        onFocusComposer?.(String(left), {})
+        return
+      }
+    }
+    const blank = prompt ? null : reusable(chats.filter(chat => !isOpen(chat.id)))
+    const chatId = blank ? String(blank.id) : mintNewChatIntentId()
+    showTab(`chat:${chatId}`)
+    newChats.start(chatId, { title })
+    onFocusComposer?.(chatId, { draft: prompt })
   }
 
-  async function withChatCreation(action) {
-    if (creatingChat) return
-    setCreatingChat(true)
+  async function openOnChat() {
+    setStartingChat(true)
     setError('')
     try {
-      await action()
+      const chat = await onStartChat?.()
+      // Something the owner opened meanwhile stays in front.
+      if (chat?.id != null && !tabsRef.current.length) openTab(`chat:${chat.id}`)
     } catch (cause) {
       setError(cause?.message || 'Could not create a project chat.')
     } finally {
-      setCreatingChat(false)
+      setStartingChat(false)
     }
   }
 
@@ -540,6 +590,7 @@ export default function ProjectWorkspace({
     }
     if (id.startsWith('chat:')) {
       const chatId = id.slice(5)
+      if (id !== activeTab && newChats.sessions.get(chatId)?.submitted) return 'Not sent yet'
       const row = chats.find(chat => String(chat.id) === chatId)
       return liveChatById?.get(chatId)?.title || row?.title || 'New chat'
     }
@@ -560,19 +611,15 @@ export default function ProjectWorkspace({
   }
   // Nothing open yet: that greeting, before the project's chat arrives.
   const chatWaiting = (
-    <div className="chat chat--empty project-tabs__waiting">
-      <div className="chat__empty-wrap">
-        <div className="chat__empty">
-          <ChatLandingGreeting />
-          {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
-        </div>
-      </div>
-    </div>
+    <ChatGreeting className="project-tabs__waiting">
+      {canEdit && !startingChat && <button type="button" className="chat__empty-action" onClick={() => newChat()}>Start a chat</button>}
+    </ChatGreeting>
   )
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
-  // reopens them.
-  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
+  // reopens them. A phone draws no tabs, so its list also holds each new chat
+  // with a message still to be sent: there is no other way back to it.
+  const listedChats = listedProjectChats(compact ? withUnsentChats(chats, newChats.sessions) : chats, liveChatById, pinnedChatIds)
   // Pinned chats have their own section, in the Möbius sidebar's order; an
   // archived one stays in the list, as there.
   const pinnedChats = pinnedInOrder(
@@ -593,6 +640,8 @@ export default function ProjectWorkspace({
     <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
   ) : null)
   const sharedEmpty = <p className="project-nav__empty">{member ? 'Chats others share with the project appear here.' : 'Chats your members share with the project appear here.'}</p>
+  // One still being created is only here yet: the shell can't open it.
+  const openListedChat = fromDrawer(chat => (chat.creating ? openTab(`chat:${chat.id}`) : onOpenChat?.(chat)))
   const chatList = (rows, options) => (
     <ProjectChatList
       {...options}
@@ -602,7 +651,7 @@ export default function ProjectWorkspace({
       chatActions={projectChatActions}
       onShare={shareChat}
       activeChatId={activeChatId}
-      onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+      onOpenChat={openListedChat}
       onError={setError}
     />
   )
@@ -635,7 +684,7 @@ export default function ProjectWorkspace({
                 projectId={project.id}
                 chats={chats.filter(chat => chat.mine)}
                 activeChatId={activeChatId}
-                onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+                onOpenChat={openListedChat}
                 onError={setError}
                 empty={<p className="project-nav__empty">{canEdit ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'You can read the chats others share with the project.'}</p>}
               />
@@ -695,7 +744,7 @@ export default function ProjectWorkspace({
       )}
       items={[
         // An action, never a place: like the Möbius sidebar's, never highlighted.
-        canEdit && { id: 'new', className: 'drawer__item--new', label: creatingChat ? 'Creating chat…' : 'New chat', Icon: NewChatNavIcon, disabled: creatingChat, onClick: fromDrawer(() => void createChat()) },
+        canEdit && { id: 'new', className: 'drawer__item--new', label: 'New chat', Icon: NewChatNavIcon, onClick: () => newChat() },
         // Files steps the sidebar into the project's file tree.
         { id: 'files', className: 'drawer__item--projects', label: 'Files', Icon: FileText, end: changedFiles ? `${changedFiles} changed` : null, onClick: () => { setFilesView('files'); setFilesIn(true) } },
       ].filter(Boolean)}
@@ -717,8 +766,7 @@ export default function ProjectWorkspace({
           items: (member ? [] : project.template?.actions || []).map(action => ({
             id: `starter:${action.id}`,
             label: action.name,
-            disabled: creatingChat,
-            onClick: fromDrawer(() => void createChat({ title: action.name, prompt: action.prompt })),
+            onClick: () => newChat({ title: action.name, prompt: action.prompt }),
           })),
         },
       ]}
@@ -879,7 +927,7 @@ export default function ProjectWorkspace({
             })}
             {tabs.filter(id => id.startsWith('chat:') && wasShown(id)).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
-                {renderChat?.(id.slice(5), { active: id === activeTab })}
+                {renderChat?.(id.slice(5), { active: id === activeTab, newChat: newChats.sessions.get(id.slice(5)) || null })}
               </div>
             ))}
             {tabs.filter(id => id.startsWith('artifact:') && wasShown(id)).map(id => (
