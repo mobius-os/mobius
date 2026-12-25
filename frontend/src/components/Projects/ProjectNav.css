@@ -141,6 +141,8 @@
 /* The levels' and the bottom row's edges on a phone. */
 .project-nav--overlay .project-nav__level { padding: 10px 10px 8px; }
 .project-nav--overlay .drawer__group--bottom { margin: 0 10px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+/* What went wrong, on the level's own edge above its name. */
+.project-nav--overlay .project-nav__viewport > .projects-error { flex: none; margin: 12px 22px 0; }
 .project-nav--overlay .project-nav__subtitle h2 { padding: 0 12px; font: 600 15px/20px var(--font); }
 .project-nav--overlay .project-nav__icon { width: 44px; height: 44px; }
 @media (prefers-reduced-motion: reduce) {
