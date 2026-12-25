@@ -73,7 +73,7 @@ window.fetch = async (input, options = {}) => {
     if (window.holdChats) await new Promise(done => loads.push(done))
     return json({ id: chatId, title: 'New chat', messages: [], pending_messages: [], pending_revision: 0, runtime_revision: 1, running: false, total: 0, offset: 0, updated_at: new Date().toISOString() })
   }
-  if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [] })
+  if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [], confined: false })
   if (path.endsWith('/presence')) return json({})
   if (path.endsWith(`/projects/${id}`) || /remote-projects\/garden$/.test(path)) return json(project)
   if (path.endsWith('/history')) return json({ recorded: true, versions: [] })
@@ -83,13 +83,20 @@ window.fetch = async (input, options = {}) => {
 const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 const { api, jsonOrThrow } = await import('../../api/client.js')
 
+const noPins = new Set()
+async function leave(chatId) {
+  server.chats = server.chats.filter(chat => chat.id !== chatId)
+  await client.invalidateQueries({ queryKey: projectQueries.keys.chats(id), exact: true })
+}
+
 function Owner() {
   return (
     <ProjectWorkspace
       project={project}
       visible
       onBack={() => {}}
-      chatActions={{}}
+      pinnedChatIds={noPins}
+      chatActions={{ onDelete: leave, onRemoveFromProject: leave }}
       onOpenChat={chat => server.opened.push(chat.id)}
       onCreateChat={async (chatId, { title } = {}) => {
         const chat = await jsonOrThrow(await api.projects.createChat(id, { id: chatId, title }))

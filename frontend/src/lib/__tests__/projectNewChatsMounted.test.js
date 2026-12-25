@@ -230,6 +230,33 @@ test('on a phone, a new chat with a message still to be sent is in the list', { 
   assert.equal(await rows(page).getAttribute('data-chat-id'), waiting)
 })
 
+for (const action of ['Delete', 'Remove from project']) {
+  test(`on a phone, a chat whose message still waits leaves the list for good (${action})`, { skip }, async () => {
+    const page = await open({ hold: 1 }, PHONE)
+    await showList(page)
+    await newChat(page).click()
+    const waiting = await inFront(page).getAttribute('data-id')
+    await send(page)
+    await showList(page)
+    await newChat(page).click()
+    await page.evaluate(() => window.release())
+    await page.waitForFunction(() => window.server.chats.length === 2)
+    await showList(page)
+    assert.match(await rows(page).textContent(), /Not sent yet/)
+    await rows(page).focus()
+    await page.keyboard.press('Shift+F10')
+    await page.getByRole('menuitem', { name: action, exact: true }).click()
+    await page.waitForFunction(() => window.server.chats.length === 1)
+    await rows(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await page.evaluate(() => window.server.sent), [])
+    assert.match(await page.evaluate(id => sessionStorage.getItem(`draft:${id}`), waiting), /Plan the beds/, 'a chat that only left the project still has the text')
+    await page.reload()
+    await newChat(page).waitFor()
+    await page.waitForTimeout(300)
+    assert.equal(await rows(page).count(), 0)
+  })
+}
+
 for (const as of ['link', 'handle']) {
   test(`a member's restored tabs stay open when New chat is pressed before the list has loaded (${as})`, { skip }, async () => {
     const page = await open({ as }, DESKTOP)
