@@ -2,7 +2,9 @@
    sidebar shows, and whether a phone's drawer is in front), kept for this
    browser tab so a reload returns there. Session-scoped on purpose, like the
    shell's own return view: a reload (or iOS Safari reloading a page it killed)
-   comes back to the same file, while a fresh launch starts clean. The file
+   comes back to the same file, while a fresh launch starts clean. The new chats
+   among them that are not finished (useProjectNewChats) are kept too, with the
+   message waiting to be sent in each. The file
    names belong to the session that opened them: signing out, an expired
    session and a guest leaving forget them (clearProjectOpenTabs,
    forgetProjectOpenTabs). */
@@ -17,10 +19,10 @@ export function projectOpenTabsKey(projectId, { member = false } = {}) {
   return `${KEY_PREFIX}${member ? 'member:' : ''}${projectId}`
 }
 
-const EMPTY = { tabs: [], activeTab: '', files: null, drawer: false }
+const EMPTY = { tabs: [], activeTab: '', files: null, drawer: false, newChats: [] }
 
-/** `{ tabs, activeTab, files, drawer }`, where `files` is null, 'files' or
- *  'changes'. */
+/** `{ tabs, activeTab, files, drawer, newChats }`, where `files` is null,
+ *  'files' or 'changes'. */
 export function readProjectOpenTabs(key, storage = sessionStore()) {
   let saved
   try { saved = JSON.parse(storage?.getItem(key) || 'null') } catch { return EMPTY }
@@ -38,6 +40,16 @@ export function readProjectOpenTabs(key, storage = sessionStore()) {
     activeTab: active || tabs[0] || '',
     files: saved.files === 'files' || saved.files === 'changes' ? saved.files : null,
     drawer: saved.drawer === true,
+    newChats: Array.isArray(saved.newChats) ? saved.newChats.filter(chat => tabs.includes(`chat:${chat?.chatId}`)).map(savedNewChat) : [],
+  }
+}
+
+function savedNewChat({ chatId, options, text, materialized }) {
+  return {
+    chatId,
+    options: typeof options?.title === 'string' ? { title: options.title } : {},
+    text: typeof text === 'string' ? text : null,
+    materialized: materialized === true,
   }
 }
 
@@ -61,10 +73,10 @@ export function loadedTabs(shown, activeTab, phone) {
   return activeTab ? [...kept, activeTab] : kept
 }
 
-export function rememberProjectOpenTabs(key, { tabs, activeTab, files, drawer = false }, storage = sessionStore()) {
+export function rememberProjectOpenTabs(key, { tabs, activeTab, files, drawer = false, newChats = [] }, storage = sessionStore()) {
   try {
     if (!hasProjectPlace({ tabs, files, drawer })) storage?.removeItem(key)
-    else storage?.setItem(key, JSON.stringify({ tabs, activeTab, files, drawer }))
+    else storage?.setItem(key, JSON.stringify({ tabs, activeTab, files, drawer, newChats: newChats.map(savedNewChat) }))
   } catch { /* storage full or disabled: a reload opens the project fresh */ }
 }
 

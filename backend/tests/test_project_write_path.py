@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from app import models, project_history, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
 from tests.memory_peaks import settled_traced_peak
 
 
@@ -1831,6 +1831,8 @@ def test_a_member_change_whose_planned_backup_link_fails_is_refused_whole_and_co
   monkeypatch.setattr(os, "link", too_many_links)
   copies: list[int] = []
   monkeypatch.setattr(project_versions, "_room_to_copy", lambda size: (copies.append(size), True)[1])
+  # The project's history asks for its own room, before the change is planned.
+  monkeypatch.setattr(project_history, "before_delete", lambda *_args, **_options: None)
   recorded = len(_rows(db, project_id))
   with pytest.raises(project_member_storage.StorageRefused) as refused:
     _apply(db, project_id,

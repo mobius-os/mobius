@@ -100,6 +100,7 @@ export default function ProjectNav({
             {sub?.aside}
           </div>
           {sub?.items?.map(item => <NavRow key={item.id} item={item} />)}
+          {sub?.note && <p className="project-finder__hint" role="status">{sub.note}</p>}
           <div className="project-nav__sub">{sub?.content}</div>
         </div>
       </div>
