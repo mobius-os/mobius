@@ -351,6 +351,7 @@ def continuation_protocol_source(
     "memory": "Resume the interrupted owner work now that memory pressure has cleared.",
     "storage": "Resume the interrupted owner work now that storage pressure has cleared.",
     "processes": "Resume the interrupted owner work now that process and thread pressure has cleared.",
+    "busy_host": "Resume the interrupted work now that the Möbius this project runs on has room again.",
     "compaction": (
       "The oversized provider session was replaced using the saved detailed handoff "
       "and uncovered conversation. Continue the interrupted work from that briefing, "

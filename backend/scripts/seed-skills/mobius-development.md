@@ -102,7 +102,8 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an
   `edit_mode` request; an owner's typed message asking for a Möbius change
-  allows it in that chat and its helpers only. While it is off, each turn
+  allows it in that chat and its helpers only, until they pick Not now there
+  or turn the switch off again. While it is off, each turn
   says so and Claude's file tools refuse to write the tree; Bash and Codex
   get the turn's words only. Platform-owned writers stay outside it: the
   updater runs as server code, and the chat an update binds to merge its
@@ -205,9 +206,11 @@ reason to hide or skip validation. Inside Möbius:
   letting its hosted checks run, and using **Request review** once they pass.
 
 `scripts/test.sh --backend` remains for a Docker-capable contributor host. The
-hosted pull-request checks give full-suite evidence for the exact reviewed
-commit without merging it, and the merge queue remains the unconditional
-authoritative gate. To diagnose failed checks, run
+hosted pull-request checks run the backend and frontend suites the change can
+affect, and the merge queue runs both in full. Neither runs the browser suite:
+`browser-tests.yml` runs it on `main` once a day. When a change could break what
+a browser test covers, or edits one, start that workflow on its branch before
+merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
 ## Preparing a change for upstream

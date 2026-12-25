@@ -20,8 +20,11 @@ registered as their relay.
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import agent_relay, models, project_feed, project_guest_chats, providers
@@ -44,6 +47,10 @@ class StartBody(BaseModel):
   Möbius's model choice; anyone else on this Möbius's."""
   provider: str | None = None
   model: str | None = None
+  # The member's page names a new chat itself, as in POST /api/chats: New chat
+  # opens its tab under this id before the request answers, and a repeat of the
+  # request returns the same chat.
+  id: uuid.UUID | None = None
 
 
 def _member(db: Session, project_id: str, principal: ProjectPrincipal) -> tuple[models.Project, models.ProjectMember]:
@@ -72,8 +79,10 @@ def _view(chat: models.Chat, row: models.ProjectGuestChat, author: models.Projec
     "author": author.display_name,
     "shared": row.shared_at is not None,
     # An untouched blank stays off the member's list, as in the Möbius
-    # sidebar; Start reopens it.
+    # sidebar; New chat reopens it once its tab is closed, unless its author
+    # kept it by naming it.
     "has_messages": bool(chat.has_messages),
+    "title_locked": bool(chat.title_locked),
   }
 
 
@@ -129,6 +138,14 @@ def list_guest_chats(
   return [view for _chat, view in rows]
 
 
+def _named(db: Session, chat_id: str, member: models.ProjectMember) -> models.Chat | None:
+  """The member's own chat of that id; None while nobody has one."""
+  chat = db.get(models.Chat, chat_id)
+  if chat is not None and project_guest_chats.readable_by(db, chat_id, member) != "author":
+    raise HTTPException(409, "Chat identity is already in use.")
+  return chat
+
+
 @router.post("/{project_id}/guest-chats", status_code=201, dependencies=[Depends(reject_cross_site)])
 def start_guest_chat(
   project_id: str,
@@ -136,24 +153,38 @@ def start_guest_chat(
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
-  """A new chat, or the member's newest one they never wrote in: pressing New
-  twice opens one blank chat, not two."""
+  """The chat named by ``id``, created unless it is already the member's.
+  Without an ``id`` (the chat a project opens on), the member's newest one they
+  never wrote in, or a new one: opening a project again adds no blank."""
   project, member = _member(db, project_id, principal)
   if not project_guest_chats.may_write(member):
     raise HTTPException(403, "A viewer can read shared chats but not start one.")
   choice = None
   if member.handle and body is not None and body.provider and body.model:
     choice = _own_choice(body.provider, body.model.strip())
-  for chat, row, author in project_guest_chats.visible_to(db, member):
-    if author.id == member.id and not chat.has_messages:
-      # The member may have changed their own model since; the blank chat
-      # follows, so it starts where a new one would.
-      if choice is not None and not project_guest_chats.on_choice(chat, choice):
-        project_guest_chats.adopt_choice(chat, choice)
-        db.commit()
-      return _view(chat, row, author, member)
-  chat = project_guest_chats.create(db, project, member, choice=choice)
-  db.commit()
+  chat_id = str(body.id) if body is not None and body.id else None
+  if chat_id is None:
+    chat = next((
+      chat for chat, _row, author in project_guest_chats.visible_to(db, member)
+      if author.id == member.id and not chat.has_messages
+    ), None)
+  else:
+    chat = _named(db, chat_id, member)
+  if chat is None:
+    try:
+      chat = project_guest_chats.create(db, project, member, choice=choice, chat_id=chat_id)
+      db.commit()
+    except IntegrityError:
+      db.rollback()
+      # The same request, sent again before the first had answered, got there first.
+      chat = _named(db, chat_id, member) if chat_id else None
+      if chat is None:
+        raise
+  elif not chat.has_messages and choice is not None and not project_guest_chats.on_choice(chat, choice):
+    # The member may have changed their own model since; the blank chat
+    # follows, so it starts where a new one would.
+    project_guest_chats.adopt_choice(chat, choice)
+    db.commit()
   return _view(chat, project_guest_chats.row(db, chat.id), member, member)
 
 

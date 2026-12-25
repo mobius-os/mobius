@@ -273,6 +273,10 @@ class ProjectChatCreate(BaseModel):
 
   title: str = Field(default="New chat", min_length=1, max_length=256)
   recovery_request_id: str | None = Field(default=None, min_length=1, max_length=128)
+  # A client-minted chat id, as in POST /api/chats: the project opens New
+  # chat's tab under it before this request answers, and a repeat of the
+  # request returns the same chat.
+  id: uuid.UUID | None = None
 
   @field_validator("title")
   @classmethod
@@ -2659,12 +2663,14 @@ async def create_project_chat(
   owner: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
+  from app import project_guest_chats
+
   async with serialize_project_lifecycle(project_id):
     project = _live_project(db, project_id)
     chat_id = (
       str(uuid.uuid5(uuid.UUID(project.id), body.recovery_request_id))
       if body.recovery_request_id
-      else str(uuid.uuid4())
+      else str(body.id or uuid.uuid4())
     )
     db.rollback()
     async with chat_queue.get_transition_lock(chat_id):
@@ -2674,7 +2680,8 @@ async def create_project_chat(
         if existing is not None:
           if existing.deleted_at is not None:
             raise HTTPException(409, "Project chat was deleted.")
-          if existing.project_id != project.id:
+          # A member's own chat does not exist to the owner; only its id is taken.
+          if existing.project_id != project.id or project_guest_chats.row(db, chat_id) is not None:
             raise HTTPException(409, "Chat identity is already in use.")
           return _project_chat_response(existing)
         chat = _new_chat(

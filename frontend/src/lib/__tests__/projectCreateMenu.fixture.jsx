@@ -12,7 +12,8 @@ const TEMPLATES = [
   { key: 'app:1:site', name: 'Website', description: 'A page you can publish.', source_app_id: 1, source_app_name: 'Web Studio' },
   { key: 'app:2:site', name: 'Website', description: 'A shop with a cart.', source_app_id: 2, source_app_name: 'Shopkeeper' },
 ]
-window.fetch = async () => new Response(JSON.stringify({ management: 'linked', artifacts: [], apps: [], link: 'https://mobius.test/join/abc' }), { headers: { 'Content-Type': 'application/json' } })
+const APPS = [{ id: 1, slug: 'webstudio', name: 'Web Studio' }, { id: 2, slug: 'shopkeeper', name: 'Shopkeeper' }]
+window.fetch = async input => new Response(JSON.stringify(String(input?.url || input).includes('/api/apps/') ? APPS : { management: 'linked', artifacts: [], apps: [], link: 'https://mobius.test/join/abc' }), { headers: { 'Content-Type': 'application/json' } })
 
 createRoot(document.getElementById('root')).render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>

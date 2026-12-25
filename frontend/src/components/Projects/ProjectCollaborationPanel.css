@@ -41,11 +41,13 @@
 .share-way__copy strong { font-size: 14px; font-weight: 500; }
 .share-way__copy small { color: var(--muted); font-size: 13px; line-height: 1.4; }
 .share-way__status { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.share-way__status .status-dot__mark { color: var(--green); }
 .share-way__chevron { color: var(--muted); transition: transform .15s; }
 .share-way.is-open .share-way__chevron { transform: rotate(180deg); }
 .share-way__body { padding: 0 16px 14px; border-top: 1px solid var(--border-light); }
 .share-way__body .project-copy > section:first-child { padding-top: 14px; }
 .share-way__body .project-copy__boundary { margin-top: 0; font-size: 13px; }
+.share-way > .settings-message { margin: 0 16px 14px; }
 /* People with access: one card, a divider between people */
 .share-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
 [data-theme="dark"] .share-card { background: var(--bg); }

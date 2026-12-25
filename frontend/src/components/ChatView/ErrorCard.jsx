@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useId } from 'react'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
@@ -6,6 +6,7 @@ import LifecycleIcon from './LifecycleIcon.jsx'
 import { ChevronRight, Clock, ExclamationMarkCircle, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
+import { useMinuteNow } from './countdownClock.js'
 import { providerInfoFor } from './providerRegistry.jsx'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
@@ -90,6 +91,16 @@ export function canStartRefusalFreshSession({
   return !embedded && ownerWorkspace
 }
 
+// Continuing past the disk or process floor risks the whole installation, so
+// the server accepts it only from its owner. Being allowed to manage a chat is
+// not enough: a project member may condense their own chat, never lift a floor.
+export function canContinuePastResourceFloor({
+  embedded = false,
+  ownerWorkspace = isOwnerWorkspace(),
+} = {}) {
+  return !embedded && ownerWorkspace
+}
+
 export function refusalActionSentence({ switchModel = false, freshSession = false } = {}) {
   if (switchModel && freshSession) {
     return 'Switch model, then Resume, or start a fresh session from a summary of this chat.'
@@ -109,52 +120,18 @@ export function retryClockLabel(iso) {
   return label
 }
 
-// How far a queued retry has come: the time left in words ("in 1h 12m") and
-// the share of the wait already behind it, from the parked message's own time
-// to the next retry. No start (or a start after the retry) → no fraction.
-export function retryProgress(startedAt, checkAt, now = Date.now()) {
-  const end = checkAt ? new Date(checkAt).getTime() : NaN
-  if (!Number.isFinite(end)) return null
-  const left = Math.max(0, end - now)
-  const minutes = Math.ceil(left / 60000)
-  const remaining = left <= 0 ? 'now'
-    : minutes < 2 ? 'in a minute'
-    : minutes < 60 ? `in ${minutes}m`
-    : `in ${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`
-  const start = Number(startedAt)
-  const fraction = Number.isFinite(start) && start > 0 && start < end
-    ? Math.min(1, Math.max(0, (now - start) / (end - start)))
-    : null
-  return { remaining, fraction }
-}
-
-// Re-reads the clock while a retry is queued, often enough for a minute label.
-function useRetryClock(active) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!active) return undefined
-    setNow(Date.now())
-    const id = setInterval(() => setNow(Date.now()), 30000)
-    return () => clearInterval(id)
-  }, [active])
-  return now
-}
-
-// The next retry of a queued card, with the time left, the share already
-// waited and the auto-continue policy that acts on it. Its own component so
-// the clock that keeps the minutes fresh lives only while a retry is queued.
-function RetryNextPanel({ retryAt, startedAt, autoResumeControl }) {
-  const now = useRetryClock(!!retryAt)
+// The next retry of a queued card on one line: when, and the auto-continue
+// policy that acts on it.
+export function RetryNextRow({ retryAt, autoResumeControl }) {
+  // "Tomorrow 09:00" becomes "09:00" at midnight, and nothing else re-renders
+  // an idle chat.
+  useMinuteNow(!!retryAt)
   const switchId = useId()
-  const progress = retryAt ? retryProgress(startedAt, retryAt, now) : null
   return (
     <div className="chat__retry-next">
       <div className="chat__retry-next-when">
-        <span className="chat__retry-next-label">Next retry</span>
-        <span className="chat__retry-next-clock">
-          <span className="chat__retry-next-time">{retryClockLabel(retryAt) || 'Automatic'}</span>
-          {progress && <span className="chat__retry-next-left">{progress.remaining}</span>}
-        </span>
+        <span className="chat__retry-next-label">Next retry</span>{' '}
+        <span className="chat__retry-next-time">{retryClockLabel(retryAt) || 'Automatic'}</span>
       </div>
       {autoResumeControl && (
         <div className="chat__retry-auto">
@@ -169,11 +146,6 @@ function RetryNextPanel({ retryAt, startedAt, autoResumeControl }) {
             disabled={!!autoResumeControl.saving}
           />
         </div>
-      )}
-      {progress?.fraction != null && (
-        <span className="chat__retry-progress" aria-hidden="true">
-          <span style={{ transform: `scaleX(${progress.fraction})` }} />
-        </span>
       )}
     </div>
   )
@@ -194,8 +166,6 @@ export default function ErrorCard({
   // onToggle }), shown beside the next retry time it governs. Only the owner
   // of the tail card gets it; the action bar then leaves it out.
   autoResumeControl = null,
-  // When the parked message began (epoch ms): the start of the retry bar.
-  waitStartedAt = null,
   cardRef,
   children,
 }) {
@@ -230,9 +200,9 @@ export default function ErrorCard({
           ? `Your work is safe. ${recoveryCredit.label}. Continuing now may use it.`
           : 'Your work is safe. Turn on auto-continue, or try again manually.'
     : null
-  // A queued retry names the check time once, in the title. A second line
-  // appears only when it adds something: the credit note, an unknown reset,
-  // or a provider reset that differs from that check.
+  // A queued retry names the check time once, in its retry row. The copy adds
+  // only what that row cannot say: the credit note, an unknown reset, or a
+  // provider reset that differs from that check.
   const queued = vm.parked && autoResume
   const queuedNote = queued ? [
     recoveryCredit?.label ? `${recoveryCredit.label}.` : null,
@@ -262,7 +232,7 @@ export default function ErrorCard({
       className={vm.className + (vm.parked ? ' chat__text--limit' : '') + (queued ? ' chat__text--queued' : '')}
       noticeRef={cardRef}
       // A queued provider-limit card carries the warning mark, not a clock:
-      // its retry panel is where the time lives. Every other card keeps the
+      // its retry row is where the time lives. Every other card keeps the
       // shared Notice icons.
       icon={<LifecycleIcon>{queued
         ? <ExclamationMarkCircle width={18} height={18} />
@@ -281,8 +251,10 @@ export default function ErrorCard({
         {vm.parked || vm.modelCapacity || vm.providerRefusal ? (
           <>
             <div className="chat__recovery-title">{recoveryTitle}</div>
-            <div className="chat__recovery-copy">{recoveryCopy}</div>
-            {queued ? (queuedNote && <div className="chat__recovery-copy">{queuedNote}</div>) : vm.parked && <div className="chat__recovery-copy">
+            <div className="chat__recovery-copy">
+              {queuedNote ? `${recoveryCopy} ${queuedNote}` : recoveryCopy}
+            </div>
+            {!queued && vm.parked && <div className="chat__recovery-copy">
               {vm.resetLabel ? `Provider reports the limit resets ${vm.resetLabel}.` : 'Provider reset time unknown.'}
               {vm.checkLabel ? ` Next retry check ${vm.checkLabel}.` : ''}
             </div>}
@@ -336,9 +308,8 @@ export default function ErrorCard({
       {/* The one time to watch, named once, with the policy that acts on it.
           Outside the status body: its toggle is interactive. */}
       {queued && (
-        <RetryNextPanel
+        <RetryNextRow
           retryAt={pauseTiming(block.pause).checkAt}
-          startedAt={waitStartedAt}
           autoResumeControl={autoResumeControl}
         />
       )}

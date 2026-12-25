@@ -16,12 +16,17 @@ import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import Button from '../ui/Button.jsx'
+import '../ui/StatusDot.css'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
 export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and changes reach them within seconds.'
+
+// What sharing does to the owner's own agents (backend project_agent_access),
+// said while the project is still private.
+const SHARING_CHANGES_AGENTS = 'Once someone joins, your agents here stop what they’re doing and start fresh: they work with this project and the web only, and no longer see earlier messages. You still do.'
 
 function initials(name) {
   return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
@@ -190,6 +195,7 @@ function PeopleSection({ project, collaboration }) {
       <Button type="submit" size="lg" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</Button>
     </form>
     <InviteResult sentInvite={sentInvite} />
+    {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
       <Button variant="outline" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</Button>

@@ -797,6 +797,32 @@
       --strong-fill: var(--text); --strong-fg: var(--bg);
       --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
       --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
+      /* Shape, space, size, type, focus, state, motion and layer tokens: a
+         copy of the shell's (src/index.css), so an app can read the same
+         numbers as Möbius. scripts/check-app-frame-tokens.mjs keeps them equal.
+         Sheet/dialog radii are left out there and here on purpose. */
+      --m-radius-control: 8px; --m-radius-row: 8px; --m-radius-card: 12px;
+      --m-radius-chip: 6px; --m-radius-pill: 999px; --m-radius-seg: 8px;
+      --m-radius-seg-thumb: 5px; --m-border-width: 1px; --m-space-1: 4px;
+      --m-space-2: 8px; --m-space-3: 12px; --m-space-4: 16px; --m-space-5: 20px;
+      --m-space-6: 24px; --m-space-8: 32px; --m-pad-page: 16px; --m-gap: 8px;
+      --m-control-h: 44px; --m-control-md: 36px; --m-control-sm: 32px;
+      --m-control-lg: 44px; --m-touch-min: 44px; --m-icon: 20px; --m-icon-sm: 16px;
+      --m-icon-lg: 24px; --m-text-secondary: 12px; --m-leading-secondary: 16px;
+      --m-text-row: 13px; --m-leading-row: 20px; --m-text-body: 14px;
+      --m-leading-body: 20px; --m-text-read: 15px; --m-leading-read: 24px;
+      --m-text-input-touch: 16px; --m-text-sheet-title: 18px;
+      --m-leading-sheet-title: 24px; --m-text-page-title: 20px;
+      --m-text-large-title: 28px; --m-leading-large-title: 34px;
+      --m-leading-page-title: 28px; --m-fs-12: 12px; --m-lh-12: 16px;
+      --m-weight-regular: 400; --m-weight-medium: 500; --m-weight-semibold: 600;
+      --m-focus-ring-width: 2px; --m-focus-gap: 2px; --m-disabled-opacity: 0.6;
+      --m-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+      --m-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --m-dur-micro: 160ms; --m-dur-ui: 320ms; --m-dur-reveal: 700ms;
+      --m-z-raised: 1; --m-z-sticky: 5;
+      --m-z-popover: 100; --m-z-sheet: 1000; --m-z-toast: 1100;
+      --m-backdrop: rgba(0, 0, 0, 0.4);
     }
     /* Mode-aware fallback (defense in depth). Gated on data-theme="light" (zero specificity, inside the same defaults layer, so the served theme still wins),
        set by the pre-paint <head> script (shared IIFE) from the owner's persisted

@@ -27,7 +27,7 @@ import pytest
 from fastapi import HTTPException
 
 from app import (
-  app_apply, app_cron, app_git, git_transfers, install, models, pending_update,
+  app_apply, app_cron, app_git, chat_archive, git_transfers, install, models, pending_update,
   transcript_rows,
 )
 from app.config import get_settings
@@ -4844,7 +4844,7 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
       assert app.conflict_resolver_chat_id is None
       assert app.conflict_resolver_upstream_commit is None
       # The other app still owns this batch: one successful finish cannot file it.
-      assert db.get(models.Chat, opened.json()["chat_id"]).archived_at is None
+      assert not chat_archive.is_marked(db.get(models.Chat, opened.json()["chat_id"]))
 
   retry = client.post(
     "/api/apps/conflict-resolver-batch", headers=auth,
@@ -4871,9 +4871,9 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
     finished = _finish(client, auth, second_dir, replay)
     assert finished.status_code == 200, finished.text
     with SessionLocal() as db:
-      archived = db.get(models.Chat, opened.json()["chat_id"])
-      assert archived.archived_at is not None
-      assert archived.deleted_at is None
+      resolver = db.get(models.Chat, opened.json()["chat_id"])
+      assert chat_archive.is_marked(resolver)
+      assert resolver.deleted_at is None
 
 
 @pytest.mark.parametrize("selection", ["overlap", "subset"])
