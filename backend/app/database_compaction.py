@@ -10,22 +10,22 @@ return them, and they are deliberately different:
 * ``compact_at_restart`` runs one full ``VACUUM``, which is also the only way to
   put an existing database into that mode. A VACUUM blocks every other
   connection for its whole run and needs about twice the compacted database
-  free, so it happens at most once per database: inside a restart the owner
-  asked for, before anything else has the database open, and only when a large
+  free, so it happens at most once per database: inside a restart
+  requested in Möbius (by the owner or an update), before anything else has the database open, and only when a large
   part of the file is empty, the volume has the room, and it fits a time budget.
   A database already in incremental mode never needs it again.
 
 New databases start in incremental mode (``prepare_new_database``) and never
 need the VACUUM at all. A VACUUM that fails, is cut off or is killed leaves the
-database exactly as it was.
+database intact.
 
 ``scripts/compact-database.py`` is the owner's manual form of the same VACUUM.
-Stdlib-only, so that script can use it with the service stopped.
+It loads this file by path, so nothing here may import ``app`` at module level:
+the script must work from Recovery when the served app does not.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 import time
@@ -56,7 +56,8 @@ RESTART_REWRITE_SECONDS = 150
 # An attempt that did not finish is not repeated at every restart.
 RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 # SQLite virtual-machine steps between two looks at the clock.
-_PROGRESS_STEPS = 50_000
+# Copying a row takes about five, so this looks every 200 rows or so.
+_PROGRESS_STEPS = 1_000
 
 # Online release: leave some free pages for ordinary reuse, so a busy database
 # does not shrink and grow the same megabytes every hour.
@@ -152,17 +153,15 @@ def prepare_new_database(path: str | Path) -> bool:
 
 
 def _attempt_path(path: str | Path) -> Path:
-  return Path(f"{path}.compaction-attempt.json")
+  return Path(f"{path}.compaction-attempt")
 
 
-def _attempted_recently(path: str | Path, now: float) -> bool:
+def _attempted_recently(path: str | Path) -> bool:
   try:
-    started = float(json.loads(_attempt_path(path).read_text())["started_at"])
+    started = _attempt_path(path).stat().st_mtime
   except FileNotFoundError:
     return False
-  except (OSError, ValueError, TypeError, KeyError):
-    return True  # An unreadable record is still a record of an attempt.
-  return now - started < RETRY_AFTER_SECONDS
+  return time.time() - started < RETRY_AFTER_SECONDS
 
 
 def compact_at_restart(path: str | Path) -> dict:
@@ -178,12 +177,13 @@ def compact_at_restart(path: str | Path) -> dict:
   connection = sqlite3.connect(path, timeout=5, isolation_level=None)
   try:
     if _pragma(connection, "auto_vacuum") == INCREMENTAL:
+      # Includes a VACUUM killed after it committed, whose record is still here.
+      _attempt_path(path).unlink(missing_ok=True)
       return {"status": "incremental"}
     sizes = measure(connection)
     if sizes["reclaimable"] < max(RESTART_MIN_BYTES, RESTART_MIN_FRACTION * sizes["file"]):
       return {"status": "not_worth_it"}
-    now = time.time()
-    if _attempted_recently(path, now):
+    if _attempted_recently(path):
       return {"status": "attempted_recently"}
     if not hold_the_database(connection):
       return {"status": "in_use"}
@@ -193,17 +193,18 @@ def compact_at_restart(path: str | Path) -> dict:
     needed = sizes["needed"] + RESTART_SPARE_BYTES
     if free < needed:
       return {"status": "no_room", "free_bytes": free, "needed_bytes": needed}
-    if not keep_temporary_copy_beside(connection, path):
-      return {"status": "no_temporary_directory"}
     # Recorded before the work, removed only by success: a boot that dies here
     # must not die here again.
-    _attempt_path(path).write_text(json.dumps({"started_at": now}) + "\n")
+    _attempt_path(path).touch()
     before, started = file_bytes(path), time.monotonic()
+    placed = keep_temporary_copy_beside(connection, path)
     deadline = started + RESTART_REWRITE_SECONDS
     connection.set_progress_handler(
       lambda: int(time.monotonic() > deadline), _PROGRESS_STEPS,
     )
     try:
+      if not placed:
+        return {"status": "no_temporary_directory"}
       vacuum(connection)
     except sqlite3.OperationalError as exc:
       if "interrupted" not in str(exc).lower():
@@ -211,6 +212,7 @@ def compact_at_restart(path: str | Path) -> dict:
       return {"status": "too_slow", "seconds": round(time.monotonic() - started, 1)}
     finally:
       connection.set_progress_handler(None, 0)
+      forget_temporary_directory(connection)
     _attempt_path(path).unlink(missing_ok=True)
     return {
       "status": "compacted",
@@ -219,10 +221,7 @@ def compact_at_restart(path: str | Path) -> dict:
       "seconds": round(time.monotonic() - started, 1),
     }
   finally:
-    try:
-      forget_temporary_directory(connection)
-    finally:
-      connection.close()
+    connection.close()
 
 
 def release_free_pages(path: str | Path) -> dict:
@@ -231,12 +230,15 @@ def release_free_pages(path: str | Path) -> dict:
   Bounded by ``RELEASE_SECONDS``; the next pass continues where this one
   stopped. A no-op on a database that is not in incremental mode.
   """
+  from app import sqlite_policy
+
   if not os.path.isfile(path):
     return {"status": "absent", "released_bytes": 0}
   connection = sqlite3.connect(path, timeout=5, isolation_level=None)
   released = 0
   try:
-    connection.execute("PRAGMA synchronous=FULL")
+    for pragma in sqlite_policy.connection_pragmas():
+      connection.execute(pragma).close()
     if _pragma(connection, "auto_vacuum") != INCREMENTAL:
       return {"status": "not_incremental", "released_bytes": 0}
     page_size = _pragma(connection, "page_size")

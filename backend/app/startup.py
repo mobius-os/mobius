@@ -418,11 +418,11 @@ def _compact_database(context: StartupContext) -> None:
   Nothing else has the database open yet, and no deployment is timing this
   boot (see ``database_compaction`` and ``booted_from_in_app_restart``).
   """
-  from app.database import sqlite_database_path
+  from app.database import main_database_file
   from app.database_compaction import compact_at_restart
   from app.restart_ledger import booted_from_in_app_restart
 
-  path = sqlite_database_path()
+  path = main_database_file()
   if path is None or not booted_from_in_app_restart():
     return
   result = compact_at_restart(path)

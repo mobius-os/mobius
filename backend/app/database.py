@@ -246,7 +246,7 @@ def _make_engine():
 engine = _make_engine()
 
 
-def _main_database_file() -> str | None:
+def main_database_file() -> str | None:
   """The active engine's SQLite filename when it is an ordinary absolute path.
 
   Opening a connection to ask SQLite for its filename could checkpoint WAL when
@@ -277,7 +277,7 @@ def reclaim_database_file_cache() -> dict | None:
   again are worth keeping. Only the main file qualifies: WAL/SHM files,
   attached databases and SQLite's own page-cache settings stay untouched.
   """
-  filename = _main_database_file()
+  filename = main_database_file()
   if filename is None:
     return None
   from app.file_cache import reclaim_file_cache
@@ -287,7 +287,7 @@ def reclaim_database_file_cache() -> dict | None:
 
 def database_file_cache_bytes() -> int | None:
   """How much of the main SQLite file the page cache holds, or ``None``."""
-  filename = _main_database_file()
+  filename = main_database_file()
   if filename is None:
     return None
   from app.file_cache import resident_bytes
@@ -296,17 +296,6 @@ def database_file_cache_bytes() -> int | None:
 
 
 _wal_anchor = None
-
-
-def sqlite_database_path() -> str | None:
-  """The live database's file, or None when it is not a plain SQLite file."""
-  filename = engine.url.database
-  if (
-    engine.dialect.name != "sqlite"
-    or not filename or filename == ":memory:" or engine.url.query.get("uri")
-  ):
-    return None
-  return filename
 
 
 def open_wal_anchor() -> bool:
@@ -327,8 +316,10 @@ def open_wal_anchor() -> bool:
   global _wal_anchor
   if _wal_anchor is not None:
     return True
-  filename = sqlite_database_path()
-  if filename is None:
+  if engine.dialect.name != "sqlite":
+    return False
+  filename = engine.url.database
+  if not filename or filename == ":memory:" or engine.url.query.get("uri"):
     return False
   import sqlite3
   try:

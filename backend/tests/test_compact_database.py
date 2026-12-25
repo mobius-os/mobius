@@ -10,8 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from app import database_compaction
-
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compact-database.py"
 SPEC = importlib.util.spec_from_file_location("compact_database", SCRIPT)
 compact = importlib.util.module_from_spec(SPEC)
@@ -43,7 +41,7 @@ def run(database, *flags, health=NO_SERVER):
 
 def small_thresholds(monkeypatch):
   monkeypatch.setattr(compact, "WORTH_MIN_BYTES", 1024 * 1024)
-  monkeypatch.setattr(database_compaction, "HEADROOM_BYTES", 1024 * 1024)
+  monkeypatch.setattr(compact.compaction, "HEADROOM_BYTES", 1024 * 1024)
 
 
 def test_the_report_changes_nothing_and_names_what_a_run_would_reclaim(database, monkeypatch, capsys):
@@ -121,7 +119,7 @@ def test_it_refuses_while_any_other_connection_holds_the_database(database, monk
   """The health probe knows only one port; the lock gate needs no port and also
   fails for the service's idle connection."""
   small_thresholds(monkeypatch)
-  monkeypatch.setattr(database_compaction, "LOCK_WAIT_MS", 100)
+  monkeypatch.setattr(compact.compaction, "LOCK_WAIT_MS", 100)
   idle = sqlite3.connect(database, isolation_level=None)
   idle.execute("PRAGMA journal_mode=WAL")
   idle.execute("SELECT COUNT(*) FROM chats").fetchall()
@@ -136,7 +134,7 @@ def test_it_refuses_while_any_other_connection_holds_the_database(database, monk
 
 def test_the_lock_is_held_for_the_whole_vacuum_and_released_after(database, monkeypatch):
   small_thresholds(monkeypatch)
-  monkeypatch.setattr(database_compaction, "LOCK_WAIT_MS", 100)
+  monkeypatch.setattr(compact.compaction, "LOCK_WAIT_MS", 100)
   seen = []
   real = compact.hold_the_database
 

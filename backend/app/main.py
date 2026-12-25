@@ -288,13 +288,13 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
-  from app.database import sqlite_database_path
+  from app.database import main_database_file
   from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
-      if (path := sqlite_database_path()) is not None:
+      if (path := main_database_file()) is not None:
         try:
           prepare_new_database(path)
         except sqlite3.Error as exc:

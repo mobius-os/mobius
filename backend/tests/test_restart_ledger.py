@@ -121,6 +121,38 @@ def test_a_host_stop_continues_chats_in_the_next_boot(tmp_path, monkeypatch):
   assert _authorized(tmp_path, "boot-target-1234") == "nonce-12345678"
 
 
+def _in_app(root: Path, boot: str) -> bool:
+  return platform_ledger.booted_from_in_app_restart(
+    boot, trusted_uid=os.getuid(), trusted_gid=os.getgid(),
+  )
+
+
+def test_only_a_restart_requested_in_the_app_counts_as_one(tmp_path, monkeypatch):
+  supervisor = _load_supervisor()
+  _bind(supervisor, tmp_path, monkeypatch)
+  now = time.time()
+  supervisor.begin_boot("boot-first-1234", now=now)
+  assert not _in_app(tmp_path, "boot-first-1234")
+
+  _request(boot="boot-first-1234", nonce="nonce-planned-1", now=now)
+  supervisor.accept("boot-first-1234", now=now)
+  supervisor.begin_boot("boot-planned-1", now=now + 1)
+  assert _in_app(tmp_path, "boot-planned-1")
+
+  _host_stop("boot-planned-1", "nonce-host-stop", now)
+  assert supervisor.accept_host_stop(now=now + 2)
+  supervisor.begin_boot("boot-hosted-12", now=now + 3)
+  assert _authorized(tmp_path, "boot-hosted-12") == "nonce-host-stop"
+  assert not _in_app(tmp_path, "boot-hosted-12")
+
+  _accept_managed_cutover(
+    supervisor, source_boot="boot-hosted-12", nonce="nonce-cutover-1", now=now + 4,
+  )
+  supervisor.begin_boot("boot-replaced-1", now=now + 10)
+  assert _authorized(tmp_path, "boot-replaced-1") == "nonce-cutover-1"
+  assert not _in_app(tmp_path, "boot-replaced-1")
+
+
 def test_a_crash_after_a_pause_for_a_host_stop_stays_manual(tmp_path, monkeypatch):
   # Only the supervisor, which received the stop signal, can accept the pause.
   supervisor = _load_supervisor()

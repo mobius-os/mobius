@@ -633,9 +633,9 @@ class RuntimeSupervisors:
           self.log.error("tool output retention failed: %s", exc, exc_info=True)
         # Last, so it also returns what the retention pass just freed.
         try:
-          from app.database import sqlite_database_path
+          from app.database import main_database_file
           from app.database_compaction import release_free_pages
-          path = sqlite_database_path()
+          path = main_database_file()
           if path is not None:
             result = await asyncio.to_thread(release_free_pages, path)
             if result["released_bytes"]:

@@ -36,23 +36,25 @@ database as it was.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sqlite3
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import backup_lib as lib  # noqa: E402
-from app.database_compaction import (  # noqa: E402
-  MIB,
-  file_bytes,
-  free_bytes,
-  hold_the_database,
-  keep_temporary_copy_beside,
-  measure,
-  vacuum,
-)
+
+# Loaded by path: importing the ``app`` package runs its startup hooks, which
+# may be exactly what is broken when this runs from Recovery.
+_SPEC = importlib.util.spec_from_file_location("database_compaction", os.path.join(
+  os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "database_compaction.py"))
+compaction = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(compaction)
+MIB = compaction.MIB
+free_bytes = compaction.free_bytes
+hold_the_database = compaction.hold_the_database
+keep_temporary_copy_beside = compaction.keep_temporary_copy_beside
 
 WORTH_MIN_BYTES = 64 * MIB
 WORTH_MIN_FRACTION = 0.05
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
   connection = sqlite3.connect(args.database, timeout=5, isolation_level=None)
   try:
     connection.execute("PRAGMA busy_timeout=5000")
-    sizes = measure(connection)
+    sizes = compaction.measure(connection)
     free = free_bytes(args.database)
     print(f"database {sizes['file']} bytes, {sizes['reclaimable']} reclaimable; "
           f"a VACUUM needs about {sizes['needed']} bytes free, {free} are")
@@ -114,13 +116,13 @@ def main(argv: list[str] | None = None) -> int:
     # Fold the WAL in first: it is part of what the volume holds and what the
     # estimate above measured.
     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    sizes, free = measure(connection), free_bytes(args.database)
+    sizes, free = compaction.measure(connection), free_bytes(args.database)
     if free < sizes["needed"]:
       print(f"not enough free space: {free} bytes free, about {sizes['needed']} needed", file=sys.stderr)
       return 3
-    before, started = file_bytes(args.database), time.monotonic()
-    vacuum(connection)
-    print(f"vacuumed in {time.monotonic() - started:.1f}s: {before} -> {file_bytes(args.database)} bytes")
+    before, started = compaction.file_bytes(args.database), time.monotonic()
+    compaction.vacuum(connection)
+    print(f"vacuumed in {time.monotonic() - started:.1f}s: {before} -> {compaction.file_bytes(args.database)} bytes")
     return 0
   finally:
     connection.close()

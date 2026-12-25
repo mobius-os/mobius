@@ -1,9 +1,12 @@
 """Automatic database compaction: one VACUUM in a safe restart, then small steps."""
 
-import json
 import logging
+import os
 import sqlite3
+import subprocess
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -124,16 +127,49 @@ def test_running_out_of_time_changes_nothing_and_is_not_repeated(half_empty, mon
   assert compaction.compact_at_restart(half_empty) == {"status": "attempted_recently"}
 
 
-def test_a_boot_that_died_in_the_vacuum_does_not_try_again_until_later(half_empty):
-  attempt(half_empty).write_text(json.dumps({"started_at": time.time() - 60}))
-  assert compaction.compact_at_restart(half_empty) == {"status": "attempted_recently"}
+DIE_IN_THE_VACUUM = """
+import itertools, os, sys, time
+from types import SimpleNamespace
+from app import database_compaction as compaction
+compaction.RESTART_MIN_BYTES = compaction.HEADROOM_BYTES = compaction.RESTART_SPARE_BYTES = 1
+compaction._PROGRESS_STEPS = 1
+looks = itertools.count()
+def monotonic():  # The clock is read once before the VACUUM, then during it.
+  if next(looks) == 40:
+    os._exit(9)
+  return 0
+compaction.time = SimpleNamespace(monotonic=monotonic, time=time.time)
+compaction.compact_at_restart(sys.argv[1])
+"""
 
-  attempt(half_empty).write_text("not json")
+
+def test_a_boot_killed_in_the_vacuum_keeps_the_data_and_waits_a_week(half_empty):
+  child = subprocess.run([sys.executable, "-c", DIE_IN_THE_VACUUM, str(half_empty)],
+                         cwd=Path(compaction.__file__).parents[1])
+  assert child.returncode == 9
+  assert rows(half_empty) == (10, 4_000_000)
+  assert pragma(half_empty, "integrity_check") == "ok"
   assert compaction.compact_at_restart(half_empty) == {"status": "attempted_recently"}
 
   old = time.time() - compaction.RETRY_AFTER_SECONDS - 60
-  attempt(half_empty).write_text(json.dumps({"started_at": old}))
+  os.utime(attempt(half_empty), (old, old))
   assert compaction.compact_at_restart(half_empty)["status"] == "compacted"
+
+
+def test_the_clock_is_read_often_enough_for_large_rows(tmp_path, monkeypatch):
+  """A transcript-sized row costs only a few SQLite steps to copy."""
+  path = fill(tmp_path / "ultimate.db", rows=400, deleted=400)
+  monkeypatch.setattr(compaction, "RESTART_REWRITE_SECONDS", -1)
+  assert compaction.compact_at_restart(path)["status"] == "too_slow"
+
+
+def test_nothing_happens_without_a_database_or_a_place_for_the_copy(
+  half_empty, tmp_path, monkeypatch,
+):
+  assert compaction.compact_at_restart(tmp_path / "none.db") == {"status": "absent"}
+  monkeypatch.setattr(compaction, "keep_temporary_copy_beside", lambda *_args: False)
+  assert compaction.compact_at_restart(half_empty) == {"status": "no_temporary_directory"}
+  assert pragma(half_empty, "auto_vacuum") == 0
 
 
 def test_small_steps_return_free_pages_and_keep_some_for_reuse(tmp_path):
@@ -192,7 +228,7 @@ def test_a_database_with_tables_is_not_touched_by_the_new_database_step(half_emp
   (None, False),
 ])
 def test_only_an_in_app_restart_shrinks(half_empty, monkeypatch, record, expected):
-  monkeypatch.setattr(database, "sqlite_database_path", lambda: str(half_empty))
+  monkeypatch.setattr(database, "main_database_file", lambda: str(half_empty))
   monkeypatch.setattr(restart_ledger, "_boot_acknowledgement", lambda *_a, **_k: record)
   startup._compact_database(SimpleNamespace(logger=logging.getLogger("test")))
   assert (pragma(half_empty, "auto_vacuum") == compaction.INCREMENTAL) is expected
