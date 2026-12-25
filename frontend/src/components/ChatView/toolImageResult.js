@@ -174,3 +174,13 @@ export function sameImageReference(a, b) {
   if (!a || !b) return false
   return IMAGE_REFERENCE_FIELDS.every(field => a[field] === b[field])
 }
+
+/** One name for a picture wherever it appears. A step's own copy is named by the step: the same picture is inline while
+ * the turn runs and stored once it is saved. */
+export function pictureKey(reference, stepId) {
+  if (reference.kind === 'url') return reference.src
+  if (reference.kind === 'inline' || reference.kind === 'stored') {
+    return `step:${stepId || reference.filename || reference.src}`
+  }
+  return `${reference.chatId}/${reference.collection || reference.kind}/${reference.filename}`
+}

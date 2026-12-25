@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useContext, useState, useEffect, useRef } from 'react'
 import DOMPurify from 'dompurify'
 import { getToken, isEphemeralAuth, BASE, apiFetch, apiUrl } from '../../../api/client.js'
 import { mediaTokenParam } from '../../../api/mediaToken.js'
@@ -6,9 +6,12 @@ import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  pictureReferenceForSrc,
   privateChatImageLink,
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
+import { OpenChatPictureContext } from '../chatPicturesContext.js'
+import { pictureKey } from '../toolImageResult.js'
 import ImageLightbox from './ImageLightbox.jsx'
 import PanePortal from '../../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
@@ -304,7 +307,7 @@ export function safeImageHref(href) {
 // the owner JWT must not appear there (it would leak into access logs, history,
 // Referer). Other /api/ paths that appear in markdown images (rare) still get the
 // owner token in the URL, but the primary media-serve paths are hardened.
-function resolveStaticImageSrc(href) {
+export function resolveStaticImageSrc(href) {
   // Returns a URL for non-media API paths (or null for invalid hrefs).
   // Appends the owner token for API paths that aren't upload/generated routes —
   // those use the async ExpandableImage path instead.
@@ -356,6 +359,7 @@ export function ExpandableImage({
   const [resolvedSrc, setResolvedSrc] = useState(null)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
+  const openChatPicture = useContext(OpenChatPictureContext)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
   const claimViewer = usePaneViewerTurn()
 
@@ -486,7 +490,10 @@ export function ExpandableImage({
           if (!resolvedSrc) return
           // A gallery refreshes the token of whichever image its viewer shows.
           if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
-          else openInlineViewer()
+          else if (openChatPicture) {
+            const reference = pictureReferenceForSrc(rawSrc)
+            openChatPicture({ key: pictureKey(reference), reference, fallback: null, alt })
+          } else openInlineViewer()
         }}
       >
         {content}
