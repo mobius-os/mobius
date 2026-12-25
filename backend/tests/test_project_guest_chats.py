@@ -4,9 +4,10 @@ chat (``routes/project_guest_chats``, ``routes/chat_embed``)."""
 from __future__ import annotations
 
 import asyncio
+import uuid
 from urllib.parse import urlsplit
 
-from app import models
+from app import models, project_guest_chats
 from tests._member_roles import set_member_role
 
 
@@ -62,7 +63,7 @@ def test_a_member_opens_their_own_chat_in_the_ordinary_embedded_chat(client, aut
   project, _member_id, sam = _member(client, auth)
   chat = _start(client, project, sam)
   assert (chat["mine"], chat["shared"], chat["author"]) == (True, False, "Sam")
-  # New again reopens the untouched blank rather than stacking another.
+  # Opening the project again reopens the untouched blank rather than adding one.
   assert _start(client, project, sam)["id"] == chat["id"]
 
   session, headers = _open(client, project, chat["id"], sam)
@@ -79,6 +80,52 @@ def test_a_member_opens_their_own_chat_in_the_ordinary_embedded_chat(client, aut
   other = _start(client, project, sam)
   assert other["id"] != chat["id"]
   assert client.get(f"/api/chats/{other['id']}", headers=headers).status_code == 403
+
+
+def test_new_chat_starts_as_many_chats_as_a_member_asks_for(client, auth, db):
+  project, _member_id, sam = _member(client, auth)
+  url = f"/api/projects/{project}/guest-chats"
+  ids = [str(uuid.uuid4()) for _ in range(3)]
+  started = [client.post(url, headers=sam, json={"id": chat_id}) for chat_id in ids]
+  assert [(r.status_code, r.json()["id"], r.json()["has_messages"]) for r in started] == [(201, i, False) for i in ids]
+  # A repeated request (its answer was lost) is the same chat, not a fourth.
+  assert client.post(url, headers=sam, json={"id": ids[0]}).json()["id"] == ids[0]
+  assert {row["id"] for row in client.get(url, headers=sam).json()} == set(ids)
+  # One written in since says so, so New chat moves on to another.
+  _used(db, ids[1])
+  assert client.post(url, headers=sam, json={"id": ids[1]}).json()["has_messages"] is True
+
+
+def test_a_request_repeated_before_the_first_answered_is_the_same_chat(client, auth, monkeypatch):
+  project, _member_id, sam = _member(client, auth)
+  url = f"/api/projects/{project}/guest-chats"
+  chat_id = str(uuid.uuid4())
+  create = project_guest_chats.create
+  answers = []
+
+  def overtaken(*args, **kwargs):
+    monkeypatch.setattr(project_guest_chats, "create", create)
+    answers.append(client.post(url, headers=sam, json={"id": chat_id}))
+    return create(*args, **kwargs)
+
+  monkeypatch.setattr(project_guest_chats, "create", overtaken)
+  answers.append(client.post(url, headers=sam, json={"id": chat_id}))
+  assert [(r.status_code, r.json()["id"]) for r in answers] == [(201, chat_id)] * 2
+  assert [row["id"] for row in client.get(url, headers=sam).json()] == [chat_id]
+
+
+def test_new_chat_never_reaches_someone_elses_chat_by_its_id(client, auth):
+  project, _member_id, sam = _member(client, auth)
+  _project, _other, kim = _member(client, auth, name="Kim", project=project)
+  url = f"/api/projects/{project}/guest-chats"
+  sams = _start(client, project, sam)["id"]
+  owners = client.post(f"/api/projects/{project}/chats", headers=auth, json={"id": str(uuid.uuid4())}).json()["id"]
+  assert client.post(url, headers=kim, json={"id": sams}).status_code == 409
+  assert client.post(url, headers=kim, json={"id": owners}).status_code == 409
+  assert client.post(f"/api/projects/{project}/chats", headers=auth, json={"id": sams}).status_code == 409
+  # A deleted chat's id is not used again.
+  assert client.delete(f"{url}/{sams}", headers=sam).status_code == 204
+  assert client.post(url, headers=sam, json={"id": sams}).status_code == 409
 
 
 def test_a_members_list_says_which_chats_they_never_wrote_in(client, auth, db):
@@ -266,14 +313,14 @@ def test_a_members_agent_is_told_whom_it_serves_and_credits_them(client, auth, d
   from app import agent_workspaces, project_agent_access
   project, member_id, sam = _member(client, auth)
   chat = _start(client, project, sam)
-  _p, _root, name, author_key = agent_workspaces._shared_project(chat["id"])
+  _p, _root, name, author_key, _joined = agent_workspaces._shared_project(chat["id"])
   assert (name, author_key) == ("Sam", f"member:{member_id}")
 
   monkeypatch.setattr(project_agent_access, "web_sentence", lambda room: "")
   monkeypatch.setattr(project_agent_access, "tools_prompt", lambda role, room: "")
   prompt = project_agent_access.system_prompt(
     project_agent_access.SHARED_ROLE, project_name="Shared", room=SimpleNamespace(data="/project"),
-    context="", custom=None, member="Sam",
+    custom=None, member="Sam",
   )
   assert "You are talking with Sam" in prompt and "owner does not read it" in prompt
 
@@ -443,12 +490,12 @@ def test_a_removed_members_unpublished_edits_never_land(client, auth, db):
   asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
 
-  # Denied: edits made before a removal stay in the copy.
+  # Denied: edits not published before a removal.
   (kim_ws.folder / "notes.md").write_text("plan\nkim after removal\n")
   assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
   asyncio.run(agent_workspaces.step(kim_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
-  assert (kim_ws.folder / "notes.md").read_text() == "plan\nkim after removal\n"
+  assert not kim_ws.folder.exists()  # their copy went with them
   db.expire_all()
   actors = {row.actor_key for row in db.query(models.ProjectChange).filter_by(project_id=project)}
   assert f"member:{kim_id}" not in actors

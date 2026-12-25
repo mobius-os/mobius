@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app import transcript_rows
 from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
 
 log = logging.getLogger(__name__)
@@ -126,23 +127,54 @@ def unseen_messages(db: Any, chat: Any, total: int) -> int:
   an agent read with the owner's whole reach (``chat.py``): what was said
   before the project was shared or the chat was added to it, or what a branch
   copied. The chat's first turn in the room saves where that ended
-  (``start_in_room``); until then the agent has been given none of it."""
+  (``start_in_room``); until then the agent has been given none of it. A
+  reply stopped by the sharing can be saved late, above that turn's own
+  message, so the place is that message rather than the number saved."""
   access = _room_access(db, chat)
   if access is None:
     return 0
   start = chat.room_start or {}
-  return min(start["rows"], total) if start.get("access") == access else total
+  if start.get("access") != access:
+    return total
+  cid = start.get("cid")
+  asked = transcript_rows.client_message_seq(db, chat, cid) if cid else None
+  return min(start["rows"] if asked is None else asked, total)
 
 
-def start_in_room(db: Any, chat_id: str, earlier: int) -> None:
-  """An agent is about to start in the project's room, with ``earlier``
-  transcript rows before its turn's own messages. The first one since the
-  project was shared, or since the chat was added to it, saves that number."""
+def runs_before_room(db: Any, chat: Any) -> set[str]:
+  """The chat's runs from before its first one in the room. A reply of theirs
+  saved late can also land below that place."""
+  from app import models
+  first = db.get(models.ChatRun, (chat.room_start or {}).get("run") or "")
+  if first is None:
+    return set()
+  return {run_id for (run_id,) in db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == chat.id, models.ChatRun.id != first.id,
+    models.ChatRun.started_at <= first.started_at,
+  )}
+
+
+def place_in_room(
+  db: Any, chat: Any, run_id: str, earlier: int, cid: str | None,
+) -> dict[str, Any] | None:
+  """Where run ``run_id`` enters the project's room: at its own message
+  ``cid``, with ``earlier`` transcript rows before it when the turn was
+  saved; None once the chat has a place there. ``cid`` comes from the writer
+  because a late reply can move those rows at any time after that."""
+  access = _room_access(db, chat)
+  if access is None or (chat.room_start or {}).get("access") == access:
+    return None
+  return {"access": access, "rows": earlier, "run": run_id, "cid": cid}
+
+
+def start_in_room(db: Any, chat_id: str, place: dict[str, Any]) -> None:
+  """An agent is about to start in the project's room, at ``place``
+  (``place_in_room``): the chat's first since the project was shared, or
+  since the chat was added to it."""
   from app import models
   chat = db.get(models.Chat, chat_id)
-  access = _room_access(db, chat) if chat is not None else None
-  if access is not None and (chat.room_start or {}).get("access") != access:
-    chat.room_start = {"access": access, "rows": earlier}
+  if chat is not None and _room_access(db, chat) == place["access"]:
+    chat.room_start = place
     db.commit()
 
 
@@ -221,14 +253,17 @@ def sharing_changed(project_id: str) -> None:
 
 
 def system_prompt(
-  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None,
+  role: AgentRole, *, project_name: str, room: Room, custom: str | None,
   member: str | None = None, unseen: bool = False,
 ) -> str:
   """The whole system prompt of a confined project agent. Like an app's room
-  agent it gets no constitution, recent chats or Memory, only its reach and
-  the project's own context (instructions, knowledge). ``member`` names the
-  project member whose own chat this is (``project_guest_chats``); ``unseen``
-  says the chat has messages this agent never got (``unseen_messages``)."""
+  agent it gets no constitution, recent chats or Memory, only its reach. The
+  project's own context (instructions, knowledge, failed builds) comes with
+  each message instead (``chat``), as in a private project: a provider keeps
+  the prompt a session started with, so there it would never change. ``member``
+  names the project member whose own chat this is (``project_guest_chats``);
+  ``unseen`` says the chat has messages this agent never got
+  (``unseen_messages``)."""
   reach = {
     "read": f"You can read this project's files in {room.data}, but not change them.",
     "write": f"You can read and change this project's files in {room.data}.",
@@ -265,8 +300,6 @@ def system_prompt(
       "own chat; the project's owner does not read it. Your questions and "
       f"approval requests go to {member}."
     )
-  if context and role.spec.data is not None:
-    prompt += "\n\n" + context.strip()
   if custom:
     prompt += "\n\nThis chat's own instructions follow.\n\n" + custom.strip()
   return prompt

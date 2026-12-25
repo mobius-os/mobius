@@ -127,7 +127,7 @@ function NameRow({ project, onRename }) {
       <div className="settings-item-panel" id={panelId}>
         <form className="settings-actions" onSubmit={save}>
           <input
-            className="settings-input project-settings__name"
+            className="m-input project-settings__name"
             aria-label="Project name"
             value={name}
             maxLength={256}

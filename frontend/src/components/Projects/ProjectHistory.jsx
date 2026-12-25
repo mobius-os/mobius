@@ -16,6 +16,8 @@ import {
 import { formatRelativeTime } from '../../lib/relativeTime.js'
 import FileDiffList from '../DiffView/FileDiffList.jsx'
 import Spinner from '../ui/Spinner.jsx'
+import Button from '../ui/Button.jsx'
+import Notice from '../ui/Notice.jsx'
 import { useDiffLayout } from './DiffLayout.jsx'
 import { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import { entryIcon } from './ProjectFileTree.jsx'
@@ -154,7 +156,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
 
   if (!version) {
     return <div ref={setNode} className="project-document__empty" role={query.isError ? 'alert' : 'status'}>
-      {query.isError ? <><p>{query.error?.message || 'This change is unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></> : <p>Opening change…</p>}
+      {query.isError ? <><p>{query.error?.message || 'This change is unavailable.'}</p><Button variant="outline" onClick={() => query.refetch()}>Try again</Button></> : <p>Opening change…</p>}
     </div>
   }
   const undone = !!version.undone_by
@@ -215,10 +217,12 @@ export function ProjectVersionView({ projectId, versionId, history, undo, canUnd
       </ProjectToolbar>
       <div className="project-version__files">
         {note && (
-          <div className="project-version__note" role="alert">
-            <p>{note.text}</p>
-            <button type="button" onClick={undo.dismiss}>OK</button>
-          </div>
+          <Notice tone="warning" className="project-version__note">
+            <div role="alert">
+              <p>{note.text}</p>
+              <Button size="sm" variant="outline" onClick={undo.dismiss}>OK</Button>
+            </div>
+          </Notice>
         )}
         <FileDiffList
           summaryOverrides={rows}

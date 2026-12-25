@@ -83,7 +83,8 @@ class Payment:
   consent_id: str | None = field(default=None, repr=False)
   retrying: bool = False
   state: str = WAITING
-  at: float = field(default_factory=time.monotonic)
+  # Looked up on each use, so a test's clock sets this as well as the expiry.
+  at: float = field(default_factory=lambda: time.monotonic())
   in_flight: bool = False
 
   def matches(self, *, seller: str, priced_app: str, action: str, max_price_micro: int,

@@ -35,12 +35,18 @@ import './AgentModelList.css'
  * every picker reads. Rows wait for all three: the registry deliberately
  * contains fallback models for disconnected providers, so rendering it before
  * status settles would leak unusable choices.
+ *
+ * `freshModels` also withholds a cached registry while it is read again, and
+ * after that read failed: once the server refused a model, the cached list may
+ * still offer it.
  */
-export function useAgentModelCatalog() {
+export function useAgentModelCatalog({ freshModels = false } = {}) {
   const registryQuery = modelQueries.registry.useQuery()
   const prefsQuery = modelQueries.prefs.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const registry = registryQuery.data
+  const registry = freshModels && (registryQuery.fetchStatus !== 'idle' || registryQuery.isError)
+    ? undefined
+    : registryQuery.data
   // Last-known preferences stay in use while the server cannot be read.
   const { prefs, unavailable: prefsUnavailable } = modelQueries.prefs.view(prefsQuery)
   const availability = resolveProviderAvailability(providerStatusQuery)

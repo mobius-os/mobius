@@ -135,6 +135,9 @@ Railway follow `main`.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
+   Neither its checks nor the queue run the browser suite: look at the latest
+   Browser tests run on `main` first, or for a release branch start that
+   workflow on it.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
@@ -318,12 +321,21 @@ state machine rather than deriving intent from geometry alone.
 
 **End-to-end (Playwright).** The browser suite runs on `main` once a day. When a
 change edits a browser test or could break one, start the Browser tests workflow
-on its branch in `mobius-os/mobius` before merging. For broad or risky work,
-select **Draft** in Contribute and use **Send PR** (or **Update PR**). Contribute
-publishes the exact reviewed branch and opens or updates a draft pull request; it
-does not merge anything. Let the hosted pull-request checks run, then use
-**Request review** once they are green. From another checkout whose branch is already on GitHub, the equivalent manual
-command is:
+on its branch before merging. It runs only in `mobius-os/mobius`, not in a fork:
+
+```bash
+gh workflow run browser-tests.yml -R mobius-os/mobius --ref <branch>
+```
+
+For broad or risky work, select **Draft** in Contribute and use **Send PR** (or
+**Update PR**). Contribute publishes the exact reviewed branch and opens or
+updates a draft pull request; it does not merge anything. Let the hosted
+pull-request checks run, then use **Request review** once they are green. To run
+those checks, which include no browser test, on a branch already in your fork:
+
+```bash
+gh workflow run test.yml -R <your-login>/mobius --ref <branch>
+```
 
 Forks inherit every workflow file from upstream even though Contribute enables
 only `test.yml`. Therefore `test.yml` is the sole fork-runnable workflow: every
@@ -341,10 +353,6 @@ sync a proven-behind fork when the Tests workflow needs its current default
 branch, then push the exact reviewed commit. Existing partial credentials are
 rejected before any GitHub write so the owner can reconnect once through the
 same path.
-
-```bash
-gh workflow run test.yml -R <your-login>/mobius --ref <branch>
-```
 
 Do not point raw Playwright, an auth setup, or a preview proxy at a live Möbius
 backend. For a rare local reproduction, first commit the exact revision, then

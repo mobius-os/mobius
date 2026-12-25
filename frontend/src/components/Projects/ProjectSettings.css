@@ -9,9 +9,7 @@
   background: var(--bg);
 }
 .project-settings [hidden] { display: none; }
-/* A text box takes Settings' own focus edge, not a button's ring. */
 .project-settings__name { flex: 1 1 220px; width: auto; }
-.project-settings .project-settings__name:focus-visible { outline: none; }
 @container settings (max-width: 400px) {
   .settings-actions > .project-settings__name { flex: none; width: 100%; min-height: 44px; font-size: 16px; }
 }

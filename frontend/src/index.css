@@ -22,6 +22,7 @@
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
 @import "./components/ui/Menu.css";
 @import "./components/ui/Dialog.css";
+@import "./components/ui/Input.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.
@@ -146,12 +147,78 @@ body,
    SDK and Tailwind, so ours always start with --m- or --own-.) */
 @layer mobius-defaults {
   :where(:root) {
+    /* Shape */
     --m-radius-control: 8px;
+    --m-radius-row: 8px;
     --m-radius-card: 12px;
-    --m-control-h: 44px;
+    --m-radius-chip: 6px;
+    --m-radius-pill: 999px;
+    --m-radius-seg: 8px;
+    --m-radius-seg-thumb: 5px;
+    /* --m-radius-sheet and --m-radius-dialog are not set here on purpose:
+       today's sheets draw 16, 18 or 20px and dialogs 16 or 18px, each from
+       its own fallback. One value is a design decision, not a refactor. */
+    --m-border-width: 1px;
+
+    /* Space: one 4px step. 5 and 7 are left out on purpose. */
+    --m-space-1: 4px;
+    --m-space-2: 8px;
+    --m-space-3: 12px;
+    --m-space-4: 16px;
+    --m-space-5: 20px;
+    --m-space-6: 24px;
+    --m-space-8: 32px;
     --m-pad-page: 16px;
     --m-gap: 8px;
+
+    /* Size */
+    --m-control-h: 44px;
+    --m-control-md: 36px;
+    --m-control-sm: 32px;
+    --m-control-lg: 44px;
+    --m-touch-min: 44px;
     --m-icon: 20px;
+    --m-icon-sm: 16px;
+    --m-icon-lg: 24px;
+
+    /* Text: size / line height pairs, read as a role, never a raw number */
+    --m-text-secondary: 12px;   --m-leading-secondary: 16px;
+    --m-text-row: 13px;         --m-leading-row: 20px;
+    --m-text-body: 14px;        --m-leading-body: 20px;
+    --m-text-read: 15px;        --m-leading-read: 24px;
+    --m-text-input-touch: 16px;
+    --m-text-sheet-title: 18px; --m-leading-sheet-title: 24px;
+    --m-text-page-title: 20px;  --m-leading-page-title: 28px;
+    --m-text-large-title: 28px; --m-leading-large-title: 34px;
+    --m-fs-12: 12px;
+    --m-lh-12: 16px;
+    --m-weight-regular: 400;
+    --m-weight-medium: 500;
+    --m-weight-semibold: 600;
+
+    /* Focus. The ring's colour is read where it is drawn
+       (var(--m-focus-ring, 2px solid var(--accent))), not fixed here, so a
+       project or app that sets its own --accent gets its own ring. */
+    --m-focus-ring-width: 2px;
+    --m-focus-gap: 2px;
+
+    /* States (colour-based states such as --m-surface-pressed are read with a
+       fallback for the same reason as the ring) */
+    --m-disabled-opacity: 0.6;
+
+    /* Motion: durations live with the motion rules below */
+    --m-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --m-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+    /* Layers, lowest to highest */
+    --m-z-raised: 1;
+    --m-z-sticky: 5;
+    --m-z-popover: 100;
+    --m-z-sheet: 1000;
+    --m-z-toast: 1100;
+    --m-backdrop: rgba(0, 0, 0, 0.4);
+
+    /* Status dots */
     --m-dot-ring: 3px;
     --m-dot-ring-mix: 22%;
     --m-dot-accent: var(--accent);

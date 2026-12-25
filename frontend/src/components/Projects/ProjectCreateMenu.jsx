@@ -367,7 +367,7 @@ export default function ProjectCreateMenu({
       {summary.link && <>
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
         <div className="project-new__link">
-          <input readOnly value={summary.link} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
+          <input className="m-input" readOnly value={summary.link} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
           <Button size="lg" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</Button>
         </div>
       </>}
@@ -379,7 +379,7 @@ export default function ProjectCreateMenu({
     <form className="project-new__form" onSubmit={createProject}>
       <div className="project-new__name">
         {typeIcon(selectedType, 44)}
-        <input ref={nameInputRef} aria-label="Name" value={newName} maxLength={256} placeholder={defaultProjectName(selectedType)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
+        <input ref={nameInputRef} className="m-input" aria-label="Name" value={newName} maxLength={256} placeholder={defaultProjectName(selectedType)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
       </div>
 
       <div className="project-new__group">
@@ -402,7 +402,7 @@ export default function ProjectCreateMenu({
               ? <p className="project-new__notice" role="note">{handleInviteBlock === 'no_handle'
                   ? 'Choose your @handle in Möbius · You to invite people by their @handle. You can still create a private invite link below.'
                   : 'Sign in to Möbius · You to invite people by their @handle. You can still create a private invite link below.'}</p>
-              : <div className="project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
+              : <div className="m-input-box project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
                 <AtSign size={15} aria-hidden="true" />
                 {handles.map(handle => (
                   <span key={handle} className="project-new__chip">@{handle}<button type="button" aria-label={`Remove @${handle}`} onClick={() => setHandles(current => current.filter(item => item !== handle))}><X size={12} /></button></span>
@@ -497,8 +497,8 @@ export default function ProjectCreateMenu({
           </div> : view === 'computer' ? <form className="project-create-menu__import" onSubmit={importPicked}>
             {backToTypes}
             <div className="project-create-menu__pick">
-              <button ref={firstItemRef} type="button" disabled={busyKey != null} onClick={() => folderInputRef.current?.click()}><Folder width={16} height={16} aria-hidden="true" /> Choose a folder</button>
-              <button type="button" disabled={busyKey != null} onClick={() => zipInputRef.current?.click()}><Upload width={16} height={16} aria-hidden="true" /> Choose a .zip file</button>
+              <Button ref={firstItemRef} size="lg" variant="outline" disabled={busyKey != null} onClick={() => folderInputRef.current?.click()}><Folder width={16} height={16} aria-hidden="true" /> Choose a folder</Button>
+              <Button size="lg" variant="outline" disabled={busyKey != null} onClick={() => zipInputRef.current?.click()}><Upload width={16} height={16} aria-hidden="true" /> Choose a .zip file</Button>
               <input ref={folderInputRef} type="file" hidden multiple webkitdirectory="" directory="" onChange={pickFolder} />
               <input ref={zipInputRef} type="file" hidden accept=".zip,application/zip" onChange={pickZip} />
             </div>
@@ -509,7 +509,7 @@ export default function ProjectCreateMenu({
               </p>
             )}
             {picked && !picked.problem && <label>Project name
-              <input value={projectName} onChange={event => setProjectName(event.target.value)} placeholder={picked.rootName} maxLength={256} disabled={busyKey != null} />
+              <input className="m-input" value={projectName} onChange={event => setProjectName(event.target.value)} placeholder={picked.rootName} maxLength={256} disabled={busyKey != null} />
             </label>}
             {progress && <div className="project-create-menu__progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Import progress"><span style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} /></div>}
             <p className="project-create-menu__privacy">Files are copied into a new private project. Nothing on your computer changes.</p>
@@ -517,15 +517,15 @@ export default function ProjectCreateMenu({
           </form> : <form className="project-create-menu__import" onSubmit={importRepository}>
             {backToTypes}
             <label>Repository
-              <input ref={firstItemRef} value={repository} onChange={event => setRepository(event.target.value)} placeholder="owner/repository" autoComplete="off" disabled={busyKey != null} />
+              <input ref={firstItemRef} className="m-input" value={repository} onChange={event => setRepository(event.target.value)} placeholder="owner/repository" autoComplete="off" disabled={busyKey != null} />
             </label>
             <label>Project name <span>optional</span>
-              <input value={projectName} onChange={event => setProjectName(event.target.value)} placeholder="Uses the repository name" maxLength={256} disabled={busyKey != null} />
+              <input className="m-input" value={projectName} onChange={event => setProjectName(event.target.value)} placeholder="Uses the repository name" maxLength={256} disabled={busyKey != null} />
             </label>
             <p className="project-create-menu__privacy">Imports a private local copy. Nothing is pushed or published.</p>
             <Button type="submit" size="lg" block disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</Button>
           </form>}</div>}
-              {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <button type="button" onClick={() => void openSources()}>Try again</button>}</div>}
+              {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <Button size="sm" variant="outline" onClick={() => void openSources()}>Try again</Button>}</div>}
             </div>
           </section>
         </div>,

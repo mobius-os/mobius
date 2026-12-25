@@ -73,6 +73,7 @@ export function streamItemToBlock(item, { finalize = true } = {}) {
   if (item.type === 'context_compaction') {
     return {
       type: 'context_compaction',
+      ...(!finalize && item.status ? { status: item.status } : {}),
       ...(item.provider ? { provider: item.provider } : {}),
       ...(item.trigger ? { trigger: item.trigger } : {}),
     }

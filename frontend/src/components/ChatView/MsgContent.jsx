@@ -67,12 +67,6 @@ import HelperResultCard from './HelperResultCard.jsx'
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>
 // itself, not the static history above it.
-// When a provider wait began (epoch ms), from the pause note's `parked_at`.
-function parkedAtMs(block) {
-  const at = Date.parse(block?.pause?.parked_at || '')
-  return Number.isFinite(at) ? at : null
-}
-
 function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnswer }) {
   // Ordinary questions are answerable iff this block IS the chat's durable open question
   // (liveQuestionId = pending_question_id) and still unanswered — matched by id,
@@ -554,6 +548,10 @@ function MsgContentInner({
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
+            running={block.status === 'running'}
+            // Anything after it, or the turn's end, means it is over even when
+            // its own end was never reported.
+            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
           />
         )
       }
@@ -711,10 +709,6 @@ function MsgContentInner({
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
             autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
-            // The bar starts when the provider wait began: the note's own
-            // park time. The reply's timestamp is its admission, often long
-            // before the park, so without a park time only the countdown shows.
-            waitStartedAt={parkedAtMs(block)}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,
