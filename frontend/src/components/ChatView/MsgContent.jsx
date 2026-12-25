@@ -290,6 +290,9 @@ function MsgContentInner({
   // active thinking timer; it never selects a different component tree.
   isActiveAnswer = false,
   isStreaming = false,
+  // The reply this row belongs to is still running. AssistantReply passes it
+  // to every row; isStreaming is only the row the turn is writing.
+  replyStreaming = isStreaming,
   // Set of questionKey strings currently live in streamItems. When
   // non-null, any question block whose key appears here is already
   // rendered by the streaming <li> and should be suppressed to prevent
@@ -535,6 +538,7 @@ function MsgContentInner({
                   text={text}
                   markdownRange={block.markdown_range}
                   isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
+                  replyStreaming={replyStreaming}
                   renderFraction={block._coldRenderFraction}
                   onInternalNav={onInternalNav}
                   mediaDimensions={msg.media_dimensions}
@@ -976,6 +980,7 @@ function MsgContentInner({
                 text={text}
                 markdownRange={msg.markdown_range}
                 isStreaming={isStreaming}
+                replyStreaming={replyStreaming}
                 onInternalNav={onInternalNav}
                 mediaDimensions={msg.media_dimensions}
                 allowAppBlocks
@@ -1050,6 +1055,7 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.resumeCardRef === next.resumeCardRef
     && prev.isActiveAnswer === next.isActiveAnswer
     && prev.isStreaming === next.isStreaming
+    && prev.replyStreaming === next.replyStreaming
     // suppressedQuestionKeys is a Set (new reference each render) or null.
     // Compare by size + content when both are Sets; treat null vs Set as unequal.
     // This is intentionally conservative — a false inequality triggers a

@@ -3,7 +3,8 @@ import { isContinuationMessage, isSideQuestionMessage } from './chatRuntimeState
 import { renderedBlockEntries, repairInterleavedQuestionText } from './streamReducers.js'
 import { markdownClipboardHtml, plainTextFromFragment } from './markdownClipboard.js'
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
-import { inlineMarkdownHtml, markdownHtml } from './markdown/markdownParser.js'
+import { inlineMarkdownHtml, markdownHtml, tokenize, tokensHtml } from './markdown/markdownParser.js'
+import { visualFromToken, visualPlainText } from './markdown/nativeVisual.js'
 import { questionCardOpen } from './questionOpen.js'
 import { withoutSpeech } from './markdown/speechCarrier.js'
 
@@ -104,6 +105,29 @@ function htmlPlainText(html) {
   return plainTextFromFragment(template.content)
 }
 
+/** A settled reply's prose as its row would copy it, for one that is not on
+ *  screen: its Markdown's HTML, except that each fence the row draws as a
+ *  visual (visualFromToken) reads as that visual copies (visualPlainText). */
+function unrenderedPlainText(markdown) {
+  const plain = []
+  let run = []
+  const flush = () => {
+    if (run.length) plain.push(htmlPlainText(tokensHtml(run)))
+    run = []
+  }
+  for (const token of tokenize(markdown)) {
+    const visual = visualFromToken(token)
+    if (!visual) {
+      run.push(token)
+      continue
+    }
+    flush()
+    plain.push(visualPlainText(visual))
+  }
+  flush()
+  return plain.filter(Boolean).join('\n\n')
+}
+
 /** An open card's plain text as the card shows it: each question rendered as
  *  QuestionCard renders it (tag-like text literal), then each choice as its
  *  inline label. */
@@ -119,9 +143,9 @@ function cardPlainText(card) {
  *  in `listElement` reads its plain text from the screen exactly as a text
  *  selection would (no Markdown punctuation, escapes, or private image
  *  addresses); one that is not (a stretch's start before the loaded page)
- *  reads it from its Markdown's HTML, and an open card reads as the card
- *  renders it. All of them go through the chat's one Markdown parser. Null
- *  when no part has plain text. */
+ *  reads it from its Markdown as that row renders it (unrenderedPlainText),
+ *  and an open card reads as the card renders it. All of them go through the
+ *  chat's one Markdown parser. Null when no part has plain text. */
 export function stretchClipboard(parts, listElement) {
   const markdown = []
   const plain = []
@@ -131,7 +155,7 @@ export function stretchClipboard(parts, listElement) {
       plainText = cardPlainText(part.card)
     } else {
       const element = renderedTextBlock(listElement, part.key, part.block)
-      plainText = element ? plainTextFromFragment(element) : htmlPlainText(markdownHtml(part.markdown))
+      plainText = element ? plainTextFromFragment(element) : unrenderedPlainText(part.markdown)
     }
     markdown.push(part.markdown)
     if (plainText) plain.push(plainText)

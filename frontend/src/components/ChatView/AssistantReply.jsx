@@ -218,6 +218,7 @@ function AssistantReply({
               activityMessageId={row.message.id}
               activitySourceBlocks={active ? activitySourceBlocks : presentationRows[index].message.blocks}
               isStreaming={active && isStreaming}
+              replyStreaming={isStreaming}
               isActiveAnswer={active}
               isLastMsg={tail && isLastMsg}
               previousMsg={tail ? messageProps.previousMsg : null}
