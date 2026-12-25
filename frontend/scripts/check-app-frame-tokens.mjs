@@ -16,7 +16,13 @@ const block = (text, from, to) => {
   return start < 0 || end < 0 ? '' : text.slice(start, text.indexOf(';', end) + 1)
 }
 
-const shell = tokens(block(await read('src/index.css'), '/* Shape */', '--m-backdrop:'))
+const shellCss = await read('src/index.css')
+// The durations sit in their own block, next to the motion they time.
+const shellBlocks = [
+  block(shellCss, '/* Shape */', '--m-backdrop:'),
+  block(shellCss, '--m-dur-micro:', '--m-dur-reveal:'),
+]
+const shell = tokens(shellBlocks.join('\n'))
 const frameHtml = await read('public/app-frame.html')
 const frameStart = frameHtml.indexOf('@layer mobius-defaults')
 const frame = tokens(frameHtml.slice(
@@ -24,7 +30,7 @@ const frame = tokens(frameHtml.slice(
 ))
 
 const failures = []
-if (shell.size < 50) failures.push('the --m- token block in src/index.css was not found')
+if (shell.size < 50 || !shell.has('--m-dur-micro')) failures.push('a --m- token block in src/index.css was not found')
 for (const [name, value] of shell) {
   if (frame.get(name) !== value) failures.push(`${name}: shell ${value}, app frame ${frame.get(name) ?? 'missing'}`)
 }

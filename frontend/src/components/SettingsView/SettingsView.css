@@ -72,7 +72,7 @@
   height: 36px;
   padding: var(--m-seg-pad, 3px);
   border: 1px solid var(--m-seg-line, var(--border));
-  border-radius: var(--m-radius-seg, 10px);
+  border-radius: var(--m-radius-seg, 8px);
   background: var(--m-seg-fill, var(--surface));
   color: var(--muted);
   cursor: pointer;
@@ -97,7 +97,7 @@
   place-items: center;
   width: 34px;
   height: 28px;
-  border-radius: var(--m-radius-seg-thumb, 7px);
+  border-radius: var(--m-radius-seg-thumb, 5px);
   color: var(--muted);
 }
 
