@@ -23,15 +23,17 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.helper_hosts import THREAD_ENV_LINKS_ENV, load_env_file, thread_env_link
 from mobius_control_mcp import _agent_api_call
 
 
 def _load_turn_identity(thread_id: str) -> None:
   """In a helper host, only the thread's own turn file names the run."""
-  links = os.environ.get(THREAD_ENV_LINKS_ENV)
+  links = os.environ.get("MOBIUS_THREAD_ENV_LINKS")
   if links is None:
     return
+  # Only a helper host needs ``app``, which a room cannot import
+  # (codex_owner_card_hook).
+  from app.helper_hosts import load_env_file, thread_env_link
   for name in ("CHAT_ID", "AGENT_TOKEN"):
     os.environ.pop(name, None)
   link = thread_env_link(links, thread_id)

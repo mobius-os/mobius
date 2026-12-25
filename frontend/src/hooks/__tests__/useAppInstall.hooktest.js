@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { renderHook } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
+import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { useAppInstall } from '../useAppInstall.js'
 
 const realFetch = globalThis.fetch

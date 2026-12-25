@@ -206,9 +206,11 @@ reason to hide or skip validation. Inside Möbius:
   letting its hosted checks run, and using **Request review** once they pass.
 
 `scripts/test.sh --backend` remains for a Docker-capable contributor host. The
-hosted pull-request checks give full-suite evidence for the exact reviewed
-commit without merging it, and the merge queue remains the unconditional
-authoritative gate. To diagnose failed checks, run
+hosted pull-request checks run the backend and frontend suites the change can
+affect, and the merge queue runs both in full. Neither runs the browser suite:
+`browser-tests.yml` runs it on `main` once a day. When a change could break what
+a browser test covers, or edits one, start that workflow on its branch before
+merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
 ## Preparing a change for upstream
