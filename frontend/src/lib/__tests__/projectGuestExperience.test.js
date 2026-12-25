@@ -157,24 +157,20 @@ test('a viewer opens on no chat', async () => {
   assert.equal(await props.onStartChat(), null)
 })
 
-test('untouched blanks stay off a member’s list, except the one open now', () => {
+test('untouched blanks stay off a member’s list, also the one open now', () => {
   const chats = [
     { id: 'used', title: 'Beds', mine: true, has_messages: true },
-    { id: 'blank', title: 'New chat', mine: true, has_messages: false },
     { id: 'open', title: 'New chat', mine: true, has_messages: false },
   ]
-  const render = activeChatId => renderToStaticMarkup(React.createElement(
+  const listed = renderToStaticMarkup(React.createElement(
     QueryClientProvider,
     { client: new QueryClient() },
     React.createElement(GuestChatList, {
-      projectId: 'project-9', chats, activeChatId, onOpenChat() {}, empty: React.createElement('p', null, 'Nothing yet'),
+      projectId: 'project-9', chats, activeChatId: 'open', onOpenChat() {}, empty: React.createElement('p', null, 'Nothing yet'),
     }),
   ))
-  const listed = render('open')
   assert.match(listed, />Beds</)
-  assert.equal((listed.match(/>New chat</g) || []).length, 1)
-  assert.match(listed, /aria-current="page"[^>]*>[^]*?>New chat</)
-  assert.equal((render('').match(/>New chat</g) || []).length, 0)
+  assert.doesNotMatch(listed, />New chat</)
   assert.match(renderToStaticMarkup(React.createElement(
     QueryClientProvider,
     { client: new QueryClient() },

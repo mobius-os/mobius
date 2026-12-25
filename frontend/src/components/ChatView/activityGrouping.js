@@ -3,7 +3,7 @@ import {
   serviceCallFailed,
 } from './toolActivityLabel.js'
 import { suppressedQuestionToolIndices } from './streamReducers.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -150,12 +150,12 @@ export function foldsIntoReplyLine(item, live = false) {
     .some(entry => staysOutsideReplyFold(entry?.item))
 }
 
-// What the reader sees of a text block: a spoken companion is no prose, though
-// the Listen control it draws keeps its place like anything else shown.
-const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutSpeech(block.content) : '')
-// Prose that shows a picture, an app, a 3D scene or a link on its own line
+// What the reader sees of a text block: a live block or a spoken companion is
+// no prose, though what it draws keeps its place like anything else shown.
+const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutViews(block.content) : '')
+// Prose that shows a picture, an app, a live block or a link on its own line
 // (which can draw a card) keeps its place.
-const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|3d)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
+const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|live)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
 
 // Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
 // claim calls. None of it makes the prose before it a progress note.
