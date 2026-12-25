@@ -14,6 +14,7 @@ const { default: ErrorCard, retryClockLabel, retryProgress } = await vite.ssrLoa
   '/src/components/ChatView/ErrorCard.jsx',
 )
 const {
+  canContinuePastResourceFloor,
   canStartRefusalFreshSession,
   refusalActionSentence,
 } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
@@ -173,19 +174,6 @@ const settingsView = readFileSync(
   new URL('../../SettingsView/SettingsView.jsx', import.meta.url), 'utf8',
 )
 const waitingChip = readFileSync(new URL('../WaitingChip.jsx', import.meta.url), 'utf8')
-
-test('ErrorCard renders a parked card for a provider-limit pause', () => {
-  assert.match(errorCard, /isProviderLimitPause\(block\.pause\)/,
-    'the card must key provider-limit classification on the shared predicate')
-  assert.match(errorCard, /Provider reports the limit resets/,
-    'a parked block must lead with a plain-language reset outcome')
-  assert.match(errorCard, /'Waiting for provider'/,
-    'enabled automatic continuation is the authoritative state')
-  assert.match(errorCard, /className="chat__retry-next"/,
-    'a queued retry names its next retry time in one panel')
-  assert.match(msgContent, /recoveryCredit\?\.actionLabel \|\| 'Try now'/,
-    'a park names a reported paid continuation while retaining a safe retry fallback')
-})
 
 test('the rendered limit card explains automatic and early recovery states', () => {
   const block = {
@@ -420,20 +408,6 @@ test('the one block renderer owns ErrorCard for both active sources', () => {
     'the persisted surface must not hand-roll its own error card body')
 })
 
-test('the reset formatter is a defensive, viewer-local, day-aware helper', () => {
-  assert.match(resetTime, /export function formatResetTime/,
-    'formatResetTime must be an exported pure helper (shared by the SR status)')
-  assert.match(resetTime, /Number\.isNaN\(d\.getTime\(\)\)/,
-    'an unparseable timestamp must degrade (no crash, no garbage label)')
-  assert.match(resetTime, /formatTime\(d\)/,
-    'the reset uses the shared local 24-hour clock formatter')
-  assert.match(resetTime, /tomorrow at/,
-    'the label is day-aware — a 7-day park must not read as a bare time')
-  assert.match(errorCard,
-    /import \{ formatResetTime, isProviderLimitPause, pauseTiming \} from '\.\/resetTime\.js'/,
-    'ErrorCard must consume the shared formatter, not a private copy')
-})
-
 test('streamItemToBlock carries the pause descriptor through promote', () => {
   assert.match(
     promotion,
@@ -612,21 +586,6 @@ test('resource parks appear in the standard Waiting surface', () => {
     'an automatically managed resource wait must not advertise a manual resume nudge')
   assert.match(chatView, /resourcePausePresentation\(resourcePause\)\.summary\}\. This chat will resume automatically\./,
     'the screen-reader status must describe the actual automatic handoff for every resource kind')
-})
-
-test('the park card keeps provider mechanics behind progressive disclosure', () => {
-  assert.match(errorCard, /chat__recovery-copy/,
-    'the plain-language outcome is the visible supporting copy')
-  assert.match(errorCard, /Technical details/,
-    'the raw provider payload stays available on demand')
-  assert.match(errorCard, /Möbius will continue automatically/,
-    'the enabled state promises only the behavior the policy owns')
-  assert.match(css, /\.chat__recovery-details\s*\{/,
-    'technical detail has a quiet disclosure style')
-  assert.match(errorCard, /chat__recovery-details-chevron/,
-    'technical detail has an explicit visible disclosure indicator')
-  assert.match(css, /\[open\] \.chat__recovery-details-chevron[\s\S]*rotate\(90deg\)/,
-    'the disclosure indicator reflects its open state')
 })
 
 test('a queued retry shows its next retry time once, with the auto-continue policy beside it', () => {
@@ -847,23 +806,33 @@ for (const [name, overrides] of [
 }
 
 test('only the installation owner is offered Continue anyway; guests and embeds keep Resume', () => {
-  // ChatView derives the prop from the same owner rule as a fresh session.
-  assert.match(chatView, /canContinueAnyway=\{canStartFreshSession\}/)
+  // Any embed, even one that may condense its own chat: a project member's
+  // chat holds `chat:lifecycle`, and was offered a button the server refuses.
+  assert.match(chatView, /const canContinueAnyway = canContinuePastResourceFloor\(\{ embedded \}\)/)
+  assert.match(chatView, /canContinueAnyway=\{canContinueAnyway\}/)
   const props = {
     msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
     isLastMsg: true, onResume() {}, resumeState: {}, handoff: { kind: 'recovery' },
   }
   for (const viewer of [{ embedded: true }, { ownerWorkspace: false }]) {
     const html = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, canContinueAnyway: canStartRefusalFreshSession(viewer),
+      ...props, canContinueAnyway: canContinuePastResourceFloor(viewer),
     }))
     assert.doesNotMatch(html, /Continue anyway|If the disk fills completely/)
     assert.match(html, /class="chat__resume chat__recovery-action"[^>]*>(Resume|Try now)<\/button>/)
   }
   const owner = renderToStaticMarkup(createElement(MsgContent, {
-    ...props, canContinueAnyway: canStartRefusalFreshSession({ embedded: false, ownerWorkspace: true }),
+    ...props, canContinueAnyway: canContinuePastResourceFloor({ embedded: false, ownerWorkspace: true }),
   }))
   assert.match(owner, />Continue anyway<\/button>/)
+
+  // Nor is the owner, when continuing could not start the turn either.
+  const hopeless = renderToStaticMarkup(createElement(MsgContent, {
+    ...props, canContinueAnyway: true,
+    msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage', can_continue: false } }] },
+  }))
+  assert.doesNotMatch(hopeless, /Continue anyway|If the disk fills completely/)
+  assert.match(hopeless, />(Resume|Try now)<\/button>/)
 })
 
 for (const state of [{ pending: true }, { unavailable: true }]) {

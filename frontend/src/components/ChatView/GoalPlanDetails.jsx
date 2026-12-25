@@ -5,8 +5,8 @@ import StopFollowingAction from './StopFollowingAction.jsx'
 import { DependencyRowTexts } from './DependencyFullText.jsx'
 
 import { Check, Clock } from '@openai/apps-sdk-ui/components/Icon'
-import { goalTaskDisplayStatus, goalDependencyOutcomeLabel } from './goalProgress'
-import { goalHelpers } from './goalHelpers'
+import { goalTaskDisplayStatus, goalDependencyOutcomeLabel } from './goalProgress.js'
+import { goalHelpers } from './goalHelpers.js'
 import {
   HELPER_AWAITING_PARENT_LABEL, isHelperAwaitingParent, isWorkingHelperStatus,
 } from './workingHelper.js'

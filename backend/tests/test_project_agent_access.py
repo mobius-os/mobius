@@ -67,8 +67,8 @@ def _trust(client, auth_headers, project_id):
   assert response.status_code == 204, response.text
 
 
-def _chat_with_run(db, project_id, provider="claude"):
-  chat = chat_writer.create_chat(
+def _chat_with_run(db, project_id, provider="claude", chat=None):
+  chat = chat or chat_writer.create_chat(
     id=str(uuid.uuid4()), title="Project chat", messages=[], project_id=project_id,
   )
   db.add(chat)
@@ -82,9 +82,9 @@ def _chat_with_run(db, project_id, provider="claude"):
   return chat, run
 
 
-def _room_key(db, project_id, role, *tools, provider="claude"):
+def _room_key(db, project_id, role, *tools, provider="claude", chat=None):
   owner = db.query(models.Owner).first()
-  chat, run = _chat_with_run(db, project_id, provider)
+  chat, run = _chat_with_run(db, project_id, provider, chat)
   key = tokens.create_agent_token(
     chat.id, owner.username, owner.token_epoch, run_id=run.id,
     grant=AgentKey.claims_for(AgentRole(role, tools, ""), provider, project=project_id),
@@ -156,6 +156,66 @@ def test_a_project_key_stops_working_with_its_run(client, auth, db):
 
 def _pkey(role, *tools):
   return AgentKey(0, role, frozenset(tools), "claude", "c", "r", "p1")
+
+
+def _link_guests_chat(client, auth):
+  """The project and chat id of a guest who joined by link."""
+  project = _project(client, auth)
+  invite = client.post(
+    f"/api/projects/{project['id']}/invites", headers=auth, json={"invitee_name": "Sam"},
+  ).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  chat_id = client.post(
+    f"/api/projects/{project['id']}/guest-chats",
+    headers={"Authorization": f"Bearer {joined['access_token']}"},
+  ).json()["id"]
+  return project, chat_id
+
+
+@pytest.mark.asyncio
+async def test_a_link_guest_is_told_when_the_owners_ai_is_not_connected(client, auth, db, monkeypatch):
+  """Their chat runs on the owner's sign-in, so "open Settings" would be wrong."""
+  from app import agent_gateway
+  from app.chat_transcript import materialized_messages
+  from tests.test_retired_provider_sessions import _Provider
+  _project_view, chat_id = _link_guests_chat(client, auth)
+  monkeypatch.setattr(_Provider, "check_auth", lambda *_args: "Not signed in. Open Settings.", raising=False)
+  with pytest.raises(ValueError):  # no agent was started
+    await _run_turn(chat_id, monkeypatch)
+  db.expire_all()
+  last = list(materialized_messages(db.get(models.Chat, chat_id)))[-1]
+  assert last["blocks"][-1]["message"] == agent_gateway.OWNER_AI_NOT_CONNECTED
+
+
+@pytest.mark.parametrize("refused_by", ["refresh", "provider"])
+def test_a_link_guest_is_told_when_the_owners_sign_in_ends_during_the_turn(client, auth, db, monkeypatch, refused_by):
+  """The check before the turn sees only that a sign-in is stored."""
+  import httpx
+  from app import agent_gateway, chat as chat_module, providers
+  refusal = httpx.Response(400, request=httpx.Request("POST", "https://login.example/token"))
+
+  async def token(_data_dir):
+    if refused_by == "refresh":
+      raise httpx.HTTPStatusError("no", request=refusal.request, response=refusal)
+    return "stored-token"
+  real = httpx.AsyncClient
+  monkeypatch.setattr(providers, "claude_access_token", token)
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: real(
+    transport=httpx.MockTransport(lambda _request: httpx.Response(401, json={"error": "revoked"})),
+  ))
+
+  def told(key):
+    answer = client.post("/api/agent-gateway/v1/messages", headers={"Authorization": f"Bearer {key}"}, json={"messages": []})
+    assert answer.status_code == 403, answer.text
+    return answer.json()["error"]["message"]
+  project, chat_id = _link_guests_chat(client, auth)
+  sentence = told(_room_key(db, project["id"], "edit", "ask", PACKAGES, "web", chat=db.get(models.Chat, chat_id))[0])
+  assert sentence == agent_gateway.OWNER_AI_NOT_CONNECTED
+  assert chat_module.turn_failure_block(f"API Error: 403 {sentence}") == {"type": "error", "message": sentence}
+  # The owner, in a chat of their own there, can reconnect it.
+  assert "Reconnect it in Settings there" in told(_room_key(db, project["id"], "edit", "ask", PACKAGES, "web")[0])
 
 
 @pytest.mark.parametrize(

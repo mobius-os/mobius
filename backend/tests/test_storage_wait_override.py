@@ -176,7 +176,7 @@ def test_malformed_permission_is_no_permission(db, chat, control):
   assert runtime._run_allows_continue_anyway(chat.id, "odd-run") is False
 
 
-def _low_storage(data_dir, *, owner_overrides=frozenset(), owner_turn=False, guest_room=False):
+def _low_storage(data_dir, *, owner_overrides=frozenset(), owner_turn=False, guest_room=False, copy_bytes=0):
   return require_agent_turn_admission(
     data_dir, owner_overrides=owner_overrides, scratch_sweeper=_no_sweep,
     status_reader=lambda _: {"facts": {"disk": {"free_bytes": 945 * 1024**2}},
@@ -186,7 +186,7 @@ def _low_storage(data_dir, *, owner_overrides=frozenset(), owner_turn=False, gue
 
 
 def _near_task_cap(
-  data_dir, *, owner_overrides=frozenset(), low_storage=False, owner_turn=False, guest_room=False,
+  data_dir, *, owner_overrides=frozenset(), low_storage=False, owner_turn=False, guest_room=False, copy_bytes=0,
 ):
   facts = {
     "disk": {"free_bytes": (945 if low_storage else 8192) * 1024**2},
