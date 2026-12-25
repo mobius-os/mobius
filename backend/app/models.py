@@ -41,8 +41,9 @@ NONTERMINAL_RUN_STATUSES = ("running", *CONTINUATION_RUN_STATUSES)
 # park the owner may still resume.
 TERMINAL_RUN_STATUSES = frozenset(("completed", "failed", "stopped", "interrupted"))
 # Parks that wait for this installation's own memory, storage or process
-# headroom.
-RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes"})
+# headroom. "busy_host" is a project member's wait for memory or processes on
+# the owner's Möbius, whose measurements are not theirs to read or act on.
+RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes", "busy_host"})
 # Waits the owner may lift for one warned run (Continue anyway). Never memory:
 # past that floor the kernel kills running work, not only the new turn.
 OWNER_OVERRIDABLE_RESOURCES = frozenset({"storage", "processes"})

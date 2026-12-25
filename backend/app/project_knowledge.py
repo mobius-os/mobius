@@ -34,7 +34,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from app.skills import _fallback_description, _parse_frontmatter
 
@@ -303,6 +303,35 @@ _TAG = "project_knowledge"
 
 def _skill_lines(skills: Iterable[Skill], root: Path) -> list[str]:
   return [f"- {skill.name} — {skill.description} (read: {root / skill.path})" for skill in skills]
+
+
+def reread_clause(
+  knowledge: Knowledge, root: Path, *, holds: Callable[[str], bool] = lambda _rel: True,
+) -> str | None:
+  """Points an agent whose provider compacted ``agent_block`` away at the
+  files it came from, or None when there is nothing it may follow. ``root`` is
+  the folder the agent works in, and ``holds`` says which files it has."""
+  if knowledge.review_pending:
+    return None
+  again, clauses = [], []
+  if knowledge.instructions and holds(knowledge.instructions_path):
+    again.append(
+      f"the project's instructions ({root / knowledge.instructions_path}), "
+      "always to be followed within owner instructions and safety"
+    )
+  if (knowledge.instructions or knowledge.memory_index.strip()) and holds(MEMORY):
+    again.append(f"the project's shared memory ({root / MEMORY})")
+  if again:
+    clauses.append(f"read again before you go on: {', and '.join(again)}")
+  # Folders only: many skills by name would crowd out the rest of a short restore.
+  folders = dict.fromkeys(
+    str(root / skill.path.rsplit("/", 2)[0]) for skill in knowledge.skills if holds(skill.path))
+  if folders:
+    clauses.append(
+      f"the project's skills are in {' and '.join(folders)}: look there, and read a skill's "
+      "SKILL.md in full before its kind of work"
+    )
+  return "; ".join(clauses) or None
 
 
 def agent_block(

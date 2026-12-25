@@ -1,6 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
+import { DraftContext } from './draftContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -1184,7 +1185,8 @@ export default function ChatView({
     if (!shouldApplyComposerFocusRequest({
       focusRequest: composerRequest,
       chatId,
-      embedded,
+      // An app's chat never takes focus; a project's is the project's own tab.
+      embedded: embedded && !embedGreeting,
     })) {
       onComposerRequestHandled?.(token)
       return
@@ -1222,6 +1224,7 @@ export default function ChatView({
     chatId,
     composerRequest,
     embedded,
+    embedGreeting,
     handleComposerInputChange,
     inputValueRef,
     onComposerRequestHandled,
@@ -2141,9 +2144,12 @@ export default function ChatView({
 
   const requestModelRecovery = useCallback(err => {
     if (!canRecoverModel || !isModelSelectionRequiredFailure(err)) return false
+    // Standalone embeds don't receive the shell's model-change event. A
+    // refusal can be the first sign the cached catalogue is out of date.
+    void modelQueries.registry.invalidate(queryClient)
     setModelSelectionRequest(request => request + 1)
     return true
-  }, [canRecoverModel])
+  }, [canRecoverModel, queryClient])
 
   useLayoutEffect(() => {
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
@@ -4677,6 +4683,15 @@ export default function ChatView({
     hidden,
     onComposerRequestHandled,
   ])
+
+  // A project's new chat keeps the message sent before the chat existed until
+  // this takes it, under the same conditions as a request above.
+  const takeNewChatMessage = newChatSession?.materialized ? newChatSession.takeMessage : null
+  useEffect(() => {
+    if (!takeNewChatMessage || hidden || loading || loadError || !activationSettled || providerSwitching) return
+    const text = takeNewChatMessage()?.trim()
+    if (text) doSend(text)
+  }, [takeNewChatMessage, hidden, loading, loadError, activationSettled, providerSwitching, doSend])
 
   // Sends the answer without a visible user message bubble.
   // Sends the answer to an AskUserQuestion as a hidden user message.
@@ -7409,6 +7424,7 @@ export default function ChatView({
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <ChatSurfaceHiddenContext.Provider value={hidden}>
+        <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <SpokenReplyContext.Provider value={embedded ? null : revealPendingQuestion}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
@@ -7569,6 +7585,7 @@ export default function ChatView({
         </ul>
         </SpokenReplyContext.Provider>
         </PeerTimelineContext.Provider>
+        </DraftContext.Provider>
         </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>

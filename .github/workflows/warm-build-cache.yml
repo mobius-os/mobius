@@ -1,7 +1,7 @@
 name: Warm build cache
 
-# The e2e job restores the test image's large browser/CLI layers from the GHA
-# build cache but deliberately never writes it back — exporting from a
+# The browser tests restore the test image's large browser/CLI layers from the GHA
+# build cache but deliberately never write it back — exporting from a
 # short-lived PR merge ref would duplicate those layers under GHA's ~10GB cap
 # and evict the shared entry other PRs rely on. So the cache is only refreshed
 # by release-candidate image builds; between releases its layers drift from main

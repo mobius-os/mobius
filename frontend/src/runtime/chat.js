@@ -938,6 +938,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
           if (quickActions && quickActions.length > 0) msg.quickActions = quickActions
           if (guidance) msg.guidance = guidance
           if (desktopMedia) msg.desktop = desktopMedia.matches
+          if (opts.focus === true) msg.focus = true
           targetFrame.contentWindow.postMessage(msg, '*')
         },
         onAttemptError: (error) => {

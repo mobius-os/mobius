@@ -118,15 +118,41 @@ function applyWithin(base, start, end, changes) {
   return out
 }
 
+const endsLine = text => text === '' || text.endsWith('\n')
+
+// Their added lines, then mine. Where one side already has all of the
+// other's (a save sent again after its answer was lost), once is enough.
+function bothAdditions(mine, theirs) {
+  const has = (all, some) => `\n${all.join('')}`.includes(`\n${some.join('')}`)
+  if (has(theirs, mine)) return theirs
+  return has(mine, theirs) ? mine : [...theirs, ...mine]
+}
+
 /**
  * Combine `mine` and `theirs`, both edited from `base`.
  * Returns { text, clashes: [{ line, mine, theirs }] }: `line` is the 0-based
  * line in `text` where the kept (mine) lines start, and `mine`/`theirs` are
  * the competing texts of that region.
+ *
+ * `keepBothAdditions`, for notes and other prose: lines both sides added at
+ * the same place (each to the end of a list, say) are both kept, theirs
+ * first, instead of clashing. In code, two additions at one place are more
+ * often two versions of the same thing.
  */
-export function mergeText(base, mine, theirs) {
+export function mergeText(base, mine, theirs, { keepBothAdditions = false } = {}) {
   if (mine === theirs || theirs === base) return { text: mine, clashes: [] }
   if (mine === base) return { text: theirs, clashes: [] }
+  if (keepBothAdditions && ![base, mine, theirs].every(endsLine)) {
+    // A last line without its break would otherwise count as changed by
+    // whoever adds a line after it.
+    const lineBreak = [base, mine, theirs].some(text => text.includes('\r\n')) ? '\r\n' : '\n'
+    const [b, m, t] = [base, mine, theirs].map(text => (endsLine(text) ? text : text + lineBreak))
+    const merged = mergeText(b, m, t, { keepBothAdditions })
+    // The last line ends the way it did in the version it comes from.
+    const last = splitLines(merged.text).at(-1)
+    const added = [mine, theirs].some(text => !endsLine(text) && splitLines(text).at(-1) + lineBreak === last)
+    return added ? { ...merged, text: merged.text.slice(0, -lineBreak.length) } : merged
+  }
   const baseLines = splitLines(base)
   const tagged = [
     ...diffLines(baseLines, splitLines(mine)).map(change => ({ ...change, side: 'mine' })),
@@ -155,10 +181,14 @@ export function mergeText(base, mine, theirs) {
     const mineText = applyWithin(baseLines, group.start, group.end, own)
     if (own.length && other.length) {
       const theirText = applyWithin(baseLines, group.start, group.end, other)
-      if (mineText.join('') !== theirText.join('')) {
-        clashes.push({ line: out.length, mine: mineText.join(''), theirs: theirText.join('') })
+      if (keepBothAdditions && group.start === group.end) {
+        out.push(...bothAdditions(mineText, theirText))
+      } else {
+        if (mineText.join('') !== theirText.join('')) {
+          clashes.push({ line: out.length, mine: mineText.join(''), theirs: theirText.join('') })
+        }
+        out.push(...mineText)
       }
-      out.push(...mineText)
     } else {
       out.push(...applyWithin(baseLines, group.start, group.end, own.length ? own : other))
     }
@@ -179,4 +209,27 @@ export function lineEdits(current, next) {
     to: offsets[change.end],
     insert: change.lines.join(''),
   }))
+}
+
+/**
+ * Where a caret at `position` in `current` belongs once the text is `next`:
+ * beside the same words, also when lines before it came or went. Lines added
+ * right above its line push it down with that line, and lines added after it
+ * leave it where it is.
+ */
+export function caretIn(current, next, position) {
+  let moved = position
+  for (const edit of lineEdits(current, next)) {
+    const removed = current.slice(edit.from, edit.to)
+    let same = 0
+    while (same < removed.length && removed[same] === edit.insert[same]) same += 1
+    let tail = 0
+    while (tail < Math.min(removed.length, edit.insert.length) - same && removed.at(-1 - tail) === edit.insert.at(-1 - tail)) tail += 1
+    const from = edit.from + same
+    const to = edit.to - tail
+    if (position < from || (position === from && same > 0)) continue
+    const inserted = edit.insert.length - same - tail
+    moved += position >= to ? inserted - (to - from) : Math.min(0, inserted - (position - from))
+  }
+  return moved
 }

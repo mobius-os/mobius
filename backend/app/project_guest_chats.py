@@ -229,11 +229,11 @@ def hand_over(db: Session, member_ids: set[str], member_id: str) -> None:
 
 def create(
   db: Session, project: models.Project, member: models.ProjectMember,
-  *, choice: tuple[str, dict] | None = None,
+  *, choice: tuple[str, dict] | None = None, chat_id: str | None = None,
 ) -> models.Chat:
   """A new chat of the member in the project, on ``choice`` (provider and
-  agent settings) or else the owner's current model choice. The caller
-  commits."""
+  agent settings) or else the owner's current model choice, under ``chat_id``
+  when the member's page named it. The caller commits."""
   if choice is not None:
     provider, agent_settings = choice
   else:
@@ -242,7 +242,7 @@ def create(
       get_settings().data_dir, owner.provider if owner else None,
     )
   chat = chat_writer.create_chat(
-    id=str(uuid.uuid4()),
+    id=chat_id or str(uuid.uuid4()),
     title="New chat",
     messages=[],
     provider=provider,
