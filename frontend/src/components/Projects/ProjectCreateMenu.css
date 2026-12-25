@@ -4,7 +4,6 @@
 }
 
 .project-create-menu__popover {
-  --own-menu-row-radius: 9px;
   --own-menu-radius: 13px;
   --own-menu-shadow: 0 12px 32px rgba(0, 0, 0, .28);
   position: absolute;
@@ -19,27 +18,6 @@
   color: var(--text);
 }
 
-.project-create-menu__popover > button {
-  min-height: 52px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 9px;
-  border: 0;
-  color: inherit;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-
-.project-create-menu__popover > button:hover,
-.project-create-menu__popover > button:focus-visible {
-  outline: 0;
-  background: var(--surface-2);
-}
-
-.project-create-menu__popover > button:disabled { cursor: default; opacity: .58; }
-.project-create-menu__popover > button > span:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
 .project-create-menu__popover strong { font-size: 14px; font-weight: 500; }
 .project-create-menu__popover small {
   overflow: hidden;

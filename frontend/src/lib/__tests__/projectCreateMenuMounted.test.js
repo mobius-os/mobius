@@ -21,29 +21,38 @@ async function open({ height = 800 } = {}) {
   }
 }
 
-test('each screen takes focus, and Back returns to the choice that opened it', { skip }, async () => {
+test('each import screen takes focus, and Back returns to Import', { skip }, async () => {
   const { page, focused } = await open()
   assert.equal(await focused(), 'Name')
-  await page.getByRole('button', { name: 'Start from GitHub or files…' }).press('Enter')
-  assert.equal(await focused(), 'From GitHub')
-  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'Back']]) {
-    await page.getByRole('button', { name: choice }).press('Enter')
+  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'New project']]) {
+    await page.getByRole('button', { name: 'Import' }).press('Enter')
+    assert.equal(await focused(), 'From GitHub')
+    await page.getByRole('menuitem', { name: choice }).press('Enter')
     assert.equal(await focused(), first)
-    await page.getByRole('button', { name: 'Back', exact: true }).press('Enter')
-    assert.equal(await focused(), choice)
+    await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+    assert.equal(await focused(), 'Import')
   }
-  await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
-  assert.equal(await focused(), 'Start from GitHub or files…')
   await page.keyboard.press('Escape')
   assert.equal(await focused(), 'Create project')
 })
 
+test('Escape closes the Import menu first, and the window after it', { skip }, async () => {
+  const { page, focused } = await open()
+  await page.getByRole('button', { name: 'Import' }).press('Enter')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.getByRole('menu').count(), 0)
+  assert.equal(await focused(), 'Import')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.getByRole('dialog').count(), 0)
+})
+
 test('Back brings what it focuses into view', { skip }, async () => {
   const { page, focused } = await open({ height: 440 })
-  await page.getByRole('switch', { name: /Invite collaborators/ }).click()
-  await page.getByRole('button', { name: 'Start from GitHub or files…' }).click()
+  await page.getByRole('switch', { name: /Invite people/ }).click()
+  await page.getByRole('button', { name: 'Import' }).click()
+  await page.getByRole('menuitem', { name: 'From GitHub' }).click()
   await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
-  assert.equal(await focused(), 'Start from GitHub or files…')
+  assert.equal(await focused(), 'Import')
   assert.ok(await page.evaluate(() => {
     const box = document.activeElement.getBoundingClientRect(), body = document.querySelector('.project-new__body').getBoundingClientRect()
     return box.top >= body.top && box.bottom <= body.bottom
@@ -52,22 +61,22 @@ test('Back brings what it focuses into view', { skip }, async () => {
 
 test('an import under way keeps its own screen until it is answered', { skip }, async () => {
   const { page, focused } = await open()
-  await page.getByRole('button', { name: 'Start from GitHub or files…' }).click()
-  await page.getByRole('button', { name: 'From GitHub' }).click()
+  await page.getByRole('button', { name: 'Import' }).click()
+  await page.getByRole('menuitem', { name: 'From GitHub' }).click()
   await page.getByLabel('Repository').fill('garden/beds')
   await page.getByRole('button', { name: 'Import repository' }).click()
-  const back = page.getByRole('button', { name: 'Back', exact: true })
+  const back = page.getByRole('button', { name: 'New project', exact: true })
   assert.ok(await back.isDisabled())
   await page.evaluate(() => window.refuseImport())
   await page.getByText('GitHub refused.').waitFor()
   await page.getByRole('dialog', { name: 'Import from GitHub' }).waitFor()
   await back.press('Enter')
-  assert.equal(await focused(), 'From GitHub')
+  assert.equal(await focused(), 'Import')
 })
 
 test('the created project’s summary takes focus, with its Close and Copy link next', { skip }, async () => {
   const { page, focused } = await open()
-  await page.getByRole('switch', { name: /Invite collaborators/ }).click()
+  await page.getByRole('switch', { name: /Invite people/ }).click()
   await page.getByRole('switch', { name: /private invite link/ }).click()
   await page.getByRole('button', { name: 'Create and invite' }).press('Enter')
   await page.getByRole('dialog', { name: 'Project created' }).waitFor()
