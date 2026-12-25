@@ -646,13 +646,14 @@ test('the owner files an existing chat under the project from its Chats heading'
   assert.match(sidebar, /class="project-nav__chats-head"><h2 class="drawer__label drawer__label--section">[^]*?<span>Chats<\/span><\/h2><button type="button" class="project-nav__chats-add" aria-label="Add an existing chat"/)
 })
 
-test('Shared chats and the way to its people appear once a project is shared', () => {
+test('Shared chats appear once a project is shared, and its people stay in Settings alone', () => {
   const alone = sidebarOf(renderWorkspace())
-  assert.doesNotMatch(alone, /Shared chats|role="tab|Shared project/)
+  assert.doesNotMatch(alone, /Shared chats|role="tab/)
   const shared = sidebarOf(renderWorkspace({}, undefined, { shared: true }))
   assert.match(shared, /My chats<\/span><\/button>[^]*?Shared chats<\/span><\/button>[^]*?<\/div><button type="button" class="project-nav__chats-add"/)
   assert.match(shared, /role="tabpanel" aria-labelledby="project-chats-project-1-tab-mine"/)
-  assert.match(shared, /aria-label="Shared project: see its people"/)
+  assert.doesNotMatch(shared, /see its people/)
+  assert.match(shared, /aria-label="Project settings"/)
 })
 
 // A project whose blank chat is in front, its greeting drawn as the chat

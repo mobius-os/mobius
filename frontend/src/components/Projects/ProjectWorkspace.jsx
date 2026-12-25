@@ -10,7 +10,6 @@ import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
-import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
@@ -687,8 +686,6 @@ export default function ProjectWorkspace({
         )}
         {compact && named && !drawerOpen && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
       </div>
-      {/* Quiet: the project is shared, and with whom is one press away. */}
-      {shared && !stepBack && <button type="button" className="project-nav__icon" aria-label="Shared project: see its people" title="Shared project" onClick={() => openSettings('people')}><Users size={compact ? 20 : 18} aria-hidden="true" /></button>}
       <button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={compact ? 20 : 18} aria-hidden="true" /></button>
     </>
   )
