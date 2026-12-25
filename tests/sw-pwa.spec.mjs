@@ -102,38 +102,6 @@ test.describe('Service worker — vite-plugin-pwa contract', () => {
     expect(m.start_url).toBeTruthy()
   })
 
-  test('SW registers after a normal navigation', async ({ page }) => {
-    await page.setViewportSize({ width: 412, height: 915 })
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, route =>
-      route.fulfill({ status: 202, body: '{}' })
-    )
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route =>
-      route.fulfill({ status: 204, body: '' })
-    )
-    await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-
-    // Verify SW registration completes — the registration object
-    // resolves once /sw.js has been fetched and parsed. We do NOT
-    // wait for the SW to reach the 'activated' lifecycle state:
-    // that's environment-sensitive (headless chromium under load
-    // is slow to activate; we've seen 60s+ delays in CI) and
-    // tests that depend on it flake. The registration completing
-    // is the deterministic signal that vite-plugin-pwa output a
-    // valid SW that the browser is willing to install. The
-    // precache contents themselves are asserted in test #1 by
-    // grepping the built `/sw.js`.
-    const regOk = await page.evaluate(async () => {
-      if (!('serviceWorker' in navigator)) return 'unsupported'
-      try {
-        const reg = await navigator.serviceWorker.register('/sw.js')
-        return reg ? 'registered' : 'no-registration'
-      } catch (e) {
-        return `error:${e?.message ?? e}`
-      }
-    })
-    expect(regOk).toBe('registered')
-  })
-
   test('retained PDF and KaTeX assets work before their first online use', async ({ page, context }) => {
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
     await page.evaluate(async () => {

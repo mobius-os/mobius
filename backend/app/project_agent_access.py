@@ -54,6 +54,7 @@ server.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -199,6 +200,11 @@ def system_prompt(
       if PACKAGES in role.tools else "You cannot install packages. "
     )
     + tools_prompt(role, room)
+    + "\n\nA message may carry this chat's Goal, started with /goal. Work until "
+    "its whole outcome is done and checked, then finish it with update_goal "
+    "(complete, or cancel when the person calls it off). A turn that ends "
+    "with the Goal still open and no question waiting is taken as interrupted. "
+    "No skill needs reading for this."
   )
   if member:
     prompt += (
@@ -250,9 +256,10 @@ class ProjectRoom(Room):
 
   @property
   def control_tools(self) -> tuple[str, ...]:
-    from app.platform_tools import PEER_TOOL_NAMES
-    # Every agent in the project knows the others and leaves them notes.
-    tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES)))
+    from app.platform_tools import PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME
+    # Every agent in the project knows the others and leaves them notes. Its
+    # person can give any chat a Goal (/goal), which only the agent can finish.
+    tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME)))
     if self.works_in_copy:
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
@@ -295,23 +302,27 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   """What a project room's key (``agent_roles.AgentKey``) may call beyond an
   app room's, given the run's own chat as a regex. An agent that may change
   files works in its own copy: Codex's tool hook publishes it and hears of
-  others' changes (``routes/project_agent``), and the agent asks before the
-  copy removes many files at once (``deletion_cards``)."""
+  others' changes (``routes/project_agent``), the agent says which file it is
+  working on (a work claim, ``routes/projects``: its own chat's only), and it
+  asks before the copy removes many files at once (``deletion_cards``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
   if role is None:
     return []
-  # Every agent in the project, whoever's, sees the others working on it and
-  # leaves them notes (the peer tools, ``agent_coordination``).
-  peers = [
+  # Every agent in the project, whoever's, keeps its own chat's Goal
+  # (``routes/goal_plans``), sees the others working on the project and leaves
+  # them notes (the peer tools, ``agent_coordination``).
+  every_agent = [
+    (frozenset({"POST"}), rf"/api/chats/{chat}/goal/update"),
     (frozenset({"GET"}), r"/api/agent-coordination/room"),
     (frozenset({"POST"}), r"/api/agent-coordination/messages"),
     (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
   ]
   if role.data != "write":
-    return peers
+    return every_agent
   return [
-    *peers,
+    *every_agent,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
+    (frozenset({"PUT", "DELETE"}), rf"/api/projects/{re.escape(key.project)}/work-claim"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

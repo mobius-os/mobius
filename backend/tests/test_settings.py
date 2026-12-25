@@ -1162,6 +1162,7 @@ def test_app_picker_can_read_saved_agent_without_reading_owner_settings(client, 
   db.commit()
   providers.update_agent_settings(os.environ["DATA_DIR"], lambda current: {
     **current, "provider": "codex", "model": "gpt-5.4", "effort": "high",
+    "effort_by_provider": {"claude": "low"},
     "unrelated_setting": "not-for-apps",
   })
   token = create_app_token(app.id, owner.username, owner.token_epoch, app.token_nonce)
@@ -1170,6 +1171,7 @@ def test_app_picker_can_read_saved_agent_without_reading_owner_settings(client, 
   assert response.status_code == 200
   assert response.json()["selected_agent"] == {
     "provider": "codex", "model": "gpt-5.4", "effort": "high",
+    "effort_by_provider": {"claude": "low"},
   }
   assert "unrelated_setting" not in response.text
   assert client.get("/api/settings", headers=headers).status_code == 403

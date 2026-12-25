@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from PIL import Image
 
 from app import community_publish, github_app_source, models
@@ -1286,6 +1287,74 @@ async def test_local_app_publish_creates_or_resumes_empty_github_source_then_lis
   assert "[mobius-store-source:" in source_commit["message"]
   assert source_commit["parents"] == ["d" * 40]
   assert "local-only-token" not in repr(listed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer_arrives, app_status", [
+  (True, "live"), (False, "live"), (False, "in_review"),
+])
+async def test_a_version_that_waits_for_review_is_shown_as_the_store_reports_it(
+  monkeypatch, db, answer_arrives, app_status,
+):
+  _local_app(db)
+  sent = {}
+  registry = {
+    "id": "pub_public_1234", "local_app_id": "app:42:pocket-list",
+    "status": app_status, "repository": "octo-owner/pocket-list",
+    "commit_sha": "e" * 40, "updated_at": "2026-08-29T12:00:00+00:00",
+    "review": {"status": "in_review", "commit_sha": "f" * 40, "version": "1.1.0", "note": ""},
+  }
+
+  async def fake_identity(*_args, **_kwargs):
+    return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+
+  async def fake_source(**_kwargs):
+    return "octo-owner/pocket-list", "c" * 40
+
+  async def fake_prepare(_body, key, *, local_app_id=""):
+    return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
+
+  async def fake_host(_method, _path, *, body, **_kwargs):
+    sent.update(body)
+    if not answer_arrives:
+      raise HTTPException(503, {"code": "community_unavailable", "message": "No answer."})
+    return JSONResponse({"id": "app_12345678", "status": "in_review"}, 202)
+
+  async def fake_publications(*_args, **_kwargs):
+    return {"items": [registry]}, 200, {}
+
+  monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
+  monkeypatch.setattr(community.community_broker, "request", fake_identity)
+  monkeypatch.setattr(
+    community, "build_public_snapshot", lambda _: ("a" * 40, [{"path": "mobius.json"}]),
+  )
+  monkeypatch.setattr(community, "public_store_listing", lambda _files, **_: {})
+  monkeypatch.setattr(community, "_publish_local_source", fake_source)
+  monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
+  monkeypatch.setattr(community, "_request", fake_host)
+  monkeypatch.setattr(community, "_broker_result", fake_publications)
+
+  publishing = community.publish_local_app_to_github(
+    community.PublishLocalGitHubAppIn(
+      app_id=42, repository_name="pocket-list", confirm_source_public=True,
+    ),
+    db, None, "store:publish-local:waiting-0001",
+  )
+  if answer_arrives:
+    answer = await publishing
+    assert (answer.status_code, json.loads(answer.body)["status"]) == (202, "in_review")
+  else:
+    with pytest.raises(HTTPException):
+      await publishing
+  assert sent["accepts_review"] is True
+  # Whatever the review decides, the next read shows it.
+  for registry["review"] in (
+    registry["review"],
+    {"status": "rejected", "commit_sha": "f" * 40, "version": "1.1.0", "note": "It does not start."},
+    None,
+  ):
+    listed = await community.list_community_publications(100, 0, None)
+    assert json.loads(listed.body)["items"] == [registry]
 
 
 @pytest.mark.asyncio

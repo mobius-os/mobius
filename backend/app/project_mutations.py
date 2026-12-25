@@ -71,6 +71,8 @@ log = logging.getLogger(__name__)
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM = (
   "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked", "no_room",
 )
+# The results that leave the file without the change.
+NOT_MADE = frozenset({KEPT, REFUSED, BLOCKED, NO_ROOM})
 
 
 class BaseMissing(Exception):
@@ -110,11 +112,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
-  # The content also holds a project member's edits while the changeset is
-  # credited to someone else (a co-editing checkpoint credits whoever typed
-  # most): the app source it lands in waits for the owner's review all the
-  # same (``app_source_review``).
-  with_member_edits: bool = False
+  # Everyone whose edits the content holds, where the changeset is credited to
+  # one person alone (a co-editing checkpoint credits whoever typed most). A
+  # commit names the members among them (``project_git.MemberEdit``), and the
+  # app source it lands in waits for the owner's review (``app_source_review``).
+  author_keys: tuple[str, ...] = ()
 
 
 class MoveBlocked(Exception):
@@ -162,7 +164,7 @@ def _is_member(actor_key: str) -> bool:
   return actor_key.startswith("member:")
 
 
-def _may_still_write(project_id: str, actor_key: str) -> bool:
+def may_still_write(project_id: str, actor_key: str) -> bool:
   """Whether the changeset's author may edit the project now. The owner and
   her agents always may; a member only while they still may write, read
   fresh, since a role can change while their edits are on the way."""
@@ -257,7 +259,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True, replaces=current,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-          with_member_edits=change.with_member_edits,
+          author_keys=change.author_keys,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -304,17 +306,22 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
+      executable=executable, clash=clash, moves_from=moving, author_keys=change.author_keys,
     ))
     plans.append((change, result, landed))
   reused = _reused_path(writes)
   if reused is not None:
     raise PathReused(reused)
   landing = project_writes.plan(writes)
-  with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-    landed_list = count.report(project_writes.land_many(
-      landing, txn_id, builds=builds, check_names=check_names,
-    ))
+  try:
+    with project_member_storage.counted(project_id, root, actor_key, landing) as count:
+      landed_list = count.report(project_writes.land_many(
+        landing, txn_id, builds=builds, check_names=check_names,
+      ))
+  except project_writes.DestinationTaken as taken:
+    # Taken directly after the check above: the same answer, and the same
+    # outcome (nothing of the changeset landed).
+    raise MoveBlocked(taken.path) from None
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
@@ -579,12 +586,18 @@ def _reused_path(writes: list[project_writes.Write]) -> str | None:
 def _would_lose(root: Path, path: str) -> bool:
   """Whether writing a file at ``path`` would lose what stands there (see
   ``BLOCKED``)."""
-  folder = root.resolve()
-  for name in path.split("/")[:-1]:
+  return in_the_way(root, path) is not None
+
+
+def in_the_way(root: Path, path: str) -> str | None:
+  """What stands where a file at ``path`` goes: a file or a link in place of
+  one of its folders, or a folder at the path itself."""
+  folder, parts = root.resolve(), path.split("/")
+  for depth, name in enumerate(parts[:-1], 1):
     folder = folder / name
-    if os.path.lexists(folder) and not folder.is_dir():
-      return True
-  return (folder / path.split("/")[-1]).is_dir()
+    if folder.is_symlink() or (os.path.lexists(folder) and not folder.is_dir()):
+      return "/".join(parts[:depth])
+  return path if (folder / parts[-1]).is_dir() else None
 
 
 def _exists(root: Path, path: str) -> bool:
@@ -642,7 +655,7 @@ async def apply_changeset(
   session checks each person's access as they type (``text_sessions``), so
   its checkpoints pass ``check_author=False``."""
   async with fs_locks.source_dir_lock(str(root)):
-    if check_author and not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+    if check_author and not await asyncio.to_thread(may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,

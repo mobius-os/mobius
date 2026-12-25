@@ -19,7 +19,9 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
-   lands (``ChangedMeanwhile``). Before anything changes, the attempt makes
+   lands (``ChangedMeanwhile``). A move's new file never takes a name a file
+   was saved to directly meanwhile (``DestinationTaken``). Before anything
+   changes, the attempt makes
    sure it could take back whatever it writes or removes
    (``Attempt.prepare``); where it could not, nothing lands. If a write or
    the commit fails, every
@@ -107,8 +109,8 @@ class Write:
   # Move the file from this path to ``path`` (and write ``content`` there),
   # in the same transaction as the rest.
   moves_from: str | None = None
-  # Also holds a member's edits credited to ``actor_key`` (``Change``).
-  with_member_edits: bool = False
+  # Everyone whose edits it holds, beside ``actor_key`` (``Change``).
+  author_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,15 @@ class ChangedMeanwhile(RuntimeError):
   """A file changed between the caller's check and the write: only a
   process writing the folder directly (outside the source lock) can do that,
   and its edit is never written over unchecked."""
+
+
+class DestinationTaken(ChangedMeanwhile):
+  """A move's new path was taken directly after the caller checked it was
+  free: nothing of the changeset landed, and the file saved there stays."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} was created while a file was being moved there")
+    self.path = path
 
 
 class RollbackIncomplete(RuntimeError):
@@ -357,7 +368,11 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
               taken is not None and workspace_files.file_revision(taken) != write.replaces):
             raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
         if not write.deletes:
-          written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          mode = 0o755 if write.executable else 0o644
+          if write.moves_from:
+            written = _publish_new(write, target, mode, attempt)
+          else:
+            written = storage_io.atomic_write(target, write.content, mode=mode)
           landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
       with SessionLocal() as db:
         recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
@@ -397,6 +412,18 @@ class _Mutation:
   index: int
   taken: Path | None = None
   published: tuple[int, int] | None = None
+
+
+def _publish_new(write: Write, target: Path, mode: int, attempt: project_versions.Attempt) -> os.stat_result:
+  """Put a move's new file at ``target`` in one step that never replaces
+  anything (``DestinationTaken``). It waits in the attempt's folder until
+  then, so the project never shows it under another name."""
+  storage_io.make_parent_folders(target)
+  made = attempt.write(write.content, mode, target)
+  written = os.lstat(made)
+  if not attempt.put_back(made, target):
+    raise DestinationTaken(write.path)
+  return written
 
 
 def _takes_away(write: Write) -> bool:
@@ -501,14 +528,14 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, bui
     change = move_change = append_project_change(
       db, project_id=write.project_id, kind="path_moved", path=write.path, prior_path=write.moves_from,
       revision=before, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
-      builds=builds, with_member_edits=write.with_member_edits,
+      builds=builds, author_keys=write.author_keys,
     )
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
       revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
       actor_key=write.actor_key, display_name=write.display_name, builds=builds,
-      with_member_edits=write.with_member_edits,
+      author_keys=write.author_keys,
     )
   clash_id = None
   if write.clash is not None:

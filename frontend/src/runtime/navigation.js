@@ -15,9 +15,6 @@ import { makeEdgeSwipeBack } from './edgeSwipeBack.js'
 //   data-split-state="pill|split|full"
 //   data-orientation="portrait|side" (side when viewport ≥ 600px)
 //
-// Pure transition / threshold helpers are extracted into src/lib/splitHelper.js
-// (testable under node:test) and mirrored as constants here.
-//
 // Keyboard-open behavior: the helper does NOT try to detect the keyboard. The
 // browser compresses the visual viewport, which in turn shrinks `mount` — the
 // CSS layout already adapts via the custom properties. No special handling needed.

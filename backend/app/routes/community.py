@@ -51,6 +51,7 @@ from app.deps import (
   Principal, get_principal,
   get_owner_or_app_with_github_access,
   get_owner_or_app_with_manage_apps,
+  get_owner_or_app_with_store_review,
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
 from app.manifest_contract import STORE_CATEGORY
@@ -154,6 +155,16 @@ class InstallReceiptIn(BaseModel):
     min_length=1, max_length=128,
     pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
   )
+
+
+class SubmissionDecisionIn(BaseModel):
+  commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+  decision: Literal["approved", "rejected"]
+  note: str = Field(default="", max_length=4000)
+
+
+class OfficialAppIn(BaseModel):
+  repository: str = Field(pattern=r"^mobius-os/[A-Za-z0-9_.-]{1,100}$")
 
 
 class EditorialAssetIn(BaseModel):
@@ -323,12 +334,18 @@ def _publication_timestamp(value: Any) -> float | None:
 def _remote_publication_is_current(
   remote: dict[str, Any], local: dict[str, Any],
 ) -> bool:
-  if str(remote.get("status") or "").casefold() != "live":
-    return False
   same_repository = (
     str(remote.get("repository") or "").casefold()
     == str(local.get("repository") or "").casefold()
   )
+  review = remote.get("review")
+  if (
+    same_repository and isinstance(review, dict) and review.get("commit_sha")
+    and review["commit_sha"] == local.get("admission_commit_sha")
+  ):
+    return True  # The Store has this version, even if its answer never arrived.
+  if str(remote.get("status") or "").casefold() != "live":
+    return False
   remote_commit = str(remote.get("commit_sha") or "").casefold()
   if same_repository and remote_commit in {
     str(local.get("commit_sha") or "").casefold(),
@@ -782,7 +799,7 @@ async def publish_local_app_to_github(
       _record_source_public(journal)
       response = await _request(
         "POST", f"{COMMUNITY_PREFIX}/apps",
-        body=admission_payload,
+        body={**admission_payload, "accepts_review": True},
         idempotency_key=admission_key,
       )
     except HTTPException as exc:
@@ -797,7 +814,11 @@ async def publish_local_app_to_github(
         },
         headers=exc.headers,
       ) from exc
-    _record_admission_success(journal)
+    if response.status_code == 202:
+      # It waits for the Store's review, and only mobius.you knows how that ends.
+      delete_publication_journal(local_app_id)
+    else:
+      _record_admission_success(journal)
 
   response.headers["X-Mobius-Accepted-Source-Commit"] = accepted_commit
   response.headers["X-Mobius-GitHub-Repository"] = repository
@@ -1362,7 +1383,7 @@ async def _publish_existing_github_revision(
   )
   return await _request(
     "POST", f"{COMMUNITY_PREFIX}/apps",
-    body=payload,
+    body={**payload, "accepts_review": True},
     idempotency_key=key,
   )
 
@@ -1435,6 +1456,55 @@ async def withdraw_community_app(
     "POST",
     f"{COMMUNITY_PREFIX}/apps/{_safe_public_id(app_id, 'App id')}/withdraw",
     idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/submissions/next", dependencies=[Depends(reject_cross_site)])
+async def next_community_submission(
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """The app version that has waited longest for the Store's review.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/submissions/next",
+    idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post(
+  "/submissions/{revision_id}/decision",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def decide_community_submission(
+  revision_id: str,
+  body: SubmissionDecisionIn,
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """Approve or reject the exact commit the reviewer was handed."""
+  return await _request(
+    "POST",
+    f"{COMMUNITY_PREFIX}/submissions/{_safe_public_id(revision_id, 'Version id')}/decision",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/official-apps", dependencies=[Depends(reject_cross_site)])
+async def list_official_app(
+  body: OfficialAppIn,
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """List what is on ``main`` of one official app in the Store.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/official-apps",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
   )
 
 

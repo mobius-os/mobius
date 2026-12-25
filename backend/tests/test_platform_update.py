@@ -11021,12 +11021,14 @@ async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
   # A contended asyncio.Lock binds to this test's event loop.
   monkeypatch.setattr(pu, "_resolver_creation_lock", asyncio.Lock())
 
-  first, second = await asyncio.gather(
+  taps = await asyncio.gather(
     pu.resume_platform_conflict_resolver(db, platform),
     pu.resume_platform_conflict_resolver(db, platform),
   )
 
   assert spawned == ["replacement-1"]
+  # Each tap reads the parked update on a worker thread, so either may be first.
+  first, second = sorted(taps, key=lambda tap: not tap["created"])
   assert first == {"chat_id": "replacement-1", "created": True, "started": True}
   assert second == {"chat_id": "replacement-1", "created": False, "started": False}
   assert pu._read_conflict_flag()["chat_id"] == "replacement-1"

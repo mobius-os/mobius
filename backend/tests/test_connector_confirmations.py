@@ -251,7 +251,9 @@ def test_the_card_is_a_saved_owner_only_question_in_the_running_turn(monkeypatch
     asking = asyncio.ensure_future(confirmations._ask_in_chat("chat-9", question))
     while not sink.cards:
       await asyncio.sleep(0.01)
-    assert registry.deliver_answer("chat-9", {"**Send it?**": "Allow once"})
+    pending = registry.get("chat-9")
+    assert registry.claim_if("chat-9", pending)
+    pending.future.set_result({"**Send it?**": "Allow once"})
     return await asking
 
   assert asyncio.run(scenario()) == "Allow once"

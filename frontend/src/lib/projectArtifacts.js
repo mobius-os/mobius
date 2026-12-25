@@ -134,12 +134,19 @@ export function artifactPreviewKind(artifact) {
   return artifact?.builder === 'app' ? 'html' : null
 }
 
-// Visual identity follows the declared output transport. Domain-specific
-// semantics belong to the provider, not a shell-side word/extension classifier.
-export function artifactVisualKind(artifact) {
+// The kind of drawing a result gets, in the project types' vocabulary
+// (projectTypeKind). A project type's own provider declares both its kind and
+// the results it makes, so a game project's build is a game; any other result
+// follows its declared output transport. Never a shell-side guess from a type
+// name, file extension or builder id.
+export function artifactVisualKind(artifact, template = null) {
   if (artifact?.builder === 'app') return 'mini-app'
-  const preview = artifactPreviewKind(artifact)
-  return ['html', 'pdf', 'image'].includes(preview) ? preview : 'artifact'
+  const makes = [
+    ...(template?.artifact_types || []).map(type => type?.id),
+    ...(template?.previews || []).map(preview => preview?.builder),
+  ]
+  if (template?.kind && template.kind !== 'blank' && artifact?.builder && makes.includes(artifact.builder)) return template.kind
+  return { html: 'web', image: 'image' }[artifactPreviewKind(artifact)] || 'document'
 }
 
 // Human label + a semantic variant for the status pill. Variants are stable
@@ -149,7 +156,11 @@ export function artifactVisualKind(artifact) {
 // `building` covers the moment between pressing Build and the server's first
 // status. `justBuilt` marks a build this view watched finish, which earns a
 // direct "PDF ready · Open" until the result is opened. A result whose source
-// changed after its build is out of date, whatever its last build did.
+// changed after its build is out of date, whatever its last build did. One
+// whose freshness the server could not verify (`freshness_unknown`: the tree
+// could not be fully fingerprinted) may be out of date even right after a
+// watched build: the warning outranks "ready", while the card still opens the
+// result and offers Rebuild, which settles it.
 // A sidebar row's quiet status: App, Building, Build failed, Not built, or
 // when it was last built ("Built 2h ago" within a week, then a plain date).
 export function artifactRowStatus(artifact, now = Date.now()) {
@@ -159,6 +170,7 @@ export function artifactRowStatus(artifact, now = Date.now()) {
   if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
   if (status === 'idle') return { tone: '', text: 'Not built' }
   if (artifact?.out_of_date) return { tone: '', text: 'Out of date' }
+  if (artifact?.freshness_unknown) return { tone: '', text: 'May be out of date' }
   const relative = formatRelativeTime(artifact.updated_at, now)
   const when = /ago$|^now$/.test(relative) ? relative : formatProjectDate(artifact.updated_at, now)
   if (!when) return null
@@ -171,6 +183,7 @@ export function artifactStatusPill(artifact, { building = false, justBuilt = fal
     case 'building': return { label: 'Building…', variant: 'building' }
     case 'ok':
       if (artifact?.out_of_date) return { label: 'Out of date', variant: 'stale' }
+      if (artifact?.freshness_unknown) return { label: 'May be out of date', variant: 'stale' }
       if (justBuilt) return { label: `${artifactTypeName(artifact)} ready · Open`, variant: 'ready' }
       return { label: 'Built', variant: 'ok' }
     case 'error': return { label: 'Build failed', variant: 'error' }

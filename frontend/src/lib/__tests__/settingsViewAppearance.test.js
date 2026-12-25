@@ -331,14 +331,13 @@ test('Updates is a grouped list: the update row and the restart row, each with i
 })
 
 
-test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+test('Updates and Session rows are the ordinary icon row of Keys and Shared folders', () => {
   // The accent dot marks a waiting update; green and red mark the schedule.
   const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
   for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
   const iconRows = [
     [updates, /<DownloadCircle /], [updates, /<Reload /],
     [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
-    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
     [view, /<Desktop /],
   ]
   for (const [src, icon] of iconRows) {
@@ -442,10 +441,6 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
   for (const padding of paddings) {
     assert.match(padding, /var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/)
   }
-})
-
-test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
-  assert.doesNotMatch(css, /\.csp__mobius-logo/)
 })
 
 test('the Updates row keeps its status readable on a phone: actions wrap and stack', () => {

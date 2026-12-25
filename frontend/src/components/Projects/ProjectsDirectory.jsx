@@ -11,6 +11,8 @@ import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
 import { listedProjectChats } from '../../lib/projectChats.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
+// The page title and each row's name and line are Möbius Settings' own.
+import '../SettingsView/SettingsPage.css'
 import './Projects.css'
 
 const SORTS = [
@@ -101,7 +103,7 @@ export default function ProjectsDirectory({
         <div className="projects-directory__page">
           <header className="projects-directory__header">
             <div className="projects-directory__heading">
-              <h1>Projects</h1>
+              <h1 className="settings-subhead__title">Projects</h1>
               <p>Everything you're making or keeping, with its chats, files and people.</p>
             </div>
             <div className="projects-directory__actions">
@@ -124,7 +126,7 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
+              <ProjectCreateMenu templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
             </div>
           </header>
           <ProjectInvitations onOpenRemote={onOpenRemote} />
@@ -273,13 +275,13 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
         <button type="button" className="projects-collection__main" onClick={() => onOpen(project)}>
           <ProjectIdentityIcon project={project} size={44} />
           <span className="projects-collection__copy">
-            <span className="projects-collection__title"><strong>{project.name}</strong></span>
+            <span className="projects-collection__title"><strong className="settings-item__title">{project.name}</strong></span>
             {live === 'working' ? (
-              <small className="projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--working"><span className="projects-collection__dot" aria-hidden="true" />Working</small>
             ) : live === 'needs' ? (
-              <small className="projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
+              <small className="settings-item__sub projects-collection__live projects-collection__live--needs"><span className="projects-collection__dot" aria-hidden="true" />Needs you</small>
             ) : (
-              <small>{projectSummary(project, sort, chatCount)}</small>
+              <small className="settings-item__sub">{projectSummary(project, sort, chatCount)}</small>
             )}
           </span>
         </button>

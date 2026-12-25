@@ -50,7 +50,7 @@
   padding: 0 16px; flex: 0 0 auto;
   border: 1px solid var(--border); border-radius: 12px;
   color: var(--text); background: var(--share-raised);
-  font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+  font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
   transition: background .15s, border-color .15s, opacity .15s;
 }
 .share-button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--text) 22%, var(--border)); }
@@ -84,7 +84,7 @@
 .share-way.is-open .share-way__chevron { transform: rotate(180deg); }
 .share-way__body { padding: 0 16px 14px; border-top: 1px solid var(--border-light); }
 .share-way__body .project-copy > section:first-child { padding-top: 14px; }
-.share-way__body .project-copy__boundary { margin-top: 0; background: var(--share-raised); font-size: 13.5px; }
+.share-way__body .project-copy__boundary { margin-top: 0; background: var(--share-raised); font-size: 13px; }
 /* People with access: one card, a divider between people */
 .share-card { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
 [data-theme="dark"] .share-card { background: var(--bg); }
@@ -106,7 +106,7 @@
 .share-avatar {
   position: relative; width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto;
   border-radius: 50%; color: var(--text); background: var(--share-raised);
-  font-size: 12px; font-weight: 700; letter-spacing: .02em;
+  font-size: 12px; font-weight: 600; letter-spacing: .02em;
 }
 .share-avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .share-avatar--pending { color: var(--muted); background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent); }
@@ -118,6 +118,10 @@
 }
 .share-people__who small { overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .share-people > li.is-pending .share-people__who strong { color: color-mix(in srgb, var(--text) 80%, var(--muted)); }
+/* A person's new link, under their row. */
+.share-people__link { grid-column: 1 / -1; min-width: 0; }
+.share-people__link .share-link { margin-top: 0; }
+.share-people__link .share-note { justify-content: space-between; margin-top: 4px; }
 .share-icon-button {
   width: 34px; height: 34px; display: grid; place-items: center; padding: 0; flex: 0 0 auto;
   border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer;

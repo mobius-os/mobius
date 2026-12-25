@@ -47,7 +47,12 @@ const REACT_SHIMMED_MODULES = [
   '/hooks/useNavigation.js',
 ]
 
+// Component tests render with react-dom, so the whole process keeps the real
+// React once a test file imports ssrRenderServer.mjs.
+let rendersComponents = false
+
 export async function resolve(specifier, context, nextResolve) {
+  if (specifier.endsWith('/ssrRenderServer.mjs')) rendersComponents = true
   // The SDK's published ESM assumes bundler-style extension resolution. Let
   // rendered component tests use the same real icons as the Vite build.
   if (
@@ -65,7 +70,8 @@ export async function resolve(specifier, context, nextResolve) {
     return { url: 'data:text/javascript,export default {}', shortCircuit: true }
   }
   if (
-    (specifier === 'react' || specifier === '@tanstack/react-query')
+    !rendersComponents
+    && (specifier === 'react' || specifier === '@tanstack/react-query')
     && REACT_SHIMMED_MODULES.some(m => context.parentURL?.endsWith(m))
   ) {
     const url = specifier === 'react' ? REACT_SHIM : REACT_QUERY_SHIM

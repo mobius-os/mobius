@@ -1481,6 +1481,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // What a link opens, without spending it: { member_name } when it is a
+    // new link for someone already in the project. The page shows nothing
+    // until it hears, so an unanswered one gives up, as a renewal does below.
+    checkInvite: (invite) => apiFetch('/projects/invites/check', {
+      method: 'POST', body: JSON.stringify({ invite }), signal: AbortSignal.timeout(10_000),
+    }),
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
@@ -1524,6 +1530,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/invites`, {
         method: 'POST', body: JSON.stringify(payload),
       },
+    ),
+    // A new one-use link for someone who joined by link (routes/projects create_member_link).
+    createMemberLink: (projectId, memberId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/link`,
+      { method: 'POST' },
     ),
     revokeInvite: (projectId, inviteId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
@@ -1628,8 +1639,21 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(path)}`,
       { signal },
     ),
-    initGit: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/init`, { method: 'POST' },
+    // The versions Möbius saves of a project by itself, newest first.
+    history: (projectId, before = null, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history${before ? `?before=${encodeURIComponent(before)}` : ''}`,
+      { signal },
+    ),
+    version: (projectId, versionId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}`,
+      { signal },
+    ),
+    versionDiff: (projectId, versionId, path, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/diff?path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+    undoVersion: (projectId, versionId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/undo`, { method: 'POST' },
     ),
     commitGit: (projectId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/commit`, {
@@ -2117,6 +2141,12 @@ export const api = {
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
+    }),
+    // Whether the agent may change Möbius itself; only the owner saves it.
+    editMode: () => apiFetch('/platform/edit-mode'),
+    saveEditMode: (allowed) => apiFetch('/platform/edit-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ agent_may_change_mobius: allowed }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

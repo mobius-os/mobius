@@ -163,18 +163,19 @@ function withTimers(run) {
   try {
     return run()
   } finally {
+    mock.timers.runAll() // the host clears its last timer later, so none may be left pending
     mock.timers.reset()
   }
 }
 
 const working = extra => ({ type: 'shared_folder_activity', commands: 1, folderId: 'f9', folderName: 'Photos', ...extra })
 
-test('the pill names the device when the agent works in a folder on another one', () => {
+test('the pill names the device when the agent works in a folder on another one', () => withTimers(() => {
   showSharedFolderActivity(working({ deviceId: 'the-laptop', deviceLabel: 'Chrome on Mac' }))
   assert.deepEqual(hostStore().state.activity, { folderId: 'f9', folderName: 'Photos', deviceLabel: 'Chrome on Mac' })
   showSharedFolderActivity(working({ deviceId: deviceId(), deviceLabel: 'Chrome on Mac' }))
   assert.equal(hostStore().state.activity.deviceLabel, null)
-})
+}))
 
 test('the pill stays while commands run anywhere and leaves a few seconds after', () => withTimers(() => {
   showSharedFolderActivity(working({ deviceId: 'the-laptop' }))

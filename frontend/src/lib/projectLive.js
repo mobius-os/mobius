@@ -20,9 +20,26 @@ const HELLO_REFUSED = 4401
 // Read again, so that the read that lands starts after what was observed.
 // TanStack would reuse a read already in flight that has no data yet, and
 // that read may have taken its snapshot before the change: it is cancelled
-// and started over instead.
+// and started over instead. Hints that arrive while one of these reads is in
+// flight do not cancel it (a steady stream of them would keep any read from
+// ever landing): they wait for it and then share one more read, which starts
+// after all of them.
+const rereads = new WeakMap()
+
 function readAfter(queryClient, filter) {
-  void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
+  let running = rereads.get(queryClient)
+  if (!running) rereads.set(queryClient, running = new Map())
+  const key = JSON.stringify([filter.queryKey, !!filter.exact])
+  const current = running.get(key)
+  if (current) { current.again = true; return }
+  const read = { again: false }
+  running.set(key, read)
+  void queryClient.cancelQueries(filter)
+    .then(() => queryClient.invalidateQueries(filter))
+    .finally(() => {
+      running.delete(key)
+      if (read.again) readAfter(queryClient, filter)
+    })
 }
 
 function topicFilters(id, topic) {
@@ -34,14 +51,15 @@ function topicFilters(id, topic) {
     ]
   }
   if (topic === 'members') return [{ queryKey: ['projects', 'collaboration', id] }]
+  if (topic === 'history') return [{ queryKey: ['projects', 'history', id] }]
   if (topic === 'results') return [{ queryKey: projectQueries.keys.artifacts(id) }]
   return []
 }
 
 // What a stream cannot replay: only files have a durable cursor.
-const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
+const UNVERSIONED_TOPICS = ['chats', 'history', 'members', 'results']
 
-// Read again what `topics` name ('chats', 'members', 'results').
+// Read again what `topics` name (backend project_feed.TOPICS).
 export function refreshProjectTopics(queryClient, projectId, topics) {
   const id = String(projectId)
   for (const topic of Array.isArray(topics) ? topics : []) {

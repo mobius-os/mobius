@@ -9,11 +9,13 @@ this module.
 
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Callable
 from contextvars import ContextVar, Token
+from functools import wraps
 from pathlib import Path
 
 import anyio
@@ -23,6 +25,7 @@ from sqlalchemy.pool import NullPool
 
 from app import sqlite_policy, stall_recorder
 from app.config import get_settings
+from app.memory_observability import cgroup_pressure_avg10
 
 
 _log = logging.getLogger(__name__)
@@ -82,6 +85,69 @@ class IntegerOutOfRange(ValueError):
   """A bound integer (usually an id from a URL) exceeds the database range."""
 
 
+def _container_waits() -> str:
+  """What held this container up in the last ten seconds, for the log line.
+
+  Processor counts only time when nothing here could run, as when the CPU
+  quota is spent: busy background work always has some task waiting its turn,
+  which slows no request.
+  """
+  waits = [
+    f"{name} {pressure:.0f}%"
+    for name, resource, share in (
+      ("no processor time", "cpu", "full"),
+      ("waiting for disk", "io", "some"),
+      ("waiting for memory", "memory", "some"),
+    )
+    if (pressure := cgroup_pressure_avg10(resource, share)) is not None
+  ]
+  return f"; container in the last 10s: {', '.join(waits)}" if waits else ""
+
+
+# SQLAlchemy reports only the start of a statement. SQLite produces most rows
+# while they are fetched, waits for the disk when it commits, and can spend its
+# whole lock wait on a statement that then fails, so all of those are timed.
+def _timed(method: Callable) -> Callable:
+  @wraps(method)
+  def call(target, *args, **kwargs):
+    started = time.monotonic()
+    try:
+      return method(target, *args, **kwargs)
+    finally:
+      connection = getattr(target, "connection", target)
+      connection.busy_seconds += time.monotonic() - started
+
+  return call
+
+
+class TimedCursor(sqlite3.Cursor):
+  execute = _timed(sqlite3.Cursor.execute)
+  executemany = _timed(sqlite3.Cursor.executemany)
+  executescript = _timed(sqlite3.Cursor.executescript)
+  fetchone = _timed(sqlite3.Cursor.fetchone)
+  fetchmany = _timed(sqlite3.Cursor.fetchmany)
+  fetchall = _timed(sqlite3.Cursor.fetchall)
+  __next__ = _timed(sqlite3.Cursor.__next__)
+
+
+class TimedConnection(sqlite3.Connection):
+  """Pass as ``sqlite3.connect(factory=...)``; reset ``busy_seconds`` to reuse."""
+
+  busy_seconds = 0.0
+  commit = _timed(sqlite3.Connection.commit)
+  rollback = _timed(sqlite3.Connection.rollback)
+
+  def cursor(self, factory: type[sqlite3.Cursor] = TimedCursor) -> sqlite3.Cursor:
+    return super().cursor(factory)
+
+
+def _query_time(dbapi_conn) -> str:
+  """How long the database worked during a hold, when the driver measures it."""
+  if not isinstance(dbapi_conn, TimedConnection):
+    return ""
+  return f"; its queries ran for {round(dbapi_conn.busy_seconds * 1000)}ms"
+
+
 def _make_engine():
   """Creates the SQLAlchemy engine, ensuring the DB directory exists."""
   _assert_test_database_isolated()
@@ -90,7 +156,9 @@ def _make_engine():
   if settings.database_url.startswith("sqlite:////"):
     db_path = Path(settings.database_url.replace("sqlite:////", "/"))
     db_path.parent.mkdir(parents=True, exist_ok=True)
-  connect_args = {"check_same_thread": False} if is_sqlite else {}
+  connect_args = (
+    {"check_same_thread": False, "factory": TimedConnection} if is_sqlite else {}
+  )
   # Pool hardening for Postgres (Railway et al.). Defaults (QueuePool
   # 5 + 10 overflow) stay, but pre_ping validates a connection before
   # handing it out — Railway silently drops idle Postgres connections,
@@ -113,6 +181,8 @@ def _make_engine():
   def _track_checkout(_dbapi_conn, connection_record, _connection_proxy):
     label = _request_label.get()
     connection_record.info["mobius_checkout"] = (time.monotonic(), label)
+    if isinstance(_dbapi_conn, TimedConnection):
+      _dbapi_conn.busy_seconds = 0.0
     with _pool_metrics_lock:
       _pool_metrics["checked_out"] += 1
       _pool_metrics["checkouts"] += 1
@@ -139,12 +209,17 @@ def _make_engine():
           "duration_ms": elapsed_ms,
         }
     if is_long:
+      # The hold is the request's own duration, whatever slowed it: query
+      # time and the container's waits say whether the database was at fault.
       _log.warning(
-        "Database connection checked out for %dms by %s",
-        elapsed_ms,
+        "Slow request: %s held a database connection for %dms%s%s",
         label,
+        elapsed_ms,
+        _query_time(_dbapi_conn),
+        _container_waits(),
       )
       stall_recorder.note_db_hold(label, elapsed_ms)
+
   @event.listens_for(eng, "handle_error")
   def _reject_out_of_range_integer(context):
     # sqlite3 refuses to bind an int outside 64 bits with a bare OverflowError
