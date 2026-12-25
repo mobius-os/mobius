@@ -14,7 +14,7 @@
 #
 # Design note: this is a GATE, not a full CI replacement. It mirrors the
 # fast CI jobs (frontend-unit, syntax) so a red push is caught in seconds
-# instead of minutes — but e2e + the full backend suite still run in CI.
+# instead of minutes — but the full backend suite still runs in CI.
 
 set -uo pipefail
 

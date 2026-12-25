@@ -479,6 +479,37 @@ async def test_process_override_does_not_override_critical_memory():
   assert waiting.value.resource == "memory"
 
 
+def test_a_members_turn_waits_where_its_room_would_refuse_it():
+  """Guest rooms start nothing once the container is half full, so a member's
+  turn waits before that instead of failing at its first thread."""
+  from tests.test_fence_guest_tasks import _fence
+  assert agent_admission.GUEST_ROOMS_TASK_RATIO == 1 / _fence().GUEST_ALL_ROOMS_TASK_SHARE
+
+  async def waits(current, limit=1000, **options):
+    return await agent_turn_deferral(
+      "/data", status_reader=lambda _path: _tasks_status(current, limit),
+      scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(), **options,
+    )
+  assert asyncio.run(waits(450, guest_room=True)) is None
+  held = asyncio.run(waits(460, guest_room=True))  # its own start would reach half
+  assert held.resource == "busy_host"
+  # Numbers and "stop other work" are for the owner, who can act on them.
+  assert str(held) == agent_admission.GUEST_ROOM_WAIT_MESSAGE
+  assert asyncio.run(waits(600)) is None
+  assert asyncio.run(waits(600, limit=None, guest_room=True)) is None
+
+
+def test_a_members_wait_for_memory_asks_nothing_of_them():
+  """They have no list of what is using the owner's memory to stop."""
+  full = {"pressure": {"memory": {"working_set_ratio": 0.95, "critical_at_ratio": 0.9}}}
+  held = asyncio.run(agent_turn_deferral(
+    "/data", status_reader=lambda _path: full,
+    scratch_sweeper=_sweep_frees_no_threads, holds=TurnStartHolds(),
+    owner_turn=True, guest_room=True,
+  ))
+  assert (held.resource, str(held)) == ("busy_host", agent_admission.GUEST_ROOM_WAIT_MESSAGE)
+
+
 MIB = 1024 * 1024
 # A small, commonly hosted volume: a tenth of it (~896 MiB) counts as constrained, half
 # that (~448 MiB) as critical, and 64 MiB as exhausted.

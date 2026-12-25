@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import agent_workspaces, models, project_mutations as pm, project_versions, project_writes
+from app import agent_scratch, agent_workspaces, models, project_mutations as pm, project_versions, project_writes
 
 
 def _rev(text: str) -> str:
@@ -447,6 +447,69 @@ def test_a_background_publish_is_followed_by_the_combined_file_at_the_next_tool_
   assert (codex.folder / "app.py").read_text() == "ONE by Claude\ntwo\nthree\nfour\nFIVE by Codex\n"
 
 
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_a_file_changed_again_before_the_combined_text_is_taken_in_still_publishes(client, auth, db, members_agent):
+  """A command writes a file twice while the watcher publishes, and someone
+  else's edit was combined with the first write."""
+  project, mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  db.rollback()
+  agent = _ws(db, project, "agent")
+  if members_agent:
+    agent.author_key = f"member:{member}"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": FILE.replace("five", "five by Mo"), "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  for line in ("ONE", "ONE again"):
+    (agent.folder / "app.py").write_text(FILE.replace("one", line))
+    [outcome] = _step(agent, take_in=False).published
+    assert outcome.result == pm.MERGED
+  (agent.folder / "later.md").write_text("later\n")
+  _step(agent)
+  combined = FILE.replace("one", "ONE again").replace("five", "five by Mo")
+  assert (_root(db, project) / "app.py").read_text() == (agent.folder / "app.py").read_text() == combined
+  assert (_root(db, project) / "later.md").read_text() == "later\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_file_someone_renamed_meanwhile_still_publishes_when_changed_again(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-renamed")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": FILE.replace("five", "five by Mo"), "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  (agent.folder / "app.py").write_text(FILE.replace("one", "ONE"))
+  _step(agent, take_in=False)
+  (agent.folder / "main.py").write_text(FILE.replace("one", "ONE again"))  # its copy followed the rename
+  _step(agent, take_in=False)
+  assert (_root(db, project) / "main.py").read_text() == FILE.replace("one", "ONE again").replace("five", "five by Mo")
+
+
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_a_file_replaced_by_one_under_the_name_someone_renamed_it_to_publishes(client, auth, db, members_agent):
+  """The agent removes a file and writes an unrelated one under the name the
+  project's file was renamed to meanwhile: the removal follows the rename onto
+  the path of the new file."""
+  project, mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  db.rollback()
+  agent = _ws(db, project, "agent-replaced")
+  if members_agent:
+    agent.author_key = f"member:{member}"
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  (agent.folder / "app.py").unlink()
+  (agent.folder / "main.py").write_text("something else entirely\n")
+  _step(agent)
+  assert not (_root(db, project) / "app.py").exists()
+  assert (_root(db, project) / "main.py").read_text() == "something else entirely\n"
+  (agent.folder / "main.py").write_text("something else again\n")
+  _step(agent)
+  assert (_root(db, project) / "main.py").read_text() == (agent.folder / "main.py").read_text() == "something else again\n"
+
+
 def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_silently_stale(client, auth, db):
   project, mo = _project(client, auth)
   claude = _ws(db, project, "claude")
@@ -690,7 +753,8 @@ def test_a_partial_scan_never_publishes_a_removal_or_removes_from_the_copy(clien
   assert all((root / name).exists() for name in files)
   assert not any(o.result == pm.APPLIED and o.path in files for o in report.published)
   assert report.partial and "more than 6 files" in report.note()
-  assert not _step(ws).partial  # said once per run
+  first, second = _notes(ws, 2)
+  assert "more than 6 files" in first and second is None  # said once per run
   # A member's edit on the project side is still not read as the others going away.
   assert client.put(f"/api/projects/{project}/file?path=f0.txt", headers=mo, json={
     "content": "edited\n", "expected_revision": _rev("file 0\n"), "opened_revision": _rev("file 0\n"),
@@ -2067,6 +2131,623 @@ def test_a_build_a_members_save_queued_waits_until_the_agents_turn_settles(clien
   finally:
     project_autobuild.reset_for_tests()
   assert rounds == [project]
+
+
+# -- a member's own agent --------------------------------------------------------------
+
+def _member_ws(db, project, chat_id):
+  """A member's own chat's copy, as their run prepares it."""
+  from app.chat_writer import create_chat
+  chat_id = f"{chat_id}-{project[:8]}"
+  member = db.query(models.ProjectMember).filter_by(project_id=project).first()
+  db.add(create_chat(id=chat_id, title="Mo's chat", project_id=project, messages=[]))
+  db.flush()
+  db.add(models.ProjectGuestChat(chat_id=chat_id, member_id=member.id))
+  db.commit()
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  assert ws.author_key == f"member:{member.id}"
+  return ws
+
+
+def _git(folder, *args, when=None):
+  env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com",
+         "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
+  if when:
+    env |= {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+  done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, env=env)
+  assert done.returncode == 0, done.stderr
+  return done.stdout.strip()
+
+
+def _history_with_a_removed_password(root):
+  """Commits from before anyone was invited: a password, on two branches, then removed."""
+  _git(root, "init", "-q", "-b", "main")
+  (root / "notes.txt").write_text("password: hunter2\n")
+  _git(root, "add", "-A")
+  _git(root, "commit", "-qm", "first", when="2026-01-01T00:00:00Z")
+  secret = _git(root, "rev-parse", "HEAD")
+  _git(root, "branch", "old-idea")
+  _git(root, "tag", "v1")
+  (root / "notes.txt").write_text("nothing here\n")
+  _git(root, "commit", "-qam", "remove the password", when="2026-02-01T00:00:00Z")
+  return secret
+
+
+def _holds_text(folder, text):
+  """Whether any object the copy's Git holds contains ``text``, reachable or not."""
+  objects = _git(folder, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+  return any(text in _git(folder, "cat-file", "-p", line.split()[0])
+             for line in objects.splitlines() if line.endswith("blob"))
+
+
+def test_a_members_agent_gets_no_commit_from_before_they_joined(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  secret = _history_with_a_removed_password(root)
+  ws = _member_ws(db, project, "mo-history")
+  assert (ws.folder / "notes.txt").read_text() == "nothing here\n"
+  assert _git(ws.folder, "log", "--all", "--format=%s") == "remove the password"  # only what the files stand on
+  assert _git(ws.folder, "status", "--porcelain") == ""
+  assert not _holds_text(ws.folder, "hunter2")
+  assert subprocess.run(["git", "-C", str(ws.folder), "cat-file", "-e", secret], capture_output=True).returncode
+  assert not (ws.folder / ".git/objects/info/alternates").exists() and not (ws.meta / "history.git").exists()
+  # The owner's own agent still works with the whole history.
+  assert _holds_text(_ws(db, project, "owner-history").folder, "hunter2")
+
+
+def test_a_members_agent_gets_the_commits_made_since_they_joined(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  for day in ("2099-01-01", "2099-01-02"):
+    (root / "app.py").write_text(day)
+    _git(root, "commit", "-qam", day, when=f"{day}T00:00:00Z")
+  ws = _member_ws(db, project, "mo-recent")
+  assert _git(ws.folder, "log", "--format=%s").splitlines() == ["2099-01-02", "2099-01-01"]
+  assert not _holds_text(ws.folder, "hunter2")
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_members_copy_never_takes_more_room_than_was_counted(client, auth, db, monkeypatch, packed):
+  """Its Git is made another way than the owner's agents', with a record of its own."""
+  project, _mo = _project(client, auth, files={"notes.txt": "x\n"})
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  if packed:
+    _git(root, "gc", "-q", "--prune=now")
+  store = project_versions._project_dir(project)
+  before = _on_disk(store)
+  counted = []
+
+  def counting(ws, *, seed=agent_workspaces._start_afresh):
+    counted.append(agent_workspaces.bytes_to_copy(ws.chat_id))
+    seed(ws)
+
+  monkeypatch.setattr(agent_workspaces, "_start_afresh", counting)
+  ws = _member_ws(db, project, "mo-counted")
+  assert _on_disk(ws.folder.parent, store) - before <= counted[0]
+
+
+def test_a_members_copy_from_before_this_rule_loses_the_older_history_and_keeps_its_files(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  ws = _member_ws(db, project, "mo-old-copy")
+  subprocess.run(["rm", "-rf", str(ws.folder / ".git")], check=True)
+  _git(root.parent, "clone", "-q", "--no-hardlinks", "--no-checkout", str(root), str(ws.meta / "whole"))
+  os.rename(ws.meta / "whole/.git", ws.folder / ".git")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project, "sharing_rule": 2}))
+  (ws.folder / "draft.md").write_text("not published yet\n")
+  assert _holds_text(ws.folder, "hunter2")
+  again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  assert not _holds_text(again.folder, "hunter2")
+  assert (again.folder / "draft.md").read_text() == "not published yet\n"
+  assert _git(again.folder, "status", "--porcelain") == "?? draft.md"
+  # Once is enough: the next run leaves the agent's own commits alone.
+  _git(again.folder, "add", "-A")
+  _git(again.folder, "commit", "-qm", "mine")
+  asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  assert _git(again.folder, "log", "-1", "--format=%s") == "mine"
+
+
+def test_a_message_sent_after_stop_waits_for_the_older_history_being_replaced(client, auth, db, monkeypatch):
+  import threading
+  project, _mo = _project(client, auth)
+  _history_with_a_removed_password(_root(db, project))
+  ws = _member_ws(db, project, "mo-old-stopped")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project, "sharing_rule": 2}))
+  replace, begun, go = agent_workspaces._forget_older_history, [], threading.Event()
+
+  def held(ws):
+    begun.append(ws.folder)
+    assert go.wait(20)
+    replace(ws)
+
+  monkeypatch.setattr(agent_workspaces, "_forget_older_history", held)
+
+  async def overlap():
+    stopped = asyncio.create_task(agent_workspaces.prepare(ws.chat_id))
+    await _until(lambda: begun)
+    stopped.cancel()
+    resent = asyncio.create_task(agent_workspaces.prepare(ws.chat_id))
+    await asyncio.sleep(0.1)
+    assert len(begun) == 1 and not resent.done()
+    go.set()
+    return await resent
+
+  again = asyncio.run(overlap())
+  assert len(begun) == 1 and not agent_workspaces._copying
+  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+
+
+def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(client, auth, db):
+  project, _mo = _project(client, auth)
+  _history_with_a_removed_password(_root(db, project))
+  ws = _member_ws(db, project, "mo-old-read-only")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project, "sharing_rule": 2}))
+  (ws.folder / ".git/kept").mkdir()
+  (ws.folder / ".git/kept/x").write_text("x")
+  os.chmod(ws.folder / ".git/kept", 0o555)
+  again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  assert not (again.folder / ".git/kept").exists()
+  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+
+
+def test_commits_before_a_merge_of_older_work_are_left_out_of_a_members_copy(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  _git(root, "checkout", "-qb", "older")
+  (root / "older.md").write_text("older\n")
+  _git(root, "add", "-A")
+  _git(root, "commit", "-qm", "older work", when="2026-02-02T00:00:00Z")
+  _git(root, "checkout", "-q", "main")
+  for day in ("2099-01-01", "2099-01-02"):
+    if day == "2099-01-02":
+      _git(root, "merge", "-q", "--no-ff", "-m", "merge", "older", when=f"{day}T00:00:00Z")
+    (root / "app.py").write_text(day)
+    _git(root, "commit", "-qam", day, when=f"{day}T01:00:00Z")
+  ws = _member_ws(db, project, "mo-merged")
+  # Fewer commits than were made since, never older ones.
+  assert _git(ws.folder, "log", "--format=%s").splitlines() == ["2099-01-02", "merge"]
+  assert not _holds_text(ws.folder, "hunter2") and (ws.folder / "older.md").exists()
+
+
+def test_a_members_copy_from_before_both_rules_still_keeps_its_private_files_private(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  ws = _member_ws(db, project, "mo-oldest-copy")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project}))  # sharing rule 1
+  (ws.folder / "uploads").mkdir()
+  (ws.folder / "uploads/salary.csv").write_text("mo,1\n")
+  again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  report = _step(again)
+  assert report.kept_private == ["uploads/salary.csv"] and not (root / "uploads").exists()
+  # The copy is up to date from here on, and the file stays its own.
+  recorded = json.loads((ws.meta / "workspace.json").read_text())
+  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["since_joined"] is True
+  assert _step(asyncio.run(agent_workspaces.prepare(ws.chat_id))).kept_private == ["uploads/salary.csv"]
+  assert not (root / "uploads").exists()
+
+
+def test_a_member_of_a_project_without_commits_still_gets_a_copy(client, auth, db):
+  project, _mo = _project(client, auth)
+  _git(_root(db, project), "init", "-q", "-b", "main")
+  ws = _member_ws(db, project, "mo-empty")
+  assert (ws.folder / "app.py").exists() and (ws.folder / ".git").is_dir()
+
+
+def _notes(ws, count=1):
+  """What the agent is told after each of its next ``count`` commands."""
+  agent_workspaces._active[ws.chat_id] = ws
+  try:
+    return [asyncio.run(agent_workspaces.step_note(ws.chat_id)) for _ in range(count)]
+  finally:
+    agent_workspaces._active.pop(ws.chat_id, None)
+
+
+def test_an_agent_is_told_once_that_a_large_file_it_made_never_reaches_the_project(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": "a,b\n" + "1,2\n" * 40})
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-makes-big")
+  assert _notes(ws) == [None]  # the project's own large file came with the copy
+  (ws.folder / "film.mp4").write_bytes(b"0" * 100)
+  first, second = _notes(ws, 2)
+  assert "film.mp4" in first and "never in the project" in first and "say in your reply" in first
+  assert "big.csv" not in first and second is None
+  assert not (_root(db, project) / "film.mp4").exists()
+  # One the project has too keeps its version there: only the change stayed behind.
+  (ws.folder / "data/big.csv").write_bytes(b"1" * 200)
+  third, fourth = _notes(ws, 2)
+  assert "your changes to them stay in your copy: data/big.csv" in third and "keeps its own version" in third
+  assert "never in the project" not in third and (fourth is None or "stay in your copy" not in fourth)
+
+
+def test_an_agent_is_told_of_the_file_cap_even_when_the_project_was_over_it_at_the_start(
+  client, auth, db, monkeypatch,
+):
+  from app import project_scan
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-over-cap-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 1)
+
+  async def run():
+    async with agent_workspaces.session(chat_id):  # its first step has no reader
+      return [await agent_workspaces.step_note(chat_id) for _ in range(2)]
+
+  first, second = asyncio.run(run())
+  assert "more than 1 files" in first and "Say so in your reply" in first
+  assert second is None
+
+
+def test_everyone_in_a_shared_project_hears_that_it_has_more_files_than_mobius_follows(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, mo = _project(client, auth)
+
+  def cap(headers):
+    return client.get(f"/api/projects/{project}/collaboration", headers=headers).json()["file_cap"]
+
+  assert cap(auth) is None and cap(mo) is None
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 1)
+  assert cap(auth) == 1 and cap(mo) == 1
+  # What it leaves out does not count.
+  (_root(db, project) / ".gitignore").write_text("*.md\n.gitignore\n")
+  assert cap(auth) is None
+  # A file the rules include again inside an ignored folder does.
+  (_root(db, project) / ".gitignore").write_text("*.md\n.gitignore\nassets/*\n!assets/logo.png\n")
+  (_root(db, project) / "assets").mkdir()
+  (_root(db, project) / "assets/logo.png").write_bytes(b"logo")
+  assert cap(auth) == 1
+  alone, _none = _project(client, auth, shared=False)
+  assert client.get(f"/api/projects/{alone}/collaboration", headers=auth).json()["file_cap"] is None
+
+
+# -- the room a member's agents are given --------------------------------------------------
+
+def _keeper(ws, ended=None):
+  from app import member_agent_storage
+  stopped = []
+
+  async def end(chat_id):
+    ended.append(chat_id)
+
+  keeper = member_agent_storage.RoomKeeper(
+    ws.chat_id, ws.author_key.removeprefix("member:"), ws, stop=lambda chat_id: stopped.append(chat_id) or 1, end=end,
+  )
+  return keeper, stopped
+
+
+def _fill_home(chat_id, mib):
+  """What an agent's package caches leave in its room's home."""
+  home = Path(os.environ["DATA_DIR"]) / "chats" / chat_id / "agent-rooms/edit.packages"
+  home.mkdir(parents=True, exist_ok=True)
+  (home / "cache").write_bytes(os.urandom(mib * 1024 * 1024))
+  return home
+
+
+def _fill(ws, name, mib):
+  target = ws.folder / "node_modules" / name
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(os.urandom(mib * 1024 * 1024))
+  return target
+
+
+def test_a_members_agent_filling_the_disk_is_stopped_and_can_still_make_room(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-fills")
+  keeper, stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  _fill(ws, "a", 3)
+  asyncio.run(keeper.look())
+  assert ws.over_room is None and stopped == []
+  big = _fill(ws, "b", 3)
+  asyncio.run(keeper.look())
+  assert stopped == [ws.chat_id]
+  assert "more than the 4 MB" in _step(ws).note() and "stopped" in _step(ws).note()
+  # A command that only frees room, or adds nothing, runs on.
+  asyncio.run(keeper.look())
+  (ws.folder / "node_modules/a").unlink()
+  asyncio.run(keeper.look())
+  assert stopped == [ws.chat_id]
+  big.unlink()
+  asyncio.run(keeper.look())
+  assert ws.over_room is None and _step(ws).note() is None
+
+
+def test_a_chat_that_grows_again_after_a_stop_has_its_turn_ended(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 2 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  ws, ended = _member_ws(db, project, "mo-goes-on"), []
+  keeper, stopped = _keeper(ws, ended)
+
+  async def look_after(name, mib):
+    _fill(ws, name, mib)
+    await keeper.look()
+    await asyncio.sleep(0)
+
+  async def run():
+    await keeper.look()
+    await look_after("a", 3)
+    assert len(stopped) == 1 and ended == []
+    (ws.folder / "node_modules/a").unlink()
+    await keeper.look()  # back within its room: it starts over
+    await look_after("b", 3)
+    assert len(stopped) == 2 and ended == []
+    await keeper.look()  # a pause between bursts is not being back within it
+    await look_after("c", 3)
+    assert len(stopped) == 3 and ended == [ws.chat_id]
+    await look_after("d", 3)
+    assert ended == [ws.chat_id]  # once per run
+
+  asyncio.run(run())
+
+
+def test_what_an_agent_writes_into_a_folder_it_cannot_list_counts_like_any_other(client, auth, db, monkeypatch):
+  from app import member_agent_storage, project_member_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+
+  async def fill(ws, keeper):
+    hidden = ws.folder / "node_modules"
+    await keeper.look()
+    for name in ("a", "b", "c"):
+      _fill(ws, name, 8)
+      os.chmod(hidden, 0o333)
+      await keeper.look()
+      await asyncio.sleep(0)
+
+  ws, ended = _member_ws(db, project, "mo-hides"), []
+  keeper, stopped = _keeper(ws, ended)
+  asyncio.run(fill(ws, keeper))
+  assert "more than the 4 MB" in ws.over_room
+  assert stopped == [ws.chat_id] * 3 and ended == [ws.chat_id]
+
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 1024 ** 3)
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda: -1)
+  low, ended = _member_ws(db, project, "mo-hides-low"), []
+  keeper, stopped = _keeper(low, ended)
+  asyncio.run(fill(low, keeper))
+  assert "low on disk space" in low.over_room and stopped == [low.chat_id] * 3 and ended == [low.chat_id]
+
+
+def test_a_chat_whose_size_cannot_be_told_is_stopped_then_ended_until_it_can(client, auth, db, monkeypatch):
+  from app import agent_folders
+  project, _mo = _project(client, auth)
+  ws, ended = _member_ws(db, project, "mo-uncounted"), []
+  keeper, stopped = _keeper(ws, ended)
+
+  async def run():
+    await keeper.look()
+    with monkeypatch.context() as patched:
+      patched.setattr(agent_folders, "disk_bytes", lambda *_folders: None)
+      await keeper.look()
+      assert "cannot be counted" in ws.over_room and stopped == [ws.chat_id] and ended == []
+    await keeper.look()  # made countable again: nothing is held against it
+    assert ws.over_room is None and len(stopped) == 1
+    monkeypatch.setattr(agent_folders, "disk_bytes", lambda *_folders: None)
+    for _ in range(2):
+      await keeper.look()
+      await asyncio.sleep(0)
+    assert len(stopped) == 3 and ended == [ws.chat_id]
+
+  asyncio.run(run())
+
+
+def test_another_chat_whose_size_cannot_be_told_stops_only_what_adds_more_here(client, auth, db, monkeypatch):
+  from app import agent_folders
+  project, _mo = _project(client, auth)
+  other, ws = _member_ws(db, project, "mo-other-uncounted"), _member_ws(db, project, "mo-counted")
+  counted = agent_folders.disk_bytes
+  monkeypatch.setattr(agent_folders, "disk_bytes",
+                      lambda *folders: None if other.folder.parent in folders else counted(*folders))
+  keeper, stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  assert "cannot be counted" in ws.over_room and stopped == []
+  _fill(ws, "deps", 3)
+  asyncio.run(keeper.look())
+  assert stopped == [ws.chat_id]
+
+
+def test_a_members_turn_ended_for_room_says_why_in_the_chat(monkeypatch):
+  from types import SimpleNamespace
+  from app import chat, chat_event_sink, member_agent_storage
+  said, stopped = [], []
+
+  async def stop(chat_id):
+    stopped.append((chat_id, list(said)))
+
+  monkeypatch.setattr(chat, "stop_chat_for", stop)
+  monkeypatch.setitem(chat_event_sink._active_sinks, "mo-chat", SimpleNamespace(publish=said.append))
+  asyncio.run(member_agent_storage._end_turn("mo-chat"))
+  assert stopped == [("mo-chat", said)] and "kept adding files" in said[0]["message"] and said[0]["resumable"]
+
+
+def test_what_a_reclaimed_copy_leaves_in_its_rooms_home_still_counts(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  over = []
+  for name in ("mo-one", "mo-two", "mo-three"):
+    ws = _member_ws(db, project, name)
+    _fill_home(ws.chat_id, 3)
+    asyncio.run(_keeper(ws)[0].look())
+    (ws.meta / "clean").write_text(str(agent_workspaces.SHARING_RULE))
+    over.append(ws.over_room is not None)
+  assert over == [False, True, True]
+
+
+def test_a_chat_nobody_has_measured_is_measured_not_taken_as_empty(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  older, ws = _member_ws(db, project, "mo-older"), _member_ws(db, project, "mo-newer")
+  _fill(older, "deps", 6)  # from before anything measured it, or since a restart
+  asyncio.run(_keeper(ws)[0].look())
+  assert "Your chats in this project hold" in ws.over_room
+
+
+def test_a_member_is_given_room_beyond_what_a_copy_starts_with_not_the_whole_folder(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 2 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  (root / "node_modules").mkdir()
+  (root / "node_modules/dep").write_bytes(os.urandom(8 * 1024 * 1024))
+  (root / "photo.png").write_bytes(os.urandom(3 * 1024 * 1024))
+  ws = _member_ws(db, project, "mo-allowance")
+  keeper, _stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  assert ws.over_room is None  # the project's own files in the copy are not the member's
+  _fill(ws, "deps", 3)
+  asyncio.run(keeper.look())
+  assert ws.over_room is not None
+
+
+def test_all_of_a_members_chats_count_and_their_idle_copies_go_first(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  monkeypatch.setattr(member_agent_storage, "MEMBER_AGENTS_MAX_BYTES", 4 * 1024 * 1024)
+  project, _mo = _project(client, auth)
+  idle, unpublished, ws = (_member_ws(db, project, name) for name in ("mo-idle", "mo-unpublished", "mo-now"))
+  for other in (idle, unpublished):
+    _fill(other, "deps", 3)
+    asyncio.run(_keeper(other)[0].look())
+  (idle.meta / "clean").write_text(str(agent_workspaces.SHARING_RULE))
+  keeper, _stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  assert not idle.folder.exists() and unpublished.folder.exists()
+  assert ws.over_room is None
+  _fill(ws, "deps", 3)
+  asyncio.run(keeper.look())
+  assert "Your chats in this project hold" in ws.over_room
+
+
+def test_a_members_agent_stops_filling_a_low_disk_before_the_owners_agents_have_to(client, auth, db, monkeypatch):
+  from app import project_member_storage
+  project, _mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-low")
+  keeper, stopped = _keeper(ws)
+  asyncio.run(keeper.look())
+  monkeypatch.setattr(project_member_storage, "room_above_reserve", lambda: -1)
+  asyncio.run(keeper.look())
+  assert stopped == []  # someone else filled it
+  _fill(ws, "deps", 2)
+  asyncio.run(keeper.look())
+  assert stopped == [ws.chat_id] and "low on disk space" in ws.over_room
+
+
+def test_stopping_a_members_commands_names_only_their_own_run(monkeypatch):
+  from types import SimpleNamespace
+  from app import chat_event_sink, member_agent_storage, process_groups
+  stopped = []
+  monkeypatch.setattr(process_groups, "stop_room_commands", lambda marker: stopped.append(marker) or 1)
+  monkeypatch.setitem(chat_event_sink._active_sinks, "mo-chat", SimpleNamespace(run_token="mos-run"))
+  assert member_agent_storage._stop_commands("mo-chat") == 1
+  assert stopped == [process_groups.run_marker("mos-run")]
+  # Without a run to name, nothing is stopped: never everyone's commands.
+  assert member_agent_storage._stop_commands("no-run") == 0 and len(stopped) == 1
+
+
+def test_only_a_members_run_is_held_to_the_members_room(client, auth, db, monkeypatch):
+  from app import member_agent_storage
+  project, _mo = _project(client, auth)
+  kept = []
+
+  async def keep(keeper):
+    kept.append((keeper.chat_id, keeper.copy is not None))
+    await asyncio.sleep(60)
+
+  monkeypatch.setattr(member_agent_storage, "_keep", keep)
+  owners, mos = f"owner-run-{project[:8]}", _member_ws(db, project, "mo-run").chat_id
+  _agent_chat(db, project, owners, "Agent")
+
+  async def run(chat_id):
+    async with agent_workspaces.session(chat_id):
+      await asyncio.sleep(0)
+
+  asyncio.run(run(owners))
+  asyncio.run(run(mos))
+  assert kept == [(mos, True)]
+  # A project on an app's source folder gives its chats no copy: a member's is held to the room all the same.
+  from app import project_agent_access
+  monkeypatch.setattr(project_agent_access, "_on_app_source", lambda _db, _project: True)
+  asyncio.run(run(owners))
+  asyncio.run(run(mos))
+  assert kept == [(mos, True), (mos, False)]
+
+
+def test_removing_a_member_deletes_their_agents_copies(client, auth, db):
+  project, _mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  private, shared = _member_ws(db, project, "mo-private"), _member_ws(db, project, "mo-shared")
+  db.get(models.ProjectGuestChat, shared.chat_id).shared_at = models.now_naive_utc()
+  db.commit()
+  (private.folder / "draft.md").write_text("never published\n")
+  owners = _ws(db, project, "owner-stays")
+  assert client.delete(f"/api/projects/{project}/members/{member}", headers=auth).status_code == 204
+  assert [p.name for p in agent_workspaces.workspaces_root().iterdir()
+          if p.name.startswith((private.chat_id, shared.chat_id, "."))] == []
+  assert owners.folder.exists()
+  db.expire_all()
+  assert db.get(models.Chat, shared.chat_id).deleted_at is None  # the shared chat stays readable
+
+
+def test_a_copy_a_run_is_still_using_goes_when_the_run_ends(client, auth, db):
+  project, _mo = _project(client, auth)
+  chat_id = _member_ws(db, project, "mo-ending").chat_id
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      await agent_workspaces.discard([chat_id])
+      assert ws.folder.exists()
+    return ws
+
+  assert not asyncio.run(run()).folder.exists()
+  assert chat_id not in agent_workspaces._discarding
+
+
+def test_a_member_deleting_their_chat_deletes_its_copy(client, auth, db):
+  project, mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-deletes")
+  home = _fill_home(ws.chat_id, 1)
+  scratch = agent_scratch.scratch_for_chat(ws.chat_id)
+  (scratch / "download").write_bytes(b"0" * 4096)
+  assert client.delete(f"/api/projects/{project}/guest-chats/{ws.chat_id}", headers=mo).status_code == 204
+  assert not ws.folder.parent.exists()
+  # So deleting a chat makes room: what its agent kept elsewhere goes too.
+  assert not home.exists() and not scratch.exists()
+
+
+def test_deleting_a_chat_deletes_read_only_folders_too(client, auth, db):
+  project, mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-read-only")
+  home = _fill_home(ws.chat_id, 1)
+  scratch = agent_scratch.scratch_for_chat(ws.chat_id)
+  (scratch / "download").write_bytes(b"0" * 4096)
+  _fill(ws, "mod", 1)
+  for folder in (ws.folder / "node_modules", home, scratch):
+    os.chmod(folder, 0o555)  # as Go leaves its module cache
+  assert client.delete(f"/api/projects/{project}/guest-chats/{ws.chat_id}", headers=mo).status_code == 204
+  assert not home.exists() and not scratch.exists()
+  for root in (agent_workspaces.workspaces_root(), scratch.parent):
+    assert [entry.name for entry in root.iterdir() if ws.chat_id in entry.name] == []
+
+
+def test_a_purged_chat_leaves_no_read_only_folder_behind(client, auth, db):
+  from app import chat_retention
+  project, _mo = _project(client, auth)
+  ws = _member_ws(db, project, "mo-purged")
+  home = _fill_home(ws.chat_id, 1)
+  _fill(ws, "mod", 1)
+  for folder in (ws.folder / "node_modules", home):
+    os.chmod(folder, 0o555)
+  chat_retention._purge_chat_storage(ws.chat_id)
+  assert not ws.folder.parent.exists() and not home.parent.parent.exists()
 
 
 # -- files a copy held before the scan could see them --------------------------------

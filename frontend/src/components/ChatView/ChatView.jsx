@@ -1185,7 +1185,8 @@ export default function ChatView({
     if (!shouldApplyComposerFocusRequest({
       focusRequest: composerRequest,
       chatId,
-      embedded,
+      // An app's chat never takes focus; a project's is the project's own tab.
+      embedded: embedded && !embedGreeting,
     })) {
       onComposerRequestHandled?.(token)
       return
@@ -1223,6 +1224,7 @@ export default function ChatView({
     chatId,
     composerRequest,
     embedded,
+    embedGreeting,
     handleComposerInputChange,
     inputValueRef,
     onComposerRequestHandled,
@@ -4678,6 +4680,15 @@ export default function ChatView({
     hidden,
     onComposerRequestHandled,
   ])
+
+  // A project's new chat keeps the message sent before the chat existed until
+  // this takes it, under the same conditions as a request above.
+  const takeNewChatMessage = newChatSession?.materialized ? newChatSession.takeMessage : null
+  useEffect(() => {
+    if (!takeNewChatMessage || hidden || loading || loadError || !activationSettled || providerSwitching) return
+    const text = takeNewChatMessage()?.trim()
+    if (text) doSend(text)
+  }, [takeNewChatMessage, hidden, loading, loadError, activationSettled, providerSwitching, doSend])
 
   // Sends the answer without a visible user message bubble.
   // Sends the answer to an AskUserQuestion as a hidden user message.

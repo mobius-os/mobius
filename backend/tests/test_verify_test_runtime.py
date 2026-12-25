@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -784,7 +785,15 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   backend = test_workflow.split("\n  backend-checks:\n", 1)[1].split(
     "\n  frontend-unit:\n", 1,
   )[0]
-  e2e = test_workflow.split("\n  e2e-tests:\n", 1)[1]
+  # The browser suite runs once a day and by hand, never as a check on a pull
+  # request or in a merge queue.
+  browser_workflow = (
+    ROOT / ".github" / "workflows" / "browser-tests.yml"
+  ).read_text(encoding="utf-8")
+  browser = yaml.safe_load(browser_workflow)
+  # YAML reads the bare key `on` as true.
+  assert set(browser[True]) == {"schedule", "workflow_dispatch"}
+  assert "playwright test" not in test_workflow
 
   assert "pull_request:\n" in test_triggers
   assert "workflow_dispatch:\n" in test_triggers
@@ -795,28 +804,25 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   assert backend.count("uses: ./.github/actions/backend-env") == 2
   assert "needs: [scope, backend-checks, backend-tests]" in backend
   assert "openai-codex==$(sed -n 's/^ARG CODEX_SDK_VERSION=//p' Dockerfile)" in backend_env
-  for job in (backend, e2e):
-    assert "github.event_name == 'pull_request'" not in job
-    assert "refs/heads/integration/" not in job
+  assert "github.event_name == 'pull_request'" not in backend
   assert "github.event_name != 'pull_request'" not in backend
-  assert "if: github.event_name != 'pull_request'" in e2e
-  # e2e is split 3-way to reduce elapsed browser-suite time for merge-group
-  # and manually dispatched runs without crowding the shared runner pool.
-  assert "fail-fast: false" in e2e
-  assert "shard: [1, 2, 3]" in e2e
+  assert "refs/heads/integration/" not in backend
+  assert browser["jobs"]["e2e-tests"]["strategy"]["fail-fast"] is False
   # The production boot transaction runs once per run, on the image the
   # upgrade check already builds, never on a shard.
-  upgrade = test_workflow.split("\n  upgrade-path:\n", 1)[1].split("\n  e2e:\n", 1)[0]
+  upgrade = test_workflow.split("\n  upgrade-path:\n", 1)[1]
   assert "BUILD_SHA=${{ github.sha }}" in upgrade
   assert "run: scripts/test-boot-transaction.sh mobius-test:ci" in upgrade
-  assert "test-boot-transaction.sh" not in e2e
+  assert "test-boot-transaction.sh" not in browser_workflow
+  # These need the image but no browser, so they still run before a merge.
+  assert "test_codex_sdk_contract.py" in upgrade
+  assert "run: scripts/test-docker-probe.sh" in upgrade
   # The shard denominator is derived from strategy.job-total rather than a
   # second hardcoded count, so resizing the matrix can't silently drop
   # coverage by leaving a duplicate total out of sync with it.
-  assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in e2e
-  assert "\n    needs:" not in e2e
-  assert "cache-from: type=gha" in e2e
-  assert "cache-to:" not in e2e
+  assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in browser_workflow
+  assert "cache-from: type=gha" in browser_workflow
+  assert "cache-to:" not in browser_workflow
 
   assert "push:\n" in image_triggers
   assert "    branches: [main, stable]\n" in image_triggers
@@ -940,39 +946,66 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
 
 
-@pytest.mark.parametrize("event, tests, shards, passes", [
-  ("merge_group", "success", ["success"] * 3, True),
+@pytest.mark.parametrize("shards, open_issue, action", [
+  (["success"] * 3, "", None),
+  (["success"] * 3, "12", "issue close 12"),
+  (["success", "failure", "success"], "", "issue create"),
+  (["success", "failure", "success"], "12", "issue comment 12"),
   # GitHub can call the matrix a success when a shard never got a runner.
-  ("merge_group", "success", ["success", "cancelled", "success"], False),
-  ("merge_group", "success", ["success"] * 2, False),
-  ("merge_group", "success", [], False),
-  ("merge_group", "failure", ["success", "failure", "success"], False),
-  ("merge_group", "skipped", ["skipped"], False),
-  ("workflow_dispatch", "skipped", ["skipped"], False),
-  ("pull_request", "skipped", ["skipped"], True),
+  (["success", "cancelled", "success"], "", "issue create"),
+  (["success"] * 2, "", "issue create"),
+  ([], "", "issue create"),
 ])
-def test_the_required_browser_check_passes_only_when_every_browser_job_did(
-  tmp_path, event, tests, shards, passes,
+def test_the_daily_browser_run_keeps_one_issue_open_while_main_fails(
+  tmp_path, shards, open_issue, action,
 ):
-  # Pull requests skip the browser jobs; nowhere else may a skip pass.
   jobs = yaml.safe_load(
-    (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    (ROOT / ".github" / "workflows" / "browser-tests.yml").read_text(encoding="utf-8")
   )["jobs"]
-  job, step = jobs["e2e"], jobs["e2e"]["steps"][0]
-  assert job["if"] == "always()" and job["needs"] == "e2e-tests"
-  assert int(step["env"]["SHARDS"]) == len(jobs["e2e-tests"]["strategy"]["matrix"]["shard"])
+  tests, report = jobs["e2e-tests"], jobs["report"]
+  # A fork that enables Actions must not start these runs, and a run started by
+  # hand on a branch must not touch main's issue.
+  assert tests["if"] == "github.repository == 'mobius-os/mobius'"
+  assert "github.repository == 'mobius-os/mobius'" in report["if"]
+  assert "github.ref == 'refs/heads/main'" in report["if"]
+  step = report["steps"][0]
+  assert int(step["env"]["SHARDS"]) == len(tests["strategy"]["matrix"]["shard"])
+  (tmp_path / "jobs.json").write_text(json.dumps({"jobs": [
+    *({"name": f"e2e-tests ({n})", "conclusion": shard} for n, shard in enumerate(shards, 1)),
+    {"name": "report", "conclusion": None},
+  ]}))
+  log = tmp_path / "log"
   gh = tmp_path / "gh"
-  gh.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(shards) + "\n" if shards else "#!/bin/sh\n")
+  # For the jobs page, apply the step's own filter as `gh api --jq` does.
+  gh.write_text(f"""#!/bin/sh
+case "$1 $2" in
+  "issue list") echo "{open_issue}" ;;
+  "api --paginate") exec jq -r "$5" {tmp_path / "jobs.json"} ;;
+  "run list") echo aaa ;;
+  *) echo "$@" >> {log} ;;
+esac
+""")
   gh.chmod(0o755)
   result = subprocess.run(
-    ["bash", "-e", "-c", step["run"]], capture_output=True,
+    ["bash", "-e", "-c", step["run"]], capture_output=True, text=True,
     env={
-      "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
-      "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "TESTS": tests,
-      "SHARDS": step["env"]["SHARDS"],
+      "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_REPO": "o/r",
+      "SHARDS": step["env"]["SHARDS"], "TITLE": step["env"]["TITLE"],
+      "OWNER": step["env"]["OWNER"], "GITHUB_SERVER_URL": "https://github.com",
+      "GITHUB_RUN_ID": "1", "GITHUB_SHA": "bbb",
     },
   )
-  assert (result.returncode == 0) is passes
+  passed = shards == ["success"] * 3
+  assert (result.returncode == 0) is passed, result.stderr
+  written = log.read_text() if log.exists() else ""
+  if action is None:
+    assert written == ""
+    return
+  assert written.startswith(action) and written.count("issue ") == 1
+  if not passed:
+    assert "https://github.com/o/r/compare/aaa...bbb" in written
+    for n, shard in enumerate(shards, 1):
+      assert f"- e2e-tests ({n}): {shard}" in written
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

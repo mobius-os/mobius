@@ -35,7 +35,12 @@ def _frame_blocks() -> tuple[dict[str, str], dict[str, str]]:
   dark = re.search(r"\n\s*:where\(:root\) \{(.*?)\n\s*\}", html, re.S)
   light = re.search(r':where\(:root\[data-theme="light"\]\) \{(.*?)\}', html, re.S)
   assert dark and light
-  frame_dark = {k: v for k, v in _vars(dark.group(1)).items() if not k.startswith("--mobius-")}
+  # The --m- shape, space and type tokens beside the palette mirror
+  # src/index.css, and scripts/check-app-frame-tokens.mjs compares those.
+  frame_dark = {
+    k: v for k, v in _vars(dark.group(1)).items()
+    if not k.startswith(("--mobius-", "--m-"))
+  }
   return frame_dark, _vars(light.group(1))
 
 

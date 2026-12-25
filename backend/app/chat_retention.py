@@ -12,7 +12,7 @@ from pathlib import Path
 from sqlalchemy import literal, or_, select
 from sqlalchemy.orm import Session
 
-from app import browser_profiles, models, questions
+from app import agent_folders, browser_profiles, models, questions
 from app.chat import forget_chat
 from app.config import get_settings
 from app.timeutil import SOFT_DELETE_TTL, now_naive_utc
@@ -21,7 +21,7 @@ from app.timeutil import SOFT_DELETE_TTL, now_naive_utc
 def _purge_chat_storage(chat_id: str) -> None:
   """Remove data derived from a chat after its recovery window has closed."""
   data_dir = Path(get_settings().data_dir)
-  shutil.rmtree(data_dir / "chats" / chat_id, ignore_errors=True)
+  agent_folders.try_remove(data_dir / "chats" / chat_id)
   shutil.rmtree(
     browser_profiles.chat_browser_profile_path(chat_id),
     ignore_errors=True,
@@ -32,7 +32,7 @@ def _purge_chat_storage(chat_id: str) -> None:
   )
   # Its own copy of a shared project (agent_workspaces).
   from app.agent_workspaces import WORKSPACES_DIRNAME
-  shutil.rmtree(data_dir / WORKSPACES_DIRNAME / chat_id, ignore_errors=True)
+  agent_folders.try_remove(data_dir / WORKSPACES_DIRNAME / chat_id)
 
 
 def purge_expired_chat_tombstones(db: Session) -> list[str]:
