@@ -39,6 +39,7 @@ def test_places_this_mobius_does_not_know_are_left_out():
   (_manifest({**SAVER, "height": 5000}), "must be 24 to 640"),
   (_manifest({**SAVER, "title": ""}), "1 to 40 characters"),
   (_manifest(actions=[SAVE]), "one of its components"),
+  (_manifest(SAVER, actions=[{**SAVE, "opens": ["saver"]}]), "one of its components"),
   (_manifest(SAVER, SAVER), "twice"),
 ])
 def test_a_mistake_is_named(manifest, says):
@@ -76,3 +77,5 @@ def test_a_store_app_adds_nothing_until_its_approval(client, auth, db, monkeypat
   assert [action["id"] for action in app_contributions.active(app)["actions"]] == ["save"]
   monkeypatch.setattr(app_consent, "dormant", lambda app: True)
   assert not any(app_contributions.active(app).values())
+  [listed] = [item for item in client.get("/api/apps/", headers=auth).json() if item["id"] == app.id]
+  assert listed["contributes"] is None

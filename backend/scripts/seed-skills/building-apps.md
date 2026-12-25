@@ -943,7 +943,8 @@ function Saver({ session, item }) {
   typing a message.
 - `declined: true` when it can draw nothing from what it was given: Möbius shows
   what was there without it.
-- It may ask the shell to open a chat, an app or Settings, nothing else. For an
+- It may ask the shell to open a chat, an app or Settings, nothing else; one in
+  an answer only right after a press or key in it. For an
   app, itself included: `window.parent.postMessage({type: 'moebius:open-app',
   appId, intent}, '*')`; the app then gets
   `{type: 'moebius:app-intent', intent}` as a message from `window.parent`.

@@ -110,7 +110,14 @@ export default function FrameExtra({ app, component, place, data, title = compon
     if (grew && (opened || node?.contains(node.ownerDocument.activeElement))) reveal?.(node, { grown: true })
   }, [report, node, reveal, opened])
 
-  const onHostRequest = useTranscriptHostRequest(onInternalNav)
+  // One in an answer starts by itself, so it leads elsewhere only from a press
+  // or key in it: the frame has the focus, and the browser saw a recent act.
+  const hostRequest = useTranscriptHostRequest(onInternalNav)
+  const onHostRequest = useCallback((appId, request) => {
+    const acted = node?.contains(document.activeElement) && navigator.userActivation?.isActive !== false
+    if (!opened && !acted) throw new Error('Open something only when the owner presses for it.')
+    return hostRequest(appId, request)
+  }, [hostRequest, node, opened])
   if (broken) return fallback
   return <section ref={ref} className="app-extra-frame" aria-label={`${title}, ${app.name}`} style={{ height }}>
     {mounted ? <div className={`app-extra-frame__frame${report ? '' : ' is-starting'}`}>

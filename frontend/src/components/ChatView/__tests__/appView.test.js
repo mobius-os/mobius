@@ -54,6 +54,7 @@ test('Copy leaves a view, a live block and an old Listen block out; other app bl
   assert.equal(withoutViews('Answer.\n\n```mobius-live Orbit\n<p>Hi</p>\n```\n\nMore.'), 'Answer.\n\nMore.')
   const speech = '<section data-chat-speech hidden><script type="application/mobius-speech+json">{"version":1}</script></section>'
   assert.equal(withoutViews(`Answer.\n\n${speech}`), 'Answer.')
+  assert.equal(withoutViews(`\n\nAnswer.\n\n${fence()}`), '\n\nAnswer.')
   const card = `Answer.\n\n${fence({ interaction: undefined })}`
   assert.equal(withoutViews(card), card)
   const quoted = `Write:\n\n\`\`\`\`text\n${fence()}\n\`\`\`\``

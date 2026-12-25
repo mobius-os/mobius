@@ -52,7 +52,8 @@ export function ReplyMenu({ slot, read }) {
     rows[(rows.indexOf(document.activeElement) + step + rows.length) % rows.length]?.focus()
   }
 
-  return <span ref={wrap} className="app-extras-menu" onKeyDown={onKeyDown}>
+  return <span ref={wrap} className="app-extras-menu" onKeyDown={onKeyDown}
+    onBlur={event => { if (event.relatedTarget && !wrap.current.contains(event.relatedTarget)) close() }}>
     <button ref={button} type="button" className="chat__msg-branch" aria-label="More for this reply" title="More"
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
       onClick={event => {

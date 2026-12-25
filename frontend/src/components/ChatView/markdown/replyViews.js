@@ -15,7 +15,7 @@ export function withoutViews(markdown) {
   if (typeof markdown !== 'string' || !['mobius-app', LIVE_LANG, OLD_SPEECH].some(mark => markdown.includes(mark))) return markdown
   const tokens = tokenize(markdown)
   const isView = token => Boolean(liveBlockFromToken(token)) || appBlockFromToken(token)?.view === true
-    || token.type === 'html' && token.raw.startsWith(OLD_SPEECH)
+    || token?.type === 'html' && token.raw.startsWith(OLD_SPEECH)
   if (!tokens.some(isView)) return markdown
   return tokens.filter((token, i) => !isView(token) && !(token.type === 'space' && isView(tokens[i - 1]))).map(token => token.raw).join('').trimEnd()
 }

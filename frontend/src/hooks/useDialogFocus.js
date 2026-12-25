@@ -7,6 +7,7 @@ const FOCUSABLE = [
   'select:not([disabled])',
   'textarea:not([disabled])',
   'summary',
+  'iframe',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',')
 

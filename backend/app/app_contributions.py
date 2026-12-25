@@ -87,7 +87,7 @@ def normalize(manifest: Mapping) -> dict[str, list[dict[str, Any]]] | None:
   known = {component["id"] for component in components}
   actions = []
   for where, entry in _entries(declared.get("actions"), "actions"):
-    if entry.get("opens") not in known:
+    if not isinstance(entry.get("opens"), str) or entry["opens"] not in known:
       raise ContributionError(f"Manifest `{where}.opens` must be the id of one of its components.")
     actions.append({**_shown(where, entry, ACTION_PLACES), "opens": entry["opens"]})
 
