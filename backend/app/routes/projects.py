@@ -2331,6 +2331,16 @@ def member_host(member: models.ProjectMember) -> str | None:
   return urlsplit(member.relay_url).netloc.lower() if member.relay_url else None
 
 
+def other_places(db: Session, member: models.ProjectMember) -> set[str]:
+  """The other live memberships of the same person: their @handle, from the
+  same Möbius."""
+  host = member_host(member)
+  return {
+    str(row.id) for row in live_handle_members(db, member.project_id, member.handle)
+    if row.id != member.id and host is not None and member_host(row) == host
+  }
+
+
 def _retire_member_chats(member_id: str, *, removed: bool) -> None:
   """From a synchronous route: stop a member's running chats, whose agents
   edit the project. A removed member's private chats are deleted (nobody
@@ -2493,11 +2503,10 @@ def end_project_membership(
     return False
   places = {str(member.id)}
   if member.handle:
-    host = member_host(member)
-    places |= {
-      str(row.id) for row in live_handle_members(db, project_id, member.handle)
-      if by_owner or (host is not None and member_host(row) == host)
-    }
+    places |= (
+      {str(row.id) for row in live_handle_members(db, project_id, member.handle)} if by_owner
+      else other_places(db, member)
+    )
     if by_owner:
       withdraw_handle_invites(db, project_id, f"@{member.handle}")
   ended = stage_end_places(db, places)

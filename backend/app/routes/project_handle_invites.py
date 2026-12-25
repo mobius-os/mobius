@@ -63,7 +63,7 @@ from sqlalchemy import and_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models, remote_project_access, settled
+from app import agent_relay, auth, models, project_guest_chats, remote_project_access, settled
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.deps import (
@@ -75,8 +75,8 @@ from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
   MEMBER_ROLE, _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
-  _project_response, live_handle_members, member_host, notify_member_change, places_ended, stage_end_places,
-  withdraw_handle_invites,
+  _project_response, live_handle_members, member_host, notify_member_change, other_places,
+  places_ended, stage_end_places, withdraw_handle_invites,
 )
 from app.timeutil import now_naive_utc
 
@@ -506,7 +506,8 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
 
   Someone who already has a place in the project gets that one back, with
   everything that opened it before void (``_void_earlier_access``): a leave
-  still on its way from the time before can no longer end it.
+  still on its way from the time before can no longer end it. A second place
+  of theirs ends, and its chats move to this one.
   """
   joined = False
   ended: set[str] = set()
@@ -542,6 +543,12 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       member = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
       if member is not None and member.revoked_at is None:
         _void_earlier_access(db, member, now)
+        # In the project twice, from before accepting again opened the place
+        # they had: only this one stays, with the chats of both. A pass to
+        # another one could still leave, which would end this one too.
+        ended = other_places(db, member)
+        project_guest_chats.hand_over(db, ended, str(member.id))
+        stage_end_places(db, ended)
       else:
         joined = True
         # Whoever had this @handle before, or the same person on a Möbius that

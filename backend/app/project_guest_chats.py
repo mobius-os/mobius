@@ -219,6 +219,14 @@ def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:
   return db.query(models.ProjectGuestChat).filter(models.ProjectGuestChat.member_id == member_id).all()
 
 
+def hand_over(db: Session, member_ids: set[str], member_id: str) -> None:
+  """These memberships' chats become ``member_id``'s, another membership of
+  the same person. The caller commits."""
+  db.query(models.ProjectGuestChat).filter(models.ProjectGuestChat.member_id.in_(member_ids)).update(
+    {models.ProjectGuestChat.member_id: member_id}, synchronize_session=False,
+  )
+
+
 def create(
   db: Session, project: models.Project, member: models.ProjectMember,
   *, choice: tuple[str, dict] | None = None,

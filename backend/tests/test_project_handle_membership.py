@@ -177,6 +177,49 @@ def test_accepting_again_opens_the_place_they_have_with_its_private_chats(client
   assert titles == ["@bob joined “Garden”"]
 
 
+def _join_twice(client, auth, db, peers, project, monkeypatch):
+  """Two memberships of one person, and two accepted invitations on their own
+  Möbius: what accepting twice left before the second one opened the same place."""
+  first = _join(client, auth, peers, project)
+  with monkeypatch.context() as before:
+    before.setattr(invites, "live_handle_members", lambda *_: [])
+    before.setattr(remote_project_access, "stage_leave_earlier", lambda *_: ([], []))
+    second = _join(client, auth, peers, project)
+  assert _people(client, auth, project) == (["@bob", "@bob"], [])
+  return first, second
+
+
+def test_accepting_again_makes_one_place_of_two_with_the_chats_of_both(client, auth, db, peers, project, monkeypatch):
+  both = _join_twice(client, auth, db, peers, project, monkeypatch)
+  chats = [_chat(client, auth, invite_id) for invite_id in both]
+  passes = [_token(db, invite_id) for invite_id in both]
+  now = _join(client, auth, peers, project)
+  _tell_again()  # their Möbius leaves with both earlier passes
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert [_opens(client, project, token) for token in passes] == [401, 401]
+  assert _opens(client, project, _token(db, now)) == 200
+  assert [row["id"] for row in _received(client, auth)] == [now]
+  assert sorted(_chats(client, auth, now)) == sorted(chats)
+  assert not [row.title for row in db.query(models.Notification) if "left" in row.title]
+
+
+def test_accepting_again_never_takes_over_another_persons_place_or_chats(client, auth, db, peers, project, monkeypatch):
+  """An earlier @bob, on another Möbius, still in the project."""
+  theirs, mine = _join_twice(client, auth, db, peers, project, monkeypatch)
+  chat, own = _chat(client, auth, theirs), _chat(client, auth, mine)
+  token = _token(db, theirs)
+  earlier = db.query(models.ProjectMember).filter_by(project_id=project).order_by(models.ProjectMember.joined_at).first()
+  earlier.relay_url = "https://earlier-bob.example/relay"
+  db.query(models.ReceivedProjectInvite).filter_by(id=theirs).delete()
+  db.commit()
+  now = _join(client, auth, peers, project)
+  _tell_again()
+  assert _chats(client, auth, now) == [own]
+  assert _opens(client, project, token) == 200
+  db.expire_all()
+  assert db.get(models.Chat, chat).deleted_at is None
+
+
 def test_removing_someone_who_is_in_twice_ends_every_way_in(client, auth, db, peers, project):
   """Two memberships of one @handle, from before a second acceptance opened
   the place they already had, and an invitation they have not answered."""
