@@ -902,6 +902,76 @@ def test_a_copy_cut_short_gives_its_room_back(client, auth, db, monkeypatch):
   assert (ws.folder / "b.md").read_text() == "b"
 
 
+def _held_copies(monkeypatch, *, first_fails=False):
+  """Copies that wait to be let go, so one can be overlapped: (each one's
+  folder, the event that lets them go)."""
+  import threading
+  seed, begun, go = agent_workspaces._seed, [], threading.Event()
+
+  def held(ws):
+    begun.append(ws.folder)
+    first = len(begun) == 1
+    assert go.wait(20)
+    seed(ws)
+    if first and first_fails:
+      raise OSError("the first copy failed")
+
+  monkeypatch.setattr(agent_workspaces, "_seed", held)
+  return begun, go
+
+
+async def _until(condition):
+  async with asyncio.timeout(20):
+    while not condition():
+      await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_a_message_sent_after_stop_waits_for_the_copy_still_being_made(client, auth, db, monkeypatch, first_fails):
+  """Stop frees the chat but not the copy: a second copy in the same folder
+  deleted files the first was still writing."""
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-resend-{first_fails}-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  begun, go = _held_copies(monkeypatch, first_fails=first_fails)
+
+  async def overlap():
+    stopped = asyncio.create_task(agent_workspaces.prepare(chat_id))
+    await _until(lambda: begun)
+    stopped.cancel()  # however the first run ends, its copy runs on
+    resent = asyncio.create_task(agent_workspaces.prepare(chat_id))
+    await asyncio.sleep(0.1)
+    assert len(begun) == 1 and not resent.done()
+    go.set()
+    return await resent
+
+  ws = asyncio.run(overlap())
+  assert len(begun) == (2 if first_fails else 1)
+  assert (ws.folder / "README.md").read_text() == "# Team\n"
+  assert not agent_workspaces._needs_seeding(ws) and not agent_workspaces._copying
+
+
+def test_a_stopped_run_that_ends_late_leaves_the_next_run_its_copy(client, auth, db):
+  """The next run's changes keep publishing between tool calls, and nothing
+  calls its copy finished while it works."""
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-late-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+
+  async def overlap():
+    stopped, resent = agent_workspaces.session(chat_id), agent_workspaces.session(chat_id)
+    await stopped.__aenter__()
+    ws = await resent.__aenter__()
+    await stopped.__aexit__(None, None, None)
+    assert agent_workspaces.active(chat_id) is ws
+    assert not agent_workspaces._clean_marker(ws).exists()
+    await resent.__aexit__(None, None, None)
+    assert agent_workspaces.active(chat_id) is None
+    assert agent_workspaces._clean_marker(ws).exists()
+
+  asyncio.run(overlap())
+
+
 def test_a_chat_outside_shared_projects_has_no_copy_to_make(client, auth, db):
   project, _none = _project(client, auth, shared=False)
   chat_id = f"agent-solo-{project[:8]}"
@@ -977,6 +1047,45 @@ def test_a_waiting_card_offers_continue_anyway_only_when_it_could_help(client, a
   ]
   assert f"own copy of the shared project needs about {copy_mib} MiB" in note["message"]
   assert note["pause"].get("can_continue", True) is offered
+
+
+def _waiting_card(db, chat_id):
+  from app import transcript_rows
+  db.expire_all()
+  [note] = [
+    block for row in transcript_rows.history(db.get(models.Chat, chat_id))
+    for block in row.get("blocks") or [] if block["type"] == "error"
+  ]
+  return note
+
+
+def test_a_waiting_card_offers_continue_anyway_once_it_would_work(client, auth, db, monkeypatch):
+  """The owner frees some room: not enough for the turn to start by itself,
+  but enough for Continue anyway. The one saved card follows, both ways."""
+  from datetime import datetime
+  from app import chat as chat_mod, chat_waits
+  project, _mo = _project(client, auth)
+  _measured_free(monkeypatch, 400)
+  run, started = _shared_run(db, monkeypatch, project, "agent-freed", copy_mib=350)
+  chat_id, run_id = run.chat_id, run.id
+  before = _waiting_card(db, chat_id)
+  assert not started and before["pause"]["can_continue"] is False
+  told = []
+  monkeypatch.setattr(chat_waits, "_broadcast_changed", told.append)
+
+  def checked_again(free_mib):
+    _measured_free(monkeypatch, free_mib)
+    db.get(models.ChatRun, run_id).parked_until = datetime(2026, 1, 1)
+    db.commit()
+    assert list(asyncio.run(chat_mod.sweep_reset_parks(db)).resolved) == []
+    return _waiting_card(db, chat_id)
+
+  assert checked_again(405) == before and told == []  # the same answer: nothing saved
+  freed = checked_again(500)
+  assert "can_continue" not in freed["pause"] and freed["pause"]["parked_at"] == before["pause"]["parked_at"]
+  assert "500 MiB" in freed["message"] and freed["message"].endswith("Your message is saved.")
+  assert told == [chat_id]
+  assert checked_again(400) == before
 
 
 def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):

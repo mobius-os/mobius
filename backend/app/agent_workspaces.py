@@ -758,14 +758,25 @@ def bytes_to_copy(chat_id: str) -> int:
   )
 
 
+# Copies being made now, by chat. Stop frees a chat at once but its copy runs
+# on, so the next message waits for that copy instead of starting a second one
+# in the same folder.
+_copying: dict[str, asyncio.Task[None]] = {}
+
+
 async def prepare(chat_id: str) -> Workspace | None:
   """The chat's workspace (``_workspace_for``), created on first use. The
   caller has admitted the room its copy takes (``bytes_to_copy``)."""
   ws = await asyncio.to_thread(_workspace_for, chat_id)
   if ws is None:
     return None
-  if _needs_seeding(ws):
-    await asyncio.to_thread(_start_afresh, ws)
+  while _needs_seeding(ws):
+    if (earlier := _copying.get(chat_id)) is not None:
+      await asyncio.wait([earlier])  # if it failed, this run makes its own
+      continue
+    copy = _copying[chat_id] = asyncio.create_task(asyncio.to_thread(_start_afresh, ws))
+    copy.add_done_callback(lambda _done: _copying.pop(chat_id, None))
+    await asyncio.shield(copy)
   return ws
 
 
@@ -1435,12 +1446,13 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
         # nothing, the turn's ``agent_run_completed`` row still does. Only
         # after it lands does the turn release the builds it held.
         await step(ws, take_in=False, builds=True)
-        if not await asyncio.to_thread(_holds_unpublished, ws):
-          await asyncio.to_thread(_clean_marker(ws).write_text, str(SHARING_RULE))
+        if not await asyncio.to_thread(_holds_unpublished, ws) and _in_use[chat_id] == 1:
+          _clean_marker(ws).write_text(str(SHARING_RULE))  # on this loop: a run starting now removes it
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
       project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
-      _active.pop(chat_id, None)
+      if _active.get(chat_id) is ws:  # not a run that began after this one was stopped
+        _active.pop(chat_id)
       with contextlib.suppress(OSError):
         os.utime(_identity_path(ws))  # last used: reclaim_idle measures idleness from here
   finally:

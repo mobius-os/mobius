@@ -3142,6 +3142,9 @@ async def sweep_reset_parks(
             chat_id=chat_id,
             run_token=run.id,
             parked_until=now + _PARK_MIN_DELAY,
+            # Short of something else now: the card still names its own wait.
+            message=_waiting_message(hold) if hold.resource == run.park_reason else None,
+            can_continue=hold.can_continue,
           )))
         except Exception:
           log.warning(
@@ -5102,6 +5105,11 @@ def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
     return False
 
 
+def _waiting_message(deferred: AgentTurnDeferred) -> str:
+  """What the waiting card of a turn that has not started says."""
+  return f"{deferred} Your message is saved."
+
+
 def _park_event(
   message: str,
   parked_until: datetime,
@@ -6029,7 +6037,7 @@ async def run_chat(
       parked_until = datetime.now(UTC).replace(tzinfo=None) + _PARK_MIN_DELAY
       park_reason = exc.resource
       pause = _park_event(
-        f"{exc} Your message is saved.", parked_until, park_reason,
+        _waiting_message(exc), parked_until, park_reason,
         can_continue=exc.can_continue,
       )
       recovered = False

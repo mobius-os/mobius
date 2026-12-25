@@ -1497,11 +1497,17 @@ class PostponeResourcePark(_Command):
   resource is still short, the same parked run simply waits longer: starting a
   continuation would only re-park and append another identical waiting card.
   Idempotent; a run no longer parked for a resource is left alone.
+
+  ``message`` and ``can_continue`` are this check's own answer, for the same
+  resource. The saved card takes them when whether Continue anyway could start
+  the turn has changed, not at every check for a few megabytes' difference.
   """
 
   chat_id: str = ""
   run_token: str = ""
   parked_until: object = None
+  message: str | None = None
+  can_continue: bool = True
 
 
 @dataclass
@@ -7136,8 +7142,40 @@ class ChatWriterActor:
     ):
       return False
     run.parked_until = cmd.parked_until
+    card_changed = cmd.message is not None and self._refresh_waiting_card(
+      db, cmd, run.park_reason,
+    )
     if not _commit_or_rollback(db):
       raise _PersistFailed("PostponeResourcePark did not persist")
+    if card_changed:
+      from app.chat_waits import _broadcast_changed
+      _broadcast_changed(cmd.chat_id)
+    return True
+
+  def _refresh_waiting_card(self, db, cmd: PostponeResourcePark, resource: str) -> bool:
+    """Save the check's answer on the run's own waiting card; True if it changed."""
+    from app.chat_message_identity import assistant_message_run_id
+
+    chat = _active_chat(db, cmd.chat_id)
+    tail = transcript_rows.count(db, chat) - 1 if chat is not None else -1
+    message = copy.deepcopy(transcript_rows.at(db, chat, tail)) if tail >= 0 else None
+    if (
+      not isinstance(message, dict)
+      or assistant_message_run_id(message.get("id")) != cmd.run_token
+    ):
+      return False
+    card = next((
+      block for block in reversed(message.get("blocks") or [])
+      if block.get("type") == "error" and (block.get("pause") or {}).get("kind") == resource
+    ), None)
+    if card is None or card["pause"].get("can_continue", True) == cmd.can_continue:
+      return False
+    card["message"] = cmd.message
+    # As every card is saved (chat_event_sink._pause_note): only a refusal is written.
+    card["pause"].pop("can_continue", None)
+    if not cmd.can_continue:
+      card["pause"]["can_continue"] = False
+    transcript_rows.update_at(db, chat, tail, message)
     return True
 
   def _prepare_auto_resume(self, db, cmd: PrepareAutoResume):
