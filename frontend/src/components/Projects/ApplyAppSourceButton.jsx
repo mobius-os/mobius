@@ -10,6 +10,7 @@ import { confirmDialog } from '../../lib/confirmDialog.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
 import { buildFileRows } from '../DiffView/FileDiffList.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
+import Button from '../ui/Button.jsx'
 
 // Every changed file gets a row, including any the cut left out. Apply lists
 // them as Git stores them, not quoted.
@@ -42,7 +43,7 @@ export function sourceReviewQuestion(review) {
   }
 }
 
-export default function ApplyAppSourceButton({ app, projectId, onError, onApplied, className = 'project-workspace__collaborate' }) {
+export default function ApplyAppSourceButton({ app, projectId, onError, onApplied }) {
   const [applying, setApplying] = useState(false)
   const [updated, setUpdated] = useState(false)
   const activeRequest = useRef(false)
@@ -80,9 +81,9 @@ export default function ApplyAppSourceButton({ app, projectId, onError, onApplie
     if (review && await confirmDialog(sourceReviewQuestion(review))) await apply(review.tree)
   }
 
-  return <><button type="button" className={className} disabled={applying || !app?.source_dir}
+  return <><Button size="sm" variant="outline" disabled={applying || !app?.source_dir}
     title="Build saved source and update the running app. Save your files first."
-    onClick={() => void apply()}>{applying ? 'Building & updating…' : 'Build & update app'}</button>
+    onClick={() => void apply()}>{applying ? 'Building & updating…' : 'Build & update app'}</Button>
     {sourceStatus.data?.app_build?.state === 'pending' && <span className="project-update-status" title="Saved source differs from the last app build">Build needed</span>}
     {updated && sourceStatus.data?.app_build?.state !== 'pending' && <span className="project-update-status" role="status">App updated</span>}</>
 }

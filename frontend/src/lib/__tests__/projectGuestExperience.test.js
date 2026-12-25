@@ -1177,7 +1177,7 @@ test('a guest can leave a project that was deleted, from the screen that cannot 
   const leave = () => {}
   const screen = props => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(MemberProject, { projectId, ...props })))
-  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button">Leave<\/button>/)
+  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button"[^>]*>Leave<\/button>/)
   assert.doesNotMatch(screen({}), /Leave/)
 })
 
