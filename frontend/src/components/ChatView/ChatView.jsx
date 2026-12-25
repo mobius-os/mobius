@@ -434,6 +434,8 @@ export default function ChatView({
   onNewChatSubmit,
   onNewChatChoice,
   onNewChatRetry,
+  // The project whose tab this chat is in, known before the chat exists.
+  projectId = null,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
   onNewChatCommand = null,
@@ -5115,7 +5117,7 @@ export default function ChatView({
   })
 
   const { dispatchMobiusChatCommand } = useChatCommands({
-    chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
+    chatId, chatInfo, projectId, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
     setSendFailure, setComposerInput, inputValueRef,
     openContextPanel: () => showPanel('context'),
   })
