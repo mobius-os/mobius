@@ -306,6 +306,7 @@ RESTART_HANDLE_STOP_TIMEOUT_SECS = 10.0
 # on this exact text to mark the block resumable rather than stacking a second
 # interrupted note on top of it.
 PAUSED_FOR_RESTART_MESSAGE = "Paused for a platform update."
+PAUSED_FOR_HOST_STOP_MESSAGE = "Paused because the server is restarting."
 
 
 
@@ -1170,7 +1171,9 @@ def reconcile_startup_chats(
           idx for idx in candidate_indices
           if idx >= 0
           and blocks[idx].get("type") == "error"
-          and blocks[idx].get("message") == PAUSED_FOR_RESTART_MESSAGE
+          and blocks[idx].get("message") in (
+            PAUSED_FOR_RESTART_MESSAGE, PAUSED_FOR_HOST_STOP_MESSAGE,
+          )
         ), None)
         if retired_helper:
           # The old task is retired, not paused. Keep the earlier transcript
@@ -2049,6 +2052,7 @@ async def drain_all_for_restart(
   *,
   restart_nonce: str = "",
   prepared_runs: list[dict[str, str]] | None = None,
+  message: str = PAUSED_FOR_RESTART_MESSAGE,
 ) -> list[dict[str, str]]:
   """Interrupt every live turn for a graceful restart, preserving queues.
 
@@ -2113,7 +2117,7 @@ async def drain_all_for_restart(
   # A drain-gated restart is a benign maintenance pause; `pause.kind='restart'`
   # lets the card render in the calm "Paused" family instead of the danger-red
   # error styling reserved for genuine failures.
-  note = _pause_note(PAUSED_FOR_RESTART_MESSAGE, kind="restart")
+  note = _pause_note(message, kind="restart")
   stopped_runs: list[dict[str, str]] = []
   parked_runs = await _interrupt_and_park_live_turns(
     sorted(registry.all_alive_chat_ids()),
@@ -2177,6 +2181,15 @@ async def prepare_restart_intents(
   candidates: list[dict[str, str]] = []
   for chat_id in sorted(registry.all_alive_chat_ids()):
     if not registry.get_handles(chat_id):
+      continue
+    if (
+      _clear_after_terminal_generation.get(chat_id)
+      == current_run_generation(chat_id) - 1
+      and _clear_after_terminal_status.get(chat_id) == "stopped"
+    ):
+      # The owner stopped this turn and its process is still ending; a kill
+      # before it settles must not leave it authorized to continue. A Stop
+      # that arrives after the stamp clears it (PrepareChatStop).
       continue
     sink = get_active_sink(chat_id)
     run_token = sink.run_token if sink is not None else None
@@ -3087,9 +3100,12 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass for each memory line: every resource park
-  # of the same kind (an owner turn, or background work) asks the same question.
-  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
+  # Measured at most once per pass for each distinct question: parks of the
+  # same kind (an owner turn, or background work) that need the same room for a
+  # shared project's copy (none, usually) all ask the same one.
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  resource_holds: dict[tuple[bool, int], AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -3107,18 +3123,20 @@ async def sweep_reset_parks(
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
       owner_turn = owner_started_run(db, run)
-      if owner_turn not in resource_holds:
-        try:
-          resource_holds[owner_turn] = await agent_turn_deferral(
-            get_settings().data_dir, owner_turn=owner_turn,
+      hold = None
+      try:
+        question = (owner_turn, await asyncio.to_thread(bytes_to_copy, chat_id))
+        if question not in resource_holds:
+          resource_holds[question] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn, copy_bytes=question[1],
           )
-        except Exception:
-          log.warning(
-            "sweep_reset_parks: resource check failed; resuming normally",
-            exc_info=True,
-          )
-          resource_holds[owner_turn] = None
-      if resource_holds[owner_turn] is not None:
+        hold = resource_holds[question]
+      except Exception:
+        log.warning(
+          "sweep_reset_parks: resource check failed; resuming normally",
+          exc_info=True,
+        )
+      if hold is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -5050,6 +5068,9 @@ def turn_failure_block(error_text: str) -> dict:
   text = error_text.strip()
   if text == "Execution interrupted.":
     return {"type": "error", "message": TURN_STOPPED_MESSAGE, "resumable": True}
+  from app import agent_gateway
+  if (refusal := agent_gateway.plain_refusal(text)) is not None:
+    return {"type": "error", "message": refusal}
   if _PROCESS_DIED_RE.search(text):
     _get_logger().warning("agent process ended unexpectedly: %s", text[-2000:])
     return {"type": "error", "message": PROCESS_DIED_MESSAGE, "resumable": True}
@@ -5088,6 +5109,7 @@ def _park_event(
   *,
   provider_id: str | None = None,
   resets_at: datetime | None = None,
+  can_continue: bool = True,
 ) -> dict:
   """The enriched error event a limit kill publishes through the sink.
 
@@ -5104,6 +5126,7 @@ def _park_event(
     resets_at=resets_at.replace(tzinfo=UTC).isoformat() if resets_at is not None else None,
     provider=provider_id,
     parked_at=datetime.now(UTC).isoformat(),
+    can_continue=can_continue,
   )
 
 
@@ -5868,12 +5891,15 @@ async def _admit_run(
   control, which belongs to this run alone, never its later retries,
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  copy_bytes = await asyncio.to_thread(bytes_to_copy, chat_id)
   lifted: list[str] = []
   while True:
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
-        owner_turn=owner_turn,
+        owner_turn=owner_turn, copy_bytes=copy_bytes,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -5960,6 +5986,8 @@ async def run_chat(
     # project's history.
     from app import agent_workspaces, project_history
     async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
+      if start_hold is not None:
+        start_hold.copied()  # its copy of a shared project, if any
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6002,6 +6030,7 @@ async def run_chat(
       park_reason = exc.resource
       pause = _park_event(
         f"{exc} Your message is saved.", parked_until, park_reason,
+        can_continue=exc.can_continue,
       )
       recovered = False
       if chat_id:
@@ -7617,6 +7646,13 @@ async def _run_chat_impl_with_db(
     )
     if note_context:
       user_message = f"{note_context}\n\n{user_message}"
+    # While "Let the agent change Möbius itself" is off, every turn says so
+    # (request-scoped, so a flip applies from the next turn). A confined
+    # agent cannot reach /data/platform, so it is never told.
+    from app.platform_edit_mode import turn_context as edit_mode_turn_context
+    edit_mode_context = await asyncio.to_thread(edit_mode_turn_context, chat_id)
+    if edit_mode_context:
+      user_message = f"{edit_mode_context}\n\n{user_message}"
 
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
@@ -7699,6 +7735,11 @@ async def _run_chat_impl_with_db(
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
+  if auth_error and room_member is not None:
+    from app.agent_gateway import OWNER_AI_NOT_CONNECTED
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db, error_message=OWNER_AI_NOT_CONNECTED,
+    )
   if auth_error:
     # A fresh install may intentionally finish setup without connecting an
     # agent; a returning owner's sole credential can also expire. When no

@@ -640,7 +640,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   } & set(tools)
   owner_input = tools[platform_tools.OWNER_INPUT_TOOL_NAME]
   assert owner_input["inputSchema"]["properties"]["kind"]["enum"] == [
-    "question", "approval", "restart", "secret",
+    "question", "approval", "restart", "secret", "edit_mode",
   ]
   properties = owner_input["inputSchema"]["properties"]
   assert "platform derives the exact restart" in properties["kind"]["description"]
@@ -1819,7 +1819,7 @@ def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   assert len(tool.split()) <= 160
   assert "adding an open key revises it, so a retry never duplicates" in tool
   assert "A refused call records nothing" in tool
-  assert "Only the owner settles approval, restart and secret requests" in tool
+  assert "Only the owner settles approval, restart, edit_mode and secret requests" in tool
   assert "withdrawing it releases the claim" in tool
   for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
     assert policy not in tool, policy

@@ -74,7 +74,7 @@ def create_ticket(
   return {"ticket": row.id, "expires_at": row.expires_at.isoformat()}
 
 
-async def _relay(upstream: agent_gateway.Upstream, body: bytes):
+async def _relay(upstream: agent_gateway.Upstream, body: bytes, provider: str):
   client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20))
   try:
     reply = await client.send(
@@ -86,6 +86,10 @@ async def _relay(upstream: agent_gateway.Upstream, body: bytes):
   except httpx.HTTPError as exc:
     await client.aclose()
     return _error(502, f"The AI provider is unreachable ({type(exc).__name__}).")
+  if (ended := agent_gateway.login_refused(provider, reply.status_code)) is not None:
+    await reply.aclose()
+    await client.aclose()
+    return _error(ended.status, ended.relayed)
 
   async def stream():
     try:
@@ -142,6 +146,8 @@ async def relay_model_request(ticket_id: str, path: str, request: Request):
       provider, target, request.url.query, dict(request.headers),
       data_dir=get_settings().data_dir,
     )
+  except agent_gateway.LoginEnded as exc:
+    return _error(exc.status, exc.relayed)
   except agent_gateway.GatewayError as exc:
     return _error(exc.status, exc.message)
-  return await _relay(upstream, body)
+  return await _relay(upstream, body, provider)

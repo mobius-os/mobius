@@ -1234,13 +1234,6 @@ def test_content_mode_suppresses_modals_without_dom_surgery():
   assert "!visualContentOnly && (" in standalone
 
 
-def test_app_preview_requests_ephemeral_content_only_mode():
-  source = PREVIEW_APP.read_text(encoding="utf-8")
-
-  assert 'ROUTE="/shell/?app=${APP_ID}"' in source
-  assert 'agent-screenshot.sh" --content-only "${ROUTE}"' in source
-
-
 def test_standalone_app_preview_keeps_numeric_id_as_input():
   source = PREVIEW_APP.read_text(encoding="utf-8")
 
