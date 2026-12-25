@@ -464,6 +464,61 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def test_a_refused_write_from_an_older_version_never_overwrites_the_newer_edit_when_retried(
+    client, auth, db, monkeypatch):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-retry")
+  newer = "ONE by Mo\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes Mo's edit in
+  # Written from the version the agent had before (it never read Mo's): the
+  # two edits fit alone but not together.
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 36)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):  # the retry is still made on the older version
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "app.py").read_text() == newer
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "app.py").read_text() == "ONE by Mo\ntwo\nthree\nfour\nFIVE by Claude\n"
+
+
+def test_a_refused_write_to_a_file_renamed_since_is_retried_on_the_older_version(client, auth, db, monkeypatch):
+  # The draft follows the rename here, and so do the version this copy agreed
+  # on and the older one it was written from: the retry is refused again
+  # rather than sent as a new file that replaces the owner's newer line.
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-renamed-retry")
+  newer = "ONE by the owner\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=auth, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes the owner's edit in
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  # Each edit fits alone (37 and 34 bytes); together they do not (47).
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 43)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "main.py").read_text() == newer
+    assert (claude.folder / "main.py").exists() and not (claude.folder / "app.py").exists()
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "main.py").read_text() == "ONE by the owner\ntwo\nthree\nfour\nFIVE by Claude\n"
+  assert not (root / "app.py").exists()
+
+
 def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
   """The step was accepted and found the file untouched, but its time ends
   before it replaces it: the agent's next command has saved the file since."""

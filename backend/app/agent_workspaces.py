@@ -965,13 +965,19 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws.no_room = exc.message
     return []
   sources = {dest: source for source, dest in renames.items()}
+  # A write that was not made (refused, in the way, no room) is still made on
+  # the older version, so the next try keeps that base (and the newer lines
+  # it never saw).
+  not_made = (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM)
+  followed = {}  # old name -> new name, for files here that followed a rename made in the project
   for outcome in outcomes:
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # Moved in the project as here: the old name is gone.
       bases.pop(sources[outcome.path], None)
     if outcome.moved_from and outcome.moved_from in sent:
-      # Written to a file renamed since: it landed on the renamed file; this
-      # workspace follows the rename (never through a link the agent made).
+      # Written to a file renamed since: it went to the renamed file (landed
+      # or not); this workspace follows the rename (never through a link the
+      # agent made).
       try:
         moved = await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
       except (OSError, AgentChanged):
@@ -980,7 +986,16 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       sent_mode = sent_executable.pop(outcome.moved_from)
       if moved:
         sent[outcome.path], sent_executable[outcome.path] = sent_revision, sent_mode
-      bases.pop(outcome.moved_from, None)
+        followed[outcome.moved_from] = outcome.path
+      if outcome.result not in not_made:
+        bases.pop(outcome.moved_from, None)
+      elif moved and outcome.moved_from in bases:
+        # Not written: the version this copy agreed on goes with the file,
+        # so the retry is made on it, never sent as a new file.
+        bases[outcome.path] = bases.pop(outcome.moved_from)
+        if outcome.moved_from in agreed_executable:
+          agreed_executable.discard(outcome.moved_from)
+          agreed_executable.add(outcome.path)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # What this workspace sent is now part of the project; a combined
       # result reaches the workspace when it next takes in.
@@ -1000,14 +1015,20 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
     approved, list(sent),
   )
+  unlanded = {path for outcome in outcomes if outcome.result in not_made
+              for path in (outcome.path, outcome.moved_from, sources.get(outcome.path)) if path}
   if sent:
     # Published: the next write of these files is made on what they hold now.
     taken = _meta_json(ws, "taken.json")
+    for old, new in followed.items():
+      if old in taken:
+        taken[new] = taken.pop(old)  # the older version it was written from goes with it
     for path in list(sent) + list(renames):
-      taken.pop(path, None)
+      if path not in unlanded:
+        taken.pop(path, None)
     _write_meta_json(ws, "taken.json", taken)
-  ws.kept_newer = [outcome.path for outcome in outcomes
-                   if outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale]
+  ws.kept_newer = [outcome.path for outcome in outcomes if outcome.result not in not_made and (
+    outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale)]
   return outcomes
 
 

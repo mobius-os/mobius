@@ -430,6 +430,35 @@ def test_a_save_from_elsewhere_combines_with_typing_not_yet_written(live, auth, 
   assert _file(client, auth, project) == "ONE\nmiddle\nLAST\n"
 
 
+def test_typing_blocked_by_a_folder_is_held_until_the_folder_is_gone(live, auth, db, monkeypatch):
+  """A checkpoint the write path cannot make yet holds the session like a
+  storage refusal: its editors are told, and the typing lands once it can."""
+  from app import project_mutations as pm
+  from app.routes.projects import _project_root
+  assert set(text_sessions._NOT_MADE) == {pm.BLOCKED, pm.NO_ROOM}
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  root = _project_root(db.get(models.Project, project))
+  db.rollback()
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    (root / "n.txt").unlink()
+    (root / "n.txt").mkdir()
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert _until(mo, "held")["code"] == "blocked"
+    assert (project, "n.txt") in text_sessions._unsaved_sessions()
+    (root / "n.txt").rmdir()
+    (root / "n.txt").write_text("one\ntwo\n")
+    client.portal.call(_checkpoint_now, session)
+    assert session.held is None
+  assert _file(client, auth, project) == "one\nTWO\n"
+
+
 def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_room(live, auth, db, monkeypatch):
   """A member's checkpoint refused for room holds the session: its editors
   are told, no new typing is stored, and recovery while the disk is low
