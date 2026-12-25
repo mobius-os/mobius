@@ -34,6 +34,8 @@ const hooks = shimHooksFor({
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, UNCONFIRMED_MESSAGE, KEPT_CHANGING_MESSAGE, UNCLEAR_MESSAGE, draftAsNewFile } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
+const { default: SteadyTextarea } = await vite.ssrLoadModule('/src/components/Projects/SteadyTextarea.jsx')
+const isTextBox = element => element.type === SteadyTextarea
 const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
@@ -93,8 +95,8 @@ function editor(props = {}) {
   const find = predicate => elementsOf(view.result.current).find(predicate)
   return {
     view,
-    textarea: () => find(element => element.type === 'textarea'),
-    type: text => find(element => element.type === 'textarea').props.onChange({ target: { value: text } }),
+    textarea: () => find(isTextBox),
+    type: text => find(isTextBox).props.onChange({ target: { value: text } }),
     save: () => find(isSave),
     status: () => find(element => element.props.className === 'knowledge__status')?.props.children,
   }
@@ -252,7 +254,7 @@ test('random sessions double or lose no text, and replace no unseen line without
     client.setQueryData(fileKey(PATH), file())
     const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions' }))
     const find = predicate => elementsOf(view.result.current).find(predicate)
-    const textarea = () => find(element => element.type === 'textarea')
+    const textarea = () => find(isTextBox)
     const look = () => { for (const line of textarea().props.value.split('\n')) seen.add(line) }
     try {
       for (let step = 0; step < 6; step += 1) {
@@ -752,14 +754,14 @@ test('a save refused after the text went back to where it began keeps that text 
   const kept2 = useKeptDraftsReporter(onDirtyChange)
   try {
     const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'edited' } })
     view.rerender()
     let refuse
     server.write = () => new Promise(resolve => { refuse = () => resolve({ error: Object.assign(new Error('The disk is full.'), { status: 507 }) }) })
     all().find(isSave).props.onClick()
     await settle(); view.rerender()
     // Back to where it began while the save is still being sent.
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'v1' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'v1' } })
     refuse()
     await settle(); view.rerender()
     assert.equal(kept.text, 'v1')
@@ -776,19 +778,19 @@ test('a save whose answer never came keeps the later text and says it couldn’t
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
   try {
     const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'edited' } })
     view.rerender()
     let drop
     server.write = content => new Promise(resolve => { drop = () => { accept(content); resolve({ error: new TypeError('Failed to fetch') }) } })
     all().find(isSave).props.onClick()
     await settle(); view.rerender()
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'edited and more' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'edited and more' } })
     // The write landed on the server, but its answer was lost on the way back.
     drop()
     await settle(); view.rerender()
     assert.equal(kept.text, 'edited and more')
     assert.equal(kept.error, UNCONFIRMED_MESSAGE)
-    assert.equal(all().find(element => element.type === 'textarea').props.value, 'edited and more')
+    assert.equal(all().find(isTextBox).props.value, 'edited and more')
   } finally { view.unmount() }
 })
 
@@ -804,7 +806,7 @@ test('a save that finds its file removed offers saving it as a new one, without 
     view.type('my rules')
     globalThis.__knowledge.read = async () => ({ status: 404, body: { detail: 'Not found' } })
     server.write = async () => conflict()
-    elementsOf(view.view.result.current).find(element => element.type === 'textarea').props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
+    elementsOf(view.view.result.current).find(isTextBox).props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
     await settle(); await settle()
     const notes = elementsOf(view.view.result.current).filter(element => element.props.className === 'knowledge__file-note')
     assert.equal(notes.length, 1)
@@ -909,7 +911,7 @@ test('Ctrl+S on a removed file’s draft sends nothing, like the disabled Save',
   const kept = { text: 'my rules', revision: 'r1', base: 'old rules' }
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft() {} }))
   try {
-    elementsOf(view.result.current).find(element => element.type === 'textarea').props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
+    elementsOf(view.result.current).find(isTextBox).props.onKeyDown({ key: 's', ctrlKey: true, preventDefault() {} })
     await settle()
     assert.deepEqual(server.writes, [])
   } finally { view.unmount() }
@@ -989,7 +991,7 @@ test('typing back to the original during a save survives a refetch that returns 
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
   try {
     const all = () => elementsOf(view.result.current)
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'X' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'X' } })
     view.rerender()
     let finish
     server.write = content => new Promise(resolve => { finish = () => resolve({ body: accept(content) }) })
@@ -998,7 +1000,7 @@ test('typing back to the original during a save survives a refetch that returns 
     globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'v1', revision: 'r1' } })
     all().find(isSave).props.onClick()
     await settle(); view.rerender()
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'v1' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'v1' } })
     finish()
     await settle(); view.rerender(); await settle(); view.rerender()
     // The draft builds on r2 now and moved past r1: the stale r1 read can't clear it.
@@ -1015,7 +1017,7 @@ test('a save that failed keeps the draft, even when the text matches a version l
   const view = renderHook(() => FileEditor({ projectId: PROJECT_ID, path: PATH, label: 'Instructions', draft: kept, onDraft: store }))
   const all = () => elementsOf(view.result.current)
   try {
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'mine' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'mine' } })
     view.rerender()
     let refuse
     server.write = () => new Promise(resolve => { refuse = () => resolve(unavailable()) })
@@ -1024,7 +1026,7 @@ test('a save that failed keeps the draft, even when the text matches a version l
     // A collaborator's B arrives by refresh; the person types B while saving.
     client.setQueryData(fileKey(PATH), { content: 'B', revision: 'rB' })
     view.rerender()
-    all().find(element => element.type === 'textarea').props.onChange({ target: { value: 'B' } })
+    all().find(isTextBox).props.onChange({ target: { value: 'B' } })
     view.rerender()
     refuse()
     await settle(); view.rerender(); await settle(); view.rerender()

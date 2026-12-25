@@ -8,7 +8,7 @@
    files too, edited the same way; reference files have no screen of their
    own. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -21,6 +21,7 @@ import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import Button from '../ui/Button.jsx'
 import Notice from '../ui/Notice.jsx'
+import SteadyTextarea from './SteadyTextarea.jsx'
 import './ProjectInstructions.css'
 
 // How long a 'Saved' note stays.
@@ -228,7 +229,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       })
       await fileQuery.refetch()
       const left = draftAfterSave(draftRef.current, saveId, sent, result)
-      setDraft(current => draftAfterSave(current, saveId, sent, result))
+      // Shown before the next key can land: typed into the text from before
+      // the save, it would take the other person's change out again.
+      flushSync(() => setDraft(current => draftAfterSave(current, saveId, sent, result)))
       setStatus(left ? '' : 'Saved')
       await onSaved?.()
     } catch (error) {
@@ -284,7 +287,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         )}
         {pageNote && <div className="knowledge__file-note" role="alert">{failed}</div>}
       </div>
-      <textarea
+      <SteadyTextarea
         aria-label={label}
         value={value}
         rows={rows}

@@ -160,6 +160,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         memberId: membership.query.data?.member_id || '',
         ownerName: ownerName || owner?.display_name || '',
         members: membership.members,
+        fileCap: membership.query.data?.file_cap || null,
       }}
     />
     </>
