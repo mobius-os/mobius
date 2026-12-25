@@ -552,6 +552,7 @@ async def test_a_shared_projects_chat_hears_its_current_instructions_with_every_
 def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db):
   """The turn's opening message carried them, and a compaction can drop it."""
   from app import agent_workspaces, compaction_context, project_knowledge
+  from app.silent_chat_note import PROJECT_CHANGE_RULE, SHARED_PROJECT_CHANGE_RULE
   project = _project(client, auth)
   row = db.get(models.Project, project["id"])
   chat = _bare_chat(db, project["id"])
@@ -560,7 +561,9 @@ def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db
   def restored():
     db.expire_all()
     return compaction_context.compaction_context(db, chat.id, "run", delegated=False)
-  assert restored() == ""
+  # Without rules of its own, a project still has versions to name.
+  bare = restored()
+  assert PROJECT_CHANGE_RULE in bare and str(root) not in bare
   (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
   private = restored()
   assert str(root / project_knowledge.INSTRUCTIONS) in private and str(root / project_knowledge.MEMORY) in private
@@ -572,6 +575,26 @@ def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db
   shared, copy = restored(), agent_workspaces.folder_for(chat.id)
   assert str(copy / project_knowledge.INSTRUCTIONS) in shared and str(root) not in shared
   assert f"own copy of this shared project at {copy}" in shared
+  # It keeps no chat note, so it is told the whole block that names its version.
+  assert SHARED_PROJECT_CHANGE_RULE in shared and PROJECT_CHANGE_RULE not in shared
+
+  # A project can have skills and nothing else.
+  (root / project_knowledge.INSTRUCTIONS).unlink()
+  skills = (f"{project_knowledge.PROJECT_SKILLS}/letters", ".claude/skills/tables")
+  for folder in skills:
+    (root / folder).mkdir(parents=True)
+    (root / folder / "SKILL.md").write_text("# How we do it\n")
+  told = restored()
+  assert f"skills are in {copy / project_knowledge.PROJECT_SKILLS} and {copy / '.claude/skills'}:" in told
+  assert "read again" not in told
+
+  # The copy never gets what the project ignores, so no path of it is named.
+  (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
+  (root / ".gitignore").write_text(f"{project_knowledge.INSTRUCTIONS}\n.claude/\n")
+  told = restored()
+  assert project_knowledge.INSTRUCTIONS not in told and ".claude" not in told
+  assert str(copy / project_knowledge.MEMORY) in told and str(copy / project_knowledge.PROJECT_SKILLS) in told
+  (root / ".gitignore").unlink()
 
   # Someone else's files, whose rules the owner has not turned on.
   row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {}}
