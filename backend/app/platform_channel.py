@@ -23,6 +23,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import subprocess
 from typing import NamedTuple
 import urllib.error
 import urllib.request
@@ -105,19 +106,14 @@ def start_new_install(platform_repo: Path) -> None:
   """A new self-hosted install of official Möbius follows Stable. Called once
   its first owner exists. A choice already saved is kept. Railway has no
   Stable to follow yet, and the origin of a fork or mirror may carry none, so
-  those stay on Main. So does an install whose write fails, rather than
-  failing the owner's creation."""
-  if (
-    STATE_PATH.exists()
-    or platform_activation.deployment_kind() == "railway"
-    or not same_origin(
-      origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}",
-    )
-  ):
+  those stay on Main. So does an install whose origin cannot be read or whose
+  write fails, rather than failing the owner's creation."""
+  if STATE_PATH.exists() or platform_activation.deployment_kind() == "railway":
     return
   try:
-    write_channel(STABLE)
-  except OSError as exc:
+    if same_origin(origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
+      write_channel(STABLE)
+  except (OSError, subprocess.SubprocessError) as exc:
     log.warning("Could not start the new install on Stable: %s", exc)
 
 

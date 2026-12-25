@@ -295,7 +295,7 @@ def test_the_project_prompt_states_its_reach(tmp_path):
   assert "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch, *, queued=False):
+async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1):
   """One turn: a new message, or what waits in the queue."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
@@ -324,7 +324,7 @@ async def _run_turn(chat_id, monkeypatch, *, queued=False):
   run_id = str(uuid.uuid4())
   started = get_writer().submit(PromotePending(chat_id=chat_id, run_token=run_id) if queued else StartTurn(
     chat_id=chat_id, run_token=run_id,
-    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{run_id}"},
+    user_msg={"role": "user", "content": "Look.", "ts": ts, "cid": f"m-{run_id}"},
     title_source="Look.", default_provider="claude",
   )).result(timeout=5)
   create_broadcast(chat_id)
@@ -449,10 +449,16 @@ async def test_a_message_no_agent_was_started_for_counts_as_unseen(client, auth,
     signed_out.setattr(_Provider, "check_auth", lambda *_args: "Not signed in.", raising=False)
     with pytest.raises(ValueError):  # no agent was started
       await _run_turn(chat.id, signed_out)
-  total = lambda: client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
-  assert _unseen(client, auth, chat) == total() > 0
+
+  def opened():
+    return client.get(f"/api/chats/{chat.id}", headers=auth).json()
+  # Read from one response: a refused turn's error can be saved between two.
+  before = opened()
+  assert before["agent_unseen_count"] == before["total"] > 0
   assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
-  assert _unseen(client, auth, chat) == total() - 2  # all but the second question and its reply
+  after = opened()
+  second_question = max(i for i, row in enumerate(after["messages"]) if row["role"] == "user")
+  assert after["agent_unseen_count"] == second_question > 0
 
 
 @pytest.mark.asyncio
@@ -490,6 +496,92 @@ async def test_a_message_queued_while_the_project_was_shared_reaches_the_rooms_a
   assert "And this?" in call["user_message"]
   assert (NOT_GIVEN in call["skill_text"]) is bool(answered)
   assert _unseen(client, auth, chat) == answered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landed", ["above", "below", "above, while the turn loads", "above, as the agent starts"])
+async def test_a_reply_from_before_sharing_that_is_saved_late_stays_out_of_the_room(
+  client, auth, db, monkeypatch, landed,
+):
+  """Sharing stops a running reply, and the owner sends again while it is
+  still being saved. Whether it lands above the room's first message or, with
+  no place there, below it, the next provider's agent is not handed it."""
+  from app import transcript_rows
+  from app.chat_writer import Finalize, StartTurn, get_writer
+  from app.events import build_assistant_message
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  now, stopped = int(time.time() * 1000), str(uuid.uuid4())
+  get_writer().submit(StartTurn(
+    chat_id=chat.id, run_token=stopped, default_provider="claude",
+    user_msg={"role": "user", "content": "Before.", "ts": now, "cid": "before"},
+  )).result(timeout=5)
+  _share(client, auth, project["id"])
+  reply = build_assistant_message([{"type": "text", "content": "The private answer."}])
+
+  def save_late():
+    get_writer().submit(Finalize(
+      chat_id=chat.id, run_token=stopped, snapshot={**reply, "id": stopped},
+    )).result(timeout=5)
+  hooked = {"above, while the turn loads": "place_in_room", "above, as the agent starts": "start_in_room"}.get(landed)
+  if hooked:
+    step = getattr(project_agent_access, hooked)
+    monkeypatch.setattr(project_agent_access, hooked, lambda *args: (save_late(), step(*args))[1])
+  await _run_turn(chat.id, monkeypatch, ts=now + (1 if landed == "below" else 1000))
+  if landed in ("above", "below"):
+    assert _unseen(client, auth, chat) == 1
+    save_late()
+  db.expire_all()
+  replies = [row.get("id") for row in transcript_rows.history(db.get(models.Chat, chat.id))]
+  assert replies.index(stopped) == (2 if landed == "below" else 1)
+  assert _unseen(client, auth, chat) == (1 if landed == "below" else 2)
+
+  transcript_rows.append_many(db, db.get(models.Chat, chat.id), [
+    {"role": "assistant", "content": "The shared answer.", "ts": now + 2000, "id": "answer"},
+    {"role": "assistant", "kind": "compaction", "content": "All of it.", "ts": now + 2001, "id": str(uuid.uuid4())},
+  ])
+  db.commit()
+  message = (await _run_turn(chat.id, monkeypatch))["user_message"]
+  assert "The shared answer." in message
+  assert "private answer" not in message and "Before." not in message
+
+
+@pytest.mark.asyncio
+async def test_a_side_answer_waits_for_the_owners_own_agent(client, auth, db, monkeypatch):
+  """A side question is answered from a session of the owner's own agent, so
+  the room's agent is given none: neither one added before the project was
+  shared, nor one asked before and added after, nor by a handover."""
+  from app import transcript_rows
+  from app.chat_writer import AppendSideQuestion, get_writer
+
+  def added(cid, answer):
+    stored = get_writer().submit(AppendSideQuestion(
+      chat_id=chat.id, cid=cid, question="And?", answer=answer, provider="claude",
+    )).result(timeout=5)
+    assert stored["status"] == "stored"
+
+  async def told():
+    return (await _run_turn(chat.id, monkeypatch))["user_message"]
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
+  added("early", "The early aside.")
+  member = _share(client, auth, project["id"])
+  assert "aside" not in await told()
+  added("later", "The later aside.")
+  assert "aside" not in await told()
+  db.expire_all()
+  transcript_rows.append(db, db.get(models.Chat, chat.id), {
+    "role": "assistant", "kind": "compaction", "content": "All of it.",
+    "ts": int(time.time() * 1000), "id": str(uuid.uuid4()),
+  })
+  db.commit()
+  handed_over = await told()
+  assert "<compacted_chat>" in handed_over and "aside" not in handed_over
+
+  _unshare(client, auth, project["id"], member)
+  _trust(client, auth, project["id"])
+  delivered = await told()
+  assert "The early aside." in delivered and "The later aside." in delivered
 
 
 @pytest.mark.asyncio
@@ -554,6 +646,7 @@ async def test_a_shared_projects_chat_hears_its_current_instructions_with_every_
 def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db):
   """The turn's opening message carried them, and a compaction can drop it."""
   from app import agent_workspaces, compaction_context, project_knowledge
+  from app.silent_chat_note import PROJECT_CHANGE_RULE, SHARED_PROJECT_CHANGE_RULE
   project = _project(client, auth)
   row = db.get(models.Project, project["id"])
   chat = _bare_chat(db, project["id"])
@@ -562,7 +655,9 @@ def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db
   def restored():
     db.expire_all()
     return compaction_context.compaction_context(db, chat.id, "run", delegated=False)
-  assert restored() == ""
+  # Without rules of its own, a project still has versions to name.
+  bare = restored()
+  assert PROJECT_CHANGE_RULE in bare and str(root) not in bare
   (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
   private = restored()
   assert str(root / project_knowledge.INSTRUCTIONS) in private and str(root / project_knowledge.MEMORY) in private
@@ -574,6 +669,26 @@ def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db
   shared, copy = restored(), agent_workspaces.folder_for(chat.id)
   assert str(copy / project_knowledge.INSTRUCTIONS) in shared and str(root) not in shared
   assert f"own copy of this shared project at {copy}" in shared
+  # It keeps no chat note, so it is told the whole block that names its version.
+  assert SHARED_PROJECT_CHANGE_RULE in shared and PROJECT_CHANGE_RULE not in shared
+
+  # A project can have skills and nothing else.
+  (root / project_knowledge.INSTRUCTIONS).unlink()
+  skills = (f"{project_knowledge.PROJECT_SKILLS}/letters", ".claude/skills/tables")
+  for folder in skills:
+    (root / folder).mkdir(parents=True)
+    (root / folder / "SKILL.md").write_text("# How we do it\n")
+  told = restored()
+  assert f"skills are in {copy / project_knowledge.PROJECT_SKILLS} and {copy / '.claude/skills'}:" in told
+  assert "read again" not in told
+
+  # The copy never gets what the project ignores, so no path of it is named.
+  (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
+  (root / ".gitignore").write_text(f"{project_knowledge.INSTRUCTIONS}\n.claude/\n")
+  told = restored()
+  assert project_knowledge.INSTRUCTIONS not in told and ".claude" not in told
+  assert str(copy / project_knowledge.MEMORY) in told and str(copy / project_knowledge.PROJECT_SKILLS) in told
+  (root / ".gitignore").unlink()
 
   # Someone else's files, whose rules the owner has not turned on.
   row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {}}

@@ -317,6 +317,7 @@ import {
   progressRailViewModel,
 } from './goalProgress.js'
 import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
+import ChatPictures from './ChatPictures.jsx'
 import './ChatView.css'
 
 // Cards above the chat box that only a `/btw` question or a large upload opens.
@@ -433,6 +434,8 @@ export default function ChatView({
   onNewChatSubmit,
   onNewChatChoice,
   onNewChatRetry,
+  // The project whose tab this chat is in, known before the chat exists.
+  projectId = null,
   // `/new` and `/clear`: Shell starts the chat (startChatFromCommand) and
   // resolves true once it exists.
   onNewChatCommand = null,
@@ -2144,9 +2147,12 @@ export default function ChatView({
 
   const requestModelRecovery = useCallback(err => {
     if (!canRecoverModel || !isModelSelectionRequiredFailure(err)) return false
+    // Standalone embeds don't receive the shell's model-change event. A
+    // refusal can be the first sign the cached catalogue is out of date.
+    void modelQueries.registry.invalidate(queryClient)
     setModelSelectionRequest(request => request + 1)
     return true
-  }, [canRecoverModel])
+  }, [canRecoverModel, queryClient])
 
   useLayoutEffect(() => {
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
@@ -2338,8 +2344,6 @@ export default function ChatView({
     onQuestionResponseStart: handleQuestionResponseStart,
     onContextUsage: setLiveContext,
     onSteeredIntoTurn: ({
-      ts,
-      content,
       messages: steeredBatch,
       assistantMessageId,
       nextAssistantMessageId,
@@ -2366,25 +2370,13 @@ export default function ChatView({
       // Whether it pins or holds, the row gets the same permanent bottom
       // reservation as a normal send.
       //
-      // Current backends carry a non-empty `messages` array, each row with its
-      // stable cid (card-221: every row carries one). During rolling deploys an
-      // older stream may still send only the legacy single-row `{ts, content}`
-      // shape; render that too so a steered message is not dropped.
-      const steeredSource = Array.isArray(steeredBatch) && steeredBatch.length > 0
-        ? steeredBatch
-        : (content ? [{ ts, content }] : [])
-      const steeredMessages = steeredSource
-        .map((m, i) => {
-          const tsv = m?.ts ?? (ts != null ? ts + i : Date.now() + i)
-          return {
-            ...m,
-            role: 'user',
-            content: m?.content || '',
-            ts: tsv,
-            cid: m?.cid ?? null,
-            steered: true,
-          }
-        })
+      // Every row is durable, with its own timestamp and stable cid.
+      const steeredMessages = steeredBatch.map(m => ({
+        ...m,
+        role: 'user',
+        content: m.content || '',
+        steered: true,
+      }))
       // Internal carriers still seal the stream, but are not owner sends and
       // must not acquire a visible-row pin or advance drawer activity.
       const visibleSteeredMessage = steeredMessages.find(m => !m.hidden)
@@ -4262,14 +4254,14 @@ export default function ChatView({
           }
         }
         // Mid-turn steer: the backend delivered the send into the live provider
-        // turn. Where the row LIVES right now is what `cut_deferred` states.
+        // turn. The row stays queued until the authoritative cut.
         if (result?.status === 'steered') {
           if (directSteer) {
             // The row is already visible on the inline steering surface. Keep
             // its durable reserve and cid-keyed intent until the authoritative
             // cut moves that same row into transcript history; response and
             // SSE delivery can arrive in either order.
-          } else if (result.cut_deferred) {
+          } else {
             // The transcript split waits for provider acknowledgement, so the
             // row is STILL queued server-side and its tray entry stays.
             // Resolve THIS send's own row: confirm it by cid against the
@@ -4288,10 +4280,6 @@ export default function ChatView({
             })
             // Its cid-keyed intent remains beside the durable queued row until
             // the cut consumes both, regardless of response/event order.
-          } else {
-            // Compatibility with an older immediate-cut backend: the row is in
-            // the transcript and `steered_into_turn` renders it inline.
-            pendingQueue.cancelByCid(queuedMsg.cid)
           }
         }
         if (result?.status === 'queued' || result?.status === 'steered') {
@@ -4319,9 +4307,7 @@ export default function ChatView({
         // Invariant: every observable queue-path status must resolve
         // the optimistic entry's in-flight flag. queued/steered/started
         // each clear it above, unconditionally, via confirmQueued or
-        // cancelByCid — including BOTH steered branches (confirmQueued when
-        // the cut is deferred, cancelByCid when the route already split), so
-        // no response shape can slip through leaving the mark set. Any
+        // cancelByCid, so no response shape can leave the mark set. Any
         // other status — e.g. streamSend's `not_steered` — leaves the
         // entry as an ordinary queued row, so clear the flag here or it
         // leaks forever and a later hydrate would wrongly preserve it.
@@ -5111,7 +5097,7 @@ export default function ChatView({
   })
 
   const { dispatchMobiusChatCommand } = useChatCommands({
-    chatId, chatInfo, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
+    chatId, chatInfo, projectId, provisionalNewChat, onNewChatCommand, runCompactCommand, sideQuestions,
     setSendFailure, setComposerInput, inputValueRef,
     openContextPanel: () => showPanel('context'),
   })
@@ -5695,10 +5681,8 @@ export default function ChatView({
   // turn. The backend force-steers (bypassing the
   // steer_enabled opt-in) for BOTH providers; the rows render inline when the
   // `steered_into_turn` SSE event reports the transcript split (onSteeredIntoTurn
-  // above), and THAT is when they leave the local tray. Codex splits at the
-  // route, so the split is already done when the POST resolves; Claude splits at
-  // its next content-block boundary, so its 202 comes back `cut_deferred` and
-  // the rows stay durably queued—but presentation-reserved—until the cut lands.
+  // above), and THAT is when they leave the local tray. Until the cut lands the
+  // rows stay durably queued but presentation-reserved.
   // The shared force-steer core: given serverTs-CONFIRMED queue rows (in
   // queue order), reserve them from further queue actions, POST one
   // force_steer selecting them by cid, and reconcile the accepted cut. The
@@ -5799,18 +5783,9 @@ export default function ChatView({
         })),
       })
       if (result?.status === 'steered') {
-        if (result.cut_deferred) {
-          // The handle owns provider settlement. Keep accepted rows reserved
-          // (and therefore out of the tray) until onSteeredIntoTurn retires
-          // them at the authoritative cut.
-        } else if (Array.isArray(result.pending_messages)) {
-          // Compatibility with an older immediate-cut backend.
-          pendingQueue.hydrate(result.pending_messages, { revision: result.pending_revision })
-        } else {
-          // A backend that echoes no queue at all: remove exactly the steered
-          // cids.
-          for (const c of consumePendingCids) pendingQueue.cancelByCid(c)
-        }
+        // The handle owns provider settlement. Keep accepted rows reserved
+        // (and therefore out of the tray) until onSteeredIntoTurn retires
+        // them at the authoritative cut.
         // This can expose the row's already-durable enqueue recency
         // immediately. The later steered_into_turn event refreshes again at
         // the authoritative transcript cut, when steer recency itself moves.
@@ -7913,13 +7888,22 @@ export default function ChatView({
       </div>
     </div>
   )
+  // The running answer goes last; what it shares with its saved copy counts once.
+  const readLoadedPictures = () => ({
+    messages: [...messagesRef.current, { role: 'assistant', blocks: streamItems }],
+    offset: offsetRef.current,
+    end: offsetRef.current + messagesRef.current.length,
+    newer: hasUnloadedNewerRef.current,
+  })
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one. Other previews opened inside
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
       onInternalNav={internalNav}>
-      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
+        <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
+      </SentAttachmentPreviews.Provider>
     </HelperPanelHost>
   </PaneHostProvider>
 }

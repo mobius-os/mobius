@@ -275,10 +275,6 @@ def steered_into_turn_event(
       }
       for msg in stored_messages
     ],
-    # Backward-compatible shape for any existing client still expecting a
-    # single steered row.
-    "ts": stored_messages[-1].get("ts"),
-    "content": stored_messages[-1].get("content", ""),
     **(
       {"assistant_message_id": assistant_message_id}
       if assistant_message_id else {}
@@ -358,8 +354,8 @@ class ChatEventSink:
   # publish_question()'s save-before-broadcast barrier instead.)
   _IMMEDIATE_SAVE_TYPES = frozenset(
     {
-      "context_compacted", "tool_start", "tool_end", "task_start",
-      "task_done", "secure_input_request", "secure_input_settled", "error",
+      "context_compacting", "context_compacted", "tool_start", "tool_end",
+      "task_start", "task_done", "secure_input_request", "secure_input_settled", "error",
     }
   )
 

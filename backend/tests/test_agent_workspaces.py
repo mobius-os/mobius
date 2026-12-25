@@ -966,6 +966,159 @@ def test_a_copy_cut_short_gives_its_room_back(client, auth, db, monkeypatch):
   assert (ws.folder / "b.md").read_text() == "b"
 
 
+def _held_copies(monkeypatch, *, first_fails=False):
+  """Copies that wait to be let go, so one can be overlapped: (each one's
+  folder, the event that lets them go)."""
+  import threading
+  seed, begun, go = agent_workspaces._seed, [], threading.Event()
+
+  def held(ws):
+    begun.append(ws.folder)
+    first = len(begun) == 1
+    assert go.wait(20)
+    seed(ws)
+    if first and first_fails:
+      raise OSError("the first copy failed")
+
+  monkeypatch.setattr(agent_workspaces, "_seed", held)
+  return begun, go
+
+
+async def _until(condition):
+  async with asyncio.timeout(20):
+    while not condition():
+      await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_a_message_sent_after_stop_waits_for_the_copy_still_being_made(client, auth, db, monkeypatch, first_fails):
+  """Stop frees the chat but not the copy: a second copy in the same folder
+  deleted files the first was still writing."""
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-resend-{first_fails}-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  begun, go = _held_copies(monkeypatch, first_fails=first_fails)
+
+  async def overlap():
+    stopped = asyncio.create_task(agent_workspaces.prepare(chat_id))
+    await _until(lambda: begun)
+    stopped.cancel()  # however the first run ends, its copy runs on
+    resent = asyncio.create_task(agent_workspaces.prepare(chat_id))
+    await asyncio.sleep(0.1)
+    assert len(begun) == 1 and not resent.done()
+    go.set()
+    return await resent
+
+  ws = asyncio.run(overlap())
+  assert len(begun) == (2 if first_fails else 1)
+  assert (ws.folder / "README.md").read_text() == "# Team\n"
+  assert not agent_workspaces._needs_seeding(ws) and not agent_workspaces._copying
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_a_message_sent_after_stop_needs_room_for_one_copy(client, auth, db, monkeypatch, first_fails):
+  """There is room for one copy, not for two. The stopped run already
+  reserved the one being made; if it fails, the new message reserves its own."""
+  from app import chat as chat_mod
+  from app.resource_pressure import MIB
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-room-{first_fails}-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  stopped, resent = f"stopped-{chat_id}", f"resent-{chat_id}"
+  db.add_all([
+    models.ChatRun(id=stopped, chat_id=chat_id, status="stopped", provider="claude"),
+    models.ChatRun(id=resent, chat_id=chat_id, status="running", provider="claude"),
+  ])
+  db.commit()
+  _measured_free(monkeypatch, 742)
+  monkeypatch.setattr(agent_workspaces, "bytes_to_copy", lambda chat_id: (
+    250 * MIB if agent_workspaces._needs_seeding(agent_workspaces._workspace_for(chat_id)) else 0))
+  begun, go = _held_copies(monkeypatch, first_fails=first_fails)
+  started = []
+
+  async def provider(*_args, run_token, **_kwargs):
+    started.append(run_token)
+    return chat_mod.chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
+
+  monkeypatch.setattr(chat_mod, "_run_chat_impl", provider)
+
+  async def overlap():
+    first = asyncio.create_task(chat_mod.run_chat([], chat_id=chat_id, run_token=stopped))
+    await _until(lambda: begun)
+    second = asyncio.create_task(chat_mod.run_chat([], chat_id=chat_id, run_token=resent))
+    await asyncio.sleep(0.2)
+    assert not second.done()
+    go.set()
+    await asyncio.gather(first, second)
+
+  asyncio.run(overlap())
+  db.expire_all()
+  assert resent in started and db.get(models.ChatRun, resent).park_reason is None
+  assert len(begun) == (2 if first_fails else 1)
+
+
+def test_a_stopped_runs_last_publish_keeps_what_the_next_run_took_in(client, auth, db, monkeypatch):
+  """Both work in one copy. A teammate's new file, taken in between the
+  stopped run's scan and its look at the bases, was published as removed."""
+  import threading
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  stopped = _ws(db, project, "agent-last-publish")
+  resent = asyncio.run(agent_workspaces.prepare(stopped.chat_id))
+  read_bases, scanned, go = agent_workspaces._read_bases, threading.Event(), threading.Event()
+
+  def paused(ws):
+    if ws is stopped and not scanned.is_set():
+      scanned.set()
+      assert go.wait(20)
+    return read_bases(ws)
+
+  monkeypatch.setattr(agent_workspaces, "_read_bases", paused)
+
+  async def overlap():
+    last = asyncio.create_task(agent_workspaces.step(stopped, take_in=False))
+    await _until(scanned.is_set)
+    pm.apply_changes(
+      project_id=project, root=root, actor_key="member:mo", display_name="Mo",
+      changes=[pm.Change("plan.md", b"Mo's plan\n", None)],
+    )
+    first = asyncio.create_task(agent_workspaces.step(resent))
+    await asyncio.wait([first], timeout=1)
+    go.set()
+    await asyncio.gather(last, first)
+
+  asyncio.run(overlap())
+  assert (root / "plan.md").read_text() == "Mo's plan\n" == (resent.folder / "plan.md").read_text()
+
+
+def test_a_stopped_run_that_ends_late_leaves_the_next_run_its_copy(client, auth, db, monkeypatch):
+  """The next run's changes keep publishing between tool calls, no build
+  starts on them half done, and nothing calls its copy finished while it works."""
+  from app import project_autobuild
+  monkeypatch.setattr(project_autobuild, "ENABLED", True)
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-late-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+
+  async def overlap():
+    stopped, resent = agent_workspaces.session(chat_id), agent_workspaces.session(chat_id)
+    await stopped.__aenter__()
+    ws = await resent.__aenter__()
+    (ws.folder / "app.py").write_text("half done\n")
+    await agent_workspaces.step(ws, take_in=False)
+    await stopped.__aexit__(None, None, None)
+    assert agent_workspaces.active(chat_id) is ws and project_autobuild._holds[project]
+    assert not agent_workspaces._clean_marker(ws).exists()
+    await resent.__aexit__(None, None, None)
+    assert agent_workspaces.active(chat_id) is None and project not in project_autobuild._holds
+    assert agent_workspaces._clean_marker(ws).exists()
+
+  try:
+    asyncio.run(overlap())
+  finally:
+    project_autobuild.reset_for_tests()
+
+
 def test_a_chat_outside_shared_projects_has_no_copy_to_make(client, auth, db):
   project, _none = _project(client, auth, shared=False)
   chat_id = f"agent-solo-{project[:8]}"
@@ -1041,6 +1194,45 @@ def test_a_waiting_card_offers_continue_anyway_only_when_it_could_help(client, a
   ]
   assert f"own copy of the shared project needs about {copy_mib} MiB" in note["message"]
   assert note["pause"].get("can_continue", True) is offered
+
+
+def _waiting_card(db, chat_id):
+  from app import transcript_rows
+  db.expire_all()
+  [note] = [
+    block for row in transcript_rows.history(db.get(models.Chat, chat_id))
+    for block in row.get("blocks") or [] if block["type"] == "error"
+  ]
+  return note
+
+
+def test_a_waiting_card_offers_continue_anyway_once_it_would_work(client, auth, db, monkeypatch):
+  """The owner frees some room: not enough for the turn to start by itself,
+  but enough for Continue anyway. The one saved card follows, both ways."""
+  from datetime import datetime
+  from app import chat as chat_mod, chat_waits
+  project, _mo = _project(client, auth)
+  _measured_free(monkeypatch, 400)
+  run, started = _shared_run(db, monkeypatch, project, "agent-freed", copy_mib=350)
+  chat_id, run_id = run.chat_id, run.id
+  before = _waiting_card(db, chat_id)
+  assert not started and before["pause"]["can_continue"] is False
+  told = []
+  monkeypatch.setattr(chat_waits, "_broadcast_changed", told.append)
+
+  def checked_again(free_mib):
+    _measured_free(monkeypatch, free_mib)
+    db.get(models.ChatRun, run_id).parked_until = datetime(2026, 1, 1)
+    db.commit()
+    assert list(asyncio.run(chat_mod.sweep_reset_parks(db)).resolved) == []
+    return _waiting_card(db, chat_id)
+
+  assert checked_again(405) == before and told == []  # the same answer: nothing saved
+  freed = checked_again(500)
+  assert "can_continue" not in freed["pause"] and freed["pause"]["parked_at"] == before["pause"]["parked_at"]
+  assert "500 MiB" in freed["message"] and freed["message"].endswith("Your message is saved.")
+  assert told == [chat_id]
+  assert checked_again(400) == before
 
 
 def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
@@ -1427,6 +1619,128 @@ def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new
   assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
   assert (root / "e.txt").read_text() == "dee\n" and (root / "b.txt").exists()
   assert [(r.kind, r.prior_path) for r in _rows(db, project) if r.path == "e.txt"] == [("path_moved", "d.txt")]
+
+
+@pytest.mark.parametrize("old, new", [("app.py", "main.py"), ("zeta.py", "main.py")])
+@pytest.mark.parametrize("take_in", [True, False])
+def test_a_removal_that_follows_a_rename_onto_a_file_of_the_agents_own_publishes_in_either_order(
+    client, auth, db, old, new, take_in):
+  project, mo = _project(client, auth, files={old: FILE, "README.md": "# Team\n"})
+  agent = _ws(db, project, "agent-replaces")
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": old, "to_path": new}).status_code == 200
+  (agent.folder / old).unlink()
+  (agent.folder / new).write_text("something else entirely\n")
+  (agent.folder / "other.md").write_text("beside it\n")
+  _step(agent, take_in=take_in)
+  root = _root(db, project)
+  assert not (root / old).exists()
+  assert (root / new).read_text() == "something else entirely\n"
+  assert (root / "other.md").read_text() == "beside it\n"
+  _step(agent, take_in=take_in)
+  (agent.folder / new).write_text("something else again\n")
+  _step(agent, take_in=take_in)
+  assert (root / new).read_text() == (agent.folder / new).read_text() == "something else again\n"
+
+
+def _lose_version(project, text):
+  project_versions._blob_path(project, _rev(text)).unlink()
+
+
+def test_a_change_whose_base_is_gone_holds_back_only_its_own_file(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-base")
+  root = _root(db, project)
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=README.md", headers=mo, json={
+    "content": "# Team, by Mo\n", "expected_revision": _rev("# Team\n"), "opened_revision": _rev("# Team\n"),
+  }).status_code == 200
+  _lose_version(project, FILE)
+  mine = FILE.replace("one", "one by the agent")
+  (agent.folder / "app.py").write_text(mine)
+  (agent.folder / "other.md").write_text("beside it\n")
+  for _ in range(2):
+    report = _step(agent)
+    assert report.unheld == ["app.py"] and report.waiting == []
+    assert "app.py" in report.note() and "new name" in report.note()
+    assert (root / "app.py").read_text() == theirs and (agent.folder / "app.py").read_text() == mine
+  assert (root / "other.md").read_text() == "beside it\n"
+  assert (agent.folder / "README.md").read_text() == "# Team, by Mo\n"
+  # The way out the note gives.
+  (agent.folder / "app.py").rename(agent.folder / "app-mine.py")
+  report = _step(agent)
+  assert report.unheld == []
+  assert (root / "app-mine.py").read_text() == mine
+  assert (root / "app.py").read_text() == (agent.folder / "app.py").read_text() == theirs
+
+
+def test_a_change_whose_base_is_gone_is_named_as_the_agent_knows_it_after_a_rename(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-moved")
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / "app.py").write_text(FILE.replace("one", "one by the agent"))
+  (agent.folder / "other.md").write_text("beside it\n")
+  assert _step(agent).unheld == ["app.py"]
+  root = _root(db, project)
+  assert (root / "other.md").exists() and (root / "main.py").read_text() == theirs
+  (agent.folder / "app.py").rename(agent.folder / "app-mine.py")
+  assert _step(agent).unheld == []
+  assert (root / "app-mine.py").read_text() == FILE.replace("one", "one by the agent")
+  assert (root / "main.py").read_text() == (agent.folder / "main.py").read_text() == theirs
+
+
+@pytest.mark.parametrize("old, new", [("app.py", "main.py"), ("zeta.py", "main.py")])
+def test_moving_a_left_out_change_onto_the_renamed_file_keeps_a_teammates_later_edit(client, auth, db, old, new):
+  project, mo = _project(client, auth, files={old: FILE, "README.md": "# Team\n"})
+  agent = _ws(db, project, "agent-moves-over")
+  root = _root(db, project)
+
+  def mo_writes(path, was, text):
+    assert client.put(f"/api/projects/{project}/file?path={path}", headers=mo, json={
+      "content": text, "expected_revision": _rev(was), "opened_revision": _rev(was),
+    }).status_code == 200
+
+  theirs = FILE.replace("five", "five by Mo")
+  mo_writes(old, FILE, theirs)
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": old, "to_path": new}).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / old).write_text(FILE.replace("one", "one by the agent"))
+  assert _step(agent).unheld == [old]
+  assert (agent.folder / new).read_text() == theirs
+  later = theirs.replace("three", "three by Mo")
+  mo_writes(new, theirs, later)
+  # The agent puts its change into the renamed file and removes the old one.
+  (agent.folder / new).write_text(theirs.replace("one", "one by the agent"))
+  (agent.folder / old).unlink()
+  both = later.replace("one", "one by the agent")
+  for _ in range(2):
+    _step(agent)
+    assert (root / new).read_text() == (agent.folder / new).read_text() == both
+    assert not (root / old).exists() and not (agent.folder / old).exists()
+
+
+def test_a_rename_alone_needs_no_kept_base(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-rename")
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / "app.py").rename(agent.folder / "main.py")
+  assert _step(agent).unheld == []
+  assert not (_root(db, project) / "app.py").exists()
+  assert (_root(db, project) / "main.py").read_text() == (agent.folder / "main.py").read_text() == theirs
 
 
 def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):
@@ -2056,6 +2370,36 @@ def test_a_members_copy_from_before_this_rule_loses_the_older_history_and_keeps_
   _git(again.folder, "commit", "-qm", "mine")
   asyncio.run(agent_workspaces.prepare(ws.chat_id))
   assert _git(again.folder, "log", "-1", "--format=%s") == "mine"
+
+
+def test_a_message_sent_after_stop_waits_for_the_older_history_being_replaced(client, auth, db, monkeypatch):
+  import threading
+  project, _mo = _project(client, auth)
+  _history_with_a_removed_password(_root(db, project))
+  ws = _member_ws(db, project, "mo-old-stopped")
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": project, "sharing_rule": 2}))
+  replace, begun, go = agent_workspaces._forget_older_history, [], threading.Event()
+
+  def held(ws):
+    begun.append(ws.folder)
+    assert go.wait(20)
+    replace(ws)
+
+  monkeypatch.setattr(agent_workspaces, "_forget_older_history", held)
+
+  async def overlap():
+    stopped = asyncio.create_task(agent_workspaces.prepare(ws.chat_id))
+    await _until(lambda: begun)
+    stopped.cancel()
+    resent = asyncio.create_task(agent_workspaces.prepare(ws.chat_id))
+    await asyncio.sleep(0.1)
+    assert len(begun) == 1 and not resent.done()
+    go.set()
+    return await resent
+
+  again = asyncio.run(overlap())
+  assert len(begun) == 1 and not agent_workspaces._copying
+  assert _git(again.folder, "log", "--format=%s") == "remove the password"
 
 
 def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(client, auth, db):
@@ -3018,10 +3362,9 @@ def test_a_member_is_never_told_the_title_of_the_owners_chat(client, auth, db):
   assert shown() == db.query(models.Owner).first().username
 
 
-def test_a_chat_whose_idle_copy_was_reclaimed_is_told_to_read_again(client, auth, db):
+def _reclaimed(db, project, chat_id):
+  """A chat that had a turn, whose copy was reclaimed since."""
   from app.chat_writer import create_chat
-  project, _mo = _project(client, auth)
-  chat_id = f"reclaimed-{project[:8]}"
   db.add(create_chat(id=chat_id, title="Agent", project_id=project, messages=[
     {"role": "user", "content": "Read app.py."}, {"role": "assistant", "content": "Done."},
   ]))
@@ -3031,7 +3374,29 @@ def test_a_chat_whose_idle_copy_was_reclaimed_is_told_to_read_again(client, auth
   past = time.time() - 3600
   os.utime(ws.meta / "workspace.json", (past, past))
   assert asyncio.run(agent_workspaces.reclaim_idle(60)) > 0
+  return ws
+
+
+def test_a_chat_whose_idle_copy_was_reclaimed_is_told_to_read_again(client, auth, db):
+  project, _mo = _project(client, auth)
+  ws = _reclaimed(db, project, f"reclaimed-{project[:8]}")
   assert "copy was made anew" in _run_once(ws, starts=False)
   assert "copy was made anew" in _run_once(ws)
   assert _run_once(ws) is None
   assert _run_once(_ws(db, project, "first-turn")) is None  # it read nothing before
+
+
+def test_a_new_copy_finished_after_stop_is_still_said_to_be_new(client, auth, db, monkeypatch):
+  project, _mo = _project(client, auth)
+  ws = _reclaimed(db, project, f"stopped-copy-{project[:8]}")
+  begun, go = _held_copies(monkeypatch)
+
+  async def stop():
+    stopped = asyncio.create_task(agent_workspaces.prepare(ws.chat_id))
+    await _until(lambda: begun)
+    stopped.cancel()
+    go.set()
+    await agent_workspaces.copying_ended(ws.chat_id)
+  asyncio.run(stop())
+  assert "copy was made anew" in _run_once(ws)
+  assert len(begun) == 1
