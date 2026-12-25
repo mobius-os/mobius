@@ -138,18 +138,20 @@ export default function ProjectCreateMenu({
   useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: importOpen ? closeImport : closeDialog })
   // Each screen replaces the one before it, focused control included: going on
   // focuses the new screen's first control, and going back the control that
-  // opened the screen just left (its `data-opens`).
+  // opened the screen just left (its `data-opens`). An open Import menu goes
+  // with its screen, also when a finished install replaces it.
   const screen = summary ? 'summary' : asking ? 'access' : view
   const shownScreenRef = useRef(null)
   useLayoutEffect(() => {
     const left = shownScreenRef.current
     shownScreenRef.current = open ? screen : null
     if (!open || !left || left === screen) return
+    closeImport()
     const opener = cardRef.current.querySelector(`[data-opens~="${left}"]:not(:disabled)`)
     const target = opener || firstItemRef.current || cardRef.current
     target.focus({ preventScroll: true })
     target.scrollIntoView({ block: 'nearest' })
-  }, [open, screen])
+  }, [open, screen, closeImport])
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
   function checkedHandle(raw) {
