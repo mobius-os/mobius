@@ -110,6 +110,24 @@ setInterval(() => {
   await expect(box).not.toContainText(/Again|Sent|Forged/)
 })
 
+test('a key press counts as a tap only once the reader is in the block', async ({ page }) => {
+  // A dialog takes the keyboard by itself in browsers that let a frame do so.
+  const chat = await openChat(page, live('Grabby', `<button id="use">Use this</button><dialog id="ask"><button id="yes" autofocus>Yes</button></dialog><script>
+use.onclick = yes.onclick = () => mobius.draft('Tapped')
+use.focus(); setTimeout(() => ask.showModal(), 900); setTimeout(() => ask.close(), 1800)
+</script>`))
+  const inside = chat.locator('.md-live').frameLocator('iframe')
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('a b c d e f g h i j k l', { delay: 80 })
+  await page.waitForTimeout(600)
+  await expect(box).not.toContainText('Tapped')
+  await inside.locator('#use').click()
+  await expect(box).toContainText('Tapped')
+  await inside.locator('#use').press('Enter')
+  await expect(box).toContainText(/Tapped\s*Tapped/)
+})
+
 test('a 3D block gets the 3D library, one that breaks says so, and none opens another site', async ({ page }) => {
   const answered = []
   page.on('response', response => { if (response.url().includes('example.com')) answered.push(response.url()) })

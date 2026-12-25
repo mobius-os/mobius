@@ -36,13 +36,25 @@ svg,canvas,img{display:block;max-width:100%}
 // Runs first in the frame, then leaves the page. `mobius.draft` offers text for
 // the message box, once per real tap or key press on something in the block. The
 // key signs that offer: the block's own code cannot read it or fake the tap.
+// Some browsers let a frame take the keyboard while the reader types elsewhere
+// (Chrome 151; 159 does not), and a space typed on a button is a real click. So
+// code here moves focus only while the reader is in the block, and a key press
+// counts only after they tapped or tabbed into it.
 const script = key => `(key=>{
 document.currentScript.remove()
-let tapped=-Infinity
+let tapped=-Infinity,inside=false
 const now=performance.now.bind(performance)
 const send=parent.postMessage.bind(parent)
 const post=message=>send({mobiusLive:message},'*')
-addEventListener('click',event=>{if(event.isTrusted)tapped=now()},true)
+const focused=document.hasFocus.bind(document)
+for(const[owner,name]of[[globalThis,'focus'],[HTMLElement.prototype,'focus'],[SVGElement.prototype,'focus'],[HTMLInputElement.prototype,'select'],[HTMLTextAreaElement.prototype,'select']]){
+const take=owner[name]
+owner[name]=function(...options){if(focused())take.apply(this,options)}}
+addEventListener('blur',event=>{if(event.target===globalThis)inside=false},true)
+addEventListener('keyup',event=>{if(event.isTrusted&&event.key==='Tab')inside=true},true)
+addEventListener('click',event=>{if(!event.isTrusted)return
+if(event.detail)inside=true
+if(inside)tapped=now()},true)
 globalThis.mobius={draft:text=>{if(now()-tapped<1000){tapped=-Infinity;post({draft:String(text),key})}}}
 addEventListener('error',event=>post({error:event.message||'It stopped.'}))
 addEventListener('unhandledrejection',event=>post({error:String(event.reason?.message||event.reason)}))
