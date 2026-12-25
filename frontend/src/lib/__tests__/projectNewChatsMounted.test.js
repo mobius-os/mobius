@@ -62,6 +62,15 @@ test('New chat comes back to the blank left in a closed tab, but not to one used
   assert.equal(await tabs(page).count(), 1)
 })
 
+test('/new typed before the chat exists asks for a chat in its project', { skip }, async () => {
+  const page = await open({ hold: 1 }, DESKTOP)
+  await newChat(page).click()
+  await send(page, '/new Plan the beds')
+  await page.waitForFunction(() => window.server.commands.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.server.commands), [{ projectId: 'garden', settings: null, firstMessage: 'Plan the beds' }])
+  assert.deepEqual(await page.evaluate(() => window.server.sent), [])
+})
+
 test('a message sent before the chat exists goes out once it does, and a failed start can be retried', { skip }, async () => {
   const page = await open({ hold: 1 }, DESKTOP)
   await newChat(page).click()
