@@ -403,6 +403,78 @@ def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared)
   assert _direct_changes(db, shared["project"]) == [".gitignore"]
 
 
+@pytest.mark.parametrize("rule", ["src/**.txt", "src/a**.txt"])
+def test_stars_in_a_filename_do_not_hide_files_in_subfolders(tmp_path, rule):
+  from app import project_builders, project_scan
+  root = tmp_path / "project"
+  (root / "src/archive").mkdir(parents=True)
+  (root / "src/archive/note.txt").write_text("nested")
+  (root / "src/abc.txt").write_text("direct")
+  (root / ".gitignore").write_text(rule)
+  files = project_scan.scan(root).files
+  assert "src/archive/note.txt" in files
+  assert "src/abc.txt" not in files
+  out = tmp_path / "out"
+  project_builders._copy_project_sources(root, out)
+  assert (out / "src/archive/note.txt").read_text() == "nested"
+  assert not (out / "src/abc.txt").exists()
+
+
+@pytest.mark.parametrize("rule", ["src/**", "src/**/*.txt", "**/note.txt"])
+def test_recursive_stars_still_match_nested_files(rule):
+  from app import project_scan
+  assert project_scan.IgnoreRules(rule).ignores("src/archive/note.txt")
+
+
+def _scanned_and_copied(tmp_path, rule, paths):
+  from app import project_builders, project_scan
+  root = tmp_path / "project"
+  for path in paths:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(path)
+  (root / ".gitignore").write_text(rule)
+  out = tmp_path / "out"
+  project_builders._copy_project_sources(root, out)
+  return set(project_scan.scan(root).files), {path for path in paths if (out / path).exists()}
+
+
+@pytest.mark.parametrize("rule", [
+  "src/***/note.txt", "src/****/note.txt", "src/a***/note.txt", "src/a**/note.txt"])
+def test_a_run_of_stars_before_a_slash_spans_folders(tmp_path, rule):
+  nested = {"src/archive/note.txt", "src/archive/older/note.txt"}
+  files, copied = _scanned_and_copied(tmp_path, rule, [*nested, "src/keep.txt"])
+  assert not files & nested and not copied & nested
+  assert "src/keep.txt" in files and "src/keep.txt" in copied
+
+
+@pytest.mark.parametrize("rule", ["src/a**", "src/a***"])
+def test_stars_ending_after_a_literal_prefix_match_files_in_a_reincluded_folder(tmp_path, rule):
+  # Git matches src/a** against each file too, so re-including the folder
+  # does not bring its files back.
+  nested = {"src/archive/note.txt", "src/archive/older/note.txt"}
+  files, copied = _scanned_and_copied(tmp_path, rule + "\n!src/archive/\n", [*nested, "src/keep.txt"])
+  assert not files & nested and not copied & nested
+  assert "src/keep.txt" in files and "src/keep.txt" in copied
+
+
+def test_a_folder_is_judged_by_itself_not_by_an_invented_child(tmp_path):
+  # src/***/? matches one-letter names at any depth under src, as src/a, but
+  # not src itself: Git keeps the longer names, so scan and preview do too.
+  from app import agent_workspaces, project_scan
+  kept = {"src/keep.txt", "src/sub/keep.txt"}
+  files, copied = _scanned_and_copied(tmp_path, "src/***/?", [*kept, "src/a", "src/sub/b"])
+  assert files - {".gitignore"} == copied - {".gitignore"} == kept
+  root = tmp_path / "project"
+  seeded, _size = agent_workspaces._seed_files(root, project_scan.IgnoreRules.for_root(root))
+  assert set(seeded) - {".gitignore"} == kept
+
+
+def test_stars_after_another_wildcard_stay_in_one_folder(tmp_path):
+  notes = {"src/archive/note.txt", "src/archive/deeper/note.txt"}
+  files, copied = _scanned_and_copied(tmp_path, "src/a?**/note.txt", notes)
+  assert files & notes == copied & notes == {"src/archive/deeper/note.txt"}
+
+
 def test_direct_edits_in_data_and_build_folders_are_followed_and_credentials_are_not(client, auth, db, shared):
   root = _root(db, shared["project"])
   for folder in ("data", "build", "uploads", ".ssh"):

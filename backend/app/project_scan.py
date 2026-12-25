@@ -95,10 +95,15 @@ class IgnoreRules:
   """The project's root ``.gitignore``, for the common pattern forms:
   comments, ``!`` negation, a trailing ``/`` for folders only, a leading or
   inner ``/`` anchoring to the root, and ``*``, ``?``, ``**`` wildcards.
-  Nested ``.gitignore`` files are not read."""
+  Nested ``.gitignore`` files are not read.
 
-  def __init__(self, text: str = ""):
-    self.text = text
+  ``git_star_runs=False`` gives the matcher used before runs of stars were
+  read as Git reads them (``_compile_before_git_star_runs``), for telling what
+  an earlier workspace sharing rule kept private."""
+
+  def __init__(self, text: str = "", *, git_star_runs: bool = True):
+    compile_ = self._compile if git_star_runs else self._compile_before_git_star_runs
+    self.text = text  # as read, so a later reader can judge paths as these rules did
     self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
     for raw in text.splitlines():
       line = raw.rstrip()
@@ -114,10 +119,43 @@ class IgnoreRules:
       line = line.lstrip("/")
       if not line:
         continue
-      self._rules.append((self._compile(line, anchored), negate, folder_only))
+      self._rules.append((compile_(line, anchored), negate, folder_only))
 
   @staticmethod
   def _compile(pattern: str, anchored: bool) -> re.Pattern[str]:
+    out = []
+    index = 0
+    # Git compares the literal text before the first wildcard on its own,
+    # then matches the rest, so a star run can span folders from there too.
+    literal = next((i for i, c in enumerate(pattern) if c in "*?[\\"), len(pattern))
+    while index < len(pattern):
+      char = pattern[index]
+      if char == "*":
+        start = index
+        while index < len(pattern) and pattern[index] == "*":
+          index += 1
+        # Two or more stars span folders only in a path pattern, when they
+        # start a component or the wildcard part and end the pattern or a
+        # component: src/**, src/***/x, src/a** and src/a**/x. Elsewhere, as
+        # in src/**.txt or src/a?**/x, they stay inside one folder.
+        recursive = (anchored and index - start >= 2
+                     and (start == literal or pattern[start - 1] == "/")
+                     and (index == len(pattern) or pattern[index] == "/"))
+        if recursive and index < len(pattern):
+          out.append("(?:.*/)?")  # the slash, too: zero or more folders
+          index += 1
+        else:
+          out.append(".*" if recursive else "[^/]*")
+        continue
+      out.append("[^/]" if char == "?" else re.escape(char))
+      index += 1
+    body = "".join(out)
+    return re.compile(("^" if anchored else "^(?:.*/)?") + body + "$")
+
+  @staticmethod
+  def _compile_before_git_star_runs(pattern: str, anchored: bool) -> re.Pattern[str]:
+    """The earlier reading: only an exact ``**/`` spanned folders, and any
+    other ``**`` matched across them (``src/**.txt`` matched nested files)."""
     out = []
     index = 0
     while index < len(pattern):
@@ -136,7 +174,7 @@ class IgnoreRules:
     return re.compile(("^" if anchored else "^(?:.*/)?") + body + "$")
 
   @classmethod
-  def for_root(cls, root: Path) -> "IgnoreRules":
+  def for_root(cls, root: Path, *, git_star_runs: bool = True) -> "IgnoreRules":
     """The root's rules; none when it has no ``.gitignore`` (or one that is
     a link or over 256 KB, which is never read). One that is there but cannot
     be read raises: no rules would make every file it ignores a project file
@@ -150,7 +188,7 @@ class IgnoreRules:
       raise
     if not S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
       return cls()
-    return cls(target.read_text("utf-8", errors="replace"))
+    return cls(target.read_text("utf-8", errors="replace"), git_star_runs=git_star_runs)
 
   def ignores(self, path: str, *, folder: bool = False) -> bool:
     """Whether a file or folder, or any of its parents, is ignored."""
