@@ -151,6 +151,30 @@ test('the “…” menu fits a phone and stays while it is open', async ({ page
   await expect(reply.locator('.app-extras-reply iframe')).toHaveCount(1)
 })
 
+test('a press in the “…” menu counts in Safari, which focuses what is around a pressed button', async ({ page, request }) => {
+  await setUp(page, request)
+  // Chrome and WebKit on Linux focus the button itself, so its rule is copied.
+  await page.addInitScript(() => document.addEventListener('mousedown', event => {
+    const button = event.target.closest?.('button')
+    if (!button || event.defaultPrevented) return
+    event.preventDefault()
+    const around = button.parentElement.closest('[tabindex]')
+    if (around) around.focus()
+    else document.activeElement.blur()
+  }))
+  const chat = await openChat(page, ['Here.'])
+  const reply = chat.locator('.chat__reply')
+  const more = reply.getByRole('button', { name: 'More for this reply' })
+  await reply.getByText('Here.').click()
+  await more.click()
+  await expect(page.getByRole('menuitem', { name: 'Keep this' })).toBeFocused()
+  await more.click()
+  await expect(page.getByRole('menuitem'), 'pressing “…” again closes it').toHaveCount(0)
+  await more.click()
+  await page.getByRole('menuitem', { name: 'Keep this' }).click()
+  await expect(reply.locator('.app-extras-reply iframe')).toHaveCount(1)
+})
+
 test('a window opened from the sidebar closes when its component opens something', async ({ page, request }) => {
   await setUp(page, request)
   await page.setViewportSize({ width: 1280, height: 800 })

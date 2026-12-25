@@ -52,7 +52,10 @@ export function ReplyMenu({ slot, read }) {
     rows[(rows.indexOf(document.activeElement) + step + rows.length) % rows.length]?.focus()
   }
 
+  // Safari does not focus a pressed button but what is around it, which would
+  // close the menu before the press counts; so a press leaves focus where it is.
   return <span ref={wrap} className="app-extras-menu" onKeyDown={onKeyDown}
+    onMouseDown={event => event.preventDefault()}
     onBlur={event => { if (event.relatedTarget && !wrap.current.contains(event.relatedTarget)) close() }}>
     <button ref={button} type="button" className="chat__msg-branch" aria-label="More for this reply" title="More"
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
