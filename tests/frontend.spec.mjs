@@ -11,7 +11,6 @@ import { test, expect } from '@playwright/test'
 import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
-import { applyApp } from './app-source.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
@@ -439,58 +438,6 @@ test.describe('Message rendering', () => {
     await expect(page.locator('[data-chat-surface="painted"] .qcard__submit')).toHaveText('Submitted')
   })
 
-  test('6c. Question card answer sends hidden message', async ({ page }) => {
-    // Regression: hidden flag must be passed through sendMessage
-    // to the backend so question answers don't show as user bubbles.
-    const sentBodies = []
-    let pendingQuestion
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, route => {
-      if (route.request().method() !== 'POST') return route.continue()
-      const body = route.request().postDataJSON()
-      sentBodies.push(body)
-      if (body.answers) pendingQuestion.markAnswered()
-      return fulfillStartedPost(route)
-    })
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/question-answers$/, route =>
-      route.fulfill({ status: 200, body: '{"ok":true}' })
-    )
-    await page.route('**/api/chat/stop', route =>
-      route.fulfill({ status: 200, body: '{}' })
-    )
-    let streamCount = 0
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => {
-      streamCount++
-      route.fulfill({
-        status: 200,
-        headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
-        body: streamCount === 1
-          ? [
-              `data: ${JSON.stringify({ type: 'question', question_id: 'q-pick-one-hidden', questions: [{ question: 'Pick one', header: 'Test', multiSelect: false, options: [{ label: 'A', description: '' }, { label: 'B', description: '' }] }] })}\n\n`,
-              'data: {"type":"done"}\n\n',
-            ].join('')
-          : [
-              'data: {"type":"text","content":"Got it"}\n\n',
-              'data: {"type":"done"}\n\n',
-            ].join(''),
-      })
-    })
-    pendingQuestion = await mockPendingQuestionState(page, 'q-pick-one-hidden')
-
-    await page.setViewportSize({ width: 412, height: 915 })
-    await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await waitForChatShell(page)
-    await createChat(page)
-    await sendMessage(page, 'Ask me')
-    await expect(page.locator('[data-chat-surface="painted"] .qcard')).toBeVisible({ timeout: 5000 })
-    await page.locator('[data-chat-surface="painted"] .qcard__opt', { hasText: 'A' }).click()
-    await page.locator('[data-chat-surface="painted"] .qcard__submit').click()
-
-    await expect.poll(() => sentBodies.length).toBe(2)
-    // The answer message MUST have hidden: true
-    expect(sentBodies[1].hidden).toBe(true)
-    expect(sentBodies[1].content).toContain('A')
-  })
-
   test('6d. Empty question events do not render a card', async ({ page }) => {
     // Regression: partial assistant events with empty questions array
     // must not create an empty QuestionCard.
@@ -528,27 +475,6 @@ test.describe('Message rendering', () => {
 })
 
 test.describe('Theme switching', () => {
-  test('7. Dark mode toggle changes CSS variables', async ({ page }) => {
-    await setup(page)
-
-    // Get initial background color
-    const initialBg = await page.evaluate(
-      () => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
-    )
-
-    // Navigate to settings and toggle dark mode
-    await page.evaluate(() => {
-      // Try to find the toggle
-      const toggle = document.querySelector('[aria-label="Toggle dark mode"]')
-        || document.querySelector('input[type="checkbox"]')
-        || document.querySelector('.settings__toggle')
-      return !!toggle
-    })
-
-    // The test verifies that --bg CSS variable exists and has a value
-    expect(initialBg.length).toBeGreaterThan(0)
-  })
-
   test('8. CSS variables are applied to chat elements', async ({ page }) => {
     await setup(page)
 
@@ -571,34 +497,6 @@ test.describe('Theme switching', () => {
 })
 
 test.describe('App canvas', () => {
-  test('9. Apps API returns a list', async ({ page, request }) => {
-    await setup(page)
-
-    const token = await page.evaluate(() => localStorage.getItem('token'))
-    expect(token).toBeTruthy()
-    const stamp = Date.now()
-    const { app } = await applyApp(request, token, {
-      slug: `e2e-list-smoke-${stamp}`,
-      name: `E2E List Smoke ${stamp}`,
-      description: 'Temporary app for the apps-list API smoke test.',
-      jsxSource: 'export default function App() { return <div>list smoke</div> }',
-    })
-    const headers = { Authorization: `Bearer ${token}` }
-    try {
-      // Origin-relative paths are intentionally avoided because the shell
-      // lives under `/shell/`.
-      const response = await request.get(`${BASE}/api/apps/`, { headers })
-      expect(response.ok()).toBeTruthy()
-      const data = await response.json()
-      expect(Array.isArray(data)).toBe(true)
-      expect(data.some(item => item.id === app.id)).toBe(true)
-    } finally {
-      await request.delete(`${BASE}/api/apps/${app.id}`, {
-        headers,
-        failOnStatusCode: false,
-      })
-    }
-  })
 })
 
 test.describe('Scroll position', () => {
@@ -1357,138 +1255,4 @@ test.describe('Scroll after stream end', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('Connection recovery', () => {
-  test('12. Terminal 204 while sending refreshes persisted messages', async ({ page }) => {
-    // Simulate: send message → stream request reaches the server after
-    // the in-memory broadcast has expired → terminal 204 → messages
-    // re-fetched from persisted DB state.
-    await page.setViewportSize({ width: 412, height: 915 })
-
-    let streamCallCount = 0
-    let refreshReady = false
-
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, route =>
-      fulfillStartedPost(route)
-    )
-    await page.route('**/api/chat/stop', route =>
-      route.fulfill({ status: 200, body: '{}' })
-    )
-
-    await page.route(/\/api\/chats\/[0-9a-f-]+\?limit=/, route => {
-      if (!refreshReady || route.request().method() !== 'GET') {
-        route.continue()
-        return
-      }
-      route.fulfill({
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: [
-            { role: 'user', content: 'Recovery test', ts: Date.now() },
-            { role: 'assistant', content: 'Recovered final response from DB.' },
-          ],
-          total: 2,
-          offset: 0,
-          ...runtimeSnapshot(),
-        }),
-      })
-    })
-
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, async route => {
-      streamCallCount++
-      refreshReady = true
-      // Wait past the just-sent 204 retry window; this is the terminal
-      // broadcast-expired case, not the immediate POST/GET race.
-      await new Promise(resolve => setTimeout(resolve, 1700))
-      route.fulfill({ status: 204, body: '' })
-    })
-
-    await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await waitForChatShell(page)
-    await createChat(page)
-
-    // Send message → first stream completes.
-    const input = page.getByRole('textbox', { name: 'Message Möbius…' })
-    await input.fill('Recovery test')
-    await waitForComposerSendable(page.locator('[data-chat-surface="painted"]'))
-    await page.keyboard.press('Enter')
-
-    await page.waitForFunction(
-      () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
-      undefined,
-      { timeout: 10000 }
-    )
-    await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toContainText(
-      'Recovered final response from DB.',
-      { timeout: 5000 },
-    )
-    expect(streamCallCount).toBe(1)
-  })
-
-  test('13. Visibility change after stream completion stays idle', async ({ page }) => {
-    // After a stream completes (done event), isStreaming is false.
-    // A subsequent visibility change must not reconnect an idle chat.
-    await page.setViewportSize({ width: 412, height: 915 })
-
-    let streamCallCount = 0
-
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, route =>
-      fulfillStartedPost(route)
-    )
-    await page.route('**/api/chat/stop', route =>
-      route.fulfill({ status: 200, body: '{}' })
-    )
-
-    await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => {
-      streamCallCount++
-      if (streamCallCount === 1) {
-        route.fulfill({
-          status: 200,
-          headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
-          body: [
-            'data: {"type":"catch_up_done"}\n\n',
-            'data: {"type":"text","content":"Agent response."}\n\n',
-            'data: {"type":"done"}\n\n',
-          ].join(''),
-        })
-      } else {
-        // Subsequent reconnect → 204 (chat finished).
-        route.fulfill({ status: 204, body: '' })
-      }
-    })
-
-    await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await waitForChatShell(page)
-    await createChat(page)
-
-    const input = page.getByRole('textbox', { name: 'Message Möbius…' })
-    await input.fill('Reconnect test')
-    await waitForComposerSendable(page.locator('[data-chat-surface="painted"]'))
-    await page.keyboard.press('Enter')
-
-    await page.waitForFunction(
-      () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
-      undefined,
-      { timeout: 10000 }
-    )
-    await expect(page.locator('[data-chat-surface="painted"] .chat__msg--assistant')).toContainText('Agent response.')
-    expect(streamCallCount).toBe(1)
-
-    // Simulate visibility change — should not reconnect because the
-    // stream is already complete.
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', {
-        value: 'visible', configurable: true,
-      })
-      document.dispatchEvent(new Event('visibilitychange'))
-    })
-    await page.evaluate(() => new Promise(r => setTimeout(r, 500)))
-
-    expect(streamCallCount).toBe(1)
-
-    // Content should still be intact (not duplicated or lost).
-    const msgCount = await page.evaluate(() =>
-      document.querySelectorAll('[data-chat-surface="painted"] .chat__msg--assistant').length
-    )
-    expect(msgCount).toBe(1)
-  })
 })

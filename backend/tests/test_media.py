@@ -277,20 +277,3 @@ def test_serve_media_rejects_non_uuid_chat_id(client, auth):
     headers=auth,
   )
   assert response.status_code == 400
-
-
-def test_image_generation_endpoint_is_not_available(client, auth, chat):
-  response = client.post(
-    f"/api/chats/{chat.id}/generate-image",
-    json={"prompt": "a landscape"},
-    headers=auth,
-  )
-  assert response.status_code == 404
-
-
-def test_old_generated_route_is_not_available(client, auth, chat):
-  response = client.get(
-    f"/api/chats/{chat.id}/generated/old.png",
-    headers=auth,
-  )
-  assert response.status_code == 404

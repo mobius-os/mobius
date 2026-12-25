@@ -3,7 +3,6 @@ import test from 'node:test'
 import {
   formatToolResult,
   toolResultCopyText,
-  toolResultFailed,
   toolBlockFailed,
   toolBlockExitCode,
 } from '../toolResultFormat.js'
@@ -185,7 +184,7 @@ test('Claude Bash "Exit code N" failure prefix parses to a terminal', () => {
 test('plain stdout (a successful bash) is NOT treated as a failure', () => {
   const r = formatToolResult('hello world\n/data')
   assert.equal(r.kind, 'text')
-  assert.equal(toolResultFailed('hello world\n/data'), false)
+  assert.equal(toolBlockFailed({ output: 'hello world\n/data' }), false)
 })
 
 test('a terminal hint renders plain command output as stdout', () => {
@@ -227,18 +226,6 @@ test('valid JSON printed by a command remains exact terminal stdout', () => {
   const arrayResult = formatToolResult(arrayText, { terminal: true })
   assert.equal(arrayResult.kind, 'terminal')
   assert.equal(arrayResult.stdout, arrayText)
-})
-
-test('the Exit-code prefix is a real failure signal for toolResultFailed', () => {
-  assert.equal(toolResultFailed('Exit code 127\ncommand not found'), true)
-})
-
-test('toolResultFailed: true only for a nonzero terminal exit', () => {
-  assert.equal(toolResultFailed(JSON.stringify({ stdout: '', stderr: 'x', exit_code: 127 })), true)
-  assert.equal(toolResultFailed(JSON.stringify({ stdout: 'ok', exit_code: 0 })), false)
-  assert.equal(toolResultFailed('plain text, not a terminal'), false)
-  assert.equal(toolResultFailed(JSON.stringify({ path: '/x', bytes: 1 })), false)
-  assert.equal(toolResultFailed(null), false)
 })
 
 test('toolBlockExitCode: explicit output_exit_code field wins over a parse', () => {

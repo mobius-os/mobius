@@ -1,11 +1,14 @@
 """Shared test fixtures."""
 
 import os
+import socketserver
 import tempfile
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.pool import Pool
 
 # Never turn a live application process into a test runner. This check must
 # happen before the test overrides below: docker exec inherits production's
@@ -111,7 +114,7 @@ if not (_static / "index.html").is_file():
     encoding="utf-8",
   )
 
-from app.database import Base, engine
+from app.database import Base, engine, open_wal_anchor
 
 # Environment overrides cannot retarget an engine or Settings singleton that
 # an earlier collected module already imported. Check the actual bind before
@@ -127,6 +130,21 @@ if (
     "use scripts/wt-pytest.sh and import fixtures before app modules.",
     returncode=2,
   )
+
+
+def _skip_fsync(connection, _record):
+  connection.execute("PRAGMA synchronous=OFF")
+
+
+# Test databases are thrown away, so their commits need not reach the disk. The
+# app's engine sets synchronous=FULL in its own listener, which runs after a
+# listener on every pool, so it needs one of its own.
+event.listen(Pool, "connect", _skip_fsync)
+event.listen(engine, "connect", _skip_fsync)
+
+# shutdown() waits for the serving loop's next poll: half a second by default,
+# at the end of every test that runs a local HTTP server.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 from app.schema_migrations import (
   _add_transcript_rows, _create_chat_search_tables, _retire_transcript_mirror,
@@ -389,6 +407,10 @@ def fresh_db():
   activity_mod._reset_for_tests()
   from app.routes import client_signal as client_signal_mod
   client_signal_mod._reset_for_tests()
+  # As the running server does, keep one idle connection so the last session to
+  # close does not checkpoint and delete the WAL. A test that ends a lifespan
+  # closes it, so every test makes sure it is open.
+  open_wal_anchor()
   # The single-writer chat-persistence actor is a process singleton the
   # FastAPI lifespan starts in production. TestClient(app) (no `with`)
   # doesn't run lifespan, and the C2 live write paths now route through
