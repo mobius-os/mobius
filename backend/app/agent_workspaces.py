@@ -136,6 +136,7 @@ class Workspace:
   # The old names of the renames that last publish held back with its batch:
   # taking in keeps them as they are, so each is still a rename (``publish``).
   reused_moves: list = field(default_factory=list)
+  unheld: list = field(default_factory=list)  # files the last publish left out: their base is not kept
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
@@ -174,6 +175,10 @@ class StepReport:
   # a renamed or edited file was moved onto a name this copy also writes
   # (``project_mutations.PathReused``). It waits for the agent to free that name.
   reused: list[str] = field(default_factory=list)
+  # Changed on both sides, but the version this copy's change was made from is
+  # no longer kept (``project_mutations.BaseMissing``): left out until the
+  # agent saves its text as a new file.
+  unheld: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
   # has a file of its own.
@@ -258,6 +263,13 @@ class StepReport:
         "or edited was moved to that name in the project meanwhile. Your changes stay in your copy and wait. "
         f"Rename your own {_names(self.reused)} to a name the project does not use; then everything "
         "publishes together, and the project's file follows your change."
+      )
+    if self.unheld:
+      parts.append(
+        f"Not published: others changed {_names(self.unheld)} too, and the version you started from is no "
+        "longer kept, so the two cannot be combined. Save your text under a new name and remove the old file: "
+        "yours then publishes as a new file, and the project's version comes back into your copy. "
+        "Everything else you changed is not held up by this."
       )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
@@ -1028,7 +1040,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.large_unsent = [path for path in unsent if os.path.lexists(ws.root / path)]
   ws.never_published = [path for path in unsent if path not in ws.large_unsent]
   ws.no_room = None
-  ws.reused, ws.reused_moves = [], []
+  ws.reused, ws.reused_moves, ws.unheld = [], [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -1061,6 +1073,11 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # there). Every other rename stays one move.
       fewer = {source: dest for source, dest in renames.items() if dest != taken.path}
       renames = fewer if len(fewer) < len(renames) else {}
+    except pm.BaseMissing as missing:
+      # Only that file waits for the agent (``StepReport.unheld``).
+      if missing.path in ws.unheld:
+        raise
+      ws.unheld.append(missing.path)
 
 
 async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
@@ -1078,6 +1095,8 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       continue
     dest = renames.get(path)
     source, path = (path, dest) if dest else (None, path)
+    if path in ws.unheld:
+      continue
     if dest:
       mine = local[dest]
     if mine is None:
@@ -1142,7 +1161,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       else:
         bases.pop(outcome.path, None)
     elif outcome.result == pm.KEPT:
-      bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
+      # Their edit stands; taking in brings it back. A removal that followed a
+      # rename forgets the name it removed, never the renamed file's base.
+      bases.pop(outcome.moved_from or outcome.path, None)
   await asyncio.to_thread(_write_bases, ws, bases)
   await asyncio.to_thread(_write_executable, ws, agreed_executable, bases)
   _record_removals(
@@ -1461,12 +1482,14 @@ async def step(
       project_autobuild.settle(ws.project_id, turn)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
+  waiting = [path for path in waiting if path not in ws.unheld]
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
                     list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked,
                     unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    over_room=ws.over_room, reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+                    over_room=ws.over_room, reused=list(ws.reused), unheld=list(ws.unheld),
+                    out_of_time=take_in and _out_of_time(until))
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
