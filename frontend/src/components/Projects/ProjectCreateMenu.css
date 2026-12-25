@@ -56,7 +56,6 @@
 .project-create-menu__import label { color: var(--text); font-size: 13px; font-weight: 600; }
 .project-create-menu__import label span { color: var(--muted); font-weight: 400; }
 .project-create-menu__import .m-input { margin-top: 6px; }
-.project-create-menu__back { justify-self: start; min-height: 44px !important; padding: 4px 7px !important; color: var(--muted) !important; font-size: 13px; }
 .project-create-menu__privacy { margin: 0 !important; color: var(--muted) !important; font-size: 13px !important; line-height: 1.45; }
 
 .project-create-menu__sources { display: grid; gap: 7px; min-height: 120px; }
@@ -107,7 +106,6 @@
   line-height: 1.4;
 }
 
-.project-create-menu__back { display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;cursor:pointer; }
 .project-create-menu__error { display:grid;justify-items:start;gap:8px;margin:4px 8px;color:var(--danger-text);font-size:13px; }
 .project-create-menu__popover button:focus-visible { outline:2px solid var(--accent);outline-offset:-2px; }
 

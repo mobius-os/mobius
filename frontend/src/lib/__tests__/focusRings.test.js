@@ -16,9 +16,10 @@ test('incidental keys leave clicked controls quiet; keyboard navigation still sh
     <button class="settings-provider-summary">Provider</button>
     <div class="workspace__strip" role="tablist"><button class="shell__tab-open" role="tab">Tab</button></div>
     <input aria-label="Name">
+    <div class="back-title"><button class="back-link">Projects</button></div>
   `)
   for (const file of ['index.css', 'components/SettingsView/SettingsView.css',
-    'components/Shell/Shell.css', 'components/Shell/workspace.css']) {
+    'components/Shell/Shell.css', 'components/Shell/workspace.css', 'components/Projects/BackLink.css']) {
     await page.addStyleTag({ path: fileURLToPath(new URL('../../' + file, import.meta.url)) })
   }
   await page.evaluate(installFocusRings)
@@ -56,6 +57,15 @@ test('incidental keys leave clicked controls quiet; keyboard navigation still sh
   const input = page.getByRole('textbox')
   await input.click()
   assert.equal(await outline(input), 'solid')
+
+  const back = page.getByText('Projects')
+  const backRing = () => back.evaluate(el => getComputedStyle(el, '::before').outlineStyle)
+  await back.click()
+  await page.keyboard.press('Shift')
+  assert.equal(await backRing(), 'none')
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('Tab')
+  assert.equal(await backRing(), 'solid')
 })
 
 const RING = '<style>:focus-visible { outline: 2px solid purple } [data-quiet-focus]:focus-visible { outline-style: none !important }</style>'

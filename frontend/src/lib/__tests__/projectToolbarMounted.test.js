@@ -8,9 +8,9 @@ import { mountedFixture } from './mountedFixture.mjs'
 
 const { skip, open: openPage } = await mountedFixture('projectToolbar.fixture.jsx')
 
-async function open({ show, width, name = false, status = '' }) {
+async function open({ show, width, name = false, status = '', project = '' }) {
   // A touch pointer has the larger buttons, so it is the tighter case.
-  const page = await openPage({ show, width, name: name ? 1 : 0, status }, { viewport: { width: Math.max(width, 1000), height: 700 }, hasTouch: true, isMobile: true })
+  const page = await openPage({ show, width, name: name ? 1 : 0, status, project }, { viewport: { width: Math.max(width, 1000), height: 700 }, hasTouch: true, isMobile: true })
   await page.waitForSelector('.project-toolbar')
   return { page, button: label => page.locator('.project-toolbar').getByRole('button', { name: label, exact: true }) }
 }
@@ -75,6 +75,23 @@ for (const width of [360, 390, 560, 720]) {
       await page.context().close()
     })
   }
+}
+
+for (const width of [360, 390]) for (const show of ['unbuilt', 'website']) for (const project of ['Research notes', 'Community garden plan for the whole of next year']) {
+  test(`the link back to “${project}” gives way before the name of what is open (${show}) at ${width}px`, { skip }, async () => {
+    const { page, button } = await open({ show, width, name: true, project })
+    const title = page.locator('.project-toolbar__title', { hasText: 'Garden site' })
+    await title.waitFor({ state: 'attached' })
+    // Measured by its text: scrollWidth rounds, and a fraction short already draws “…”.
+    assert.ok(await title.evaluate(node => {
+      const text = document.createRange()
+      text.selectNodeContents(node)
+      return text.getBoundingClientRect().width <= node.getBoundingClientRect().width
+    }), 'the whole name shows')
+    assert.deepEqual(await unreachable(page), [])
+    assert.ok(await button(`Back to ${project}`).isVisible())
+    await page.context().close()
+  })
 }
 
 test('the ••• menu takes the keyboard: first row, arrows, and Escape back to its button', { skip }, async () => {

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { SettingsWrench as Hammer } from '@openai/apps-sdk-ui/components/Icon'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import HammerIcon from 'lucide-react/dist/esm/icons/hammer.mjs'
@@ -28,6 +27,7 @@ import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import ProjectToolbar, { ToolbarActions, ToolbarButton } from './ProjectToolbar.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { saveBlobAs } from '../../lib/saveFile.js'
+import { BackLink } from './BackLink.jsx'
 import './Projects.css'
 import './ArtifactViewerControls.css'
 
@@ -138,7 +138,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
     <section ref={viewerRef} className="artifact-workspace" aria-label={`${name} artifact`}>
       <ProjectToolbar>
         {onOpenProject && <>
-          <ToolbarButton label={projectName ? `Back to ${projectName}` : 'Back to project'} Icon={ArrowLeft} action onClick={onOpenProject} />
+          <BackLink to={projectName || project?.name || 'Project'} onClick={onOpenProject} />
           <strong className="project-toolbar__title">{name}</strong>
         </>}
         {website && <div className="project-toolbar__group" role="group" aria-label="Preview width">

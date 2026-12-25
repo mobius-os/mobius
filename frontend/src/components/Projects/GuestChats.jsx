@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import User from 'lucide-react/dist/esm/icons/user.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
@@ -9,6 +8,7 @@ import { makeChat } from '../../runtime/chat.js'
 import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
 // The chat pane's own layout (.project-share__chat, .remote-project-chat).
 import './ProjectShare.css'
+import { BackTitle } from './BackLink.jsx'
 import ChatGreeting from './ChatGreeting.jsx'
 import { supportsDesktopPaneComposerFocus } from '../Shell/paneChatFocus.js'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
@@ -205,7 +205,7 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
 //
 // `owner` opens a chat a member shared, for the project's owner to read.
 // `focus` puts the cursor in the composer once the frame is up (New chat).
-export function GuestChatPane({ projectId, chat, canWrite, focus = false, onBack = null, onError, owner = false }) {
+export function GuestChatPane({ projectId, projectName = '', chat, canWrite, focus = false, onBack = null, onError, owner = false }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
@@ -257,8 +257,7 @@ export function GuestChatPane({ projectId, chat, canWrite, focus = false, onBack
     <section className={`project-share__chat${onBack ? '' : ' project-share__chat--bare'}`}>
       {onBack && (
         <div className="project-share__chat-head">
-          <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
-          <h2>{current.title}</h2>
+          <BackTitle to={projectName || 'Project'} onBack={onBack}><h2>{current.title}</h2></BackTitle>
         </div>
       )}
       <div className="project-share__chat-frame" ref={mountRef} />

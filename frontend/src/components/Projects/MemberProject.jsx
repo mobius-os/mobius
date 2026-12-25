@@ -118,7 +118,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
         <Button onClick={retry}>Try again</Button>
-        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</Button>}
+        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>All projects</Button>}
         {workspace.onLeave && <Button variant="outline" onClick={workspace.onLeave}>Leave project</Button>}
       </div>
     )
@@ -171,7 +171,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
 // before chats opened there) a shell tab of its own, with `onOpenProject`. The chat lives on the owner's Möbius and opens in the embedded
 // chat frame (GuestChats). `newChat` is its session while it is being created
 // (useProjectNewChats): the greeting stands in, and says why if it can't be.
-export function MemberProjectChat({ projectId, chatId, newChat = null, focus = false, onOpenProject = null }) {
+export function MemberProjectChat({ projectId, projectName = '', chatId, newChat = null, focus = false, onOpenProject = null }) {
   const [error, setError] = useState('')
   const chats = useQuery(guestChatsQuery(projectId))
   // The frame is opened once the role is known: whether it offers the model
@@ -201,7 +201,7 @@ export function MemberProjectChat({ projectId, chatId, newChat = null, focus = f
             {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to the project</Button>}
           </div>
         ) : (
-          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />
+          <GuestChatPane projectId={projectId} projectName={projectName} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />
         )}
       {error && <p className="projects-error" role="alert">{error}</p>}
     </div>

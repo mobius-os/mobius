@@ -56,15 +56,15 @@ function openOnPhone(requestedTab) {
 
 // An artifact's icon in the sidebar.
 const artifactTile = (container, name) => container.querySelectorAll('.icon-strip__tile').find(tile => tile.getAttribute('aria-label').startsWith(name)) || null
-// The line under the project's name in the phone's bar: what is in front.
-const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__in-front')?.textContent || ''
+// The title under Back in the phone's bar: what is in front.
+const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('strong')?.textContent || ''
 
 function button(container, label) {
   return container.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label) || null
 }
 
 // The bar's one button on the left: Back, one step at a time.
-const barBack = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__home')
+const barBack = container => container.querySelector('.project-workspace__bar').querySelector('.back-link')
 
 test('a phone’s bar has one button on its left, which steps back from what is open to the project’s list, then out', () => {
   let left = 0
@@ -77,20 +77,21 @@ test('a phone’s bar has one button on its left, which steps back from what is 
   const bar = container.querySelector('.project-workspace__bar')
   const label = () => barBack(container).getAttribute('aria-label')
   assert.equal(bar.querySelectorAll('button').length, 2, 'Back and search, no menu beside them')
-  assert.equal(bar.querySelector('.project-nav__title').textContent, PROJECT.name)
+  assert.equal(barBack(container).textContent, PROJECT.name, 'Back says where it goes')
   assert.equal(inFrontTitle(container), 'Site')
   assert.equal(label(), `Back to ${PROJECT.name}`)
   click(barBack(container))
   assert.ok(drawerShown(container), 'the project’s own list')
-  assert.equal(inFrontTitle(container), '', 'which nothing is in front of')
+  assert.equal(inFrontTitle(container), PROJECT.name, 'which the project titles')
+  assert.equal(barBack(container).textContent, '', 'beside the chevron alone')
   click(container.querySelectorAll('.project-nav__row').find(row => row.textContent === 'Files'))
   assert.match(container.querySelector('.project-nav').className, /is-in/)
-  assert.ok(!container.querySelector('.project-nav__back'), 'Files has no second way back')
+  assert.equal(container.querySelectorAll('.back-link').length, 1, 'Files has no second way back')
   assert.equal(label(), `Back to ${PROJECT.name}`)
   click(barBack(container))
   assert.doesNotMatch(container.querySelector('.project-nav').className, /is-in/)
   assert.equal(left, 0)
-  assert.equal(label(), 'All projects')
+  assert.equal(label(), 'Back to Projects')
   click(barBack(container))
   assert.equal(left, 1)
 })

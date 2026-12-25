@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Plus, Folder, ArrowLeft } from '@openai/apps-sdk-ui/components/Icon'
+import { Plus, Folder } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
@@ -15,6 +15,7 @@ import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
 import { defaultProjectName, globalProjectTemplates, shortTypeName } from '../../lib/projectTypes.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
+import { BackLink } from './BackLink.jsx'
 import { useDownloadedTemplate, useProjectTypeDownloads } from './useProjectTypeDownloads.js'
 import { AppConsentRequest } from '../AppCanvas/AppConsentPanel.jsx'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
@@ -327,7 +328,14 @@ export default function ProjectCreateMenu({
     onImportSource && { id: 'sources', Icon: Folder, label: 'Existing work', detail: 'An app, website or document already in Möbius.', choose: openSources },
   ].filter(Boolean)
   // An import under way keeps its screen: its progress and its answer belong there.
-  const backToImports = <button ref={view === 'sources' ? firstItemRef : null} type="button" className="project-create-menu__back" disabled={busyKey != null} onClick={() => { setView('import'); setError(''); setPicked(null) }}><ArrowLeft width={16} height={16} /> Back</button>
+  const back = view === 'types' ? null : view === 'import'
+    ? { to: 'New project', onClick: () => { setView('types'); setError('') } }
+    : {
+      to: 'Start from something you have',
+      ref: view === 'sources' ? firstItemRef : null,
+      disabled: busyKey != null,
+      onClick: () => { setView('import'); setError(''); setPicked(null) },
+    }
 
   const createView = asking ? (
     <AppConsentRequest
@@ -442,12 +450,16 @@ export default function ProjectCreateMenu({
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>
             <header className="project-new__head" data-access={asking ? '' : undefined}>
               {/* The access request brings its own title. */}
-              {!asking && <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'import' ? 'Start from something you have' : view === 'sources' ? 'Add existing work' : view === 'computer' ? 'Import from your computer' : 'Import from GitHub'}</h2>}
+              {!asking && (
+                <div className="project-new__heading">
+                  {back && <BackLink {...back} />}
+                  <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'import' ? 'Start from something you have' : view === 'sources' ? 'Add existing work' : view === 'computer' ? 'Import from your computer' : 'Import from GitHub'}</h2>
+                </div>
+              )}
               <button type="button" className="project-new__close" aria-label="Close" disabled={busyKey != null} onClick={closeDialog}><X size={18} /></button>
             </header>
             <div className="project-new__body">
               {view === 'types' ? createView : <div className="project-create-menu__popover project-new__legacy">{view === 'import' ? <>
-            <button type="button" className="project-create-menu__back" onClick={() => { setView('types'); setError('') }}><ArrowLeft width={16} height={16} /> New project</button>
             {importChoices.map(({ id, Icon, label: name, detail, choose }, index) => (
               <button key={id} ref={index === 0 ? firstItemRef : null} type="button" data-opens={id} onClick={() => { setError(''); choose() }}>
                 <span className="project-create-menu__icon" aria-hidden="true"><Icon width={18} height={18} /></span>
@@ -455,7 +467,6 @@ export default function ProjectCreateMenu({
               </button>
             ))}
           </> : view === 'sources' ? <div className="project-create-menu__sources">
-            {backToImports}
             <p className="project-create-menu__privacy">Apps, websites and LaTeX documents not yet in Projects. Your existing work stays in place.</p>
             {sourcesLoading ? <p className="project-create-menu__state" role="status">Loading your work…</p> : (
               <div className="project-create-menu__source-list">
@@ -477,7 +488,6 @@ export default function ProjectCreateMenu({
               </div>
             )}
           </div> : view === 'computer' ? <form className="project-create-menu__import" onSubmit={importPicked}>
-            {backToImports}
             <div className="project-create-menu__pick">
               <Button ref={firstItemRef} size="lg" variant="outline" disabled={busyKey != null} onClick={() => folderInputRef.current?.click()}><Folder width={16} height={16} aria-hidden="true" /> Choose a folder</Button>
               <Button size="lg" variant="outline" disabled={busyKey != null} onClick={() => zipInputRef.current?.click()}><Upload width={16} height={16} aria-hidden="true" /> Choose a .zip file</Button>
@@ -497,7 +507,6 @@ export default function ProjectCreateMenu({
             <p className="project-create-menu__privacy">Files are copied into a new private project. Nothing on your computer changes.</p>
             <Button type="submit" size="lg" block disabled={busyKey != null || !picked || !!picked.problem}>{progress ? `Importing ${progress.done} of ${progress.total}…` : 'Import project'}</Button>
           </form> : <form className="project-create-menu__import" onSubmit={importRepository}>
-            {backToImports}
             <label>Repository
               <input ref={firstItemRef} className="m-input" value={repository} onChange={event => setRepository(event.target.value)} placeholder="owner/repository" autoComplete="off" disabled={busyKey != null} />
             </label>
