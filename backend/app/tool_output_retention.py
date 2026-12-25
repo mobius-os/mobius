@@ -25,9 +25,8 @@ The window is the owner's choice: ``tool_output_retention_days`` in
 ``"forever"``. An unrecognised value keeps everything, because a typo must not
 delete owner data.
 
-Deleting rows frees SQLite pages for reuse; the database file itself shrinks
-only after a VACUUM (or incremental_vacuum when auto_vacuum=INCREMENTAL), which
-this sweep never runs.
+Deleting rows frees SQLite pages for reuse. Returning them to the filesystem is
+``database_compaction``'s job, which runs after this sweep.
 """
 
 from __future__ import annotations

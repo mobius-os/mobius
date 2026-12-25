@@ -111,7 +111,7 @@ the additions. Its own search tables are left to it; it reconciles them from
 - Disk cost: conversion adds about 1x the converted chats' legacy transcript
   bytes (measured 1.09x: rows, search entries and indexes; the legacy column
   is kept). A rollback does not return it, and neither does release 2's
-  column drop without a VACUUM. `/api/debug/status` states this beside the
+  column drop by itself (see Space). `/api/debug/status` states this beside the
   pending count.
 - Once the loop leaves no chat unconverted, a per-process fact
   (`transcript_rows.conversion_settled`) ends the per-read marker check:
@@ -233,6 +233,7 @@ write a chat: it is no longer a rollback target.
 
 ### Space
 
-Dropping the column frees its pages for reuse inside the file; the file
-shrinks only after a `VACUUM`, which needs about the database's size free
-while it runs and is not run by the migration.
+Dropping the column frees its pages for reuse inside the file; the migration
+does not shrink the file. `backend/app/database_compaction.py` does: one
+`VACUUM` during a later restart requested in Möbius, when it is worth it and
+there is room, and small steps while serving from then on.

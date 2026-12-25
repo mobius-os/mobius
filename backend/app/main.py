@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import shlex
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -287,10 +288,18 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
+  from app.database import sqlite_database_path
+  from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
+      if (path := sqlite_database_path()) is not None:
+        try:
+          prepare_new_database(path)
+        except sqlite3.Error as exc:
+          # It only decides how free space is returned later.
+          print(f"WARNING: could not prepare a new database: {exc}")
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.

@@ -260,13 +260,10 @@ def authorized_cutover_challenge(
   )
 
 
-def authorized_restart_nonce(
-  boot_id: str | None = None,
-  *,
-  trusted_uid: int = 0,
-  trusted_gid: int = 0,
-) -> str | None:
-  """Return the planned-restart nonce accepted for this exact boot."""
+def _boot_acknowledgement(
+  boot_id: str | None, *, trusted_uid: int, trusted_gid: int,
+) -> dict | None:
+  """The supervisor's record of the stop this exact boot continues from."""
   expected_boot = boot_id if boot_id is not None else current_boot_id()
   if not expected_boot:
     return None
@@ -301,4 +298,35 @@ def authorized_restart_nonce(
     or len(value["nonce"]) > 160
   ):
     return None
-  return value["nonce"]
+  return value
+
+
+def authorized_restart_nonce(
+  boot_id: str | None = None,
+  *,
+  trusted_uid: int = 0,
+  trusted_gid: int = 0,
+) -> str | None:
+  """Return the planned-restart nonce accepted for this exact boot."""
+  value = _boot_acknowledgement(
+    boot_id, trusted_uid=trusted_uid, trusted_gid=trusted_gid,
+  )
+  return value["nonce"] if value else None
+
+
+def booted_from_in_app_restart(
+  boot_id: str | None = None,
+  *,
+  trusted_uid: int = 0,
+  trusted_gid: int = 0,
+) -> bool:
+  """Whether this boot follows a restart requested inside Möbius.
+
+  Such a restart reruns the boot in the same container, so no deployment is
+  timing it. A container replacement (``action``) or a stop by the host
+  (``cause``) has a health deadline, and a crash leaves no record at all.
+  """
+  value = _boot_acknowledgement(
+    boot_id, trusted_uid=trusted_uid, trusted_gid=trusted_gid,
+  )
+  return bool(value) and not value.get("action") and not value.get("cause")

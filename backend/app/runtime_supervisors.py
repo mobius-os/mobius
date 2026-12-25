@@ -631,6 +631,22 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("tool output retention failed: %s", exc, exc_info=True)
+        # Last, so it also returns what the retention pass just freed.
+        try:
+          from app.database import sqlite_database_path
+          from app.database_compaction import release_free_pages
+          path = sqlite_database_path()
+          if path is not None:
+            result = await asyncio.to_thread(release_free_pages, path)
+            if result["released_bytes"]:
+              self.log.info(
+                "database returned %d free bytes (%s)",
+                result["released_bytes"], result["status"],
+              )
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error("database page release failed: %s", exc, exc_info=True)
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():

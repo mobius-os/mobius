@@ -322,11 +322,18 @@ database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
 
-Dropping the older transcript format, or deleting chats, leaves free pages in the database file, and only a
-`VACUUM` returns them to the volume. It blocks every writer and needs about
-twice the compacted database free, so it is never automatic.
-`python3 /data/platform/backend/scripts/compact-database.py` only reports what
-it would return, which is safe for an agent to run. `--vacuum` is for the
+Deleting chats, or a migration that drops data, leaves free pages in the
+database file. Möbius returns them by itself. An older database is shrunk once,
+during a restart requested in Möbius, when at least a quarter of the file (and
+128 MB) is free and the volume can hold about twice the compacted database plus
+some spare room; that restart can take a few minutes longer. From then on, and
+from the start for new databases, small steps return free pages every hour.
+`chat.log` has a `database compaction:` line when a restart shrank it or says
+why it did not (`no_room`, `too_slow`, `in_use`); an attempt that did not finish
+is not repeated for a week.
+
+`python3 /data/platform/backend/scripts/compact-database.py` reports what a
+manual `VACUUM` would return, which is safe for an agent to run. `--vacuum` is for the
 owner, from Recovery or a host shell with the service stopped: an agent runs as
 a child of the service, so it cannot stop it and the script refuses while the
 service holds the database.
