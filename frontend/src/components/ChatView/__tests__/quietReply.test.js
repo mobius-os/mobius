@@ -8,9 +8,9 @@
 // invented.
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import MOMENTS from '../../../../../backend/tests/fixtures/reply_moments.json' with { type: 'json' }
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 globalThis.location = { origin: 'http://localhost' }
@@ -383,8 +383,6 @@ test('a resumed run gets its own line after its continuation card, counting only
   assert.match(resumed, /npm run build/, 'the running step shows')
   assert.ok(!resumed.includes('src/a.jsx'), 'the finished edit is in the line')
 })
-
-const MOMENTS = JSON.parse(readFileSync(new URL('../../../../../backend/tests/fixtures/reply_moments.json', import.meta.url), 'utf8'))
 
 test('the shell and the saved copy agree on which calls stand beside the line', () => {
   const call = ({ tool: name, input, ...extra }) => tool('c1', name, input, extra)
