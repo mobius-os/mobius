@@ -35,30 +35,33 @@ svg,canvas,img{display:block;max-width:100%}
 
 // Runs first in the frame, then leaves the page. `mobius.draft` offers text for
 // the message box, once per real tap or key press on something in the block. The
-// key signs that offer: the block's own code cannot read it or fake the tap.
+// key signs what it says: the block's own code cannot read it or fake the tap.
 // Some browsers let a frame take the keyboard while the reader types elsewhere
-// (Chrome 151; 159 does not), and a space typed on a button is a real click. So
-// code here moves focus only while the reader is in the block, and a key press
-// counts only after they tapped or tabbed into it.
+// (Chrome 151; 159 does not). So keys reach the block only once the reader is
+// `inside`: they tapped it or pressed Tab, or Möbius says they came by themselves.
 const script = key => `(key=>{
 document.currentScript.remove()
 let tapped=-Infinity,inside=false
 const now=performance.now.bind(performance)
+const focused=document.hasFocus.bind(document)
 const send=parent.postMessage.bind(parent)
 const post=message=>send({mobiusLive:message},'*')
-const focused=document.hasFocus.bind(document)
-for(const[owner,name]of[[globalThis,'focus'],[HTMLElement.prototype,'focus'],[SVGElement.prototype,'focus'],[HTMLInputElement.prototype,'select'],[HTMLTextAreaElement.prototype,'select']]){
-const take=owner[name]
-owner[name]=function(...options){if(focused())take.apply(this,options)}}
-addEventListener('blur',event=>{if(event.target===globalThis)inside=false},true)
-addEventListener('keyup',event=>{if(event.isTrusted&&event.key==='Tab')inside=true},true)
-addEventListener('click',event=>{if(!event.isTrusted)return
-if(event.detail)inside=true
-if(inside)tapped=now()},true)
+const ask=()=>{if(!inside)post({entered:true,key})}
+const on=(type,run)=>addEventListener(type,event=>{if(event.isTrusted)run(event)},true)
+on('pointerdown',()=>{inside=true})
+on('pointercancel',()=>{if(!focused())inside=false})
+on('focus',event=>{if(event.target===globalThis)ask()})
+on('blur',event=>{if(event.target===globalThis)inside=false})
+for(const type of['keydown','keypress','keyup','beforeinput','input'])on(type,event=>{
+if(event.key==='Tab')inside=true
+if(!inside){event.preventDefault();event.stopImmediatePropagation();ask()}})
+on('click',()=>{if(inside)tapped=now()})
 globalThis.mobius={draft:text=>{if(now()-tapped<1000){tapped=-Infinity;post({draft:String(text),key})}}}
 addEventListener('error',event=>post({error:event.message||'It stopped.'}))
 addEventListener('unhandledrejection',event=>post({error:String(event.reason?.message||event.reason)}))
-addEventListener('message',event=>{if(event.source===parent&&event.data?.theme)for(const[name,value]of Object.entries(event.data.theme))document.documentElement.style.setProperty(name,value)})
+on('message',event=>{if(event.source!==parent)return
+if(event.data?.inside)inside=focused()
+for(const[name,value]of Object.entries(event.data?.theme||{}))document.documentElement.style.setProperty(name,value)})
 addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>post({height:document.body.offsetHeight})).observe(document.body))})(${JSON.stringify(key)})`
 
 const attribute = text => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
@@ -79,13 +82,27 @@ export function liveDocument(html, { theme = {}, origin = '', threeUrl = '', key
     + `${library ? `<script src="${attribute(library)}"></script>` : ''}</head><body>${html}</body></html>`
 }
 
-/** What one message from the block's frame says, or null. Text counts only
- *  with the frame's `key`. */
+/** What one message from the block's frame says, or null. Text, and that the
+ *  keyboard came to it, count only with the frame's `key`. */
 export function liveReport(data, key) {
   const raw = data?.mobiusLive
   if (!raw || typeof raw !== 'object') return null
   if (typeof raw.error === 'string') return { error: raw.error }
   if (typeof raw.draft === 'string') return raw.key === key && raw.draft.trim() ? { draft: raw.draft } : null
+  if (raw.entered === true) return raw.key === key ? { entered: true } : null
   if (!Number.isFinite(raw.height)) return null
   return { height: Math.min(LIVE_HEIGHT.max, Math.max(LIVE_HEIGHT.min, Math.ceil(raw.height))) }
+}
+
+/** The text box that just lost the keyboard, unless Tab moved it on: a frame
+ *  that has it now took it from the reader's typing. */
+export function watchTextBoxLeft(target, signal) {
+  let left = null
+  let tab = -Infinity
+  target.addEventListener('keydown', event => { if (event.key === 'Tab') tab = event.timeStamp }, { capture: true, signal })
+  target.addEventListener('focusout', event => {
+    const box = event.target.closest?.('input, textarea, [contenteditable="true"]')
+    left = box && event.timeStamp - tab > 500 ? { box, at: event.timeStamp } : null
+  }, { capture: true, signal })
+  return at => (left && at - left.at < 500 ? left.box : null)
 }

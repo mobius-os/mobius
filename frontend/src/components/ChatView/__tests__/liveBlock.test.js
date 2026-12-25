@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { withoutViews } from '../markdown/replyViews.js'
-import { LIVE_HEIGHT, liveBlockFromToken, liveDocument, liveReport } from '../markdown/liveBlock.js'
+import { LIVE_HEIGHT, liveBlockFromToken, liveDocument, liveReport, watchTextBoxLeft } from '../markdown/liveBlock.js'
 
 const token = (lang, text = '<p>Hi</p>') => ({ type: 'code', lang, text })
 const policy = html => /Content-Security-Policy" content="([^"]*)"/.exec(html)[1]
@@ -30,10 +30,28 @@ test('a report is a bounded height, an error, or text for the message box', () =
   assert.deepEqual(liveReport({ mobiusLive: { height: 0 } }), { height: LIVE_HEIGHT.min })
   assert.deepEqual(liveReport({ mobiusLive: { draft: 'Use 5%', key: '7' } }, '7'), { draft: 'Use 5%' })
   assert.equal(liveReport({ mobiusLive: { draft: 'Use 5%', height: 40 } }, '7'), null)
+  assert.deepEqual(liveReport({ mobiusLive: { entered: true, key: '7' } }, '7'), { entered: true })
+  assert.equal(liveReport({ mobiusLive: { entered: true } }, '7'), null)
   assert.deepEqual(liveReport({ mobiusLive: { error: 'x is not defined' } }), { error: 'x is not defined' })
   for (const data of [null, {}, { mobiusLive: 'x' }, { mobiusLive: { draft: ' ', key: undefined } }, { mobiusLive: { height: '40' } }]) {
     assert.equal(liveReport(data), null)
   }
+})
+
+test('a frame took the keyboard when a text box lost it just now and Tab did not move it', () => {
+  const page = new EventTarget()
+  const left = watchTextBoxLeft(page)
+  const fire = (type, at, fields) => page.dispatchEvent(Object.defineProperties(new Event(type),
+    Object.fromEntries(Object.entries({ timeStamp: at, ...fields }).map(([name, value]) => [name, { value }]))))
+  const box = { closest: () => box }
+  fire('focusout', 1000, { target: box })
+  assert.equal(left(1005), box)
+  assert.equal(left(1600), null, 'the reader left it a while ago')
+  fire('keydown', 2000, { key: 'Tab' })
+  fire('focusout', 2001, { target: box })
+  assert.equal(left(2005), null)
+  fire('focusout', 3000, { target: { closest: () => null } })
+  assert.equal(left(3005), null, 'a button is not being typed in')
 })
 
 test('Copy leaves a live block out, and keeps one quoted in a code block', () => {

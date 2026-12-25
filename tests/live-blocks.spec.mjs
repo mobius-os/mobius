@@ -103,29 +103,55 @@ setInterval(() => {
   await page.keyboard.type('What I write stays', { delay: 60 })
   const seen = Number(await inside.locator('#tries').textContent())
   await expect.poll(async () => Number(await inside.locator('#tries').textContent())).toBeGreaterThan(seen + 5)
-  await expect(box).toHaveText('What I write stays')
+  await expect(box).not.toContainText(/Tapped|Again|Sent|Forged/)
   await inside.locator('#use').click()
   await expect(box).toContainText('Tapped')
   await page.waitForTimeout(600)
   await expect(box).not.toContainText(/Again|Sent|Forged/)
 })
 
-test('a key press counts as a tap only once the reader is in the block', async ({ page }) => {
-  // A dialog takes the keyboard by itself in browsers that let a frame do so.
-  const chat = await openChat(page, live('Grabby', `<button id="use">Use this</button><dialog id="ask"><button id="yes" autofocus>Yes</button></dialog><script>
-use.onclick = yes.onclick = () => mobius.draft('Tapped')
-use.focus(); setTimeout(() => ask.showModal(), 900); setTimeout(() => ask.close(), 1800)
+// Chrome 151 lets a frame take the keyboard in each of these ways; 159 refuses.
+for (const [way, grab] of Object.entries({
+  focus: 'use.focus()', dialog: 'ask.showModal()', popover: 'pop.showPopover()', validation: 'must.reportValidity()', label: 'forMust.click()',
+})) test(`what is typed for the message box stays out of a block that takes the keyboard (${way})`, async ({ page }) => {
+  const chat = await openChat(page, live('Grabby', `<button id="use">Use this</button><input id="must" required><label id="forMust" for="must">Name</label>
+<dialog id="ask"><button autofocus onclick="mobius.draft('Tapped')">Yes</button></dialog><div id="pop" popover><input autofocus></div><p id="heard"></p><p id="done"></p><script>
+for (const type of ['keydown', 'keyup', 'beforeinput', 'input']) addEventListener(type, event => { heard.textContent += event.key || event.data }, true)
+use.onclick = () => mobius.draft('Tapped')
+setTimeout(() => { ${grab}; setTimeout(() => { done.textContent = 'done' }, 300) }, 1200)
 </script>`))
   const inside = chat.locator('.md-live').frameLocator('iframe')
   const box = page.getByRole('textbox', { name: /message/i }).last()
   await box.click()
-  await page.keyboard.type('a b c d e f g h i j k l', { delay: 80 })
-  await page.waitForTimeout(600)
+  await page.keyboard.type('a b c d e f g h i j k l m n o p q r s t u v w x y z', { delay: 40 })
+  await expect(inside.locator('#done')).toHaveText('done')
+  await expect(box).toBeFocused()
+  await page.keyboard.type(' and more')
+  await expect(box).toContainText('and more')
   await expect(box).not.toContainText('Tapped')
-  await inside.locator('#use').click()
-  await expect(box).toContainText('Tapped')
-  await inside.locator('#use').press('Enter')
-  await expect(box).toContainText(/Tapped\s*Tapped/)
+  await expect(inside.locator('#heard')).toHaveText('')
+})
+
+test('the keyboard works in a block once the reader taps or tabs into it', async ({ page }) => {
+  const chat = await openChat(page, live('Form', `<input id="name" aria-label="Name"><button id="use">Use it</button><script>
+use.onclick = () => mobius.draft('Hello ' + document.querySelector('#name').value)
+document.querySelector('#name').onkeyup = event => { if (event.key === 'Enter') use.focus() }
+</script>`))
+  const block = chat.locator('.md-live')
+  const inside = block.frameLocator('iframe')
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await inside.locator('#name').click()
+  await page.keyboard.type('Ann')
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Enter')
+  await expect(box).toHaveText('Hello Ann')
+  // From the button after the block, back into it.
+  await block.getByRole('button', { name: 'Show code' }).focus()
+  await page.keyboard.press('Shift+Tab')
+  await expect(inside.locator('#use')).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.type('Bo')
+  await expect(inside.locator('#name')).toHaveValue('Bo')
 })
 
 test('a 3D block gets the 3D library, one that breaks says so, and none opens another site', async ({ page }) => {

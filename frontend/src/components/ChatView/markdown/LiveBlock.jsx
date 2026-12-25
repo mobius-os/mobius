@@ -6,7 +6,7 @@ import { ChatSurfaceHiddenContext } from '../chatSurfaceHiddenContext.js'
 import { DraftContext } from '../draftContext.js'
 import { useNearViewport } from './blockViewport.js'
 import { usePassiveSlot } from './passiveSlots.js'
-import { LIVE_HEIGHT, THEME_TOKENS, liveDocument, liveReport, usesThree } from './liveBlock.js'
+import { LIVE_HEIGHT, THEME_TOKENS, liveDocument, liveReport, usesThree, watchTextBoxLeft } from './liveBlock.js'
 
 // The last height of each block, so one drawn again (a chat reopened, a
 // transcript scrolled back) does not move what is around it.
@@ -31,14 +31,22 @@ function Frame({ block, onReport }) {
     return () => { live = false }
   }, [block.html, key, onReport])
   useEffect(() => {
+    const watch = new AbortController()
+    const textBoxLeft = watchTextBoxLeft(document, watch.signal)
     const listen = event => {
       if (!frame.current || event.source !== frame.current.contentWindow) return
       const report = liveReport(event.data, key)
+      if (report?.entered) {
+        const box = textBoxLeft(event.timeStamp)
+        if (box) box.focus({ preventScroll: true })
+        else event.source.postMessage({ inside: true }, '*')
+        return
+      }
       if (report?.height) heights.set(block.html, report.height)
       if (report) onReport(report)
     }
-    window.addEventListener('message', listen)
-    return () => window.removeEventListener('message', listen)
+    window.addEventListener('message', listen, { signal: watch.signal })
+    return () => watch.abort()
   }, [block.html, key, onReport])
   useEffect(() => {
     // A theme arrives as new text in the page's one theme style (applyTheme.js).
