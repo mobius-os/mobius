@@ -317,6 +317,7 @@ import {
   progressRailViewModel,
 } from './goalProgress.js'
 import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
+import ChatPictures from './ChatPictures.jsx'
 import './ChatView.css'
 
 // Cards above the chat box that only a `/btw` question or a large upload opens.
@@ -7916,13 +7917,22 @@ export default function ChatView({
       </div>
     </div>
   )
+  // The running answer goes last; what it shares with its saved copy counts once.
+  const readLoadedPictures = () => ({
+    messages: [...messagesRef.current, { role: 'assistant', blocks: streamItems }],
+    offset: offsetRef.current,
+    end: offsetRef.current + messagesRef.current.length,
+    newer: hasUnloadedNewerRef.current,
+  })
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one. Other previews opened inside
   // this chat (PaneHost.jsx) mount in it too.
   return <PaneHostProvider hostRef={chatRef}>
     <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
       onInternalNav={internalNav}>
-      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>{pane}</SentAttachmentPreviews.Provider>
+      <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
+        <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
+      </SentAttachmentPreviews.Provider>
     </HelperPanelHost>
   </PaneHostProvider>
 }
