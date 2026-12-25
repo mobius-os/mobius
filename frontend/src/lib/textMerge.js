@@ -218,9 +218,12 @@ export function lineEdits(current, next) {
  * leave it where it is.
  */
 export function caretIn(current, next, position) {
+  // Both texts end their last line here, so it is the same line with and
+  // without a break after it.
+  const text = current + '\n'
   let moved = position
-  for (const edit of lineEdits(current, next)) {
-    const removed = current.slice(edit.from, edit.to)
+  for (const edit of lineEdits(text, next + '\n')) {
+    const removed = text.slice(edit.from, edit.to)
     let same = 0
     while (same < removed.length && removed[same] === edit.insert[same]) same += 1
     let tail = 0
@@ -231,5 +234,5 @@ export function caretIn(current, next, position) {
     const inserted = edit.insert.length - same - tail
     moved += position >= to ? inserted - (to - from) : Math.min(0, inserted - (position - from))
   }
-  return moved
+  return Math.min(moved, next.length)
 }
