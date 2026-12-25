@@ -1442,6 +1442,37 @@ def test_a_change_whose_base_is_gone_is_named_as_the_agent_knows_it_after_a_rena
   assert (root / "main.py").read_text() == (agent.folder / "main.py").read_text() == theirs
 
 
+@pytest.mark.parametrize("old, new", [("app.py", "main.py"), ("zeta.py", "main.py")])
+def test_moving_a_left_out_change_onto_the_renamed_file_keeps_a_teammates_later_edit(client, auth, db, old, new):
+  project, mo = _project(client, auth, files={old: FILE, "README.md": "# Team\n"})
+  agent = _ws(db, project, "agent-moves-over")
+  root = _root(db, project)
+
+  def mo_writes(path, was, text):
+    assert client.put(f"/api/projects/{project}/file?path={path}", headers=mo, json={
+      "content": text, "expected_revision": _rev(was), "opened_revision": _rev(was),
+    }).status_code == 200
+
+  theirs = FILE.replace("five", "five by Mo")
+  mo_writes(old, FILE, theirs)
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": old, "to_path": new}).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / old).write_text(FILE.replace("one", "one by the agent"))
+  assert _step(agent).unheld == [old]
+  assert (agent.folder / new).read_text() == theirs
+  later = theirs.replace("three", "three by Mo")
+  mo_writes(new, theirs, later)
+  # The agent puts its change into the renamed file and removes the old one.
+  (agent.folder / new).write_text(theirs.replace("one", "one by the agent"))
+  (agent.folder / old).unlink()
+  both = later.replace("one", "one by the agent")
+  for _ in range(2):
+    _step(agent)
+    assert (root / new).read_text() == (agent.folder / new).read_text() == both
+    assert not (root / old).exists() and not (agent.folder / old).exists()
+
+
 def test_a_rename_alone_needs_no_kept_base(client, auth, db):
   project, mo = _project(client, auth)
   agent = _ws(db, project, "agent-lost-rename")

@@ -1054,7 +1054,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       else:
         bases.pop(outcome.path, None)
     elif outcome.result == pm.KEPT:
-      bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
+      # Their edit stands; taking in brings it back. A removal that followed a
+      # rename forgets the name it removed, never the renamed file's base.
+      bases.pop(outcome.moved_from or outcome.path, None)
   await asyncio.to_thread(_write_bases, ws, bases)
   await asyncio.to_thread(_write_executable, ws, agreed_executable, bases)
   _record_removals(
