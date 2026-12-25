@@ -140,8 +140,8 @@ jobs:
           [ -n "$previous" ] || { echo "no published release at or before $base"; exit 1; }
           # One platform only: the disposable registry stores what is pushed, and
           # a partially pulled multi-platform index cannot be pushed whole.
-          docker pull -q --platform linux/amd64 "$image:sha-$previous"
-          docker pull -q registry:2
+          scripts/docker-pull.sh -q --platform linux/amd64 "$image:sha-$previous"
+          scripts/docker-pull.sh -q registry:2
           certs=$(mktemp -d)
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=ghcr.io" \
             -addext "subjectAltName=DNS:ghcr.io" -keyout "$certs/ghcr.key" -out "$certs/ghcr.crt" 2>/dev/null
@@ -323,14 +323,15 @@ jobs:
         # Caddy expands these placeholders inside its container. Keep the
         # validation values non-empty and production-shaped so both site
         # blocks and the cross-origin CSP are actually parsed.
-        run: >-
-          scripts/docker-probe.sh --timeout 30 --
-          -e DOMAIN=mobius.example.test
-          -e FRONTEND_ORIGIN=https://mobius.example.test
-          -e MOBIUS_SERVICE_GATEWAY_ORIGIN=https://services.example.test
-          -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro"
-          caddy:2.9-alpine
-          caddy validate --config /etc/caddy/Caddyfile
+        run: |
+          scripts/docker-pull.sh -q caddy:2.9-alpine
+          scripts/docker-probe.sh --timeout 30 -- \
+            -e DOMAIN=mobius.example.test \
+            -e FRONTEND_ORIGIN=https://mobius.example.test \
+            -e MOBIUS_SERVICE_GATEWAY_ORIGIN=https://services.example.test \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine \
+            caddy validate --config /etc/caddy/Caddyfile
 
   backend-tests:
     needs: scope
@@ -691,7 +692,7 @@ jobs:
             if published "$sha"; then previous=$sha; break; fi
           done
           [ -n "$previous" ] || { echo "infrastructure: no published image at or before $base"; exit 1; }
-          docker pull -q "ghcr.io/mobius-os/mobius:sha-$previous"
+          scripts/docker-pull.sh -q "ghcr.io/mobius-os/mobius:sha-$previous"
           scripts/test-upgrade-path.sh "ghcr.io/mobius-os/mobius:sha-$previous" mobius-test:ci .
           echo "PREVIOUS_IMAGE=ghcr.io/mobius-os/mobius:sha-$previous" >> "$GITHUB_ENV"
 

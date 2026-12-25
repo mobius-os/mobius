@@ -67,7 +67,9 @@ jobs:
 
       - name: Start test container
         run: |
-          # Image is already built and loaded above — compose uses it.
+          # Image is already built and loaded above — compose uses it. Its
+          # proxy image comes from a registry, so fetch that with retries.
+          scripts/docker-pull.sh -q caddy:2.9-alpine
           docker compose -p mobius-test -f docker-compose.test.yml up -d --no-build
           echo "Waiting for container to be healthy..."
           timeout 120 bash -c '

@@ -518,7 +518,7 @@ if [[ $REPLAY == 1 ]]; then
   (( target_revision > seeded )) || fail "replay must exercise a newer worker"
   git -C "$ROOT" cat-file -e "$TARGET:backend/app/app_setup.py" \
     || fail "target predates dependency restoration"
-  docker pull "$IMAGE:sha-$TARGET"
+  "$ROOT/scripts/docker-pull.sh" "$IMAGE:sha-$TARGET"
   # A fresh target must lack BOTH test dependencies; otherwise this is no proof.
   docker run --rm --network none --entrypoint sh "$IMAGE:sha-$TARGET" -c '
     ! command -v figlet && python3 -c "import importlib.util; assert importlib.util.find_spec(\"pyfiglet\") is None"
