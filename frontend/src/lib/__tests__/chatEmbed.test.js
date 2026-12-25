@@ -21,7 +21,7 @@ import {
   NS, INIT, GUIDANCE, READY, MESSAGE_SENT, TURN_DONE, ERROR, HEIGHT, AUTH_EXPIRING,
   BOOTSTRAP_READY,
   CONTEXT_RESPONSE_TIMEOUT_MS,
-  isEmbedMessage, embedUrl, makeEmitter, retainEmbedSessionAfterExchangeFailure,
+  isEmbedMessage, makeEmitter, retainEmbedSessionAfterExchangeFailure,
   sanitizeEmbedGuidance, whenFrameHasFocus,
 } from '../chatEmbed.js'
 
@@ -143,12 +143,6 @@ test('isEmbedMessage skips the source check when expectedSource is absent', () =
     isEmbedMessage(e, { origin: ORIGIN, expectedSource: SRC /* no instanceId */ }),
     true,
   )
-})
-
-test('embedUrl never serializes chat configuration or bearer material', () => {
-  assert.equal(embedUrl(), '/shell/embed/chat')
-  assert.equal(embedUrl({ chatId: 'abc', capability: 'secret' }), '/shell/embed/chat')
-  assert.equal(embedUrl({ base: '/proxy/8001', chatId: 'x' }), '/proxy/8001/shell/embed/chat')
 })
 
 test('only a failed refresh retains an already-authorized embedded session', () => {

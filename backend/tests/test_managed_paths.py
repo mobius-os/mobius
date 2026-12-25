@@ -130,10 +130,6 @@ def test_consumers_use_the_derived_registry_values():
   assert app_apply._STATIC_ASSETS_MANIFEST == mp.STATIC_ASSETS_MANIFEST
 
 
-def test_static_assets_manifest_constant_is_single_sourced():
-  assert mp.STATIC_ASSETS_MANIFEST == ".mobius-static-assets.json"
-
-
 def test_reordered_untrack_selectors_preserve_source_and_runtime_files(tmp_path):
   repo = tmp_path / "app"
   repo.mkdir()

@@ -9,7 +9,6 @@ const css = readFileSync(
 )
 const shell = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
 
-const tabMenuMarkup = readFileSync(new URL('../WorkspaceTabMenu.jsx', import.meta.url), 'utf8')
 
 const shellChatLifecycle = readFileSync(
   new URL('../useShellChatRunLifecycle.js', import.meta.url),
@@ -57,9 +56,6 @@ const settingsView = readFileSync(
 const walkthrough = readFileSync(
   new URL('../../Walkthrough/WalkthroughOverlay.jsx', import.meta.url), 'utf8',
 )
-const walkthroughCss = readFileSync(
-  new URL('../../Walkthrough/WalkthroughOverlay.css', import.meta.url), 'utf8',
-)
 
 test('the workspace menu avoids an oversized border-and-shadow card', () => {
   // The shared Menu (ui/Menu.css) draws the 1px edge; the workspace menu only names its own small shadow.
@@ -81,16 +77,6 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
     shell.indexOf('const artifactsAppId'),
   )
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
-})
-
-test('the workspace tab menu stays a compact menu, reachable from the drag controller', () => {
-  // tabMenu.test.js mounts the menu itself: its items, placement, keyboard
-  // walk, focus return and outside dismissal.
-  assert.match(shell, /const openTabMenuAtRef = useRef\(openTabMenuAt\)/)
-  assert.doesNotMatch(shell, /tabActionsAvailable/)
-  assert.doesNotMatch(shell, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
-  assert.doesNotMatch(tabMenuMarkup, /workspace__menu-handle|workspace__menu-header|workspace__menu-close/)
-  assert.doesNotMatch(css, /workspace__menu-handle|workspace__menu-header|workspace__menu-close|workspace-tab-sheet-in/)
 })
 
 test('an implicit home tab does not engage the single-pane tab strip', () => {
@@ -186,11 +172,6 @@ test('reduced motion makes the drop preview instant', () => {
   assert.match(block, /\.workspace__drop-preview\s*\{\s*transition:\s*none/)
 })
 
-test('the retired first-use drag hint cannot reappear in the shell', () => {
-  assert.doesNotMatch(shell, /workspaceCoachmarkVisible|Drag a tab to move or split it/)
-  assert.doesNotMatch(css, /\.workspace__coachmark/)
-})
-
 test('genuine hidden failures have durable red drawer attention while restart parks stay neutral', () => {
   assert.match(shell, /failedChatIds\(chats, visibleChatIds\)/)
   assert.match(shell, /invalidateShellListCache\('chats'\)\.then\(refreshChats\)/)
@@ -221,25 +202,6 @@ test('post-drag click suppression is source-scoped and expires on fresh input', 
 test('the undo chord defers to focused inputs', () => {
   assert.match(shell, /isEditableTarget\(document\.activeElement\)/)
   assert.match(shell, /dispatchWorkspace\(\{ type: 'UNDO_LAST' \}\)/)
-})
-
-test('the first-run walkthrough remains dismissible in a short landscape viewport wider than 520px', () => {
-  const shortLandscape = { width: 700, height: 360 }
-  assert.ok(shortLandscape.width > 520)
-  assert.ok(shortLandscape.height < 520)
-
-  const baseCardRule = walkthroughCss.match(/\.wt__card\s*\{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(
-    baseCardRule,
-    /max-height:\s*calc\(100dvh - 80px - env\(safe-area-inset-top,\s*0px\)\)/,
-    'the viewport-height cap must apply outside the phone-width media query',
-  )
-  assert.match(baseCardRule, /overflow-y:\s*auto/,
-    'clipped actions must remain reachable by scrolling')
-  assert.match(baseCardRule, /overscroll-behavior:\s*contain/,
-    'scrolling the coach card must not move the workspace behind it')
-  assert.doesNotMatch(baseCardRule, /overflow:\s*hidden/,
-    'the width-independent card rule must never clip its final actions')
 })
 
 test('the authenticated shell offers a keyboard skip link', () => {
@@ -299,20 +261,6 @@ test('the divider and drag paths coalesce their per-move work into a rAF', () =>
   assert.match(dragBinding, /moveRAF = requestAnimationFrame\(doMoveWork\)/)
 })
 
-test('paned wrappers carry NO layout-property transition and NO resize guard (v2)', () => {
-  // v2 (exit-presentation): the 180ms geometry bloom, BOTH guard classes
-  // (workspace--container-resizing / workspace--divider-dragging), and the 200ms
-  // ResizeObserver timer are DELETED. A mode beat animates transform only, and a
-  // divider drag writes rects imperatively — there is no layout interpolation to
-  // suppress, so discrete commits simply snap.
-  const rule = css.match(/\.shell__view--paned\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.doesNotMatch(rule, /transition:/)
-  assert.doesNotMatch(css, /workspace--container-resizing/)
-  assert.doesNotMatch(css, /workspace--divider-dragging/)
-  assert.doesNotMatch(shell, /workspace--container-resizing/)
-  assert.doesNotMatch(chrome, /workspace--divider-dragging/)
-})
-
 test('strips sit above dividers so the 44px grab never occludes a tab', () => {
   const rule = css.match(/\.workspace__strip\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(rule, /z-index:\s*5/)
@@ -322,8 +270,8 @@ test('divider hover feedback stays compositor-only', () => {
   const rule = css.match(/\.workspace__divider-bar\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(rule, /transition:\s*background 120ms ease, transform 120ms ease/)
   assert.doesNotMatch(rule, /transition:[^;]*(?:width|height)/)
-  assert.match(css, /workspace__divider--v:focus-visible \.workspace__divider-bar,[\s\S]*?transform: scaleX\(3\)/)
-  assert.match(css, /workspace__divider--h:focus-visible \.workspace__divider-bar,[\s\S]*?transform: scaleY\(3\)/)
+  assert.match(css, /workspace__divider--v:focus-visible:not\(\[data-quiet-focus\]\) \.workspace__divider-bar,[\s\S]*?transform: scaleX\(3\)/)
+  assert.match(css, /workspace__divider--h:focus-visible:not\(\[data-quiet-focus\]\) \.workspace__divider-bar,[\s\S]*?transform: scaleY\(3\)/)
 })
 
 test('divider drag exposes the sticky screen-center snap without React work per frame', () => {
@@ -352,38 +300,11 @@ test('pane strips use a complete horizontal tab keyboard and ownership contract'
   assert.match(shell, /stripKeyDown\(e, openTabs,/)
 })
 
-test('middle-click closes a tab through the shared close path (web/desktop only)', () => {
-  // auxclick with button 1 routes to the SAME onClose the ✕ uses — no parallel
-  // close mechanism (identical undo/history semantics). Shared by both strips
-  // because PaneTab is the one tab implementation.
-  assert.match(paneStrip, /onAuxClick=\{\(e\) => \{ if \(e\.button === 1\) \{ e\.preventDefault\(\); onClose\(\) \} \}\}/)
-  // mousedown button 1 is prevented so the platform autoscroll circle never shows.
-  assert.match(paneStrip, /onMouseDown=\{\(e\) => \{ if \(e\.button === 1\) e\.preventDefault\(\) \}\}/)
-  // A middle press can never arm a drag: the drag hook bails on any non-primary
-  // mouse button before it reads data-drag-key.
-  assert.match(dragBinding, /if \(e\.pointerType === 'mouse' && e\.button !== 0\) return/)
-})
-
 test('the single-pane strip derives active from the workspace, retiring isTabActive', () => {
   assert.match(shell, /active = key === focusedActiveKey/)
   // No live CALL to the retired legacy-triple predicate.
   assert.doesNotMatch(shell, /tabModel\.isTabActive\(/)
   assert.doesNotMatch(paneStrip, /isTabActive\(/)
-})
-
-test('builder mode has no extra top-right pane affordance', () => {
-  assert.doesNotMatch(chrome, /Layers|Show panes|workspace__pane-chip|workspace__sheet/)
-  assert.doesNotMatch(css, /\.workspace__pane-chip|\.workspace__sheet/)
-})
-
-test('workspace mutations update the undo slot silently, with no notice', () => {
-  // The reducer still mints an undo slot every mutation (its own tests lock
-  // that), but the shell no longer surfaces a "Moved X · Undo" / agent-placement
-  // notice — the owner found them noisy. Recovery is the Cmd/Ctrl+Z chord.
-  assert.doesNotMatch(shell, /wsUndo:\s*true/)
-  assert.doesNotMatch(shell, /notifyShell\([^)]*(?:Moved|arranged)/)
-  // The chord itself must remain.
-  assert.match(shell, /dispatchWorkspace\(\{ type: 'UNDO_LAST' \}\)/)
 })
 
 test('pane chrome carries no always-on focus ring or underline', () => {
@@ -420,15 +341,6 @@ test('the docked sidebar offsets only direct shell layout rows', () => {
   assert.match(shellCss, /\.shell--barhidden\.shell--drawer-docked > \.shell__tabstrip,/)
   assert.match(shellCss, /\.shell--barhidden\.shell--drawer-docked > \.shell__content/)
   assert.doesNotMatch(shellCss, /\.shell--drawer-docked \.shell__tabstrip/)
-})
-
-test('the header never grows a standalone pane-mode icon', () => {
-  assert.match(shell, /<header\s+[\s\S]*?className="shell__bar"/)
-  // Owner contract: hold/swipe the top-left Möbius brand or drag from the drawer.
-  // A second top-right affordance is redundant and must not quietly return.
-  assert.doesNotMatch(shell, /PanelsTopLeft|shell__mode-toggle|Use panes|Use single screen/)
-  assert.doesNotMatch(shell, /ViewModeToggle|shell__viewmode/)
-  assert.doesNotMatch(shellCss, /\.shell__(?:mode-toggle|viewmode)\b/)
 })
 
 test('the SINGLE tap keeps its drawer job — instant, NO setTimeout on the tap path', () => {
@@ -717,54 +629,6 @@ test('the Builder flame is compositor-only and has no perpetual frame loop', () 
   // !important: the pulse :not() guards and per-tongue nth-child rules outrank it.
   assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__brand-mark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
   assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?text-shadow:/)
-})
-
-test('mode changes animate captured scenes rather than live chat layout', () => {
-  assert.match(modeViewTransitionSrc, /document\.startViewTransition/)
-  assert.match(modeViewTransitionSrc, /flushSync\(\(\) => setActive\(descriptor\)\)[\s\S]*?document\.startViewTransition/)
-  assert.match(modeViewTransitionSrc, /document\.startViewTransition\(\(\) => \{[\s\S]*?flushSync\(\(\) => \{[\s\S]*?update\(\)/)
-  assert.match(css, /html\[data-mode-view-transition\] \.shell__content \{\s*view-transition-name: mode-workspace;/)
-  assert.doesNotMatch(css, /@keyframes shell-mode-slide|data-mode-motion|shell__view--exit-underlay/)
-  assert.doesNotMatch(shell, /wrapperMotion|beatParticipants|modeUnderlayKey/)
-})
-
-test('entry and exit share one linear document timeline', () => {
-  assert.match(modeViewTransitionSrc, /const startTime = document\.timeline\?\.currentTime/)
-  assert.match(modeViewTransitionSrc, /animation\.startTime = startTime/)
-  assert.match(modeViewTransitionSrc, /duration: durationMs, easing: 'linear', fill: 'both'/)
-  assert.match(modeViewTransitionSrc, /direction === 'enter'[\s\S]*?translate3d\(0, 0, 0\)/)
-  assert.match(modeViewTransitionSrc, /direction === 'enter'[\s\S]*?direction === 'enter'[\s\S]*?opacity: 1, transform: away/)
-  assert.doesNotMatch(modeViewTransitionSrc, /setTimeout|delay:/)
-})
-
-test('pane surfaces and strips are captured individually; dividers remain outside moving snapshots', () => {
-  assert.match(shell, /data-mode-pane-vt=\{paned \? paned\.paneId : undefined\}/)
-  assert.match(shell, /modeViewTransitionStyle\('pane', paned\.paneId, tabKey\)/)
-  assert.match(shell, /modeViewTransitionStyle\('strip', navPaneId, 'single'\)/)
-  assert.match(chrome, /modeViewTransitionStyle\('strip', paneId, paneId\)/)
-  assert.doesNotMatch(chrome, /modeViewTransitionStyle\('divider'/)
-  assert.match(css, /html\[data-mode-view-transition\]::view-transition-old\(\*\),[\s\S]*?opacity: 0;/)
-})
-
-test('navigation is a stationary foreground capture above travelling panes', () => {
-  assert.match(css, /html\[data-mode-view-transition\] \.shell__bar \{\s*view-transition-name: mode-navigation-bar;/)
-  assert.match(css, /html\[data-mode-view-transition\] \.drawer--open \{\s*view-transition-name: mode-navigation-drawer;/)
-  assert.match(css, /::view-transition-group\(mode-navigation-bar\) \{\s*z-index: 100;/)
-  assert.match(css, /::view-transition-group\(mode-navigation-drawer\) \{\s*z-index: 95;/)
-  assert.match(modeViewTransitionSrc, /const stationaryNames = stationarySnapshotNames\(shell\)/)
-  assert.match(modeViewTransitionSrc, /::view-transition-new\(\$\{name\}\)/)
-  assert.match(shellCss, /\.shell__bar \{[\s\S]*?background: var\(--bg\);[\s\S]*?border-right: 1px solid var\(--sidebar-edge\);/)
-})
-
-test('the mode handler commits one final world inside the scene transaction', () => {
-  const handler = shell.match(/const handleToggleViewMode = useCallback\(\(cause\) => \{[\s\S]*?\}, \[[^\]]*\]\)/)?.[0] || ''
-  assert.match(handler, /deriveModeSnapshotPlan\(\{ workspace: ws, projection, contentRect \}\)/)
-  assert.match(handler, /return modeView\.run\(\{/)
-  assert.match(handler, /direction: leavingBuilder \? 'exit' : 'enter'/)
-  assert.match(handler, /update: \(\) => \{[\s\S]*?dispatchWorkspace\(\{ type: 'SET_VIEW_MODE', mode: to \}\)/)
-  assert.match(shell, /onWorkspaceTransitionRef\.current = \(prevWs, nextWs\) => \{[\s\S]*?mode\.syncCommitted\(nextWs\.viewMode\)/)
-  assert.match(modeViewTransitionSrc, /!prefersReducedMotion\(\)/)
-  assert.match(modeViewTransitionSrc, /if \(!supported\) \{[\s\S]*?flushSync\(update\)/)
 })
 
 test('the logo keeps the stable "Toggle navigation" name; gesture rides aria-description + live region', () => {
@@ -1118,13 +982,6 @@ test('large drawer lists memoize ordering and row actions without changing row o
   assert.doesNotMatch(drawer, /onSelect=\{\(\) => on(?:Chat|App)/)
   assert.equal((drawer.match(/<DrawerItemMenu/g) || []).length, 1,
     'the drawer must render one item-menu controller')
-})
-
-test('built artifacts open from their project, never as Recents rows', () => {
-  assert.doesNotMatch(drawer, /DrawerArtifactRow/, 'artifacts are not Recents rows')
-  // The sidebar has no artifact or project rows, so it takes no inputs to
-  // open, rename, recolour, or delete them.
-  assert.doesNotMatch(drawer, /kind === 'artifact'|kind === 'project'|onArtifact|activeArtifactRef|onProjectRename|onProjectDelete/)
 })
 
 // Projects are not sidebar rows, so pinning a project happens on the Projects

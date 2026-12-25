@@ -336,6 +336,39 @@ def test_project_push_uses_the_branch_reviewed_in_remote_status(tmp_path, monkey
   assert pushes == [("push", "origin", f"{head}:refs/heads/release")]
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\v"])
+def test_commit_subject_text_separators_are_not_history_records(tmp_path, separator):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  subject = f"One{separator}two\tcontinued"
+  _git(tmp_path, "commit", "--allow-empty", "-m", subject)
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["ahead"] == 1
+  assert status["commits"] == [{"id": _git(tmp_path, "rev-parse", "--short", "HEAD"), "subject": subject}]
+
+
+def test_truncated_history_omits_the_partial_commit_record(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "x" * 33000)
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Complete")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["ahead"] == 2
+  assert [entry["subject"] for entry in status["commits"]] == ["Complete"]
+
+
+def test_history_subjects_stay_utf8_when_git_log_output_encoding_differs(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Café")
+  _git(tmp_path, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert [entry["subject"] for entry in status["commits"]] == ["Café"]
+
+
 def test_project_push_refuses_a_local_upstream_that_looks_like_origin(tmp_path, monkeypatch):
   _git(tmp_path, "init", "-b", "main")
   _git(tmp_path, "commit", "--allow-empty", "-m", "Base")

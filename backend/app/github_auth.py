@@ -127,6 +127,13 @@ def noreply_email(login: str, user_id: int | str | None) -> str:
   return f"{local_part}@users.noreply.github.com"
 
 
+def commit_identity() -> tuple[str, str] | None:
+  """The connected account's Git name and email, or None when not connected."""
+  state = read_state() or {}
+  login = state.get("login")
+  return (login, noreply_email(login, state.get("user_id"))) if login else None
+
+
 def _set_git_identity(name: str, email: str) -> None:
   targets: list[tuple[str, list[str]]] = [
     ("global", ["git", "config", "--global"]),

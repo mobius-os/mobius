@@ -368,6 +368,25 @@ def test_a_burst_over_the_cap_is_recorded_without_another_file_event(client, aut
   assert watch.behind is False
 
 
+@pytest.mark.parametrize("preview", [False, True])
+def test_a_folder_with_one_included_child_is_not_pruned(tmp_path, preview):
+  from app import project_builders, project_scan
+  root = tmp_path / "src"
+  (root / "assets").mkdir(parents=True)
+  (root / "assets/logo.png").write_bytes(b"keep")
+  (root / "assets/other.png").write_bytes(b"skip")
+  (root / ".gitignore").write_text("assets/*\n!assets/logo.png\n")
+  if preview:
+    out = tmp_path / "out"
+    project_builders._copy_project_sources(root, out)
+    assert (out / "assets/logo.png").read_bytes() == b"keep"
+    assert not (out / "assets/other.png").exists()
+  else:
+    seen = project_scan.scan(root)
+    assert "assets/logo.png" in seen.files
+    assert "assets/other.png" not in seen.files
+
+
 def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared):
   root = _root(db, shared["project"])
   (root / "coverage").mkdir()
@@ -467,16 +486,27 @@ def test_past_the_file_cap_edits_to_nested_followed_files_still_reach_members(cl
   # Build output added later can fill the cap before the walk reaches a
   # source folder followed since the project was under it.
   from app import project_scan
+  # That includes a file re-included inside a folder the rules ignore by its
+  # contents (``assets/*``, ``!assets/logo.png``); its siblings stay ignored.
   root = _root(db, shared["project"])
   (root / "app").mkdir()
   (root / "app/source.py").write_text("x = 1\n")
-  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 6)
+  (root / "app/assets").mkdir()
+  (root / "app/assets/logo.png").write_bytes(b"logo 1")
+  (root / "app/assets/other.png").write_bytes(b"ignored 1")
+  (root / ".gitignore").write_text("app/assets/*\n!app/assets/logo.png\n")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 8)
   watch = _watched(db, shared["project"])
-  assert watch.whole and "app/source.py" in watch.known
+  assert watch.whole and {"app/source.py", "app/assets/logo.png"} <= set(watch.known)
+  assert "app/assets/other.png" not in watch.known
   (root / "build").mkdir()
   for index in range(10):
     (root / f"build/page{index}.html").write_text("<p/>\n")
   (root / "app/source.py").write_text("x = 2\n")
+  (root / "app/assets/logo.png").write_bytes(b"logo 2")
+  (root / "app/assets/other.png").write_bytes(b"ignored 2")
   assert "app/source.py" not in project_scan.scan(root).files  # the walk stops in build/ first
   _scan(watch)
-  assert "app/source.py" in _direct_changes(db, shared["project"])
+  changes = _direct_changes(db, shared["project"])
+  assert {"app/source.py", "app/assets/logo.png"} <= set(changes)
+  assert "app/assets/other.png" not in changes

@@ -1415,15 +1415,15 @@ class ChatEventSink:
     if event_type in ("thinking", "thinking_final"):
       self._prepare_thinking_event(event)
 
-    # The tool that saves a key card is transport, not a second user-visible
-    # action. Mark only a successful, completed receipt whose exact key card
-    # is already present in this turn. That validated identity lets both the
-    # live renderer and historical projection hide the enclosing command/tool
-    # even though its result necessarily arrives AFTER the card.
+    # The tool that saves a key or removal card is transport, not a second
+    # user-visible action. Mark only a successful, completed receipt whose
+    # exact card is already present in this turn. That validated identity lets
+    # both the live renderer and historical projection hide the enclosing
+    # command/tool even though its result necessarily arrives AFTER the card.
     if (
       turn_end_receipt_id is not None
       and event.get("output_exit_code") in (None, 0)
-      and self.has_key_card(turn_end_receipt_id)
+      and self.has_saved_card(turn_end_receipt_id)
     ):
       event["owner_card_question_id"] = turn_end_receipt_id
 
@@ -1853,13 +1853,13 @@ class ChatEventSink:
     # Committed durably — now (and only now) show the card.
     self._publish_activity_frontier()
     self.bc.publish(event)
-    # A key card (routes/key_requests.py) is saved inside the provider's tool
-    # call: ending the turn here would reject that in-flight call before its
-    # receipt reaches the tool. The turn ends at the next boundary instead —
-    # for Claude in the PostToolUse hook that sees the receipt, for Codex in
-    # its turn-end rendezvous, otherwise in `publish()` on the matching
-    # completed tool result. Committing the card here is what makes
-    # `has_key_card` true by the time either boundary asks.
+    # A key or removal card (routes/key_requests.py) is saved inside the
+    # provider's tool call: ending the turn here would reject that in-flight
+    # call before its receipt reaches the tool. The turn ends at the next
+    # boundary instead — for Claude in the PostToolUse hook that sees the
+    # receipt, for Codex in its turn-end rendezvous, otherwise in `publish()`
+    # on the matching completed tool result. Committing the card here is what
+    # makes `has_saved_card` true by the time either boundary asks.
     # The card is persisted: record the save time so a subsequent throttled
     # snapshot in publish() doesn't redundantly re-commit the same state
     # immediately after.
@@ -1869,9 +1869,9 @@ class ChatEventSink:
     """Claim the clean turn end synchronously, then signal it asynchronously.
 
     The provider-neutral turn-end signal for a recorded helper question or a
-    saved key card. A runner that already ended its own turn there (Claude's
-    root agents do, before the receipt ever reaches the model) reports the end
-    already owned and nothing more happens here.
+    saved key or removal card. A runner that already ended its own turn there
+    (Claude's root agents do, before the receipt ever reaches the model)
+    reports the end already owned and nothing more happens here.
 
     Validate that this turn recorded the exact receipt before touching a
     runner. The provider's ownership marker must be set in this same
@@ -1913,23 +1913,27 @@ class ChatEventSink:
 
   def ends_turn(self, receipt_id: str) -> bool:
     """Whether this turn produced this turn-ending receipt: a helper's
-    question to its parent, or a key card it saved.
+    question to its parent, or a key or removal card it saved.
 
     Claude's card-end hook and Codex's turn-end route ask before ending the
     turn, so an arbitrary receipt-shaped tool result — an old receipt
     re-printed, a child agent's receipt quoted in a Task summary — can never
     end a turn. Owner-input requests never end a turn.
     """
-    return receipt_id in self._turn_end_ids or self.has_key_card(receipt_id)
+    return receipt_id in self._turn_end_ids or self.has_saved_card(receipt_id)
 
-  def has_key_card(self, question_id: str) -> bool:
-    """Whether this turn saved exactly this key card (`request_key`), the one
-    owner card saved mid-turn."""
+  def has_saved_card(self, question_id: str) -> bool:
+    """Whether this turn saved exactly this platform card, one of the two
+    owner cards saved mid-turn: a key card (`request_key`) or a
+    shared-project removal card (`request_deletion_confirmation`)."""
     return any(
       block.get("type") == "question"
       and block.get("question_id") == question_id
       and block.get("response_mode") == "continuation"
-      and isinstance(block.get("key_request"), dict)
+      and (
+        isinstance(block.get("key_request"), dict)
+        or block.get("deletion_confirmation") is True
+      )
       for block in self.assistant_blocks
     )
 

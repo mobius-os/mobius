@@ -166,12 +166,6 @@ export function makeEmitter() {
   return { emit, on }
 }
 
-// Stable inert route: configuration and credentials are never serialized into
-// its URL. Kept here so the helper and regression tests agree on the contract.
-export function embedUrl({ base = '' } = {}) {
-  return `${base}/shell/embed/chat`
-}
-
 // A refresh exchange is a two-session handoff: failure must not tear down the
 // still-valid session/UI. Initial authorization has no prior authority and
 // therefore remains blank and fail-closed.

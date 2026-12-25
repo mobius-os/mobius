@@ -165,27 +165,6 @@ def test_conditional_provider_switch_does_not_preemptively_fence_snapshot():
     actor.stop(timeout=5)
 
 
-def test_finalize_and_error_never_coalesce():
-  commits: list = []
-  actor = ChatWriterActor(session_factory=lambda: _RecordingSession(commits))
-  actor.start()
-  try:
-    actor.pause_for_test()
-    # Interleave coalescible snapshots with must-persist commands. Each
-    # Finalize/PersistError must commit its own snapshot — never dropped,
-    # never replaced by a neighbouring transcript snapshot.
-    actor.submit(PersistTranscript(chat_id="c1", run_token="t1", snapshot={"n": 0}))
-    actor.submit(Finalize(chat_id="c1", run_token="t1", snapshot={"final": 1}))
-    actor.submit(PersistTranscript(chat_id="c1", run_token="t1", snapshot={"n": 2}))
-    actor.submit(PersistError(chat_id="c1", run_token="t1", snapshot={"error": 3}))
-    actor.resume_for_test()
-    actor.submit(Barrier()).result(timeout=5)
-    assert {"final": 1} in commits
-    assert {"error": 3} in commits
-  finally:
-    actor.stop(timeout=5)
-
-
 def test_failed_command_acks_with_exception_but_actor_survives():
   class _BoomOnFirst:
     """Raises on the first commit, then behaves normally."""

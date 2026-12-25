@@ -220,8 +220,8 @@ export default function ProjectWorkspace({
   const artifactsQuery = useQuery(projectArtifactsQuery(project.id))
   const artifacts = artifactsQuery.data || []
   const fileSource = useMemo(
-    () => (member ? memberFileSource(project.id, membership.role) : undefined),
-    [member, project.id, membership?.role],
+    () => (member ? memberFileSource(project.id, membership.role, membership.memberId) : undefined),
+    [member, project.id, membership?.role, membership?.memberId],
   )
   // What the finder reads: the member's source, or the project's own files.
   const searchSource = useMemo(() => fileSource || {
@@ -569,6 +569,8 @@ export default function ProjectWorkspace({
     tabs.filter(id => id.startsWith('file:') && isAtOrUnder(id.slice(5), path)).forEach(removeTab)
   }
 
+  const artifactOfTab = id => artifacts.find(artifact => String(artifact.id) === id.slice(9))
+
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
     if (id === 'settings') return 'Settings'
@@ -592,7 +594,7 @@ export default function ProjectWorkspace({
       const row = chats.find(chat => String(chat.id) === chatId)
       return liveChatById?.get(chatId)?.title || row?.title || 'New chat'
     }
-    return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Artifact'
+    return artifactOfTab(id)?.name || 'Artifact'
   }
   // A new chat here greets as a new Möbius chat does, under the project's own
   // mark and name, with its main result one tap away and its template's
@@ -749,6 +751,7 @@ export default function ProjectWorkspace({
       artifacts={(
         <ProjectArtifactRows
           artifacts={linkedApp ? [{ id: LINKED_APP_ROW, name: linkedApp.name, builder: 'app', app: linkedApp }, ...artifacts] : artifacts}
+          template={project.template}
           activeId={activeTab.startsWith('artifact:') ? activeTab.slice(9) : ''}
           onOpen={artifactId => (artifactId === LINKED_APP_ROW ? onOpenApp?.() : openFromDrawer(`artifact:${artifactId}`))}
           pageOpen={activeTab === 'results'}
@@ -803,6 +806,8 @@ export default function ProjectWorkspace({
                   key={id}
                   tab={{ kind: id.startsWith('chat:') || id.startsWith('shared:') ? 'chat' : id.startsWith('artifact:') ? 'artifact' : id.startsWith('file:') ? 'file' : 'page', id }}
                   label={id.startsWith('file:') && unsavedFiles.has(id.slice(5)) ? `${tabTitle(id)} •` : tabTitle(id)}
+                  artifact={id.startsWith('artifact:') ? artifactOfTab(id) : null}
+                  template={project.template}
                   active={id === activeTab}
                   role="tab"
                   tabIndex={id === activeTab ? 0 : -1}
@@ -824,6 +829,7 @@ export default function ProjectWorkspace({
                 <h2 className="settings-subhead__title">Artifacts</h2>
                 <ProjectArtifacts
                   projectId={project.id}
+                  template={project.template}
                   linkedApp={linkedApp}
                   onOpenApp={onOpenApp}
                   canBuild={canEdit}
@@ -946,7 +952,7 @@ export default function ProjectWorkspace({
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
       {!member && linkingChat && <ProjectChatLinker projectId={project.id} projectName={project.name} onClose={closeChatLinker} />}
-      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
+      {quickOpen && <ProjectQuickOpen source={searchSource} projectName={project.name} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
     </section>
   )
 }

@@ -119,6 +119,15 @@ test('an approval the owner gave in a message they typed shows its action and th
   assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
 })
 
+test('leave to change Möbius from a typed message is shown as this chat only, not as an approval', () => {
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: [
+    { key: 'edit-mode', kind: 'edit_mode', prompt: 'Let the agent change Möbius itself?',
+      selected: ['Allowed in this chat by your message'], text: '\u201cFix the tray in Möbius.\u201d' },
+  ] }))
+  assert.match(html, /Allowed in this chat by your message: Let the agent change Möbius itself\?/)
+  assert.doesNotMatch(html, /You approved/)
+})
+
 test('an answer another participant gave is not credited to the owner', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Plain', by: 'participant' },
@@ -150,6 +159,8 @@ test('an owner_input row says what was asked, by kind, and a stretch counts them
     [{ op: 'add', key: 'p', kind: 'approval', prompt: 'Publish?' }, 'Asked for approval', 'Asking for approval'],
     [{ op: 'add', key: 'r', kind: 'restart' }, 'Asked for a restart', 'Asking for a restart'],
     [{ op: 'add', key: 's', kind: 'secret', title: 'Mail key' }, 'Asked for a secure input', 'Asking for a secure input'],
+    [{ op: 'add', key: 'e', kind: 'edit_mode', reason: 'Fix the sidebar' }, 'Asked to change Möbius', 'Asking to change Möbius'],
+    [{ op: 'withdraw', key: 'e', kind: 'edit_mode', reason: 'Moot' }, 'Withdrew a request to change Möbius', 'Withdrawing a request to change Möbius'],
     [{ op: 'update', key: 'tone', prompt: 'How formal now?' }, 'Updated a question', 'Updating a question'],
     [{ op: 'update', key: 'p', kind: 'approval' }, 'Updated an approval request', 'Updating an approval request'],
     [{ op: 'withdraw', key: 'tone', reason: 'Moot' }, 'Withdrew a question', 'Withdrawing a question'],

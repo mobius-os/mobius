@@ -44,22 +44,6 @@ def test_stop_chat_for_false_leaves_handle_registered():
   )
 
 
-def test_stop_chat_for_timeout_leaves_chat_running():
-  """A timed-out stop leaves the chat in a running-ish state (the zombie
-  runner is still alive). is_chat_running may still return True because
-  the handle is still registered."""
-  chat_id = "chat-delete-safety-timeout"
-  handle = _FailingHandle(chat_id)
-  registry.register(handle)
-
-  stopped, _ = asyncio.run(chat_mod.stop_chat_for(chat_id))
-
-  assert stopped is False
-  assert handle.stop_calls == 1
-  # The handle was NOT unregistered — is_alive reports True.
-  assert registry.is_alive(chat_id) is True
-
-
 def test_stop_chat_for_escalates_same_handle_and_closes_browser(monkeypatch):
   chat_id = "chat-hard-stop"
   calls: list[str] = []

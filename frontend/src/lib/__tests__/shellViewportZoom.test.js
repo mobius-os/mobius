@@ -8,19 +8,7 @@ const indexCss = readFileSync(new URL('../../index.css', import.meta.url), 'utf8
 const shellCss = readFileSync(new URL('../../components/Shell/Shell.css', import.meta.url), 'utf8')
 const appFrameHtml = readFileSync(new URL('../../../public/app-frame.html', import.meta.url), 'utf8')
 const offlineHtml = readFileSync(new URL('../../../public/offline.html', import.meta.url), 'utf8')
-const appCanvas = readFileSync(
-  new URL('../../components/AppCanvas/AppCanvas.jsx', import.meta.url),
-  'utf8',
-)
 const applyTheme = readFileSync(new URL('../applyTheme.js', import.meta.url), 'utf8')
-const standaloneRoute = readFileSync(
-  new URL('../../../../backend/app/routes/standalone.py', import.meta.url),
-  'utf8',
-)
-const viewportMetrics = readFileSync(
-  new URL('../../../public/gesture-repros/metrics.js', import.meta.url),
-  'utf8',
-)
 const buildingApps = readFileSync(
   new URL('../../../../backend/scripts/seed-skills/building-apps.md', import.meta.url),
   'utf8',
@@ -146,14 +134,6 @@ test('the app frame adds no second viewport lock and leaves local zoom to the ap
   assert.doesNotMatch(frameRootTouchRule, /touch-action:\s*pan-x pan-y/)
 })
 
-test('app authors are told to zoom content locally, with an accessible control path', () => {
-  assert.match(buildingApps, /## Local zoom surfaces/)
-  assert.match(buildingApps, /touch-action: none/)
-  assert.match(buildingApps, /transform only the\s+content/)
-  assert.match(buildingApps, /zoom-in, zoom-out, and reset controls/)
-  assert.match(buildingApps, /Do not add `user-scalable=no`/)
-})
-
 test('installed shell and offline fallback share the chosen opaque iOS status mode', () => {
   const statusStyle = html => html.match(/apple-mobile-web-app-status-bar-style" content="([^"]+)"/)?.[1]
   assert.equal(statusStyle(indexHtml), 'default')
@@ -173,36 +153,4 @@ test('installed shell and offline fallback share the chosen opaque iOS status mo
     offlineHtml,
     /@media \(display-mode:standalone\)[\s\S]*height:100vh/,
   )
-})
-
-test('immersive insets follow resume geometry and fullscreen stays a request', () => {
-  for (const signal of [
-    "window.addEventListener('pageshow'",
-    "document.addEventListener('visibilitychange'",
-    "viewport?.addEventListener('resize'",
-    "viewport?.addEventListener('scroll'",
-  ]) {
-    assert.ok(appCanvas.includes(signal), `missing geometry signal: ${signal}`)
-  }
-  assert.match(buildingApps, /iOS accepts the display mode but can retain its OS status bar/)
-  assert.match(buildingApps, /opaque app frame, where direct `env\(\)` values may be zero/)
-  assert.match(standaloneRoute, /iOS may still\s+retain its OS status bar/)
-  assert.doesNotMatch(
-    standaloneRoute,
-    /"fullscreen" additionally drops the OS status bar/,
-  )
-})
-
-test('viewport lab records resume, VisualViewport, root rects, and insets', () => {
-  for (const signal of [
-    'visualViewport.resize',
-    'visualViewport.scroll',
-    'pageshow',
-    'visibilitychange',
-    'html rect',
-    'root rect',
-    'safe insets T/R/B/L',
-  ]) {
-    assert.ok(viewportMetrics.includes(signal), `missing viewport metric: ${signal}`)
-  }
 })

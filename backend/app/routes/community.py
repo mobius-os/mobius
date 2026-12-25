@@ -51,6 +51,7 @@ from app.deps import (
   Principal, get_principal,
   get_owner_or_app_with_github_access,
   get_owner_or_app_with_manage_apps,
+  get_owner_or_app_with_store_review,
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
 from app.manifest_contract import STORE_CATEGORY
@@ -160,6 +161,10 @@ class SubmissionDecisionIn(BaseModel):
   commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
   decision: Literal["approved", "rejected"]
   note: str = Field(default="", max_length=4000)
+
+
+class OfficialAppIn(BaseModel):
+  repository: str = Field(pattern=r"^mobius-os/[A-Za-z0-9_.-]{1,100}$")
 
 
 class EditorialAssetIn(BaseModel):
@@ -1456,7 +1461,7 @@ async def withdraw_community_app(
 
 @router.post("/submissions/next", dependencies=[Depends(reject_cross_site)])
 async def next_community_submission(
-  _: models.Owner = Depends(_store_owner_control),
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   """The app version that has waited longest for the Store's review.
@@ -1476,13 +1481,29 @@ async def next_community_submission(
 async def decide_community_submission(
   revision_id: str,
   body: SubmissionDecisionIn,
-  _: models.Owner = Depends(_store_owner_control),
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
   """Approve or reject the exact commit the reviewer was handed."""
   return await _request(
     "POST",
     f"{COMMUNITY_PREFIX}/submissions/{_safe_public_id(revision_id, 'Version id')}/decision",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/official-apps", dependencies=[Depends(reject_cross_site)])
+async def list_official_app(
+  body: OfficialAppIn,
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """List what is on ``main`` of one official app in the Store.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/official-apps",
     body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
   )
 
