@@ -272,31 +272,41 @@ def _project_root(project: models.Project, data_root: Path) -> Path:
   return (stored if stored.is_absolute() else data_root / stored).resolve()
 
 
-def project_reminder(db: Session, chat_id: str, data_dir: str) -> list[str]:
+def project_reminder(db: Session, chat_id: str, data_dir: str) -> tuple[list[str], str]:
   """What of ``_build_app_context``'s project block a turn must not lose when
-  its provider compacts it away, as short clauses: which files hold the
-  project's rules, and where a shared project's agent works. The block itself
-  is too long to repeat there and comes whole with the next message."""
+  its provider compacts it away: short clauses (which files hold the
+  project's rules, and where a shared project's agent works), and how the turn
+  names its version of the project. The block itself is too long to repeat
+  there and comes whole with the next message."""
   chat = db.get(models.Chat, chat_id)
   project = _project_of(db, chat) if chat is not None else None
   if project is None:
-    return []
-  from app import project_agent_access, project_knowledge
+    return [], ""
+  from app import project_agent_access, project_history, project_knowledge, project_scan
+  from app.silent_chat_note import PROJECT_CHANGE_RULE, SHARED_PROJECT_CHANGE_RULE
   root = _project_root(project, Path(data_dir))
   knowledge = project_knowledge.read(Path(data_dir), project, root)
   room = project_agent_access.role_for(db, project)
   own_copy = room is not None and room.spec.data == "write"
   if own_copy:
     from app import agent_workspaces
+    # What the project's .gitignore leaves out never reaches the copy.
+    rules = project_scan.IgnoreRules.for_root(root)
     root = agent_workspaces.folder_for(chat_id)
-  reminder = project_knowledge.reread_clause(knowledge, root)
+    reminder = project_knowledge.reread_clause(
+      knowledge, root, holds=lambda rel: project_scan.included(rel, rules))
+  else:
+    reminder = project_knowledge.reread_clause(knowledge, root)
+  naming = ""
+  if project_history.keeps(project) and (own_copy or room is None):
+    naming = SHARED_PROJECT_CHANGE_RULE if own_copy else PROJECT_CHANGE_RULE
   return [
     *([reminder] if reminder else []),
     *([
       f"you work in your own copy of this shared project at {root}: change files only there, "
       "and every tool call publishes your changes and brings in others'"
     ] if own_copy else []),
-  ]
+  ], naming
 
 
 def _build_app_context(
