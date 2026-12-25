@@ -56,6 +56,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
@@ -122,7 +123,6 @@ def role_for(db: Any, project: Any) -> AgentRole | None:
 
 
 def _on_app_source(db: Any, project: Any) -> bool:
-  from pathlib import Path
   from app import models
   from app.routes.projects import _project_root
   root = _project_root(project).resolve()
