@@ -176,7 +176,7 @@ field() {  # <json> <python expression over d>; JSON on stdin (a preview can exc
 # the operator install refuses on an image without those packages) need their
 # own proof; an unknown code fails closed.
 MIXED_REASON_CODES="host_helper_migration host_operator_tooling container_image_definition
-  container_build_context frontend_dependencies sqlite_runtime legacy_python_runtime
+  container_build_context frontend_dependencies sqlite_runtime
   served_runtime_module baked_runtime baked_platform_boot platform_skill_templates
   self_hosted_topology_source railway_topology_source commit_launcher live_maintenance_tooling
   backend_development_source server_runtime live_source"
