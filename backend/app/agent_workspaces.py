@@ -997,7 +997,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   try:
     _txn, outcomes = await pm.apply_changeset(
       project_id=ws.project_id, root=ws.root, changes=changes,
-      actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds,
+      actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds, agents_turn=True,
     )
   except pm.AuthorMayNotWrite:
     # A member's chat whose member may no longer edit (demoted or removed

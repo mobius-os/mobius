@@ -265,7 +265,7 @@ def _save(client, who, pid, path, content):
 def _agent_writes(pid, root, chat, files):
   """What an agent's own copy publishes."""
   from app import project_mutations, project_versions
-  project_mutations.apply_changes(project_id=pid, root=root, actor_key=f"agent:{chat}", display_name="Orders", builds=False, changes=[
+  project_mutations.apply_changes(project_id=pid, root=root, actor_key=f"agent:{chat}", display_name="Orders", builds=False, agents_turn=True, changes=[
     project_mutations.Change(
       path=path, content=content,
       base_revision=project_versions.keep(pid, (root / path).read_bytes()) if (root / path).exists() else None,
@@ -955,6 +955,104 @@ def test_deleting_what_the_agent_at_work_just_wrote_keeps_it_as_the_agents(clien
   assert (root / "menu.html").read_text() == "soup\n"
 
 
+def test_an_edit_the_agent_makes_after_the_owner_deletes_another_file_is_in_its_turn(client, auth, db, project):
+  pid, root = project
+  for name in ("index.html", "old.html"):
+    (root / name).write_text("one\n")
+  _record(pid, root)
+  _during_a_turn(
+    _chat(db, pid), "Added a line",
+    lambda: _save(client, auth, pid, "index.html", "hers\n"),
+    lambda: _delete(client, auth, pid, "old.html"),
+    lambda: (root / "index.html").write_text("hers\nagent\n"),
+  )
+  turn = next(version for version in _listed(client, auth, pid) if version["title"] == "Added a line")
+  assert (_by(turn), _files(turn)["index.html"]) == (["you's agent", "you"], "modified")
+  assert _undo(client, auth, pid, turn["id"]).status_code == 200
+  assert "agent" not in (root / "index.html").read_text()
+
+
+@pytest.mark.parametrize("old, new, inside", [("a.txt", "b.txt", ""), ("docs", "pages", "/one.txt")])
+@pytest.mark.parametrize("between", ["nothing", "another delete"])
+def test_undoing_the_delete_of_what_was_just_renamed_brings_it_back_once(client, auth, project, old, new, inside, between):
+  pid, root = project
+  if inside:
+    (root / old).mkdir()
+  (root / f"{old}{inside}").write_text("one\n")
+  (root / "other.txt").write_text("other\n")
+  _record(pid, root)
+  _move(client, auth, pid, old, new)
+  if between == "another delete":
+    _delete(client, auth, pid, "other.txt")
+  _delete(client, auth, pid, new)
+  _quiet(pid)
+  deleted, renamed = [version for version in _listed(client, auth, pid) if f"{new}{inside}" in _files(version)]
+  assert _files(renamed) == {f"{old}{inside}": "deleted", f"{new}{inside}": "added"}
+  assert _undo(client, auth, pid, deleted["id"]).status_code == 200
+  assert (root / f"{new}{inside}").read_text() == "one\n" and not (root / old).exists()
+
+
+def test_deleting_a_renamed_file_leaves_someones_new_file_under_its_old_name_alone(client, auth, db, project):
+  pid, root = project
+  (root / "a.txt").write_text("one\n")
+  mia = _join(client, auth, pid)
+  _move(client, auth, pid, "a.txt", "b.txt")
+  _save(client, mia, pid, "a.txt", "still being written\n")
+  _delete(client, auth, pid, "b.txt")
+  assert _files(_listed(client, auth, pid)[0]) == {"b.txt": "added"}
+
+
+def test_an_undo_refused_after_a_rename_keeps_the_rename_in_one_version(client, auth, project):
+  pid, root = project
+  (root / "a.txt").write_text("one\n")
+  _record(pid, root)
+  (root / "a.txt").write_text("two\n")
+  second = _record(pid, root)
+  _move(client, auth, pid, "a.txt", "b.txt")
+  assert _undo(client, auth, pid, second).status_code == 409
+  _quiet(pid)
+  assert _listed(client, auth, pid)[0]["title"] == "Renamed a.txt to b.txt"
+
+
+def test_undoing_an_agents_delete_brings_back_what_someone_wrote_during_its_turn(client, auth, db, project):
+  pid, root = project
+  for name in ("draft.html", "menu.html"):
+    (root / name).write_text("old\n")
+  mia, chat = _join(client, auth, pid), _chat(db, pid)
+  _during_a_turn(
+    chat, "Removed two pages",
+    lambda: _save(client, mia, pid, "menu.html", "old\nMia's new line\n"),
+    lambda: _agent_writes(pid, root, chat, {"draft.html": b"half\n"}),
+    lambda: _agent_writes(pid, root, chat, {"draft.html": None, "menu.html": None}),
+  )
+  # What the agent itself wrote and removed stays one step of its turn.
+  turn, mias, _first = _listed(client, auth, pid)
+  assert _summary([turn, mias]) == [
+    ("Removed two pages", ["you's agent"], ["draft.html", "menu.html"]),
+    ("Edited menu.html", ["Mia"], ["menu.html"]),
+  ]
+  assert _undo(client, auth, pid, turn["id"]).status_code == 200
+  assert (root / "menu.html").read_text() == "old\nMia's new line\n"
+  assert (root / "draft.html").read_text() == "old\n"
+
+
+def test_who_wrote_what_is_not_kept_yet_is_still_read_from_an_older_file(client, auth, db, project):
+  import json
+  pid, root = project
+  (root / "a.txt").write_text("one\n")
+  mia = _join(client, auth, pid)
+  _save(client, mia, pid, "a.txt", "two\n")
+  _save(client, auth, pid, "b.txt", "b\n")
+  _delete(client, auth, pid, "b.txt")  # leaves Mia's file waiting
+  waiting = project_history._shared_file(pid)
+  saved = json.loads(waiting.read_text())
+  assert saved["pending"] == {"a.txt": [[f"member:{mia['id']}", "Mia"]]}
+  del saved["holds"], saved["came_from"]
+  waiting.write_text(json.dumps(saved))
+  _quiet(pid)
+  assert ("Edited a.txt", ["Mia"], ["a.txt"]) in _summary(_listed(client, auth, pid))
+
+
 def test_a_delete_goes_through_when_its_version_cannot_be_made(client, auth, project, monkeypatch):
   pid, root = project
   (root / "a.txt").write_text("a\n")
@@ -967,22 +1065,29 @@ def test_a_delete_goes_through_when_its_version_cannot_be_made(client, auth, pro
 
 # -- files undo cannot simply put back ------------------------------------------------------
 
-def test_a_member_removed_while_their_undo_waits_changes_nothing(client, auth, db, project):
+@pytest.mark.parametrize("asks", ["undo", "delete", "delete folder"])
+def test_a_member_removed_while_their_change_waits_changes_nothing(client, auth, db, project, asks):
   import httpx
   from app import fs_locks
   pid, root = project
-  (root / "a.txt").write_text("one\n")
+  (root / "docs").mkdir()
+  (root / "docs" / "a.txt").write_text("one\n")
   mia = _join(client, auth, pid)
-  _save(client, mia, pid, "a.txt", "two\n")
+  _save(client, mia, pid, "docs/a.txt", "two\n")
   _quiet(pid)
   version = _listed(client, _bearer(mia), pid)[0]["id"]
+  method, address = {
+    "undo": ("POST", f"history/{version}/undo"),
+    "delete": ("DELETE", "file?path=docs/a.txt"),
+    "delete folder": ("DELETE", "file?path=docs"),
+  }[asks]
 
   async def run():
     lock = fs_locks.source_dir_lock(str(root))
     # One event loop for everything, as the server has.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(client.app), base_url="http://testserver") as asked:
       async with lock:
-        waiting = asyncio.create_task(asked.post(f"/api/projects/{pid}/history/{version}/undo", headers=_bearer(mia)))
+        waiting = asyncio.create_task(asked.request(method, f"/api/projects/{pid}/{address}", headers=_bearer(mia)))
         while not lock._waiters and not waiting.done():
           await asyncio.sleep(0.01)
         removed = await asked.delete(f"/api/projects/{pid}/members/{mia['id']}", headers=auth)
@@ -990,7 +1095,7 @@ def test_a_member_removed_while_their_undo_waits_changes_nothing(client, auth, d
       return await waiting
   refused = asyncio.run(run())
   assert refused.status_code == 403, refused.text
-  assert (root / "a.txt").read_text() == "two\n"
+  assert (root / "docs" / "a.txt").read_text() == "two\n"
 
 
 def test_a_file_name_that_is_not_text_does_not_stop_the_history(client, auth, project):
