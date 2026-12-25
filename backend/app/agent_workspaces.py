@@ -66,7 +66,6 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -128,8 +127,8 @@ class Workspace:
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
   left_out: dict = field(default_factory=dict)  # files made here that are never shared: path -> why (last publish)
-  since: datetime | None = None  # when the previous run ended: what others did meanwhile is news
-  opening: str | None = None  # what the run's first step found, for the agent's first message (``opening_note``)
+  # What the run's first step found, until the agent has read it in its first message (``opening_note``).
+  opening: StepReport | None = None
 
   @property
   def actor_key(self) -> str:
@@ -172,11 +171,13 @@ class StepReport:
   # Files made in this copy that the project never holds, with why (``project_scan.left_out``).
   left_out: dict[str, str] = field(default_factory=dict)
   # Of ``incoming`` and ``waiting``, for the note (``_details``): who made each
-  # change, which files are gone, and whose newer edit replaced lines written
-  # by the person this agent works for.
+  # change, as the note says it; which files are gone; and the newer edits that
+  # replaced lines written by the person this agent works for (clash id ->
+  # file, who).
   by: dict[str, str] = field(default_factory=dict)
   removed: frozenset[str] = frozenset()
-  replaced: dict[str, str] = field(default_factory=dict)
+  replaced: dict[str, tuple[str, str]] = field(default_factory=dict)
+  fresh_copy: bool = False  # a chat that already had a turn starts this one in a new copy (``_begin_telling``)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -187,10 +188,16 @@ class StepReport:
     refused = [o.path for o in self.published if o.result == pm.REFUSED]
     in_the_way = [o.path for o in self.published if o.result == pm.BLOCKED]
     no_room = [o.path for o in self.published if o.result == pm.NO_ROOM]
-    followed = [f"{o.path} (was {o.moved_from})" for o in self.published
+    followed = [f"{_quoted(o.path)} (was {_quoted(o.moved_from)})" for o in self.published
                 if o.moved_from and o.result in (pm.APPLIED, pm.MERGED, pm.CLASH)]
+    if self.fresh_copy:
+      parts.append(
+        "Your copy was made anew from the project's files as they are now. They may have changed since your last "
+        "turn here: read them again before relying on what you read earlier. Anything that was never in the "
+        "project, such as installed packages, is not in it."
+      )
     if followed:
-      parts.append(f"Renamed by others meanwhile, and your changes are in the renamed file: {_names(followed)}.")
+      parts.append(f"Renamed by others meanwhile, and your changes are in the renamed file: {_listed(followed)}.")
     if merged:
       parts.append(f"Combined with others' edits: {_names(merged)} (your workspace now has the combined text).")
     if clashed:
@@ -287,19 +294,19 @@ class StepReport:
       )
     here = [self._named(path) for path in self.incoming if path not in self.removed]
     if here:
-      parts.append(f"Others changed, now updated in your workspace: {_names(here)}. Read them again before editing.")
+      parts.append(f"Others changed, now updated in your workspace: {_listed(here)}. Read them again before editing.")
     if self.removed:
-      parts.append(f"Others removed, so also gone from your workspace: {_names([self._named(path) for path in sorted(self.removed)])}.")
+      parts.append(f"Others removed, so also gone from your workspace: {_listed([self._named(path) for path in sorted(self.removed)])}.")
     if self.replaced:
-      lost = [f"{path} (by {who})" for path, who in self.replaced.items()]
+      lost = list(dict.fromkeys(f"{_quoted(path)} (by {_quoted(who)})" for path, who in self.replaced.values()))
       parts.append(
-        f"A newer edit replaced lines you or the person you work for wrote: {_names(lost)}. Both versions are kept, "
+        f"A newer edit replaced lines you or the person you work for wrote: {_listed(lost)}. Both versions are kept, "
         "and that person is asked whether to bring theirs back. Do not write yours over it again: check whether "
         "the file still does what you were asked, and say so if it does not."
       )
     if self.waiting:
       parts.append(
-        f"Changed both by you and by others: {_names([self._named(path) for path in self.waiting])}; "
+        f"Changed both by you and by others: {_listed([self._named(path) for path in self.waiting])}; "
         "they are combined when your changes publish."
       )
     if self.out_of_time:
@@ -307,15 +314,26 @@ class StepReport:
     return " ".join(parts) or None
 
   def _named(self, path: str) -> str:
-    return f"{path} (by {self.by[path]})" if path in self.by else path
+    return f"{_quoted(path)} (by {self.by[path]})" if path in self.by else _quoted(path)
 
 
 NAMES_SHOWN = 10
 
 
-def _names(paths: list[str], limit: int = NAMES_SHOWN) -> str:
-  shown = paths[:limit]
-  return ", ".join(shown) + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
+def _quoted(name: str) -> str:
+  """A file's or person's name in a note. Other people choose those, so it
+  stands in quotes it cannot end. One that is not text (a file's raw bytes)
+  could not be sent to a model as it is."""
+  return json.dumps(name.encode("utf-8", "replace").decode(), ensure_ascii=False)
+
+
+def _names(paths: list[str]) -> str:
+  return _listed([_quoted(path) for path in paths])
+
+
+def _listed(items: list[str]) -> str:
+  more = len(items) - NAMES_SHOWN
+  return ", ".join(items[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
 
 
 _active: dict[str, Workspace] = {}
@@ -779,10 +797,12 @@ async def prepare(chat_id: str) -> Workspace | None:
     chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name,
     author_key=author_key,
   )
-  if not ws.folder.exists() or _recorded_project(ws) != project_id:
+  fresh = not ws.folder.exists() or _recorded_project(ws) != project_id
+  if fresh:
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)
     await asyncio.to_thread(_seed, ws)
+  await asyncio.to_thread(_begin_telling, ws, fresh=fresh)
   return ws
 
 
@@ -1004,7 +1024,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     _record_removals(ws, [], approved, [])
     return []
   try:
-    _txn, outcomes = await pm.apply_changeset(
+    txn, outcomes = await pm.apply_changeset(
       project_id=ws.project_id, root=ws.root, changes=changes,
       actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds,
     )
@@ -1015,6 +1035,11 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   except project_member_storage.StorageRefused as exc:
     ws.no_room = exc.message
     return []
+  merged = [outcome.path for outcome in outcomes if outcome.result == pm.MERGED]
+  if merged:
+    # Until the agent hears of the combined text: which rows of its files are its own (``_combined_with``).
+    combined = _meta_json(ws, "combined.json")
+    _write_meta_json(ws, "combined.json", {**combined, **{path: [*combined.get(path, []), txn] for path in merged}})
   sources = {dest: source for source, dest in renames.items()}
   for outcome in outcomes:
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
@@ -1366,6 +1391,7 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
   if ws is None:
     return None
   try:
+    await asyncio.to_thread(opening_read, chat_id)  # it ran a command, so it has read its first message
     report = await step(ws, until=until)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
@@ -1373,25 +1399,103 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
       "Your latest changes may not be published yet, and your copy may not have what others changed. "
       "This is tried again after your next command."
     )
-  return await asyncio.to_thread(_note, ws, report)
+  async with ws.lock:
+    return await asyncio.to_thread(_note, ws, report, until)
 
 
-def _note(ws: Workspace, report: StepReport) -> str | None:
-  """What the agent is told of a step. A file that is never shared may stay in
-  the copy for good, so it is told once per chat, not once per run."""
-  told = _meta_json(ws, "left-out-told.json")
-  if told.keys() != report.left_out.keys():
-    _write_meta_json(ws, "left-out-told.json", report.left_out)
+# -- what the agent is told ----------------------------------------------------------
+#
+# A step finds its news once: what it takes in is agreed from then on. So news
+# counts as told only when the agent read it. Until then ``untold.json`` holds
+# it for the next note, whether a slow step outlasted the hook that asked or
+# the turn ended before the model started. ``told.json`` holds what would come
+# up again at every step but is said once per chat.
+
+def _note(ws: Workspace, report: StepReport, until: float | None) -> str | None:
+  news = _news(ws, report)
+  if _out_of_time(until):
+    _keep_untold(ws, news)  # the hook may have stopped waiting for it
+  else:
+    _mark_told(ws, news)
+  return news.note()
+
+
+def _news(ws: Workspace, report: StepReport) -> StepReport:
+  """A step's report with the news of earlier notes the agent never read, and
+  without what it was told before."""
+  from app import project_mutations as pm
+  untold, told = _meta_json(ws, "untold.json"), _meta_json(ws, "told.json")
+  earlier = [
+    pm.Outcome(path, result, None, moved_from=moved_from)
+    for path, result, moved_from in untold.get("published", [])
+  ]
+  report = dataclasses.replace(
+    report,
+    published=list({(o.path, o.result, o.moved_from): o for o in [*earlier, *report.published]}.values()),
+    incoming=sorted({*untold.get("incoming", []), *report.incoming}),
+    kept_newer=sorted({*untold.get("kept_newer", []), *report.kept_newer}),
+    partial=report.partial or untold.get("partial", False),
+    fresh_copy=untold.get("fresh_copy", False),
+  )
   return dataclasses.replace(
-    report, kept_private=_untold(ws, "kept_private", report.kept_private),
-    shadowing=_untold(ws, "shadowing", report.shadowing),
-    large_behind=_untold(ws, "large_behind", report.large_behind),
-    left_out={path: why for path, why in report.left_out.items() if path not in told},
-    **_details(ws, report),
-  ).note()
+    report,
+    **{kind: [path for path in getattr(report, kind) if (kind, path) not in ws.told] for kind in _TOLD_PER_RUN},
+    left_out={path: why for path, why in report.left_out.items() if path not in told.get("left_out", [])},
+    **_details(ws, report, set(told.get("clashes", []))),
+  )
 
 
-def _details(ws: Workspace, report: StepReport) -> dict:
+# What lasts from step to step and is said once per run (``Workspace.told``).
+_TOLD_PER_RUN = ("kept_private", "shadowing", "large_behind")
+
+
+def _keep_untold(ws: Workspace, news: StepReport) -> None:
+  """Keep what no later step would find again for the next note."""
+  from app import project_mutations as pm
+  _write_meta_json(ws, "untold.json", {
+    "published": [
+      [o.path, o.result, o.moved_from] for o in news.published
+      if o.result in (pm.MERGED, pm.CLASH, pm.KEPT) or (o.result == pm.APPLIED and o.moved_from)
+    ],
+    "incoming": news.incoming, "kept_newer": news.kept_newer,
+    "partial": news.partial, "fresh_copy": news.fresh_copy,
+  })
+
+
+def _mark_told(ws: Workspace, news: StepReport) -> None:
+  """The agent read ``news``: none of it is said again."""
+  ws.told.update((kind, path) for kind in _TOLD_PER_RUN for path in getattr(news, kind))
+  told = _meta_json(ws, "told.json")
+  now = {
+    # A file that is gone is news again when it comes back.
+    "left_out": sorted(path for path in {*told.get("left_out", []), *news.left_out} if path in ws.left_out),
+    "clashes": sorted({*told.get("clashes", []), *news.replaced}),
+  }
+  if now != told:
+    _write_meta_json(ws, "told.json", now)
+  if _meta_json(ws, "untold.json"):
+    _write_meta_json(ws, "untold.json", {})
+  combined = _meta_json(ws, "combined.json")
+  if not combined.keys().isdisjoint(news.incoming):
+    _write_meta_json(ws, "combined.json", {path: txns for path, txns in combined.items() if path not in news.incoming})
+
+
+def _begin_telling(ws: Workspace, *, fresh: bool) -> None:
+  """For a copy whose agent was told nothing yet: lines replaced before it was
+  made are no news to it. That the copy is new is, when the chat already had a
+  turn: its agent may go on from files it read before (``reclaim_idle``)."""
+  from app import edit_clashes, transcript_rows
+  from app.database import SessionLocal
+  if (ws.meta / "told.json").exists():
+    return
+  with SessionLocal() as db:
+    if fresh and transcript_rows.last_assistant(db, ws.chat_id) is not None:
+      _write_meta_json(ws, "untold.json", {"fresh_copy": True})
+    before = edit_clashes.unanswered(db, ws.project_id, edit_clashes.person_actor(ws.actor_key))
+    _write_meta_json(ws, "told.json", {"clashes": [clash.id for clash in before]})
+
+
+def _details(ws: Workspace, report: StepReport, told_clashes: set[str]) -> dict:
   """Who made the changes a note names, which of those files are gone, and
   whose edit replaced lines of the person this agent works for."""
   changed = [*report.incoming, *report.waiting]
@@ -1400,6 +1504,7 @@ def _details(ws: Workspace, report: StepReport) -> dict:
   from app import edit_clashes, models
   from app.database import SessionLocal
   by, replaced = {}, {}
+  ours = {txn for txns in _meta_json(ws, "combined.json").values() for txn in txns}
   with SessionLocal() as db:
     log = models.ProjectChange
     for path in changed[:2 * NAMES_SHOWN]:
@@ -1415,37 +1520,57 @@ def _details(ws: Workspace, report: StepReport) -> dict:
       except OSError:
         continue
       if now is not None:
-        if row.path == path and row.revision == now:
-          by[path] = edit_clashes.author_name(db, row)
+        others = _combined_with(db, row, ours) if row.path == path and row.revision == now else None
+        if others is not None:
+          by[path] = _quoted(edit_clashes.author_name(db, others))
       elif row.kind == "path_deleted":
-        by[path] = edit_clashes.author_name(db, row)
+        by[path] = _quoted(edit_clashes.author_name(db, row))
       elif row.kind == "path_moved" and row.prior_path == path:
-        by[path] = f"{edit_clashes.author_name(db, row)}, now {row.path}"
-    for clash in edit_clashes.open_notes(db, ws.project_id, edit_clashes.person_actor(ws.actor_key)):
-      if clash.path in changed and (ws.since is None or clash.created_at > ws.since) and _untold(ws, "clash", [clash.id]):
-        replaced[clash.path] = clash.kept_by
+        by[path] = f"{_quoted(edit_clashes.author_name(db, row))}, now {_quoted(row.path)}"
+    for clash in edit_clashes.unanswered(db, ws.project_id, edit_clashes.person_actor(ws.actor_key)):
+      if clash.path in changed and clash.id not in told_clashes:
+        replaced[clash.id] = (clash.path, edit_clashes.kept_by_name(db, clash))
   return {
     "by": by, "replaced": replaced,
     "removed": frozenset(path for path in report.incoming if not os.path.lexists(ws.folder / path)),
   }
 
 
+def _combined_with(db, row, ours: set[str]):
+  """The change of someone else's that ``row`` holds. A publish combined with
+  their edit is logged as this agent's own, on top of theirs, so its
+  transactions (``ours``) are stepped over; who made a row cannot tell, since
+  a member and their own chat's agent are logged as one person."""
+  log = type(row)
+  while row is not None and row.txn_id in ours:
+    path, revision = (row.prior_path, row.revision) if row.kind == "path_moved" else (row.path, row.base_revision)
+    row = db.query(log).filter(
+      log.project_id == row.project_id, log.id < row.id, log.path == path, log.revision == revision,
+    ).order_by(log.id.desc()).first()
+  return row
+
+
+def _open_with(ws: Workspace, report: StepReport) -> StepReport:
+  """What the run's first step found, kept until its agent has read it."""
+  news = _news(ws, report)
+  _keep_untold(ws, news)
+  return news
+
+
 def opening_note(chat_id: str) -> str | None:
-  """What changed in the project since this chat's last run, once: for the
-  agent's first message, before it reads or changes anything."""
+  """What changed in the project since this chat's last run, for the agent's
+  first message: before it reads or changes anything."""
   ws = active(chat_id)
-  if ws is None:
-    return None
-  note, ws.opening = ws.opening, None
-  return note
+  return ws.opening.note() if ws is not None and ws.opening is not None else None
 
 
-def _untold(ws: Workspace, kind: str, paths: list[str]) -> list[str]:
-  """What lasts from step to step is said once per run, in the first note
-  the agent reads that holds it."""
-  fresh = [path for path in paths if (kind, path) not in ws.told]
-  ws.told.update((kind, path) for path in fresh)
-  return fresh
+def opening_read(chat_id: str) -> None:
+  """The agent got its first message, so also the opening note in it."""
+  ws = active(chat_id)
+  if ws is None or ws.opening is None:
+    return
+  opening, ws.opening = ws.opening, None
+  _mark_told(ws, opening)
 
 
 # -- a run's session ----------------------------------------------------------------
@@ -1494,8 +1619,7 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       _clean_marker(ws).unlink(missing_ok=True)
     watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
-      ws.since = await asyncio.to_thread(_last_used, ws)
-      ws.opening = await asyncio.to_thread(_note, ws, await step(ws))
+      ws.opening = await asyncio.to_thread(_open_with, ws, await step(ws))
       yield ws
     finally:
       watcher.cancel()
@@ -1518,14 +1642,6 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       _in_use.pop(chat_id, None)
     else:
       _in_use[chat_id] -= 1
-
-
-def _last_used(ws: Workspace) -> datetime | None:
-  """When the copy was made or its last run ended (``session``)."""
-  try:
-    return datetime.fromtimestamp(_identity_path(ws).stat().st_mtime, UTC).replace(tzinfo=None)
-  except OSError:
-    return None
 
 
 _RECLAIMING = ".reclaiming-"

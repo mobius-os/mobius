@@ -3113,11 +3113,11 @@ def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(cli
 
 
 @pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
-def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, db, theirs):
   """Not text, no longer kept, or too long to compare: the note still shows."""
   from app import edit_clashes
   project_id = _project(client, auth)
   mine = project_versions.keep(project_id, b"mine\n")
   kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
   row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
-  assert edit_clashes.note_view(row)["text"] is None
+  assert edit_clashes.note_view(db, row)["text"] is None

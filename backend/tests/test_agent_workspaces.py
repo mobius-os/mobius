@@ -518,7 +518,7 @@ def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_her
   assert "tried again after your next command" in ask(time.monotonic())
   assert (_root(db, project) / "mine.md").read_text() == "by Codex\n"
   assert (codex.folder / "app.py").read_text() == FILE
-  assert "Others changed, now updated in your workspace: app.py" in ask(time.monotonic() + 60)
+  assert 'Others changed, now updated in your workspace: "app.py" (by "Mo")' in ask(time.monotonic() + 60)
   assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
 
 
@@ -1201,7 +1201,7 @@ def test_a_batch_whose_followed_move_reuses_a_name_waits_instead_of_splitting_it
   before = len(_rows(db, project))
   report = _step(ws, take_in=False)
   assert report.published == [] and report.reused == ["b.txt"]
-  assert "b.txt" in report.note() and "Rename your own b.txt" in report.note()
+  assert "b.txt" in report.note() and 'Rename your own "b.txt"' in report.note()
   assert len(_rows(db, project)) == before
   assert (root / "b.txt").read_text() == "one\ntwo\nthree\nowner\n"
   assert (root / "d.txt").read_text() == "dee\n"
@@ -1222,7 +1222,7 @@ def test_a_reused_name_batch_keeps_a_new_file_at_the_old_name(client, auth, db):
   for _ in range(2):
     report = _step(ws)
     assert report.published == [] and report.reused == ["b.txt"]
-    assert "Rename your own b.txt" in report.note() and "once the project's change" not in report.note()
+    assert 'Rename your own "b.txt"' in report.note() and "once the project's change" not in report.note()
   assert len(_rows(db, project)) == before
   _assert_reused_batch_publishes_whole(db, project, root, ws, before)
   assert (root / "a.txt").read_text() == "the owner's new a\n"
@@ -1859,12 +1859,14 @@ def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db)
 
 # -- what the agent is told ----------------------------------------------------------
 
-def _run_once(ws, work=lambda: None) -> str | None:
-  """One agent run around ``work``: what it opens with."""
+def _run_once(ws, work=lambda: None, *, starts=True) -> str | None:
+  """One agent run around ``work``: what it opens with. ``starts=False``: the
+  turn ended before the model got its first message."""
   async def run():
     async with agent_workspaces.session(ws.chat_id):
       opening = agent_workspaces.opening_note(ws.chat_id)
-      assert agent_workspaces.opening_note(ws.chat_id) is None  # said once
+      if starts:
+        agent_workspaces.opening_read(ws.chat_id)
       await asyncio.to_thread(work)
       return opening
   return asyncio.run(run())
@@ -1887,8 +1889,8 @@ def test_a_run_opens_with_what_others_changed_since_the_last_one_and_who(client,
   assert client.post(f"/api/projects/{project}/move", headers=mo, json={
     "from_path": "name.txt", "to_path": "title.txt"}).status_code == 200
   opening = _run_once(ws)
-  assert "menu.txt (by Mo)" in opening
-  assert "gone from your workspace: name.txt (by Mo, now title.txt), old.txt (by Mo)." in opening
+  assert '"menu.txt" (by "Mo")' in opening
+  assert 'gone from your workspace: "name.txt" (by "Mo", now "title.txt"), "old.txt" (by "Mo").' in opening
   assert _run_once(ws) is None
 
 
@@ -1903,7 +1905,7 @@ def test_the_agent_whose_lines_were_replaced_is_told_once(client, auth, db):
   }).status_code == 200
   assert len(_clashes(db, project)) == 1
   opening = _run_once(ws)
-  assert "A newer edit replaced lines you or the person you work for wrote: menu.txt (by Mo)" in opening
+  assert "A newer edit replaced lines you or the person you work for wrote: \"menu.txt\" (by \"Mo\")" in opening
   _save(client, mo, project, "menu.txt", "Mo's\nmore\n", "Mo's\n")
   assert "replaced lines" not in _run_once(ws)
 
@@ -1923,8 +1925,8 @@ def test_files_made_in_a_copy_that_are_never_shared_are_named_with_the_reason_on
   _run_once(ws, work)
   first, second = told
   assert first.split("never in the project: ")[1].split(". Nobody")[0] == (
-    "latest (links are not shared); .env.example, credentials/, server.pem (names like these hold keys or passwords); "
-    "artifacts/ (Möbius fills artifacts/ itself); report: final.txt (names with : or \\ are not shared)"
+    '"latest" (links are not shared); ".env.example", "credentials/", "server.pem" (names like these hold keys or '
+    'passwords); "artifacts/" (Möbius fills artifacts/ itself); "report: final.txt" (names with : or \\ are not shared)'
   )
   assert "never in the project" not in second
   assert _run_once(ws) is None  # nor at every later turn
@@ -1938,5 +1940,164 @@ def test_an_edit_that_followed_a_rename_says_where_it_is_now(client, auth, db):
     "from_path": "menu.txt", "to_path": "food.txt"}).status_code == 200
   (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
   report = _step(ws)
-  assert "in the renamed file: food.txt (was menu.txt)" in report.note()
+  assert 'in the renamed file: "food.txt" (was "menu.txt")' in report.note()
   assert (_root(db, project) / "food.txt").read_text().endswith("tea\n")
+
+
+def _note_after(ws, work, **kwargs) -> str:
+  """What the agent of a running turn is told after a command that did ``work``."""
+  told = []
+
+  def command():
+    work()
+    told.append(asyncio.run(agent_workspaces.step_note(ws.chat_id, **kwargs)))
+  _run_once(ws, command)
+  return told[0]
+
+
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_after_a_combined_edit_the_other_person_is_named_not_the_agent(client, auth, db, monkeypatch, members_agent):
+  project, mo = _project(client, auth)
+  ws = _ws(db, project, "combined")
+  if members_agent:
+    # Mo's own typing and the agent in Mo's own chat are logged as one person.
+    member = db.query(models.ProjectMember).filter_by(project_id=project).one()
+    found = agent_workspaces._shared_project(ws.chat_id)
+    monkeypatch.setattr(agent_workspaces, "_shared_project", lambda _id: (*found[:2], "Mo", f"member:{member.id}"))
+
+  def work():
+    _save(client, mo, project, "app.py", FILE.replace("five", "five by Mo"), FILE)
+    (ws.folder / "app.py").write_text(FILE.replace("one", "ONE"))
+    # Published by the watcher while the command ran.
+    background = asyncio.run(agent_workspaces.step(agent_workspaces.active(ws.chat_id), take_in=False))
+    assert [o.result for o in background.published] == [pm.MERGED]
+  assert 'now updated in your workspace: "app.py" (by "Mo")' in _note_after(ws, work)
+  assert (ws.folder / "app.py").read_text() == FILE.replace("one", "ONE").replace("five", "five by Mo")
+
+
+def test_an_edit_combined_into_a_renamed_file_names_who_changed_it(client, auth, db):
+  project, mo = _project(client, auth)
+  ws = _ws(db, project, "combined-move")
+
+  def work():
+    _save(client, mo, project, "app.py", FILE.replace("five", "five by Mo"), FILE)
+    (ws.folder / "app.py").rename(ws.folder / "main.py")
+    (ws.folder / "main.py").write_text(FILE.replace("one", "ONE"))
+  assert 'now updated in your workspace: "main.py" (by "Mo")' in _note_after(ws, work)
+
+
+def test_lines_replaced_while_the_agent_wrote_its_last_reply_are_told_at_the_next_turn(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "last-reply")
+
+  def work():
+    (ws.folder / "menu.txt").write_text("the agent's\n")
+    asyncio.run(agent_workspaces.step_note(ws.chat_id))  # its last command
+    _replace_from(client, mo, project, "menu.txt", "Mo's\n", opened="soup\n")
+  _run_once(ws, work)
+  assert 'A newer edit replaced lines you or the person you work for wrote: "menu.txt" (by "Mo")' in _run_once(ws)
+  assert _run_once(ws) is None
+
+
+def _replace_from(client, who, project, path, text, opened):
+  """Save ``text``, typed on the older version ``opened``."""
+  current = client.get(f"/api/projects/{project}/file?path={path}", headers=who).json()["revision"]
+  saved = client.put(f"/api/projects/{project}/file?path={path}", headers=who, json={
+    "content": text, "expected_revision": current, "opened_revision": _rev(opened),
+  })
+  assert saved.status_code == 200, saved.text
+
+
+def test_lines_replaced_before_a_copy_was_made_are_no_news_to_it(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  _save(client, auth, project, "menu.txt", "the owner's\n", "soup\n")
+  _replace_from(client, mo, project, "menu.txt", "Mo's\n", opened="soup\n")
+  assert len(_clashes(db, project)) == 1
+  ws = _ws(db, project, "later-copy")
+  _save(client, mo, project, "menu.txt", "Mo's\nmore\n", "Mo's\n")
+  opening = _run_once(ws)
+  assert '"menu.txt" (by "Mo")' in opening and "replaced lines" not in opening
+
+
+def test_an_opening_the_model_never_got_is_said_at_the_next_turn(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n", "list.txt": "eggs\n"})
+  ws = _ws(db, project, "never-started")
+  _run_once(ws, lambda: (ws.folder / ".env").write_text("key\n"))
+  _save(client, mo, project, "menu.txt", "stew\n", "soup\n")
+  assert '"menu.txt" (by "Mo")' in _run_once(ws, starts=False)
+  _save(client, mo, project, "list.txt", "milk\n", "eggs\n")
+  opening = _run_once(ws)
+  assert '"list.txt" (by "Mo"), "menu.txt" (by "Mo")' in opening
+  assert 'never in the project: ".env"' in opening
+  assert _run_once(ws) is None
+
+
+def test_an_opening_counts_as_read_once_the_agent_runs_a_command(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "read-by-command")
+  _run_once(ws)
+  _save(client, mo, project, "menu.txt", "stew\n", "soup\n")
+  told = []
+  opening = _run_once(ws, lambda: told.append(asyncio.run(agent_workspaces.step_note(ws.chat_id))), starts=False)
+  assert '"menu.txt"' in opening and told == [None]
+  assert _run_once(ws) is None
+
+
+def test_a_note_its_hook_stopped_waiting_for_is_said_after_the_next_command(client, auth, db, monkeypatch):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "slow-hook")
+  taken_in = agent_workspaces._news
+
+  def work():
+    _save(client, mo, project, "menu.txt", "stew\n", "soup\n")
+    (ws.folder / "server.pem").write_text("key\n")
+    with monkeypatch.context() as slow:
+      def time_ends_here(*args):
+        slow.setattr(agent_workspaces, "_out_of_time", lambda until: True)
+        return taken_in(*args)
+      slow.setattr(agent_workspaces, "_news", time_ends_here)
+      asyncio.run(agent_workspaces.step_note(ws.chat_id, until=time.monotonic() + 60))
+  note = _note_after(ws, work)
+  assert (ws.folder / "menu.txt").read_text() == "stew\n"
+  assert '"menu.txt" (by "Mo")' in note and 'never in the project: "server.pem"' in note
+  assert _run_once(ws) is None
+
+
+def test_a_member_is_never_told_the_title_of_the_owners_chat(client, auth, db):
+  """Neither from a new record nor from one saved with the title."""
+  title = "Firing Mo next week"
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  owners = _ws(db, project, "private", title=title)
+  _save(client, mo, project, "menu.txt", "Mo's\n", "soup\n")
+  (owners.folder / "menu.txt").write_text("the agent's\n")
+  _step(owners)
+  [clash] = _clashes(db, project)
+  assistant = f"{db.query(models.Owner).first().username}’s assistant"
+  assert clash.kept_by == assistant
+
+  def shown():
+    [note] = client.get(f"/api/projects/{project}/clashes", headers=mo).json()["notes"]
+    return note["kept_by"]
+  assert shown() == assistant
+  db.query(models.ProjectEditClash).filter_by(id=clash.id).update({"kept_by": title})
+  db.commit()
+  assert shown() == db.query(models.Owner).first().username
+
+
+def test_a_chat_whose_idle_copy_was_reclaimed_is_told_to_read_again(client, auth, db):
+  from app.chat_writer import create_chat
+  project, _mo = _project(client, auth)
+  chat_id = f"reclaimed-{project[:8]}"
+  db.add(create_chat(id=chat_id, title="Agent", project_id=project, messages=[
+    {"role": "user", "content": "Read app.py."}, {"role": "assistant", "content": "Done."},
+  ]))
+  db.commit()
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  _run_once(ws)
+  past = time.time() - 3600
+  os.utime(ws.meta / "workspace.json", (past, past))
+  assert asyncio.run(agent_workspaces.reclaim_idle(60)) > 0
+  assert "copy was made anew" in _run_once(ws, starts=False)
+  assert "copy was made anew" in _run_once(ws)
+  assert _run_once(ws) is None
+  assert _run_once(_ws(db, project, "first-turn")) is None  # it read nothing before
