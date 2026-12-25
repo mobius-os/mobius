@@ -100,18 +100,18 @@ def test_a_leave_that_lost_to_another_ending_says_nothing(client, auth, db, monk
   sam_id, sam = _join(client, auth, project, "Sam")
   end = projects.end_project_membership
 
-  def raced(session, project_id, member, *, by_owner):
+  def raced(session, project_id, member, *, left_at_epoch):
     monkeypatch.setattr(project_member_access, "end_project_membership", end)
     with SessionLocal() as other:
       if first == "another tab":
         there = other.get(models.ProjectMember, sam_id)
-        assert end(other, project_id, there, by_owner=False)
+        assert end(other, project_id, there, left_at_epoch=left_at_epoch)
         projects.notify_member_change(
           other, other.query(models.Owner).first(), other.get(models.Project, project_id), there, change="left",
         )
       else:
         projects.revoke_project_member(project_id, sam_id, None, other)
-    return end(session, project_id, member, by_owner=by_owner)
+    return end(session, project_id, member, left_at_epoch=left_at_epoch)
 
   monkeypatch.setattr(project_member_access, "end_project_membership", raced)
   assert client.post(f"/api/projects/{project}/member-access/leave", headers=sam).status_code == 204

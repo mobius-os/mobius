@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from app import agent_relay, models
+from app import agent_relay, models, remote_project_access
 from app.config import get_settings
 from app.main import app as api
 from app.routes import project_handle_invites as invites
@@ -426,7 +426,8 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   not this Möbius saw it), a new invitation to the same project starts with
   no grant, no tickets and no recent chats: the host relays again only once
   registered anew, and only after the owner asks for work again under the
-  new invitation. The new one takes the place of the earlier invitation here,
+  new invitation. The new one takes the place of the earlier invitation here
+  (kept only until its host has heard that it ended),
   whose late answers can neither open the new relay nor take it back."""
   earlier = models.ReceivedProjectInvite(
     id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
@@ -462,7 +463,7 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   assert agent_relay.grant_for_secret(db, "o" * 40) is None
   assert db.get(models.AgentRelayTicket, ticket_id) is None
   assert db.query(models.AgentRelayChat).filter_by(grant_id=old_id).count() == 0
-  assert db.get(models.ReceivedProjectInvite, earlier_id) is None
+  assert db.get(models.ReceivedProjectInvite, earlier_id).status == remote_project_access.LEAVING
 
   # A late answer to the earlier membership's registration is not kept;
   # the new membership's registration is.

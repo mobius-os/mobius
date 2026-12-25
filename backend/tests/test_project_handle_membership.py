@@ -15,7 +15,7 @@ import pytest
 
 from app import agent_relay, models, remote_project_access
 from app.config import get_settings
-from app.routes import project_agent_relay, remote_projects
+from app.routes import project_agent_relay, project_member_access, remote_projects
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
 
@@ -25,12 +25,13 @@ HOST = "ana.example"
 @pytest.fixture
 def peers(client, monkeypatch):
   monkeypatch.setattr(get_settings(), "frontend_origin", f"https://{HOST}")
-  # `offline`: path endings the host doesn't answer. `bob`: whose Möbius the
-  # directory names for @bob.
-  state = {"me": "ana", "calls": [], "offline": (), "bob": HOST}
+  # `offline`: path endings the host doesn't answer. `guest`: the handle the
+  # guest has now, `bob`: whose Möbius the directory names for it. `spent`:
+  # what each redemption sent.
+  state = {"me": "ana", "calls": [], "offline": (), "guest": "bob", "bob": HOST, "spent": []}
 
   async def resolve(_db, _owner_id, handle):
-    return [state["bob"] if handle == "bob" else HOST]
+    return [state["bob"] if handle == state["guest"] else HOST]
 
   async def own_handle(_db, _owner):
     return state["me"]
@@ -40,8 +41,10 @@ def peers(client, monkeypatch):
     state["calls"].append(parts.path)
     if parts.path.endswith(state["offline"]):
       raise httpx.ConnectError("unreachable")
+    if parts.path.endswith("/redeem"):
+      state["spent"].append(json)
     if parts.path.endswith("/inbox"):
-      state["me"] = "bob"
+      state["me"] = state["guest"]
     try:
       return client.request(method, parts.path, params=params, json=json, content=content, headers=headers)
     finally:
@@ -64,7 +67,7 @@ def project(client, auth):
 
 def _send(client, auth, peers, project):
   peers["me"] = "ana"
-  sent = client.post("/api/project-invites/send", headers=auth, json={"project_id": project, "handle": "@bob"})
+  sent = client.post("/api/project-invites/send", headers=auth, json={"project_id": project, "handle": f"@{peers['guest']}"})
   assert sent.status_code == 200, sent.text
   return sent.json()["id"]
 
@@ -75,7 +78,7 @@ def _received(client, auth):
 
 def _accept(client, auth, peers, invite_id=None):
   invite_id = invite_id or next(row["id"] for row in _received(client, auth) if row["status"] == "pending")
-  peers["me"] = "bob"
+  peers["me"] = peers["guest"]
   accepted = client.post(f"/api/project-invites/{invite_id}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   return invite_id
@@ -222,6 +225,48 @@ def test_a_place_no_mobius_is_known_for_is_not_reopened_by_its_handle(client, au
   assert _people(client, auth, project) == (["@bob"], [])
 
 
+def test_an_earlier_person_has_no_way_back_into_a_place_that_was_opened_again(client, auth, db, peers, project):
+  """The Möbius a member names as theirs is their own word: the earlier Bob
+  named the one @bob passed to, so the new Bob opens the place he had."""
+  earlier = _join(client, auth, peers, project)
+  [spent] = peers["spent"]
+  pass_before = {"Authorization": f"Bearer {_token(db, earlier)}"}
+  chat, frame = _chat(client, auth, earlier), "guest-instance-0001"
+  opened = client.post(
+    f"/api/projects/{project}/guest-chats/{chat}/embed-capability", headers=pass_before, json={"instance_id": frame},
+  )
+  session = client.post(
+    "/api/app-chat-embeds/session", json={"instance_id": frame},
+    headers={"Authorization": f"Bearer {opened.json()['capability']}"},
+  )
+  open_chat = {"Authorization": f"Bearer {session.json()['token']}", "X-Mobius-Embed-Instance": frame}
+  assert client.get(f"/api/chats/{chat}", headers=open_chat).status_code == 200
+  db.query(models.ProjectMember).update({"relay_url": "https://new-bob.example/relay"})
+  db.query(models.ReceivedProjectInvite).delete()
+  db.commit()
+  peers["bob"] = "new-bob.example"
+  _join(client, auth, peers, project)
+  assert len(_people(client, auth, project)[0]) == 1
+  assert client.get(f"/api/projects/{project}", headers=pass_before).status_code == 401
+  assert client.post("/api/project-invites/redeem", json=spent).status_code == 410
+  assert client.get(f"/api/chats/{chat}", headers=open_chat).status_code == 401
+
+
+def test_accepting_before_the_delivery_has_answered_opens_the_place_they_have(client, auth, db, peers, project, monkeypatch):
+  """Their screens and notification show the invitation before /inbox answers."""
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  accepted = []
+
+  async def accept_at_once(*_args, **_kwargs):
+    accepted.append(_accept(client, auth, peers))
+
+  monkeypatch.setattr(invites, "notify_owner_async", accept_at_once)
+  _send(client, auth, peers, project)
+  assert _chats(client, auth, accepted[0]) == [chat]
+  assert _people(client, auth, project) == (["@bob"], [])
+
+
 def test_an_invitation_two_mobiuses_may_hold_opens_no_earlier_place(client, auth, db, peers, project, monkeypatch):
   _join(client, auth, peers, project)
   monkeypatch.setattr(invites, "resolve_handle_hosts", _two_hosts)
@@ -354,6 +399,50 @@ def test_a_leave_already_on_its_way_cannot_end_the_place_they_came_back_to(clien
     asyncio.run(remote_project_access._tell_left(due))
   assert _chats(client, auth, back) == [chat]
   assert _people(client, auth, project) == (["@bob"], [])
+
+
+def test_a_leave_let_in_just_before_they_came_back_ends_nothing(client, auth, db, peers, project, monkeypatch):
+  first = _join(client, auth, peers, project)
+  chat, before = _chat(client, auth, first), _token(db, first)
+  back = []
+  end = project_member_access.end_project_membership
+
+  def overtaken(*args, **kwargs):
+    back.append(_join(client, auth, peers, project))
+    return end(*args, **kwargs)
+
+  monkeypatch.setattr(project_member_access, "end_project_membership", overtaken)
+  left = client.post(
+    f"/api/projects/{project}/member-access/leave", headers={"Authorization": f"Bearer {before}"},
+  )
+  assert left.status_code == 204
+  assert _chats(client, auth, back[0]) == [chat]
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert not [row for row in db.query(models.Notification) if "left" in row.title]
+
+
+@pytest.mark.parametrize("left_while_away", [False, True])
+def test_coming_back_under_a_new_handle_ends_the_place_under_the_old_one(
+  client, auth, db, peers, project, left_while_away,
+):
+  """@bob became @rob on the same Möbius. The host knows the two only as two
+  people, so the guest's Möbius ends the earlier place with its own pass."""
+  first = _join(client, auth, peers, project)
+  chat, before = _chat(client, auth, first), _token(db, first)
+  if left_while_away:
+    peers["offline"] = ("/leave",)
+    _leave(client, auth, first)
+    peers["offline"] = ()
+  peers["guest"] = "rob"
+  now = _join(client, auth, peers, project)
+  assert [row["id"] for row in _received(client, auth)] == [now]
+  _tell_again()
+  assert _people(client, auth, project) == (["@rob"], [])
+  assert _opens(client, project, before) == 401
+  db.expire_all()
+  assert db.get(models.Chat, chat).deleted_at is not None
+  assert _leave(client, auth, now).status_code == 204
+  assert _people(client, auth, project) == ([], [])
 
 
 def test_leaving_never_ends_another_persons_place_under_the_same_handle(client, auth, db, peers, project):

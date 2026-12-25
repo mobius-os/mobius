@@ -310,9 +310,23 @@ async def send_handle_invite(
   holders = set()  # every host that has it, or may
   in_flight = None
   refusal = None
+
+  def tie_to_place(hosts: set[str]) -> None:
+    """Whoever uses the invitation does so from one of ``hosts``. When that is
+    a single Möbius already in the project, it opens the place it has."""
+    place = next(
+      (m for m in live_handle_members(db, project.id, handle) if member_host(m) in hosts), None,
+    ) if len(hosts) == 1 else None
+    db.query(models.ProjectInvite).filter(
+      models.ProjectInvite.id == invite["id"], models.ProjectInvite.consumed_at.is_(None),
+    ).update({models.ProjectInvite.accepted_member_id: place.id if place else None}, synchronize_session=False)
+    db.commit()
+
   deadline = time.monotonic() + DELIVERY_BUDGET_S
   try:
     for host in hosts:
+      # It can be used before the delivery answers: /inbox keeps it first.
+      tie_to_place(holders | {host})
       # /inbox stores each invitation once, so asking again after a lost
       # answer is safe and settles whether the first delivery landed.
       outcome = None
@@ -341,15 +355,7 @@ async def send_handle_invite(
       if row is not None:
         row.revoked_at = now_naive_utc()
         db.commit()
-  if len(holders) == 1:
-    # Whoever uses it does so from that Möbius: if it is in the project
-    # already, this opens the place it has.
-    place = next((m for m in live_handle_members(db, project.id, handle) if member_host(m) in holders), None)
-    if place is not None:
-      db.query(models.ProjectInvite).filter(
-        models.ProjectInvite.id == invite["id"], models.ProjectInvite.consumed_at.is_(None),
-      ).update({models.ProjectInvite.accepted_member_id: place.id}, synchronize_session=False)
-      db.commit()
+  tie_to_place(holders)
   if delivered_to is not None:
     # The invitation they have now is the one that counts.
     if withdraw_handle_invites(db, project.id, invite["invitee_name"], before=invite["created_at"]):
@@ -475,6 +481,19 @@ def _for_handle(invite: models.ProjectInvite) -> bool:
   return invite.kind == "handle"
 
 
+def _void_earlier_access(db: Session, member: models.ProjectMember, now: datetime) -> None:
+  """Staged in the caller's transaction: every way into this place given
+  before now stops working. Those are its passes, repeating the answer to an
+  invitation already spent on it, and the chats still open with it."""
+  member.token_epoch += 1
+  db.query(models.ProjectInviteRedemption).filter(
+    models.ProjectInviteRedemption.member_id == member.id,
+  ).delete(synchronize_session=False)
+  db.query(models.ChatEmbedGrant).filter(
+    models.ChatEmbedGrant.project_member_id == member.id, models.ChatEmbedGrant.revoked_at.is_(None),
+  ).update({models.ChatEmbedGrant.revoked_at: now}, synchronize_session=False)
+
+
 @router.post("/redeem", dependencies=[Depends(reject_cross_site)])
 def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   """Spend a handle invitation once; repeat the answer to whoever spent it.
@@ -486,8 +505,8 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   the same expiry, rather than a 410 for an invitation it already spent.
 
   Someone who already has a place in the project gets that one back, with
-  every token given for it before void: a leave still on its way from the time
-  before can no longer end it.
+  everything that opened it before void (``_void_earlier_access``): a leave
+  still on its way from the time before can no longer end it.
   """
   joined = False
   ended: set[str] = set()
@@ -522,7 +541,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       handle = (invite.invitee_name or "")[1:33] or None
       member = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
       if member is not None and member.revoked_at is None:
-        member.token_epoch += 1
+        _void_earlier_access(db, member, now)
       else:
         joined = True
         # Whoever had this @handle before, or the same person on a Möbius that
@@ -671,7 +690,7 @@ async def receive_handle_invite(
     if db.query(models.ReceivedProjectInvite).filter_by(delivery_key=delivery_key).first():
       db.rollback()
       return {"status": "received"}
-    _replace_rows(db, row, ("pending",))
+    _replace_waiting(db, row)
     _admit_sender(db, handle, now)
     db.add(row)
     db.flush()
@@ -713,22 +732,18 @@ def offered_features() -> list[str]:
   return [REMOTE_PROJECT]
 
 
-def _replace_rows(db: Session, row: models.ReceivedProjectInvite, statuses: tuple[str, ...]) -> list[str]:
+def _replace_waiting(db: Session, row: models.ReceivedProjectInvite) -> None:
   """Staged in the caller's transaction: ``row`` takes the place of this
-  owner's other rows for the same project on the same host, whose ids are
-  returned."""
+  owner's other waiting invitations to the same project on the same host."""
   if row.remote_project_id is None:
-    return []
+    return
   invites = models.ReceivedProjectInvite
-  replaced = db.query(invites).filter(
+  db.query(invites).filter(
     invites.from_host == row.from_host,
     invites.remote_project_id == row.remote_project_id,
-    invites.status.in_(statuses),
+    invites.status == "pending",
     invites.id != row.id,
-  )
-  ids = [invite_id for (invite_id,) in replaced.with_entities(invites.id)]
-  replaced.delete(synchronize_session=False)
-  return ids
+  ).delete(synchronize_session=False)
 
 
 def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
@@ -823,12 +838,14 @@ async def accept_received_invite(
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   # Joined anew: nothing the host's relay was allowed before carries over, and
-  # nothing kept from an earlier time there (an access, a leave the host has
-  # not heard of yet) may act on the place they have now.
+  # any earlier time there ends. Its host hears so: under another @handle it
+  # was a place of its own, which only that pass can end. Where the host
+  # opened the same place again, the pass is void and ends nothing.
   agent_relay.drop_grant(db, row.from_host, str(access.project.id))
-  replaced = _replace_rows(db, row, ("accepted", remote_project_access.LEAVING))
+  replaced, owed = remote_project_access.stage_leave_earlier(db, row)
   db.commit()
   _close_tabs(replaced)
+  remote_project_access.tell_left(owed)
   if row.remote_project:
     # The guest's agent there runs on their own subscription, through this
     # Möbius. A host that can't be reached now is asked again when the guest

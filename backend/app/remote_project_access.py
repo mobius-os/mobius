@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
 from app import agent_relay, models, settled
 from app.database import SessionLocal
@@ -153,11 +154,42 @@ async def renew_due() -> None:
     await renew(due)
 
 
+def _live_access(row: models.ReceivedProjectInvite) -> _Due | None:
+  """What the host can be told with this row's pass, while it still works."""
+  from app.routes.project_handle_invites import _unseal
+  if row.status not in ("accepted", LEAVING) or not row.remote_project_id:
+    return None
+  if row.access_expires_at is not None and row.access_expires_at <= now_naive_utc():
+    return None
+  token = _unseal(row.access_token_sealed)
+  return _Due(row.id, row.from_host, str(row.remote_project_id), token) if token else None
+
+
+def stage_leave_earlier(
+  db: Session, joined: models.ReceivedProjectInvite,
+) -> tuple[list[str], list[_Due]]:
+  """Staged in the caller's transaction: ``joined`` takes the place of every
+  earlier access to the same project. Returns the ids of those that were still
+  open here, and what the host has to hear once this is committed
+  (``tell_left``)."""
+  invites = models.ReceivedProjectInvite
+  earlier = db.query(invites).filter(
+    invites.from_host == joined.from_host, invites.remote_project_id == joined.remote_project_id,
+    invites.status.in_(("accepted", LEAVING)), invites.id != joined.id,
+  )
+  rows = earlier.all()
+  closed = [row.id for row in rows if row.status == "accepted"]
+  owed = [due for row in rows if (due := _live_access(row))]
+  telling = invites.id.in_([due.invite_id for due in owed])
+  earlier.filter(~telling).delete(synchronize_session=False)
+  earlier.filter(telling).update({invites.status: LEAVING}, synchronize_session=False)
+  return closed, owed
+
+
 def _end_here(invite_id: str) -> _Due | None:
   """End an invitation's row here. Returns what its host still has to hear,
   for a membership only that host can end. Raises ``LookupError`` for a row
   that is not there."""
-  from app.routes.project_handle_invites import _unseal
   invites = models.ReceivedProjectInvite
   with SessionLocal() as db:
     row = db.get(invites, invite_id)
@@ -166,23 +198,20 @@ def _end_here(invite_id: str) -> _Due | None:
     # The relay secret the host holds under this invitation stops working with
     # it, and so do the tickets of runs still in progress there.
     agent_relay.forget_grant(db, invite_id)
-    token = _unseal(row.access_token_sealed) if row.status == "accepted" else None
-    live = token and row.remote_project_id and (
-      row.access_expires_at is None or row.access_expires_at > now_naive_utc()
-    )
+    due = _live_access(row)
     # The same project accepted twice, from before a newer invitation took the
     # older one's place: they are still in it through the other.
-    elsewhere = live and db.query(invites.id).filter(
+    elsewhere = due is not None and db.query(invites.id).filter(
       invites.from_host == row.from_host, invites.remote_project_id == row.remote_project_id,
       invites.status == "accepted", invites.id != row.id,
     ).first() is not None
-    if not live or elsewhere:
+    if due is None or elsewhere:
       db.delete(row)
       db.commit()
       return None
     row.status = LEAVING
     db.commit()
-    return _Due(row.id, row.from_host, str(row.remote_project_id), token)
+    return due
 
 
 async def leave(invite_id: str) -> bool:
@@ -195,13 +224,19 @@ async def leave(invite_id: str) -> bool:
   except LookupError:
     return False
   if due is not None:
-    task = asyncio.create_task(_tell_left(due), name=f"leave-{invite_id}")
-    _telling.add(task)
-    task.add_done_callback(_telling.discard)
+    tell_left([due])
   return True
 
 
 _telling: set[asyncio.Task] = set()
+
+
+def tell_left(owed: list[_Due]) -> None:
+  """Start telling hosts of projects left, without waiting for their answers."""
+  for due in owed:
+    task = asyncio.create_task(_tell_left(due), name=f"leave-{due.invite_id}")
+    _telling.add(task)
+    task.add_done_callback(_telling.discard)
 
 
 async def _tell_left(due: _Due) -> None:
