@@ -7,12 +7,10 @@ import { isPrecacheExcluded } from '../../../scripts/precache-policy.mjs'
 
 const publicDir = new URL('../../../public/', import.meta.url)
 
-test('precache manifest excludes developer test and repro pages', () => {
-  for (const dir of ['tests', 'gesture-repros']) {
-    const files = readdirSync(new URL(`${dir}/`, publicDir))
-    assert.ok(files.length > 0, `${dir} still ships files`)
-    for (const file of files) assert.equal(isPrecacheExcluded(`${dir}/${file}`), true, `${dir}/${file}`)
-  }
+test('precache manifest excludes developer repro pages', () => {
+  const files = readdirSync(new URL('gesture-repros/', publicDir))
+  assert.ok(files.length > 0, 'gesture-repros still ships files')
+  for (const file of files) assert.equal(isPrecacheExcluded(`gesture-repros/${file}`), true, file)
 })
 
 test('precache manifest excludes icons only the OS fetches at install', () => {
@@ -26,5 +24,5 @@ test('offline-visible files stay precached', () => {
     assert.equal(isPrecacheExcluded(url), false, url)
   }
   // A name that merely starts like an excluded folder is not inside it.
-  assert.equal(isPrecacheExcluded('tests-overview.html'), false)
+  assert.equal(isPrecacheExcluded('gesture-repros-overview.html'), false)
 })

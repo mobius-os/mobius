@@ -4256,6 +4256,34 @@ def test_still_short_resource_park_waits_without_a_new_turn_or_card(
     chat_mod.discard_starting(cid)
 
 
+def test_a_waiting_copy_is_asked_about_with_its_own_size(owner_token, monkeypatch):
+  """A shared project's chat waits for the room its copy needs. Asking only
+  about ordinary headroom resumed it every minute to fail and save another card."""
+  del owner_token
+  from app import agent_workspaces
+  monkeypatch.setattr("app.push.notify_owner_async", _async_notify(lambda *args, **kwargs: "n"))
+  scheduled, asked = [], []
+  monkeypatch.setattr(chat_mod, "_schedule_continuation", lambda **kw: scheduled.append(kw["chat_id"]))
+  monkeypatch.setattr(chat_mod, "_limit_auto_resume_now", lambda: 10**9)
+  copy, plain = "sweep-large-copy", "sweep-no-copy"
+  monkeypatch.setattr(agent_workspaces, "bytes_to_copy", lambda chat_id: 300 if chat_id == copy else 0)
+
+  async def deferral(_data_dir, *, copy_bytes, **_kwargs):
+    asked.append(copy_bytes)
+    return chat_mod.AgentTurnDeferred("no room", resource="storage") if copy_bytes else None
+
+  monkeypatch.setattr(chat_mod, "agent_turn_deferral", deferral)
+  for cid in (copy, plain):
+    _due_park(cid, f"rt-{cid}", auto_resume=False, park_reason="storage")
+  try:
+    assert _run_sweep() == [plain]
+    assert sorted(asked) == [0, 300]
+    assert _run_row(f"rt-{copy}")["status"] == "parked"
+  finally:
+    for cid in (copy, plain):
+      chat_mod.discard_starting(cid)
+
+
 def _owner_typed(token):
   with SessionLocal() as db:
     db.get(models.ChatRun, token).owner_input_at = datetime.now(UTC).replace(tzinfo=None)

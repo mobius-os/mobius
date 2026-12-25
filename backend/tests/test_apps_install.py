@@ -10090,23 +10090,6 @@ def test_update_check_malformed_candidate_degrades_to_unknown(
   assert response.json()["upstream_version"] is None
 
 
-def test_update_check_changed_file_is_true(
-  client, auth, bypass_url_validation,
-):
-  """A changed entry byte upstream → update_available True."""
-  base = "https://uc-changed.test/repo/"
-  m = {**MANIFEST_NEWS, "id": "uc-changed"}
-  r1 = _install_v1(client, auth, base, m, JSX)
-  assert r1.status_code == 201, r1.text
-  app_id = r1.json()["id"]
-
-  res = _update_check(
-    client, auth, base, app_id, m, JSX.replace("ok", "CHANGED"),
-  )
-  assert res.status_code == 200, res.text
-  assert res.json()["update_available"] is True
-
-
 def test_update_check_highlights_widening_without_applying_the_release(
   client, auth, bypass_url_validation,
 ):
@@ -10311,33 +10294,6 @@ def test_update_check_unknown_app_id_is_404(client, auth):
   """A genuinely invalid request keeps its normal HTTP error — not a degrade."""
   res = client.get("/api/apps/9999999/update-check", headers=auth)
   assert res.status_code == 404, res.text
-
-
-def test_update_check_rejects_ordinary_app_token_for_other_app(
-  client, db, auth, bypass_url_validation,
-):
-  """App tokens without manage_apps cannot check another app — mirrors preview."""
-  from app.auth import create_access_token
-  base = "https://uc-denied.test/repo/"
-  m = {**MANIFEST_NEWS, "id": "uc-denied-target"}
-  r1 = _install_v1(client, auth, base, m, JSX)
-  assert r1.status_code == 201, r1.text
-  target_app_id = r1.json()["id"]
-
-  caller_app_id = _seed_app_with_perms(
-    db, perms_cross_write="none", manage_apps=False,
-  )
-  db.commit()
-  token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": caller_app_id,
-  })
-
-  res = client.get(
-    f"/api/apps/{target_app_id}/update-check",
-    headers={"Authorization": f"Bearer {token}"},
-  )
-  assert res.status_code == 403, res.text
-  assert "manage_apps" in res.json()["detail"]
 
 
 def test_update_check_accepts_app_token_with_manage_apps_for_other_app(

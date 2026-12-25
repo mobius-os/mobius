@@ -508,7 +508,7 @@ def original_folders_bytes(project_id: str, count: int) -> int:
 
 def _room_to_copy(size: int) -> bool:
   """Whether copying ``size`` bytes leaves the data volume above the line
-  below which it counts as low on space (the line agent copies respect)."""
+  below which it counts as low on space."""
   from app.resource_pressure import disk_status
   status = disk_status(get_settings().data_dir)
   pressure = status["pressure"]

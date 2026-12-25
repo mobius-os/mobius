@@ -59,7 +59,10 @@ import math
 import sqlite3
 import json
 import secrets
+import threading
 import time
+from collections import defaultdict
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
@@ -78,12 +81,14 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.deps import (
   Principal,
+  get_connect_manager_before_a_wait,
   get_principal,
   get_owner_or_app_with_connect_manage,
   reject_cross_site,
   require_nondelegated_owner_or_app_control,
 )
 from app.net_utils import rate_limit_client
+from app.settled import run_settled
 from app.storage_io import atomic_write
 
 log = logging.getLogger(__name__)
@@ -157,6 +162,25 @@ def _load_host(host_id: str) -> dict | None:
 def _save_host(host: dict) -> None:
   p = _host_path(host["id"])
   atomic_write(p, json.dumps(host, indent=2), mode=0o600)
+
+
+# Held from a record's read to its write, so a save made off the event loop and
+# one made on it cannot undo each other.
+_host_record_lock = threading.Lock()
+# Held while one machine's runner is checked, saved and given its channel: the
+# save is awaited, and another runner must not slip in during it.
+_stream_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def _update_host(host_id: str, change: Callable[[dict], None]) -> dict | None:
+  """Apply ``change`` to one saved host; None when it is no longer paired here."""
+  with _host_record_lock:
+    host = _load_host(host_id)
+    if host is None:
+      return None
+    change(host)
+    _save_host(host)
+    return host
 
 
 def _list_hosts() -> list[dict]:
@@ -444,13 +468,8 @@ def _find_command(host_id: str, request_id: str) -> _ActiveCommand | None:
 
 
 def _persist_commands(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is None:
-    return
-  host["active_commands"] = [
-    command.record() for command in _host_commands(host_id).values()
-  ]
-  _save_host(host)
+  records = [command.record() for command in _host_commands(host_id).values()]
+  _update_host(host_id, lambda host: host.update(active_commands=records))
 
 
 def _mark_command_started(host_id: str, request_id: str) -> bool:
@@ -607,10 +626,7 @@ def _runs_in_parallel(host: dict | None) -> bool:
 
 
 def _touch(host_id: str) -> None:
-  host = _load_host(host_id)
-  if host is not None:
-    host["last_seen"] = _now()
-    _save_host(host)
+  _update_host(host_id, lambda host: host.update(last_seen=_now()))
 
 
 # --------------------------------------------------------------------------- #
@@ -755,7 +771,7 @@ async def list_outbound_access(
 )
 async def create_outbound_access(
   body: CreateOutboundBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   try:
     return await connect_outbound.create_profile(
@@ -808,7 +824,7 @@ async def reconnect_outbound_access(
 )
 async def revoke_outbound_access(
   profile_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   # Access ends here whether or not the other Möbius can be told.
   try:
@@ -934,7 +950,8 @@ def _forget_host(host_id: str) -> None:
       "exit_code": 125,
       "outcome": "lost",
     }))
-  _host_path(host_id).unlink(missing_ok=True)
+  with _host_record_lock:
+    _host_path(host_id).unlink(missing_ok=True)
   connect_output.delete_host(host_id)
 
 
@@ -1007,11 +1024,15 @@ def _issue_pairing(host: dict, *, replace: bool = False) -> dict:
   breaks a link the owner already sent; `replace` mints a new code and the old
   link stops working. A lapsed code is replaced the same way.
   """
-  code = None if replace else _pairing_code(host)
-  if code is None:
-    code = host["pairing_code"] = _new_code()
-    host["pairing_expires_at"] = _now() + _PAIRING_TTL_SECONDS
-    _save_host(host)
+  with _host_record_lock:
+    # The caller's copy may predate a save made in a worker thread. A new
+    # machine has no saved record yet.
+    host = _load_host(host["id"]) or host
+    code = None if replace else _pairing_code(host)
+    if code is None:
+      code = host["pairing_code"] = _new_code()
+      host["pairing_expires_at"] = _now() + _PAIRING_TTL_SECONDS
+      _save_host(host)
   return {
     "id": host["id"],
     "name": host["name"],
@@ -1063,14 +1084,16 @@ async def rename_host(
   _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
 ) -> dict:
   """Rename a paired machine without requiring it to be online."""
-  host = _load_host(host_id)
-  if host is None:
+  if _load_host(host_id) is None:
     raise HTTPException(status_code=404, detail="No such host.")
   name = body.name.strip()
   if not name:
     raise HTTPException(status_code=400, detail="A machine name can’t be empty.")
-  host["name"] = name
-  _save_host(host)
+  host = await run_settled(
+    _update_host, host_id, lambda saved: saved.update(name=name),
+  )
+  if host is None:
+    raise HTTPException(status_code=404, detail="No such host.")
   return _public_host(host)
 
 
@@ -1115,7 +1138,7 @@ def _unpaired_host(host_id: str) -> dict:
 async def delete_host(
   host_id: str,
   force: bool = False,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   host = _load_host(host_id)
   if host is None:
@@ -1163,7 +1186,7 @@ def _command_grant_active(command: _ActiveCommand) -> bool:
 async def exec_on_host(
   host_id: str,
   body: ExecBody,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
   _principal: Principal = Depends(get_principal),
 ) -> dict:
   # get_principal already proved the guest's grant and session are live.
@@ -1293,7 +1316,7 @@ async def read_command_output(
   request_id: str,
   after: int = 0,
   wait: float = 0,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ) -> dict:
   """Return output chunks from sequence `after`, waiting up to `wait` seconds.
 
@@ -1445,24 +1468,31 @@ def _reconcile_runner(host_id: str, hello: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Runner surface (host-token authenticated)
 # --------------------------------------------------------------------------- #
+def _host_awaiting_code(code: str) -> dict | None:
+  for host in _list_hosts():
+    stored = _pairing_code(host)
+    if stored and secrets.compare_digest(stored, code):
+      return host
+  return None
+
+
 @router.post("/pair")
 @_pair_limiter.limit("10/minute")
 async def pair(request: Request, body: PairBody) -> dict:
   code = _normalize_code(body.code)
   if code is None:
     raise HTTPException(status_code=400, detail="Invalid pairing code.")
-  for host in _list_hosts():
-    stored = _pairing_code(host)
-    if not stored or not secrets.compare_digest(stored, code):
-      continue
+  with _host_record_lock:
+    host = _host_awaiting_code(code)
+    if host is None:
+      raise HTTPException(status_code=400, detail="Invalid pairing code.")
     token = secrets.token_urlsafe(32)
     host["token_sha256"] = _hash(token)
     host["pairing_code"] = None
     host.pop("pairing_expires_at", None)
     host["paired_at"] = _now()
     _save_host(host)
-    return {"host_id": host["id"], "token": token, "name": host["name"]}
-  raise HTTPException(status_code=400, detail="Invalid pairing code.")
+  return {"host_id": host["id"], "token": token, "name": host["name"]}
 
 
 class StreamInventory(BaseModel):
@@ -1485,6 +1515,37 @@ def _unsupported_runner() -> HTTPException:
   )
 
 
+async def _connect_runner(host_id: str, runner: dict, *, incompatible: bool) -> _Channel:
+  """Save what a runner reports and give it the machine's channel, or refuse it."""
+  async with _stream_locks[host_id]:
+    if incompatible and host_id in _channels:
+      # A stray old runner sharing the token while a current one is connected
+      # must neither describe this machine nor end the current runner's work.
+      raise _unsupported_runner()
+    await run_settled(_update_host, host_id, lambda saved: saved.update(runner))
+    if _load_host(host_id) is None:
+      # Removed before or during the save.
+      raise HTTPException(status_code=401, detail="Unknown or revoked host token.")
+    if incompatible:
+      _end_replaced_commands(host_id)
+      raise _unsupported_runner()
+    ch = _Channel()
+    # A reconnecting runner replaces any stale channel.
+    _replace_channel(host_id, ch)
+  return ch
+
+
+def _end_replaced_commands(host_id: str) -> None:
+  """With no current runner connected, an incompatible one replaced the runner
+  of any active command and cannot report or stop it. Finish them now so no
+  caller waits on them."""
+  for command in list(_host_commands(host_id).values()):
+    _finish_command_as_lost(
+      host_id, command.request_id,
+      "an incompatible Connect runner replaced the one running this command",
+    )
+
+
 @router.get("/stream")
 @router.post("/stream")
 async def stream(request: Request, inventory: StreamInventory | None = None) -> StreamingResponse:
@@ -1498,41 +1559,26 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
     request.query_params.get("release"),
   )
   incompatible = protocol_version != _RUNNER_PROTOCOL_VERSION
-  if incompatible and host_id in _channels:
-    # A stray old runner sharing the token while a current one is connected
-    # must neither describe this machine nor end the current runner's work.
-    raise _unsupported_runner()
   # Persist transport compatibility and implementation release independently.
   # A protocol-compatible legacy runner may stay connected while Connect still
   # offers the owner the current implementation.
-  host["runner_protocol"] = protocol_version or None
-  host["runner_release"] = runner_release
-  host["runner_capabilities"] = sorted(
-    set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
-  )
-  # A runner supervised by another Möbius is updated by that Möbius when it
-  # relaunches the runner, never by the service install command.
-  host["runner_managed"] = (
-    "mobius" if request.query_params.get("managed") == "mobius" else None
-  )
+  runner = {
+    "runner_protocol": protocol_version or None,
+    "runner_release": runner_release,
+    "runner_capabilities": sorted(
+      set(request.query_params.getlist("capability")) & _RUNNER_CAPABILITIES
+    ),
+    # A runner supervised by another Möbius is updated by that Möbius when it
+    # relaunches the runner, never by the service install command.
+    "runner_managed": (
+      "mobius" if request.query_params.get("managed") == "mobius" else None
+    ),
+    "last_seen": _now(),
+  }
   plat = request.query_params.get("platform")
   if plat:
-    host["platform"] = plat[:80]
-  host["last_seen"] = _now()
-  _save_host(host)
-  if incompatible:
-    # No current runner is connected, so this runner replaced the one that ran
-    # any active command, and it cannot report or stop them. Finish them now
-    # so no caller waits on them.
-    for command in list(_host_commands(host_id).values()):
-      _finish_command_as_lost(
-        host_id, command.request_id,
-        "an incompatible Connect runner replaced the one running this command",
-      )
-    raise _unsupported_runner()
-  ch = _Channel()
-  # A reconnecting runner replaces any stale channel.
-  _replace_channel(host_id, ch)
+    runner["platform"] = plat[:80]
+  ch = await _connect_runner(host_id, runner, incompatible=incompatible)
   # Runners that stream output wait for this before sending any; older runners
   # ignore event types they do not know.
   ch.queue.put_nowait({"type": "hello", "live_output": True})
@@ -1572,7 +1618,8 @@ async def stream(request: Request, inventory: StreamInventory | None = None) -> 
       if _channels.get(host_id) is ch:
         del _channels[host_id]
       ch.close()
-      _touch(host_id)
+      # Not awaited: this also runs while the response is being cancelled.
+      loop.run_in_executor(None, _touch, host_id)
 
   return StreamingResponse(
     gen(),
@@ -1607,7 +1654,7 @@ async def result(body: ResultBody, request: Request) -> dict:
     _runner_result(host["id"], body)
   except (OSError, sqlite3.Error) as exc:
     raise HTTPException(status_code=503, detail="Connect result could not be saved.") from exc
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 
@@ -1618,7 +1665,7 @@ async def command_state(body: CommandStateBody, request: Request) -> dict:
     raise HTTPException(status_code=400, detail="Unknown command state.")
   if not _mark_command_started(host["id"], body.request_id):
     raise HTTPException(status_code=409, detail="That command is no longer active.")
-  _touch(host["id"])
+  await run_settled(_touch, host["id"])
   return {"ok": True}
 
 

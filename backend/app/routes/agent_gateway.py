@@ -100,6 +100,12 @@ async def _relay(
       else f"The AI provider is unreachable ({type(exc).__name__})."
     )
     return _error(agent_gateway.GatewayError(502, message))
+  # Not a guest's relay: that answers for its own sign-in.
+  ended = None if upstream.pinned else agent_gateway.login_refused(key.provider, reply.status_code)
+  if ended is not None:
+    await reply.aclose()
+    await client.aclose()
+    return _error(await agent_gateway.told_in_chat(key, ended))
   log.info(
     "agent gateway app=%s provider=%s path=%s status=%s removed_tools=%s",
     key.app_id,
@@ -158,6 +164,8 @@ async def model_request(
       dict(request.headers),
       data_dir=get_settings().data_dir,
     )
+  except agent_gateway.LoginEnded as exc:
+    return _error(await agent_gateway.told_in_chat(key, exc))
   except agent_gateway.GatewayError as exc:
     return _error(exc)
   if target in agent_gateway.WEB_ENDPOINTS:

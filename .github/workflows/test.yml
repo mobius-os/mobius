@@ -276,6 +276,10 @@ jobs:
         run: |
           ruff check app tests
           mypy
+      - name: Check root ownership of the installed boot gate
+        # The pytest shards run unprivileged, so they skip these tests.
+        working-directory: backend
+        run: sudo env PATH="$PATH" pytest -q -k as_root tests/test_boot_admission_install.py
       - name: Verify recovery timer and queued-request dispatch on real systemd
         run: sudo env GITHUB_ACTIONS=true python3 scripts/test-rebuild-recovery-units.py
       - name: Prove rebuild recovery against disposable Docker and the real ledger
@@ -869,6 +873,10 @@ jobs:
         env:
           CI: '1'
           MOBIUS_URL: http://localhost:8001
+          # Playwright gives each shard an equal number of tests, but the tests
+          # differ in length. These shares, for shards 1:2:3, even out the
+          # time; recompute them when one falls behind.
+          PWTEST_SHARD_WEIGHTS: '27:38:35'
           MOBIUS_TEST_INTERNAL_API: http://localhost:8012
           MOBIUS_USER: admin
           MOBIUS_PASS: admin

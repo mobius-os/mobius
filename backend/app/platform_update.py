@@ -8228,7 +8228,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8237,8 +8240,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8287,7 +8294,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)

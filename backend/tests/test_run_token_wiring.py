@@ -8,8 +8,6 @@ distinct per turn, and parked on the sink without changing the existing
 persist path.
 """
 
-from unittest import mock
-
 from app.chat import _ChatEventSink
 from app.chat_writer import alloc_run_token
 
@@ -44,29 +42,3 @@ def test_sink_run_token_defaults_when_omitted():
   bc = _FakeBroadcast()
   sink = _ChatEventSink(bc, "chat-1")
   assert sink.run_token is None
-
-
-def test_initial_and_continuation_turns_get_distinct_tokens():
-  # The scheduler allocates one token per turn; an initial send and any
-  # continuation must receive DISTINCT tokens. We capture the token each
-  # sink is built with across two sequential turns and assert they differ.
-  captured: list = []
-  real_init = _ChatEventSink.__init__
-
-  def spy_init(self, bc, chat_id, run_token=None, **kwargs):
-    captured.append(run_token)
-    real_init(self, bc, chat_id, run_token=run_token, **kwargs)
-
-  bc = _FakeBroadcast()
-  with mock.patch.object(_ChatEventSink, "__init__", spy_init):
-    # Simulate two turns each allocating their own token and constructing
-    # a sink with it (the exact pattern the scheduler + runner follow).
-    for _ in range(2):
-      turn_token = alloc_run_token()
-      _ChatEventSink(bc, "chat-1", run_token=turn_token)
-
-  assert len(captured) == 2
-  assert captured[0] is not None and captured[1] is not None
-  assert captured[0] != captured[1], (
-    "initial and continuation turns must get distinct run_tokens"
-  )

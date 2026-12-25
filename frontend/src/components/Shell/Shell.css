@@ -325,7 +325,8 @@
 
 /* In a compact app, the toolbar gives back its row but keeps the very same
    drawer toggle (including its focus target and history-backed behavior).
-   The opting-in app owns the rest of the 52px row and leaves this slot clear. */
+   The opting-in app owns the rest of the 52px row and leaves this slot clear.
+   The logo has no backing of its own, so the app's header shows around it. */
 .shell--compact-menu {
   --drawer-top-offset: 52px;
 }
@@ -344,7 +345,6 @@
   height: 44px;
   padding: 0;
   border-radius: 8px;
-  background: var(--bg);
 }
 
 .shell--compact-menu .shell__bar > .shell__sr-only {
@@ -370,7 +370,6 @@
   display: flex;
   width: auto;
   padding: 0 8px;
-  background: transparent;
 }
 
 /* Floating exit affordance, provided by the SHELL (never the app) so
@@ -1503,7 +1502,7 @@
     transition: background-color 120ms ease, height 120ms ease;
   }
   .shell__sidebar-handle:hover::after,
-  .shell__sidebar-handle:focus-visible::after {
+  .shell__sidebar-handle:focus-visible:not([data-quiet-focus])::after {
     background: var(--muted);
   }
   .shell__sidebar-handle:focus-visible {
