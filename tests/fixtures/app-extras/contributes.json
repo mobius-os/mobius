@@ -1,7 +1,8 @@
 {
   "actions": [
     {"id": "keep", "title": "Keep this", "in": ["message", "composer", "chat"], "opens": "given"},
-    {"id": "play", "title": "Play this", "in": ["message"], "opens": "player"}
+    {"id": "play", "title": "Play this", "in": ["message"], "opens": "player"},
+    {"id": "long", "title": "Put this whole answer on my reading list", "in": ["message"], "opens": "given"}
   ],
   "components": [
     {"id": "given", "title": "Given", "in": ["reply"]},

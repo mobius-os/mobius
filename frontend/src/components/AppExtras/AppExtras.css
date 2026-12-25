@@ -9,9 +9,9 @@ button.app-extra-frame__start { color: var(--text); text-decoration: underline; 
 
 .app-extras-reply { width: 100%; padding: 0 8px; box-sizing: border-box; }
 .app-extras-menu { position: relative; display: inline-flex; }
-.app-extras-menu__list { position: absolute; z-index: 5; top: calc(100% + 4px); left: -4px; display: flex; flex-direction: column; min-width: 180px; padding: 4px; }
+.app-extras-menu__list { position: absolute; z-index: 5; top: calc(100% + 4px); left: -4px; display: flex; flex-direction: column; box-sizing: border-box; width: max-content; min-width: 180px; padding: 4px; }
 .app-extras-menu__list.is-above { top: auto; bottom: calc(100% + 4px); }
-.app-extras-menu__row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px 0 8px; border: 0; background: none; color: var(--text); font: inherit; font-size: 14px; white-space: nowrap; text-align: left; cursor: pointer; }
+.app-extras-menu__row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 12px 6px 8px; border: 0; background: none; color: var(--text); font: inherit; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; text-align: left; cursor: pointer; }
 .app-extras-menu__row:hover, .app-extras-menu__row:focus-visible { background: var(--surface-2); }
 @media (pointer: coarse) { .app-extras-menu__row { min-height: 44px; } }
 

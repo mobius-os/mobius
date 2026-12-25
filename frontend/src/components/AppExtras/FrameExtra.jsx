@@ -44,8 +44,8 @@ export function ExtraFailed({ extra }) {
     {extra.title} couldn’t open here. Open {extra.app.name} to use it.</p>
 }
 
-/** `opened` says the owner just asked for it, so it gets a frame at once.
- *  `onDone(insert)` closes it, and `fallback` replaces one that cannot run. */
+/** `opened` says a button opened it: it gets a frame at once and keeps it
+ *  until it is closed. `onDone(insert)` closes it, and `fallback` replaces one that cannot run. */
 export default function FrameExtra({ app, component, place, data, title = component.title, opened = false,
   onDone, onInternalNav, fallback }) {
   const hidden = useContext(ChatSurfaceHiddenContext)
@@ -57,7 +57,7 @@ export default function FrameExtra({ app, component, place, data, title = compon
   const [report, setReport] = useState(null)
   const [height, setHeight] = useState(component.height || FRAME_HEIGHT.start)
   const [run, setRun] = useState(0)
-  const [asked, setAsked] = useState(opened)
+  const [asked, setAsked] = useState(false)
   // The verdict belongs to one applied revision; an update is tried again.
   const revision = `${app.contributes.frame_digest}:${appFrameVersion(app)}`
   const [unsupported, setUnsupported] = useState('')
@@ -65,16 +65,17 @@ export default function FrameExtra({ app, component, place, data, title = compon
   const active = report?.active === true && !hidden
   const broken = unsupported === revision
 
-  // A component in use keeps its frame when it is scrolled away; an idle one,
-  // or any of a chat that is off screen, is let go. One that broke shows its
+  // One in use or opened by a button keeps its frame when it is scrolled away;
+  // an idle one in an answer, or any of a chat that is off screen, is let go. One that broke shows its
   // fallback, so its slot goes to the next of the app's components.
-  const granted = usePassiveSlot(app.id, { wanted: near && !hidden && !broken, retained: active, distance, waking: asked })
-  const mounted = granted && (near || active) && !hidden && !broken
+  const kept = active || (opened && !hidden && !broken)
+  const granted = usePassiveSlot(app.id, { wanted: near && !hidden && !broken, retained: kept, distance, waking: asked })
+  const mounted = granted && (near || kept) && !hidden && !broken
   useEffect(() => {
     if (mounted) return
     setReport(null)
-    if (!opened) setAsked(false)
-  }, [mounted, opened])
+    setAsked(false)
+  }, [mounted])
 
   useEffect(() => {
     if (!active) return undefined
@@ -94,6 +95,7 @@ export default function FrameExtra({ app, component, place, data, title = compon
   const onReport = useCallback(next => {
     if (next?.declined) { onUnsupported(); return }
     if (next?.done && onDone) { onDone(next.insert); return }
+    if (next && !next.height) return
     setReport(next)
     if (next) setHeight(next.height)
   }, [onDone, onUnsupported])

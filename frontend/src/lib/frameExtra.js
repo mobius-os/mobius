@@ -13,12 +13,12 @@ export function frameReport(message, sessionId) {
   if (message?.type !== 'moebius:app-block-state' || message.sessionId !== sessionId
     || !raw || typeof raw !== 'object') return null
   if (raw.declined === true) return { declined: true }
-  if (!Number.isFinite(raw.height)) return null
+  const done = raw.done === true ? { done: true, insert: typeof raw.insert === 'string' ? raw.insert : '' } : null
+  if (!Number.isFinite(raw.height)) return done
   return {
     height: Math.round(Math.min(FRAME_HEIGHT.max, Math.max(FRAME_HEIGHT.min, raw.height))),
     active: raw.active === true,
-    done: raw.done === true,
-    insert: raw.done === true && typeof raw.insert === 'string' ? raw.insert : '',
+    ...done,
   }
 }
 

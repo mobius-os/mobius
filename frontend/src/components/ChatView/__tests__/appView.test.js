@@ -47,11 +47,13 @@ test('a view is drawn by its app’s component, and is the ordinary card without
   }
 })
 
-test('Copy leaves a view and a live block out; other app blocks and quoted ones stay', () => {
+test('Copy leaves a view, a live block and an old Listen block out; other app blocks and quoted ones stay', () => {
   assert.equal(withoutViews(`Answer.\n\n${fence()}`), 'Answer.')
   assert.equal(withoutViews(`Answer.\n\n${fence()}\n\nMore.`), 'Answer.\n\nMore.')
   assert.equal(messageCopyText({ role: 'assistant', blocks: [{ type: 'text', content: `Answer.\n\n${fence()}` }] }), 'Answer.')
   assert.equal(withoutViews('Answer.\n\n```mobius-live Orbit\n<p>Hi</p>\n```\n\nMore.'), 'Answer.\n\nMore.')
+  const speech = '<section data-chat-speech hidden><script type="application/mobius-speech+json">{"version":1}</script></section>'
+  assert.equal(withoutViews(`Answer.\n\n${speech}`), 'Answer.')
   const card = `Answer.\n\n${fence({ interaction: undefined })}`
   assert.equal(withoutViews(card), card)
   const quoted = `Write:\n\n\`\`\`\`text\n${fence()}\n\`\`\`\``

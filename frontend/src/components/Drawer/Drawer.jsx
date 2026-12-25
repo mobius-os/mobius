@@ -1947,6 +1947,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const label = item ? itemDisplayName(kind, name) : ''
   const extras = useAppExtras().actions(kind)
   const [opened, setOpened] = useState(null)
+  // Its window covers whatever it opens, so opening something closes it.
+  const leaveExtra = useCallback((...target) => { setOpened(null); onInternalNav(...target) }, [onInternalNav])
 
   return (
     <><DrawerItemActionMenu
@@ -1976,6 +1978,6 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onDelete={() => actions.remove(kind, id)}
       onDeleteData={() => actions.removeData(id)}
     />
-    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={onInternalNav} onClose={() => setOpened(null)} />}</>
+    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={leaveExtra} onClose={() => setOpened(null)} />}</>
   )
 })

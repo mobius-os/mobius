@@ -928,13 +928,14 @@ function Saver({ session, item }) {
   the start. It opens under the reply, or
   in a small window for the message box and the sidebar.
 - `active: true` while it does something the owner started, such as playing or
-  downloading. An active one keeps running when it is scrolled away; an idle
-  one may be let go at any time and starts over from `data`. An app has at most
+  downloading. One in an answer keeps running when it is scrolled away only
+  while it is active; an idle one there may be let go at any time and starts
+  over from `data`. One an action opened stays until it is closed. An app has at most
   one active at a time: a new one closes the earlier if an action opened it, and
   otherwise starts it over, so one in an answer must start idle. Leaving the
   chat always ends it and closes one an action opened, so save what must survive
   in the app's storage.
-- `done: true` closes one an action opened. From the message box, add
+- `done: true` closes one an action opened; `height` is not needed with it. From the message box, add
   `insert: "text"` to put text into the owner's draft; only the owner sends it.
 - One the owner opened with a button may start its sound at once; anywhere else
   a browser wants a tap inside the component first. Be ready for either.

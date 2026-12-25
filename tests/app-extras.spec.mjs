@@ -122,9 +122,37 @@ test('the apps’ button and References share the footer’s one line', async ({
   expect(references.x + references.width).toBeLessThanOrEqual(320)
 })
 
-test('opening a component moves the chat only as far as showing it takes', async ({ page, request }) => {
+test('the “…” menu fits a phone and stays while it is open', async ({ page, request }) => {
   await setUp(page, request)
-  const chat = await openChat(page, ['First.', 'Second.', lines(12)])
+  await page.setViewportSize({ width: 360, height: 780 })
+  const chat = await openChat(page, ['Here.'])
+  const reply = chat.locator('.chat__reply')
+  const footer = chat.locator('.chat__msg-meta--start')
+  await reply.getByText('Here.').click()
+  await reply.getByRole('button', { name: 'More for this reply' }).click()
+  await page.mouse.move(2, 2)
+  await expect(page.getByRole('menuitem', { name: 'Put this whole answer on my reading list' })).toBeInViewport({ ratio: 1 })
+  await expect(footer, 'the tap that showed the footer has run out').not.toHaveClass(/chat__msg-meta--visible/, { timeout: 7000 })
+  await expect(footer).toHaveCSS('opacity', '1')
+  await page.getByRole('menuitem', { name: 'Keep this' }).click()
+  await expect(reply.locator('.app-extras-reply iframe')).toHaveCount(1)
+})
+
+test('a window opened from the sidebar closes when its component opens something', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await openChat(page, ['Here.'])
+  await page.getByRole('button', { name: 'Extras', exact: true }).click({ button: 'right' })
+  await page.getByRole('menuitem', { name: 'Keep this' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Keep this' })
+  await sheet.frameLocator('iframe').getByRole('button', { name: 'Open app' }).click()
+  await expect(sheet).toHaveCount(0)
+  await expect(page.frameLocator('iframe').getByText('Open', { exact: true })).toBeVisible()
+})
+
+test('opening a component moves the chat only as far as showing it takes, and scrolling away keeps it', async ({ page, request }) => {
+  await setUp(page, request)
+  const chat = await openChat(page, ['First.', 'Second.', lines(80)])
   const scrolled = () => chat.locator('.chat__scroll').evaluate(node => node.scrollTop)
   await page.mouse.move(195, 400)
   await page.mouse.wheel(0, -5000)
@@ -137,6 +165,14 @@ test('opening a component moves the chat only as far as showing it takes', async
   await expect(first.locator('.app-extras-reply').frameLocator('iframe').locator('#payload')).toBeVisible()
   await page.waitForTimeout(400)
   expect(await scrolled()).toBe(0)
+
+  // Not started, and still where the owner left it after a look further down.
+  const opened = first.locator('.app-extras-reply').frameLocator('iframe')
+  await opened.getByRole('button', { name: 'More 0' }).click()
+  await chat.getByText('Line 79.', { exact: true }).scrollIntoViewIfNeeded()
+  await page.waitForTimeout(400)
+  await first.getByText('First.').scrollIntoViewIfNeeded()
+  await expect(opened.getByRole('button', { name: 'More 1' })).toBeVisible()
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {

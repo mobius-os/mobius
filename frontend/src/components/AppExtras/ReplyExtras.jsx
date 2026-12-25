@@ -1,6 +1,6 @@
 /* What apps add to one settled reply: a "…" menu in its footer, and the
    component one of its buttons opened. */
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
 import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
 import { closeExtra, openExtra, useOpenedExtra } from '../../lib/openedExtras.js'
@@ -26,9 +26,19 @@ export function ReplyMenu({ slot, read }) {
   const [above, setAbove] = useState(false)
   const wrap = useRef(null)
   const button = useRef(null)
+  const list = useRef(null)
   const menuId = useId()
   const close = useCallback(() => setOpen(false), [])
   useContextMenuOutsideDismiss({ open, menuRef: wrap, onDismiss: close })
+  // As wide as its titles need, inside the chat's sides.
+  useLayoutEffect(() => {
+    if (!open) return
+    const room = wrap.current.closest('.chat')?.getBoundingClientRect()
+    if (!room) return
+    list.current.style.maxWidth = `${room.width - 24}px`
+    const over = list.current.getBoundingClientRect().right - (room.right - 12)
+    if (over > 0) list.current.style.marginLeft = `${-over}px`
+  }, [open])
   useEffect(() => { if (open) wrap.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true }) }, [open])
   if (!actions.length) return null
 
@@ -48,13 +58,13 @@ export function ReplyMenu({ slot, read }) {
       onClick={event => {
         // The message row owns reveal timing (see MessageCopyButton).
         event.stopPropagation()
-        const list = event.currentTarget.closest('.chat__scroll')?.getBoundingClientRect()
-        setAbove(Boolean(list) && event.currentTarget.getBoundingClientRect().bottom > (list.top + list.bottom) / 2)
+        const room = event.currentTarget.closest('.chat__scroll')?.getBoundingClientRect()
+        setAbove(Boolean(room) && event.currentTarget.getBoundingClientRect().bottom > (room.top + room.bottom) / 2)
         setOpen(!open)
       }}>
       <Ellipsis size={14} aria-hidden="true" />
     </button>
-    {open ? <span id={menuId} role="menu" aria-label="From your apps" className={`m-menu app-extras-menu__list${above ? ' is-above' : ''}`}>
+    {open ? <span ref={list} id={menuId} role="menu" aria-label="From your apps" className={`m-menu app-extras-menu__list${above ? ' is-above' : ''}`}>
       <ExtraRows extras={actions} className="m-menu__row app-extras-menu__row" onChoose={(extra, event) => {
         event.stopPropagation()
         close()
