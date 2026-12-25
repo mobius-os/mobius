@@ -48,7 +48,8 @@ from app import connect_outbound, models
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
-  get_owner_or_app_with_connect_manage, reject_cross_site,
+  get_connect_manager_before_a_wait, get_owner_or_app_with_connect_manage,
+  reject_cross_site,
   require_nondelegated_owner_or_app_control,
 )
 from app.federation_transport import FederationTransportError, federation_request
@@ -389,7 +390,7 @@ async def _deliver(host: str, envelope: dict, timeout: float) -> tuple[str, str 
 @router.delete("/sent/{offer_id}", dependencies=OWNER_DEPS)
 async def withdraw_offer(
   offer_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ):
   async with _state_lock:
     record = _load("sent", offer_id)
@@ -653,7 +654,7 @@ async def list_offers(_owner: models.Owner = Depends(get_owner_or_app_with_conne
 @router.post("/received/{offer_id}/accept", dependencies=OWNER_DEPS)
 async def accept_offer(
   offer_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
 ):
   async with _state_lock:
     record = _load("received", offer_id)

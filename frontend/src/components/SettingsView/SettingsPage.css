@@ -15,7 +15,7 @@
 .settings-group__head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
   margin: 0 0 10px;
@@ -533,20 +533,34 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   box-sizing: border-box;
   /* Fixed, so choosing a longer label never moves the text beside it. */
   width: 104px;
-  min-height: 34px;
+  min-height: 32px;
   padding: 4px 30px 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--m-radius-control, 8px);
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
 }
 .provider-usage__limit-select option { background: var(--surface); color: var(--text); }
 .provider-usage__limit-select:disabled { opacity: var(--m-disabled-opacity, 0.6); }
 .provider-usage__limit-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* Touch size; 16px text so iOS never zooms on focus. */
-@media (max-width: 520px) { .provider-usage__limit-select { min-height: 44px; font-size: 16px; } }
+/* A thumb gets 44px, as on small buttons, without a taller drawn picker. A
+   select has no ::after, so its field draws the border instead. */
+@media (pointer: coarse) {
+  .provider-usage__limit-field::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--m-radius-control, 8px);
+    pointer-events: none;
+  }
+  .provider-usage__limit-select { min-height: 44px; margin-block: -6px; border-color: transparent; }
+}
+/* iOS alone zooms the page on focusing text under 16px. */
+@supports (-webkit-touch-callout: none) { .provider-usage__limit-select { font-size: 16px; } }
 
 /* A native label makes the whole row activate its switch. */
 .settings-item--toggle { cursor: pointer; -webkit-tap-highlight-color: transparent; }

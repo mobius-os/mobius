@@ -30,6 +30,7 @@ BOOLEAN_PERMISSIONS = (
   "credits_manage",
   "railway_manage",
   "channels_manage",
+  "store_review",
   "helper_activity_read",
   "location_history_read",
 )

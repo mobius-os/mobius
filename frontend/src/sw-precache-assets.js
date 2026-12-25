@@ -3,7 +3,7 @@
 // Dockerfile copies. Stable aliases carry an explicit revision so a pin bump
 // replaces their precached bytes; versioned URLs are immutable cache keys.
 
-export const PDFJS_ASSET_VERSION = '6.4.299'
+export const PDFJS_ASSET_VERSION = '6.5.438'
 export const KATEX_ASSET_VERSION = '0.19.1'
 
 export const KATEX_WOFF2_FILES = [

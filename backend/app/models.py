@@ -1851,6 +1851,8 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
+  # Who used it. On an unused link, the member it brings back
+  # (``create_member_link``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
@@ -2278,6 +2280,9 @@ class ProjectChange(Base):
   # every file of one multi-file change shares it.
   txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
+  # Everyone whose edits it holds, when they were typed together and
+  # ``actor_key`` is whoever typed most. NULL for one person's change.
+  author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 

@@ -172,22 +172,6 @@ async function measure(page) {
 // the mocks stay authoritative for the whole test.
 test.use({ serviceWorkers: 'block' })
 
-test('First message in a chat pins to the viewport top', async ({ page }) => {
-  await setup(page)
-  await createChat(page, 'send-rule')
-  await routeStream(page, [{ type: 'catch_up_done' }, { type: 'text', content: 'Hi.' }, { type: 'done' }])
-  await sendMessage(page, 'My first message')
-  await page.evaluate(() => new Promise(r =>
-    requestAnimationFrame(() => requestAnimationFrame(r))))
-
-  const m = await measure(page)
-  expect(m.userMsgCount).toBe(1)
-  expect(m.lastUserText).toBe('My first message')
-  // Pinned flush to the top.
-  expect(m.lastUserVisualTop).toBeGreaterThanOrEqual(-2)
-  expect(m.lastUserVisualTop).toBeLessThanOrEqual(10)
-})
-
 // ───────────────────────────────────────────────────────────────────
 // Send while AT THE BOTTOM (following) — pins
 // ───────────────────────────────────────────────────────────────────

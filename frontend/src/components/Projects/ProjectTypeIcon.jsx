@@ -13,9 +13,9 @@ import { defaultProjectName, projectTypeKind } from '../../lib/projectTypes.js'
 
 export { defaultProjectName }
 
-// One family, so every kind has the same line weight. App, LaTeX and Document
-// match the drawings a project's own results use (ProjectArtifactIcon).
-const ICONS = {
+// One family, so every kind has the same line weight. A project's own results
+// use these same drawings (ProjectArtifactIcon).
+export const PROJECT_TYPE_DRAWINGS = {
   document: FileText,
   game: Gamepad2,
   github: FolderGit2,
@@ -28,6 +28,6 @@ const ICONS = {
 }
 
 export default function ProjectTypeIcon({ value, size = 20, strokeWidth = 1.75, ...props }) {
-  const Icon = ICONS[projectTypeKind(value)] || Folder
+  const Icon = PROJECT_TYPE_DRAWINGS[projectTypeKind(value)] || Folder
   return <Icon size={size} strokeWidth={strokeWidth} {...props} />
 }
