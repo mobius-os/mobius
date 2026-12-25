@@ -577,13 +577,13 @@ export default function ChatInputBar({
     slashTriggerRef.current = () => {
       setSlashDismissed(false)
       if (!input) composerChangeRef.current('/')
-      else if (matchSlashCommands(input).length === 0 && !draftLeadsWithCommand(input)) {
+      else if (slashCandidates.length === 0 && !draftLeadsWithCommand(input)) {
         setSlashPrefixDraft(input)
       }
       focusComposerElement(inputRef?.current)
     }
     return () => { slashTriggerRef.current = null }
-  }, [slashTriggerRef, input, inputRef])
+  }, [slashTriggerRef, input, inputRef, slashCandidates.length])
   // Once the open message starts, its own files went with it; only files added
   // in this edit are still the owner's to place.
   const openedStarted = composerHistory.position?.kind === 'started'

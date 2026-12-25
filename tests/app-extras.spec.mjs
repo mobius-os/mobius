@@ -77,7 +77,11 @@ test('an app adds buttons to a reply and the message box, each opening its compo
   // From the message box: its text goes into the draft and is not sent.
   const box = page.getByRole('textbox', { name: /message/i }).last()
   await box.click()
-  await page.keyboard.type('/keep')
+  await page.keyboard.type('/ke')
+  // The Brain menu goes on with the command being typed.
+  await page.getByRole('button', { name: 'Chat options' }).click()
+  await page.getByText('Slash commands').click()
+  await expect(page.getByRole('option')).toHaveText([/Keep this/])
   await page.keyboard.press('Enter')
   const sheet = page.getByRole('dialog', { name: 'Keep this' })
   await sheet.frameLocator('iframe').getByRole('button', { name: 'Done' }).click()
