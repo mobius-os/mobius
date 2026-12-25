@@ -30,9 +30,11 @@ A folder delete (``remove_folder``) is a changeset of its files' removals,
 so each is kept and recorded like a single delete.
 
 A change goes to its own path, unless the file it was made on was moved
-since: then it follows the file (``project_files.follow``), even when a new
+since: then it follows the file (``project_files.now_at``), even when a new
 file has taken the old name. A strict change (below) is refused instead,
-naming where the file went. Two changes that need the same name (a move's
+naming where the file went. A move of a file deleted since (even one whose
+old name a new file took) brings it back at the new name, unless that name
+is taken (``MoveBlocked``). Two changes that need the same name (a move's
 old or new name, or a file where another puts a folder) land nothing
 (``PathReused``): each was decided against the same files.
 
@@ -121,11 +123,14 @@ class Change:
 
 class MoveBlocked(Exception):
   """A change moves a file to a path another file holds: nothing of the
-  changeset lands, so the writer decides (the name was taken meanwhile)."""
+  changeset lands, so the writer decides (the name was taken meanwhile).
+  ``source_gone``: the file being moved was also removed meanwhile, so
+  there is no file left to move apart from the one at the name, and the
+  change must not be retried as an edit of that one."""
 
-  def __init__(self, path: str):
+  def __init__(self, path: str, *, source_gone: bool = False):
     super().__init__(f"{path} is already taken")
-    self.path = path
+    self.path, self.source_gone = path, source_gone
 
 
 class PathReused(Exception):
@@ -212,18 +217,24 @@ def apply_changes(
   moved: dict[int, str] = {}
   for change in changes:
     moving = None
+    missing_source = False
     if change.from_path is not None:
       if change.content is None:
         raise ValueError("a move carries the file's content")
       # The file being moved, wherever it is now: it goes on from there.
+      # One deleted since is missing, even when another file took its name.
       source = _now_at(project_id, root, replace(change, path=change.from_path))
-      if source != change.path and _exists(root, source):
-        moving = source
+      if source != change.path:
+        if source is not None and _exists(root, source):
+          moving = source
+        else:
+          missing_source = True
       change = replace(change, from_path=None)
     else:
       # The file the change was made on, wherever it is now. A strict change
       # never follows a move: its writer is told where the file went.
-      now_at = _now_at(project_id, root, change)
+      # A file deleted since simply comes back at its own path.
+      now_at = _now_at(project_id, root, change) or change.path
       if now_at != change.path and change.check_expected:
         current = workspace_files.file_revision(workspace_files.resolve_path(
           root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES,
@@ -273,6 +284,11 @@ def apply_changes(
     if current == revision and not moving and executable == current_executable:
       plans.append((change, UNCHANGED, None))
       continue
+    # A missing source can come back at a free name. Unless this was a
+    # no-op retry above, a file or folder already there is not the one
+    # being moved.
+    if missing_source and _exists(root, change.path):
+      raise MoveBlocked(change.path, source_gone=True)
     # The file moved on from what the change was made from (or both sides
     # created it): combine. A file removed since simply comes back.
     if current is not None and current != base and current != revision:
@@ -604,10 +620,11 @@ def _exists(root: Path, path: str) -> bool:
   return workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES).exists()
 
 
-def _now_at(project_id: str, root: Path, change: Change) -> str:
+def _now_at(project_id: str, root: Path, change: Change) -> str | None:
   """The path a change goes to: its own, unless the file it was made on has
-  moved since (``project_files.follow``). Only asked when the path no longer
-  holds the version the change was made on."""
+  moved since (``project_files.now_at``), or None when that file was deleted
+  since (another file may hold its name now). Only asked when the path no
+  longer holds the version the change was made on."""
   revisions = [change.base_revision, change.opened_revision, change.expected_revision]
   if not any(revisions):
     return change.path
@@ -617,8 +634,10 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   from app import project_files
   from app.database import SessionLocal
   with SessionLocal() as db:
-    moved = project_files.follow(db, project_id, change.path, revisions)
-  return moved if moved and _exists(root, moved) else change.path
+    now = project_files.now_at(db, project_id, change.path, revisions)
+  if now is None:
+    return None
+  return now if _exists(root, now) else change.path
 
 
 def already_landed(

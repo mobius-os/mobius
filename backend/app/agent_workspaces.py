@@ -126,6 +126,12 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+  # {old name: new name} of every rename in a batch the last publish held
+  # back whole: one of them moves a file removed from the project meanwhile
+  # to a name another file took (``held_by``). Taking in leaves all their
+  # names alone (``_take_in``), so each is still a rename next time.
+  held_moves: dict = field(default_factory=dict)
+  held_by: str | None = None  # that taken name (``publish``)
 
   @property
   def actor_key(self) -> str:
@@ -164,6 +170,8 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
+  # The taken new name a rename's batch is held back for (``Workspace.held_by``).
+  held_moves: list[str] = field(default_factory=list)
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
 
   def note(self) -> str | None:
@@ -203,6 +211,12 @@ class StepReport:
       parts.append(
         f"You wrote {_names(self.kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
+      )
+    if self.held_moves:
+      parts.append(
+        f"Nothing was published: you renamed a file to {_names(self.held_moves)}, but someone removed that "
+        "file from the project meanwhile and another file now has that name. Rename yours to a free name "
+        "(or remove it) and your changes publish."
       )
     if self.held_deletions:
       earlier = f", after {self.removed_earlier} removed earlier in this chat" if self.removed_earlier else ""
@@ -898,6 +912,8 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
+  ws.held_moves, ws.held_by = {}, None
+  batch_renames = dict(renames)
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
@@ -905,11 +921,21 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # Planned against files moved meanwhile: splitting the renames into
       # removals and new files would land this copy's older files over the
       # newer ones. Nothing lands until the agent frees the name, and its
-      # renames' old names are kept from taking in (``_take_in``): forgetting
-      # one would publish its file later as a new one, not as the move.
-      ws.reused, ws.reused_moves = [reused.path], sorted(renames)
+      # renames' old names (also of one split off below, since nothing
+      # landed) are kept from taking in (``_take_in``): forgetting one would
+      # publish its file later as a new one, not as the move.
+      ws.reused, ws.reused_moves = [reused.path], sorted(batch_renames)
       return []
     except pm.MoveBlocked as taken:
+      if taken.source_gone:
+        # The renamed file was removed in the project meanwhile and another
+        # file took the new name: there is nothing to move, and publishing
+        # the new name as a new file would replace that other file. The
+        # batch waits, every rename's two names kept from taking in
+        # (``_take_in``): another of its renames may be the same case, its
+        # base needed to tell so once this one has a free name.
+        ws.held_moves, ws.held_by = batch_renames, taken.path
+        return []
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
       # there). Every other rename stays one move.
@@ -1177,9 +1203,10 @@ def _take_in(ws: Workspace, until: float | None = None) -> tuple[list[str], list
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
-  # A held batch's renames keep their old names' bases, so each still
-  # publishes as a move once the agent frees the name (``publish``).
-  held = set(ws.reused_moves)
+  # A held batch's renames keep their old names' bases (and, when one of
+  # their files was removed in the project, both names as they are), so each
+  # still publishes as a move once the agent frees the name (``publish``).
+  held = set(ws.reused_moves) | set(ws.held_moves) | set(ws.held_moves.values())
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -1305,7 +1332,8 @@ async def step(
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+                    reused=list(ws.reused), held_moves=[ws.held_by] if ws.held_by else [],
+                    out_of_time=take_in and _out_of_time(until))
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
