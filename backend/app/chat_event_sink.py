@@ -90,6 +90,7 @@ def _pause_note(
   check_at: str | None = None,
   provider: str | None = None,
   parked_at: str | None = None,
+  can_continue: bool = True,
   resumable: bool = True,
 ) -> dict:
   """Build the ONE error-block/event shape every pause producer emits.
@@ -124,6 +125,9 @@ def _pause_note(
     # reply's own timestamp is its admission, often long before the park.
     if parked_at is not None:
       pause["parked_at"] = parked_at
+    # A resource wait that Continue anyway could not end either.
+    if not can_continue:
+      pause["can_continue"] = False
     note["pause"] = pause
   return note
 

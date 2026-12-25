@@ -205,8 +205,8 @@ test.describe('Stream reconnection', () => {
     await expect(surface).toContainText('A later live chunk also arrives.')
     await expect(surface.locator('.chat__text--error')).toHaveCount(0)
     await expect(surface).toContainText('Progress saved before the restart.')
-    await expect(surface.locator('.chat__marker', { hasText: 'Paused for a platform update' }),
-      'the update stays visible in history as a settled record').toBeVisible()
+    await expect(surface.locator('.chat__marker', { hasText: 'Paused for a restart' }),
+      'the pause stays visible in history as a settled record').toBeVisible()
   })
 
   test('1. Completed stream stays idle after visibility change', async ({ page }) => {

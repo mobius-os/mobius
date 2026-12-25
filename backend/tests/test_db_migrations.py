@@ -1,10 +1,11 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2009,6 +2010,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0141_credits_stable_installations",
     "0142_retire_standing_pull_grants",
     "0142_project_invite_kind",
+    "0143_project_change_authors",
+    "0144_chat_room_start",
   ]
   assert second == first
 
@@ -2029,6 +2032,76 @@ def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tm
     for table in ("project_members", "project_invites"):
       roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
       assert roles == ["maintainer"] * 3
+
+
+def test_chats_already_in_a_shared_projects_room_keep_where_their_agent_began(tmp_path, monkeypatch):
+  """Only where that is certain. Counting too few messages as unseen would let
+  a later handover carry them into the room."""
+  from app import project_agent_access
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  hour = timedelta(hours=1)
+  shared = datetime(2026, 12, 1, 9)
+  eng = create_engine(f"sqlite:///{tmp_path / 'rooms.db'}")
+  models.Base.metadata.create_all(eng)
+
+  def talk(db, chat_id, project, runs, *, room=None, copied=0):
+    """``copied`` rows, then a question and a reply at each hour of ``runs``
+    since the share; its room was made in the run at ``room``."""
+    messages = [
+      {"id": f"copy-{n}", "role": role, "content": "x", "ts": n}
+      for n, role in enumerate(["user", "assistant"] * (copied // 2))
+    ]
+    for at in runs:
+      started = shared + at * hour
+      ts = int(started.replace(tzinfo=UTC).timestamp() * 1000)
+      db.add(models.ChatRun(id=f"{chat_id}{at}", chat_id=chat_id, started_at=started))
+      messages += [
+        {"id": f"q{at}", "role": "user", "content": "x", "ts": ts},
+        {"id": f"{chat_id}{at}", "role": "assistant", "content": "x", "ts": ts + 1},
+      ]
+    db.add(create_chat(id=chat_id, title="c", project_id=project, messages=messages))
+    if room is not None:
+      folder = tmp_path / "chats" / chat_id / "agent-rooms"
+      folder.mkdir(parents=True)
+      made = (shared + room * hour).replace(tzinfo=UTC).timestamp() + 5
+      os.utime(folder, (made, made))
+
+  with Session(eng) as db:
+    for project, trusted, left in (("shared", None, None), ("private", 9, 8), ("again", 20, None)):
+      db.add(models.Project(
+        id=project, name=project, project_type="blank", root_path=project,
+        trusted_at=trusted and shared + trusted * hour,
+      ))
+      db.add(models.ProjectMember(
+        id=f"m-{project}", project_id=project, display_name="Sam", role="maintainer",
+        joined_at=shared + (30 if project == "again" else 0) * hour, revoked_at=left and shared + left * hour,
+      ))
+    talk(db, "went-on", "shared", [-2, 21, 22], room=21)
+    talk(db, "begun-there", "shared", [21, 22], room=21)
+    talk(db, "no-turn-since", "shared", [-2])
+    # Written outside the project since it was shared, then added to it.
+    talk(db, "added", "shared", [21, 22])
+    talk(db, "added-and-used", "shared", [21, 22, 23], room=23)
+    talk(db, "branch", "shared", [21, 22], room=21, copied=2)
+    # Its room may be from another project that the owner trusted since.
+    talk(db, "moved", "shared", [3, 21], room=3)
+    # Its room is from before the project was shared again.
+    talk(db, "older-share", "again", [1, 31], room=1)
+    talk(db, "trusted", "private", [1, 10], room=1)
+    db.commit()
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN room_start"))
+  migrations._add_chat_room_start(eng)
+  migrations._add_chat_room_start(eng)
+  with Session(eng) as db:
+    unseen = {
+      chat.id: project_agent_access.unseen_messages(db, chat, 100) for chat in db.query(models.Chat)
+    }
+  everything = 100
+  assert unseen == {
+    "went-on": 2, "begun-there": 0, "no-turn-since": everything, "added": everything, "added-and-used": 4,
+    "branch": 2, "moved": everything, "older-share": everything, "trusted": 0,
+  }
 
 
 def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):

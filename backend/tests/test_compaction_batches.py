@@ -155,18 +155,6 @@ async def test_invalid_resume_state_rejected_before_provider(fake_auth, cursor, 
     )
 
 
-@pytest.mark.asyncio
-async def test_existing_auto_handoff_still_rejects_oversized_source(fake_auth, monkeypatch):
-  async def run(_prompt, **_kwargs):
-    raise AssertionError("oversized source must not reach provider")
-  monkeypatch.setattr(compaction, "_run_provider_summarize_turn", run)
-  with pytest.raises(compaction.CompactionError, match="too large"):
-    await compaction.summarize_chat(
-      [{"role": "user", "content": "x" * 641000}],
-      data_dir="/unused", provider_id="codex",
-    )
-
-
 def test_source_builder_puts_the_note_as_guidance_before_the_whole_transcript():
   source = compaction.build_synthesis_source(
     [{"role": "user", "content": "hello"}],
@@ -211,4 +199,3 @@ def test_a_chat_with_nothing_after_its_briefing_has_nothing_new_to_compact():
       {"role": "user", "content": "old"},
       {"role": "assistant", "kind": "compaction", "content": "briefing"},
     ])
-

@@ -114,7 +114,7 @@ import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
 import useCompactCommands from './hooks/useCompactCommands.js'
-import { canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
+import { canContinuePastResourceFloor, canStartRefusalFreshSession, refusalActionSentence } from './ErrorCard.jsx'
 import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.js'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
 import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
@@ -140,6 +140,7 @@ import QueuedMessages from './QueuedMessages.jsx'
 import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
 import MsgContent from './MsgContent.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
+import AgentStartsHere from './AgentStartsHere.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { messageCopyText } from './messageCopy.js'
@@ -5273,6 +5274,7 @@ export default function ChatView({
   // other chat embed has no manual compaction and a shared-workspace guest is
   // refused, so neither is offered the button.
   const canStartFreshSession = canStartRefusalFreshSession({ embedded: !canCondense })
+  const canContinueAnyway = canContinuePastResourceFloor({ embedded })
   // Cancel one queued message via DELETE. Keep reconciliation scoped to that
   // CID: full queue snapshots can arrive out of order when two rows are
   // cancelled quickly and would otherwise resurrect a sibling cancellation.
@@ -7097,7 +7099,7 @@ export default function ChatView({
       onResume={activeAssistantIsStreaming && active ? undefined : handleResume}
       onChooseModel={showPicker ? handleChooseModel : undefined}
       onRefusalFreshSession={canStartFreshSession ? handleRefusalFreshSession : undefined}
-      canContinueAnyway={canStartFreshSession}
+      canContinueAnyway={canContinueAnyway}
       helperChat={!!helperDelegationId}
       helperParentChatId={helperParentChatId}
       resumeState={resumeState}
@@ -7149,6 +7151,11 @@ export default function ChatView({
     : null
   const branchOriginAtEnd = branchOriginIndex != null
     && branchOriginIndex === offset + displayedMessages.length
+  // Sharing a project starts its agents over: mark which messages above this
+  // chat's agent never got.
+  const agentUnseenCount = chatInfo?.agent_unseen_count || null
+  const agentStartsRow = agentUnseenCount ? <AgentStartsHere key="agent-starts-here" /> : null
+  const agentStartsAtEnd = agentUnseenCount === offset + displayedMessages.length
   // Restart presses and secure inputs the answer records drawn here show;
   // they leave the block.
   const ownerRecordedSettlements = recordedSettlementIds(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
@@ -7413,6 +7420,7 @@ export default function ChatView({
             // divider rides there, before the first row after the copied history.
             const peerRows = [
               offset + i === branchOriginIndex ? branchOriginRow : null,
+              offset + i === agentUnseenCount ? agentStartsRow : null,
               <PeerTimelineRows key={`peer-slot-${msg.cid || msg.id || msg.ts || i}`} notes={peerTimeline.slots.get(i)} chatId={chatId} onInternalNav={internalNav} />,
             ]
             const replyGroup = replyGroups.get(i)
@@ -7493,6 +7501,7 @@ export default function ChatView({
             : []),
           // A fresh branch with nothing after its copied history yet.
           branchOriginAtEnd && branchOriginRow,
+          agentStartsAtEnd && agentStartsRow,
 
           thinkingShown && (
             <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">

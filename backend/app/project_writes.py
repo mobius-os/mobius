@@ -109,8 +109,8 @@ class Write:
   # Move the file from this path to ``path`` (and write ``content`` there),
   # in the same transaction as the rest.
   moves_from: str | None = None
-  # Also holds a member's edits credited to ``actor_key`` (``Change``).
-  with_member_edits: bool = False
+  # Everyone whose edits it holds, beside ``actor_key`` (``Change``).
+  author_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -528,14 +528,14 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, bui
     change = move_change = append_project_change(
       db, project_id=write.project_id, kind="path_moved", path=write.path, prior_path=write.moves_from,
       revision=before, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
-      builds=builds, with_member_edits=write.with_member_edits,
+      builds=builds, author_keys=write.author_keys,
     )
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
       revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
       actor_key=write.actor_key, display_name=write.display_name, builds=builds,
-      with_member_edits=write.with_member_edits,
+      author_keys=write.author_keys,
     )
   clash_id = None
   if write.clash is not None:

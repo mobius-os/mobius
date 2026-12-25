@@ -316,6 +316,10 @@ class Chat(Base):
   # `through_count` rows; `fork` names the source provider session and the
   # point in it the branch's first turn copies (None when it cannot).
   branch_origin = Column(JSON, nullable=True, default=None)
+  # Where this chat's agent began in its shared project's room: {"access":
+  # which stretch of sharing, "rows": how many transcript rows came before
+  # (project_agent_access.start_in_room)}. Any other access makes it stale.
+  room_start = Column(JSON, nullable=True, default=None)
   # Content-addressed system-prompt snapshot selected when this chat starts
   # its first turn. The provider receives the referenced bytes on every API
   # call (provider SDKs are stateless at that boundary), but Möbius never
@@ -1851,6 +1855,8 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
+  # Who used it. On an unused link, the member it brings back
+  # (``create_member_link``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
@@ -2278,6 +2284,9 @@ class ProjectChange(Base):
   # every file of one multi-file change shares it.
   txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
+  # Everyone whose edits it holds, when they were typed together and
+  # ``actor_key`` is whoever typed most. NULL for one person's change.
+  author_keys = Column(JSON(none_as_null=True), nullable=True)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 

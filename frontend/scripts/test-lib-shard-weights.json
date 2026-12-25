@@ -510,7 +510,6 @@
   "src/lib/__tests__/providerUsageBehavior.test.js": 5.8,
   "src/lib/__tests__/pushSubscription.test.js": 0.4,
   "src/lib/__tests__/queryPersistAllowlist.test.js": 2.7,
-  "src/lib/__tests__/quickActionsChips.test.js": 0.2,
   "src/lib/__tests__/recentSelections.test.js": 0.2,
   "src/lib/__tests__/recentsProjectChip.test.js": 0.2,
   "src/lib/__tests__/recoveryPanel.test.js": 0.3,

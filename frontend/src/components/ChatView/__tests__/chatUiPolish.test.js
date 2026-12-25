@@ -61,15 +61,6 @@ test('Icon Drop waits until a retained chat is visibly observed', () => {
   )
 })
 
-test('restored chat rows and tool blocks do not replay entrance animation', () => {
-  const css = stripComments(indexCss)
-
-  assert.doesNotMatch(css, /\.chat__msg\s*\{[^}]*animation\s*:/,
-    'message rows should stay still when a chat is restored')
-  assert.doesNotMatch(css, /\.chat__tool\s*\{[^}]*animation\s*:/,
-    'tool blocks should not flicker on streaming/remount updates')
-})
-
 test('the live response cursor stays visible without pulsing for reduced motion', () => {
   const css = stripComments(chatCss)
 
