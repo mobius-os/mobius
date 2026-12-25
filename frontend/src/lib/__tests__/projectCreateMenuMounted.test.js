@@ -7,8 +7,8 @@ import { mountedFixture } from './mountedFixture.mjs'
 
 const { skip, open: openPage } = await mountedFixture('projectCreateMenu.fixture.jsx')
 
-async function open({ height = 800 } = {}) {
-  const page = await openPage({}, { viewport: { width: 390, height } })
+async function open({ width = 390, height = 800 } = {}) {
+  const page = await openPage({}, { viewport: { width, height } })
   await page.getByRole('button', { name: 'Create project' }).click()
   await page.getByRole('dialog', { name: 'New project' }).waitFor()
   return {
@@ -43,6 +43,29 @@ test('Escape closes the Import menu first, and the window after it', { skip }, a
   assert.equal(await page.getByRole('menu').count(), 0)
   assert.equal(await focused(), 'Import')
   await page.keyboard.press('Escape')
+  assert.equal(await page.getByRole('dialog').count(), 0)
+})
+
+test('the Import menu opens below its button, and above it on a phone', { skip }, async () => {
+  for (const [width, below] of [[1280, true], [390, false]]) {
+    const { page } = await open({ width })
+    const button = page.getByRole('button', { name: 'Import' })
+    await button.click()
+    const [opener, menu] = [await button.boundingBox(), await page.getByRole('menu').boundingBox()]
+    assert.equal(menu.y >= opener.y + opener.height, below)
+    assert.equal(menu.y + menu.height <= opener.y, !below)
+    assert.ok(menu.y >= 0 && menu.y + menu.height <= 800)
+  }
+})
+
+test('a press outside the Import menu closes the menu and keeps the window', { skip }, async () => {
+  const { page } = await open({ width: 1280 })
+  await page.getByLabel('Name').fill('Garden')
+  await page.getByRole('button', { name: 'Import' }).click()
+  await page.mouse.click(20, 20)
+  assert.equal(await page.getByRole('menu').count(), 0)
+  assert.equal(await page.getByLabel('Name').inputValue(), 'Garden')
+  await page.mouse.click(20, 20)
   assert.equal(await page.getByRole('dialog').count(), 0)
 })
 

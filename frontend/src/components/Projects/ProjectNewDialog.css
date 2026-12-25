@@ -97,15 +97,23 @@
 
 .project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
-.project-new__import { position: relative; }
+/* Import's menu hangs below its button, outside the window; where there is no
+   room below, as on a phone, it opens above. */
 .project-new__import > button {
+  anchor-name: --project-new-import;
   min-height: 44px; display: inline-flex; align-items: center; gap: 6px; margin-left: -10px; padding: 0 10px;
   border: 0; border-radius: 8px; color: var(--muted); background: transparent; font: inherit; cursor: pointer;
 }
 .project-new__import > button:hover:not(:disabled), .project-new__import > button[aria-expanded="true"] { color: var(--text); }
-.project-new__import > .m-menu { position: absolute; z-index: 2; bottom: calc(100% + 4px); left: -10px; width: 220px; display: grid; gap: 2px; padding: 6px; box-sizing: border-box; }
+.project-new__import > .m-menu {
+  width: 220px; display: grid; gap: 2px; padding: 6px; box-sizing: border-box; color: var(--text);
+  position-anchor: --project-new-import;
+}
+@supports (position-area: bottom) {
+  .project-new__import > .m-menu { inset: auto; position-area: bottom span-right; margin: 4px 0; position-try-fallbacks: flip-block; }
+}
 .project-new__import .m-menu__row {
-  min-height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 10px;
+  min-height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 10px;
   border: 0; color: var(--text); background: transparent; font: inherit; text-align: left; cursor: pointer;
 }
 .project-new__import .m-menu__row:hover, .project-new__import .m-menu__row:focus-visible { background: var(--surface-2); }
@@ -143,6 +151,7 @@
 
 @media (max-width: 560px) {
   .project-new__overlay { align-items: flex-end; padding: 0; }
+  .project-new__import .m-menu__row { min-height: 44px; }
   .project-new { max-height: 92dvh; border-radius: var(--m-radius-sheet, 18px) var(--m-radius-sheet, 18px) 0 0; }
 }
 @media (prefers-reduced-motion: reduce) { .project-new, .project-new__overlay { animation: none; } }

@@ -21,7 +21,6 @@ import { defaultProjectName, globalProjectTemplates, projectTypeKind, shortTypeN
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import useMenuKeys from './useMenuKeys.js'
-import usePopoverDismiss from './usePopoverDismiss.js'
 import { useDownloadedTemplate, useProjectTypeDownloads } from './useProjectTypeDownloads.js'
 import { AppConsentRequest } from '../AppCanvas/AppConsentPanel.jsx'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
@@ -58,8 +57,9 @@ export default function ProjectCreateMenu({
   const [importOpen, setImportOpen] = useState(false)
   const closeImport = useCallback(() => setImportOpen(false), [])
   const importRef = useRef(null)
-  const importMenu = useMenuKeys(importOpen, closeImport)
-  usePopoverDismiss(importOpen, importRef, closeImport)
+  const { menuRef: importMenuRef, onKeyDown: onImportKeyDown } = useMenuKeys(importOpen, closeImport)
+  // Shown as it mounts, before useMenuKeys puts focus in it.
+  const showImportMenu = useCallback(node => { importMenuRef.current = node; node?.showPopover() }, [importMenuRef])
   const [repository, setRepository] = useState('')
   const [projectName, setProjectName] = useState('')
   // Import from computer: the prepared files and upload progress.
@@ -130,7 +130,12 @@ export default function ProjectCreateMenu({
     if (busyKey) return
     setOpen(false)
   }
-  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: closeDialog, shouldCloseOnEscape: () => !importOpen })
+  // A press outside the open Import menu closes only the menu.
+  function pressOverlay(event) {
+    if (importOpen) { if (!importRef.current.contains(event.target)) closeImport() }
+    else if (event.target === event.currentTarget) closeDialog()
+  }
+  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: importOpen ? closeImport : closeDialog })
   // Each screen replaces the one before it, focused control included: going on
   // focuses the new screen's first control, and going back the control that
   // opened the screen just left (its `data-opens`).
@@ -427,7 +432,7 @@ export default function ProjectCreateMenu({
       <div className="project-new__actions">
         {importChoices.length > 0 && <div ref={importRef} className="project-new__import">
           <button type="button" data-opens={importChoices.map(choice => choice.id).join(' ')} aria-haspopup="menu" aria-expanded={importOpen} disabled={busyKey != null} onClick={() => setImportOpen(value => !value)}>Import <ChevronDown size={16} aria-hidden="true" /></button>
-          {importOpen && <div ref={importMenu.menuRef} className="m-menu" role="menu" aria-label="Import" onKeyDown={importMenu.onKeyDown}>
+          {importOpen && <div ref={showImportMenu} popover="manual" className="m-menu" role="menu" aria-label="Import" onKeyDown={onImportKeyDown}>
             {importChoices.map(({ id, Icon, label: name, choose }) => (
               <button key={id} type="button" role="menuitem" className="m-menu__row" onClick={() => { closeImport(); setError(''); choose() }}><Icon size={18} aria-hidden="true" />{name}</button>
             ))}
@@ -457,7 +462,7 @@ export default function ProjectCreateMenu({
         <Plus width={20} height={20} aria-hidden="true" /><span>New project</span>
       </Button>
       {open && createPortal(
-        <div className="project-new__overlay" onPointerDown={event => { if (event.target === event.currentTarget) closeDialog() }}>
+        <div className="project-new__overlay" onPointerDown={pressOverlay}>
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>
             <header className="project-new__head" data-access={asking ? '' : undefined}>
               {/* The access request brings its own title. */}
