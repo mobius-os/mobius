@@ -23,6 +23,7 @@ import {
   attachGeneratedFile,
   reconcileStreamItems,
   applyTaskEvent,
+  applyCompactionEvent,
   appendTextItem,
   discardTextItem,
   replaceTextItem,
@@ -160,9 +161,12 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *                         block in place (see streamReducers.js).
  *   secure_input_request  Trusted one-use input card. Prompt labels and status
  *                         persist; submitted values never ride SSE or chat.
- *   context_compacted     Provider condensed its native context window.
- *                         Appends a quiet, standalone timeline marker; this
- *                         is not tool activity or a handoff summary.
+ *   context_compacting    Provider started condensing its native context
+ *                         window. Appends a quiet, standalone timeline
+ *                         marker, running; this is not tool activity or a
+ *                         handoff summary.
+ *   context_compacted     It finished: settles that marker, or appends a
+ *                         settled one when only the end was reported.
  *   queued_turn_starting  Backend about to promote a queued message
  *                         { ts }. Notifies caller via callback.
  *   steered_into_turn     THE CUT. The transcript split has committed: the
@@ -1286,19 +1290,12 @@ export default function useStreamConnection(chatId, {
                 prev, event.thinking_id, event.thinking_content,
               ),
             )
-          } else if (event.type === 'context_compacted') {
+          } else if (event.type === 'context_compacting' || event.type === 'context_compacted') {
             // A first-class chronology boundary: flush prose so the marker
-            // lands exactly where the provider compacted, then append the same
-            // small block shape the backend persists. MsgContent deliberately
-            // renders it outside ActivityStretch and outside MarkerCard.
+            // lands exactly where the provider compacted. MsgContent
+            // deliberately renders it outside ActivityStretch and MarkerCard.
             flushBuffer()
-            applyStreamItems(
-              prev => [...prev, {
-                type: 'context_compaction',
-                ...(event.provider ? { provider: event.provider } : {}),
-                ...(event.trigger ? { trigger: event.trigger } : {}),
-              }],
-            )
+            applyStreamItems(prev => applyCompactionEvent(prev, event))
           } else if (event.type === 'tool_start') {
             flushBuffer()
             // Codex identifies Memory here; Claude may add the same marker on

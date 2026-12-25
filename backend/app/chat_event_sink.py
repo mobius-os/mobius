@@ -358,8 +358,8 @@ class ChatEventSink:
   # publish_question()'s save-before-broadcast barrier instead.)
   _IMMEDIATE_SAVE_TYPES = frozenset(
     {
-      "context_compacted", "tool_start", "tool_end", "task_start",
-      "task_done", "secure_input_request", "secure_input_settled", "error",
+      "context_compacting", "context_compacted", "tool_start", "tool_end",
+      "task_start", "task_done", "secure_input_request", "secure_input_settled", "error",
     }
   )
 
