@@ -486,6 +486,29 @@ def test_a_file_someone_renamed_meanwhile_still_publishes_when_changed_again(cli
   assert (_root(db, project) / "main.py").read_text() == FILE.replace("one", "ONE again").replace("five", "five by Mo")
 
 
+@pytest.mark.parametrize("members_agent", [False, True])
+def test_a_file_replaced_by_one_under_the_name_someone_renamed_it_to_publishes(client, auth, db, members_agent):
+  """The agent removes a file and writes an unrelated one under the name the
+  project's file was renamed to meanwhile: the removal follows the rename onto
+  the path of the new file."""
+  project, mo = _project(client, auth)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one().id
+  db.rollback()
+  agent = _ws(db, project, "agent-replaced")
+  if members_agent:
+    agent.author_key = f"member:{member}"
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  (agent.folder / "app.py").unlink()
+  (agent.folder / "main.py").write_text("something else entirely\n")
+  _step(agent)
+  assert not (_root(db, project) / "app.py").exists()
+  assert (_root(db, project) / "main.py").read_text() == "something else entirely\n"
+  (agent.folder / "main.py").write_text("something else again\n")
+  _step(agent)
+  assert (_root(db, project) / "main.py").read_text() == (agent.folder / "main.py").read_text() == "something else again\n"
+
+
 def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_silently_stale(client, auth, db):
   project, mo = _project(client, auth)
   claude = _ws(db, project, "claude")

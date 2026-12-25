@@ -986,7 +986,8 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       # result reaches the workspace when it next takes in.
       if outcome.path in sent:
         bases[outcome.path] = sent[outcome.path]
-        if outcome.revision != sent[outcome.path]:
+        # A removal that followed a rename onto a file sent beside it has no version.
+        if change.content is not None and outcome.revision != sent[outcome.path]:
           await asyncio.to_thread(_keep_sent, ws, outcome.path, change.content)
         if sent_executable[outcome.path]:
           agreed_executable.add(outcome.path)
