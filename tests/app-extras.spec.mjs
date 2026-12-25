@@ -24,16 +24,24 @@ test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
 
 attachCleanup()
 
+let token
+const install = (request, manifest) => applyApp(request, token, {
+  slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
+  capabilities: { 'chat.blocks.passive': { version: 1 } }, manifest,
+})
+
 async function setUp(page, request) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
-  const token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await applyApp(request, token, {
-    slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
-    capabilities: { 'chat.blocks.passive': { version: 1 } },
-    manifest: { contributes: JSON.parse(read('contributes.json')) },
-  })
+  token = await page.evaluate(() => localStorage.getItem('token'))
+  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) })
   expect(app.contributes.frame_digest).toBeTruthy()
 }
+
+// What it adds shows in every chat, so it is taken back for the tests after these.
+test.afterEach(async ({ request }) => {
+  const { app } = await install(request, {})
+  expect(app.contributes).toBeNull()
+})
 
 async function openChat(page, assistant) {
   await page.route(/\/api\/chats(?:\?.*)?$/, route => route.request().method() !== 'GET' ? route.fallback()
