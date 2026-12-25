@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, models, project_feed, project_guest_chats, providers
+from app import agent_relay, agent_workspaces, models, project_feed, project_guest_chats, providers
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_current_owner, get_project_principal, reject_cross_site
 from app.routes.chat_embed import EmbedInstanceBody, mint_grant
@@ -228,6 +228,7 @@ async def delete_guest_chat(
   _own_chat(db, chat_id, member)
   # soft_delete_chat tells everyone who saw it, the project's members too.
   await soft_delete_chat(chat_id, principal.owner, db)
+  await agent_workspaces.discard([chat_id])
   return Response(status_code=204)
 
 

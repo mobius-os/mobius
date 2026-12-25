@@ -263,6 +263,8 @@ export default function ProjectWorkspace({
     ),
     enabled: Boolean(chatActions?.onRemoveFromProject),
   })
+  // Set only while this shared project has more files than Möbius follows.
+  const fileCap = member ? membership.fileCap : collaborationQuery.data?.file_cap
   const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
   // Another project in this screen starts fresh; the first one keeps the
@@ -780,6 +782,7 @@ export default function ProjectWorkspace({
         title: 'Files',
         aside: <div ref={setFilesAsideNode} className="project-nav__aside" />,
         onBack: () => setFilesIn(false),
+        note: fileCap ? `This project has more than ${fileCap.toLocaleString()} files, more than Möbius follows while it’s shared. Files that agents add or change may not reach everyone. Move what the project doesn’t need out of it, or list it in .gitignore.` : null,
         items: recorded || changedFiles ? [{ id: 'changes', label: 'Changes', Icon: GitBranch, end: <>{changedFiles || null}<ChevronRight size={14} aria-hidden="true" /></>, onClick: () => setFilesView('changes') }] : [],
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}

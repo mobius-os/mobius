@@ -1973,7 +1973,16 @@ async def get_project_collaboration(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
-  return _project_collaboration_view(db, project, principal, await _owner_label(db, principal.owner))
+  payload = _project_collaboration_view(db, project, principal, await _owner_label(db, principal.owner))
+  from app import project_agent_access, project_scan
+  # Said only where agents work in copies of their own, whose files past the
+  # cap may never arrive (``agent_workspaces``).
+  payload["file_cap"] = (
+    project_scan.MAX_TRACKED_FILES
+    if project_agent_access.is_confined(db, project)
+    and await asyncio.to_thread(project_scan.over_file_cap, _project_root(project)) else None
+  )
+  return payload
 
 
 @router.post(
@@ -2296,18 +2305,25 @@ def _retire_member_chats(member_id: str, *, removed: bool) -> None:
   edit the project. A removed member's private chats are deleted (nobody
   can reach them any more); the ones they shared stay readable."""
   from anyio import from_thread
-  from app import project_guest_chats
+  from app import agent_workspaces, project_guest_chats
   from app.database import SessionLocal
   from app.routes.chats import soft_delete_chat
 
   async def retire() -> None:
     with SessionLocal() as db:
       owner = db.query(models.Owner).first()
-      for row in project_guest_chats.chats_of(db, member_id):
-        if removed and row.shared_at is None:
-          await soft_delete_chat(row.chat_id, owner, db)
-        elif is_chat_running(row.chat_id):
-          await stop_chat_for(row.chat_id)
+      rows = [(str(row.chat_id), row.shared_at) for row in project_guest_chats.chats_of(db, member_id)]
+      try:
+        for chat_id, shared_at in rows:
+          if removed and shared_at is None:
+            await soft_delete_chat(chat_id, owner, db)
+          elif is_chat_running(chat_id):
+            await stop_chat_for(chat_id)
+      finally:
+        if removed:
+          # Nothing runs in these chats again: their agents' copies of the
+          # project go now, however large and whatever they still held.
+          await agent_workspaces.discard([chat_id for chat_id, _shared in rows])
 
   try:
     from_thread.run(retire)
