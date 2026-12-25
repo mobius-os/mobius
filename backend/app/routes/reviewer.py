@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from slowapi import Limiter
 from sqlalchemy.orm import Session
 
-from app import app_services, fs_locks, models
+from app import app_services, fs_locks, models, settled
 from app.net_utils import rate_limit_client
 from app.reviewer_automation import REPO as _REVIEWER_REPO
 from app.config import get_settings
@@ -357,7 +357,7 @@ async def reviewer_comment(
   """Post one COMMENT review after exact grant, freshness and ceiling checks."""
   from app import reviewer_automation
 
-  _validate_submit_app(app_id, principal, db)
+  expected_nonce = _validate_submit_app(app_id, principal, db)
   repository = body.repository.strip()
   head_sha = body.head_sha.lower()
   base_sha = body.base_sha.lower()
@@ -365,7 +365,8 @@ async def reviewer_comment(
   comment = await _reviewer_validate_comment(
     db, app_id, body.body, head_sha, principal=principal,
   )
-  _reviewer_assert_live_revision(
+  await settled.run_settled(
+    _reviewer_assert_live_revision,
     repository, body.pr_number, head_sha, base_sha,
   )
   claim = reviewer_automation.claim_post(
@@ -373,20 +374,30 @@ async def reviewer_comment(
     pr_number=body.pr_number, head_sha=head_sha, base_sha=base_sha,
     guide_hash=guide_hash,
   )
-  try:
-    # Re-fetch after the durable claim closes the validation/posting race. A
-    # push in this narrow window closes the stale identity but does not consume
-    # a public post/round slot because no GitHub write has begun.
-    _reviewer_assert_live_revision(
-      repository, body.pr_number, head_sha, base_sha,
+
+  def post_claimed() -> str | None:
+    try:
+      # Re-fetch after the durable claim closes the validation/posting race. A
+      # push in this narrow window closes the stale identity but does not consume
+      # a public post/round slot because no GitHub write has begun.
+      _reviewer_assert_live_revision(
+        repository, body.pr_number, head_sha, base_sha,
+      )
+      # The owner may have paused posting or removed the app during that check.
+      reviewer_automation.assert_still_granted(db, claim)
+      _recheck_submit_app(db, app_id, expected_nonce)
+    except HTTPException as exc:
+      reviewer_automation.supersede_post(
+        db, claim, error=f"Stopped before the GitHub write: {exc.detail}",
+      )
+      raise
+    return _reviewer_write_comment(
+      db, claim, repository=repository, pr_number=body.pr_number,
+      head_sha=head_sha, comment=comment,
     )
-  except HTTPException:
-    reviewer_automation.supersede_post(db, claim)
-    raise
-  url = _reviewer_write_comment(
-    db, claim, repository=repository, pr_number=body.pr_number,
-    head_sha=head_sha, comment=comment,
-  )
+
+  # One settled call: a cancelled request never leaves the claim unanswered.
+  url = await settled.run_settled(post_claimed)
   return {"status": "posted", "url": url, "identity": claim.identity}
 
 
@@ -408,8 +419,8 @@ async def reviewer_manual_comment(
   _require_reviewer_owner_action(principal)
   expected_nonce = _validate_submit_app(app_id, principal, db)
   plan = await _reviewer_manual_plan(app_id, body, expected_nonce, db)
-  comment = plan["body"]
-  _reviewer_assert_live_revision(
+  await settled.run_settled(
+    _reviewer_assert_live_revision,
     plan["repository"], plan["pr_number"], plan["head_sha"], plan["base_sha"],
   )
   claim = reviewer_automation.claim_manual_post(
@@ -422,33 +433,37 @@ async def reviewer_manual_comment(
       "status": "posted", "url": claim.github_url, "identity": claim.identity,
     }
   claim_identity = claim.identity
-  try:
-    refreshed = await _reviewer_manual_plan(app_id, body, expected_nonce, db)
-    if refreshed != plan:
-      raise HTTPException(
-        409, "The draft or guidance changed; refresh the review before sending.",
-      )
-    comment = refreshed["body"]
-    _reviewer_assert_live_revision(
-      refreshed["repository"], refreshed["pr_number"],
-      refreshed["head_sha"], refreshed["base_sha"],
-    )
-    _recheck_submit_app(db, app_id, expected_nonce)
-  except HTTPException:
-    claim = db.query(models.ReviewerAutomationPost).filter_by(
+
+  def claimed() -> models.ReviewerAutomationPost:
+    return db.query(models.ReviewerAutomationPost).filter_by(
       app_id=app_id, identity=claim_identity,
     ).one()
-    reviewer_automation.supersede_post(
-      db, claim, refund_grant=False,
-      error="Reviewer draft, guidance, or pull request changed before the GitHub write.",
-    )
-    raise
 
-  claim = db.query(models.ReviewerAutomationPost).filter_by(
-    app_id=app_id, identity=claim_identity,
-  ).one()
-  url = _reviewer_write_comment(
-    db, claim, repository=plan["repository"], pr_number=plan["pr_number"],
-    head_sha=plan["head_sha"], comment=comment,
-  )
-  return {"status": "posted", "url": url, "identity": claim.identity}
+  async def post_claimed() -> str | None:
+    try:
+      refreshed = await _reviewer_manual_plan(app_id, body, expected_nonce, db)
+      if refreshed != plan:
+        raise HTTPException(
+          409, "The draft or guidance changed; refresh the review before sending.",
+        )
+      await settled.run_settled(
+        _reviewer_assert_live_revision,
+        refreshed["repository"], refreshed["pr_number"],
+        refreshed["head_sha"], refreshed["base_sha"],
+      )
+      _recheck_submit_app(db, app_id, expected_nonce)
+    except HTTPException:
+      reviewer_automation.supersede_post(
+        db, claimed(), refund_grant=False,
+        error="Reviewer draft, guidance, or pull request changed before the GitHub write.",
+      )
+      raise
+    return await settled.run_settled(
+      _reviewer_write_comment,
+      db, claimed(), repository=plan["repository"], pr_number=plan["pr_number"],
+      head_sha=plan["head_sha"], comment=refreshed["body"],
+    )
+
+  # Settled as a whole: a cancelled request never leaves the claim unanswered.
+  url = await settled.settle(post_claimed(), what="Sending the Reviewer comment")
+  return {"status": "posted", "url": url, "identity": claim_identity}

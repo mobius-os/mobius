@@ -426,7 +426,7 @@ textarea:focus-visible {
   outline-offset: 1px;
 }
 
-/* focusRings.js marks only focus that arrived without a ring. Override
+/* focusRings.js marks focus that keyboard navigation did not cause. Override
    component outlines (including ones painted on a wrapper or glyph), not
    selection, press feedback or the browser's high-contrast indicators. */
 @media (forced-colors: none) {

@@ -36,7 +36,7 @@ BASELINE = (
 CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-  "channels_manage", "spend_credits",
+  "channels_manage", "store_review", "spend_credits",
   "agent_start", "project_builders", "setup", "workspace.screen-control",
 })
 
@@ -89,6 +89,10 @@ _FLAGS = (
   ("channels_manage", "channels_manage", "Manage your outside channels",
    "Can add and remove the Slack, Discord, ntfy and webhook channels Möbius "
    "posts to, choose which notifications they get, and post to them."),
+  ("store_review", "store_review", "Review apps for the App Store",
+   "Can take the app versions that wait for the App Store's review, approve or "
+   "reject them, and list official apps. mobius.you accepts this only from the "
+   "Möbius it named as the Store's reviewer."),
   ("location_history_read", "location_history_read", "See your location history",
    "Can read the locations your phone recorded."),
   ("helper_activity_read", "helper_activity_read", "Read helper activity",

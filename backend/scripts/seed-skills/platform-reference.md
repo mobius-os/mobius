@@ -112,8 +112,8 @@ unpublished work.
 
 A container recreation is not an ordinary server restart. Use the Settings
 replacement controller; never `docker restart` or force-recreate the container
-by hand, because that bypasses the handoff that parks active chats and falls
-back to manual Resume after boot.
+by hand, because that bypasses the handoff that lets active chats pause
+cleanly and verifies the replacement.
 
 ---
 
