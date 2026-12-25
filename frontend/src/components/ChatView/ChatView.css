@@ -572,7 +572,9 @@
   display: grid;
   box-sizing: border-box;
   width: 100%;
-  grid-template-columns: minmax(0, max-content) repeat(2, max-content) minmax(max-content, 1fr);
+  /* Time, Copy, Branch, the "…" of what apps add, and References last; a column
+     without its control takes no room. */
+  grid-template-columns: minmax(0, max-content) repeat(3, max-content) minmax(max-content, 1fr);
   /* The action line stays 28px whether References are open or not; an open
      list only adds its own row below. */
   grid-template-rows: 28px auto;
@@ -595,6 +597,7 @@
   height: 24px;
   padding: 0 6px;
   margin-left: 6px;
+  grid-column: -2;
   justify-self: start;
 }
 /* Expanded link titles must not contribute to the action row's track sizing;

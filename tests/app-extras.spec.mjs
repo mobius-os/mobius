@@ -9,6 +9,8 @@ import { readFileSync } from 'node:fs'
 import { expect, test } from '@playwright/test'
 import { applyApp } from './app-source.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { attachCleanup } from './_chatTracker.mjs'
+import { mountReplyFooter } from './_replyFooterFixture.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const CHAT_ID = '70000000-0000-4000-8000-00000000e1a5'
@@ -19,6 +21,8 @@ const block = label => '```mobius-app\n' + JSON.stringify({
 }) + '\n```'
 
 test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
+
+attachCleanup()
 
 async function setUp(page, request) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
@@ -100,6 +104,18 @@ test('one that is in use as soon as it opens closes the one before it', async ({
   const frame = await second.locator('.app-extras-reply iframe').elementHandle()
   await page.waitForTimeout(1500)
   expect(await frame.evaluate(node => node.isConnected), 'the second one never started over').toBe(true)
+})
+
+test('the apps’ button and References share the footer’s one line', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.setViewportSize({ width: 320, height: 844 })
+  const { replies } = await mountReplyFooter(page, BASE, { sources: [{ url: 'https://example.com/docs', title: 'Docs' }] })
+  const footer = replies.last().locator('.chat__msg-meta--start')
+  const more = await footer.getByRole('button', { name: 'More for this reply' }).boundingBox()
+  const references = await footer.getByRole('button', { name: 'References 1' }).boundingBox()
+  expect(Math.abs(more.y + more.height / 2 - references.y - references.height / 2)).toBeLessThan(1)
+  expect(more.x + more.width).toBeLessThanOrEqual(references.x)
+  expect(references.x + references.width).toBeLessThanOrEqual(320)
 })
 
 test('opening a component moves the chat only as far as showing it takes', async ({ page, request }) => {
