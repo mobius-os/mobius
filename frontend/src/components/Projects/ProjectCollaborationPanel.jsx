@@ -1,6 +1,6 @@
 /* Project sharing on one page: invite, everyone with access, then sending a copy. */
-import { useEffect, useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
@@ -12,6 +12,7 @@ import ShieldCheck from 'lucide-react/dist/esm/icons/shield-check.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectCollaborationKey } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
@@ -35,29 +36,13 @@ async function okOrThrow(response, prefix) {
   if (!response.ok) await jsonOrThrow(response, prefix)
 }
 
-// Who has access, refreshed while People is open; the heartbeat marks the
-// owner present so members see them online.
+// Who has access, refreshed while People is open.
 function useCollaboration(projectId) {
-  const queryClient = useQueryClient()
-  const key = useMemo(() => ['projects', 'collaboration', projectId], [projectId])
-  const query = useQuery({
-    queryKey: key,
+  return useQuery({
+    queryKey: projectCollaborationKey(projectId),
     queryFn: async () => jsonOrThrow(await api.projects.collaboration(projectId), 'Project access failed:'),
     refetchInterval: 10_000,
   })
-  useEffect(() => {
-    let active = true
-    const beat = async () => {
-      try {
-        await api.projects.heartbeat(projectId)
-        if (active) queryClient.invalidateQueries({ queryKey: key })
-      } catch { /* presence is helpful, never a gate on sharing */ }
-    }
-    void beat()
-    const timer = window.setInterval(beat, 25_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [projectId, queryClient, key])
-  return query
 }
 
 // The short line under a name: your own @handle (unless it is already the
@@ -192,7 +177,8 @@ function PeopleSection({ project, collaboration }) {
       </label>
       <button type="submit" className="share-button share-button--primary" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</button>
     </form>
-    <InviteResult sentInvite={sentInvite} />
+    {sentInvite ? <InviteResult sentInvite={sentInvite} />
+      : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them.</p>}
     {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>

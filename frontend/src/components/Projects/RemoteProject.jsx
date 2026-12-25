@@ -1,3 +1,6 @@
+import { useQueryClient } from '@tanstack/react-query'
+import { confirmDialog } from '../../lib/confirmDialog.js'
+import { leaveReceivedProject, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import MemberProject, { MemberProjectChat, useMembership } from './MemberProject.jsx'
 
@@ -8,12 +11,24 @@ import MemberProject, { MemberProjectChat, useMembership } from './MemberProject
 // role decides it. `invite` is the accepted invitation row
 // (routes/project_handle_invites).
 export default function RemoteProject({ projectId, invite, ...workspace }) {
+  const queryClient = useQueryClient()
+  async function leave() {
+    try {
+      if (!(await leaveReceivedProject(invite))) return
+    } catch (cause) {
+      if (await confirmDialog({ title: 'Couldn’t leave this project', message: cause?.message, confirmLabel: 'Try again' })) await leave()
+      return
+    }
+    workspace.onBack?.()
+    void queryClient.invalidateQueries({ queryKey: receivedInvitesQuery.queryKey })
+  }
   return (
     <MemberProject
       {...workspace}
       projectId={projectId}
       projectName={invite.project_name}
       ownerName={`@${invite.from_handle}`}
+      onLeave={leave}
     />
   )
 }

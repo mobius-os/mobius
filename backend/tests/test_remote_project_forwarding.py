@@ -169,7 +169,7 @@ def test_ended_access_is_forbidden_not_a_logout(client, auth, db, peers, joined)
   client.delete(f"/api/projects/{joined['project']}/members/{joined['member']}", headers=auth)
   answer = client.get(f"/api/remote-projects/{joined['invite']}", headers=auth)
   assert answer.status_code == 403
-  assert answer.json()["detail"] == "Your access to this project ended."
+  assert answer.json()["detail"] == "Your access to this project ended. Ask @ana to invite you again."
 
 
 def test_an_unreachable_host_is_named(client, auth, db, peers, joined):

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import models
@@ -21,6 +22,7 @@ from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.net_utils import validate_url_safe
 from app.routes.project_handle_invites import _seal
+from app.routes.projects import member_host
 
 router = APIRouter(prefix="/api/projects", tags=["project-agent-relay"])
 
@@ -52,7 +54,11 @@ def register_agent_relay(
 ):
   """A guest's Möbius registers as the relay for their runs in this project.
   A plain def: the address check resolves DNS and the save commits, both in
-  a worker thread rather than on the event loop."""
+  a worker thread rather than on the event loop.
+
+  Which Möbius is theirs is the member's own word. An invitation that takes
+  over their place was delivered to the one they named before (``/send``), so naming
+  another cuts that tie: it starts a new place instead."""
   if principal.is_owner or not principal.member_id:
     raise HTTPException(403, "Only a project guest registers a relay.")
   member = db.get(models.ProjectMember, principal.member_id)
@@ -68,7 +74,19 @@ def register_agent_relay(
     validate_url_safe(url)
   except HTTPException as exc:
     raise HTTPException(422, "That relay address is not usable.") from exc
+  # The address check can take a while: compare with what is there now.
+  db.commit()
+  db.execute(text("BEGIN IMMEDIATE"))
+  db.refresh(member)
+  if member.revoked_at is not None:
+    raise HTTPException(401, "Project access has been revoked.")
+  before = member_host(member)
   member.relay_url = url
   member.relay_secret_sealed = _seal(body.secret)
+  if member_host(member) != before:
+    db.query(models.ProjectInvite).filter(
+      models.ProjectInvite.accepted_member_id == member.id,
+      models.ProjectInvite.kind == "handle", models.ProjectInvite.consumed_at.is_(None),
+    ).update({models.ProjectInvite.accepted_member_id: None}, synchronize_session=False)
   db.commit()
   return {"ok": True}

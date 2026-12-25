@@ -2,6 +2,7 @@
 // (routes/project_handle_invites): pending invitations, and accepted
 // projects that stay on their owner's Möbius.
 import { api, jsonOrThrow, remoteProjectId } from '../api/client.js'
+import { confirmDialog } from './confirmDialog.js'
 
 export const receivedInvitesQuery = {
   queryKey: ['projects', 'received-invites'],
@@ -11,6 +12,31 @@ export const receivedInvitesQuery = {
 // An accepted project, which lives on its owner's Möbius.
 export function isSharedWithYou(row) {
   return row?.status === 'accepted'
+}
+
+// Leave a project shared with this Möbius, asking first: the membership ends on
+// its owner's Möbius too. One whose access is already over only leaves the
+// list. False when the answer was no.
+export async function leaveReceivedProject(row) {
+  const agreed = await confirmDialog(row.access_expired ? {
+    title: `Remove “${row.project_name}” from your list?`,
+    message: 'You no longer have access to it.',
+    confirmLabel: 'Remove',
+  } : {
+    title: `Leave “${row.project_name}”?`,
+    message: 'You’ll need a new invitation to come back. Chats you haven’t shared are deleted.',
+    confirmLabel: 'Leave',
+    tone: 'danger',
+  })
+  if (!agreed) return false
+  await removeReceivedInvite(row)
+  return true
+}
+
+export async function removeReceivedInvite(row) {
+  const response = await api.projects.removeReceivedInvite(row.id)
+  // Another tab left it first.
+  if (!response.ok && response.status !== 404) await jsonOrThrow(response, 'Leaving failed:')
 }
 
 // The projects that open inside this Möbius (a remote project), by their id

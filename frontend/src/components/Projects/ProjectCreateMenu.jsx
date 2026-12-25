@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Plus, Folder, ArrowLeft } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
@@ -39,6 +39,10 @@ export default function ProjectCreateMenu({
   onImportGithub,
   onImportSource,
   onImportFiles,
+  // Opens Settings on the Möbius account, where signing in and the @handle are.
+  onOpenAccount = null,
+  // Given the function that opens New project, for another button that does.
+  openRef,
   className = '',
   label = 'Create project',
 }) {
@@ -118,6 +122,7 @@ export default function ProjectCreateMenu({
     if (busyKey) return
     setOpen(false)
   }
+  useImperativeHandle(openRef, () => openDialog)
   useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: closeDialog })
   // Each screen replaces the one before it, focused control included: going on
   // focuses the new screen's first control, and going back the control that
@@ -342,7 +347,7 @@ export default function ProjectCreateMenu({
     <div className="project-new__summary" role="status">
       <span className="project-new__done" aria-hidden="true"><Check size={20} /></span>
       <h3>{summary.name} is ready</h3>
-      {summary.invited.some(row => row.delivery === 'delivered') && <p>Invited {summary.invited.filter(row => row.delivery === 'delivered').map(row => `@${row.handle}`).join(', ')} as {summary.invited.filter(row => row.delivery === 'delivered').length === 1 ? 'an editor' : 'editors'}. They'll get a notification in their Möbius.</p>}
+      {summary.invited.some(row => row.delivery === 'delivered') && <p>Invited {summary.invited.filter(row => row.delivery === 'delivered').map(row => `@${row.handle}`).join(', ')}. They’ll get a notification in their Möbius.</p>}
       {summary.invited.filter(row => row.delivery === 'unconfirmed').map(row => <p key={`unconfirmed-${row.handle}`} className="project-new__failed">Couldn’t confirm @{row.handle} received it. The invitation may still have arrived, so it stays under Pending invitations — revoke it from People in the project’s settings if they don’t see it.</p>)}
       {summary.link && <>
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
@@ -374,15 +379,18 @@ export default function ProjectCreateMenu({
       <fieldset className="project-new__group">
         <legend>People</legend>
         <div className="project-new__check">
-          <span id="project-new-sharing-label">Invite collaborators <small>{sharing === 'team' ? 'They can edit files, preview and build.' : 'Off: only you. You can share it later.'}</small></span>
+          <span id="project-new-sharing-label">Invite collaborators <small>{sharing === 'team' ? 'They can see and edit everything in it. Your own chats stay private unless you share them.' : 'Off: only you. You can share it later.'}</small></span>
           <Switch className="settings-switch" aria-labelledby="project-new-sharing-label" checked={sharing === 'team'} disabled={busyKey != null} onCheckedChange={on => { setSharing(on ? 'team' : 'private'); setError('') }} />
         </div>
         {sharing === 'team' && (
           <div className="project-new__invite">
             {handleInviteBlock
-              ? <p className="project-new__notice" role="note">{handleInviteBlock === 'no_handle'
-                  ? 'Choose your @handle in Möbius · You to invite people by their @handle. You can still create a private invite link below.'
-                  : 'Sign in to Möbius · You to invite people by their @handle. You can still create a private invite link below.'}</p>
+              ? <p className="project-new__notice" role="note">
+                {handleInviteBlock === 'no_handle' ? 'To invite people by @handle, choose yours in ' : 'To invite people by @handle, sign in to your Möbius account in '}
+                {onOpenAccount
+                  ? <button type="button" disabled={busyKey != null} onClick={() => { setOpen(false); onOpenAccount() }}>Settings › Accounts › Möbius</button>
+                  : 'Settings › Accounts › Möbius'}. You can still create a private invite link below.
+              </p>
               : <div className="project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
                 <AtSign size={15} aria-hidden="true" />
                 {handles.map(handle => (
@@ -404,7 +412,7 @@ export default function ProjectCreateMenu({
               </div>}
             <div className="project-new__check">
               <Link2 size={15} aria-hidden="true" />
-              <span id="project-new-link-label">{handleInviteBlock ? 'Create' : 'Also create'} a private invite link <small>For someone without Möbius · works once, 7 days</small></span>
+              <span id="project-new-link-label">{handleInviteBlock ? 'Create' : 'Also create'} a private invite link <small>For someone without Möbius. Works once and expires in 7 days. Their chats here use your AI subscription.</small></span>
               <Switch className="settings-switch" aria-labelledby="project-new-link-label" checked={wantLink} disabled={busyKey != null} onCheckedChange={setWantLink} />
             </div>
           </div>

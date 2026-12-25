@@ -89,6 +89,10 @@
   border: 1px solid var(--border); border-radius: 11px;
   color: var(--muted); font-size: 12.5px; line-height: 1.45;
 }
+.project-new__notice button {
+  padding: 0; border: 0; color: var(--text); background: transparent;
+  font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+}
 
 .project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }

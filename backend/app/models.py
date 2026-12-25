@@ -1856,8 +1856,10 @@ class ProjectInvite(Base):
   expires_at = Column(DateTime, nullable=False, index=True)
   consumed_at = Column(DateTime, nullable=True, default=None)
   revoked_at = Column(DateTime, nullable=True, default=None)
-  # Who used it. On an unused link, the member it brings back
-  # (``create_member_link``).
+  # Who used it. While it is unused: on a link, the member whose new link it is
+  # (``create_member_link``); on an @handle invitation, the membership of the
+  # same Möbius it was delivered to, which using it replaces
+  # (``project_handle_invites``).
   accepted_member_id = Column(
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
@@ -1888,9 +1890,13 @@ class ReceivedProjectInvite(Base):
   redeem_key_sealed = Column(Text, nullable=True)
   received_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
-  # pending -> accepted | declined. Removal deletes the row.
+  # pending -> accepted | declined. Removal deletes the row; leaving an
+  # accepted project keeps it as "leaving" until its host has heard
+  # (``remote_project_access``).
   status = Column(String(16), nullable=False, default="pending", index=True)
   responded_at = Column(DateTime, nullable=True)
+  # The project's id on the inviting Möbius, known from its ``/check`` answer
+  # or, from an older one, once accepted.
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)

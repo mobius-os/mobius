@@ -5946,6 +5946,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onPin={pinProject}
                     onDelete={deleteProject}
                     onOpenRemote={invite => openProject({ id: remoteProjectId(invite.id) })}
+                    onOpenAccount={() => openSettingsSection('mobius-account')}
                   />
                 </LazySurface>
               )}

@@ -107,4 +107,11 @@ def annotate_projects(
     opened_by_project.setdefault(state.project_id, {})[state.artifact_id] = state.last_opened_at
   for project in projects:
     project.artifact_last_opened_at = opened_by_project.get(project.id, {})
+  # Whether anyone else is in it, which its row shows (``is_shared``, for all
+  # of them at once).
+  shared = {project_id for (project_id,) in db.query(models.ProjectMember.project_id).filter(
+    models.ProjectMember.project_id.in_(ids), models.ProjectMember.revoked_at.is_(None),
+  ).distinct()} if ids else set()
+  for project in projects:
+    project.shared = project.id in shared
   return projects
