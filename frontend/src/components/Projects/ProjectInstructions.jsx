@@ -1,11 +1,12 @@
 /* What a project's agents know: the Instructions, Memory and Skills pages of
-   its settings. The instructions are an ordinary project file, so edits use
-   the file endpoints (revision checks, a record of who changed what, live
-   updates), and everyone on the project who may write files edits them alike;
-   a viewer reads them (`readOnly`). The owner's review of an imported
-   repository is the only knowledge-specific call. Memory and skills are
-   ordinary project files too, edited the same way; reference files have no
-   screen of their own. */
+   its settings. The instructions are an ordinary project file, so edits are
+   saved like any other file's typing (lib/projectTextSave.js: combined with
+   what others changed meanwhile, with a record of who changed what), and
+   everyone on the project who may write files edits them alike; a viewer
+   reads them (`readOnly`). The owner's review of an imported repository is
+   the only knowledge-specific call. Memory and skills are ordinary project
+   files too, edited the same way; reference files have no screen of their
+   own. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -13,8 +14,11 @@ import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { settingsQueries } from '../../hooks/queries.js'
-import { writeProjectFile } from '../../api/projectFiles.js'
+import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
+import { fromTextarea, toTextarea } from '../../lib/lineBreaks.js'
 import { projectDraftStore } from '../../lib/projectDraftStore.js'
+import { openSaves, saveTypedText, textRevision } from '../../lib/projectTextSave.js'
+import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
 
@@ -38,8 +42,8 @@ async function readText(projectId, path) {
 
 // A draft is text that is not confirmed on the server: the text being typed
 // and the file as it stood when typing began ({ text, revision, base }). The
-// save sends that revision, so a collaborator's newer save is reported as a
-// conflict instead of being overwritten, and a refetch never moves it.
+// save sends that revision, so a collaborator's newer save is combined with
+// the typing instead of being overwritten, and a refetch never moves it.
 //
 // Its lifetime has one rule: a draft goes only when the person presses
 // Discard, or when the server acknowledges a save of exactly its text. Reads
@@ -81,56 +85,67 @@ export function draftIsDirty(draft) {
   return draft != null
 }
 
-// After `sent` was saved as `revision` (acknowledged by the server): nothing
-// is left when the text is still what was sent; typing that came meanwhile
-// stays unsaved, now on top of the saved text, even when it went back to the
-// text from before the save.
-export function draftAfterSave(draft, saveId, sent, revision) {
+// Lines both sides add at one place are both kept: these files are prose.
+const combine = (base, mine, theirs) => mergeText(base, mine, theirs, { keepBothAdditions: true })
+
+// `draft` with what was typed after `text` (typed on `base`) put on top of
+// the file as it is now. Where that replaced lines someone else changed, the
+// draft keeps the text the typing started from (`typedFrom`): the save names
+// it, so the server sees whose lines they were and tells that person.
+function draftOnTop(draft, { text, base }, { content, revision }) {
+  const from = fromTextarea(text, base)
+  const typed = combine(from, fromTextarea(draft.text, base), content)
+  const { saves: _saves, typedFrom: _typedFrom, ...rest } = draft
+  return { ...rest, text: toTextarea(typed.text), base: content, revision, ...(typed.clashes.length && { typedFrom: from }) }
+}
+
+// After `sent` was saved (acknowledged by the server) and the file holds
+// `saved` as `revision`: nothing is left when the text is still what was
+// sent. Typing that came meanwhile stays unsaved, now on top of the saved
+// text, even when it went back to the text from before the save.
+export function draftAfterSave(draft, saveId, sent, { saved, revision }) {
   if (draft?.pending !== saveId) return draft
   if (draft.text === sent.text) return null
-  const kept = { ...draftSaving(draft, null), error: null }
-  if (kept.revision !== sent.revision) return kept
-  return { ...kept, revision, base: sent.text }
+  return { ...draftOnTop(draftSaving(draft, null), sent, { content: saved, revision }), error: null }
 }
 
 // After a save was refused, or its answer never came, with `message`: the
 // draft stays, no longer sending, and carries the reason, so a skill closed
 // meanwhile still shows why when it is opened again. Nothing was confirmed,
-// so the text is kept whatever it says.
+// so the text is kept whatever it says, and with it the `saves` whose answers
+// never came: the next one first asks the project whether they landed.
 export function draftAfterRefusal(draft, saveId, message) {
   return draft?.pending === saveId ? { ...draftSaving(draft, null), error: message } : draft
 }
 
-export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed and may have gone through, so your text is kept. Save again; if it then says someone else changed this, that may be your own save: Save mine over theirs finishes it. Or discard it if the file already has it.'
+export const UNCONFIRMED_MESSAGE = 'The connection dropped, so this may not be saved. Your text is still here: press Save again.'
+// Nothing can tell what the file holds of this text (projectTextSave.js, `choice`).
+export const UNCLEAR_MESSAGE = 'This file changed in a way your text can’t be combined with. Copy your text, then press Discard to see the file as it is now.'
+export const KEPT_CHANGING_MESSAGE = 'This file kept changing while saving. Your text is still here: press Save again.'
 
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
+// `began` is what it was typed on, should that very file come back: then it
+// is saved over that file as before, not added to it.
 export function draftAsNewFile(draft) {
-  return draft == null ? draft : { ...draftSaving(draft, null), revision: null, base: '', error: null }
+  if (draft == null) return draft
+  const { saves: _saves, typedFrom, ...rest } = draftSaving(draft, null)
+  return { ...rest, revision: null, base: '', error: null, began: { revision: draft.revision, base: draft.base, typedFrom } }
 }
 
-export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile.'
+// How a file's text reaches the project: as typing in Files does, except that
+// lines added at one place are combined as above.
+const fileSource = projectId => ({
+  readFile: path => api.projects.readFile(projectId, path),
+  writeFile: (path, text, revision, options) => writeProjectFile(projectId, path, text, revision, options),
+  changes: after => api.projects.changes(projectId, after),
+  keepVersion: (revision, text) => keepProjectVersion(projectId, revision, text),
+  keepBothAdditions: true,
+})
 
-// What a refused save says next to the editor, naming only what is offered:
-// Save mine over theirs once their version is loaded (`behind`), the
-// removed-file note when the file is gone, otherwise copying by hand.
-export function conflictAdvice({ behind, removed }) {
-  if (removed) return `${CONFLICT_MESSAGE} The file was removed or renamed: see the note above.`
-  if (behind) return `${CONFLICT_MESSAGE} Save mine over theirs replaces their version with your text, or copy your text and press Discard to see theirs.`
-  return `${CONFLICT_MESSAGE} Copy your text and press Discard to see their version.`
-}
-
-// Keep the draft's text but base it on the version now loaded, so its next
-// save replaces that version on purpose. The draft stays on its own file and
-// ends only when that save is acknowledged: if the version shown is already
-// out of date, the save is refused and the text stays.
-export function draftOverCurrent(draft, loaded) {
-  if (draft == null || loaded == null) return draft
-  return { ...draftSaving(draft, null), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
-}
-
-// One Markdown file, edited in place with a revision check so two people
-// saving at once never overwrite each other silently.
+// One Markdown file, edited in place. Save combines the text with what others
+// saved since it was opened; where both changed the same line the newer save
+// stands, and the person it replaced is told (ProjectClashes.jsx).
 // `name` is how Settings' discard question refers to it, and
 // onDirtyChange(path, name | null) tells Settings while text is unsaved.
 // A parent that keeps the draft while the editor is closed (skills) passes
@@ -163,42 +178,68 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   const dirty = draftIsDirty(draft)
   // The file this draft began from is gone (removed or renamed meanwhile).
   const removed = draft != null && loaded != null && loaded.revision == null && draft.revision != null
-  // A collaborator saved since this draft began: saving it will say so.
-  const behind = dirty && !removed && loaded != null && loaded.revision !== draft.revision
   useEffect(() => {
     onDirtyChange?.(path, dirty ? name : null)
     return () => onDirtyChange?.(path, null)
   }, [onDirtyChange, path, name, dirty])
-  // 'Saved' clears by itself after a few seconds; errors stay until the next edit.
+  // 'Saved' clears by itself after a few seconds; why a save failed stays with
+  // the draft until the next edit.
   useEffect(() => {
     if (status !== 'Saved') return undefined
     const timer = window.setTimeout(() => setStatus(current => (current === 'Saved' ? '' : current)), SAVED_NOTE_MS)
     return () => window.clearTimeout(timer)
   }, [status])
 
-  async function save(from = draft) {
-    if (!draftIsDirty(from) || saving || removed) return
-    const sent = draftSaving(from, null)
+  async function save() {
+    if (!dirty || saving || removed) return
+    const source = fileSource(projectId)
+    let sent = draftSaving(draft, null)
+    // Those of this text the draft has not taken in yet (openSaves). They stay
+    // with it until one is known to have landed, or it is discarded.
+    const saves = sent.saves ?? openSaves()
     const saveId = ++lastSaveId
+    // Settings can close with Discard while a save is sent. If that save is
+    // then refused, the discarded text must not go in again. (An editor that
+    // keeps its own draft cannot discard while saving.)
+    const discarded = () => {
+      if (!onDraft) return false
+      let kept = false
+      onDraft(current => { kept = current?.pending === saveId; return current })
+      return !kept
+    }
     setBusy(true); setStatus('')
-    setDraft(current => draftSaving(current, saveId))
+    setDraft(current => draftSaving(current && { ...current, saves }, saveId))
     try {
-      const saved = await jsonOrThrow(await writeProjectFile(projectId, path, sent.text, sent.revision), 'Save failed')
-      const fresh = await fileQuery.refetch()
-      const revision = saved?.revision ?? fresh?.data?.revision ?? null
-      const left = draftAfterSave(draftRef.current, saveId, sent, revision)
-      setDraft(current => draftAfterSave(current, saveId, sent, revision))
+      if (sent.began && (await readText(projectId, path)).revision === sent.began.revision) {
+        const back = ({ began, ...rest }) => ({ ...rest, ...began })
+        sent = back(sent)
+        setDraft(current => (current?.pending === saveId ? back(current) : current))
+      }
+      // Where the project's changes stand before this save: should its answer
+      // be lost, the changes since tell whether it landed.
+      const { cursor: since } = await jsonOrThrow(await source.changes(null), 'Save failed:')
+      if (discarded()) return
+      const from = sent.typedFrom ?? sent.base
+      const typedFrom = sent.revision && { text: from, revision: sent.typedFrom == null ? sent.revision : await textRevision(from) }
+      const result = await saveTypedText(source, {
+        path, text: fromTextarea(sent.text, sent.base), base: sent.base, baseRevision: sent.revision,
+        typedFrom, since, saves, overtaken: discarded,
+      })
+      await fileQuery.refetch()
+      const left = draftAfterSave(draftRef.current, saveId, sent, result)
+      setDraft(current => draftAfterSave(current, saveId, sent, result))
       setStatus(left ? '' : 'Saved')
-      await onSaved?.(saved)
+      await onSaved?.()
     } catch (error) {
-      const conflict = error.status === 409 || error.status === 412
       // No answer at all (the connection dropped): the save may or may not
       // have landed, so the text stays and says so.
-      const message = conflict ? CONFLICT_MESSAGE : error.status == null ? UNCONFIRMED_MESSAGE : error.message
+      const lost = (error.status == null && !error.code) || [502, 503, 504].includes(error.status)
+      const message = lost ? UNCONFIRMED_MESSAGE
+        : error.code === 'kept_changing' ? KEPT_CHANGING_MESSAGE
+          : error.code === 'file_changed' ? UNCLEAR_MESSAGE : error.message
       setDraft(current => draftAfterRefusal(current, saveId, message))
-      setStatus(message)
-      // Their version is what Discard shows next, so fetch it now.
-      if (conflict) void fileQuery.refetch()
+      // The file is gone: the refreshed read offers saving it as a new one.
+      if (error.code === 'file_removed' || error.code === 'file_moved') void fileQuery.refetch()
     } finally {
       setBusy(false)
     }
@@ -211,20 +252,15 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
-  const conflicted = status === CONFLICT_MESSAGE || (!status && draft?.error === CONFLICT_MESSAGE)
-  const message = conflicted ? conflictAdvice({ behind, removed })
-    : status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))
+  // A removed file has its own note, with what to do about it.
+  const failed = !saving && !removed && draft?.error
+  const message = failed || status || (dirty && !saving ? 'Unsaved changes' : '')
   const saveButton = !readOnly && <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
   const discardButton = draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>
-  const overwriteButton = !readOnly && behind && !saving && <button type="button" onClick={() => {
-    const mine = draftOverCurrent(draft, loaded)
-    setDraft(() => mine); setStatus('')
-    if (mine) void save(mine)
-  }}>Save mine over theirs</button>
-  // On a page of its own, the header has room for a word; anything that needs
-  // reading or a choice sits above the text.
+  // On a page of its own, the header has room for a word; why a save failed
+  // sits above the text.
   const isPage = actionsNode !== undefined
-  const pageNote = isPage && !readOnly && message !== '' && message !== 'Saved' && message !== 'Unsaved changes'
+  const pageNote = isPage && !readOnly && failed
   return (
     <div className={`knowledge__editor${isPage ? ' knowledge__editor--page' : ''}`}>
       {refreshFailed && (
@@ -233,16 +269,20 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
           <button type="button" onClick={() => void fileQuery.refetch()}>Try again</button>
         </div>
       )}
-      {readOnly && draft != null && (
-        <p className="knowledge__file-note" role="status">You can no longer edit here, so this text can’t be saved. Copy it if you need it, then discard it.</p>
-      )}
-      {!readOnly && removed && !saving && (
-        <div className="knowledge__file-note" role="status">
-          <span>This file was removed or renamed since you started. Your text is still here: copy it, or save it as a new file at <code>{path}</code>.</span>
-          <button type="button" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</button>
-        </div>
-      )}
-      {pageNote && <div className="knowledge__file-note" role="alert"><span>{message}</span>{overwriteButton}</div>}
+      {/* Kept in view beside Save on a page, so a long file never hides why it
+          could not be saved. */}
+      <div className="knowledge__notes">
+        {readOnly && draft != null && (
+          <p className="knowledge__file-note" role="status">You can no longer edit here, so this text can’t be saved. Copy it if you need it, then discard it.</p>
+        )}
+        {!readOnly && removed && !saving && (
+          <div className="knowledge__file-note" role="status">
+            <span>This file was removed or renamed since you started. Your text is still here: copy it, or save it as a new file at <code>{path}</code>.</span>
+            <button type="button" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</button>
+          </div>
+        )}
+        {pageNote && <div className="knowledge__file-note" role="alert">{failed}</div>}
+      </div>
       <textarea
         aria-label={label}
         value={value}
@@ -257,7 +297,6 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         <div className="knowledge__actions">
           {saveButton}
           {discardButton}
-          {overwriteButton}
           {!readOnly && <span className="knowledge__status" role="status">{message}</span>}
         </div>
       ) : actionsNode && createPortal(
