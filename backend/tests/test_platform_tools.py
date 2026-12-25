@@ -1519,7 +1519,7 @@ def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installe
 
   assert control._call_list_apps({"official": True}) == [
     {"name": "Workout", "description": "Log every set.", "installed": True,
-     "store_page": "/shell/?app=7&intent=app:workout"},
+     "store_page": "/shell/?app=7&intent=app:gym"},
     {"name": "Habits", "description": "Track habits.", "installed": False,
      "store_page": "/shell/?app=7&intent=app:habits"},
     {"name": "Social", "description": "Your people.", "installed": True,

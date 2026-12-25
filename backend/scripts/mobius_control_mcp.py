@@ -1628,6 +1628,8 @@ def _app_repository(app: dict[str, Any]) -> str:
 
 # Social was installed from here before it moved; its manifest does not say so.
 _MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+# Every version of the App Store opens Workout by its old id; older ones know no other.
+_STORE_PAGE_IDS = {"mobius-os/app-workout": "gym"}
 
 
 def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1654,7 +1656,7 @@ def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "name": manifest["name"],
         "description": (manifest.get("store") or {}).get("description") or manifest["description"],
         "installed": repo in installed or previous in installed,
-        "store_page": f"/shell/?app={store}&intent=app:{manifest['id']}",
+        "store_page": f"/shell/?app={store}&intent=app:{_STORE_PAGE_IDS.get(repo, manifest['id'])}",
       })
     offset = page.get("next_offset")
   if not official:
