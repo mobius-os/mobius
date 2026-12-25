@@ -52,11 +52,13 @@ function textOf(value) { return Text.of(value.split('\n')) }
  * Follow one file's session.
  *
  * `host` is the editor: `{ state(), dispatch(spec), enable(extension),
- * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak) }`,
- * where `enable` adds the collaboration extension in place and `replace`
- * starts a fresh state with it. `opened` is the text the editor was opened
- * with (what typing before the session answered was based on), or a function
- * for it: a newer version can reach the editor before the session. `token()`
+ * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak),
+ * readInput?() }`, where `enable` adds the collaboration extension in place,
+ * `replace` starts a fresh state with it, and `readInput` takes in input the
+ * editor has not read yet before a message from the session is applied.
+ * `opened` is the text the editor was opened with (what typing before the
+ * session answered was based on), or a function for it: a newer version can
+ * reach the editor before the session. `token()`
  * gives the bearer each connection opens with (or a promise of it);
  * `renewToken()` renews it after the server refused it.
  */
@@ -291,6 +293,10 @@ export function openLiveDocument({
   const onMessage = event => {
     let message = null
     try { message = JSON.parse(event.data) } catch { return }
+    // What the person just did in the page that the editor has not read yet
+    // (a selection the browser made itself) goes in first: else anyone
+    // else's change or cursor would put the editor's older selection back.
+    editor.readInput?.()
     switch (message?.type) {
       case 'doc':
         refused = 0
