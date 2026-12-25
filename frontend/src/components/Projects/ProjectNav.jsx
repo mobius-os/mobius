@@ -91,6 +91,7 @@ export default function ProjectNav({
           {/* On desktop the header above names this level and steps back. */}
           {overlay && <div className="project-nav__subtitle"><h2>{sub?.title}</h2>{sub?.aside}</div>}
           {sub?.items?.map(item => <NavRow key={item.id} item={item} />)}
+          {sub?.note && <p className="project-finder__hint" role="status">{sub.note}</p>}
           <div className="project-nav__sub">{sub?.content}</div>
         </div>
       </div>

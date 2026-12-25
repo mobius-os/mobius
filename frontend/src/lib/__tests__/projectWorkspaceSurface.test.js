@@ -596,6 +596,13 @@ test('a remote project opens in the ordinary project workspace, without its owne
   assert.match(files, /aria-label="Add to Files"/)
 })
 
+test('Files says when a shared project has more files than Möbius follows', () => {
+  const membership = { role: 'editor', ownerName: '@ana', members: [] }
+  const files = extra => renderMemberWorkspace('editor', { props: { requestedTab: OPEN_FILE, membership: { ...membership, ...extra } } })
+  assert.match(files({ fileCap: 2000 }), /role="status">This project has more than 2,000 files, [^<]*may not reach everyone\./)
+  assert.doesNotMatch(files({ fileCap: null }), /may not reach everyone/)
+})
+
 test('a viewer of a remote project reads it but neither writes nor starts chats', () => {
   const markup = renderMemberWorkspace('viewer', { props: { requestedTab: OPEN_FILE } })
   assert.doesNotMatch(markup, /· Member/)

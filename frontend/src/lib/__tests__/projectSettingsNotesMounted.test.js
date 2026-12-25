@@ -33,6 +33,29 @@ const inView = note => note.evaluate(node => {
 })
 const READABLE = { top: true, near: true, bottom: true, clear: true }
 
+// A key can land after a save took in the other change but before the page
+// shows it, more so on a busy page: this one draws 40 ms late.
+test('no key typed while a save is combined takes back the other change', { skip }, async () => {
+  const page = await open({}, { viewport: SIZES[0][2] })
+  const box = page.getByRole('textbox', { name: 'Instructions' })
+  await box.press('Control+End')
+  await page.keyboard.type('!')
+  await page.evaluate(() => {
+    window.theirs = text => `Their new rule.\n${text}`
+    const { setTimeout: wait } = window
+    const { postMessage: post } = MessagePort.prototype // how React schedules its drawing
+    window.setTimeout = (run, ms = 0, ...args) => wait(run, ms + 40, ...args)
+    MessagePort.prototype.postMessage = function late(...args) { wait(() => post.apply(this, args), 40) }
+  })
+  await page.keyboard.press('Control+s')
+  await page.keyboard.type('x'.repeat(60), { delay: 5 })
+  await page.waitForFunction(() => window.theirs === null)
+  await page.waitForTimeout(300)
+  const text = await box.inputValue()
+  assert.ok(text.startsWith('Their new rule.\n'), text.slice(0, 80))
+  assert.ok(text.endsWith(`!${'x'.repeat(60)}`), text.slice(-80))
+})
+
 for (const [where, query, viewport] of SIZES) {
   test(`a save on top of someone else's change keeps both and asks nothing, ${where}`, { skip }, async () => {
     const page = await typedAtTheEnd(query, viewport)
@@ -47,6 +70,25 @@ for (const [where, query, viewport] of SIZES) {
     }
     assert.equal(text.split('\n').length, 122)
     assert.equal(await page.getByRole('alert').count(), 0)
+  })
+
+  test(`typing on while a save is combined goes on where the caret was, ${where}`, { skip }, async () => {
+    const page = await open(query, { viewport, reducedMotion: 'reduce' })
+    const box = page.getByRole('textbox', { name: 'Instructions' })
+    await box.press('Control+Home')
+    await page.keyboard.press('End')
+    await page.keyboard.type(' a')
+    // Someone else adds a line above the caret and changes one far below it.
+    await page.evaluate(() => { window.slow = 50; window.theirs = text => `Their new rule.\n${text.replace('Rule 119:', 'Rule 119, changed:')}` })
+    await page.keyboard.press('Control+s')
+    await page.keyboard.type('bcdefghijklmnopqrstuvwxyz', { delay: 20 })
+    await page.waitForFunction(() => document.querySelector('textarea').value.startsWith('Their new rule.'))
+    await page.keyboard.type(', and on')
+    const lines = (await box.inputValue()).split('\n')
+    assert.deepEqual([lines[1], lines[119], lines[120]], [
+      'Rule 1: keep it short. abcdefghijklmnopqrstuvwxyz, and on', 'Rule 119, changed: keep it short.', 'Rule 120: keep it short.',
+    ])
+    assert.ok(await box.evaluate(node => node.getBoundingClientRect().top > -200), 'the page did not jump to its end')
   })
 
   test(`a refused save says why in view of a page scrolled to its end, ${where}`, { skip }, async () => {

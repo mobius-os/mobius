@@ -112,3 +112,15 @@ def test_a_failed_write_still_creates_the_owner_and_follows_main(db, monkeypatch
 
   assert _provision(db).username == "owner"
   assert platform_channel.read_channel() == "main"
+
+
+@pytest.mark.parametrize("failure", [
+  OSError("cannot allocate memory"), subprocess.TimeoutExpired("git", 30),
+])
+def test_an_origin_git_cannot_read_still_creates_the_owner_and_follows_main(db, monkeypatch, failure):
+  def unreadable(*_args, **_kwargs):
+    raise failure
+  monkeypatch.setattr(platform_channel, "origin_url", unreadable)
+
+  assert _provision(db).username == "owner"
+  assert not platform_channel.STATE_PATH.exists()
