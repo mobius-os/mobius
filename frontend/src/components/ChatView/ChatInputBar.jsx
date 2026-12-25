@@ -105,9 +105,13 @@ import {
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
+import ComposerExtras, { composerItem } from '../AppExtras/ComposerExtras.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { composerSlot, openExtra } from '../../lib/openedExtras.js'
 import {
   SLASH_COMMANDS,
   applySlashCommand,
+  appSlashCommands,
   chatCommandRejection,
   matchSlashCommands,
   mobiusChatCommand,
@@ -362,6 +366,7 @@ export function PrimaryAction({
  */
 export default function ChatInputBar({
   chatId,
+  hidden = false,
   input,
   onInputChange,
   onInputIntent,
@@ -404,6 +409,7 @@ export default function ChatInputBar({
   onQueuedInComposerChange,
   provider,
   projectRef = null,
+  onInternalNav,
 }) {
   const fileInputRef = useRef(null)
   const pendingComposerCaretRef = useRef(null)
@@ -430,7 +436,8 @@ export default function ChatInputBar({
   // restore), so the same text coming back later never reopens the menu.
   if (slashPrefixDraft !== null && slashPrefixDraft !== input) setSlashPrefixDraft(null)
   const slashPrefixing = slashPrefixDraft !== null && input !== ''
-  const slashCandidates = slashPrefixing ? matchSlashCommands('/') : matchSlashCommands(input)
+  const appCommands = appSlashCommands(useAppExtras().actions('composer'))
+  const slashCandidates = matchSlashCommands(slashPrefixing ? '/' : input, appCommands)
   const slashMatches = visibleSlashCommands(slashCandidates, {
     focused: slashInputFocused,
     dismissed: slashDismissed,
@@ -752,6 +759,14 @@ export default function ChatInputBar({
 
   function acceptSlashCommand(command) {
     if (!command || !slashCommandUsable(command)) return
+    if (command.extra) {
+      // An app's button works on the draft; the typed "/name" is not part of it.
+      const draft = slashPrefixing ? input : ''
+      if (!slashPrefixing) handleComposerChange('')
+      else setSlashPrefixDraft(null)
+      openExtra(composerSlot(chatId), command.extra, composerItem(chatId, draft))
+      return
+    }
     const value = slashCommandValue(command)
     noteComposerEdit()
     if (listeningRef?.current) onManualVoiceEdit?.(value)
@@ -915,6 +930,8 @@ export default function ChatInputBar({
   const historyKeyHintId = `composer-history-keys-${chatId}`
 
   return (
+    // Beside the form, not in it: an app's own form must never send the draft.
+    <><ComposerExtras chatId={chatId} hidden={hidden} draft={input} onDraftChange={handleComposerChange} onInternalNav={onInternalNav} />
     <form className="chat__form" onSubmit={handleSubmit}>
       {!attachmentsDisabled && (
         <input
@@ -1049,6 +1066,6 @@ export default function ChatInputBar({
           </div>
         </div>
       </div>
-    </form>
+    </form></>
   )
 }

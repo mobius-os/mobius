@@ -12,7 +12,7 @@ const isSystemRow = msg => !msg || msg.kind === 'compaction'
 
 /** What "copy this message" means: the message's prose — text blocks joined
  *  by blank lines — never tool output, thinking, question cards, or error
- *  chrome (each has its own surface), nor a reply's spoken companion or live blocks.
+ *  chrome (each has its own surface), nor an app's view in a reply.
  *  User text is stripped of hidden augmentation exactly as it renders, so the
  *  clipboard matches the screen. System rows (compaction, continuation
  *  markers, side questions) copy nothing. */

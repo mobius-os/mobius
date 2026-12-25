@@ -150,8 +150,8 @@ export function foldsIntoReplyLine(item, live = false) {
     .some(entry => staysOutsideReplyFold(entry?.item))
 }
 
-// What the reader sees of a text block: a live block or a spoken companion is
-// no prose, though what it draws keeps its place like anything else shown.
+// What a text block says: a view is a control, not prose, though it
+// keeps its place like anything else shown.
 const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutViews(block.content) : '')
 // Prose that shows a picture, an app, a live block or a link on its own line
 // (which can draw a card) keeps its place.
@@ -235,16 +235,16 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
         notes.push(message)
         message = null
       }
-      message ||= { at: [], text: '', speaks: false }
+      message ||= { at: [], text: '', shows: false }
       message.at.push(i)
       const prose = proseOf(block)
-      message.speaks ||= prose !== block.content
+      message.shows ||= prose !== block.content
       message.text = `${message.text}\n${prose}`.trim()
       last = message.text
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
   const folded = live ? []
-    : notes.filter(({ text, speaks }) => !speaks && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
+    : notes.filter(({ text, shows }) => !shows && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
   if (folded.length && (head < 0 || folded[0] < head)) head = folded[0]
   if (head < 0) return null
   const marked = new Map()

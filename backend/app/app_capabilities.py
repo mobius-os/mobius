@@ -16,6 +16,7 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
+from app import app_contributions
 from app.manifest_contract import (
   MANIFEST_MAX_BYTES, PUBLIC_SERVICE_REQUESTS_PER_MINUTE, SERVICE_REQUEST_MAX_BYTES,
   accepted_service_max_bytes, accepted_service_route_limits,
@@ -819,6 +820,9 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     "runtime": normalize_runtime_capabilities(manifest),
     "public": normalize_public_access(manifest),
   }
+  contributes = app_contributions.normalize(manifest)
+  if contributes is not None:
+    contract["contributes"] = contributes
   if perms.get("spend_credits"):
     contract["data"]["spend_credits"] = sorted(perms["spend_credits"])
   if perms.get("check_credits_charges"):
@@ -978,6 +982,7 @@ def contract_from_app_state(
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   setup: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  contributes: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
@@ -1087,6 +1092,11 @@ def contract_from_app_state(
   if isinstance(setup, dict):
     manifest["setup"] = setup
   contract = contract_from_manifest(manifest)
+  if contributes is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    contributes = accepted.get("contributes") if isinstance(accepted, dict) else None
+  if isinstance(contributes, dict):
+    contract["contributes"] = deepcopy(contributes)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:
       contract["service"].pop(key, None)
@@ -1184,6 +1194,9 @@ def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
   normalized = deepcopy(contract)
   normalized.pop("schema", None)
   normalized.pop("offline", None)
+  # Buttons and frames the app adds to Möbius's screens reach nothing its other
+  # grants do not, and it gets what a button is on only when the owner uses it.
+  normalized.pop("contributes", None)
 
   data = normalized.get("data")
   chat_logs = data.get("chat_logs") if isinstance(data, dict) else None
@@ -1502,11 +1515,11 @@ class _RuntimeManifestUnavailable(Exception):
 
 
 @lru_cache(maxsize=512)
-def _applied_passive_admission(
+def _applied_block_admission(
   app_id: int, runtime_revision: str, compiled_path: str,
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, frozenset[str]]:
   """Digest of one immutable (runtime revision, compiled bundle) pair, and
-  whether that revision also declares chat.blocks.ask.
+  which ways of running in a chat block that revision declares.
 
   Both inputs are content addressed, so the answer can never change for this
   key: a new Apply produces a new revision and bundle name. The editable source
@@ -1518,53 +1531,76 @@ def _applied_passive_admission(
 
   digest = app_bundle_digest(app_id, compiled_path)
   if digest is None:
-    return None, False
+    return None, frozenset()
   try:
     root = runtime_parent(app_id) / runtime_revision
     if not root.is_dir():
       raise _RuntimeManifestUnavailable
     manifest_path = root / "mobius.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
-      return None, False
+      return None, frozenset()
     with manifest_path.open("rb") as handle:
       raw = handle.read(MANIFEST_MAX_BYTES + 1)
     if len(raw) > MANIFEST_MAX_BYTES:
-      return None, False
-    declared = normalize_runtime_capabilities(json.loads(raw))
+      return None, frozenset()
+    manifest = json.loads(raw)
+    runtime = normalize_runtime_capabilities(manifest)
+    components = app_contributions.normalize(manifest)
   except (AppliedRuntimeUnavailable, OSError) as exc:
     raise _RuntimeManifestUnavailable from exc
   except (ValueError, TypeError, AttributeError):
-    return None, False
-  passive = declared.get(PASSIVE_BLOCK_CAPABILITY)
-  if not passive or passive["version"] != 1:
-    return None, False
-  ask = declared.get(PASSIVE_ASK_CAPABILITY)
-  return digest, bool(ask and ask["version"] == 1)
+    return None, frozenset()
+  declared = {
+    name for name in (PASSIVE_BLOCK_CAPABILITY, PASSIVE_ASK_CAPABILITY)
+    if runtime.get(name, {}).get("version") == 1
+  }
+  if _has_frame_component(components):
+    declared.add(FRAME_COMPONENTS)
+  return digest, frozenset(declared)
 
 
-def _granted(app: Any, capability: str) -> bool:
+# How a chat block may run an app, beside the runtime capabilities above.
+FRAME_COMPONENTS = "contributes.frame"
+
+
+def _has_frame_component(contributes: dict[str, Any] | None) -> bool:
+  return bool((contributes or {}).get("components"))
+
+
+def _granted(app: Any, name: str) -> bool:
   contract = getattr(app, "capability_contract", None)
+  if name == FRAME_COMPONENTS:
+    return _has_frame_component(app_contributions.from_contract(contract))
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  grant = runtime.get(capability) if isinstance(runtime, dict) else None
+  grant = runtime.get(name) if isinstance(runtime, dict) else None
   return isinstance(grant, dict) and type(grant.get("version")) is int and grant["version"] == 1
 
 
-def _passive_admission(app: Any) -> tuple[str | None, bool]:
-  if not _granted(app, PASSIVE_BLOCK_CAPABILITY):
-    return None, False
+def _block_admission(app: Any) -> tuple[str | None, frozenset[str]]:
+  """The bundle a chat block may run for this app, and in which ways: both the
+  owner's live grant and the applied revision's own declaration are needed."""
   revision = getattr(app, "runtime_revision", None)
   compiled = getattr(app, "compiled_path", None)
-  if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) \
+  wanted = {
+    name for name in (PASSIVE_BLOCK_CAPABILITY, PASSIVE_ASK_CAPABILITY, FRAME_COMPONENTS)
+    if _granted(app, name)
+  }
+  if not wanted or not isinstance(revision, str) \
+      or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) \
       or not isinstance(compiled, str) or not compiled:
-    return None, False
+    return None, frozenset()
   try:
-    return _applied_passive_admission(int(app.id), revision, compiled)
+    digest, declared = _applied_block_admission(int(app.id), revision, compiled)
   except _RuntimeManifestUnavailable:
-    return None, False
+    return None, frozenset()
+  allowed = declared & wanted
+  if PASSIVE_BLOCK_CAPABILITY not in allowed:
+    allowed -= {PASSIVE_ASK_CAPABILITY}
+  return (digest, allowed) if allowed else (None, frozenset())
 
 
-def passive_block_module_digest(app: Any) -> str | None:
-  """Admit passive execution only for accepted, applied opt-in app code.
+def block_module_digest(app: Any) -> str | None:
+  """The compiled code a chat block's frame may run, or None for none.
 
   Local Store capability acceptance may precede source Apply, so neither that
   acceptance nor the editable manifest alone proves the served revision opted
@@ -1572,14 +1608,21 @@ def passive_block_module_digest(app: Any) -> str | None:
   immediate) and the immutable applied declaration, and return the compiled
   content address the frame verifies before evaluating module bytes.
   """
-  return _passive_admission(app)[0]
+  return _block_admission(app)[0]
+
+
+def passive_block_module_digest(app: Any) -> str | None:
+  """Admit passive execution (``chat.blocks.passive``) of that bundle."""
+  digest, allowed = _block_admission(app)
+  return digest if PASSIVE_BLOCK_CAPABILITY in allowed else None
 
 
 def passive_block_ask(app: Any) -> bool:
-  """Admit host-drawn asks on this app's passive blocks.
+  """Admit host-drawn asks on this app's passive blocks."""
+  return PASSIVE_ASK_CAPABILITY in _block_admission(app)[1]
 
-  Exactly as for passive execution: the owner's live chat.blocks.ask grant,
-  the applied revision's own declaration, and passive admission itself.
-  """
-  digest, declared = _passive_admission(app)
-  return bool(digest) and declared and _granted(app, PASSIVE_ASK_CAPABILITY)
+
+def frame_component_digest(app: Any) -> str | None:
+  """Admit the app's own frame components (``app_contributions``)."""
+  digest, allowed = _block_admission(app)
+  return digest if FRAME_COMPONENTS in allowed else None

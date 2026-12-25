@@ -1,0 +1,10 @@
+{
+  "actions": [
+    {"id": "keep", "title": "Keep this", "in": ["message", "composer", "chat"], "opens": "given"},
+    {"id": "play", "title": "Play this", "in": ["message"], "opens": "player"}
+  ],
+  "components": [
+    {"id": "given", "title": "Given", "in": ["reply"]},
+    {"id": "player", "title": "Player"}
+  ]
+}

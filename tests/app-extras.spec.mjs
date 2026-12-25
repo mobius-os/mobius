@@ -1,0 +1,152 @@
+/**
+ * What an app adds to Möbius's screens (building-apps.md "Adding to Möbius's
+ * screens"), through the real apply, page and frame: only the chat transcript
+ * is mocked.
+ *
+ * Run: scripts/playwright-local.sh --allow-local-e2e tests/app-extras.spec.mjs
+ */
+import { readFileSync } from 'node:fs'
+import { expect, test } from '@playwright/test'
+import { applyApp } from './app-source.mjs'
+import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+
+const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
+const CHAT_ID = '70000000-0000-4000-8000-00000000e1a5'
+const SLUG = 'e2e-extras'
+const read = name => readFileSync(new URL(`./fixtures/app-extras/${name}`, import.meta.url), 'utf8')
+const block = label => '```mobius-app\n' + JSON.stringify({
+  app: SLUG, interaction: 'view', intent: `show:${label.toLowerCase()}`, title: `View ${label}`, component: 'given', data: { label },
+}) + '\n```'
+
+test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
+
+async function setUp(page, request) {
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const token = await page.evaluate(() => localStorage.getItem('token'))
+  const { app } = await applyApp(request, token, {
+    slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
+    capabilities: { 'chat.blocks.passive': { version: 1 } },
+    manifest: { contributes: JSON.parse(read('contributes.json')) },
+  })
+  expect(app.contributes.frame_digest).toBeTruthy()
+}
+
+async function openChat(page, assistant) {
+  await page.route(/\/api\/chats(?:\?.*)?$/, route => route.request().method() !== 'GET' ? route.fallback()
+    : route.fulfill({ json: [{
+      id: CHAT_ID, title: 'Extras', created_at: '2026-10-23T00:00:00Z', updated_at: '2026-10-23T00:00:00Z',
+      activity_at: '2026-10-23T00:00:00Z', pinned_at: null, created_by_app_id: null, has_messages: true, running: false,
+    }] }))
+  await page.route(new RegExp(`/api/chats/${CHAT_ID}(?:\\?.*)?$`), route => route.request().method() !== 'GET' ? route.fallback()
+    : route.fulfill({ json: {
+      messages: assistant.flatMap((content, index) => [
+        { id: `u${index}`, role: 'user', content: `Question ${index}`, ts: 1700000000000 + index * 2, blocks: [] },
+        { id: `a${index}`, role: 'assistant', content, ts: 1700000000001 + index * 2, blocks: [] },
+      ]),
+      total: assistant.length * 2, offset: 0, ...runtimeSnapshot(),
+    } }))
+  await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => route.fulfill({ status: 204, body: '' }))
+  await page.goto(`${BASE}/shell/?chat=${CHAT_ID}`, { waitUntil: 'domcontentloaded' })
+  const chat = page.locator('[data-chat-surface="painted"]')
+  await expect(chat.locator('.chat__reply')).toHaveCount(assistant.length)
+  return chat
+}
+
+const lines = count => Array.from({ length: count }, (_, i) => `Line ${i}.`).join('\n\n')
+const payload = async frame => JSON.parse(await frame.locator('#payload').innerText())
+
+test('an app adds buttons to a reply and the message box, each opening its component', async ({ page, request }) => {
+  await setUp(page, request)
+  const chat = await openChat(page, ['Rest the dough.', 'Here.\n\n**The end.**'])
+  const reply = chat.locator('.chat__reply').last()
+
+  // Under a reply, with the reply's words.
+  await reply.getByText('The end.').click()
+  await reply.getByRole('button', { name: 'More for this reply' }).click()
+  await page.getByRole('menuitem', { name: 'Keep this' }).click()
+  const opened = reply.locator('.app-extras-reply').frameLocator('iframe')
+  expect(await payload(opened)).toEqual({ component: 'given', place: 'message', data: { action: 'keep', item: {
+    kind: 'message', chatId: CHAT_ID, messageId: 'a1', text: expect.stringMatching(/^Here\.\s+The end\.$/), markdown: 'Here.\n\n**The end.**' } } })
+  await opened.getByRole('button', { name: 'Done' }).click()
+  await expect(reply.locator('.app-extras-reply')).toHaveCount(0)
+
+  // From the message box: its text goes into the draft and is not sent.
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('/keep')
+  await page.keyboard.press('Enter')
+  const sheet = page.getByRole('dialog', { name: 'Keep this' })
+  await sheet.frameLocator('iframe').getByRole('button', { name: 'Done' }).click()
+  await expect(sheet).toHaveCount(0)
+  await expect(box).toHaveText('from the app')
+  await expect(chat.locator('.chat__reply')).toHaveCount(2)
+})
+
+test('one that is in use as soon as it opens closes the one before it', async ({ page, request }) => {
+  await setUp(page, request)
+  const chat = await openChat(page, ['First.', 'Second.'])
+  const play = async index => {
+    const reply = chat.locator('.chat__reply').nth(index)
+    await reply.locator('p').first().click()
+    await reply.getByRole('button', { name: 'More for this reply' }).click()
+    await page.getByRole('menuitem', { name: 'Play this' }).click()
+    await expect(reply.locator('.app-extras-reply').frameLocator('iframe').getByRole('button', { name: 'Stop' })).toBeVisible()
+    return reply
+  }
+  const first = await play(0)
+  const second = await play(1)
+  await expect(first.locator('.app-extras-reply')).toHaveCount(0)
+  await expect(second.getByRole('button', { name: 'More for this reply' })).toBeFocused()
+  const frame = await second.locator('.app-extras-reply iframe').elementHandle()
+  await page.waitForTimeout(1500)
+  expect(await frame.evaluate(node => node.isConnected), 'the second one never started over').toBe(true)
+})
+
+test('opening a component moves the chat only as far as showing it takes', async ({ page, request }) => {
+  await setUp(page, request)
+  const chat = await openChat(page, ['First.', 'Second.', lines(12)])
+  const scrolled = () => chat.locator('.chat__scroll').evaluate(node => node.scrollTop)
+  await page.mouse.move(195, 400)
+  await page.mouse.wheel(0, -5000)
+  await expect.poll(scrolled).toBe(0)
+  await page.waitForTimeout(400) // the chat's own settle after a scroll
+  const first = chat.locator('.chat__reply').first()
+  await first.getByText('First.').click()
+  await first.getByRole('button', { name: 'More for this reply' }).click()
+  await page.getByRole('menuitem', { name: 'Keep this' }).click()
+  await expect(first.locator('.app-extras-reply').frameLocator('iframe').locator('#payload')).toBeVisible()
+  await page.waitForTimeout(400)
+  expect(await scrolled()).toBe(0)
+})
+
+test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {
+  await setUp(page, request)
+  const chat = await openChat(page, [`${lines(80)}\n\n${block('One')}\n\nBetween.\n\n${block('Two')}`])
+  const drawn = label => chat.locator('.app-extra-frame').nth(label === 'One' ? 0 : 1)
+  const inside = label => drawn(label).frameLocator('iframe')
+  await drawn('Two').scrollIntoViewIfNeeded()
+  expect(await payload(inside('Two'))).toEqual({ component: 'given', place: 'reply', data: { label: 'Two' } })
+  await expect(chat.locator('.md-app-block')).toHaveCount(0)
+  const start = (await drawn('Two').boundingBox()).height
+  await inside('Two').getByRole('button', { name: 'More 0' }).click()
+  await inside('Two').getByRole('button', { name: 'More 1' }).click()
+  await expect.poll(async () => (await drawn('Two').boundingBox()).height).toBeGreaterThan(start + 190)
+
+  // One component of an app is in use at a time; the one it replaces starts over.
+  await inside('Two').getByRole('button', { name: 'Start' }).click()
+  await inside('One').getByRole('button', { name: 'Start' }).click()
+  await expect(inside('One').getByRole('button', { name: 'Stop' })).toBeVisible()
+  await expect(inside('Two').getByRole('button', { name: 'More 0' })).toBeVisible()
+
+  // Scrolled away, the one in use keeps its document; the idle one is let go.
+  await chat.getByText('Line 0.', { exact: true }).scrollIntoViewIfNeeded()
+  await expect(drawn('Two').locator('iframe')).toHaveCount(0)
+  await expect(drawn('One').locator('iframe')).toHaveCount(1)
+  await drawn('One').scrollIntoViewIfNeeded()
+  await expect(inside('One').getByRole('button', { name: 'Stop' })).toBeVisible()
+
+  // One that breaks leaves the block's ordinary card, not an error page.
+  for (const count of [0, 1, 2]) await inside('Two').getByRole('button', { name: `More ${count}` }).click()
+  await expect(chat.locator('.md-app-block').filter({ hasText: 'View Two' })).toBeVisible()
+  await expect(chat.locator('.app-extra-frame')).toHaveCount(1)
+})

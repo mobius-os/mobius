@@ -47,6 +47,8 @@ import {
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
+import ExtraSheet from '../AppExtras/ExtraSheet.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
@@ -114,6 +116,7 @@ function scrollBelowViewport(root) {
 
 export default function Drawer({
   open,
+  onInternalNav,
   persistent = false,
   width = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
   onWidthChange,
@@ -1416,6 +1419,7 @@ export default function Drawer({
         projects={projects}
         actions={rowActions}
         restoreFocusRef={menuRestoreFocusRef}
+        onInternalNav={onInternalNav}
       />
       {installingApp && (
         <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
@@ -1930,6 +1934,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   projects,
   actions,
   restoreFocusRef,
+  onInternalNav,
 }) {
   const importSources = projectQueries.importSources.useQuery(Boolean(menu && item && menu.kind === 'app'))
   const projectAction = projectSourceAction(projects, importSources.data, menu?.kind, menu?.id)
@@ -1940,9 +1945,13 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const archived = kind === 'chat' && !!item?.archived_at
   const name = item ? (kind === 'chat' ? item.title : item.name) : ''
   const label = item ? itemDisplayName(kind, name) : ''
+  const extras = useAppExtras().actions(kind)
+  const [opened, setOpened] = useState(null)
 
   return (
-    <DrawerItemActionMenu
+    <><DrawerItemActionMenu
+      extras={extras}
+      onOpenExtra={extra => setOpened({ extra, item: { kind, id: String(id), name: label } })}
       open={Boolean(menu && item)}
       itemKind={kind}
       itemName={label}
@@ -1967,5 +1976,6 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onDelete={() => actions.remove(kind, id)}
       onDeleteData={() => actions.removeData(id)}
     />
+    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={onInternalNav} onClose={() => setOpened(null)} />}</>
   )
 })

@@ -1032,12 +1032,24 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // per runtime instance — not persisted (it's view wiring, not data).
   const subscribers = new Map()   // path -> Set<cb>
 
+  // The same app can be open more than once: in two panes, or as a component
+  // in a chat beside its own screen. They share the cache and outbox but not
+  // this wiring, so each says which path changed and the others read
+  // their shared cache again. A sandboxed frame leaves this to its host's runtime.
+  let siblings = !bridgeSubscribe && typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel(`mobius:app-storage:${appId}:${instanceKey}`) : null
+  siblings?.unref?.()   // Node only: never what keeps a test process alive
+  siblings?.addEventListener('message', ({ data: path }) => {
+    for (const cb of subscribers.get(path) || []) cb.reload()
+  })
+
   // Every delivery names its origin as cb(value, { origin }). 'change' is a
   // local mutation or a reconciled drain: it is newer than any read already in
   // flight. 'read' only reports what a read observed (the initial snapshot or a
   // background revalidation). Reads on one path are ordered by its path lock, so
   // a read-origin value must never supersede a read the caller already started.
   function notify(path, data, info = CHANGE_DELIVERY) {
+    if (info === CHANGE_DELIVERY) siblings?.postMessage(path)
     const set = subscribers.get(path)
     if (!set) return
     for (const cb of [...set]) {
@@ -1258,21 +1270,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // get() directly and the API survives destructuring — `const {get} = ...`.
   // Each runs inside withPathLock so operations on the same path are strictly
   // ordered within this runtime — no GET-vs-write or write-vs-write interleave.
-  function get(path) {
+  function read(path, kind, options) {
     return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'json') : getDirect(path, 'json')
+      await hasIndexedDb() ? getInner(path, kind, options) : getDirect(path, kind)
     ))
   }
-  function getText(path) {
-    return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'text') : getDirect(path, 'text')
-    ))
-  }
-  function getBlob(path) {
-    return withPathLock(path, async () => (
-      await hasIndexedDb() ? getInner(path, 'blob') : getDirect(path, 'blob')
-    ))
-  }
+  const get = path => read(path, 'json')
+  const getText = path => read(path, 'text')
+  const getBlob = path => read(path, 'blob')
   // Writers: the LOCAL mutation runs under the path lock (ordered vs reads + other
   // writes); the server drain runs in settle() OUTSIDE that lock (deadlock-safe).
   // set/setText/setBlob/remove resolve {synced} once the server accepted the
@@ -1833,7 +1838,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }).catch(() => {})
   }
 
-  async function getInner(path, kind = 'json') {
+  async function getInner(path, kind = 'json', { revalidate = true } = {}) {
     // STALE-WHILE-REVALIDATE read for json/text: with a cached mirror, serve it
     // INSTANTLY (overlaid with any pending write — read-your-writes) and refresh
     // in the background, notifying subscribers if the value changed. BLOBS are
@@ -1858,7 +1863,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // throws (loud) instead of handing back a string-as-Blob. A tombstone
       // (present:false) has no value to type-check; it resolves null below.
       if (cached.present !== false) assertReadKind(path, cached.kind, kind)
-      if (kind !== 'blob' && onlineNow()) scheduleRevalidate(path, kind)
+      if (revalidate && kind !== 'blob' && onlineNow()) scheduleRevalidate(path, kind)
       return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path)
     }
     if (onlineNow()) {
@@ -2189,13 +2194,13 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
 
   // Subscribe to local changes for a path: cb(value) fires immediately with the
-  // current value (read via the kind-appropriate getter), then on every
+  // current value (read as `kind`), then on every
   // set/remove for that path. Returns an unsubscribe fn. (A successful background
   // drain does NOT re-fire — it confirms the already-notified value server-side
   // without changing it.) NOTE for subscribeBlob: each fire delivers a fresh
   // Blob; the APP owns object-URL lifetime (revoke the previous URL on the next
   // fire / on unmount).
-  function subscribeWith(path, cb, getter, kind = 'json') {
+  function subscribeWith(path, cb, kind) {
     if (bridgeSubscribe) {
       const detachBridge = bridgeSubscribe(kind, path, cb)
       let active = true
@@ -2216,8 +2221,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // then suppresses itself. notify() wins ties.
     let delivered = false
     const wrapped = (v, info) => { delivered = true; cb(v, info) }
+    wrapped.reload = () => read(path, kind, { revalidate: false })
+      .then((v) => { if (set.has(wrapped)) wrapped(v, CHANGE_DELIVERY) }).catch(() => {})
     set.add(wrapped)
-    getter(path).then((v) => {
+    read(path, kind).then((v) => {
       if (set.has(wrapped) && !delivered) { delivered = true; cb(v, READ_DELIVERY) }
     }).catch(() => {})
     return () => {
@@ -2269,9 +2276,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     remove,
     list,
     listWithStatus,
-    subscribe(path, cb) { return subscribeWith(path, cb, get, 'json') },
-    subscribeText(path, cb) { return subscribeWith(path, cb, getText, 'text') },
-    subscribeBlob(path, cb) { return subscribeWith(path, cb, getBlob, 'blob') },
+    subscribe(path, cb) { return subscribeWith(path, cb, 'json') },
+    subscribeText(path, cb) { return subscribeWith(path, cb, 'text') },
+    subscribeBlob(path, cb) { return subscribeWith(path, cb, 'blob') },
     async pendingCount() {
       if (await hasIndexedDb()) return (await listOps()).length
       return bridgeCall ? bridgeCall('pendingCount', []) : 0
@@ -2301,6 +2308,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         clearTimeout(_signalRetryTimer)
         _signalRetryTimer = null
       }
+      siblings?.close()
+      siblings = null
       subscribers.clear()
       deadLetterListeners.clear()
       conflictListeners.clear()

@@ -123,6 +123,8 @@ import useChatPanels from './hooks/useChatPanels.js'
 import useSideQuestion from './hooks/useSideQuestion.js'
 import useChatCommands from './hooks/useChatCommands.js'
 import ComposerPopover from './ComposerPopover.jsx'
+import { composerItem } from '../AppExtras/ComposerExtras.jsx'
+import { composerSlot, openExtra } from '../../lib/openedExtras.js'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import ChatPanels from './ChatPanels.jsx'
 import BrainUsageButton from './BrainUsageButton.jsx'
@@ -145,7 +147,7 @@ import AgentStartsHere from './AgentStartsHere.jsx'
 import BranchOrigin from './BranchOrigin.jsx'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import { messageCopyText } from './messageCopy.js'
-import { SpokenReplyContext } from './spokenReply/spokenReplyContext.js'
+import { RevealInChatContext } from './revealInChat.js'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import { isResourcePause, resourcePausePresentation } from './waitingPresentation.js'
 import { limitRecoveryCredit } from './limitRecoveryCredit.js'
@@ -1449,6 +1451,7 @@ export default function ChatView({
     resumeQuestionSubmissionOnResponse,
     revealConversationTail,
     revealPendingQuestion,
+    revealOpenedPart,
     revealAnchor,
     reenterSavedLocation,
     reapplyActiveMode,
@@ -7045,7 +7048,7 @@ export default function ChatView({
     const { footers: current, context } = copyReadRef.current
     const footer = [...current.byGroup.values()].find(item => item.group.rows[0].key === answerKey)
     const parts = footerCopyParts(footer, context)
-    return parts?.length ? stretchClipboard(parts, button.closest('.chat__list')) : null
+    return parts?.length ? stretchClipboard(parts, button?.closest('.chat__list')) : null
   }, [])
 
   const fileDragHandlers = createFileDragHandlers({
@@ -7412,7 +7415,7 @@ export default function ChatView({
         <ChatSurfaceHiddenContext.Provider value={hidden}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <PeerTimelineContext.Provider value={peerTimeline}>
-        <SpokenReplyContext.Provider value={embedded ? null : revealPendingQuestion}>
+        <RevealInChatContext.Provider value={revealOpenedPart}>
         <ul className="chat__list" style={{ minHeight: 0, '--chat-list-top-inset': `${PIN_OFFSET}px` }}>
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
@@ -7569,7 +7572,7 @@ export default function ChatView({
           ownerBlockAt == null && ownerBlock,
           ]}
         </ul>
-        </SpokenReplyContext.Provider>
+        </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
         </DraftContext.Provider>
         </ChatSurfaceHiddenContext.Provider>
@@ -7783,6 +7786,8 @@ export default function ChatView({
         )}
         {!readOnly && <ChatInputBar
           chatId={chatId}
+          hidden={hidden}
+          onInternalNav={internalNav}
           input={input}
           onInputChange={handleComposerInputChange}
           onInputIntent={composerEdited}
@@ -7846,6 +7851,7 @@ export default function ChatView({
             >
               {({ icon, ariaLabel, providerUsage }) => (
               <ComposerPopover
+                onOpenExtra={extra => openExtra(composerSlot(chatId), extra, composerItem(chatId, input))}
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
