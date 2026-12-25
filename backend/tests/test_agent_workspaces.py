@@ -1365,6 +1365,97 @@ def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new
   assert [(r.kind, r.prior_path) for r in _rows(db, project) if r.path == "e.txt"] == [("path_moved", "d.txt")]
 
 
+@pytest.mark.parametrize("old, new", [("app.py", "main.py"), ("zeta.py", "main.py")])
+@pytest.mark.parametrize("take_in", [True, False])
+def test_a_removal_that_follows_a_rename_onto_a_file_of_the_agents_own_publishes_in_either_order(
+    client, auth, db, old, new, take_in):
+  project, mo = _project(client, auth, files={old: FILE, "README.md": "# Team\n"})
+  agent = _ws(db, project, "agent-replaces")
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": old, "to_path": new}).status_code == 200
+  (agent.folder / old).unlink()
+  (agent.folder / new).write_text("something else entirely\n")
+  (agent.folder / "other.md").write_text("beside it\n")
+  _step(agent, take_in=take_in)
+  root = _root(db, project)
+  assert not (root / old).exists()
+  assert (root / new).read_text() == "something else entirely\n"
+  assert (root / "other.md").read_text() == "beside it\n"
+  _step(agent, take_in=take_in)
+  (agent.folder / new).write_text("something else again\n")
+  _step(agent, take_in=take_in)
+  assert (root / new).read_text() == (agent.folder / new).read_text() == "something else again\n"
+
+
+def _lose_version(project, text):
+  project_versions._blob_path(project, _rev(text)).unlink()
+
+
+def test_a_change_whose_base_is_gone_holds_back_only_its_own_file(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-base")
+  root = _root(db, project)
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=README.md", headers=mo, json={
+    "content": "# Team, by Mo\n", "expected_revision": _rev("# Team\n"), "opened_revision": _rev("# Team\n"),
+  }).status_code == 200
+  _lose_version(project, FILE)
+  mine = FILE.replace("one", "one by the agent")
+  (agent.folder / "app.py").write_text(mine)
+  (agent.folder / "other.md").write_text("beside it\n")
+  for _ in range(2):
+    report = _step(agent)
+    assert report.unheld == ["app.py"] and report.waiting == []
+    assert "app.py" in report.note() and "new name" in report.note()
+    assert (root / "app.py").read_text() == theirs and (agent.folder / "app.py").read_text() == mine
+  assert (root / "other.md").read_text() == "beside it\n"
+  assert (agent.folder / "README.md").read_text() == "# Team, by Mo\n"
+  # The way out the note gives.
+  (agent.folder / "app.py").rename(agent.folder / "app-mine.py")
+  report = _step(agent)
+  assert report.unheld == []
+  assert (root / "app-mine.py").read_text() == mine
+  assert (root / "app.py").read_text() == (agent.folder / "app.py").read_text() == theirs
+
+
+def test_a_change_whose_base_is_gone_is_named_as_the_agent_knows_it_after_a_rename(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-moved")
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  assert client.post(f"/api/projects/{project}/move", headers=mo, json={
+    "from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / "app.py").write_text(FILE.replace("one", "one by the agent"))
+  (agent.folder / "other.md").write_text("beside it\n")
+  assert _step(agent).unheld == ["app.py"]
+  root = _root(db, project)
+  assert (root / "other.md").exists() and (root / "main.py").read_text() == theirs
+  (agent.folder / "app.py").rename(agent.folder / "app-mine.py")
+  assert _step(agent).unheld == []
+  assert (root / "app-mine.py").read_text() == FILE.replace("one", "one by the agent")
+  assert (root / "main.py").read_text() == (agent.folder / "main.py").read_text() == theirs
+
+
+def test_a_rename_alone_needs_no_kept_base(client, auth, db):
+  project, mo = _project(client, auth)
+  agent = _ws(db, project, "agent-lost-rename")
+  theirs = FILE.replace("five", "five by Mo")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": theirs, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _lose_version(project, FILE)
+  (agent.folder / "app.py").rename(agent.folder / "main.py")
+  assert _step(agent).unheld == []
+  assert not (_root(db, project) / "app.py").exists()
+  assert (_root(db, project) / "main.py").read_text() == (agent.folder / "main.py").read_text() == theirs
+
+
 def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):
   project, _mo = _project(client, auth, files={"app.py": "x\n"})
   root = _root(db, project)
