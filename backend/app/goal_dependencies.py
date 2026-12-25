@@ -53,6 +53,9 @@ def dependency_delivery_blocker(db, row):
     return "goal_held"
   if row.resolved_at is None:
     return "pending"
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, row.waiting_chat_id):
+    return "project_shared"
   return None
 
 
@@ -276,7 +279,7 @@ def goal_dependency_handoffs(db, goal, *, include_foreign_context=True):
     # exhausted carriers and unavailable sources do not promise a future wake.
     automatic = blocker not in {"manual_resume", "source_missing", "owner_not_progressing",
       "goal_held", "goal_closed", "chat_deleted", "disposed",
-      "source_held", "source_failed", "owner_deleted"}
+      "source_held", "source_failed", "owner_deleted", "project_shared"}
     result.append({key: context[key] for key in (
       "id", "target_kind", "condition", "source_chat_id", "source_chat_title",
       "source_question_id", "source_deleted", "outcome")})
