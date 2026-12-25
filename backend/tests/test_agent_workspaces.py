@@ -1866,7 +1866,7 @@ def _run_once(ws, work=lambda: None, *, starts=True) -> str | None:
     async with agent_workspaces.session(ws.chat_id):
       opening = agent_workspaces.opening_note(ws.chat_id)
       if starts:
-        agent_workspaces.opening_read(ws.chat_id)
+        await agent_workspaces.opening_read(ws.chat_id)
       await asyncio.to_thread(work)
       return opening
   return asyncio.run(run())
@@ -1945,14 +1945,15 @@ def test_an_edit_that_followed_a_rename_says_where_it_is_now(client, auth, db):
 
 
 def _note_after(ws, work, **kwargs) -> str:
-  """What the agent of a running turn is told after a command that did ``work``."""
-  told = []
-
-  def command():
-    work()
-    told.append(asyncio.run(agent_workspaces.step_note(ws.chat_id, **kwargs)))
-  _run_once(ws, command)
-  return told[0]
+  """What the agent of a running turn is told after a command that did
+  ``work``: asked on the run's own loop, as the server does, since its watcher
+  may hold the copy's lock."""
+  async def run():
+    async with agent_workspaces.session(ws.chat_id):
+      await agent_workspaces.opening_read(ws.chat_id)
+      await asyncio.to_thread(work)
+      return await agent_workspaces.step_note(ws.chat_id, **kwargs)
+  return asyncio.run(run())
 
 
 @pytest.mark.parametrize("members_agent", [False, True])
@@ -2060,6 +2061,102 @@ def test_a_note_its_hook_stopped_waiting_for_is_said_after_the_next_command(clie
   note = _note_after(ws, work)
   assert (ws.folder / "menu.txt").read_text() == "stew\n"
   assert '"menu.txt" (by "Mo")' in note and 'never in the project: "server.pem"' in note
+  assert _run_once(ws) is None
+
+
+def _in_the_background(landed) -> None:
+  """Let the run's own watcher publish until ``landed()``."""
+  deadline = time.monotonic() + 20
+  while not landed():
+    assert time.monotonic() < deadline, "the watcher never published it"
+    time.sleep(0.02)
+
+
+def _rename_menu(client, who, project):
+  assert client.post(f"/api/projects/{project}/move", headers=who, json={
+    "from_path": "menu.txt", "to_path": "food.txt"}).status_code == 200
+
+
+_FOLLOWED = 'in the renamed file: "food.txt" (was "menu.txt")'
+
+
+def test_a_rename_a_background_publish_followed_is_said_after_the_command(client, auth, db, monkeypatch):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\nbread\ncake\n"})
+  ws, root = _ws(db, project, "background-rename"), _root(db, project)
+  monkeypatch.setattr(agent_workspaces, "BACKGROUND_PUBLISH_SECS", 0.05)
+
+  def work():
+    _rename_menu(client, mo, project)
+    (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
+    _in_the_background(lambda: (ws.folder / "food.txt").exists())
+    assert (root / "food.txt").read_text().endswith("tea\n")
+  assert _FOLLOWED in _note_after(ws, work)
+  assert _run_once(ws) is None
+
+
+def test_a_rename_the_turns_last_publish_followed_is_said_at_the_next_turn(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\nbread\ncake\n"})
+  ws = _ws(db, project, "last-rename")
+
+  def work():
+    _rename_menu(client, mo, project)
+    (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
+  _run_once(ws, work)
+  assert _FOLLOWED in _run_once(ws)
+  assert _run_once(ws) is None
+
+
+def test_reading_the_opening_keeps_what_a_background_publish_found_after_it(client, auth, db):
+  """Also who changed a file the opening named: the copy's own combined
+  publish, landed since, must not make the next note name the agent."""
+  project, mo = _project(client, auth, files={"app.py": FILE, "menu.txt": "soup\nbread\ncake\n"})
+  ws = _ws(db, project, "after-opening")
+  _run_once(ws)
+  by_mo = FILE.replace("five", "five by Mo")
+  _save(client, mo, project, "app.py", by_mo, FILE)
+  told = []
+
+  def work():  # the turn's first command: only its end says that the opening was read
+    _save(client, mo, project, "app.py", by_mo.replace("four", "four by Mo"), by_mo)
+    _rename_menu(client, mo, project)
+    (ws.folder / "app.py").write_text(by_mo.replace("one", "ONE"))
+    (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
+    running = agent_workspaces.active(ws.chat_id)
+    asyncio.run(agent_workspaces.step(running, take_in=False, unheard=True))
+    told.append(asyncio.run(agent_workspaces.step_note(ws.chat_id)))
+  assert '"app.py" (by "Mo")' in _run_once(ws, work, starts=False)
+  assert _FOLLOWED in told[0]
+  assert "Combined with others' edits: \"app.py\"" in told[0]
+  assert 'now updated in your workspace: "app.py" (by "Mo")' in told[0]
+  assert _run_once(ws) is None
+
+
+def test_a_stopped_turn_holds_the_copy_until_the_notes_state_is_written(client, auth, db, monkeypatch):
+  import threading
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "stopped-note")
+  _run_once(ws)
+  _save(client, mo, project, "menu.txt", "stew\n", "soup\n")
+  writing, go_on, mark = threading.Event(), threading.Event(), agent_workspaces._mark_told
+
+  def slow_mark(*args):
+    writing.set()
+    assert go_on.wait(20)
+    mark(*args)
+  monkeypatch.setattr(agent_workspaces, "_mark_told", slow_mark)
+
+  async def run():
+    async with agent_workspaces.session(ws.chat_id) as running:
+      reading = asyncio.create_task(agent_workspaces.opening_read(ws.chat_id))
+      assert await asyncio.to_thread(writing.wait, 20)
+      reading.cancel()
+      await asyncio.sleep(0.05)
+      held = running.lock.locked()
+      go_on.set()
+      with pytest.raises(asyncio.CancelledError):
+        await reading
+      return held
+  assert asyncio.run(run())
   assert _run_once(ws) is None
 
 

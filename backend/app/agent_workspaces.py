@@ -177,6 +177,8 @@ class StepReport:
   by: dict[str, str] = field(default_factory=dict)
   removed: frozenset[str] = frozenset()
   replaced: dict[str, tuple[str, str]] = field(default_factory=dict)
+  # The copy's own combined publishes known when this was put together (``_combined_with``).
+  own_txns: frozenset[str] = frozenset()
   fresh_copy: bool = False  # a chat that already had a turn starts this one in a new copy (``_begin_telling``)
 
   def note(self) -> str | None:
@@ -1358,6 +1360,7 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
 
 async def step(
   ws: Workspace, *, take_in: bool = True, builds: bool = False, until: float | None = None,
+  unheard: bool = False,
 ) -> StepReport:
   """Publish, then (between tool calls) take in. Serialized per workspace.
   ``until``: when the caller stops holding the agent's next command back, for
@@ -1365,7 +1368,9 @@ async def step(
   ``builds``: the turn has settled, so what this publishes rebuilds the
   project's results (``publish``). Until then the turn holds the project's
   builds from before its first publish lands (``project_autobuild.hold``),
-  so a build someone else queued never reads it half done."""
+  so a build someone else queued never reads it half done.
+  ``unheard``: no note is made from this step, so the next one says what it
+  found (``_keep_unheard``)."""
   turn = f"agent:{ws.chat_id}"
   async with ws.lock:
     ws.kept_newer = []
@@ -1377,11 +1382,16 @@ async def step(
     partial = ws.partial and not ws.told_partial
     ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
-  return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked, unread=list(ws.unread),
-                    kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
-                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out))
+    report = StepReport(
+      published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
+      list(ws.too_large), partial, blocked, unread=list(ws.unread),
+      kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
+      large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
+      reused=list(ws.reused), out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out),
+    )
+    if unheard and (published or partial):
+      await settled.run_settled(_keep_unheard, ws, report)
+  return report
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
@@ -1391,7 +1401,7 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
   if ws is None:
     return None
   try:
-    await asyncio.to_thread(opening_read, chat_id)  # it ran a command, so it has read its first message
+    await opening_read(chat_id)  # it ran a command, so it has read its first message
     report = await step(ws, until=until)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
@@ -1400,7 +1410,7 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
       "This is tried again after your next command."
     )
   async with ws.lock:
-    return await asyncio.to_thread(_note, ws, report, until)
+    return await settled.run_settled(_note, ws, report, until)
 
 
 # -- what the agent is told ----------------------------------------------------------
@@ -1408,35 +1418,25 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
 # A step finds its news once: what it takes in is agreed from then on. So news
 # counts as told only when the agent read it. Until then ``untold.json`` holds
 # it for the next note, whether a slow step outlasted the hook that asked or
-# the turn ended before the model started. ``told.json`` holds what would come
-# up again at every step but is said once per chat.
+# no note was made from the step (``step``'s ``unheard``). ``opening.json``
+# holds the opening note the same way, apart from what came after it: reading
+# one is not reading the other. ``told.json`` holds what would come up again at
+# every step but is said once per chat. All are written under ``ws.lock``.
 
 def _note(ws: Workspace, report: StepReport, until: float | None) -> str | None:
   news = _news(ws, report)
   if _out_of_time(until):
     _keep_untold(ws, news)  # the hook may have stopped waiting for it
   else:
-    _mark_told(ws, news)
+    _mark_told(ws, news, "opening.json", "untold.json")
   return news.note()
 
 
 def _news(ws: Workspace, report: StepReport) -> StepReport:
   """A step's report with the news of earlier notes the agent never read, and
   without what it was told before."""
-  from app import project_mutations as pm
-  untold, told = _meta_json(ws, "untold.json"), _meta_json(ws, "told.json")
-  earlier = [
-    pm.Outcome(path, result, None, moved_from=moved_from)
-    for path, result, moved_from in untold.get("published", [])
-  ]
-  report = dataclasses.replace(
-    report,
-    published=list({(o.path, o.result, o.moved_from): o for o in [*earlier, *report.published]}.values()),
-    incoming=sorted({*untold.get("incoming", []), *report.incoming}),
-    kept_newer=sorted({*untold.get("kept_newer", []), *report.kept_newer}),
-    partial=report.partial or untold.get("partial", False),
-    fresh_copy=untold.get("fresh_copy", False),
-  )
+  told = _meta_json(ws, "told.json")
+  report = _with_untold(ws, _with_untold(ws, report, "untold.json"), "opening.json")
   return dataclasses.replace(
     report,
     **{kind: [path for path in getattr(report, kind) if (kind, path) not in ws.told] for kind in _TOLD_PER_RUN},
@@ -1445,14 +1445,32 @@ def _news(ws: Workspace, report: StepReport) -> StepReport:
   )
 
 
+def _with_untold(ws: Workspace, report: StepReport, kept: str) -> StepReport:
+  """``report`` after the news that ``kept`` holds."""
+  from app import project_mutations as pm
+  untold = _meta_json(ws, kept)
+  earlier = [
+    pm.Outcome(path, result, None, moved_from=moved_from)
+    for path, result, moved_from in untold.get("published", [])
+  ]
+  return dataclasses.replace(
+    report,
+    published=list({(o.path, o.result, o.moved_from): o for o in [*earlier, *report.published]}.values()),
+    incoming=sorted({*untold.get("incoming", []), *report.incoming}),
+    kept_newer=sorted({*untold.get("kept_newer", []), *report.kept_newer}),
+    partial=report.partial or untold.get("partial", False),
+    fresh_copy=report.fresh_copy or untold.get("fresh_copy", False),
+  )
+
+
 # What lasts from step to step and is said once per run (``Workspace.told``).
 _TOLD_PER_RUN = ("kept_private", "shadowing", "large_behind")
 
 
-def _keep_untold(ws: Workspace, news: StepReport) -> None:
+def _keep_untold(ws: Workspace, news: StepReport, kept: str = "untold.json") -> None:
   """Keep what no later step would find again for the next note."""
   from app import project_mutations as pm
-  _write_meta_json(ws, "untold.json", {
+  _write_meta_json(ws, kept, {
     "published": [
       [o.path, o.result, o.moved_from] for o in news.published
       if o.result in (pm.MERGED, pm.CLASH, pm.KEPT) or (o.result == pm.APPLIED and o.moved_from)
@@ -1462,8 +1480,12 @@ def _keep_untold(ws: Workspace, news: StepReport) -> None:
   })
 
 
-def _mark_told(ws: Workspace, news: StepReport) -> None:
-  """The agent read ``news``: none of it is said again."""
+def _keep_unheard(ws: Workspace, report: StepReport) -> None:
+  _keep_untold(ws, _with_untold(ws, report, "untold.json"))
+
+
+def _mark_told(ws: Workspace, news: StepReport, *kept: str) -> None:
+  """The agent read ``news``, which ``kept`` held: none of it is said again."""
   ws.told.update((kind, path) for kind in _TOLD_PER_RUN for path in getattr(news, kind))
   told = _meta_json(ws, "told.json")
   now = {
@@ -1473,11 +1495,17 @@ def _mark_told(ws: Workspace, news: StepReport) -> None:
   }
   if now != told:
     _write_meta_json(ws, "told.json", now)
-  if _meta_json(ws, "untold.json"):
-    _write_meta_json(ws, "untold.json", {})
+  for name in kept:
+    if _meta_json(ws, name):
+      _write_meta_json(ws, name, {})
   combined = _meta_json(ws, "combined.json")
-  if not combined.keys().isdisjoint(news.incoming):
-    _write_meta_json(ws, "combined.json", {path: txns for path, txns in combined.items() if path not in news.incoming})
+  # One published since ``news`` was put together is still to be told.
+  later = {
+    path: [txn for txn in txns if path not in news.incoming or txn not in news.own_txns]
+    for path, txns in combined.items()
+  }
+  if later != combined:
+    _write_meta_json(ws, "combined.json", {path: txns for path, txns in later.items() if txns})
 
 
 def _begin_telling(ws: Workspace, *, fresh: bool) -> None:
@@ -1531,7 +1559,7 @@ def _details(ws: Workspace, report: StepReport, told_clashes: set[str]) -> dict:
       if clash.path in changed and clash.id not in told_clashes:
         replaced[clash.id] = (clash.path, edit_clashes.kept_by_name(db, clash))
   return {
-    "by": by, "replaced": replaced,
+    "by": by, "replaced": replaced, "own_txns": frozenset(ours),
     "removed": frozenset(path for path in report.incoming if not os.path.lexists(ws.folder / path)),
   }
 
@@ -1553,7 +1581,8 @@ def _combined_with(db, row, ours: set[str]):
 def _open_with(ws: Workspace, report: StepReport) -> StepReport:
   """What the run's first step found, kept until its agent has read it."""
   news = _news(ws, report)
-  _keep_untold(ws, news)
+  _keep_untold(ws, news, "opening.json")
+  _write_meta_json(ws, "untold.json", {})
   return news
 
 
@@ -1564,13 +1593,15 @@ def opening_note(chat_id: str) -> str | None:
   return ws.opening.note() if ws is not None and ws.opening is not None else None
 
 
-def opening_read(chat_id: str) -> None:
+async def opening_read(chat_id: str) -> None:
   """The agent got its first message, so also the opening note in it."""
   ws = active(chat_id)
   if ws is None or ws.opening is None:
     return
-  opening, ws.opening = ws.opening, None
-  _mark_told(ws, opening)
+  async with ws.lock:
+    opening, ws.opening = ws.opening, None
+    if opening is not None:
+      await settled.run_settled(_mark_told, ws, opening, "opening.json")
 
 
 # -- a run's session ----------------------------------------------------------------
@@ -1585,7 +1616,7 @@ async def _follow_background_writes(ws: Workspace) -> None:
   while True:
     await asyncio.sleep(BACKGROUND_PUBLISH_SECS)
     try:
-      await step(ws, take_in=False)
+      await step(ws, take_in=False, unheard=True)
     except Exception:
       log.exception("background publish failed for chat %s", ws.chat_id)
 
@@ -1619,7 +1650,9 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       _clean_marker(ws).unlink(missing_ok=True)
     watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
-      ws.opening = await asyncio.to_thread(_open_with, ws, await step(ws))
+      report = await step(ws)
+      async with ws.lock:
+        ws.opening = await settled.run_settled(_open_with, ws, report)
       yield ws
     finally:
       watcher.cancel()
@@ -1628,7 +1661,7 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
         # The turn's last publish rebuilds results; were it to publish
         # nothing, the turn's ``agent_run_completed`` row still does. Only
         # after it lands does the turn release the builds it held.
-        await step(ws, take_in=False, builds=True)
+        await step(ws, take_in=False, builds=True, unheard=True)
         if not await asyncio.to_thread(_holds_unpublished, ws):
           await asyncio.to_thread(_clean_marker(ws).write_text, str(SHARING_RULE))
       except Exception:

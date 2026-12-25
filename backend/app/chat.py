@@ -6333,7 +6333,7 @@ async def _acknowledge_provider_success(
       _broadcast_changed(chat_id)
       await withdraw_delivered_resume_notices(chat_id)
     from app import agent_workspaces
-    await asyncio.to_thread(agent_workspaces.opening_read, chat_id)
+    await agent_workspaces.opening_read(chat_id)
   except Exception:
     _get_logger().warning(
       "provider success acknowledgement failed; availability remains "
