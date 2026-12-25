@@ -763,7 +763,19 @@ def test_a_read_room_with_install_packages_keeps_the_files_read_only(tmp_path):
 def test_a_members_own_chat_runs_with_guest_limits(tmp_path):
   owner = _project_room(tmp_path, "edit", "ask", PACKAGES)
   member = _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True)
-  assert member.fence_args() == [*owner.fence_args()[:-1], "--guest-limits", "--"]
+  mark = member.config / "guest-rooms-full"
+  assert member.fence_args() == [*owner.fence_args()[:-1], "--guest-limits", "--full-mark", str(mark), "--"]
+
+
+def test_a_refused_process_is_known_for_the_turn_it_happened_in(tmp_path):
+  turn = _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True)
+  assert not turn.refused_for_fullness
+  args = turn.fence_args()
+  Path(args[args.index("--full-mark") + 1]).touch()  # what the room's supervisor does
+  assert turn.refused_for_fullness
+  # The agent could otherwise turn its own failure into an endless wait.
+  assert args[args.index(str(turn.config)) - 1] == "--ro"
+  assert not _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True).refused_for_fullness
 
 
 @pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")

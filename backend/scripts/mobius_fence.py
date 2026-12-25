@@ -4,7 +4,8 @@
 Usage:
   mobius_fence.py --home DIR [--tmp DIR] [--rw PATH]... [--rw-links PATH]...
                   [--ro PATH]... [--cwd PATH]
-                  [--door HOST:PORT]... [--keep-env NAME]... [--guest-limits] -- CMD...
+                  [--door HOST:PORT]... [--keep-env NAME]...
+                  [--guest-limits [--full-mark FILE]] -- CMD...
   mobius_fence.py --check      # can this host build rooms? (JSON)
 
 A room is built only from unprivileged Linux features that work in an
@@ -545,6 +546,9 @@ class GuestTasks:
     self.budget, self.cap_level, self.line = budget, cap_level, line
     self.counted, self.full_until, self.closed = 1, 0.0, False
     self.supervisor = os.getpid()
+    # Made when the container's fullness, not this room's own budget, refuses
+    # a start: whoever ran the room reads it to know why its program failed.
+    self.full_mark: str | None = None
 
   @classmethod
   def for_container(cls) -> "GuestTasks":
@@ -572,7 +576,12 @@ class GuestTasks:
         return False
     if self.line is not None:
       used = _read_int(f"{self.cap_level}/pids.current")
-      if used is None or used >= self.line:
+      if used is None:
+        return False
+      if used >= self.line:
+        if self.full_mark is not None:
+          open(self.full_mark, "w").close()
+          self.full_mark = None
         return False
     return True
 
@@ -743,6 +752,7 @@ def run_in_room(
   keep_env: list[str] = (),
   rw_links: list[str] = (),
   guest_limits: bool = False,
+  full_mark: str | None = None,
 ) -> int:
   """Start ``command`` in the room and supervise its doors until it exits.
 
@@ -764,6 +774,7 @@ def run_in_room(
   tasks = None
   if guest_limits:
     tasks = GuestTasks.for_container()
+    tasks.full_mark = full_mark
     if _libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
       print("mobius-fence: refused to run, room unavailable: no subreaper", file=sys.stderr)
       return EXIT_ROOM_UNAVAILABLE
@@ -845,6 +856,7 @@ def main(argv: list[str]) -> int:
   parser.add_argument("--door", action="append", default=[], type=_host_port)
   parser.add_argument("--keep-env", action="append", default=[])
   parser.add_argument("--guest-limits", action="store_true")
+  parser.add_argument("--full-mark")
   parser.add_argument("--check", action="store_true")
   args = parser.parse_args(own)
   if args.check:
@@ -863,6 +875,7 @@ def main(argv: list[str]) -> int:
     keep_env=args.keep_env,
     rw_links=args.rw_links,
     guest_limits=args.guest_limits,
+    full_mark=args.full_mark,
   )
 
 
