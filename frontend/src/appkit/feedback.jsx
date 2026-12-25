@@ -1,12 +1,31 @@
-/* @mobius/ui feedback: Spinner, Alert, EmptyState, ErrorState, LoadingState.
-   */
-import { Archive, ExclamationMarkCircle } from '@openai/apps-sdk-ui/components/Icon'
-import { cx } from './internal.js'
+/* @mobius/ui feedback: Toast (ToastProvider + useToast), Banner, Alert,
+   Spinner, Skeleton, ProgressBar, EmptyState, ErrorState, LoadingState. */
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { Archive, ExclamationMarkCircle, X } from '@openai/apps-sdk-ui/components/Icon'
+import { cx, useIsoLayoutEffect } from './internal.js'
 
 export function Spinner({ size = 20, label = 'Loading', className }) {
   return (
     <span className={cx('m-spinner', className)} style={{ '--m-spinner': `${size}px` }}
       role={label ? 'status' : undefined} aria-label={label || undefined} aria-hidden={label ? undefined : 'true'} />
+  )
+}
+
+export function Skeleton({ width = '100%', height = 16, radius, className, style }) {
+  return <span className={cx('m-skeleton', className)} aria-hidden="true" style={{ width, height, borderRadius: radius, ...style }} />
+}
+
+/* value 0–100, or no value for "working, length unknown". */
+export function ProgressBar({ value, label = 'Progress', className }) {
+  const known = typeof value === 'number'
+  const pct = known ? Math.max(0, Math.min(100, value)) : undefined
+  return (
+    <div className={cx('m-progress', className)} role="progressbar" aria-label={label}
+      aria-valuemin={known ? 0 : undefined} aria-valuemax={known ? 100 : undefined} aria-valuenow={known ? Math.round(pct) : undefined}
+      data-indeterminate={known ? undefined : ''}>
+      <div className="m-progress__bar" style={{ width: known ? `${pct}%` : undefined }} />
+    </div>
   )
 }
 
@@ -21,6 +40,22 @@ export function Alert({ tone = 'info', title, children, actions, className }) {
         {children ? <div className="m-alert__body">{children}</div> : null}
         {actions ? <div className="m-alert__actions">{actions}</div> : null}
       </div>
+    </div>
+  )
+}
+
+/* A full-width line at the top of the app (offline, read-only, update). */
+export function Banner({ tone = 'info', children, action, onDismiss, dismissLabel = 'Dismiss', className }) {
+  return (
+    <div className={cx('m-banner', className)} data-tone={tone} role="status">
+      <span className="m-alert__mark" aria-hidden="true" />
+      <div className="m-alert__text">{children}</div>
+      {action}
+      {onDismiss ? (
+        <button type="button" className="m-btn" data-variant="ghost" data-size="sm" data-icon-only="" aria-label={dismissLabel} onClick={onDismiss}>
+          <X aria-hidden="true" />
+        </button>
+      ) : null}
     </div>
   )
 }
@@ -57,6 +92,87 @@ export function LoadingState({ label = 'Loading…', className }) {
     <div className={cx('m-state', className)} role="status" aria-live="polite">
       <Spinner size={24} label="" />
       <p className="m-state__body">{label}</p>
+    </div>
+  )
+}
+
+/* Toasts: one region per app, polite, at the bottom above the navigation.
+   const toast = useToast(); toast.show('Saved', { tone: 'success', action: { label: 'Undo', onClick } }) */
+const ToastContext = createContext(null)
+
+/* An open <dialog> covers the page and makes it inert, toasts included, so
+   they move into it while it is open. */
+function openDialog() {
+  return document.activeElement?.closest('dialog[open]') || [...document.querySelectorAll('dialog[open]')].at(-1) || null
+}
+
+export function ToastProvider({ children, duration = 4000 }) {
+  const [items, setItems] = useState([])
+  const [dialog, setDialog] = useState(null)
+  const timers = useRef(new Map())
+  const dismiss = useCallback((id) => {
+    setItems((list) => list.filter((t) => t.id !== id))
+    clearTimeout(timers.current.get(id)); timers.current.delete(id)
+  }, [])
+  const wait = useCallback((id, timeout) => {
+    clearTimeout(timers.current.get(id))
+    if (timeout) timers.current.set(id, setTimeout(() => dismiss(id), timeout))
+  }, [dismiss])
+  const show = useCallback((text, { tone, action, timeout = duration } = {}) => {
+    const id = Math.random().toString(36).slice(2)
+    setItems((list) => [...list.slice(-2), { id, text, tone, action, timeout }])
+    wait(id, timeout)
+    return id
+  }, [wait, duration])
+  const hold = () => timers.current.forEach((timer) => clearTimeout(timer))
+  const resume = () => items.forEach((t) => wait(t.id, t.timeout))
+  // A pressed button leaves with its toast and says no blur: start the rest here.
+  const done = (id) => { resume(); dismiss(id) }
+  useEffect(() => {
+    const running = timers.current
+    return () => running.forEach((timer) => clearTimeout(timer))
+  }, [])
+  const any = items.length > 0
+  useIsoLayoutEffect(() => {
+    if (!any) return undefined
+    const follow = () => setDialog(openDialog())
+    follow()
+    const watch = new MutationObserver(follow)
+    watch.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] })
+    return () => watch.disconnect()
+  }, [any])
+  const api = useMemo(() => ({ show, dismiss }), [show, dismiss])
+  const region = (
+    <div className="m-toasts" role="region" aria-label="Notifications" aria-live="polite"
+      onPointerEnter={hold} onPointerLeave={resume} onFocus={hold} onBlur={resume}>
+      {items.map((t) => (
+        <div key={t.id} className="m-toast" data-tone={t.tone} role={t.tone === 'danger' ? 'alert' : 'status'}>
+          <span className="m-toast__mark" aria-hidden="true" />
+          <span className="m-toast__text">{t.text}</span>
+          {t.action ? <button type="button" className="m-btn" data-variant="ghost" data-size="sm" onClick={() => { t.action.onClick?.(); done(t.id) }}>{t.action.label}</button> : null}
+          <button type="button" className="m-btn" data-variant="ghost" data-size="sm" data-icon-only="" aria-label="Dismiss" onClick={() => done(t.id)}><X aria-hidden="true" /></button>
+        </div>
+      ))}
+    </div>
+  )
+  return (
+    <ToastContext.Provider value={api}>
+      {children}
+      {dialog ? createPortal(region, dialog) : region}
+    </ToastContext.Provider>
+  )
+}
+export function useToast() {
+  const ctx = useContext(ToastContext)
+  if (!ctx) throw new Error('useToast needs <ToastProvider> (AppShell apps wrap their root in it).')
+  return ctx
+}
+export function Toast({ tone, children, onDismiss }) {
+  return (
+    <div className="m-toast" data-tone={tone} role="status" style={{ position: 'static' }}>
+      <span className="m-toast__mark" aria-hidden="true" />
+      <span className="m-toast__text">{children}</span>
+      {onDismiss ? <button type="button" className="m-btn" data-variant="ghost" data-size="sm" data-icon-only="" aria-label="Dismiss" onClick={onDismiss}><X aria-hidden="true" /></button> : null}
     </div>
   )
 }

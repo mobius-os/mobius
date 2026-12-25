@@ -11,17 +11,17 @@ ensureStyles()
 
 export { VERSION, ensureStyles }
 export { KIT_CSS } from './styles.js'
-export { AppShell, AppHeader, PageHeader, ContentContainer, Section, Stack, Grid } from './layout.jsx'
+export { AppShell, AppHeader, PageHeader, ContentContainer, Section, Stack, Grid, SplitPane, Toolbar, BottomNavigation } from './layout.jsx'
 export { Button, IconButton, Field, Input, Textarea, SearchField, Select, Checkbox, RadioGroup, Radio, Switch, Slider, SegmentedControl, Tabs, Tab, TabPanel } from './controls.jsx'
-export { Card, List, ListRow, AppIcon, Badge, StatusIndicator } from './content.jsx'
+export { Card, List, ListRow, Avatar, AppIcon, Badge, StatusIndicator, Divider, Table, CodeBlock, FilePreview } from './content.jsx'
 export { Modal, BottomSheet, ConfirmDialog, Popover, DropdownMenu, ContextMenu, Tooltip } from './overlays.jsx'
-export { Alert, Spinner, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
+export { Toast, ToastProvider, useToast, Banner, Alert, Spinner, Skeleton, ProgressBar, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
 
 /* The component list, for a catalogue and checks. */
 export const COMPONENTS = {
-  layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid'],
+  layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid', 'SplitPane', 'BottomNavigation', 'Toolbar'],
   controls: ['Button', 'IconButton', 'Field', 'Input', 'Textarea', 'SearchField', 'Select', 'Checkbox', 'RadioGroup', 'Radio', 'Switch', 'Slider', 'SegmentedControl', 'Tabs'],
-  content: ['Card', 'List', 'ListRow', 'AppIcon', 'Badge', 'StatusIndicator'],
+  content: ['Card', 'List', 'ListRow', 'Avatar', 'AppIcon', 'Badge', 'StatusIndicator', 'Divider', 'Table', 'CodeBlock', 'FilePreview'],
   overlays: ['Modal', 'ConfirmDialog', 'BottomSheet', 'Popover', 'DropdownMenu', 'ContextMenu', 'Tooltip'],
-  feedback: ['Alert', 'Spinner', 'EmptyState', 'ErrorState', 'LoadingState'],
+  feedback: ['Toast', 'Banner', 'Alert', 'Spinner', 'Skeleton', 'ProgressBar', 'EmptyState', 'ErrorState', 'LoadingState'],
 }

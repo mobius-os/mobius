@@ -29,18 +29,21 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
 
 ## Parts
 
-Every part takes `className` and passes other props to its element.
+Every part takes `className`; the ones built on one element pass other props to it.
 
 ### Layout
 | Part | Props |
 |---|---|
-| `AppShell` | `header`, `width` (`read`/`wide`/`full`), `children`, `bodyClassName`, `bodyRef`. Root of the app. |
+| `AppShell` | `header`, `bottomNav`, `width` (`read`/`wide`/`full`), `children`, `bodyClassName`, `bodyRef`. Root of the app, holds the toast region. |
 | `AppHeader` | `title`, `subtitle`, `icon` (34px slot), `actions`, `as` (h1), children = a row below that stays in place (tabs, search). Title at 62px from the edge. A screen opened from another one gives `back={{ label, onClick }}` instead of a title, and starts its content with `<PageHeader large>`. |
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
 | `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as` |
 | `Grid` | `min` column width (160), `gap` |
+| `SplitPane` | `side`, `show` (`main`/`side` when narrow), `sideWidth` (320) |
+| `Toolbar` | `label`; `Toolbar.Spacer` pushes the rest to the end |
+| `BottomNavigation` | `items` `[{ id, label, icon }]`, `value`, `onChange(id)`, `label` |
 
 ### Controls
 | Part | Props |
@@ -63,9 +66,14 @@ Every part takes `className` and passes other props to its element.
 |---|---|
 | `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
 | `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row, e.g. `Switch`) |
+| `Avatar` | `name` (initials), `src`, `size` (32) |
 | `AppIcon` | `name`, `src`, `size` (40) |
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
 | `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |
+| `Divider` | `orientation` |
+| `Table` | `columns` `[{ key, label, numeric, render }]`, `rows`, `caption`, `empty` |
+| `CodeBlock` | `code`, `language`, `title`, `copy` |
+| `FilePreview` | `name`, `size` (bytes), `src`, `meta`, `actions` |
 
 ### Overlays
 | Part | Props |
@@ -81,8 +89,12 @@ Every part takes `className` and passes other props to its element.
 ### Feedback
 | Part | Props |
 |---|---|
+| `useToast()` | `show(text, { tone, action: { label, onClick }, timeout })`, `dismiss(id)`; inside `AppShell` (or `ToastProvider`). Shown above an open dialog; waits while it is hovered or focused. |
+| `Banner` | `tone`, `action`, `onDismiss`, `dismissLabel` |
 | `Alert` | `tone` `info`/`success`/`warning`/`danger`, `title`, `actions` |
 | `Spinner` | `size`, `label` |
+| `Skeleton` | `width`, `height`, `radius` |
+| `ProgressBar` | `value` 0–100 (none: indeterminate), `label` |
 | `EmptyState` | `title`, `icon`, `actions`, children (one line of help) |
 | `ErrorState` | `title`, `onRetry`, `retryLabel`, `actions` |
 | `LoadingState` | `label` |

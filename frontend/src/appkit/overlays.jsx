@@ -1,5 +1,8 @@
 /* @mobius/ui overlays: Modal, BottomSheet, ConfirmDialog, Popover,
-   DropdownMenu, ContextMenu, Tooltip. */
+   DropdownMenu, ContextMenu, Tooltip.
+   Modal and BottomSheet use the native <dialog> in the top layer: the page
+   behind is inert, Tab stays inside, Escape closes, and focus goes back to
+   what opened it. Menus keep arrow keys, Home/End, Escape and Tab-to-close. */
 import { cloneElement, forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from '@openai/apps-sdk-ui/components/Icon'

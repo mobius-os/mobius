@@ -1,19 +1,24 @@
-/* @mobius/ui layout: AppShell, AppHeader, PageHeader, ContentContainer,
-   Section, Stack, Grid. */
-import { forwardRef } from 'react'
+/* @mobius/ui layout: the frame of an app (AppShell, AppHeader, BottomNavigation)
+   and the blocks inside it (PageHeader, ContentContainer, Section, Stack, Grid,
+   SplitPane, Toolbar). */
+import { forwardRef, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
-import { cx } from './internal.js'
+import { cx, rovingKeyDown } from './internal.js'
+import { ToastProvider } from './feedback.jsx'
 
-/* The app's root: full height, the theme's page colour and
-   font, a body that scrolls under a sticky header. `width` is the column its
-   header and content share: "read" (760px, default), "wide"
+/* The app's root (it also holds the toast region, so useToast works inside): full height, the theme's page colour and font, a body that
+   scrolls under a sticky header, and room for a bottom navigation. `width` is
+   the column its header and content share: "read" (760px, default), "wide"
    (1100px) or "full". `bodyRef` is the scrolling body. */
-export const AppShell = forwardRef(function AppShell({ header, width = 'read', children, className, bodyClassName, bodyRef, ...rest }, ref) {
+export const AppShell = forwardRef(function AppShell({ header, bottomNav, width = 'read', children, className, bodyClassName, bodyRef, ...rest }, ref) {
   return (
-    <div ref={ref} className={cx('m-app', className)} data-width={width === 'read' ? undefined : width} {...rest}>
-      {header}
-      <main ref={bodyRef} className={cx('m-app__body', bodyClassName)}>{children}</main>
-    </div>
+    <ToastProvider>
+      <div ref={ref} className={cx('m-app', className)} data-width={width === 'read' ? undefined : width} data-bottom-nav={bottomNav ? '' : undefined} {...rest}>
+        {header}
+        <main ref={bodyRef} className={cx('m-app__body', bodyClassName)}>{children}</main>
+        {bottomNav}
+      </div>
+    </ToastProvider>
   )
 })
 
@@ -99,4 +104,37 @@ export function Stack({ direction = 'column', gap = 3, align, justify, className
 
 export function Grid({ min = 160, gap = 3, className, style, children, ...rest }) {
   return <div className={cx('m-grid', className)} style={{ '--m-grid-min': `${min}px`, '--m-grid-gap': GAP[gap] ?? GAP[3], ...style }} {...rest}>{children}</div>
+}
+
+/* Side list + main view. In a narrow frame only one shows: `show` says which. */
+export function SplitPane({ side, children, show = 'main', sideWidth = 320, className, style, ...rest }) {
+  return (
+    <div className={cx('m-split', className)} data-show={show} style={{ '--m-split-side': `${sideWidth}px`, ...style }} {...rest}>
+      <div className="m-split__side">{side}</div>
+      <div className="m-split__main">{children}</div>
+    </div>
+  )
+}
+
+export function Toolbar({ children, className, label, ...rest }) {
+  return <div role={label ? 'group' : undefined} aria-label={label} className={cx('m-toolbar', className)} {...rest}>{children}</div>
+}
+Toolbar.Spacer = function ToolbarSpacer() { return <span className="m-toolbar__spacer" /> }
+
+/* items: [{ id, label, icon }]. Arrow keys move between items. */
+export function BottomNavigation({ items, value, onChange, label = 'Sections', className }) {
+  const refs = useRef([])
+  return (
+    <nav className={cx('m-bottom-nav', className)} aria-label={label}
+      onKeyDown={(e) => rovingKeyDown(e, refs.current)}>
+      {items.map((item, i) => (
+        <button key={item.id} type="button" ref={(el) => { refs.current[i] = el }}
+          className="m-bottom-nav__item" aria-current={item.id === value ? 'page' : undefined}
+          onClick={() => onChange?.(item.id)}>
+          {item.icon}
+          <span>{item.label}</span>
+        </button>
+      ))}
+    </nav>
+  )
 }
