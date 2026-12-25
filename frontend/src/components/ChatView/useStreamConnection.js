@@ -172,7 +172,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   steered_into_turn     THE CUT. The transcript split has committed: the
  *                         pre-steer assistant segment is sealed and the
  *                         steered user row(s) are in the transcript
- *                         { ts, content, messages }. Published by the live
+ *                         { messages }. Published by the live
  *                         provider handle at its durable seal. Notifies caller
  *                         so it promotes the live stream into its own message,
  *                         re-bases streamItems for the continuation, and
@@ -219,7 +219,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when the backend is about to promote queued follow-ups; `ts`
  *   identifies the first pending entry in the promoted group and `message`
  *   is the backend-authoritative combined user message when available.
- * @param {(info: {ts: number|null, content: string, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
+ * @param {(info: {messages: Array<object>, assistantMessageId: string|null, sealedItems: Array<object>|null, nextAssistantMessageId: string|null, items: Array<object>, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
  *   Fired when the steer's transcript split has COMMITTED. The caller seals the
  *   live stream into its own message, drops the queued-tray entry, and renders
  *   the steered message inline.
@@ -1535,9 +1535,7 @@ export default function useStreamConnection(chatId, {
             } else {
               streamTurnOwnerRef.current = newStreamTurnOwner()
               onSteeredIntoTurnRef.current?.({
-                ts: event.ts ?? null,
-                content: event.content || '',
-                messages: Array.isArray(event.messages) ? event.messages : null,
+                messages: Array.isArray(event.messages) ? event.messages : [],
                 assistantMessageId: event.assistant_message_id || null,
                 sealedItems: Array.isArray(event.sealed_items)
                   ? event.sealed_items.filter(Boolean)
