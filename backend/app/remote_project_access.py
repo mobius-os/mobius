@@ -199,13 +199,7 @@ def _end_here(invite_id: str) -> _Due | None:
     # it, and so do the tickets of runs still in progress there.
     agent_relay.forget_grant(db, invite_id)
     due = _live_access(row)
-    # The same project accepted twice, from before a newer invitation took the
-    # older one's place: they are still in it through the other.
-    elsewhere = due is not None and db.query(invites.id).filter(
-      invites.from_host == row.from_host, invites.remote_project_id == row.remote_project_id,
-      invites.status == "accepted", invites.id != row.id,
-    ).first() is not None
-    if due is None or elsewhere:
+    if due is None:
       db.delete(row)
       db.commit()
       return None

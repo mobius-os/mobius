@@ -2325,15 +2325,15 @@ def live_handle_members(db: Session, project_id: str, handle: str | None):
 
 def member_host(member: models.ProjectMember) -> str | None:
   """The Möbius a member joined from, once it has registered here as their
-  relay (``project_agent_relay``). Unlike their @handle, which can be renamed
-  and given to someone else, it shows a later invitation reaches the same
-  person."""
+  relay (``project_agent_relay``). It is the member's own word: only an
+  invitation delivered there shows that it is theirs."""
   return urlsplit(member.relay_url).netloc.lower() if member.relay_url else None
 
 
 def other_places(db: Session, member: models.ProjectMember) -> set[str]:
   """The other live memberships of the same person: their @handle, from the
-  same Möbius."""
+  same Möbius. Only for a member whose Möbius an invitation was delivered to
+  (``member_host``)."""
   host = member_host(member)
   return {
     str(row.id) for row in live_handle_members(db, member.project_id, member.handle)
@@ -2491,24 +2491,20 @@ def end_project_membership(
   """End one person's membership: the owner removed them, which also ends any
   other way in their @handle has (a second membership, an invitation not used
   yet), or they left (``project_member_access``; ``left_at_epoch`` is the
-  ``token_epoch`` of the pass they left with), which ends only what is theirs:
-  a leave can arrive long after they left, and the owner may have invited them
-  again since. False when it had already ended meanwhile, by another tab or
-  the other of the two: that one ended it, and said so. False too for a leave
-  overtaken by their coming back, which ends nothing. From a synchronous
-  route."""
+  ``token_epoch`` of the pass they left with), which ends only the place that
+  pass opens: a leave can arrive long after they left, and the owner may have
+  invited them again since. False when it had already ended meanwhile, by
+  another tab or the other of the two: that one ended it, and said so. False
+  too for a leave overtaken by their coming back, which ends nothing. From a
+  synchronous route."""
   by_owner = left_at_epoch is None
   if not by_owner and not stage_end_places(db, {str(member.id)}, at_epoch=left_at_epoch):
     db.rollback()
     return False
   places = {str(member.id)}
-  if member.handle:
-    places |= (
-      {str(row.id) for row in live_handle_members(db, project_id, member.handle)} if by_owner
-      else other_places(db, member)
-    )
-    if by_owner:
-      withdraw_handle_invites(db, project_id, f"@{member.handle}")
+  if by_owner and member.handle:
+    places |= {str(row.id) for row in live_handle_members(db, project_id, member.handle)}
+    withdraw_handle_invites(db, project_id, f"@{member.handle}")
   ended = stage_end_places(db, places)
   _revoke_member_links(db, str(member.id))
   db.commit()

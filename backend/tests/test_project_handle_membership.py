@@ -203,13 +203,28 @@ def test_accepting_again_makes_one_place_of_two_with_the_chats_of_both(client, a
   assert not [row.title for row in db.query(models.Notification) if "left" in row.title]
 
 
-def test_accepting_again_never_takes_over_another_persons_place_or_chats(client, auth, db, peers, project, monkeypatch):
-  """An earlier @bob, on another Möbius, still in the project."""
+def _two_people(client, auth, db, peers, project, monkeypatch):
+  """An earlier @bob, on another Möbius, and the one who has the @handle now,
+  each in the project."""
   theirs, mine = _join_twice(client, auth, db, peers, project, monkeypatch)
-  chat, own = _chat(client, auth, theirs), _chat(client, auth, mine)
-  token = _token(db, theirs)
   earlier = db.query(models.ProjectMember).filter_by(project_id=project).order_by(models.ProjectMember.joined_at).first()
   earlier.relay_url = "https://earlier-bob.example/relay"
+  db.commit()
+  return theirs, mine
+
+
+def _register(client, project, token, url):
+  return client.post(
+    f"/api/projects/{project}/agent-relay", headers={"Authorization": f"Bearer {token}"},
+    json={"url": url, "secret": "s" * 43},
+  )
+
+
+def test_accepting_again_never_takes_over_another_persons_place_or_chats(client, auth, db, peers, project, monkeypatch):
+  theirs, mine = _two_people(client, auth, db, peers, project, monkeypatch)
+  chat, own = _chat(client, auth, theirs), _chat(client, auth, mine)
+  token = _token(db, theirs)
+  # The earlier Bob's own Möbius keeps this, not the one accepting.
   db.query(models.ReceivedProjectInvite).filter_by(id=theirs).delete()
   db.commit()
   now = _join(client, auth, peers, project)
@@ -218,6 +233,55 @@ def test_accepting_again_never_takes_over_another_persons_place_or_chats(client,
   assert _opens(client, project, token) == 200
   db.expire_all()
   assert db.get(models.Chat, chat).deleted_at is None
+
+
+def test_naming_another_persons_mobius_before_accepting_opens_none_of_their_chats(
+  client, auth, db, peers, project, monkeypatch,
+):
+  """Which Möbius is theirs is a member's own word, given at any time."""
+  theirs, mine = _two_people(client, auth, db, peers, project, monkeypatch)
+  chat = _chat(client, auth, theirs)
+  _send(client, auth, peers, project)
+  assert _register(client, project, _token(db, mine), "https://earlier-bob.example/relay").status_code == 200
+  now = _accept(client, auth, peers)
+  assert _chats(client, auth, now) == []
+  opened = client.post(
+    f"/api/projects/{project}/guest-chats/{chat}/embed-capability",
+    headers={"Authorization": f"Bearer {_token(db, now)}"}, json={"instance_id": "guest-instance-0001"},
+  )
+  assert opened.status_code == 404
+
+
+def test_registering_the_same_mobius_again_before_accepting_keeps_the_place(client, auth, db, peers, project):
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  _send(client, auth, peers, project)
+  same = db.query(models.ProjectMember).filter_by(project_id=project).one().relay_url
+  assert _register(client, project, _token(db, first), same).status_code == 200
+  assert _chats(client, auth, _accept(client, auth, peers)) == [chat]
+
+
+def test_an_invitation_sent_while_a_mobius_is_being_registered_is_untied_too(
+  client, auth, db, peers, project, monkeypatch,
+):
+  """The check of the address asks the network, and can be made to take long."""
+  theirs, mine = _two_people(client, auth, db, peers, project, monkeypatch)
+  chat, token = _chat(client, auth, theirs), _token(db, mine)
+  own = db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project, models.ProjectMember.relay_url.notlike("%earlier-bob%"),
+  ).one().relay_url
+  assert _register(client, project, token, "https://earlier-bob.example/first").status_code == 200
+  earlier = "https://earlier-bob.example/second"
+
+  def slow(url):
+    if url == earlier:
+      assert _register(client, project, token, own).status_code == 200
+      _send(client, auth, peers, project)
+
+  monkeypatch.setattr(project_agent_relay, "validate_url_safe", slow)
+  assert _register(client, project, token, earlier).status_code == 200
+  monkeypatch.setattr(project_agent_relay, "validate_url_safe", lambda _url: None)
+  assert chat not in _chats(client, auth, _accept(client, auth, peers))
 
 
 def test_removing_someone_who_is_in_twice_ends_every_way_in(client, auth, db, peers, project):
@@ -488,20 +552,30 @@ def test_coming_back_under_a_new_handle_ends_the_place_under_the_old_one(
   assert _people(client, auth, project) == ([], [])
 
 
-def test_leaving_never_ends_another_persons_place_under_the_same_handle(client, auth, db, peers, project):
-  """Two people who had @bob in turn, each in the project since before one place ended the other."""
-  invite_id = _join(client, auth, peers, project)
-  mine = db.query(models.ProjectMember).filter_by(project_id=project).one()
-  for name, url in (("other", "https://other.example/relay"), ("mine-too", mine.relay_url)):
-    db.add(models.ProjectMember(
-      id=name, project_id=project, display_name="@bob", role="maintainer", token_epoch=0, handle="bob", relay_url=url,
-      joined_at=now_naive_utc(),
-    ))
-  db.commit()
-  _leave(client, auth, invite_id)
+@pytest.mark.parametrize("claimed", [None, "https://earlier-bob.example/relay"])
+def test_leaving_never_ends_another_persons_place(client, auth, db, peers, project, monkeypatch, claimed):
+  """An earlier @bob is still in the project, whatever Möbius the one who has
+  the @handle now says is theirs."""
+  theirs, mine = _two_people(client, auth, db, peers, project, monkeypatch)
+  chat, token = _chat(client, auth, theirs), _token(db, theirs)
+  if claimed:
+    assert _register(client, project, _token(db, mine), claimed).status_code == 200
+  _leave(client, auth, mine)
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert _opens(client, project, token) == 200
   db.expire_all()
-  live = [row.id for row in db.query(models.ProjectMember).filter_by(project_id=project, revoked_at=None)]
-  assert live == ["other"]
+  assert db.get(models.Chat, chat).deleted_at is None
+
+
+def test_each_place_of_someone_in_the_project_twice_ends_as_they_leave_it(
+  client, auth, db, peers, project, monkeypatch,
+):
+  first, second = _join_twice(client, auth, db, peers, project, monkeypatch)
+  _leave(client, auth, second)
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert [row["id"] for row in _received(client, auth)] == [first]
+  _leave(client, auth, first)
+  assert _people(client, auth, project) == ([], [])
 
 
 def test_coming_back_forgets_a_leave_not_yet_told(client, auth, db, peers, project):

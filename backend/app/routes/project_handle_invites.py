@@ -29,7 +29,8 @@ waiting, on both sides, and accepting one while already a member opens the
 place they have (for someone whose Möbius lost its access) rather than a
 second one that removing them would miss. A @handle can pass to someone else,
 so it alone never opens a place: the invitation must have been delivered to
-the same Möbius the place belongs to (``projects.member_host``). Otherwise the
+the same Möbius the place belongs to (``projects.member_host``), and the member
+must not have named another one since (``project_agent_relay``). Otherwise the
 place under that @handle ends, and a new one begins.
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
@@ -313,7 +314,10 @@ async def send_handle_invite(
 
   def tie_to_place(hosts: set[str]) -> None:
     """Whoever uses the invitation does so from one of ``hosts``. When that is
-    a single Möbius already in the project, it opens the place it has."""
+    a single Möbius already in the project, it opens the place it has. The
+    lock keeps a member from naming another Möbius in between."""
+    db.commit()
+    db.execute(text("BEGIN IMMEDIATE"))
     place = next(
       (m for m in live_handle_members(db, project.id, handle) if member_host(m) in hosts), None,
     ) if len(hosts) == 1 else None
