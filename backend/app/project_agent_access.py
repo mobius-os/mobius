@@ -154,6 +154,43 @@ def runs_before_room(db: Any, chat: Any) -> set[str]:
   )}
 
 
+def room_runs(db: Any, chat_id: str) -> Any | None:
+  """Selects a chat's runs in the project's room; None while its agent has
+  the owner's whole reach. The room's agent may know only what these asked:
+  before its first turn there is saved it asked nothing."""
+  from sqlalchemy import false, or_, select
+  from app import models
+  chat = db.query(
+    models.Chat.id, models.Chat.project_id, models.Chat.created_by_app_id, models.Chat.room_start,
+  ).filter(models.Chat.id == chat_id).first()
+  access = None if chat is None else _room_access(db, chat)
+  if access is None:
+    return None
+  first = _first_room_run(db, chat) if (chat.room_start or {}).get("access") == access else None
+  runs = select(models.ChatRun.id).where(models.ChatRun.chat_id == chat.id)
+  if first is None:
+    return runs.where(false())
+  return runs.where(or_(
+    models.ChatRun.id == first.id, models.ChatRun.started_at > first.started_at,
+  ))
+
+
+def _first_room_run(db: Any, chat: Any) -> Any | None:
+  """The run that entered the room. A place saved by the 0144 migration does
+  not name it, but starts at its message or its reply."""
+  from app import models
+  from app.chat_message_identity import assistant_message_run_id
+  start = chat.room_start
+  if start.get("run"):
+    return db.get(models.ChatRun, start["run"])
+  for seq in (start["rows"], start["rows"] + 1):
+    row = transcript_rows.at(db, chat.id, seq) or {}
+    if row.get("role") == "assistant":
+      run_id = assistant_message_run_id(row.get("id"))
+      return db.get(models.ChatRun, run_id) if run_id else None
+  return None
+
+
 def place_in_room(
   db: Any, chat: Any, run_id: str, earlier: int, cid: str | None,
 ) -> dict[str, Any] | None:

@@ -3648,6 +3648,20 @@ def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: b
   )
 
 
+def _answers_for_room(db, chat_row, cid: str | None, content: str) -> str:
+  """This turn's message as a shared project's agent gets it: an answer to a
+  request from before the project was shared leaves out both. Answers given in
+  one batch are saved as separate rows, from the one named ``cid`` on."""
+  from app.owner_input_requests import answer_for_agent
+  first = transcript_rows.client_message_seq(db, chat_row, cid) if cid else None
+  if first is None:
+    return content
+  for row in transcript_rows.history(chat_row)[first:]:
+    if row.get("continuation_reason") == "question_answer" and row.get("content"):
+      content = content.replace(row["content"], answer_for_agent(db, chat_row.id, row))
+  return content
+
+
 def _reseed_context(chat_id: str, resumed_context: str | None,
                     *, resumed: bool) -> str | None:
   """The history a resumed Codex thread is reseeded with if the runner finds
@@ -6987,6 +7001,8 @@ async def _run_chat_impl_with_db(
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
     room_place = project_agent_access.place_in_room(
       db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
+    raw_user_message = user_message = _answers_for_room(
+      db, chat_row, messages[-1].cid, raw_user_message)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7175,7 +7191,7 @@ async def _run_chat_impl_with_db(
       # It covers the whole chat and its note, also what this agent must not
       # get, so it gets its own part of the conversation instead.
       compaction_brief = _conversation_since(
-        chat_row, first=room_unseen, history_rows=len(messages) - 1,
+        db, chat_row, first=room_unseen, history_rows=len(messages) - 1,
         without_runs=project_agent_access.runs_before_room(db, chat_row))
     if compaction_brief:
       # A direct handover carries owner and assistant text word for word, so
