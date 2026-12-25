@@ -808,7 +808,7 @@
   ]
  },
  "The agent stopped before finishing": {
-  "label": "Agent stopped",
+  "label": "Agent did not finish",
   "headline": "The agent stopped before it finished. Run it again",
   "waiting_on": "",
   "actions": [

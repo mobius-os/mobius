@@ -79,7 +79,8 @@ test('the created project’s summary takes focus, with its Close and Copy link 
 test('two types with one name are told apart by their app and what they make', { skip }, async () => {
   const { page } = await open()
   const types = page.getByRole('radio')
-  assert.equal(await types.count(), 3)
+  // Blank, the two Websites, and LaTeX to download.
+  assert.equal(await types.count(), 4)
   for (const [name, about] of [['Website · Web Studio', 'A page you can publish.'], ['Website · Shopkeeper', 'A shop with a cart.']]) {
     const type = page.getByRole('radio', { name, exact: true })
     assert.equal(await type.evaluate(node => document.getElementById(node.getAttribute('aria-describedby')).textContent), about)

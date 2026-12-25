@@ -24,6 +24,7 @@ from app import (
 from app.agent_roles import AgentKey, AgentRole, Room
 from app.platform_tools import DELETION_TOOL_NAMES
 from app.project_agent_access import PACKAGES, SHARED_ROLE, ProjectRoom
+from app.timeutil import now_naive_utc
 
 FENCE = Path(agent_roles.FENCE_SCRIPT)
 
@@ -66,8 +67,8 @@ def _trust(client, auth_headers, project_id):
   assert response.status_code == 204, response.text
 
 
-def _chat_with_run(db, project_id, provider="claude"):
-  chat = chat_writer.create_chat(
+def _chat_with_run(db, project_id, provider="claude", chat=None):
+  chat = chat or chat_writer.create_chat(
     id=str(uuid.uuid4()), title="Project chat", messages=[], project_id=project_id,
   )
   db.add(chat)
@@ -81,9 +82,9 @@ def _chat_with_run(db, project_id, provider="claude"):
   return chat, run
 
 
-def _room_key(db, project_id, role, *tools, provider="claude"):
+def _room_key(db, project_id, role, *tools, provider="claude", chat=None):
   owner = db.query(models.Owner).first()
-  chat, run = _chat_with_run(db, project_id, provider)
+  chat, run = _chat_with_run(db, project_id, provider, chat)
   key = tokens.create_agent_token(
     chat.id, owner.username, owner.token_epoch, run_id=run.id,
     grant=AgentKey.claims_for(AgentRole(role, tools, ""), provider, project=project_id),
@@ -157,6 +158,66 @@ def _pkey(role, *tools):
   return AgentKey(0, role, frozenset(tools), "claude", "c", "r", "p1")
 
 
+def _link_guests_chat(client, auth):
+  """The project and chat id of a guest who joined by link."""
+  project = _project(client, auth)
+  invite = client.post(
+    f"/api/projects/{project['id']}/invites", headers=auth, json={"invitee_name": "Sam"},
+  ).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  chat_id = client.post(
+    f"/api/projects/{project['id']}/guest-chats",
+    headers={"Authorization": f"Bearer {joined['access_token']}"},
+  ).json()["id"]
+  return project, chat_id
+
+
+@pytest.mark.asyncio
+async def test_a_link_guest_is_told_when_the_owners_ai_is_not_connected(client, auth, db, monkeypatch):
+  """Their chat runs on the owner's sign-in, so "open Settings" would be wrong."""
+  from app import agent_gateway
+  from app.chat_transcript import materialized_messages
+  from tests.test_retired_provider_sessions import _Provider
+  _project_view, chat_id = _link_guests_chat(client, auth)
+  monkeypatch.setattr(_Provider, "check_auth", lambda *_args: "Not signed in. Open Settings.", raising=False)
+  with pytest.raises(ValueError):  # no agent was started
+    await _run_turn(chat_id, monkeypatch)
+  db.expire_all()
+  last = list(materialized_messages(db.get(models.Chat, chat_id)))[-1]
+  assert last["blocks"][-1]["message"] == agent_gateway.OWNER_AI_NOT_CONNECTED
+
+
+@pytest.mark.parametrize("refused_by", ["refresh", "provider"])
+def test_a_link_guest_is_told_when_the_owners_sign_in_ends_during_the_turn(client, auth, db, monkeypatch, refused_by):
+  """The check before the turn sees only that a sign-in is stored."""
+  import httpx
+  from app import agent_gateway, chat as chat_module, providers
+  refusal = httpx.Response(400, request=httpx.Request("POST", "https://login.example/token"))
+
+  async def token(_data_dir):
+    if refused_by == "refresh":
+      raise httpx.HTTPStatusError("no", request=refusal.request, response=refusal)
+    return "stored-token"
+  real = httpx.AsyncClient
+  monkeypatch.setattr(providers, "claude_access_token", token)
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: real(
+    transport=httpx.MockTransport(lambda _request: httpx.Response(401, json={"error": "revoked"})),
+  ))
+
+  def told(key):
+    answer = client.post("/api/agent-gateway/v1/messages", headers={"Authorization": f"Bearer {key}"}, json={"messages": []})
+    assert answer.status_code == 403, answer.text
+    return answer.json()["error"]["message"]
+  project, chat_id = _link_guests_chat(client, auth)
+  sentence = told(_room_key(db, project["id"], "edit", "ask", PACKAGES, "web", chat=db.get(models.Chat, chat_id))[0])
+  assert sentence == agent_gateway.OWNER_AI_NOT_CONNECTED
+  assert chat_module.turn_failure_block(f"API Error: 403 {sentence}") == {"type": "error", "message": sentence}
+  # The owner, in a chat of their own there, can reconnect it.
+  assert "Reconnect it in Settings there" in told(_room_key(db, project["id"], "edit", "ask", PACKAGES, "web")[0])
+
+
 @pytest.mark.parametrize(
   "key, method, path, allowed",
   [
@@ -177,6 +238,33 @@ def test_a_project_key_reaches_only_its_allow_list(key, method, path, allowed):
   assert key.may_call(method, path) is allowed
 
 
+def test_an_agent_in_a_shared_project_finishes_its_own_chats_goal(client, auth, db):
+  from tests.goal_fixtures import persist_goal_fixture
+
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  key, chat, run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web")
+  _other_key, other, other_run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web")
+  for row in (run, other_run):
+    row.goal_id, row.goal_objective = f"goal-{row.id}", "Build the site"
+    persist_goal_fixture(db, row)
+  db.commit()
+  bearer = {"Authorization": f"Bearer {key}"}
+  # Another agent's Goal in the same project is not its to settle.
+  refused = client.post(f"/api/chats/{other.id}/goal/update", headers=bearer, json={"complete": True})
+  assert refused.status_code == 403
+  named = client.post(
+    f"/api/chats/{chat.id}/goal/update", headers=bearer,
+    json={"complete": True, "goal_id": other_run.goal_id},
+  )
+  assert named.status_code == 404
+  done = client.post(f"/api/chats/{chat.id}/goal/update", headers=bearer, json={"complete": True})
+  assert done.status_code == 200, done.text
+  db.expire_all()
+  assert db.get(models.ChatGoal, run.goal_id).status == "completed"
+  assert db.get(models.ChatGoal, other_run.goal_id).status == "open"
+
+
 def test_only_a_bearer_naming_its_project_is_a_room_key():
   plain = {"sub": "owner", "agent_chat": "c", "agent_run": "r", "agent_role": "read"}
   assert AgentKey.from_claims(plain) is None
@@ -188,28 +276,30 @@ def test_only_a_bearer_naming_its_project_is_a_room_key():
   assert app_key.project == "" and app_key.subject == "app:4"
 
 
-def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp_path):
+def test_the_project_prompt_states_its_reach(tmp_path):
   from app.agent_roles import Room
   role = AgentRole("read", ("ask",), "")
   room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files", outbox=tmp_path / "out")
   prompt = project_agent_access.system_prompt(
-    role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
+    role, project_name="Game", room=room, custom=None,
   )
+  assert "finish it with update_goal" in prompt
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
-  assert "<project_context>" in prompt and "owner_input" in prompt
+  assert "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
     room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2", outbox=tmp_path / "o2"),
-    context="<project_context>secret</project_context>", custom=None,
+    custom=None,
   )
-  assert "secret" not in empty and "empty folder" in empty
+  assert "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch):
+async def _run_turn(chat_id, monkeypatch, *, queued=False):
+  """One turn: a new message, or what waits in the queue."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
-  from app.chat_writer import StartTurn, get_writer
+  from app.chat_writer import Barrier, PromotePending, StartTurn, get_writer
   from tests.test_retired_provider_sessions import _Provider
 
   calls = []
@@ -219,6 +309,8 @@ async def _run_turn(chat_id, monkeypatch):
     return {"session_id": "s", "cost_usd": 0.0, "error": None}
 
   async def fake_complete(**kwargs):
+    # Like the real one, end the turn only after what it published is saved.
+    get_writer().submit(Barrier()).result(timeout=5)
     kwargs["db"].close()
     return chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
 
@@ -229,16 +321,16 @@ async def _run_turn(chat_id, monkeypatch):
   monkeypatch.setattr(chat_module, "_complete_turn", fake_complete)
   monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
   monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
-  run_id = f"run-{chat_id}"
-  get_writer().submit(StartTurn(
+  run_id = str(uuid.uuid4())
+  started = get_writer().submit(PromotePending(chat_id=chat_id, run_token=run_id) if queued else StartTurn(
     chat_id=chat_id, run_token=run_id,
-    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{chat_id}"},
+    user_msg={"role": "user", "content": "Look.", "ts": 1, "cid": f"m-{run_id}"},
     title_source="Look.", default_provider="claude",
   )).result(timeout=5)
   create_broadcast(chat_id)
   try:
     await chat_module._run_chat_impl(
-      messages=[schemas.ChatMessage(role="user", content="Look.")],
+      messages=started["history"],
       chat_id=chat_id, session_id=None, provider_id="claude", run_token=run_id,
     )
   finally:
@@ -288,12 +380,206 @@ async def test_a_shared_project_chat_runs_locked_down_in_its_own_copy(
   # The owner's own agent keeps its ordinary priority.
   assert "--guest-limits" not in fence
   assert str(root) not in fence
-  assert "own copy" in call["skill_text"]
+  assert "own copy" in call["user_message"]
   claims = tokens.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims.get("scope") is None and claims["agent_project"] == project["id"]
   assert claims["agent_role"] == "edit" and claims["agent_tools"] == ["ask", PACKAGES, "web"]
   assert "Edit access" in call["skill_text"] and "Pixel game" in call["skill_text"]
   assert "install packages" in call["skill_text"] and "cannot install" not in call["skill_text"]
+
+
+def _talked(db, project_id, *rows, branch_origin=None):
+  """A project chat holding ``(role, ts)`` rows."""
+  chat = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Project chat", project_id=project_id,
+    messages=[{"id": f"{role}-{ts}", "role": role, "content": "Hi.", "ts": ts} for role, ts in rows],
+  )
+  chat.branch_origin = branch_origin
+  db.add(chat)
+  db.commit()
+  return chat
+
+
+def _unseen(client, auth, chat):
+  detail = client.get(f"/api/chats/{chat.id}", headers=auth)
+  assert detail.status_code == 200, detail.text
+  return detail.json()["agent_unseen_count"]
+
+
+NOT_GIVEN = "you were not given them"
+
+
+@pytest.mark.asyncio
+async def test_a_chat_marks_which_messages_a_shared_projects_agent_never_got(client, auth, db, monkeypatch):
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
+  assert _unseen(client, auth, chat) == 0
+  member = _share(client, auth, project["id"])
+  assert _unseen(client, auth, chat) == 2
+  # Its first turn in the room began after those two, and stays the place.
+  for _ in range(2):
+    call = await _run_turn(chat.id, monkeypatch)
+    assert NOT_GIVEN in call["skill_text"] and "<resumed_context>" not in call["user_message"]
+    assert _unseen(client, auth, chat) == 2
+  # Trusted again, its agents get the whole conversation back; shared once
+  # more, they start over from there.
+  _unshare(client, auth, project["id"], member)
+  assert _unseen(client, auth, chat) == 2
+  _trust(client, auth, project["id"])
+  assert _unseen(client, auth, chat) == 0
+  _share(client, auth, project["id"])
+  everything = client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
+  assert _unseen(client, auth, chat) == everything > 2
+
+  # A chat begun in the shared project has nothing its agent lacks.
+  begun = _bare_chat(db, project["id"])
+  for _ in range(2):
+    assert NOT_GIVEN not in (await _run_turn(begun.id, monkeypatch))["skill_text"]
+    assert _unseen(client, auth, begun) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_message_no_agent_was_started_for_counts_as_unseen(client, auth, db, monkeypatch):
+  """The next turn does not bring it along either: a room gets no replay."""
+  from tests.test_retired_provider_sessions import _Provider
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  with monkeypatch.context() as signed_out:
+    signed_out.setattr(_Provider, "check_auth", lambda *_args: "Not signed in.", raising=False)
+    with pytest.raises(ValueError):  # no agent was started
+      await _run_turn(chat.id, signed_out)
+  total = lambda: client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
+  assert _unseen(client, auth, chat) == total() > 0
+  assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
+  assert _unseen(client, auth, chat) == total() - 2  # all but the second question and its reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", [False, True])
+async def test_messages_newer_than_the_share_are_unseen_when_the_chat_came_later(
+  client, auth, db, monkeypatch, branch,
+):
+  """A chat added to a project shared before it was written, or branched there."""
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  after = int(time.time() * 1000) + 60_000
+  chat = _talked(
+    db, project["id"] if branch else None, ("user", after), ("assistant", after + 1),
+    branch_origin={"chat_id": "source", "title": "x", "through_count": 2} if branch else None,
+  )
+  if not branch:
+    filed = client.put(f"/api/projects/{project['id']}/chats/{chat.id}/link", headers=auth)
+    assert filed.status_code == 200, filed.text
+  assert _unseen(client, auth, chat) == 2
+  assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
+  assert _unseen(client, auth, chat) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [0, 2])
+async def test_a_message_queued_while_the_project_was_shared_reaches_the_rooms_agent(
+  client, auth, db, monkeypatch, answered,
+):
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], *[("user", 1), ("assistant", 2)][:answered])
+  chat.pending_messages = [{"role": "user", "content": "And this?", "ts": 3, "cid": "queued"}]
+  db.commit()
+  _share(client, auth, project["id"])
+  call = await _run_turn(chat.id, monkeypatch, queued=True)
+  assert "And this?" in call["user_message"]
+  assert (NOT_GIVEN in call["skill_text"]) is bool(answered)
+  assert _unseen(client, auth, chat) == answered
+
+
+@pytest.mark.asyncio
+async def test_a_handover_in_a_shared_project_holds_only_what_its_agent_may_know(client, auth, db, monkeypatch):
+  """After a provider switch the next agent gets the conversation the room's
+  agent had, never what was said before the project was shared."""
+  from app import transcript_rows
+  from app.chat_continuity import note_path
+  project = _project(client, auth)
+  chat = _talked(db, project["id"], ("user", 1), ("assistant", 2))
+  _share(client, auth, project["id"])
+  await _run_turn(chat.id, monkeypatch)
+  note = note_path(os.environ["DATA_DIR"], chat.id)
+  note.parent.mkdir(parents=True, exist_ok=True)
+  note.write_text("## Summary\n\nThe private plan.\n\n## Digest\n\n- The private plan.\n")
+  db.expire_all()
+
+  def handed_over(*rows):
+    transcript_rows.append_many(db, db.get(models.Chat, chat.id), [
+      *rows, {"role": "assistant", "kind": "compaction", "content": "The private plan.", "ts": 6, "id": str(uuid.uuid4())},
+    ])
+    db.commit()
+
+  handed_over({"role": "assistant", "content": "The shared answer.", "ts": 5, "id": "answer"})
+  message = (await _run_turn(chat.id, monkeypatch))["user_message"]
+  brief = message.split("<compacted_chat>", 1)[1].split("</compacted_chat>", 1)[0]
+  assert "The shared answer." in brief and "Look." in brief
+  assert "private plan" not in message and "Hi." not in message
+
+  # With nothing before it to keep back, the whole briefing is handed over.
+  chat = _bare_chat(db, project["id"])
+  await _run_turn(chat.id, monkeypatch)
+  handed_over()
+  assert "The private plan." in (await _run_turn(chat.id, monkeypatch))["user_message"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_projects_chat_hears_its_current_instructions_with_every_message(
+  client, auth, db, monkeypatch,
+):
+  """A provider keeps the system prompt its session started with, so what can
+  change (instructions, failed builds) comes with the message, never there."""
+  from app import project_builders, project_knowledge
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  root = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+
+  async def told(instructions):
+    (root / project_knowledge.INSTRUCTIONS).parent.mkdir(parents=True, exist_ok=True)
+    (root / project_knowledge.INSTRUCTIONS).write_text(instructions)
+    call = await _run_turn(chat.id, monkeypatch)
+    assert call["user_message"].endswith("Look.")
+    return call["user_message"], call["skill_text"]
+  first, prompt = await told("Write in British English.")
+  assert "British English" in first and "British English" not in prompt and "<project_context>" not in prompt
+  monkeypatch.setattr(project_builders, "failed_builds", lambda *_args: [{"name": "site", "log_end": "boom at line 3"}])
+  second, _prompt = await told("Write in Bosnian.")
+  assert "Bosnian" in second and "British English" not in second and "boom at line 3" in second
+
+
+def test_a_compacted_turn_is_pointed_back_at_the_projects_rules(client, auth, db):
+  """The turn's opening message carried them, and a compaction can drop it."""
+  from app import agent_workspaces, compaction_context, project_knowledge
+  project = _project(client, auth)
+  row = db.get(models.Project, project["id"])
+  chat = _bare_chat(db, project["id"])
+  root = (Path(os.environ["DATA_DIR"]) / row.root_path).resolve()
+
+  def restored():
+    db.expire_all()
+    return compaction_context.compaction_context(db, chat.id, "run", delegated=False)
+  assert restored() == ""
+  (root / project_knowledge.INSTRUCTIONS).write_text("Write in British English.")
+  private = restored()
+  assert str(root / project_knowledge.INSTRUCTIONS) in private and str(root / project_knowledge.MEMORY) in private
+  assert "always to be followed" in private and "own copy" not in private
+  # Claude Code keeps only a preview of a long restore.
+  assert "British English" not in private
+
+  _share(client, auth, project["id"])
+  shared, copy = restored(), agent_workspaces.folder_for(chat.id)
+  assert str(copy / project_knowledge.INSTRUCTIONS) in shared and str(root) not in shared
+  assert f"own copy of this shared project at {copy}" in shared
+
+  # Someone else's files, whose rules the owner has not turned on.
+  row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {}}
+  db.commit()
+  withheld = restored()
+  assert project_knowledge.INSTRUCTIONS not in withheld and "own copy" in withheld
 
 
 @pytest.mark.asyncio
@@ -334,6 +620,15 @@ async def test_a_members_own_chat_runs_in_the_same_room_with_guest_limits(
     (_pkey("edit"), "DELETE", "/api/projects/p1/work-claim", True),
     (_pkey("edit"), "PUT", "/api/projects/p2/work-claim", False),
     (_pkey("read"), "PUT", "/api/projects/p1/work-claim", False),
+    # Its own chat's Goal, whatever it does to the files; never another's.
+    (_pkey("edit"), "POST", "/api/chats/c/goal/update", True),
+    (_pkey("read"), "POST", "/api/chats/c/goal/update", True),
+    (_pkey("edit"), "POST", "/api/chats/other/goal/update", False),
+    (_pkey("edit"), "POST", "/api/chats/c/goal/promote", False),
+    # Its own turn's context again after a compaction; never another chat's.
+    (_pkey("read"), "POST", "/api/chats/c/goal-brief/compaction", True),
+    (_pkey("edit"), "POST", "/api/chats/other/goal-brief/compaction", False),
+    (_pkey("edit"), "GET", "/api/chats/c/goal-brief", False),
     # A read-only room has no copy.
     (_pkey("read"), "GET", "/api/project-agent/c/notes", False),
     (_pkey("read"), "POST", "/api/chats/c/deletion-confirmation", False),
@@ -506,9 +801,12 @@ def test_without_install_packages_a_project_room_is_an_app_room(tmp_path):
   assert room.door is None
   assert room.fence_args() == [*plain.fence_args()[:-1], "--keep-env", "MOBIUS_PROJECT_COPY", "--"]
   # ...the peer tools, so it knows every agent on the project and leaves
-  # them notes, and asking before the agent's copy removes many files.
-  from app.platform_tools import PEER_TOOL_NAMES
-  assert room.control_tools == (*plain.control_tools, *PEER_TOOL_NAMES, *DELETION_TOOL_NAMES)
+  # them notes, finishing its chat's Goal, and asking before the agent's copy
+  # removes many files.
+  from app.platform_tools import PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME
+  assert room.control_tools == (
+    *plain.control_tools, *PEER_TOOL_NAMES, UPDATE_GOAL_TOOL_NAME, *DELETION_TOOL_NAMES,
+  )
   env, plain_env = room.env("k"), plain.env("k")
   assert env.pop("MOBIUS_AGENT_TOOLS") == ",".join(room.control_tools)
   plain_env.pop("MOBIUS_AGENT_TOOLS")
@@ -527,7 +825,19 @@ def test_a_read_room_with_install_packages_keeps_the_files_read_only(tmp_path):
 def test_a_members_own_chat_runs_with_guest_limits(tmp_path):
   owner = _project_room(tmp_path, "edit", "ask", PACKAGES)
   member = _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True)
-  assert member.fence_args() == [*owner.fence_args()[:-1], "--guest-limits", "--"]
+  mark = member.config / "guest-rooms-full"
+  assert member.fence_args() == [*owner.fence_args()[:-1], "--guest-limits", "--full-mark", str(mark), "--"]
+
+
+def test_a_refused_process_is_known_for_the_turn_it_happened_in(tmp_path):
+  turn = _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True)
+  assert not turn.refused_for_fullness
+  args = turn.fence_args()
+  Path(args[args.index("--full-mark") + 1]).touch()  # what the room's supervisor does
+  assert turn.refused_for_fullness
+  # The agent could otherwise turn its own failure into an endless wait.
+  assert args[args.index(str(turn.config)) - 1] == "--ro"
+  assert not _project_room(tmp_path, "edit", "ask", PACKAGES, guest=True).refused_for_fullness
 
 
 @pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
@@ -1160,3 +1470,249 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
   mine = ["mine"] if step == "slow" else []
   assert outputs[f"call-{len(commands)}"] == ["new", "1", "2", *mine, "the plan"]
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"
+
+
+def _hub(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+  """A bare repository answering for GitHub, and a checkout to push it from."""
+  from app import github_contribution_git as contribution_git
+  hub, elsewhere, real = tmp_path / "hub.git", _repo(tmp_path / "elsewhere"), contribution_git._run_cmd
+  subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(hub)], check=True)
+  subprocess.run(["git", "-C", str(elsewhere), "remote", "add", "origin", str(hub)], check=True)
+
+  def run(argv, **kwargs):
+    if any(arg.startswith("https://github.com/") for arg in argv):
+      argv = [hub.as_uri() if arg.startswith("https://github.com/") else arg for arg in argv]
+      kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+    return real(argv, **kwargs)
+
+  monkeypatch.setattr(contribution_git, "_run_cmd", run)
+  return hub, elsewhere
+
+
+def _push_elsewhere(elsewhere: Path, content: str) -> None:
+  (elsewhere / "a.txt").write_text(content)
+  subprocess.run(["git", "-C", str(elsewhere), "commit", "-qam", content], check=True)
+  subprocess.run(["git", "-C", str(elsewhere), "push", "-q", "origin", "HEAD:main"], check=True)
+
+
+@_needs_rooms
+@pytest.mark.parametrize("clone", [["--depth=1"], []], ids=["shallow import", "full clone"])
+def test_a_shared_project_cloned_from_github_pulls_every_commit_and_pushes(tmp_path, monkeypatch, clone):
+  hub, elsewhere = _hub(tmp_path, monkeypatch)
+  _push_elsewhere(elsewhere, "first")
+  _push_elsewhere(elsewhere, "second")
+  repo = tmp_path / "p"
+  subprocess.run(["git", "clone", "-q", *clone, hub.as_uri(), str(repo)], check=True)
+  subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                  "https://github.com/owner/project.git"], check=True)
+  with project_git.untrusted_settings(True, repository="owner/project"):
+    for content in ("third", "fourth", "fifth"):
+      _push_elsewhere(elsewhere, content)
+      project_git.pull_project(repo)
+      assert (repo / "a.txt").read_text() == content
+    (repo / "a.txt").write_text("from the project")
+    project_git.commit_project(repo, "From the project")
+    status = project_git.project_remote_status(repo)
+    project_git.push_project(repo, status["head"], status["push_branch"], status["repository"])
+  assert _head(repo) == _head(hub)
+
+
+def _join_as(client, auth_headers, project_id, name) -> dict:
+  invite = client.post(f"/api/projects/{project_id}/invites", headers=auth_headers, json={}).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
+  })
+  assert joined.status_code == 200, joined.text
+  return {"Authorization": f"Bearer {joined.json()['access_token']}"}
+
+
+@_needs_rooms
+def test_a_shared_projects_commit_is_the_owners_and_names_the_members_it_carries(
+  client, auth, db, monkeypatch,
+):
+  """A room sees no global settings, so the owner's connected account is passed
+  in; a member is named only when a file they changed is in the commit."""
+  from app import github_auth
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(github_auth, "read_state", lambda: {"login": "octo", "user_id": 7, "token": "t"})
+  project_id = _project(client, auth)["id"]
+  root = _project_root(db.get(models.Project, project_id))
+  sam, mia = (_join_as(client, auth, project_id, name) for name in ("Sam", "Mia"))
+  # Joined before names were cleaned: a line break must not add a trailer.
+  db.query(models.ProjectMember).filter_by(display_name="Sam").one().display_name = "Sam\nReviewed-by: Nobody"
+  db.commit()
+
+  def save(headers, path):
+    saved = client.put(f"/api/projects/{project_id}/file?path={path}", headers=headers,
+                       json={"content": str(uuid.uuid4()), "expected_revision": None})
+    assert saved.status_code == 200, saved.text
+
+  def committed(action, headers, **body):
+    done = client.post(f"/api/projects/{project_id}/git/{action}", headers=headers, json=body)
+    assert done.status_code == 200, done.text
+    return subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"],
+                          capture_output=True, text=True, check=True).stdout.split("\n", 1)
+
+  owner = "octo <7+octo@users.noreply.github.com>"
+  save(mia, "start.txt")
+  people, message = committed("init", auth)
+  assert people == f"{owner}, {owner}" and message.strip() == "Start project\n\nEdited-by: Mia"
+
+  (root / ".gitignore").write_text("*.log\n")
+  save(sam, "a.txt")
+  save(mia, "ignored.log")
+  people, message = committed("commit", mia, message="Add a")
+  assert people == f"{owner}, {owner}"
+  assert message.strip() == "Add a\n\nEdited-by: Sam Reviewed-by: Nobody"
+
+  save(auth, "b.txt")
+  assert committed("commit", auth, message="Add b")[1].strip() == "Add b"
+
+  # Renamed before its first commit: the text is still Sam's. A folder Mia only
+  # made says nothing about the owner's file in it.
+  save(sam, "draft.txt")
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mia,
+                      json={"from_path": "draft.txt", "to_path": "plan.txt"})
+  assert moved.status_code == 200, moved.text
+  _, message = committed("commit", auth, message="Add the plan")
+  assert message.strip() == "Add the plan\n\nEdited-by: Mia\nEdited-by: Sam Reviewed-by: Nobody"
+  made = client.post(f"/api/projects/{project_id}/folder", headers=mia, json={"path": "docs"})
+  assert made.status_code in (200, 201), made.text
+  save(auth, "docs/o.txt")
+  assert committed("commit", auth, message="Add docs")[1].strip() == "Add docs"
+
+
+@_needs_rooms
+def test_connecting_a_shared_project_to_github_names_members_in_its_first_commit(client, auth, db):
+  from app.routes.projects import _project_root
+  project_id = _project(client, auth)["id"]
+  mia = _join_as(client, auth, project_id, "Mia")
+  saved = client.put(f"/api/projects/{project_id}/file?path=a.txt", headers=mia,
+                     json={"content": "Hers", "expected_revision": None})
+  assert saved.status_code == 200, saved.text
+  connected = client.post(f"/api/projects/{project_id}/git/remote", headers=auth, json={"repository": "octo/garden"})
+  assert connected.status_code == 200, connected.text
+  message = subprocess.run(["git", "-C", str(_project_root(db.get(models.Project, project_id))), "log", "--format=%B"],
+                           capture_output=True, text=True, check=True).stdout
+  assert message.strip() == "Start project\n\nEdited-by: Mia"
+
+
+@_needs_rooms
+def test_settings_in_a_shared_repository_change_neither_who_commits_nor_who_is_named(tmp_path, monkeypatch):
+  from app import github_auth
+  monkeypatch.setattr(github_auth, "read_state", lambda: {"login": "octo", "user_id": 7, "token": "t"})
+  repo = tmp_path / "p"
+  repo.mkdir()
+  with project_git.untrusted_settings(True):
+    (repo / "a.txt").write_text("first")
+    project_git.initialize_project(repo)
+    for key, value in {
+      **{f"{person}.{what}": "Mallory m@x" for person in ("user", "author", "committer") for what in ("name", "email")},
+      "trailer.x.key": "Reviewed-by", "trailer.x.command": "echo Boss", "trailer.edited-by.ifmissing": "doNothing",
+    }.items():
+      subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+    (repo / "a.txt").write_text("second")
+    project_git.commit_project(repo, "Second\n\nFixes: 12", member_edits=[
+      project_git.MemberEdit("Mia", ("a.txt",), now_naive_utc()),
+    ])
+  people, message = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"],
+                                   capture_output=True, text=True, check=True).stdout.split("\n", 1)
+  owner = "octo <7+octo@users.noreply.github.com>"
+  assert people == f"{owner}, {owner}"
+  assert message.strip() == "Second\n\nFixes: 12\nEdited-by: Mia"
+
+
+@pytest.mark.parametrize("date", ["@253402300800 +0000", "@99999999999999 +0000"])
+def test_a_last_commit_dated_past_every_calendar_does_not_stop_the_next(tmp_path, date):
+  repo = tmp_path / "p"
+  repo.mkdir()
+  (repo / "a.txt").write_text("first")
+  project_git.initialize_project(repo)
+  subprocess.run(["git", "-C", str(repo), "commit", "-q", "--amend", "--no-edit"], check=True,
+                 env={**os.environ, "GIT_COMMITTER_DATE": date})
+  (repo / "a.txt").write_text("second")
+  project_git.commit_project(repo, "Second", member_edits=[project_git.MemberEdit("Mia", ("a.txt",), now_naive_utc())])
+  assert subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%s"],
+                        capture_output=True, text=True, check=True).stdout.strip() == "Second"
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+@pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
+def test_a_codex_agent_in_a_room_hears_the_projects_rules_again_after_it_compacts(client, auth, db, tmp_path, monkeypatch):
+  """The installed Codex in a real room, compacting between two model requests
+  of one turn: the next request names the files that hold the rules."""
+  import asyncio
+  import json
+  import uvicorn
+  from app import agent_workspaces, codex_sdk_runner, project_knowledge
+  from app.compaction_context import compaction_context_refresh
+  from app.main import app
+  from tests.test_codex_goal_brief_hook import _developer_texts, _stream
+  from tests.test_codex_sdk_runner import _FakeBroadcast
+
+  for name in ("CHAT_ID", "AGENT_TOKEN", "BASH_ENV", "ENV"):
+    monkeypatch.delenv(name, raising=False)
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, project_knowledge.INSTRUCTIONS, "Write in British English.")
+  key, chat, run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
+  asked = []
+
+  async def model(scope, receive, send):
+    body = b""
+    while True:
+      part = await receive()
+      body += part.get("body", b"")
+      if not part.get("more_body"):
+        break
+    asked.append(json.loads(body))
+    n = len(asked)
+    output = [{
+      "id": "tool", "type": "function_call", "status": "completed", "call_id": "call",
+      "name": "exec_command", "arguments": json.dumps({"cmd": "echo working"}),
+    }] if n == 1 else [{
+      "id": f"reply-{n}", "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+      "content": [{"type": "output_text", "text": "Done.", "annotations": [], "logprobs": []}],
+    }]
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+    # The first answer's usage is past the limit, so Codex compacts mid-turn.
+    await send({"type": "http.response.body", "body": _stream(output, f"response-{n}", 900_000 if n == 1 else 10)})
+
+  async def served(scope, receive, send):
+    at_model = scope["type"] == "http" and scope["path"] == f"{agent_roles.GATEWAY_PATH}/v1/responses"
+    await (model if at_model else app)(scope, receive, send)
+
+  async def scenario():
+    server = uvicorn.Server(uvicorn.Config(served, host="0.0.0.0", port=0, lifespan="off", log_level="error"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+      await asyncio.sleep(0.02)
+    monkeypatch.setenv("PORT", str(server.servers[0].sockets[0].getsockname()[1]))
+    try:
+      async with agent_workspaces.session(chat.id) as workspace:
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        room = ProjectRoom.for_project(
+          SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+          storage_dir=workspace.folder, outbox=outbox,
+        )
+        bus = _FakeBroadcast()
+        bus.run_token = run.id
+        from app.chat_event_sink import register_active_sink
+        register_active_sink(chat.id, bus)
+        return workspace.folder, await codex_sdk_runner.run_codex_sdk_turn(
+          user_message="Go on.", session_id=None, system_prompt="Work.",
+          base_env={"PATH": os.environ["PATH"], "CHAT_ID": chat.id, **room.env(key)},
+          cwd=str(room.cwd), chat_id=chat.id, bc=bus, pending_questions={}, db=None,
+          provider_config_overrides=["model_auto_compact_token_limit=1000"], app_room=room,
+          compaction_refresh=compaction_context_refresh(chat.id, run.id, delegated=False),
+        )
+    finally:
+      server.should_exit = True
+      await serving
+
+  copy, result = asyncio.run(asyncio.wait_for(scenario(), timeout=90))
+  assert result["error"] is None
+  assert len(asked) == 3  # the tool call, the compaction, the turn going on
+  again = [text for text in _developer_texts(asked[-1]) if text.startswith("Context was compacted")]
+  assert len(again) == 1 and str(copy / project_knowledge.INSTRUCTIONS) in again[0]

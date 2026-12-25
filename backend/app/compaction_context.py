@@ -1,11 +1,13 @@
 """What a turn restores after its provider compacts context mid-turn.
 
-A turn's start message carries the Goal brief and, for a top-level chat, the
-open owner-request list; the session's first message carried the installed
-skills. Provider-native compaction inside a running turn can summarize them
-all away, so each provider's post-compaction boundary takes them again, read
-fresh at that moment. Skills come back as file names only: providers clip long
-hook context, and `/api/skills` has the descriptions.
+A turn's start message carries the Goal brief, for a top-level chat the open
+owner-request list and for a project's chat the project's rules; the
+session's first message carried the installed skills. Provider-native
+compaction inside a running turn can summarize them all away, so each
+provider's post-compaction boundary takes them again, read fresh at that
+moment. Skills and the project's instructions and memory come back as file
+names only: providers clip long hook context, and the agent can read the
+files (`/api/skills` has the skills' descriptions).
 
 - Claude: a ``SessionStart`` callback (source ``compact``) adds them to the
   very request that continues the compacted turn; ``PreCompact`` marks the
@@ -77,15 +79,17 @@ class CompactionContextRefresh:
 
 
 def compaction_context(db, chat_id, run_id, *, delegated, skills=False):
-  """The skills, the Goal brief and a top-level turn's open requests, now.
+  """The skills, the project's rules, the Goal brief and a top-level turn's
+  open requests, now.
 
   The lead line names where each part is read whole, so a provider that
   clips hook context still points the agent at the full reads.
   """
+  from app.chat_context import project_reminder
   from app.config import get_settings
   from app.goals import turn_goal_brief
 
-  parts, reads = [], []
+  parts, reads = [], project_reminder(db, chat_id, get_settings().data_dir)
   brief = turn_goal_brief(db, chat_id, run_id, delegated=delegated)
   if brief:
     parts.append(brief)

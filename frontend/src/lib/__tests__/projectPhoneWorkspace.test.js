@@ -294,7 +294,7 @@ test('with two projects side by side, Ctrl+P opens only the focused one’s find
   const wrap = historyWrap(history)
   mount(h('div', null, pane(PROJECT, true), pane(other, false)), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
   // The finder draws over the page (a portal on the body).
-  const finders = () => document.body.querySelectorAll('.project-quick-open').length
+  const finders = () => document.body.querySelectorAll('.global-search').length
   const before = history.entries.length
   keyOnWindow({ key: 'p', ctrlKey: true, preventDefault() {} })
   assert.equal(finders(), 1, 'one finder')
@@ -310,7 +310,7 @@ test('a reload after the last item went from under the drawer comes back on the 
   click(barBack(container))
   await deleteChat()
   assert.ok(drawerShown(container), 'the drawer stays open')
-  assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true })
+  assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true, newChats: [] })
   unmountAll()
   const reloaded = openRestored({ onStartChat })
   assert.ok(drawerShown(reloaded.container), 'the reload shows the drawer again')

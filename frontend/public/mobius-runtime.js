@@ -9,18 +9,18 @@ var __esmMin = (fn, res, err) => () => {
 		throw err = [e], e;
 	}
 };
-var __exportAll = (all, no_symbols) => {
-	let target = {};
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
 	for (var name in all) {
 		__defProp(target, name, {
 			get: all[name],
 			enumerable: true
 		});
 	}
-	if (!no_symbols) {
+	if (!(flags & 1)) {
 		__defProp(target, Symbol.toStringTag, { value: "Module" });
 	}
-	return target;
+	return flags & 2 ? target : Object.preventExtensions(target);
 };
 
 // src/runtime/network.js
@@ -2121,8 +2121,7 @@ function createUseDocument(storage, reactProvider = null) {
 			if (!enabled) return Promise.reject(/* @__PURE__ */ new Error("useDocument is idle; provide a document path before updating"));
 			const run = async () => {
 				let attempt = 0;
-				const previous = controller.value;
-				const mine = fn(previous);
+				const mine = fn(controller.value);
 				setValue(controller, mine, "saving", null);
 				for (;;) {
 					const base = controller.base;
@@ -3050,6 +3049,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (quickActions && quickActions.length > 0) msg.quickActions = quickActions;
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
+					if (opts.focus === true) msg.focus = true;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {
@@ -5039,7 +5039,7 @@ function makeKeys() {
 		const viewportWidth = root.clientWidth || window.innerWidth;
 		let bottom = viewportHeight;
 		let right = viewportWidth;
-		let room = Infinity;
+		let room = 1e400;
 		const rootStyle = getComputedStyle(root);
 		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
 		let inViewport = true;
@@ -5162,7 +5162,7 @@ function makeKeys() {
 		}
 		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
 	}
-	function pixels(value, maximum = Infinity) {
+	function pixels(value, maximum = 1e400) {
 		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
 	}
 	function reveal(element, height, from, to) {

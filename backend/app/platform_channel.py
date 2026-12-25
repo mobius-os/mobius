@@ -7,8 +7,9 @@ its release file, after the image for that commit passed its launcher proof.
 
 This module owns the saved choice and the read of that release file.
 ``platform_update`` decides which release the choice means for this clone
-(``_followed_release``) and is the only writer of the choice
+(``_followed_release``) and writes the owner's choice
 (``set_release_channel``): choosing a channel records it and nothing else.
+A new official self-hosted install starts on Stable (``start_new_install``).
 
 The image's boot transaction reads the choice too, so this is one of its
 baked modules (``platform_activation.IMAGE_PLATFORM_BOOT_MODULES``): keep its
@@ -26,7 +27,8 @@ from typing import NamedTuple
 import urllib.error
 import urllib.request
 
-from app.app_git import PLATFORM_RELEASE_REPO
+from app import platform_activation
+from app.app_git import PLATFORM_RELEASE_REPO, origin_url, same_origin
 
 log = logging.getLogger("mobius.platform.channel")
 
@@ -97,6 +99,26 @@ def write_channel(channel: str, path: Path | None = None) -> None:
   if channel not in CHANNELS:
     raise ValueError(f"unknown release channel: {channel!r}")
   atomic_write(path or STATE_PATH, json.dumps({"channel": channel}, indent=2), mode=0o600)
+
+
+def start_new_install(platform_repo: Path) -> None:
+  """A new self-hosted install of official Möbius follows Stable. Called once
+  its first owner exists. A choice already saved is kept. Railway has no
+  Stable to follow yet, and the origin of a fork or mirror may carry none, so
+  those stay on Main. So does an install whose write fails, rather than
+  failing the owner's creation."""
+  if (
+    STATE_PATH.exists()
+    or platform_activation.deployment_kind() == "railway"
+    or not same_origin(
+      origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}",
+    )
+  ):
+    return
+  try:
+    write_channel(STABLE)
+  except OSError as exc:
+    log.warning("Could not start the new install on Stable: %s", exc)
 
 
 # ── the newest finished release ───────────────────────────────────────────

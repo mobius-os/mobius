@@ -15,12 +15,8 @@
 
 import { desktopDensityScale, dpx } from '../../lib/desktopDensity.js'
 import * as tabModel from './tabModel.js'
-// The render-time px clamp is shared with the divider drag state machine
-// (splitHelper.makeSplit uses the same function). projectLayout below clamps
-// every split's ratio against 280/200 minimums so a stored ratio can never
-// project a pane below the usable floor (design §2, §4). Importing one pure
-// helper keeps paneModel dependency-free of the DOM while reusing the exact
-// clamp semantics the drag layer commits with.
+// projectLayout below clamps every split's ratio against 280/200 minimums so a
+// stored ratio can never project a pane below the usable floor (design §2, §4).
 import { clampRatio as clampRatioPx } from '../../lib/splitHelper.js'
 // A persisted chat tab or slot is restored and fetched as /api/chats/<id>, so
 // its id must pass the same one-segment check as every shell link.

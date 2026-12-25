@@ -9,6 +9,8 @@ import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
 // The chat pane's own layout (.project-share__chat, .remote-project-chat).
 import './ProjectShare.css'
 import { BackTitle } from './BackLink.jsx'
+import ChatGreeting from './ChatGreeting.jsx'
+import { supportsDesktopPaneComposerFocus } from '../Shell/paneChatFocus.js'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
 import { ChatRows, chatLabel, copyChatName, useChatRowMenu } from './ProjectChatList.jsx'
 import { confirmDialog } from '../../lib/confirmDialog.js'
@@ -91,7 +93,7 @@ function pinsKey(projectId) {
   return `mobius:project-chat-pins:${projectId}`
 }
 
-function readPins(projectId) {
+export function readPins(projectId) {
   try {
     const saved = JSON.parse(window.localStorage.getItem(pinsKey(projectId)) || '[]')
     return new Set(Array.isArray(saved) ? saved.map(String) : [])
@@ -129,11 +131,9 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   const queryClient = useQueryClient()
   const [renamingId, setRenamingId] = useState(null)
   const [pins, setPinned] = usePinnedChats(projectId)
-  // Untouched blanks stay out of the list, as in the Möbius sidebar (Start a
-  // chat reopens them), except the one open now.
-  const listed = chats.filter(chat => (
-    chat.has_messages !== false || String(chat.id) === String(activeChatId) || pins.has(String(chat.id))
-  ))
+  // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
+  // reopens them.
+  const listed = chats.filter(chat => chat.has_messages !== false || pins.has(String(chat.id)))
   const ordered = pinnedFirst(listed, pins)
   const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
 
@@ -204,11 +204,17 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
 // keeps a bar with Back and its title.
 //
 // `owner` opens a chat a member shared, for the project's owner to read.
-export function GuestChatPane({ projectId, projectName = '', chat, canWrite, onBack = null, onError, owner = false }) {
+// `focus` puts the cursor in the composer once the frame is up (New chat).
+export function GuestChatPane({ projectId, projectName = '', chat, canWrite, focus = false, onBack = null, onError, owner = false }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
   onErrorRef.current = onError
+  const focusRef = useRef(focus)
+  focusRef.current = focus
+  // Until its frame is up, a chat nobody has written in shows the greeting the
+  // frame will show in the same place.
+  const [framed, setFramed] = useState(false)
   // The chat as the list last saw it: the server titles a new chat from its
   // first message and may retitle it when that turn ends, so the list is
   // refetched on both and the header follows it.
@@ -226,10 +232,18 @@ export function GuestChatPane({ projectId, projectName = '', chat, canWrite, onB
     })
     let handle = null
     let gone = false
+    const takesFocus = focusRef.current && supportsDesktopPaneComposerFocus()
+    const focusedBefore = takesFocus ? document.activeElement : null
+    const onReady = () => {
+      if (gone) return
+      setFramed(true)
+      // Unless the person went somewhere else meanwhile.
+      if (takesFocus && [document.body, focusedBefore].includes(document.activeElement)) mount.querySelector('iframe')?.focus()
+    }
     const refreshList = () => queryClient.invalidateQueries({ queryKey: owner ? memberChatsKey(projectId) : guestChatsKey(projectId) })
     embed({
       mount, chatId: chat.id, picker: !owner && chat.mine && canWrite,
-      onMessageSent: refreshList, onTurnDone: refreshList,
+      focus: takesFocus, onReady, onMessageSent: refreshList, onTurnDone: refreshList,
     })
       .then(opened => { if (gone) opened.destroy(); else handle = opened })
       .catch(cause => onErrorRef.current(cause?.message || 'Could not open the chat.'))
@@ -247,6 +261,7 @@ export function GuestChatPane({ projectId, projectName = '', chat, canWrite, onB
         </div>
       )}
       <div className="project-share__chat-frame" ref={mountRef} />
+      {!framed && current.has_messages === false && <ChatGreeting className="project-share__chat-greeting" />}
     </section>
   )
 }

@@ -42,7 +42,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from app import app_git, platform_activation, platform_boot, platform_restart, restart_util
+from app import app_git, chat_archive, platform_activation, platform_boot, platform_restart, restart_util
 from app import platform_update as pu
 from tests.test_app_git import bump_ctime_without_changing_bytes
 
@@ -2087,11 +2087,11 @@ def test_a_dirty_edit_that_itself_conflicts_is_parked_and_continued(clone_env, d
   marker = pu._completed_resolver_path(platform)
   assert json.loads(marker.read_text()) == {"target": target, "chat_id": chat.id}
   db.refresh(chat)
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   pu._write_activation_marker(target, [], upstream_sha=target)
   assert not pu.platform_status(platform)["activation"]["required_actions"]
   db.refresh(chat)
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
   assert not marker.exists()
 
 
@@ -11021,12 +11021,14 @@ async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
   # A contended asyncio.Lock binds to this test's event loop.
   monkeypatch.setattr(pu, "_resolver_creation_lock", asyncio.Lock())
 
-  first, second = await asyncio.gather(
+  taps = await asyncio.gather(
     pu.resume_platform_conflict_resolver(db, platform),
     pu.resume_platform_conflict_resolver(db, platform),
   )
 
   assert spawned == ["replacement-1"]
+  # Each tap reads the parked update on a worker thread, so either may be first.
+  first, second = sorted(taps, key=lambda tap: not tap["created"])
   assert first == {"chat_id": "replacement-1", "created": True, "started": True}
   assert second == {"chat_id": "replacement-1", "created": False, "started": False}
   assert pu._read_conflict_flag()["chat_id"] == "replacement-1"
@@ -11814,7 +11816,7 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   pending = pu.platform_status(platform)
   db.refresh(chat)
   assert pending["activation"]["required_actions"]
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   assert marker.exists()
 
   pu._write_activation_marker(target, [], upstream_sha=target)
@@ -11825,12 +11827,12 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   ))
   pu.platform_status(platform)
   db.refresh(chat)
-  assert chat.archived_at is None and marker.exists()
+  assert not chat_archive.is_marked(chat) and marker.exists()
   monkeypatch.setattr(database, "SessionLocal", real_session)
   complete = pu.platform_status(platform)
   db.refresh(chat)
   assert not complete["activation"]["required_actions"]
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
   assert db.get(models.Chat, chat.id).deleted_at is None
   assert not marker.exists()
 
@@ -11851,11 +11853,11 @@ def test_status_filing_skips_a_busy_reconcile_then_files_on_a_later_read(
     busy = pu.platform_status(platform)
   db.refresh(chat)
   assert not busy["activation"]["required_actions"]
-  assert chat.archived_at is None and marker.exists()
+  assert not chat_archive.is_marked(chat) and marker.exists()
 
   pu.platform_status(platform)
   db.refresh(chat)
-  assert chat.archived_at is not None and not marker.exists()
+  assert chat_archive.is_marked(chat) and not marker.exists()
 
 
 _BLOB = bytes(range(256)) * 40

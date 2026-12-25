@@ -62,6 +62,17 @@ export function isProjectChatInstance(instanceId) {
   return typeof instanceId === 'string' && instanceId.startsWith(`${PROJECT_CHAT_EMBED_ID}:`)
 }
 
+// The browser refuses focus inside a sandboxed frame until the page around it
+// has focused the frame, which it does once the frame is ready. A press in the
+// frame before that is the person choosing where the cursor goes.
+export function whenFrameHasFocus(run, frame = window) {
+  if (frame.document.hasFocus()) { run(); return }
+  const wait = new AbortController()
+  const { signal } = wait
+  frame.addEventListener('focus', () => { wait.abort(); run() }, { signal })
+  frame.addEventListener('pointerdown', () => wait.abort(), { signal, capture: true })
+}
+
 // Context protocol (send-time app state injection).
 //
 // Before the child submits a user message it posts CONTEXT_REQUEST to the
@@ -153,12 +164,6 @@ export function makeEmitter() {
   }
 
   return { emit, on }
-}
-
-// Stable inert route: configuration and credentials are never serialized into
-// its URL. Kept here so the helper and regression tests agree on the contract.
-export function embedUrl({ base = '' } = {}) {
-  return `${base}/shell/embed/chat`
 }
 
 // A refresh exchange is a two-session handoff: failure must not tear down the

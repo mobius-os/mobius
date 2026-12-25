@@ -225,10 +225,13 @@ local package manifest authoritative for this revision, pass
 
 This keeps the app's Store provenance while accepting the validated local
 runtime declarations, permissions, project templates, skills and schedules,
-icon, and static assets. It does not import installer-owned storage seeds. The
-receipt warns that a future reviewed Store update may replace the accepted
-declarations. Never use it merely to make an ordinary source edit take effect
-or to work around a manifest/permission guard.
+icon, and static assets. It does not import installer-owned storage seeds. A
+later Store update then merges its manifest changes into the accepted manifest
+the same way it merges source, and only access the partner has not accepted
+asks again. If `mobius.json` changed again after acceptance, the update uses
+the reviewed upstream manifest until that change is accepted too. Never use it
+merely to make an ordinary source edit take effect or to work around a
+manifest/permission guard.
 
 It validates the manifest and complete source tree, compiles and commits that
 exact revision, returns a compact receipt with `app_id` and `open_path`, and

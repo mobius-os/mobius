@@ -53,7 +53,7 @@ import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 import { goalMessageObjectiveFromText } from './goalProgress.js'
 import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
@@ -67,12 +67,6 @@ import HelperResultCard from './HelperResultCard.jsx'
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>
 // itself, not the static history above it.
-// When a provider wait began (epoch ms), from the pause note's `parked_at`.
-function parkedAtMs(block) {
-  const at = Date.parse(block?.pause?.parked_at || '')
-  return Number.isFinite(at) ? at : null
-}
-
 function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnswer }) {
   // Ordinary questions are answerable iff this block IS the chat's durable open question
   // (liveQuestionId = pending_question_id) and still unanswered — matched by id,
@@ -102,7 +96,7 @@ function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
     if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
-    return withoutSpeech(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
+    return withoutViews(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
   }
 
   return (
@@ -434,7 +428,7 @@ function MsgContentInner({
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), withoutSpeech(item.markdown_range
+        return fullyRendered ? [[String(idx), withoutViews(item.markdown_range
           ? markdownRangeSource(item.markdown_range) : item.content)]] : []
       }),
     )
@@ -672,7 +666,7 @@ function MsgContentInner({
         // remains.
         const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
         const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
-          && !!continueAnywayCopy
+          && !!continueAnywayCopy && block.pause.can_continue !== false
           && ['automatic', 'recovery'].includes(handoff?.kind)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
@@ -711,10 +705,6 @@ function MsgContentInner({
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
             autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
-            // The bar starts when the provider wait began: the note's own
-            // park time. The reply's timestamp is its admission, often long
-            // before the park, so without a park time only the countdown shows.
-            waitStartedAt={parkedAtMs(block)}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,

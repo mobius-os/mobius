@@ -42,6 +42,16 @@ def test_known_codex_refusals_explain_next_step_without_echoing_data(cause, acti
   assert "secret" not in message
 
 
+def test_a_guests_ended_sign_in_is_named_when_their_summary_is_refused():
+  """Their Möbius answers with a 403 no provider wording marks as a sign-in."""
+  from app import agent_gateway
+  told = agent_gateway.LoginEnded("codex").relayed
+  stdout = json.dumps({"type": "turn.failed", "error": {
+    "message": f"unexpected status 403 Forbidden: {told}, url: https://guest.example/v1/responses",
+  }}).encode()
+  assert compaction._codex_compaction_failure(stdout, b"") == f"{told} Your existing conversation is unchanged."
+
+
 @pytest.mark.parametrize("cause,action", CASES)
 def test_wording_fits_switch_and_manual_compact(cause, action):
   # The summarizer also serves manual /compact, and app-provided or

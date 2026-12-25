@@ -1,4 +1,3 @@
-import { chatWaitsOnOwner } from '../Shell/chatListProjection.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { isGeneratedTouchClick } from '../../lib/drawerLifecycle.js'
 import { itemDisplayName } from '../../lib/itemDisplayName.js'
@@ -112,21 +111,17 @@ export function projectPendingDrawerPins(
 export function buildDrawerSections(chats = [], apps = []) {
   const conversationRows = chats.filter(chat => chat.has_messages)
   // Archived chats leave Pinned and Recents for their own section, most
-  // recently archived first. The server clears a pin when it archives. An
-  // archived chat waiting on its owner is listed in Recents until nothing
-  // waits, without changing its archive state (chatWaitsOnOwner). A project
-  // chat never goes to Recents, so a waiting archived one stays in Archived.
-  const filedInArchive = chat => (
-    chat.archived_at && !(chatWaitsOnOwner(chat) && !chat.project)
-  )
+  // recently archived first. The server clears a pin when it archives. One
+  // waiting on its owner stays there too: the owner filed it away, and the
+  // Archived tab's needs-you marker (Drawer.jsx) keeps its question findable.
   const archived = conversationRows
-    .filter(filedInArchive)
+    .filter(chat => chat.archived_at)
     .sort((a, b) => (
       normalizedStamp(b.archived_at).localeCompare(normalizedStamp(a.archived_at))
     ))
     .map(item => ({ kind: 'chat', item }))
   const chatRows = conversationRows
-    .filter(chat => !filedInArchive(chat))
+    .filter(chat => !chat.archived_at)
     .sort((a, b) => (
       ((b.activity_at || b.updated_at) || '')
         .localeCompare((a.activity_at || a.updated_at) || '')
@@ -143,11 +138,9 @@ export function buildDrawerSections(chats = [], apps = []) {
       return (a.created_at || '').localeCompare(b.created_at || '')
     })
 
-  // A surfaced archived chat may still carry a stale pin; it belongs in Recents.
-  const pinnedChat = chat => chat.pinned_at && !chat.archived_at
   const pinned = [
     ...chatRows
-      .filter(pinnedChat)
+      .filter(chat => chat.pinned_at)
       .map(item => ({ kind: 'chat', item })),
     ...appRows
       .filter(app => app.pinned_at)
@@ -158,7 +151,7 @@ export function buildDrawerSections(chats = [], apps = []) {
   // stays out of Recents. An explicit pin still lifts it into Pinned.
   const recents = [
     ...chatRows
-      .filter(chat => !pinnedChat(chat) && !chat.project)
+      .filter(chat => !chat.pinned_at && !chat.project)
       .map(item => ({ kind: 'chat', item })),
   ].sort(newestRecentFirst)
 

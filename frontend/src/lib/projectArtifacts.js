@@ -134,12 +134,19 @@ export function artifactPreviewKind(artifact) {
   return artifact?.builder === 'app' ? 'html' : null
 }
 
-// Visual identity follows the declared output transport. Domain-specific
-// semantics belong to the provider, not a shell-side word/extension classifier.
-export function artifactVisualKind(artifact) {
+// The kind of drawing a result gets, in the project types' vocabulary
+// (projectTypeKind). A project type's own provider declares both its kind and
+// the results it makes, so a game project's build is a game; any other result
+// follows its declared output transport. Never a shell-side guess from a type
+// name, file extension or builder id.
+export function artifactVisualKind(artifact, template = null) {
   if (artifact?.builder === 'app') return 'mini-app'
-  const preview = artifactPreviewKind(artifact)
-  return ['html', 'pdf', 'image'].includes(preview) ? preview : 'artifact'
+  const makes = [
+    ...(template?.artifact_types || []).map(type => type?.id),
+    ...(template?.previews || []).map(preview => preview?.builder),
+  ]
+  if (template?.kind && template.kind !== 'blank' && artifact?.builder && makes.includes(artifact.builder)) return template.kind
+  return { html: 'web', image: 'image' }[artifactPreviewKind(artifact)] || 'document'
 }
 
 // Human label + a semantic variant for the status pill. Variants are stable

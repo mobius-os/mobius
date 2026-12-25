@@ -437,6 +437,10 @@ reply=$(api GET /api/version) || fail "cannot read the previous version"
 version=$(field "$(body "$reply")" 'd.get("sha")') || fail "unreadable previous version: $reply"
 [[ $version == "$PREVIOUS" ]] || fail "the previous app reports $version"
 # END PREVIOUS IDENTITY
+# This rehearses an update on Latest; a new install would otherwise follow
+# Stable. Releases before that ignore the record.
+docker exec -u mobius "$app" sh -c 'printf "{\"channel\": \"main\"}" > /data/.platform-channel.json' \
+  || fail "cannot choose Latest"
 # Releases with a one-time owner setup code issue it on the status read and
 # keep it in the data folder; older releases have none and ignore the field.
 api GET /api/auth/setup/status >/dev/null || true

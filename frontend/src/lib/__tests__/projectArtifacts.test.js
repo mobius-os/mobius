@@ -123,12 +123,25 @@ test('artifact presentation comes from the provider contract, not builder ids', 
 })
 
 test('artifact icons use only declared transport plus the platform App type', () => {
-  assert.equal(artifactVisualKind({ builder: 'document', source: 'brief.md', preview: 'html' }), 'html')
-  assert.equal(artifactVisualKind({ type_name: 'Presentation', preview: 'html' }), 'html')
-  assert.equal(artifactVisualKind({ preview: 'pdf' }), 'pdf')
+  assert.equal(artifactVisualKind({ builder: 'document', source: 'brief.md', preview: 'html' }), 'web')
+  assert.equal(artifactVisualKind({ type_name: 'Presentation', preview: 'html' }), 'web')
+  assert.equal(artifactVisualKind({ preview: 'pdf' }), 'document')
   assert.equal(artifactVisualKind({ preview: 'image' }), 'image')
   assert.equal(artifactVisualKind({ builder: 'app', preview: 'html' }), 'mini-app')
-  assert.equal(artifactVisualKind({ builder: 'unknown' }), 'artifact')
+  assert.equal(artifactVisualKind({ builder: 'unknown' }), 'document')
+})
+
+test('a result its project type declares it makes gets that type’s drawing, and no other result does', () => {
+  const game = { kind: 'game', artifact_types: [{ id: 'play-build' }], previews: [] }
+  const paper = { kind: 'latex', artifact_types: [], previews: [{ id: 'main', builder: 'tex-build' }] }
+  assert.equal(artifactVisualKind({ builder: 'play-build', preview: 'html' }, game), 'game')
+  assert.equal(artifactVisualKind({ builder: 'tex-build', preview: 'pdf' }, paper), 'latex')
+  // Made in the same project, but not by its type.
+  assert.equal(artifactVisualKind({ builder: 'page', preview: 'html' }, game), 'web')
+  assert.equal(artifactVisualKind({ builder: 'app', preview: 'html' }, game), 'mini-app')
+  // A builder named like a type says nothing without that declaration.
+  assert.equal(artifactVisualKind({ builder: 'game', preview: 'html' }, { kind: 'blank', artifact_types: [{ id: 'game' }] }), 'web')
+  assert.equal(artifactVisualKind({ preview: 'html' }, game), 'web')
 })
 
 test('artifactPreviewRevision tracks successful output rather than transient status', () => {

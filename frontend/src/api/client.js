@@ -1481,6 +1481,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+    // What a link opens, without spending it: { member_name } when it is a
+    // new link for someone already in the project. The page shows nothing
+    // until it hears, so an unanswered one gives up, as a renewal does below.
+    checkInvite: (invite) => apiFetch('/projects/invites/check', {
+      method: 'POST', body: JSON.stringify({ invite }), signal: AbortSignal.timeout(10_000),
+    }),
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
@@ -1502,9 +1508,9 @@ export const api = {
     memberChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/member-chats`),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, body) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
-      ...(choice ? { body: JSON.stringify(choice) } : {}),
+      ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
@@ -1524,6 +1530,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/invites`, {
         method: 'POST', body: JSON.stringify(payload),
       },
+    ),
+    // A new one-use link for someone who joined by link (routes/projects create_member_link).
+    createMemberLink: (projectId, memberId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/link`,
+      { method: 'POST' },
     ),
     revokeInvite: (projectId, inviteId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
@@ -2130,6 +2141,12 @@ export const api = {
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',
       body: JSON.stringify({ channel }),
+    }),
+    // Whether the agent may change Möbius itself; only the owner saves it.
+    editMode: () => apiFetch('/platform/edit-mode'),
+    saveEditMode: (allowed) => apiFetch('/platform/edit-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ agent_may_change_mobius: allowed }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

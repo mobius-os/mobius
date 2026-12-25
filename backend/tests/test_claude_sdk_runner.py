@@ -4599,7 +4599,7 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
   clients = _install_fake_client(monkeypatch)
   await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
 
-  matcher, app_tools = clients[0].options.hooks["PreToolUse"]
+  matcher, platform_write, app_tools = clients[0].options.hooks["PreToolUse"]
   assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_card_hook"]
   # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
   # exact tool names, so no other tool call pays this check's round trip
@@ -4612,6 +4612,11 @@ async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool
     "mcp__mobius_control__request_key",
     "mcp__mobius_control__request_deletion_confirmation",
   }
+  # The other one is the edit-mode guard, for the file tools that write a
+  # path (test_platform_edit_mode).
+  assert [hook.__name__ for hook in platform_write.hooks] == ["before_platform_write"]
+  assert re.fullmatch(r"[a-zA-Z0-9_|]+", platform_write.matcher)
+  assert set(platform_write.matcher.split("|")) == {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 
 
 async def _call_key_request(options, **tool_input) -> dict:

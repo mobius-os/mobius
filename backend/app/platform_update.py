@@ -4654,7 +4654,7 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure.
+  """Mark for filing only once the exact update is confirmed; retain on DB failure.
 
   The caller holds the reconcile lock, which every binding writer also holds.
   """
@@ -4672,12 +4672,13 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: could not verify resolver activation", exc_info=True)
     return
   try:
-    from app import chat_archive, models
+    from app import chat_archive, drawer_pins, models
     from app.database import SessionLocal
-    with SessionLocal() as db:
+    with drawer_pins.serialized_write(), SessionLocal() as db:
       chat = db.get(models.Chat, binding.get("chat_id"))
-      if chat is not None and chat.deleted_at is None and chat.created_by_app_id is None:
-        chat_archive.archive_chat(db, chat)
+      if chat is not None and chat.created_by_app_id is None:
+        chat_archive.stage_file_when_finished(chat)
+        db.commit()
   except Exception:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return
@@ -8228,7 +8229,10 @@ async def create_platform_conflict_resolver_chat(
   """
   async with _resolver_creation_lock:
     flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
+    if not (
+      CONFLICT_FLAG.exists()
+      or await asyncio.to_thread(_reconcile_in_progress, repo)  # unsettled: read-only (merge or rebase state)
+    ):
       raise PlatformUpdateError("No unresolved platform update conflict.")
 
     existing = _bound_resolver_chat(db, flag)
@@ -8237,8 +8241,12 @@ async def create_platform_conflict_resolver_chat(
         chat_id=existing.id, created=False, started=False,
       )
 
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _followed_release(repo).sha
+    conflict_paths = flag.get("paths") or await asyncio.to_thread(  # unsettled: read-only (unmerged index entries)
+      _unmerged_paths, repo,
+    )
+    target_sha = flag.get("upstream") or (
+      await asyncio.to_thread(_followed_release, repo)  # unsettled: read-only (known release refs)
+    ).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
@@ -8287,7 +8295,9 @@ async def resume_platform_conflict_resolver(
   try:
     started = await start_programmatic_chat_turn(
       chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
+      content=await asyncio.to_thread(
+        _platform_conflict_resolver_resume_message, flag,
+      ),
     )
   except ProgrammaticChatModelRequired:
     return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)

@@ -234,6 +234,11 @@ outcome stays complete even when a separate upstream choice remains.
   when nothing needs activation. **Restart now** triggers one platform-owned dispatch, and
   agents never issue or replay the shell command. Each chat whose work needs a
   restart records its own request. A task approval is not restart approval.
+- **Changing Möbius itself.** When a turn says changing Möbius is off, ask with
+  `kind: edit_mode` and a one-line `reason` before editing `/data/platform`;
+  only the owner's **Turn on** changes the switch. If the owner's own typed
+  message in this chat asked for that change, add `owner_message` citing it
+  to that call: it allows the change in this chat only.
 - Any authenticated participant that can read the chat may answer a question or
   submit a secret's sealed values; only the owner decides an approval or presses
   Restart now. Background and scheduled runs may record requests, shown when the
@@ -403,6 +408,41 @@ mapi -X PATCH /api/apps/<app-id> -H 'Content-Type: application/json' -d '{...}'
 - Web-search result links render as source pills automatically, so don't repeat
   them as a hand-written "Sources" list; inline citations where a sentence needs
   them are always right.
+
+**Live blocks.** You can draw in your answer. A `mobius-live` fence runs as a
+small page inside the reply, in the partner's colours and type:
+
+````text
+```mobius-live Monthly payment by term
+<label>Years <input id="years" type="range" min="1" max="30" value="10"></label>
+<p id="out"></p>
+<script>
+const show = () => { out.textContent = `€${Math.round(100000 / years.value / 12)} a month` }
+years.oninput = show; show()
+</script>
+```
+````
+
+- **Reach for one unasked when seeing or trying beats reading:** how
+  something works, moves or fits together; numbers to compare; an answer that
+  depends on what the partner picks; a sequence or structure; a shape, layout
+  or animation; something playful when they ask for fun. Do it in the
+  same answer, never as an offer, beside a sentence or two that carry the
+  answer on their own.
+- Only in a reply the partner reads in chat, never in a message to another
+  agent or a background run. Not for a plain fact, a short list, progress
+  updates, approvals, or anything to keep or share (that is a page or an app).
+  Keep it short: its code stays in the conversation.
+- Write one self-contained HTML fragment. `var(--text)`, `--muted`, `--accent`,
+  `--surface`, `--surface-2` and `--border` are the theme; buttons, inputs and
+  tables are styled already. Set no page background, outer card or fixed width:
+  phones are 360px wide, and height follows the content: size a canvas by its
+  width, never by the window's height. A swipe up or down must still scroll the
+  chat, so give anything dragged `touch-action: pan-y`. For 3D, `THREE` (with
+  `THREE.OrbitControls`) is there.
+- It loads nothing (no URLs, fetch, packages or storage) and starts over when
+  reopened. `mobius.draft('text')`, called from a tap, puts text in the message
+  box; only the partner sends it. Put links in your prose.
 
 **Agent settings** live in `/data/shared/agent-settings.json` (for example
 `{"model": "claude-sonnet-4-6", "effort": "high"}`); use the exact model string
