@@ -6929,7 +6929,7 @@ async def _run_chat_impl_with_db(
   # How many of the chat's first messages a shared project's agent never got.
   room_unseen = 0
   if room_project is not None:
-    room_unseen = project_agent_access.start_in_room(db, chat_row, len(messages) - 1)
+    room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7801,6 +7801,10 @@ async def _run_chat_impl_with_db(
       bc=bc, db=db, chat_id=chat_id, run_token=run_token, run_gen=run_gen,
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
+
+  if room_project is not None:
+    project_agent_access.start_in_room(db, chat_id, len(messages) - 1)
+    db.close()
 
   # SDK dispatch: route both Claude and Codex through their official
   # Agent SDK runners.

@@ -377,6 +377,23 @@ async def test_a_chat_marks_which_messages_a_shared_projects_agent_never_got(cli
 
 
 @pytest.mark.asyncio
+async def test_a_message_no_agent_was_started_for_counts_as_unseen(client, auth, db, monkeypatch):
+  """The next turn does not bring it along either: a room gets no replay."""
+  from tests.test_retired_provider_sessions import _Provider
+  project = _project(client, auth)
+  _share(client, auth, project["id"])
+  chat = _bare_chat(db, project["id"])
+  with monkeypatch.context() as signed_out:
+    signed_out.setattr(_Provider, "check_auth", lambda *_args: "Not signed in.", raising=False)
+    with pytest.raises(ValueError):  # no agent was started
+      await _run_turn(chat.id, signed_out)
+  total = lambda: client.get(f"/api/chats/{chat.id}", headers=auth).json()["total"]
+  assert _unseen(client, auth, chat) == total() > 0
+  assert NOT_GIVEN in (await _run_turn(chat.id, monkeypatch))["skill_text"]
+  assert _unseen(client, auth, chat) == total() - 2  # all but the second question and its reply
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("branch", [False, True])
 async def test_messages_newer_than_the_share_are_unseen_when_the_chat_came_later(
   client, auth, db, monkeypatch, branch,

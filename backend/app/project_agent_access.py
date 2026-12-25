@@ -133,15 +133,16 @@ def unseen_messages(db: Any, chat: Any, total: int) -> int:
   return min(start["rows"], total) if start.get("access") == access else total
 
 
-def start_in_room(db: Any, chat: Any, earlier: int) -> int:
-  """``unseen_messages`` for a turn about to run in the project's room, with
-  ``earlier`` transcript rows before its own messages. The first one since the
+def start_in_room(db: Any, chat_id: str, earlier: int) -> None:
+  """An agent is about to start in the project's room, with ``earlier``
+  transcript rows before its turn's own messages. The first one since the
   project was shared, or since the chat was added to it, saves that number."""
-  access = _room_access(db, chat)
+  from app import models
+  chat = db.get(models.Chat, chat_id)
+  access = _room_access(db, chat) if chat is not None else None
   if access is not None and (chat.room_start or {}).get("access") != access:
     chat.room_start = {"access": access, "rows": earlier}
     db.commit()
-  return unseen_messages(db, chat, earlier)
 
 
 def trust(db: Any, project: Any) -> None:
