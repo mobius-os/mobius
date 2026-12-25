@@ -656,3 +656,51 @@ def test_a_member_deleting_their_own_chat_tells_the_project_once(client, auth, m
   monkeypatch.setattr(project_feed, "touch", lambda project_id, *topics: touched.append((project_id, topics)))
   assert client.delete(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam).status_code == 204
   assert touched == [(project, ("chats",))]
+
+
+def test_a_members_message_waits_while_the_owners_mobius_is_busy(client, auth, db, monkeypatch):
+  """At half the container's processes a member's room starts nothing: the
+  message is held and continues by itself, while the owner's still runs."""
+  import pytest
+  from app import agent_admission, chat as chat_mod
+  from app.resource_pressure import assess_resource_pressure
+  tasks = 600
+
+  def status(_data_dir):
+    facts = {"processes": {"available": True, "current_tasks": tasks, "limit_tasks": 1000}}
+    return {"facts": facts, "pressure": assess_resource_pressure(facts)}
+  monkeypatch.setattr(agent_admission, "resource_status", status)
+  monkeypatch.setattr(agent_admission, "START_HOLDS", agent_admission.TurnStartHolds())
+  project, _member_id, sam = _member(client, auth)
+  hers = _start(client, project, sam)["id"]
+  owners = client.post(f"/api/projects/{project}/chats", headers=auth, json={}).json()["id"]
+
+  def admit(chat):
+    return asyncio.run(chat_mod._admit_run(chat, "run", owner_turn=True))
+  with pytest.raises(agent_admission.AgentTurnDeferred) as held:
+    admit(hers)
+  assert held.value.resource in models.RESOURCE_PARK_REASONS
+  assert "busy" in str(held.value) and "600" not in str(held.value)
+  admit(owners)[0].release()
+
+  # The same question decides when the waiting message continues.
+  asked = []
+
+  async def deferral(_data_dir, **options):
+    asked.append(options["guest_room"])
+    return None
+  monkeypatch.setattr(chat_mod, "agent_turn_deferral", deferral)
+  monkeypatch.setattr(chat_mod, "_schedule_continuation", lambda **_kw: None)
+  now = chat_mod.datetime.now(chat_mod.UTC).replace(tzinfo=None)
+  for chat in (hers, owners):
+    db.add(models.ChatRun(
+      id=f"busy-{chat}", chat_id=chat, status="parked", park_reason="processes",
+      parked_until=now - chat_mod.timedelta(minutes=1),
+    ))
+  db.commit()
+  try:
+    asyncio.run(chat_mod.sweep_reset_parks(db))
+    assert sorted(asked) == [False, True]
+  finally:
+    for chat in (hers, owners):
+      chat_mod.discard_starting(chat)

@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
 import AppIcon from '../AppIcon.jsx'
 import { findAppStoreApp } from '../../lib/appRecovery.js'
+import { installedApp } from '../../hooks/useAppInstall.js'
 import { CheckIcon } from './WalkthroughIcons.jsx'
 import { useLoopingTimeline } from './WalkthroughMotion.jsx'
 import { Touch, fingerPath } from './WalkthroughTouch.jsx'
@@ -34,10 +35,6 @@ function asDataUrl(blob) {
     reader.onerror = () => reject(reader.error)
     reader.readAsDataURL(blob)
   })
-}
-
-function installedApp(apps, id) {
-  return apps.find(app => app.slug === id || app.source_manifest?.id === id) || null
 }
 
 /* Loads the Store's list of our apps, trying again until it answers, and fetches icons only

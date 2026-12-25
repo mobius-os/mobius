@@ -56,6 +56,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
@@ -167,7 +168,6 @@ def role_for(db: Any, project: Any) -> AgentRole | None:
 
 
 def _on_app_source(db: Any, project: Any) -> bool:
-  from pathlib import Path
   from app import models
   from app.routes.projects import _project_root
   root = _project_root(project).resolve()
@@ -301,7 +301,20 @@ class ProjectRoom(Room):
     from app import egress_proxy
     room = cls.for_run(role, **kwargs)
     door = egress_proxy.address() if PACKAGES in role.tools else None
-    return cls(**{**room.__dict__, "door": door, "guest": guest})
+    room = cls(**{**room.__dict__, "door": door, "guest": guest})
+    room._full_mark.unlink(missing_ok=True)  # an earlier turn's
+    return room
+
+  @property
+  def _full_mark(self) -> Path:
+    return self.config / "guest-rooms-full"
+
+  @property
+  def refused_for_fullness(self) -> bool:
+    """Whether this turn's room refused a process because every guest room
+    together had reached its share of the container. The room's supervisor
+    says so, in the folder the agent can only read."""
+    return self._full_mark.exists()
 
   @property
   def works_in_copy(self) -> bool:
@@ -334,7 +347,7 @@ class ProjectRoom(Room):
       for name in _PROXY_ENV:
         extra += ["--keep-env", name]
     if self.guest:
-      extra += ["--guest-limits"]
+      extra += ["--guest-limits", "--full-mark", str(self._full_mark)]
     return [*args[:-1], *extra, "--"] if extra else args
 
   def env(self, key: str) -> dict[str, str]:

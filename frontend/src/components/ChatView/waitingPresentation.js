@@ -56,7 +56,8 @@ function cadenceLabel(wait) {
 // here is an automatic resource wait on every surface: the live Waiting card,
 // the settled pause record and the continuation marker that resumed it. A
 // kind with `continueAnyway` copy also offers the owner's warned one-turn
-// override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does.
+// override (the server's OWNER_OVERRIDABLE_RESOURCES); memory never does, nor
+// does a project member's wait, since the Möbius they wait for is not theirs.
 export const RESOURCE_PAUSE_LABELS = {
   memory: {
     summary: 'Waiting for free RAM',
@@ -77,6 +78,12 @@ export const RESOURCE_PAUSE_LABELS = {
     paused: 'Paused while processes and threads were near the limit',
     resumed: 'Processes and threads freed up',
     continueAnyway: 'Continue this turn despite the process limit—for example, to find what is holding processes. If the limit is reached, tools may fail to start.',
+  },
+  busy_host: {
+    summary: 'Waiting for room on this project’s Möbius',
+    pressure: 'The Möbius this project runs on is busy with other work',
+    paused: 'Paused while this project’s Möbius was busy',
+    resumed: 'This project’s Möbius has room again',
   },
 }
 
