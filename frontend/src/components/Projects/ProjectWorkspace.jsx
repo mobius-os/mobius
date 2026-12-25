@@ -307,13 +307,18 @@ export default function ProjectWorkspace({
     tabs.filter(id => id.startsWith('artifact:') && !known.has(id.slice(9))).forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artifactIdsKey])
-  // A chat that leaves the project (deleted, removed) closes its tab.
+  // A chat that leaves the project (deleted, removed) closes its tab. One whose
+  // first message still waits (newChats) stays while the list has yet to show
+  // it, but goes too once the list had it and no longer does.
   const chatIdsKey = chatsQuery.isSuccess ? chats.map(row => String(row.id)).join('\n') : null
+  const listedIdsRef = useRef(new Set())
   useEffect(() => {
     if (chatIdsKey == null) return
     const known = new Set(chatIdsKey.split('\n'))
-    const gone = tabs.filter(id => id.startsWith('chat:') && !known.has(id.slice(5)) && !newChats.sessions.has(id.slice(5)))
-    gone.forEach(removeTab)
+    const before = listedIdsRef.current
+    listedIdsRef.current = known
+    const left = id => !known.has(id) && (!newChats.sessions.has(id) || (newChats.sessions.get(id).materialized && before.has(id)))
+    tabs.filter(id => id.startsWith('chat:') && left(id.slice(5))).forEach(removeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatIdsKey])
   // A member's chat the owner reads closes when they stop sharing it.
