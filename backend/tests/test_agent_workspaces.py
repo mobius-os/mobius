@@ -2243,13 +2243,58 @@ def test_reading_the_opening_keeps_what_a_background_publish_found_after_it(clie
     (ws.folder / "app.py").write_text(by_mo.replace("one", "ONE"))
     (ws.folder / "menu.txt").write_text("soup\nbread\ncake\ntea\n")
     running = agent_workspaces.active(ws.chat_id)
-    asyncio.run(agent_workspaces.step(running, take_in=False, unheard=True))
+    asyncio.run(agent_workspaces.step(running, take_in=False))
     told.append(asyncio.run(agent_workspaces.step_note(ws.chat_id)))
   assert '"app.py" (by "Mo")' in _run_once(ws, work, starts=False)
   assert _FOLLOWED in told[0]
   assert "Combined with others' edits: \"app.py\"" in told[0]
   assert 'now updated in your workspace: "app.py" (by "Mo")' in told[0]
   assert _run_once(ws) is None
+
+
+def test_a_turn_stopped_while_a_hook_takes_changes_in_hears_of_them_at_the_next_one(client, auth, db, monkeypatch):
+  import threading
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "stopped-hook")
+  _run_once(ws)
+  taking, go_on, take_in = threading.Event(), threading.Event(), agent_workspaces._take_in
+
+  def slow_take_in(*args):
+    taking.set()
+    assert go_on.wait(20)
+    return take_in(*args)
+
+  async def run():
+    async with agent_workspaces.session(ws.chat_id):
+      await agent_workspaces.opening_read(ws.chat_id)
+      await asyncio.to_thread(_save, client, mo, project, "menu.txt", "stew\n", "soup\n")
+      monkeypatch.setattr(agent_workspaces, "_take_in", slow_take_in)
+      hook = asyncio.create_task(agent_workspaces.step_note(ws.chat_id))
+      assert await asyncio.to_thread(taking.wait, 20)
+      hook.cancel()
+      await asyncio.sleep(0)
+      go_on.set()
+      with pytest.raises(asyncio.CancelledError):
+        await hook
+  asyncio.run(run())
+  assert (ws.folder / "menu.txt").read_text() == "stew\n"
+  assert '"menu.txt" (by "Mo")' in _run_once(ws)
+  assert _run_once(ws) is None
+
+
+def test_two_commands_ending_together_say_a_change_once(client, auth, db):
+  project, mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  ws = _ws(db, project, "two-commands")
+
+  async def run():
+    async with agent_workspaces.session(ws.chat_id):
+      await agent_workspaces.opening_read(ws.chat_id)
+      await asyncio.to_thread(_save, client, mo, project, "menu.txt", "stew\n", "soup\n")
+      running = agent_workspaces.active(ws.chat_id)
+      first, second = await agent_workspaces.step(running), await agent_workspaces.step(running)
+      return [agent_workspaces._note(running, report, None) for report in (second, first)]
+  second, first = asyncio.run(run())
+  assert '"menu.txt" (by "Mo")' in second and first is None
 
 
 def test_a_stopped_turn_holds_the_copy_until_the_notes_state_is_written(client, auth, db, monkeypatch):

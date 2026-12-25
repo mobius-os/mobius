@@ -1403,7 +1403,6 @@ def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str,
 
 async def step(
   ws: Workspace, *, take_in: bool = True, builds: bool = False, until: float | None = None,
-  unheard: bool = False,
 ) -> StepReport:
   """Publish, then (between tool calls) take in. Serialized per workspace.
   ``until``: when the caller stops holding the agent's next command back, for
@@ -1411,9 +1410,7 @@ async def step(
   ``builds``: the turn has settled, so what this publishes rebuilds the
   project's results (``publish``). Until then the turn holds the project's
   builds from before its first publish lands (``project_autobuild.hold``),
-  so a build someone else queued never reads it half done.
-  ``unheard``: no note is made from this step, so the next one says what it
-  found (``_keep_unheard``)."""
+  so a build someone else queued never reads it half done."""
   turn = f"agent:{ws.chat_id}"
   async with ws.lock:
     ws.kept_newer = []
@@ -1421,19 +1418,24 @@ async def step(
     published = await publish(ws, builds=builds)
     if began_hold and not published:
       project_autobuild.settle(ws.project_id, turn)
-    kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
-    partial = ws.partial and not ws.told_partial
-    ws.told_partial = ws.told_partial or ws.partial
-    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
-    report = StepReport(
-      published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-      list(ws.too_large), partial, blocked, unread=list(ws.unread),
-      kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
-      large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-      reused=list(ws.reused), out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out),
-    )
-    if unheard and (published or partial):
-      await settled.run_settled(_keep_unheard, ws, report)
+    return await settled.run_settled(_finish_step, ws, published, take_in, until)
+
+
+def _finish_step(ws: Workspace, published: list, take_in: bool, until: float | None) -> StepReport:
+  """Take in, and save the news for the next note (``_keep_untold``) before
+  anyone sees the report. All in one worker call: a turn stopped meanwhile
+  would otherwise have files that changed under its agent and no word of it."""
+  incoming, waiting, blocked = _take_in(ws, until) if take_in else ([], [], [])
+  held = list(ws.held_deletions)
+  report = StepReport(
+    published, incoming, waiting, list(ws.kept_newer), held, removed_earlier(ws) if held else 0,
+    list(ws.too_large), ws.partial and not ws.told_partial, blocked, unread=list(ws.unread),
+    kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
+    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
+    reused=list(ws.reused), out_of_time=take_in and _out_of_time(until), left_out=dict(ws.left_out),
+  )
+  _keep_untold(ws, _with_untold(ws, report, "untold.json"), "untold.json")
+  ws.told_partial = ws.told_partial or ws.partial
   return report
 
 
@@ -1458,27 +1460,31 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
 
 # -- what the agent is told ----------------------------------------------------------
 #
-# A step finds its news once: what it takes in is agreed from then on. So news
-# counts as told only when the agent read it. Until then ``untold.json`` holds
-# it for the next note, whether a slow step outlasted the hook that asked or
-# no note was made from the step (``step``'s ``unheard``). ``opening.json``
-# holds the opening note the same way, apart from what came after it: reading
-# one is not reading the other. ``told.json`` holds what would come up again at
-# every step but is said once per chat. All are written under ``ws.lock``.
+# A step finds its news once: what it takes in is agreed from then on. So the
+# step itself saves it, in ``untold.json``, and it counts as told only when the
+# agent read it: not when nobody asked the step for a note (a background
+# publish), a hook stopped waiting for it or the turn ended first.
+# ``opening.json`` holds the opening note the same way, apart from what came
+# after it: reading one is not reading the other. ``told.json`` holds what
+# would come up again at every step but is said once per chat. All are written
+# under ``ws.lock``, in work that a stopped turn waits for (``settled``).
 
 def _note(ws: Workspace, report: StepReport, until: float | None) -> str | None:
   news = _news(ws, report)
-  if _out_of_time(until):
-    _keep_untold(ws, news)  # the hook may have stopped waiting for it
-  else:
+  if not _out_of_time(until):  # else the hook may have stopped waiting for it
     _mark_told(ws, news, "opening.json", "untold.json")
   return news.note()
 
 
 def _news(ws: Workspace, report: StepReport) -> StepReport:
-  """A step's report with the news of earlier notes the agent never read, and
-  without what it was told before."""
+  """A step's report with the news the agent has not read, and without what it
+  was told before. What steps save comes from there alone: another command's
+  note may have said this step's by now."""
   told = _meta_json(ws, "told.json")
+  report = dataclasses.replace(
+    report, published=[o for o in report.published if not _said_by_no_later_step(o)],
+    incoming=[], kept_newer=[], partial=False,
+  )
   report = _with_untold(ws, _with_untold(ws, report, "untold.json"), "opening.json")
   return dataclasses.replace(
     report,
@@ -1510,21 +1516,22 @@ def _with_untold(ws: Workspace, report: StepReport, kept: str) -> StepReport:
 _TOLD_PER_RUN = ("kept_private", "shadowing", "large_behind")
 
 
-def _keep_untold(ws: Workspace, news: StepReport, kept: str = "untold.json") -> None:
-  """Keep what no later step would find again for the next note."""
+def _said_by_no_later_step(outcome) -> bool:
   from app import project_mutations as pm
-  _write_meta_json(ws, kept, {
-    "published": [
-      [o.path, o.result, o.moved_from] for o in news.published
-      if o.result in (pm.MERGED, pm.CLASH, pm.KEPT) or (o.result == pm.APPLIED and o.moved_from)
-    ],
+  return (outcome.result in (pm.MERGED, pm.CLASH, pm.KEPT)
+          or (outcome.result == pm.APPLIED and bool(outcome.moved_from)))
+
+
+def _keep_untold(ws: Workspace, news: StepReport, kept: str) -> None:
+  """Save what no later step would find again in ``kept``."""
+  untold = {
+    "published": [[o.path, o.result, o.moved_from] for o in news.published if _said_by_no_later_step(o)],
     "incoming": news.incoming, "kept_newer": news.kept_newer,
     "partial": news.partial, "fresh_copy": news.fresh_copy,
-  })
-
-
-def _keep_unheard(ws: Workspace, report: StepReport) -> None:
-  _keep_untold(ws, _with_untold(ws, report, "untold.json"))
+  }
+  untold = {kind: value for kind, value in untold.items() if value}
+  if untold != _meta_json(ws, kept):
+    _write_meta_json(ws, kept, untold)
 
 
 def _mark_told(ws: Workspace, news: StepReport, *kept: str) -> None:
@@ -1625,7 +1632,8 @@ def _open_with(ws: Workspace, report: StepReport) -> StepReport:
   """What the run's first step found, kept until its agent has read it."""
   news = _news(ws, report)
   _keep_untold(ws, news, "opening.json")
-  _write_meta_json(ws, "untold.json", {})
+  if _meta_json(ws, "untold.json"):
+    _write_meta_json(ws, "untold.json", {})
   return news
 
 
@@ -1659,7 +1667,7 @@ async def _follow_background_writes(ws: Workspace) -> None:
   while True:
     await asyncio.sleep(BACKGROUND_PUBLISH_SECS)
     try:
-      await step(ws, take_in=False, unheard=True)
+      await step(ws, take_in=False)
     except Exception:
       log.exception("background publish failed for chat %s", ws.chat_id)
 
@@ -1704,7 +1712,7 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
         # The turn's last publish rebuilds results; were it to publish
         # nothing, the turn's ``agent_run_completed`` row still does. Only
         # after it lands does the turn release the builds it held.
-        await step(ws, take_in=False, builds=True, unheard=True)
+        await step(ws, take_in=False, builds=True)
         if not await asyncio.to_thread(_holds_unpublished, ws):
           await asyncio.to_thread(_clean_marker(ws).write_text, str(SHARING_RULE))
       except Exception:
