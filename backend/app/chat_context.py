@@ -249,6 +249,56 @@ def _app_chat_connections_line(app, chat) -> str:
   )
 
 
+def _project_of(db: Session, chat: models.Chat) -> models.Project | None:
+  """The live project this chat belongs to, or None."""
+  project = None
+  if chat.project_id:
+    project = db.query(models.Project).filter(
+      models.Project.id == chat.project_id,
+      models.Project.deleted_at.is_(None),
+    ).first()
+  # Rolling-upgrade fallback for a process that observed an old row before
+  # migration 0014 cleared Project.chat_id.
+  if project is None:
+    project = db.query(models.Project).filter(
+      models.Project.chat_id == chat.id,
+      models.Project.deleted_at.is_(None),
+    ).first()
+  return project
+
+
+def _project_root(project: models.Project, data_root: Path) -> Path:
+  stored = Path(project.root_path)
+  return (stored if stored.is_absolute() else data_root / stored).resolve()
+
+
+def project_reminder(db: Session, chat_id: str, data_dir: str) -> list[str]:
+  """What of ``_build_app_context``'s project block a turn must not lose when
+  its provider compacts it away, as short clauses: which files hold the
+  project's rules, and where a shared project's agent works. The block itself
+  is too long to repeat there and comes whole with the next message."""
+  chat = db.get(models.Chat, chat_id)
+  project = _project_of(db, chat) if chat is not None else None
+  if project is None:
+    return []
+  from app import project_agent_access, project_knowledge
+  root = _project_root(project, Path(data_dir))
+  knowledge = project_knowledge.read(Path(data_dir), project, root)
+  room = project_agent_access.role_for(db, project)
+  own_copy = room is not None and room.spec.data == "write"
+  if own_copy:
+    from app import agent_workspaces
+    root = agent_workspaces.folder_for(chat_id)
+  reminder = project_knowledge.reread_clause(knowledge, root)
+  return [
+    *([reminder] if reminder else []),
+    *([
+      f"you work in your own copy of this shared project at {root}: change files only there, "
+      "and every tool call publishes your changes and brings in others'"
+    ] if own_copy else []),
+  ]
+
+
 def _build_app_context(
   db: Session,
   chat_id: str,
@@ -271,25 +321,10 @@ def _build_app_context(
     return None, {}
   data_root = Path(data_dir)
 
-  project = None
-  if chat.project_id:
-    project = db.query(models.Project).filter(
-      models.Project.id == chat.project_id,
-      models.Project.deleted_at.is_(None),
-    ).first()
-  # Rolling-upgrade fallback for a process that observed an old row before
-  # migration 0014 cleared Project.chat_id.
-  if project is None:
-    project = db.query(models.Project).filter(
-      models.Project.chat_id == chat_id,
-      models.Project.deleted_at.is_(None),
-    ).first()
+  project = _project_of(db, chat)
   if project is not None:
     template = project.template_snapshot_json or {}
-    stored_root = Path(project.root_path)
-    canonical_root = (
-      stored_root if stored_root.is_absolute() else data_root / stored_root
-    ).resolve()
+    canonical_root = _project_root(project, data_root)
     context = {
       "project_id": project.id,
       "name": project.name,
@@ -683,6 +718,19 @@ def _latest_compaction_brief(chat_row) -> str | None:
       briefing.append(evidence_reference(chat_row.id, evidence["message_count"]))
     return "\n\n".join(briefing)
   return None
+
+
+def _conversation_since(chat_row, *, first: int, history_rows: int) -> str | None:
+  """The newest messages word for word, from transcript row ``first`` up to
+  this turn's own (``history_rows``, as for ``_build_resumed_context``), with
+  nothing drawn from before them: neither the chat's note nor an earlier
+  briefing. None when there are none."""
+  own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
+         if row.get("kind") != "compaction"]
+  try:
+    return build_direct_handover("", own)
+  except CompactionError:
+    return None
 
 
 def _build_resumed_context(

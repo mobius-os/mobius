@@ -756,7 +756,7 @@ test('manual restart recovery never promises automatic continuation', () => {
 })
 
 test('manual recovery remains available while only storage and process waits offer a warned override', () => {
-  for (const kind of ['memory', 'storage', 'processes', 'model_capacity']) {
+  for (const kind of ['memory', 'storage', 'processes', 'busy_host', 'model_capacity']) {
     const props = {
       msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind } }] },
       isLastMsg: true, onResume() {}, resumeState: {}, canContinueAnyway: true,

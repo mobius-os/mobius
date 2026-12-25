@@ -1626,23 +1626,42 @@ def _app_repository(app: dict[str, Any]) -> str:
   return "/".join(root.repository) if root else ""
 
 
+# Social was installed from here before it moved; its manifest does not say so.
+_MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+# Every version of the App Store opens Workout by its old id; older ones know no other.
+_STORE_PAGE_IDS = {"mobius-os/app-workout": "gym"}
+
+
 def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  """The official apps the installed App Store lists, from its own catalog."""
-  installed = {_app_repository(app): app["id"] for app in apps}
+  """Möbius's own apps, as the Store's server lists them.
+
+  A search for the publisher finds them all; the verified repository says which are ours.
+  """
+  installed = {repo: app["id"] for app in apps if (repo := _app_repository(app))}
   store = installed.get("mobius-os/app-store")
   if store is None:
     raise RuntimeError("the App Store is not installed")
-  catalog = _agent_api_json("GET", f"/api/apps/{store}/source/file?path=catalog.json", timeout=30)
-  return [
-    {
-      "name": app["name"], "description": app["description"],
-      "installed": any(
-        repo.lower() in installed for repo in (app["repo"], *app.get("previous_repositories", []))
-      ),
-      "store_page": f"/shell/?app={store}&intent=app:{app['id']}",
-    }
-    for app in json.loads(catalog["content"])["apps"]
-  ]
+  official = []
+  offset = 0
+  while offset is not None:
+    page = _agent_api_json(
+      "GET", f"/api/community/apps?q=mobius-os&limit=100&offset={offset}", timeout=60,
+    )
+    for app in page["items"]:
+      repo, manifest = app["repository"].lower(), app["manifest"]
+      if not repo.startswith("mobius-os/"):
+        continue
+      previous = _MOVED_APPS.get(repo) or _app_repository({"manifest_url": manifest.get("previous_manifest_url")})
+      official.append({
+        "name": manifest["name"],
+        "description": (manifest.get("store") or {}).get("description") or manifest["description"],
+        "installed": repo in installed or previous in installed,
+        "store_page": f"/shell/?app={store}&intent=app:{_STORE_PAGE_IDS.get(repo, manifest['id'])}",
+      })
+    offset = page.get("next_offset")
+  if not official:
+    raise RuntimeError("the App Store lists no official apps right now")
+  return official
 
 
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
