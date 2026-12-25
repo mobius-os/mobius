@@ -3145,6 +3145,9 @@ async def sweep_reset_parks(
             chat_id=chat_id,
             run_token=run.id,
             parked_until=now + _PARK_MIN_DELAY,
+            # Short of something else now: the card still names its own wait.
+            message=_waiting_message(hold) if hold.resource == run.park_reason else None,
+            can_continue=hold.can_continue,
           )))
         except Exception:
           log.warning(
@@ -5126,6 +5129,11 @@ def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
     return False
 
 
+def _waiting_message(deferred: AgentTurnDeferred) -> str:
+  """What the waiting card of a turn that has not started says."""
+  return f"{deferred} Your message is saved."
+
+
 def _park_event(
   message: str,
   parked_until: datetime,
@@ -5994,6 +6002,9 @@ async def run_chat(
   start_hold = None
   try:
     owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    # (Imported here: the project modules import this one.)
+    from app import agent_workspaces, project_history
+    await agent_workspaces.copying_ended(chat_id)  # a stopped run's copy, whose room it reserved
     start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
@@ -6011,14 +6022,11 @@ async def run_chat(
     async with _browser_lifecycle_lock(chat_id):
       pass
     # In a shared project the agent works in its own copy and publishes
-    # through the project's write path (agent_workspaces). (Imported here:
-    # the project modules import this one.)
+    # through the project's write path (agent_workspaces).
     # Its work, that last publish included, becomes a version of the
     # project's history.
-    from app import agent_workspaces, project_history
-    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
-      if start_hold is not None:
-        start_hold.copied()  # its copy of a shared project, if any
+    copied = start_hold.copied if start_hold is not None else (lambda: None)
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id, copied):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6060,7 +6068,7 @@ async def run_chat(
       parked_until = datetime.now(UTC).replace(tzinfo=None) + _PARK_MIN_DELAY
       park_reason = exc.resource
       pause = _park_event(
-        f"{exc} Your message is saved.", parked_until, park_reason,
+        _waiting_message(exc), parked_until, park_reason,
         can_continue=exc.can_continue,
       )
       recovered = False
