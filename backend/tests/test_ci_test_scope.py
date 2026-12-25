@@ -1,4 +1,4 @@
-"""Which test suites a pull request runs (scripts/ci-test-scope.sh)."""
+"""Which required suites a pull request runs (scripts/ci-test-scope.sh)."""
 import os
 import subprocess
 from pathlib import Path
@@ -16,17 +16,13 @@ def _scope(*paths):
   )
   assert result.returncode == 0, result.stderr
   answers = dict(line.split("=") for line in result.stdout.splitlines())
-  assert set(answers) == {"backend", "frontend", "upgrade", "browser"}
+  assert set(answers) == {"backend", "frontend", "upgrade"}
   assert set(answers.values()) <= {"true", "false"}
   return {suite for suite, needed in answers.items() if needed == "true"}
 
 
 @pytest.mark.parametrize("paths, suites", [
-  (["frontend/src/App.jsx"], {"frontend"}),
-  # main's queue does not run the browser tests, so a change to them runs here.
-  (["frontend/src/App.jsx", "tests/tabs.spec.mjs"], {"frontend", "browser"}),
-  (["playwright.config.mjs"], {"backend", "frontend", "browser"}),
-  (["backend/tests/test_theme.py"], {"backend"}),
+  (["frontend/src/App.jsx", "tests/tabs.spec.mjs"], {"frontend"}),
   (["frontend/scripts/test-lib-shard-weights.json"], {"frontend"}),
   (["backend/app/theme.py", "backend/tests/test_theme.py"], {"backend"}),
   (["backend/app/chat_writer.py"], {"backend", "upgrade"}),
@@ -38,8 +34,8 @@ def _scope(*paths):
   (["frontend/src/App.jsx", "ARCHITECTURE.md"], {"backend", "frontend"}),
   (["skill/core.md"], {"backend", "frontend"}),
   (["backendish/file.py"], {"backend", "frontend"}),
-  ([".github/workflows/test.yml"], {"backend", "frontend", "upgrade", "browser"}),
-  (["scripts/ci-test-scope.sh"], {"backend", "frontend", "upgrade", "browser"}),
+  ([".github/workflows/test.yml"], {"backend", "frontend", "upgrade"}),
+  (["scripts/ci-test-scope.sh"], {"backend", "frontend", "upgrade"}),
 ])
 def test_a_suite_is_left_out_only_when_every_file_belongs_to_the_other_side(paths, suites):
   assert _scope(*paths) == suites
@@ -73,12 +69,6 @@ def test_only_a_pull_request_is_scoped_and_an_undecided_scope_runs_everything():
   for name, output in suites.items():
     assert jobs[name]["needs"] == "scope"
     assert jobs[name]["if"] == f"${{{{ !cancelled() && needs.scope.outputs.{output} != 'false' }}}}"
-  # main's queue leaves the browser suite to the daily run; stable's does not.
-  assert jobs["e2e-tests"]["needs"] == "scope"
-  assert jobs["e2e-tests"]["if"] == (
-    "${{ !cancelled() && needs.scope.outputs.browser != 'false' "
-    "&& github.event.merge_group.base_ref != 'refs/heads/main' }}"
-  )
   # The required checks still run, and fail, when one of their jobs did not.
   for name, output in {"backend": "backend", "frontend-unit": "frontend"}.items():
     assert "scope" in jobs[name]["needs"]

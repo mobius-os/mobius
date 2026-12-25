@@ -119,10 +119,9 @@ written exactly as before and the engine only logs where it would differ.
 The required PR checks live in `.github/workflows/test.yml`; the commands below mirror them.
 A pull request runs only the suites its files can affect
 (`scripts/ci-test-scope.sh`); the merge queue runs all of them. The browser
-suite is the exception: `main`'s queue skips it, and a pull request runs it only
-when it changes the browser tests. `.github/workflows/daily-tests.yml` runs the
-whole workflow on `main` once a day and keeps one issue open while it fails. Run
-Tests by hand on a branch whose change could break a browser test.
+suite is not a pull request or merge queue check:
+`.github/workflows/browser-tests.yml` runs it on `main` once a day and keeps one
+issue open while it fails.
 After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
@@ -139,9 +138,8 @@ release is a version tag on it. Instances do not read Stable releases yet.
    publishes the image of the commit that `stable` points at after the queue's
    update and records the digest that passed its launcher proof. It publishes
    only when every check that the rules of `stable` require passed in the
-   queue's test run of that exact commit; jobs that are not required neither hold
-   it back nor count. `stable`'s queue runs the browser suite, which holds a
-   release back only while the rules of `stable` require `e2e`. When the
+   queue's test run of that exact commit; jobs that are not required neither
+   hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
@@ -316,14 +314,13 @@ returning always preserves the exact visible anchor and never restores
 auto-scroll to a newer tail. New send and lifecycle paths must use the shared
 state machine rather than deriving intent from geometry alone.
 
-**End-to-end (Playwright).** The browser suite runs on `main` once a day, on a
-pull request that changes the browser tests, and on a branch when you run the
-Tests workflow there by hand. For broad or risky work, select **Draft** in
-Contribute and use
-**Send PR** (or **Update PR**). Contribute publishes the exact reviewed branch
-and opens or updates a draft pull request; it does not merge anything. Let the
-hosted pull-request checks run, then use **Request review** once they are green.
-From another checkout whose branch is already on GitHub, the equivalent manual
+**End-to-end (Playwright).** The browser suite runs on `main` once a day. When a
+change edits a browser test or could break one, start the Browser tests workflow
+on its branch in `mobius-os/mobius` before merging. For broad or risky work,
+select **Draft** in Contribute and use **Send PR** (or **Update PR**). Contribute
+publishes the exact reviewed branch and opens or updates a draft pull request; it
+does not merge anything. Let the hosted pull-request checks run, then use
+**Request review** once they are green. From another checkout whose branch is already on GitHub, the equivalent manual
 command is:
 
 Forks inherit every workflow file from upstream even though Contribute enables

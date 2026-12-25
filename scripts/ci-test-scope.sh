@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Decide which test suites one pull request needs, from its changed files.
+# Decide which required suites one pull request needs, from its changed files.
 #
-# Reads repository paths on stdin and prints backend=, frontend=, upgrade= and
-# browser= as true or false, the form a GitHub step appends to $GITHUB_OUTPUT.
+# Reads repository paths on stdin and prints backend=, frontend= and upgrade=
+# as true or false, the form a GitHub step appends to $GITHUB_OUTPUT.
 #
-# Only pull requests are scoped. The merge queue runs the first three on the exact
+# Only pull requests are scoped. The merge queue runs every suite on the exact
 # commit it merges, so a change here that breaks the other side's tests is
 # caught there. A suite is left out only when every changed file belongs to the
 # other side; any path this script does not know counts for both. A few tests do
@@ -35,8 +35,4 @@ frontend=$(touches -v '^backend/')
 # What an existing instance's updater runs or replaces.
 upgrade=$(touches '^(Dockerfile|\.dockerignore|backend/requirements\.(txt|lock)|backend/runtime/|backend/scripts/(entrypoint\.sh|install_platform_release\.py|prepare-container-cutover\.py)|backend/app/(platform_update|platform_boot|platform_activation|deployment_control|restart_util|restart_ledger|main|startup|auth)\.py|backend/app/routes/(platform|admin|auth)\.py|backend/app/(transcript_rows|chat_writer|schema_migrations|models|chat_search)\.py|scripts/(mobius-rebuild-host\.py|test-upgrade-path\.sh|test-boot-transaction\.sh|test-transcript-rollback\.sh|transcript_rollback_probe\.py|ci-test-scope\.sh)|deployment/|\.github/workflows/test\.yml)')
 
-# main's merge queue leaves the browser suite to a daily run, so a change to the
-# suite itself or to how it runs must prove itself on its own pull request.
-browser=$(touches '^(tests/|playwright\.config\.mjs|package(-lock)?\.json|docker-compose\.test\.yml|scripts/ci-test-scope\.sh|\.github/workflows/test\.yml)')
-
-printf 'backend=%s\nfrontend=%s\nupgrade=%s\nbrowser=%s\n' "$backend" "$frontend" "$upgrade" "$browser"
+printf 'backend=%s\nfrontend=%s\nupgrade=%s\n' "$backend" "$frontend" "$upgrade"
