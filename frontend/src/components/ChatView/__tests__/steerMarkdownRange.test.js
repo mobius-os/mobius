@@ -93,7 +93,8 @@ test('copy moves boundary whitespace outside clipped emphasis without losing cha
   assert.equal(markdownRangeSource(split.after), '__middle end__')
   const middle = sliceMarkdownRange(split.after, 'middle'.length, 'middle end'.length)
   assert.equal(markdownRangeSource(middle), ' __end__')
-  assert.equal(new Marked().parse(markdownRangeSource(middle)), '<p> <strong>end</strong></p>\n')
+  // Markdown drops whitespace that opens a paragraph; the copied source keeps it.
+  assert.equal(new Marked().parse(markdownRangeSource(middle)), '<p><strong>end</strong></p>\n')
 })
 
 test('clipping adjacent nested emphasis does not turn it into bold on paste', () => {

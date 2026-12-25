@@ -51,8 +51,10 @@ from app.deps import (
   Principal, get_principal,
   get_owner_or_app_with_github_access,
   get_owner_or_app_with_manage_apps,
+  get_owner_or_app_with_store_review,
   reject_cross_site, require_account_owner, require_account_owner_control,
 )
+from app.manifest_contract import STORE_CATEGORY
 
 
 router = APIRouter(prefix="/api/community", tags=["community"])
@@ -153,6 +155,16 @@ class InstallReceiptIn(BaseModel):
     min_length=1, max_length=128,
     pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
   )
+
+
+class SubmissionDecisionIn(BaseModel):
+  commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+  decision: Literal["approved", "rejected"]
+  note: str = Field(default="", max_length=4000)
+
+
+class OfficialAppIn(BaseModel):
+  repository: str = Field(pattern=r"^mobius-os/[A-Za-z0-9_.-]{1,100}$")
 
 
 class EditorialAssetIn(BaseModel):
@@ -322,12 +334,18 @@ def _publication_timestamp(value: Any) -> float | None:
 def _remote_publication_is_current(
   remote: dict[str, Any], local: dict[str, Any],
 ) -> bool:
-  if str(remote.get("status") or "").casefold() != "live":
-    return False
   same_repository = (
     str(remote.get("repository") or "").casefold()
     == str(local.get("repository") or "").casefold()
   )
+  review = remote.get("review")
+  if (
+    same_repository and isinstance(review, dict) and review.get("commit_sha")
+    and review["commit_sha"] == local.get("admission_commit_sha")
+  ):
+    return True  # The Store has this version, even if its answer never arrived.
+  if str(remote.get("status") or "").casefold() != "live":
+    return False
   remote_commit = str(remote.get("commit_sha") or "").casefold()
   if same_repository and remote_commit in {
     str(local.get("commit_sha") or "").casefold(),
@@ -403,6 +421,29 @@ async def _payments_refusal(
   return CommunityPublicationError(
     str(answer.get("message") or "Your apps can't take payments yet.")[:400],
     str(answer.get("code") or "payouts_required")[:128],
+  )
+
+
+async def _category_refusal(category: str) -> CommunityPublicationError | None:
+  """Why the Store will not take this category, or None.
+
+  Asked before the source goes to GitHub for the same reason as payments. The
+  Store sends its categories with every list of apps; without them the Host
+  still decides.
+  """
+  try:
+    answer, _, _ = await community_broker.request(
+      "GET", f"{COMMUNITY_PREFIX}/apps", params={"limit": 1},
+    )
+  except CommunityBrokerError:
+    return None
+  rows = answer.get("categories") if isinstance(answer, dict) else None
+  known = [row["id"] for row in rows or []]
+  if not known or category in known:
+    return None
+  return CommunityPublicationError(
+    f"The Store has no category “{category}”. Choose one of: {', '.join(known)}.",
+    "listing_incomplete",
   )
 
 
@@ -532,6 +573,7 @@ async def list_community_apps(
   limit: int = Query(default=50, ge=1, le=100),
   offset: int = Query(default=0, ge=0, le=10_000),
   sort: Literal["updated", "trending", "installs"] = "updated",
+  category: str = Query(default="", pattern=rf"^(?:{STORE_CATEGORY.pattern})?$"),
   _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ) -> JSONResponse:
   """List community apps, newest update first or as a registry ranking.
@@ -539,11 +581,12 @@ async def list_community_apps(
   Install counts stay in the registry; a ranking returns only the order of
   apps that clear its public minimum. The registry echoes `sort`, so a client
   can tell a ranking from an older registry that ignored the parameter; the
-  identity broker must also allow it (broker route epoch 10).
+  identity broker must also allow it (broker route epoch 10). `category` keeps
+  one Store category and is echoed the same way (broker route epoch 15).
   """
   # `sort` mirrors the registry's LISTING_SORTS (mobius.you
   # services/mobius_launch/community_registry.py) and the identity broker's
-  # COMMUNITY_LISTING_SORTS; extend all three together. The default is left
+  # COMMUNITY_LISTING_SORTS; extend all three together. Defaults are left
   # off the wire so the newest-first listing stays the request every broker
   # and registry version already accepts.
   return await _request(
@@ -551,6 +594,7 @@ async def list_community_apps(
     params={
       "q": q, "limit": limit, "offset": offset,
       "sort": None if sort == "updated" else sort,
+      "category": category or None,
     },
   )
 
@@ -656,16 +700,16 @@ async def publish_local_app_to_github(
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
     listed = await _listed_in_store(app, files)
-    await asyncio.to_thread(public_store_listing, files, listed=listed)
+    listing = await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
 
-  async def require_payments_allowed() -> None:
+  async def require_store_accepts() -> None:
     # Asked right before the first GitHub write: an earlier answer may no longer
     # hold, and nothing takes the source back once it is public.
-    refusal = await _payments_refusal(files)
+    refusal = await _category_refusal(listing["category"]) or await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
         refusal.status_code, {"code": refusal.code, "message": refusal.detail},
@@ -717,7 +761,7 @@ async def publish_local_app_to_github(
         repository_name=body.repository_name,
         accepted_commit=accepted_commit,
         files=files,
-        before_first_write=require_payments_allowed,
+        before_first_write=require_store_accepts,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,
@@ -755,7 +799,7 @@ async def publish_local_app_to_github(
       _record_source_public(journal)
       response = await _request(
         "POST", f"{COMMUNITY_PREFIX}/apps",
-        body=admission_payload,
+        body={**admission_payload, "accepts_review": True},
         idempotency_key=admission_key,
       )
     except HTTPException as exc:
@@ -770,7 +814,11 @@ async def publish_local_app_to_github(
         },
         headers=exc.headers,
       ) from exc
-    _record_admission_success(journal)
+    if response.status_code == 202:
+      # It waits for the Store's review, and only mobius.you knows how that ends.
+      delete_publication_journal(local_app_id)
+    else:
+      _record_admission_success(journal)
 
   response.headers["X-Mobius-Accepted-Source-Commit"] = accepted_commit
   response.headers["X-Mobius-GitHub-Repository"] = repository
@@ -1335,7 +1383,7 @@ async def _publish_existing_github_revision(
   )
   return await _request(
     "POST", f"{COMMUNITY_PREFIX}/apps",
-    body=payload,
+    body={**payload, "accepts_review": True},
     idempotency_key=key,
   )
 
@@ -1408,6 +1456,55 @@ async def withdraw_community_app(
     "POST",
     f"{COMMUNITY_PREFIX}/apps/{_safe_public_id(app_id, 'App id')}/withdraw",
     idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/submissions/next", dependencies=[Depends(reject_cross_site)])
+async def next_community_submission(
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """The app version that has waited longest for the Store's review.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/submissions/next",
+    idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post(
+  "/submissions/{revision_id}/decision",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def decide_community_submission(
+  revision_id: str,
+  body: SubmissionDecisionIn,
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """Approve or reject the exact commit the reviewer was handed."""
+  return await _request(
+    "POST",
+    f"{COMMUNITY_PREFIX}/submissions/{_safe_public_id(revision_id, 'Version id')}/decision",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
+  )
+
+
+@router.post("/official-apps", dependencies=[Depends(reject_cross_site)])
+async def list_official_app(
+  body: OfficialAppIn,
+  _: models.Owner = Depends(get_owner_or_app_with_store_review),
+  idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+  """List what is on ``main`` of one official app in the Store.
+
+  mobius.you answers only the Möbius named as the Store's reviewer.
+  """
+  return await _request(
+    "POST", f"{COMMUNITY_PREFIX}/official-apps",
+    body=body.model_dump(), idempotency_key=_idempotency(idempotency_key),
   )
 
 

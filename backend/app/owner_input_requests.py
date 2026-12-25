@@ -27,7 +27,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, platform_edit_mode
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
@@ -44,20 +44,37 @@ MAX_LINK_CHARS = 500
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 
 # What a request asks for. No kind bars a turn; each request is settled on its
-# own. An approval, restart or secret is settled only by the owner, each
-# through its own mechanism (an explicit option, Restart now, the sealed form).
+# own. An approval, restart, edit mode or secret is settled only by the owner,
+# each through its own mechanism (an explicit option, Restart now, Turn on,
+# the sealed form).
 QUESTION = "question"
 APPROVAL = "approval"
 RESTART = "restart"
 SECRET = "secret"
-SENSITIVE_KINDS = frozenset({APPROVAL, RESTART, SECRET})
+# Asks the owner to turn on "Let the agent change Möbius itself"
+# (platform_edit_mode). The platform writes the whole card; the agent gives
+# only its one-line reason, and the owner's Turn on itself saves the switch.
+EDIT_MODE = "edit_mode"
+SENSITIVE_KINDS = frozenset({APPROVAL, RESTART, SECRET, EDIT_MODE})
+# Kinds an owner settles by one of the options the platform or the agent
+# offered: typed text alone leaves them open.
+_CHOICE_KINDS = (APPROVAL, EDIT_MODE)
 _KIND_FIELDS = {
   QUESTION: {"prompt", "context", "options", "multiple", "links"},
   APPROVAL: {"prompt", "context", "options", "work_key", "links"},
   RESTART: set(),
   SECRET: {"title", "description", "fields", "command", "cwd", "preset"},
+  EDIT_MODE: {"reason"},
 }
 RESTART_PROMPT = "Restart Möbius to load the committed platform changes."
+EDIT_MODE_PROMPT = "Let the agent change Möbius itself?"
+EDIT_MODE_EFFECT = (
+  "This turns it on for all chats. You can turn it off any time in "
+  "Settings › Customization."
+)
+# The option ids of an edit mode request: Turn on saves the switch.
+EDIT_MODE_TURN_ON, EDIT_MODE_NOT_NOW = "0", "1"
+MAX_EDIT_MODE_REASON_CHARS = 200
 SECRET_PRESETS = ("owner_credentials",)
 
 
@@ -130,7 +147,7 @@ def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
   """
   kind = raw.get("kind", QUESTION) or QUESTION
   if kind not in _KIND_FIELDS:
-    raise RequestError("kind must be question, approval, restart or secret")
+    raise RequestError("kind must be question, approval, restart, edit_mode or secret")
   extra = sorted(
     name for name, value in raw.items()
     if value is not None and name != "kind" and name not in _KIND_FIELDS[kind]
@@ -144,6 +161,8 @@ def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
     spec = {"kind": RESTART, "prompt": RESTART_PROMPT}
   elif kind == SECRET:
     spec = _secret_spec(raw)
+  elif kind == EDIT_MODE:
+    spec = _edit_mode_spec(raw)
   else:
     spec = _question_spec(raw)
   limit = MAX_SECRET_SPEC_BYTES if kind == SECRET else MAX_SPEC_BYTES
@@ -256,6 +275,22 @@ def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
   }
 
 
+def _edit_mode_spec(raw: dict[str, Any]) -> dict[str, Any]:
+  """The platform's card: its question, the agent's one-line reason, what
+  Turn on does, and the two fixed choices."""
+  reason = _text(raw.get("reason"), "reason", limit=MAX_EDIT_MODE_REASON_CHARS)
+  if "\n" in reason:
+    raise RequestError("an edit_mode reason is one line")
+  return {
+    "kind": EDIT_MODE, "prompt": EDIT_MODE_PROMPT, "reason": reason,
+    "context": f"Needed to: {reason}\n{EDIT_MODE_EFFECT}",
+    "fields": [{"name": "answer", "kind": "choice", "options": [
+      {"id": EDIT_MODE_TURN_ON, "label": "Turn on"},
+      {"id": EDIT_MODE_NOT_NOW, "label": "Not now"},
+    ]}],
+  }
+
+
 def _approval_spec(raw: dict[str, Any]) -> dict[str, Any]:
   """An approval's limits: one prompt, two or three choices, and
   the exact action (`work_key`) the approval is for."""
@@ -339,6 +374,8 @@ def editable_spec(spec: dict[str, Any]) -> dict[str, Any]:
             "options": options, "work_key": spec["work_key"]}
   if kind == RESTART:
     return {"kind": RESTART}
+  if kind == EDIT_MODE:
+    return {"kind": EDIT_MODE, "reason": spec["reason"]}
   if kind == SECRET:
     if spec.get("preset"):
       return {"kind": SECRET, "preset": spec["preset"]}
@@ -484,8 +521,9 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
   """Everything that would refuse a new request, checked before any side
   effect of adding it (an approval's claim) is taken."""
   rows = open_requests(db, chat_id)
-  if request_kind(spec) == RESTART and any(request_kind(row) == RESTART for row in rows):
-    raise RequestError("this chat already has an open restart request")
+  kind = request_kind(spec)
+  if kind in (RESTART, EDIT_MODE) and any(request_kind(row) == kind for row in rows):
+    raise RequestError(f"this chat already has an open {kind} request")
   _require_distinct_prompt(db, chat_id, spec, except_id=None)
   if len(rows) >= MAX_OPEN_REQUESTS:
     raise RequestError(
@@ -704,15 +742,19 @@ def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRe
 
 # The visible record of an approval the owner gave in a message they typed.
 OWNER_MESSAGE_APPROVED = "Approved in your message"
+# ...and of a Möbius change they asked for in one: it counts in that chat only.
+OWNER_MESSAGE_EDIT_MODE = "Allowed in this chat by your message"
+_OWNER_MESSAGE_LABELS = {APPROVAL: OWNER_MESSAGE_APPROVED, EDIT_MODE: OWNER_MESSAGE_EDIT_MODE}
 
 
 def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
-  """Show the owner, in their chat, that their message approved this exact action.
+  """Show the owner, in their chat, that their message settled this request.
 
-  One read-only line just above the reply that used it: the action's
-  platform-written prompt, with the cited words on request. Never blocking
+  One read-only line just above the reply that used it: the request's
+  platform-written prompt and what the message settled ("Approved in your
+  message" for an approval), with the cited words on request. Never blocking
   and never a card. Appended in the caller's transaction, as
-  `_stage_unanswered_record` is, so the approval and its record commit or
+  `_stage_unanswered_record` is, so the settlement and its record commit or
   roll back together.
   """
   from app import transcript_rows
@@ -720,13 +762,101 @@ def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited
   chat = db.get(models.Chat, row.chat_id)
   if chat is None:
     return
+  kind = request_kind(row)
   transcript_rows.append(db, chat, owner_record(
     block_site(db, row.chat_id), answers=[{
-      "key": row.key, "kind": APPROVAL, "prompt": (row.spec_json or {}).get("prompt") or "",
-      "selected": [OWNER_MESSAGE_APPROVED], "text": f"\u201c{cited['excerpt']}\u201d",
+      "key": row.key, "kind": kind, "prompt": (row.spec_json or {}).get("prompt") or "",
+      "selected": [_OWNER_MESSAGE_LABELS[kind]], "text": f"\u201c{cited['excerpt']}\u201d",
     }], cid=f"owner-message-approval:{row.id}", reason="owner_message_approval",
   ))
   bump_owner_requests_version(db, row.chat_id)
+
+
+def record_edit_mode_by_owner_message(
+  db: Session, *, chat_id: str, run_id: str | None, goal_id: str | None,
+  key: str, spec: dict[str, Any], cited: dict[str, Any],
+) -> models.OwnerInputRequest:
+  """Record that the owner's own typed message (verified by the caller,
+  `owner_typed_messages.verify`) asked for a change to Möbius itself.
+
+  It settles this chat's open edit mode request, or is saved already
+  answered when none is open, with a visible record and no card. The switch
+  is not touched: the message allows Möbius changes in this chat (and its
+  helpers) only (`platform_edit_mode.chat_may_change_mobius`). A retry citing
+  the same message returns the record it made. A message typed before the
+  owner's latest Not now in this chat, or before they last turned the switch
+  off, is refused: that choice is newer.
+  """
+  require_valid_key(key)
+  normalized = normalize_spec(spec)
+  if not _typed_after_last_refusal(db, chat_id, cited):
+    raise RequestError(
+      "the owner chose Not now or turned the switch off after that message, so "
+      "it no longer allows changing Möbius; only a newer message of theirs can"
+    )
+  earlier = _edit_mode_by_message(db, chat_id, cited)
+  if earlier is not None:
+    return earlier
+  answer = {"text": OWNER_MESSAGE_EDIT_MODE, "owner_message": cited}
+  row = next((row for row in open_requests(db, chat_id) if request_kind(row) == EDIT_MODE), None)
+  if row is not None:
+    if not stage_answered(db, row, answer, revision=row.revision, by=OWNER_MESSAGE_ANSWER):
+      db.rollback()
+      raise RequestError(f"{row.key!r} changed while it was settled; list it and try again")
+  else:
+    if open_request_by_key(db, chat_id, key) is not None:
+      raise RequestError(f"{key!r} is an open request of another kind; use another key")
+    now = now_naive_utc()
+    row = models.OwnerInputRequest(
+      id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id, created_by_run_id=run_id,
+      key=key, revision=1, spec_json=normalized, blocks_json={}, status="answered",
+      answer_json=answer, answered_revision=1, answered_by=OWNER_MESSAGE_ANSWER, answered_at=now,
+    )
+    db.add(row)
+    db.flush()
+  stage_owner_message_record(db, row, cited)
+  db.commit()
+  db.refresh(row)
+  return row
+
+
+def _settled_edit_mode_rows(db: Session, chat_id: str, by: str) -> list[models.OwnerInputRequest]:
+  rows = db.query(models.OwnerInputRequest).filter_by(
+    chat_id=chat_id, status="answered", answered_by=by,
+  ).all()
+  return [row for row in rows if request_kind(row) == EDIT_MODE]
+
+
+def _edit_mode_by_message(db: Session, chat_id: str, cited: dict[str, Any]) -> models.OwnerInputRequest | None:
+  """This chat's edit mode record already settled by the cited message."""
+  return next((
+    row for row in _settled_edit_mode_rows(db, chat_id, OWNER_MESSAGE_ANSWER)
+    if (row.answer_json or {}).get("owner_message", {}).get("cid") == cited["cid"]
+  ), None)
+
+
+def owner_message_allows_edit_mode(db: Session, chat_id: str) -> bool:
+  """Whether a message the owner typed in this chat allows changing Möbius
+  here. Their latest choice counts, so a later Not now here, or turning the
+  switch off, withdraws it."""
+  return any(
+    _typed_after_last_refusal(db, chat_id, row.answer_json["owner_message"])
+    for row in _settled_edit_mode_rows(db, chat_id, OWNER_MESSAGE_ANSWER)
+  )
+
+
+def _typed_after_last_refusal(db: Session, chat_id: str, cited: dict[str, Any]) -> bool:
+  """Whether the cited message is newer than the owner's latest Not now in
+  this chat and than their last turning the switch off."""
+  refused = [
+    row.answered_at for row in _settled_edit_mode_rows(db, chat_id, OWNER_ANSWER)
+    if (row.answer_json or {}).get("selected") == [EDIT_MODE_NOT_NOW] and row.answered_at
+  ]
+  turned_off_at = platform_edit_mode.turned_off_at()
+  if turned_off_at is not None:
+    refused.append(turned_off_at)
+  typed_at = datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
+  return not refused or typed_at > max(refused)
 
 
 def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
@@ -2212,7 +2342,7 @@ MAX_ANSWER_CHARS = 20_000
 
 
 def stage_owner_answers(
-  db: Session, chat: models.Chat, items: Any, *, owner: bool,
+  db: Session, chat: models.Chat, items: Any, *, owner: bool, guest: bool = False,
   files: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
@@ -2226,14 +2356,17 @@ def stage_owner_answers(
   it without restarting; a secret is never answered here. On an approval and
   a one-choice question a picked option is the whole answer: a pick sent with
   text or files is refused, so a reply never rides along with a grant. A participant other
-  than the owner (``owner`` False) may answer only a question. ``files``
+  than the owner (``owner`` False) may answer only a question, and a
+  shared-browser guest (``guest``, the submission's grant lineage) never
+  answers an edit mode request: it decides an installation setting. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
   secret takes none.
 
   Returns, per item, what the owner is reported to have answered (labels,
   text and file names, and the picked option ids as ``chosen``), in the
-  order given.
+  order given. A Turn on is only reported (`turns_on_edit_mode`): the caller
+  saves the switch once these answers have committed.
   """
   if not isinstance(items, list) or not items or len(items) > MAX_OPEN_REQUESTS:
     raise AnswerInvalid(f"answers must list 1-{MAX_OPEN_REQUESTS} requests")
@@ -2250,7 +2383,7 @@ def stage_owner_answers(
   if changed:
     raise RequestChanged(changed)
   files = files or {}
-  answers = [_owner_answer(row, item, owner=owner, files=files.get(row.id) or [])
+  answers = [_owner_answer(row, item, owner=owner, guest=guest, files=files.get(row.id) or [])
              for row, item in zip(rows, items)]
   reports = []
   for row, (answer, settles) in zip(rows, answers):
@@ -2278,8 +2411,15 @@ def stage_owner_answers(
   return reports
 
 
+def turns_on_edit_mode(reports: list[dict[str, Any]]) -> bool:
+  """Whether these staged answers include the owner's Turn on, which is
+  itself the switch (`platform_edit_mode.turn_on_by_owner_answer`)."""
+  return any(report["kind"] == EDIT_MODE and report.get("chosen") == [EDIT_MODE_TURN_ON]
+             for report in reports)
+
+
 def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
-                  owner: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
+                  owner: bool, guest: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
   """One item as the answer it records, and whether it settles the request."""
   kind = request_kind(row)
   selected, text = item.get("selected") or [], item.get("text")
@@ -2297,13 +2437,15 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid("a secret is entered through its own sealed form")
   if not owner and kind != QUESTION:
     raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
-  if kind == APPROVAL and len(selected) > 1:
-    raise AnswerInvalid(f"{row.key!r}: an approval takes exactly one option")
+  if guest and kind == EDIT_MODE:
+    raise AnswerInvalid("only the installation owner answers an edit_mode request")
+  if kind in _CHOICE_KINDS and len(selected) > 1:
+    raise AnswerInvalid(f"{row.key!r}: {article(kind)} {kind} request takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
     raise AnswerInvalid(f"{row.key!r} takes one option")
-  if files and kind == RESTART:
-    raise AnswerInvalid("a restart reply takes no files")
-  if selected and (text or files) and (kind == APPROVAL or not field.get("multiple")):
+  if files and kind in (RESTART, EDIT_MODE):
+    raise AnswerInvalid(f"{article(kind)} {kind} reply takes no files")
+  if selected and (text or files) and (kind in _CHOICE_KINDS or not field.get("multiple")):
     raise AnswerInvalid(
       f"{row.key!r}: a picked option is the whole answer; send a reply without a pick")
   if not selected and not text and not files:
@@ -2313,7 +2455,7 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     **({"files": files} if files else {}),
   }
   # Typed text alone never approves: the approval stays open for its choice.
-  return answer, kind != APPROVAL or bool(selected)
+  return answer, kind not in _CHOICE_KINDS or bool(selected)
 
 
 def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
@@ -2330,7 +2472,9 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
       lines.extend(f"  > {line}" for line in report["text"].splitlines() or [""])
     if report.get("files"):
       lines.append("  Attached: " + ", ".join(report["files"]))
-    if report.get("left_open"):
+    if report.get("left_open") and report["kind"] == EDIT_MODE:
+      lines.append("  Not turned on: only Turn on changes the switch; the request stays open.")
+    elif report.get("left_open"):
       lines.append("  Not approved: an approval is settled only by one of its options; it stays open.")
   if any(report.get("text") for report in reports):
     lines.append(

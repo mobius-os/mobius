@@ -113,18 +113,23 @@ test('frame bridge accepts results and changes only from its exact parent', asyn
   assert.equal(h.timerCount(), 0)
 
   const values = []
+  const origins = []
   const unsubscribe = h.window.__mobiusStorageBridgeSubscribe(
-    'text', 'note.txt', (value) => values.push(value),
+    'text', 'note.txt', (value, info) => { values.push(value); origins.push(info.origin) },
   )
   const subscribePost = h.posts.at(-1).message
   const subscriptionId = subscribePost.args[0]
   h.message({}, { type: 'moebius:storage-change', subscriptionId, value: 'wrong' })
+  h.message(h.parent, { type: 'moebius:storage-change', subscriptionId, value: 'snapshot', origin: 'read' })
   h.message(h.parent, { type: 'moebius:storage-change', subscriptionId, value: 'current' })
-  assert.deepEqual(values, ['current'])
+  h.message(h.parent, { type: 'moebius:storage-change', subscriptionId, value: 'odd', origin: 'other' })
+  assert.deepEqual(values, ['snapshot', 'current', 'odd'])
+  // A read snapshot stays distinguishable from a change; anything else is a change.
+  assert.deepEqual(origins, ['read', 'change', 'change'])
 
   unsubscribe()
   h.message(h.parent, { type: 'moebius:storage-change', subscriptionId, value: 'late' })
-  assert.deepEqual(values, ['current'])
+  assert.deepEqual(values, ['snapshot', 'current', 'odd'])
   assert.equal(h.posts.at(-1).message.method, 'unsubscribe')
 })
 
@@ -134,9 +139,11 @@ test('frame bridge accepts results and changes only from its exact parent', asyn
 async function withPublicHost(pages, run) {
   const hostListeners = []
   const replies = new Map()
+  const posted = []
   const frameWindow = {
     postMessage(message) {
       const reply = structuredClone(message)
+      posted.push(reply)
       queueMicrotask(() => replies.get(reply.requestId)?.(reply))
     },
   }
@@ -188,7 +195,7 @@ async function withPublicHost(pages, run) {
     const { makeStorage } = await import('../../runtime/storage.js')
     await run(makeStorage({
       appId: 7, appInstanceId: 'nonce', getToken: async () => null, isOnline: () => true,
-    }), requested)
+    }), requested, { bridgeCall, posted })
   } finally {
     Object.assign(globalThis, saved)
   }
@@ -224,5 +231,17 @@ test('the public host sends a storage name as the path the server decodes once',
       '/api/public-storage/public/Caf%C3%A9.json',
       '/api/public-storage/public/C%23.json',
     ])
+  })
+})
+
+test('the public host labels its subscription snapshot as a read', async () => {
+  await withPublicHost({ '': { n: 1 } }, async (_storage, _requested, { bridgeCall, posted }) => {
+    assert.equal(await bridgeCall('subscribe', ['sub-1', 'public/a.json', 'json']), true)
+    for (let i = 0; i < 20 && !posted.some(m => m.type === 'moebius:storage-change'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    const change = posted.find(m => m.type === 'moebius:storage-change')
+    assert.equal(change.subscriptionId, 'sub-1')
+    assert.equal(change.origin, 'read')
   })
 })

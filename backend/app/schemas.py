@@ -18,7 +18,12 @@ from app.manifest_contract import (
   STORE_LISTING_IMAGE_MAX_BYTES,
 )
 from app.manifest_identity import requested_manifest_source
-from app.providers import PROVIDERS, _model_belongs_to_other_provider
+from app.providers import (
+  CLAUDE_COMPACT_WINDOW_MAX,
+  CLAUDE_COMPACT_WINDOW_MIN,
+  PROVIDERS,
+  _model_belongs_to_other_provider,
+)
 from app.update_chat import UpdateAgentChoice
 
 
@@ -1312,6 +1317,11 @@ class SettingsUpdate(BaseModel):
   # to the shared agent-settings.json rather than the frozen Owner
   # model. None means "leave unchanged".
   skills_enabled: bool | None = None
+  # Tokens at which Claude chats compact. Unlike the fields above, an explicit
+  # null is a choice: it returns to Anthropic's default. Omitted leaves it.
+  claude_compact_window: int | None = Field(
+    default=None, ge=CLAUDE_COMPACT_WINDOW_MIN, le=CLAUDE_COMPACT_WINDOW_MAX,
+  )
 
   @field_validator("provider")
   @classmethod
@@ -1345,6 +1355,10 @@ class ModelEntry(BaseModel):
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.
   context_window: int | None = None
+  # Where the provider compacts this model's chats now, when that is a setting
+  # of its own rather than the model's window (Claude). A finished run that
+  # recorded a smaller window wins over it.
+  compact_window: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ModelRegistryResponse(BaseModel):

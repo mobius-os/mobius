@@ -116,7 +116,8 @@ means everything it can check is live but image or host work remains to verify.
    underlying manager; all `apt` entries are solved together by
    `apt-get satisfy`, never forcing removals. Restoration runs after readiness
    and update settlement on every boot and accepted declaration, and never
-   holds up boot or updates. `GET /api/setup` shows each step's state and the
+   holds up boot or updates. A Store app's setup waits until the owner allows
+   the app's access request, which names it. `GET /api/setup` shows each step's state and the
    running one; `POST /api/setup/rerun` cancels it and starts a fresh pass.
    A root script can still disrupt the platform: this is restoration, not a
    sandbox.
@@ -180,7 +181,7 @@ the instance's own files, its database when a scan left more than a budget of it
 cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
-the platform's own warnings, such as slow database checkouts. The container's
+the platform's own warnings, such as slow requests. The container's
 raw stdout is not stored anywhere an agent can read.
 
 `sleep-status` answers "could this instance have slept right now, and what falls

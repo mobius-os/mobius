@@ -16,14 +16,18 @@ def unshowable_reason(row: models.OwnerInputRequest) -> str | None:
   """Why this open request can no longer be shown as asked, or None.
 
   A restart needs a restart-loadable boot to bind to; such a request is
-  withdrawn with this reason, never silently dropped. (An approval whose
-  claim this chat no longer holds was already withdrawn when the claim
-  changed, `agent_work_claims._stage_settle`.)
+  withdrawn with this reason, never silently dropped. An edit mode request
+  asks for nothing once the switch is on. (An approval whose claim this chat
+  no longer holds was already withdrawn when the claim changed,
+  `agent_work_claims._stage_settle`.)
   """
-  from app import owner_input_requests as requests, restart_ledger
+  from app import owner_input_requests as requests, platform_edit_mode, restart_ledger
 
-  if requests.request_kind(row) == requests.RESTART and not restart_ledger.current_boot_id():
+  kind = requests.request_kind(row)
+  if kind == requests.RESTART and not restart_ledger.current_boot_id():
     return "Möbius is not running a restart-loadable platform boot"
+  if kind == requests.EDIT_MODE and platform_edit_mode.agent_may_change_mobius():
+    return "Changing Möbius itself is already on"
   return None
 
 

@@ -62,6 +62,7 @@ def test_legacy_closed_defaults_do_not_manufacture_capability_changes():
     "identity_manage",
     "credits_manage",
     "railway_manage",
+    "store_review",
     "helper_activity_read",
   ):
     legacy["data"].pop(field)
@@ -110,6 +111,7 @@ def test_legacy_public_storage_closed_shapes_equal_current_default(legacy_public
     (("data", "identity_manage"), True),
     (("data", "credits_manage"), True),
     (("data", "railway_manage"), True),
+    (("data", "store_review"), True),
     (("data", "helper_activity_read"), True),
     (("data", "spend_credits"), ["ana/prompts"]),
     (("data", "check_credits_charges"), ["prompts"]),
@@ -123,7 +125,7 @@ def test_legacy_receipt_still_reports_real_new_grants(path, value):
   installed.pop("public")
   for field in (
     "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-    "helper_activity_read",
+    "store_review", "helper_activity_read",
   ):
     installed["data"].pop(field)
   candidate = json.loads(json.dumps(installed))
@@ -484,6 +486,20 @@ def test_media_call_servers_are_exact_reviewed_origins_named_in_the_review():
 def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins):
   with pytest.raises(ValueError, match="origin"):
     normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
+
+
+def test_new_setup_needs_review_and_other_apps_keep_their_digest():
+  def contract(**setup):
+    return contract_and_digest(_manifest(**({"setup": setup} if setup else {})))
+  plain, plain_digest = contract()
+  scripted, _digest = contract(steps=["restore.sh"])
+  both, _digest = contract(steps=["restore.sh"], apt=["ffmpeg"])
+  assert "setup" not in plain
+  assert contract(steps=[], apt=[]) == (plain, plain_digest)
+  assert diff_contracts(plain, scripted)["widens"] is True
+  assert diff_contracts(scripted, both)["widens"] is True
+  assert diff_contracts(both, scripted)["widens"] is False
+  assert diff_contracts(scripted, plain)["widens"] is False
 
 
 def test_a_new_call_server_asks_again_and_dropping_one_does_not():
@@ -1019,7 +1035,7 @@ def test_matching_digest_is_persisted_with_explicit_system_identity(
   assert response.json()["capability_contract"] == contract
   # A Store app is dormant until accepted, so its first run waits for that.
   launch.assert_not_called()
-  with patch("app.routes.app_consent.launch_app_job") as first_run:
+  with patch("app.app_jobs.launch_app_job") as first_run:
     accept_app_consent(client, auth, app.id)
   first_run.assert_called_once_with(
     app.id, Path(app.source_dir) / "memory-job.sh", Path(app.source_dir),
@@ -1770,6 +1786,7 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
 @pytest.mark.parametrize(
   ("grant", "value"),
   [
+    ("store_review", True),
     ("helper_activity_read", True),
     ("location_history_read", True),
     ("identity_manage", True),

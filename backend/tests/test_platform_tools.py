@@ -640,7 +640,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   } & set(tools)
   owner_input = tools[platform_tools.OWNER_INPUT_TOOL_NAME]
   assert owner_input["inputSchema"]["properties"]["kind"]["enum"] == [
-    "question", "approval", "restart", "secret",
+    "question", "approval", "restart", "secret", "edit_mode",
   ]
   properties = owner_input["inputSchema"]["properties"]
   assert "platform derives the exact restart" in properties["kind"]["description"]
@@ -1479,6 +1479,48 @@ def test_list_apps_narrows_by_one_exact_filter(monkeypatch):
     control._call_list_apps({"slug": "a", "name": "b"})
 
 
+def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installed(monkeypatch):
+  control = _control_module()
+  raw = "https://raw.githubusercontent.com/mobius-os"
+  apps = [
+    {"id": 7, "slug": "store", "manifest_url": f"{raw}/app-store/main#manifest-id=store"},
+    # The Store lists Workout as "gym".
+    {"id": 8, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
+    # Built here: it shares its name with the official app, not its source.
+    {"id": 9, "slug": "habits", "manifest_url": None},
+    # Installed before the app moved to its present repository.
+    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/someone/app-social/main"},
+    # The Store's and Habits' paths on another host are neither of them.
+    {"id": 11, "slug": "store-2", "manifest_url": "https://apps.example/mobius-os/app-store/main"},
+    {"id": 12, "slug": "habits-2", "manifest_url": "https://apps.example/mobius-os/app-habits/main"},
+  ]
+  catalog = {"apps": [
+    {"id": "gym", "name": "Workout", "description": "Log every set.", "repo": "mobius-os/app-workout"},
+    {"id": "habits", "name": "Habits", "description": "Track habits.", "repo": "mobius-os/app-habits"},
+    {"id": "social", "name": "Social", "description": "Your people.", "repo": "mobius-os/app-social",
+     "previous_repositories": ["Someone/app-social"]},
+  ]}
+  replies = {
+    "/api/apps/": apps,
+    "/api/apps/7/source/file?path=catalog.json": {"content": json.dumps(catalog)},
+  }
+  monkeypatch.setattr(control, "_agent_api_json", lambda method, path, **_: replies[path])
+
+  assert control._call_list_apps({"official": True}) == [
+    {"name": "Workout", "description": "Log every set.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:gym"},
+    {"name": "Habits", "description": "Track habits.", "installed": False,
+     "store_page": "/shell/?app=7&intent=app:habits"},
+    {"name": "Social", "description": "Your people.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:social"},
+  ]
+  with pytest.raises(ValueError, match="takes no filter"):
+    control._call_list_apps({"official": True, "slug": "habits"})
+  del apps[0]
+  with pytest.raises(RuntimeError, match="App Store is not installed"):
+    control._call_list_apps({"official": True})
+
+
 def test_apply_app_publishes_the_directory_and_returns_where_to_open_it(
   monkeypatch, tmp_path,
 ):
@@ -1777,7 +1819,7 @@ def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   assert len(tool.split()) <= 160
   assert "adding an open key revises it, so a retry never duplicates" in tool
   assert "A refused call records nothing" in tool
-  assert "Only the owner settles approval, restart and secret requests" in tool
+  assert "Only the owner settles approval, restart, edit_mode and secret requests" in tool
   assert "withdrawing it releases the claim" in tool
   for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
     assert policy not in tool, policy

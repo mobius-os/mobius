@@ -798,6 +798,7 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
       "credits_manage": bool(perms.get("credits_manage", False)),
       "railway_manage": bool(perms.get("railway_manage", False)),
       "channels_manage": bool(perms.get("channels_manage", False)),
+      "store_review": bool(perms.get("store_review", False)),
       "helper_activity_read": bool(perms.get("helper_activity_read", False)),
       "location_history_read": bool(perms.get("location_history_read", False)),
     },
@@ -832,6 +833,12 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     # Freeze the reviewed declaration; editable source is never consulted by
     # the model picker or a running agent.
     contract["model_provider"] = deepcopy(manifest["model_provider"])
+  setup = {
+    key: list(items) for key, items in (manifest.get("setup") or {}).items() if items
+  }
+  if setup:
+    # Present only when declared, so other apps keep their review digest.
+    contract["setup"] = setup
   if isinstance(service, dict):
     accepted_service = {
       "id": service.get("id", manifest.get("id")),
@@ -970,6 +977,7 @@ def contract_from_app_state(
   tools: list[dict[str, Any]] | None = None,
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  setup: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
@@ -1018,6 +1026,7 @@ def contract_from_app_state(
       "credits_manage": bool(contract_grants.get("credits_manage", False)),
       "railway_manage": bool(contract_grants.get("railway_manage", False)),
       "channels_manage": bool(contract_grants.get("channels_manage", False)),
+      "store_review": bool(contract_grants.get("store_review", False)),
       "helper_activity_read": bool(
         contract_grants.get("helper_activity_read", False)
       ),
@@ -1072,6 +1081,11 @@ def contract_from_app_state(
     )
   if isinstance(agent_access, dict):
     manifest["agent"] = agent_access
+  if setup is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    setup = accepted.get("setup") if isinstance(accepted, dict) else None
+  if isinstance(setup, dict):
+    manifest["setup"] = setup
   contract = contract_from_manifest(manifest)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:
@@ -1339,13 +1353,13 @@ _BOOLEAN_GRANTS = {
   "data.manage_skills", "data.github_access", "data.github_connect",
   "data.connections_manage", "data.connect_manage", "data.identity_manage",
   "data.credits_manage", "data.railway_manage", "data.channels_manage",
-  "data.helper_activity_read",
+  "data.store_review", "data.helper_activity_read",
   "data.location_history_read", "public.storage.read",
 }
 
 _LIST_GRANTS = {
   "agent.skills", "agent.tools", "data.spend_credits",
-  "data.check_credits_charges", "public.network",
+  "data.check_credits_charges", "public.network", "setup.steps", "setup.apt",
 }
 
 

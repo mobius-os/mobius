@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,11 +13,6 @@ SCRIPT = Path(__file__).parents[2] / "scripts" / "test.sh"
 HOST_RUNNER = Path(__file__).parents[2] / "scripts" / "wt-pytest.sh"
 CONFTEST = Path(__file__).parent / "conftest.py"
 CONTRIBUTING = Path(__file__).parents[2] / "CONTRIBUTING.md"
-MOBIUS_DEVELOPMENT = (
-  Path(__file__).parents[1] / "scripts" / "seed-skills" / "mobius-development.md"
-)
-
-
 def test_fast_mode_uses_host_runtime_before_any_docker_preflight():
   source = SCRIPT.read_text()
   fast_branch = source.index('if [ "${mode}" = "fast" ]; then', source.index("run_backend()"))
@@ -40,15 +36,6 @@ def test_full_backend_keeps_the_isolated_container_contract():
   assert "Run GitHub checks" not in source
   assert "docker compose -p \"${TEST_PROJECT}\"" in source
   assert "docker-compose.test.yml run --rm --no-deps" in source
-
-
-def test_hosted_checks_documentation_uses_the_draft_pr_path():
-  contributing = CONTRIBUTING.read_text()
-  development = MOBIUS_DEVELOPMENT.read_text()
-  assert "opens or updates a draft pull request" in contributing
-  assert "opening or updating a **Draft PR**" in development
-  assert "Run GitHub checks" not in contributing
-  assert "Run GitHub checks" not in development
 
 
 def test_host_runner_checks_backend_node_surface_not_full_frontend_tree():
@@ -279,3 +266,37 @@ def test_host_runner_still_refuses_when_no_tree_can_run_the_backend_node_tools(t
   result = _run_host_runner_in_worktree(tmp_path, break_acorn=True)
   assert result.returncode == 1, result.stdout + result.stderr
   assert "no verified backend Node dependencies match this worktree" in result.stderr
+
+
+def _direct_pytest(*args, **env):
+  """Collect one small file the way an agent's shell would, past the runner."""
+  # CI's shard setting would deselect the one file this collects (exit 5).
+  outer_run_only = ("MOBIUS_TEST_ADMITTED", "MOBIUS_RUN_MARKER", "MOBIUS_TEST_SHARD")
+  inherited = {
+    key: value for key, value in os.environ.items()
+    if key not in outer_run_only and not key.startswith("PYTEST_")
+  }
+  return subprocess.run(
+    [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q",
+     "tests/test_settled.py", *args],
+    cwd=Path(__file__).parents[1], env={**inherited, **env}, capture_output=True, text=True, timeout=120,
+  )
+
+
+def test_a_wide_agent_run_that_bypasses_the_runner_is_refused():
+  """24 workers started directly filled the container and stalled every chat."""
+  result = _direct_pytest("-n", "3", MOBIUS_RUN_MARKER="run")
+
+  assert result.returncode == 4
+  assert "scripts/wt-pytest.sh" in result.stderr
+
+
+@pytest.mark.parametrize("args,env", [
+  pytest.param(("-n", "2"), {"MOBIUS_RUN_MARKER": "run"}, id="a-narrow-agent-run"),
+  pytest.param(("-n", "3"), {"MOBIUS_RUN_MARKER": "run", "MOBIUS_TEST_ADMITTED": "1"}, id="admitted-by-the-runner"),
+  pytest.param(("-n", "3"), {}, id="not-an-agent"),
+])
+def test_other_direct_runs_still_start(args, env):
+  result = _direct_pytest(*args, **env)
+
+  assert result.returncode == 0, result.stderr

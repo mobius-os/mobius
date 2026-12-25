@@ -26,15 +26,16 @@ import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/Gemin
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
+import ClaudeContextLimit from './ClaudeContextLimit.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
-import SidebarSettings from './SidebarSettings.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
+import AgentEditModeRow from './AgentEditModeRow.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
@@ -1128,6 +1129,7 @@ export default function SettingsView({
       onToggleExtraUsage: handleClaudeExtraUsage,
       extraUsageBusy: claudeExtraUsage.busy,
       extraUsageResult: claudeExtraUsage.result,
+      contextLimit: <ClaudeContextLimit />,
     } : {}
     const connection = selectedProvider === 'codex' ? (
       <ProviderConnection key={connectionEpoch} provider="codex" name="OpenAI Codex" connected={codexAuthenticated} onDisconnected={() => onProviderDisconnected('codex')}>
@@ -1315,11 +1317,17 @@ export default function SettingsView({
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>
 
-        <section className="settings-group" aria-labelledby="settings-customization-title">
+        <section
+          className={`settings-group${attentionSection === 'customization' ? ' settings-setup-target' : ''}`}
+          id="settings-customization"
+          ref={(node) => setSetupFocusRef('customization', node)}
+          tabIndex={-1}
+          aria-labelledby="settings-customization-title"
+        >
           <div className="settings-group__head">
             <div className="settings-group__heading">
               <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
-              <p className="settings-group__desc">Colors, text size and layout for all of Möbius.</p>
+              <p className="settings-group__desc">How Möbius looks, and whether the agent may change it.</p>
             </div>
           </div>
           <div className="settings-list">
@@ -1328,17 +1336,16 @@ export default function SettingsView({
               <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">Colors and layout</span>
-                <span className="settings-item__sub">Accent, corners, text, chat width, sidebar</span>
+                <span className="settings-item__sub">Accent, background, contrast, text, sidebar</span>
               </span>
             </button>
+            {showOwnerAccounts && <AgentEditModeRow active={active} />}
           </div>
         </section>
 
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
-
-        <SidebarSettings />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} />

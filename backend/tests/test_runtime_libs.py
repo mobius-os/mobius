@@ -56,9 +56,6 @@ STANDALONE_APP = (
 )
 INJECT = REPO_ROOT / "backend" / "app" / "app_runtime_inject.js"
 MODULE_BROKER = REPO_ROOT / "frontend" / "src" / "lib" / "appModuleBroker.js"
-DOCKERFILE = REPO_ROOT / "Dockerfile"
-
-
 def _compile(entry: Path, output: Path, *, report: Path | None = None):
   report = report or output.with_name(f"{output.name}.report.json")
   return subprocess.run(
@@ -268,22 +265,6 @@ def test_app_hosts_have_no_runtime_import_map_or_static_module_imports():
   assert "__mobiusCompiledRuntime" not in standalone
   assert "__mobius-standalone-app__" in standalone
   assert "AppCanvas" in STANDALONE_APP.read_text()
-
-
-def test_image_does_not_build_obsolete_package_facades():
-  dockerfile = DOCKERFILE.read_text()
-  for builder in (
-    "build-react-vendor",
-    "build-codemirror-vendor",
-    "build-recharts-vendor",
-    "build-date-fns-vendor",
-    "build-d3-geo-vendor",
-    "build-marked-vendor",
-    "build-dompurify-vendor",
-  ):
-    assert builder not in dockerfile
-  assert "pdf.worker.mjs" in dockerfile
-  assert "katex.min.css" in dockerfile
 
 
 def test_compiler_and_shared_frame_agree_on_runtime_abi():

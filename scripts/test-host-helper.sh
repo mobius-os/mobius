@@ -595,6 +595,10 @@ done
   || fail "the previous release did not become healthy"
 [[ -z $PREVIOUS_DIGEST ]] || runs_digest "$PREVIOUS_DIGEST" previous
 original_app_name=$(docker inspect -f '{{.Name}}' "$(app_container)")
+# This rehearses an update on Latest; a new install would otherwise follow
+# Stable. Releases before that ignore the record.
+docker exec -u mobius "$(app_container)" sh -c 'printf "{\"channel\": \"main\"}" > /data/.platform-channel.json' \
+  || fail "could not choose Latest"
 # The worker's chat drain authenticates with the owner's service token.
 # A release with a one-time owner setup code issues it on the status read;
 # older releases have none and ignore the field.

@@ -298,6 +298,9 @@ class HelperTurn:
   env_file: TurnEnvFile
   agent_id: str | None = None
   launch_tool_use_id: str | None = None
+  # The helper's own chat, which decides whether it may change Möbius
+  # (platform_edit_mode follows it to the chat that started it).
+  chat_id: str = ""
   status: str | None = None
   summary: str | None = None
   # Provider report, distinct from task lifecycle summaries and closing text.
@@ -559,6 +562,8 @@ class ClaudeHelperHost(Host):
     if name == "Bash" and isinstance(tool_input.get("command"), str):
       command = f". {shlex.quote(str(turn.env_file.path))} && {tool_input['command']}"
       return _allow({**tool_input, "command": command})
+    if name in PLATFORM_WRITE_TOOLS:
+      return await _platform_write_check(turn, input_data)
     if name.startswith("mcp__mobius_control__"):
       # Read by mobius_control_mcp's _CallerEnv inside a helper host.
       return _allow({
@@ -1118,6 +1123,22 @@ def _message_text(message) -> str:
   ).strip()
 
 
+# The file tools that write a path, checked as in a private Claude turn
+# (claude_sdk_runner.platform_write_hook).
+PLATFORM_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+
+
+async def _platform_write_check(turn: HelperTurn, input_data: dict) -> dict:
+  from app import platform_edit_mode
+
+  tool_input = input_data.get("tool_input") or {}
+  path = tool_input.get("file_path") or tool_input.get("notebook_path")
+  refusal = await asyncio.to_thread(
+    platform_edit_mode.platform_write_refusal, turn.chat_id, path, input_data.get("cwd"),
+  )
+  return {} if refusal is None else _deny(refusal)
+
+
 def _allow(updated: dict) -> dict:
   return {"hookSpecificOutput": {
     "hookEventName": "PreToolUse",
@@ -1349,6 +1370,10 @@ async def run_claude_host_turn(
   from app.runner_registry import registry, RunnerKind
 
   host_env, turn_env = helper_hosts.split_env(base_env)
+  # A new compaction limit restarts an idle host, which resumes its session.
+  helper_host_key = dataclasses.replace(
+    helper_host_key, launch_config=host_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+  )
   host_env[helper_hosts.HOST_MARKER_ENV] = helper_hosts.host_marker(helper_host_key.digest)
   marker = turn_env.get(RUN_MARKER_ENV, "")
   env_file = TurnEnvFile(Path(turn_env.get("TMPDIR") or data_dir), marker, turn_env)
@@ -1381,7 +1406,7 @@ async def run_claude_host_turn(
       spec={"to": agent_id, "summary": dispatch_id, "message": user_message},
       sink=bc, env_file=env_file, agent_id=agent_id,
       launch_tool_use_id=launch_tool_use_id,
-      compaction_refresh=compaction_refresh,
+      compaction_refresh=compaction_refresh, chat_id=chat_id,
     )
   else:
     # A first turn may spawn; a lost provider agent must not replay work.
@@ -1400,6 +1425,7 @@ async def run_claude_host_turn(
     turn = HelperTurn(
       dispatch_id=dispatch_id, kind="spawn", spec=spawn_spec(user_message),
       sink=bc, env_file=env_file, compaction_refresh=compaction_refresh,
+      chat_id=chat_id,
     )
 
   turn.cost.settled = asyncio.get_running_loop().create_future()

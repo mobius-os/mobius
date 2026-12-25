@@ -59,6 +59,13 @@ purpose instead of duplicating it:
 Call the `list_apps` tool. It returns compact identities; do not rebuild a
 `curl | python` pipeline or print the full capability payload.
 
+When the request is for something others would want too (a habit tracker, a
+shared board), call it again with `official: true`. If an official app covers
+it, don't build a copy: link its `store_page` and record one `owner_input`
+question, with that app as the recommended choice and building their own as the
+other. Suggest only official apps; partners find community apps in the App Store
+themselves.
+
 Do not search GitHub or the App Store for a uniquely named personal app.
 Search the wider ecosystem only when the partner asked for something
 installable/shareable, named an existing product, or the request is likely to
@@ -218,10 +225,13 @@ local package manifest authoritative for this revision, pass
 
 This keeps the app's Store provenance while accepting the validated local
 runtime declarations, permissions, project templates, skills and schedules,
-icon, and static assets. It does not import installer-owned storage seeds. The
-receipt warns that a future reviewed Store update may replace the accepted
-declarations. Never use it merely to make an ordinary source edit take effect
-or to work around a manifest/permission guard.
+icon, and static assets. It does not import installer-owned storage seeds. A
+later Store update then merges its manifest changes into the accepted manifest
+the same way it merges source, and only access the partner has not accepted
+asks again. If `mobius.json` changed again after acceptance, the update uses
+the reviewed upstream manifest until that change is accepted too. Never use it
+merely to make an ordinary source edit take effect or to work around a
+manifest/permission guard.
 
 It validates the manifest and complete source tree, compiles and commits that
 exact revision, returns a compact receipt with `app_id` and `open_path`, and

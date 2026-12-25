@@ -330,7 +330,15 @@ def _open_stream(base, token, metadata, active_ids, pending_ids, context):
 
 def _pair(base, code):
     base = _validated_base_url(base)
-    out = _post(base + "/api/connect/pair", {"code": code})
+    try:
+        out = _post(base + "/api/connect/pair", {"code": code})
+    except urllib.error.HTTPError as exc:
+        if exc.code != 400:
+            raise
+        raise ValueError(
+            "This pairing command no longer works: it was used, replaced or "
+            "has expired. Ask for a new one."
+        ) from None
     conn = {
         "url": base,
         "host_id": out["host_id"],

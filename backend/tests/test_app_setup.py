@@ -152,6 +152,170 @@ async def test_reconcile_accepted_and_instance_steps_sequentially(setup, monkeyp
                       ("script", accepted, "check"), ("script", instance, "check")]
 
 
+def store_app(monkeypatch, tmp_path, db, *, steps=("restore.sh",), background=None):
+  """A Store app waiting for the owner, and the events its setup and jobs cause."""
+  from app import app_jobs, models
+  from app.app_capabilities import contract_from_manifest
+  manifest = {
+    "setup": {"steps": list(steps), "apt": ["foo (>= 2)"]},
+    "source_files": list(steps), "python": {"lock": "python.lock"},
+  }
+  (tmp_path / "mobius.json").write_text(json.dumps(manifest))
+  for step in steps:
+    (tmp_path / step).write_text("#!/bin/sh\nexit 0\n")
+  contract = contract_from_manifest(manifest)
+  if background:
+    contract["background"] = background
+  row = models.App(
+    name="Waiting", slug="setup-waiting", source_dir="/never-read-dirty",
+    runtime_revision="a" * 64, manifest_url="https://example.test/setup-waiting/mobius.json",
+    install_id="one", capability_contract=contract,
+  )
+  db.add(row)
+  db.commit()
+  monkeypatch.setattr(app_setup.applied_app_runtime, "runtime_root", lambda app: tmp_path)
+  events = []
+  async def apt(requirements, action):
+    events.append(("apt", *requirements))
+    return 0, ""
+  async def command(argv, cwd=None):
+    script = os.path.basename(argv[-2])
+    events.append(("python",) if "app.app_python_env" in argv else (script, argv[-1]))
+    return 0, ""
+  monkeypatch.setattr(app_setup, "apt", apt)
+  monkeypatch.setattr(app_setup, "command", command)
+  monkeypatch.setattr(app_jobs, "launch_app_job", lambda *args: events.append(("first run", *args)))
+  return row, events
+
+
+def allow(db, row):
+  from app import app_consent
+  assert app_consent.accept(row, app_consent.request_digest(app_consent.current_rows(row)))
+  db.commit()
+
+
+FIRST_RUN = {"job": "jobs/fill.sh", "mode": "on_demand", "cron": None, "initialize_on_install": True}
+
+
+@pytest.mark.asyncio
+async def test_a_store_apps_setup_waits_for_the_owners_answer(setup, monkeypatch, tmp_path, db):
+  """Installing only stages an app: its scripts, packages and Python packages
+  are restored by the first pass after the owner allowed them."""
+  row, events = store_app(monkeypatch, tmp_path, db)
+  await setup.reconcile()
+  assert events == [] and app_setup.status() == {}
+
+  allow(db, row)
+  await setup.reconcile()
+  assert events == [("apt", "foo (>= 2)"), ("restore.sh", "check"), ("python",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [None, "script", "manifest"])
+async def test_the_first_run_starts_once_after_the_apps_setup(
+  setup, monkeypatch, tmp_path, db, broken,
+):
+  from pathlib import Path
+  row, events = store_app(monkeypatch, tmp_path, db, background=FIRST_RUN)
+  if broken == "script":
+    (tmp_path / "restore.sh").write_text("no shebang")
+  if broken == "manifest":
+    (tmp_path / "mobius.json").write_text("[]")
+  await setup.reconcile()
+  assert events == []
+
+  allow(db, row)
+  await setup.reconcile()
+  source = Path(row.source_dir)
+  first_run = ("first run", row.id, source / "jobs/fill.sh", source)
+  assert events == {
+    None: [("apt", "foo (>= 2)"), ("restore.sh", "check"), ("python",), first_run],
+    "script": [("apt", "foo (>= 2)"), ("python",), first_run],
+    "manifest": [first_run],
+  }[broken]
+  events.clear()
+  await setup.reconcile()
+  assert first_run not in events
+
+
+@pytest.mark.asyncio
+async def test_a_pass_cut_off_midway_leaves_the_first_run_to_the_next_one(
+  setup, monkeypatch, tmp_path, db,
+):
+  row, events = store_app(monkeypatch, tmp_path, db, background=FIRST_RUN)
+  allow(db, row)
+  recorded = app_setup.apt
+  monkeypatch.setattr(app_setup, "apt", AsyncMock(side_effect=asyncio.CancelledError))
+  with pytest.raises(asyncio.CancelledError):
+    await setup.reconcile()
+  assert events == []
+  monkeypatch.setattr(app_setup, "apt", recorded)
+  await app_setup.Runner().reconcile()
+  assert [event[0] for event in events] == ["apt", "restore.sh", "python", "first run"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["revoked", "removed", "allowed again"])
+async def test_taking_access_back_during_a_pass_stops_the_apps_other_steps(
+  setup, monkeypatch, tmp_path, db, then,
+):
+  from datetime import UTC, datetime
+  from app import app_consent
+  row, events = store_app(
+    monkeypatch, tmp_path, db, steps=("one.sh", "two.sh"), background=FIRST_RUN)
+  allow(db, row)
+  command = app_setup.command
+  async def interrupted(argv, cwd=None):
+    result = await command(argv, cwd)
+    if events[-1] == ("one.sh", "check"):
+      if then == "removed":
+        row.deleted_at = datetime.now(UTC)
+      else:
+        app_consent.revoke(row)
+      db.commit()
+      if then == "allowed again":
+        allow(db, row)
+      return 1, "needs apply"
+    return result
+  monkeypatch.setattr(app_setup, "command", interrupted)
+  await setup.reconcile()
+  ran = [event[0] for event in events]
+  if then == "allowed again":
+    # The new answer queued a pass of its own, and the first run waits for it.
+    assert ran == ["apt", "one.sh", "one.sh", "one.sh", "two.sh", "python"]
+    return
+  assert ran == ["apt", "one.sh"]
+  states = app_setup.status()
+  for step in ("one.sh", "two.sh", "python"):
+    assert states[f"app:{row.id}:{step}"] == {"state": "failed", "output": app_setup._NOT_ALLOWED}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("others", [["bar"], []])
+async def test_taking_access_back_drops_the_apps_packages_from_the_shared_install(
+  setup, monkeypatch, tmp_path, db, others,
+):
+  from app import app_consent
+  row, _events = store_app(monkeypatch, tmp_path, db, steps=())
+  instance = tmp_path / "customizations"
+  instance.mkdir()
+  (instance / "mobius.json").write_text(json.dumps({"setup": {"apt": others}}))
+  allow(db, row)
+  asked = []
+  async def apt(requirements, action):
+    asked.append((action, *requirements))
+    app_consent.revoke(row)
+    db.commit()
+    return (1 if action == "check" else 0), ""
+  monkeypatch.setattr(app_setup, "apt", apt)
+  await setup.reconcile()
+  if others:
+    assert asked == [("check", "foo (>= 2)", "bar"), ("apply", "bar"), ("check", "bar")]
+  else:
+    assert asked == [("check", "foo (>= 2)")]
+    assert app_setup.status()["apt"] == {"state": "failed", "output": app_setup._NOT_ALLOWED}
+
+
 @pytest.mark.asyncio
 async def test_new_update_binding_prevents_apply(setup, monkeypatch):
   bound = None

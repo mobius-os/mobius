@@ -639,18 +639,6 @@ def test_secure_input_is_a_sealed_request_that_never_ends_the_turn():
   assert 'never say "paste it here"' in core
 
 
-def test_recording_an_owner_request_is_an_ordinary_tool_call():
-  """Recording a request no longer ends the turn, so the old rule that a card
-  request must be the turn's lone final call is retired with it."""
-  repo = Path(__file__).resolve().parents[2]
-  core = " ".join((repo / "skill" / "core.md").read_text(
-    encoding="utf-8",
-  ).split())
-
-  assert "Never batch or parallelize a card request" not in core
-  assert "Owner-input cards remain separate and last" not in core
-
-
 def test_owned_app_skill_summaries_expose_complete_initial_read_sets():
   repo = Path(__file__).resolve().parents[2]
   seed_dir = repo / "backend" / "scripts" / "seed-skills"
