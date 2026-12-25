@@ -3,7 +3,7 @@
  * Viewing an image is a notable beat (it stands on its own line, see
  * DISTINCTIVE_ACTIVITIES), and the picture is the point of it: a row of small
  * thumbnails sits under "Viewed 3 images" without a tap, each opening the
- * shared full-size viewer. The header opens what a tile cannot show: each
+ * chat's gallery. The header opens what a tile cannot show: each
  * picture's exact path, and which views failed. The strip has a fixed height from
  * its first paint, so pictures arriving never move the reader's place. */
 import { useId, useLayoutEffect, useMemo, useRef } from 'react'
@@ -13,17 +13,11 @@ import ImagePreviewButton from './ImagePreviewButton.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { useDisclosureState } from './disclosureState.js'
-import { imagePathFromInput, servedImageReference, storedImageReference } from './toolImageResult.js'
+import { viewedImageName, viewedImageSources, viewFailed } from './chatPictures.js'
+import { imagePathFromInput, pictureKey } from './toolImageResult.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
-import { toolBlockFailed } from './toolResultFormat.js'
 import { useSeenOnce } from './hooks/useSeenOnce.js'
 import { updateIconStripEdges } from '../ui/IconStrip.jsx'
-
-// A view that failed shows no picture, even when its path names a real chat
-// image: the agent did not see it. Same predicate as ToolBlock's failed row.
-function viewFailed(tool) {
-  return tool?.status !== 'running' && (tool?.status === 'failed' || toolBlockFailed(tool))
-}
 
 export function viewedImagesLabel(tools, live) {
   const failed = tools.filter(viewFailed).length
@@ -35,34 +29,19 @@ export function viewedImagesLabel(tools, live) {
   return failed ? `${viewed}, ${failed} failed` : viewed
 }
 
-function fileName(tool) {
-  return imagePathFromInput(tool?.input).split('/').filter(Boolean).pop() || 'Viewed image'
-}
-
 function Thumb({ tool, chatId, generatedFiles, retry }) {
-  const name = fileName(tool)
+  const name = viewedImageName(tool)
   const failed = viewFailed(tool)
-  const resolved = useStableImageReference(useMemo(() => failed ? null : servedImageReference(tool?.input, chatId, {
-    files: generatedFiles,
-    viewedDigest: tool?.viewed_image_sha256,
-    viewedMedia: tool?.viewed_image_media,
-    completed: tool?.status === 'done',
-  }), [failed, tool?.input, tool?.viewed_image_sha256, tool?.viewed_image_media, tool?.status, chatId, generatedFiles]))
-  // Thumbnails load without a tap, so they only ever ask for this chat's own
-  // pictures; one from another chat shows only the copy its own step kept.
-  const elsewhere = !!resolved && resolved.chatId !== chatId
-  const served = elsewhere ? null : resolved
-  // The step's own result keeps what the agent saw after the file is replaced
-  // or gone.
-  const stored = useStableImageReference(useMemo(
-    () => failed ? null : storedImageReference(tool, chatId), [failed, tool, chatId],
-  ))
-  const reference = served || stored
+  const sources = useMemo(
+    () => viewedImageSources(tool, chatId, generatedFiles), [tool, chatId, generatedFiles],
+  )
+  const reference = useStableImageReference(sources.reference)
+  const fallback = useStableImageReference(sources.fallback)
   const tileRef = useRef(null)
   const seen = useSeenOnce(tileRef, { margin: '240px 0px', rootSelector: '.chat__scroll' })
   const preview = useToolImagePreview(reference, {
     enabled: !!reference && seen,
-    fallback: served ? stored : null,
+    fallback,
     retry,
   })
   if (preview.status === 'ready') {
@@ -71,6 +50,7 @@ function Thumb({ tool, chatId, generatedFiles, retry }) {
         <ImagePreviewButton
           src={preview.src}
           alt={name}
+          picture={{ key: pictureKey(reference, tool.tool_use_id), reference, fallback, alt: name }}
           buttonClassName="chat__viewed-thumb-button"
           imageClassName="chat__viewed-thumb-image"
           intrinsicWidth={preview.width}
@@ -83,7 +63,7 @@ function Thumb({ tool, chatId, generatedFiles, retry }) {
   // quiet tile keeps the count honest and the strip's height fixed.
   const unavailable = tool?.status !== 'running' && (!reference || preview.status === 'failed')
   const state = failed ? 'could not be viewed'
-    : elsewhere && !stored ? 'from another chat'
+    : sources.elsewhere && !reference ? 'from another chat'
       : !unavailable ? 'loading'
         : preview.expired ? 'preview expired' : 'preview unavailable'
   return (
@@ -156,7 +136,7 @@ export default function ViewedImages({
       <div ref={bodyRef} id={bodyId} className="chat__activity-timeline" hidden={!open}>
         {open && entries.map(({ item, idx }) => (
           <div key={assistantBlockKey(item, idx)} className="chat__viewed-path">
-            {imagePathFromInput(item?.input) || fileName(item)}{viewFailed(item) ? ' (could not be viewed)' : ''}
+            {imagePathFromInput(item?.input) || viewedImageName(item)}{viewFailed(item) ? ' (could not be viewed)' : ''}
           </div>
         ))}
       </div>

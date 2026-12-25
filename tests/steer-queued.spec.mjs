@@ -96,8 +96,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
       messagePosts.push(body)
 
       // The provider defers the transcript cut, so the steer row stays inline
-      // until steered_into_turn. cut_deferred marks that; without it the response
-      // is read as an immediate cut and the row is cleared.
+      // until steered_into_turn.
       if (body.force_steer) {
         await steerGate
         return route.fulfill({
@@ -106,7 +105,6 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           body: JSON.stringify({
             status: 'steered',
             chat_id: 'mock',
-            cut_deferred: true,
             pending_messages: live.pending, pending_revision: 0,
           }),
         })
@@ -593,13 +591,13 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
       try { body = JSON.parse(route.request().postData() || '{}') } catch { /* empty */ }
       messagePosts.push(body)
       if (body.force_steer) {
-        // cut_deferred keeps the steer row reserved (and counted) until the
+        // The steer row stays reserved (and counted) until the
         // explicit steered_into_turn event below.
         return route.fulfill({
           status: 202,
           contentType: 'application/json',
           body: JSON.stringify({
-            status: 'steered', chat_id: 'mock', cut_deferred: true, pending_messages: live.pending, pending_revision: 0,
+            status: 'steered', chat_id: 'mock', pending_messages: live.pending, pending_revision: 0,
           }),
         })
       }
@@ -660,8 +658,6 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
               if (window.__immediateSteerMock.initialRequested) emitInitial()
               emitSteer = cid => controller.enqueue(encodeSse([{
                 type: 'steered_into_turn',
-                ts: queueTs,
-                content: queuedText,
                 messages: [{
                   role: 'user', ts: queueTs, cid, content: queuedText,
                 }],
@@ -879,8 +875,6 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
                 controller.enqueue(encodeSse([
                   {
                     type: 'steered_into_turn',
-                    ts: queueTs,
-                    content: queuedText,
                     messages,
                   },
                   { type: 'text', content: postSteer },

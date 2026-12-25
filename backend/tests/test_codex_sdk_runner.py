@@ -2271,24 +2271,33 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   class ContextCompactedNotification:
     pass
 
+  class ItemStartedNotification:
+    def __init__(self, item):
+      self.item = SimpleNamespace(root=item)
+
   class ItemCompletedNotification:
     def __init__(self, item):
       self.item = SimpleNamespace(root=item)
 
   if event_kind == "context_compaction_item":
-    event = SimpleNamespace(
-      method="item/completed",
-      payload=ItemCompletedNotification(ContextCompactionThreadItem()),
-    )
+    item = ContextCompactionThreadItem()
+    events = [
+      SimpleNamespace(method="item/started", payload=ItemStartedNotification(item)),
+      SimpleNamespace(
+        method="item/completed", payload=ItemCompletedNotification(item),
+      ),
+    ]
+    expected = ["context_compacting", "context_compacted"]
   else:
-    event = SimpleNamespace(
+    events = [SimpleNamespace(
       method="thread/compacted",
       payload=ContextCompactedNotification(),
-    )
+    )]
+    expected = ["context_compacted"]
 
   completed_turn = SimpleNamespace(id="turn-1", usage=None, error=None)
   turn_handle = _FakeTurnHandle([
-    event,
+    *events,
     SimpleNamespace(
       method="turn/completed",
       payload=_FakeTurnCompletedNotification(completed_turn),
@@ -2312,6 +2321,7 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   sdk = _fake_sdk(FakeAsyncCodex)
   sdk["ContextCompactedNotification"] = ContextCompactedNotification
   sdk["ContextCompactionThreadItem"] = ContextCompactionThreadItem
+  sdk["ItemStartedNotification"] = ItemStartedNotification
   sdk["ItemCompletedNotification"] = ItemCompletedNotification
   monkeypatch.setattr(codex_sdk_runner, "_sdk_imports", lambda: sdk)
 
@@ -2330,12 +2340,9 @@ def test_run_codex_sdk_turn_publishes_marker_from_current_and_legacy_events(
   assert result["error"] is None
   markers = [
     event for event in bc.events
-    if event.get("type") == "context_compacted"
+    if str(event.get("type")).startswith("context_compact")
   ]
-  assert markers == [{
-    "type": "context_compacted",
-    "provider": "codex",
-  }]
+  assert markers == [{"type": kind, "provider": "codex"} for kind in expected]
 
 
 class _KilledTransportError(_SdkTransportClosedError):

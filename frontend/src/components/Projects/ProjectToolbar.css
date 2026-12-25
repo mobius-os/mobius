@@ -71,22 +71,9 @@
 
 .project-toolbar__menu { position: relative; display: none; flex: 0 0 auto; }
 .project-toolbar__check { margin-left: auto; }
-.project-toolbar__menu .m-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 190px; padding: 5px; }
-.project-toolbar__menu .m-menu__row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  box-sizing: border-box;
-  width: 100%;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  text-decoration: none;
-  cursor: pointer;
-}
+.project-toolbar__menu .m-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 190px; }
+.project-toolbar__menu .m-menu__row { box-sizing: border-box; text-decoration: none; }
 .project-toolbar__menu .m-menu__row:disabled { opacity: .45; }
-.project-toolbar__menu .m-menu__row:is(:hover, :focus-visible):not(:disabled) { background: var(--surface-2); }
 /* The widest bars also spell out what their icons say. */
 @container project-toolbar (max-width: 819px) {
   .project-toolbar__word { display: none; }

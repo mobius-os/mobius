@@ -37,34 +37,33 @@
    adds (Add to Files, or what changed in all). */
 .project-nav__subtitle { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; }
 .project-nav__subtitle h2 { min-width: 0; margin: 0; }
-.project-nav__aside { flex: none; display: flex; align-items: center; padding-right: 4px; }
+.project-nav__aside { flex: none; display: flex; align-items: center; }
 .project-finder__totals { display: inline-flex; align-items: center; gap: 6px; padding-right: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .project-nav__sub { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
 
 .project-nav__icon {
   flex: 0 0 auto;
-  width: 34px;
-  height: 34px;
+  width: 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
   border-radius: 10px;
-  color: var(--muted);
+  color: var(--text);
   background: transparent;
   cursor: pointer;
 }
-.project-nav__icon:hover { color: var(--text); background: var(--surface); }
+.project-nav__icon:hover { background: var(--surface); }
 /* The header stands in for the Möbius bar: the same height and the same gap
    above the first row, so New chat lands where it does in the Möbius sidebar. */
 .project-nav__header {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
   height: 58px;
   margin-bottom: 8px;
-  padding: 0 10px 0 9px;
+  padding: 0 12px 0 9px;
 }
 /* The chevron and the names line up with the rows' icons and labels below. */
 .project-nav__header .back-title { --back-title-inset: 37px; }
@@ -89,21 +88,20 @@
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 1px;
   scrollbar-width: none;
 }
 .project-nav__scroll::-webkit-scrollbar { display: none; }
 .project-nav__row:disabled { opacity: .5; cursor: default; }
 .project-nav__row .drawer__item-count { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; font-size: 12px; }
-.project-nav__group { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
+.project-nav__group { display: flex; flex-direction: column; margin-top: 10px; }
 /* Artifacts: the Möbius sidebar's Apps carousel (Drawer.css .drawer__apps-card,
    ui/IconStrip.css). */
 .project-nav__artifacts { flex: none; }
 
 /* The project's chats: the Möbius sidebar's own rows under a Chats label. */
-.project-nav__chats { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
+.project-nav__chats { display: flex; flex-direction: column; margin-top: 10px; }
 .project-nav__chats[hidden] { display: none; }
-.project-nav__chats .project-chats__list { display: flex; flex-direction: column; gap: 1px; }
+.project-nav__chats .project-chats__list { display: flex; flex-direction: column; }
 .project-chat-row__status { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 /* Chat titles share the Möbius sidebar's desktop chat-row line height. */
 @media (min-width: 1024px) {
@@ -128,7 +126,6 @@
 .project-nav--overlay .project-nav__level { padding: 10px 10px 8px; }
 .project-nav--overlay .drawer__group--bottom { margin: 0 10px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
 .project-nav--overlay .project-nav__subtitle h2 { padding: 0 12px; }
-.project-nav--overlay .project-nav__icon { width: 44px; height: 44px; }
 @media (prefers-reduced-motion: reduce) {
   .project-nav--overlay { transition: none; }
 }
@@ -159,15 +156,16 @@
   .project-nav--overlay .project-finder-side .project-tree__row { min-height: 44px; }
   .project-nav--overlay .project-finder-side .project-tree__menu-button { width: 44px; flex-basis: 44px; }
 }
-.project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
+.project-nav__aside .project-finder__tool { color: var(--text); border-radius: 10px; }
 
 /* Changes, one level in: every row on the same edges as the tree's. */
 .project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; max-height: none; padding: 0; }
 /* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle,
    and at its end the owner's "add an existing chat" button. */
-.project-nav__chats-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-right: 6px; }
-.project-nav__chats-head .drawer__tabs { display: flex; align-items: center; padding: 0 6px 0 2px; }
-.project-nav__chats-add { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
+/* The label's own margin, on the row, so the button is centred on its text. */
+.project-nav__chats-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 12px 0 4px; padding-right: 6px; }
+.project-nav__chats-head > .drawer__label { margin: 0; }
+.project-nav__chats-add { flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
 .project-nav__chats-add:hover, .project-nav__chats-add:focus-visible { color: var(--text); background: var(--surface-2); }
 
 /* The edge grip and the bottom Settings row are the Möbius sidebar's own

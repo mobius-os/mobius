@@ -11,6 +11,7 @@ import {
 } from '../../api/client.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
 import { BackLink } from './BackLink.jsx'
+import Button from '../ui/Button.jsx'
 import SharedAppFrame from './SharedAppFrame.jsx'
 import './SharedApp.css'
 
@@ -227,7 +228,7 @@ export default function SharedApp() {
     <span className="shared-app__join-mark"><Users size={22} /></span>
     <p>Private app invitation</p><h1>Use this app together</h1>
     <span>You can use the shared app and its live data. Its source project stays private.</span>
-    <form onSubmit={join}><label htmlFor="shared-app-name">Your name</label><input id="shared-app-name" autoFocus maxLength="128" value={displayName} onChange={event => setDisplayName(event.target.value)} /><button type="submit" disabled={joining || !displayName.trim()}>{joining ? 'Joining…' : 'Join app'}</button></form>
+    <form onSubmit={join}><label htmlFor="shared-app-name">Your name</label><input id="shared-app-name" className="m-input" autoFocus maxLength="128" value={displayName} onChange={event => setDisplayName(event.target.value)} /><Button type="submit" size="lg" block disabled={joining || !displayName.trim()}>{joining ? 'Joining…' : 'Join app'}</Button></form>
     {error && <div className="shared-app__error" role="alert">{error}</div>}
   </section></main>
   if (phase === 'expired') return <main className="shared-app shared-app--center" data-mobius-visual-state="settled"><section className="shared-app__join" role="alert"><h1>This app session has ended</h1><span>Ask the app owner for a new invitation.</span></section></main>
@@ -242,13 +243,13 @@ export default function SharedApp() {
       {isOwner && instance.project_id && <BackLink to="Project" onClick={() => window.location.assign(`${BASE}/shell/?project=${encodeURIComponent(instance.project_id)}`)} />}
       <div className="shared-app__identity"><span>Live shared app</span><h1>{instance.name}</h1></div>
       <span className="shared-app__people"><Users size={15} />{people.length || 1}</span>
-      {isOwner && <button type="button" className="shared-app__publish" disabled={publishing} onClick={publishLatest}><RefreshCw size={15} />{publishing ? 'Publishing…' : 'Publish latest'}</button>}
+      {isOwner && <Button className="shared-app__publish" aria-label={publishing ? 'Publishing…' : 'Publish latest'} disabled={publishing} onClick={publishLatest}><RefreshCw size={15} />{publishing ? 'Publishing…' : 'Publish latest'}</Button>}
       {!isOwner && <button type="button" className="shared-app__icon-button" aria-label="Leave app" onClick={leave}><LogOut size={18} /></button>}
     </header>
     {isOwner && <section className="shared-app__invite" aria-label="Invite someone to this app">
-      <input value={inviteName} maxLength="128" placeholder="Collaborator name (optional)" aria-label="Collaborator name" onChange={event => setInviteName(event.target.value)} />
-      <button type="button" onClick={createInvite}>Invite</button>
-      {invite?.join_url && <div className="shared-app__invite-link"><input readOnly value={invite.join_url} aria-label="App invitation link" onFocus={event => event.currentTarget.select()} /><button type="button" onClick={copyInvite}><Copy size={14} />{copyState || 'Copy'}</button></div>}
+      <input className="m-input" value={inviteName} maxLength="128" placeholder="Collaborator name (optional)" aria-label="Collaborator name" onChange={event => setInviteName(event.target.value)} />
+      <Button size="lg" onClick={createInvite}>Invite</Button>
+      {invite?.join_url && <div className="shared-app__invite-link"><input className="m-input" readOnly value={invite.join_url} aria-label="App invitation link" onFocus={event => event.currentTarget.select()} /><Button size="lg" variant="outline" onClick={copyInvite}><Copy size={14} />{copyState || 'Copy'}</Button></div>}
       <details className="shared-app__access">
         <summary>Access · {Math.max(0, people.length - 1)} {people.length === 2 ? 'person' : 'people'}</summary>
         {people.filter(person => person.id !== 'owner').map(person => <div key={person.id} className="shared-app__access-row">
@@ -256,11 +257,11 @@ export default function SharedApp() {
           <select value={person.role} aria-label={`Role for ${person.display_name}`} onChange={event => changeMemberRole(person.id, event.target.value)}>
             <option value="editor">Can edit</option><option value="viewer">Can view</option>
           </select>
-          <button type="button" className={confirmMemberId === person.id ? 'shared-app__danger' : 'shared-app__quiet'} onClick={() => removeMember(person.id)}><Trash2 size={14} />{confirmMemberId === person.id ? 'Confirm remove' : 'Remove'}</button>
+          <Button size="sm" variant="outline" color={confirmMemberId === person.id ? 'danger' : undefined} onClick={() => removeMember(person.id)}><Trash2 size={14} />{confirmMemberId === person.id ? 'Confirm remove' : 'Remove'}</Button>
         </div>)}
         {(peopleQuery.data?.invites || []).map(pending => <div key={pending.id} className="shared-app__access-row">
           <span>{pending.invitee_name || 'Invitation'} · pending</span>
-          <button type="button" className="shared-app__quiet" onClick={() => revokeInvite(pending.id)}>Revoke</button>
+          <Button size="sm" variant="outline" onClick={() => revokeInvite(pending.id)}>Revoke</Button>
         </div>)}
       </details>
     </section>}

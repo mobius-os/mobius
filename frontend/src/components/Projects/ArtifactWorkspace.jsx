@@ -20,6 +20,7 @@ import {
   normalizeArtifacts,
 } from '../../lib/projectArtifacts.js'
 import { pinnedPreviewRevision } from '../../lib/projectArtifactViews.js'
+import Button from '../ui/Button.jsx'
 import ProjectPdfPreview, { PdfPages, PdfZoom, pdfZoomActions, usePdfView } from './ProjectPdfPreview.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -100,8 +101,8 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   if (!artifactsQuery.isLoading && !artifact && linkedProjectAppId(project) && project.template?.retired_app_previews?.includes(artifactId)) {
     return <section className="artifact-workspace"><div className="projects-empty">
       <p>This Project now opens the installed app, not a separate preview.</p>
-      {onOpenApp && <button type="button" onClick={() => onOpenApp(linkedProjectAppId(project))}>Open app</button>}
-      {onOpenProject && <button type="button" onClick={onOpenProject}>Back to project</button>}
+      {onOpenApp && <Button onClick={() => onOpenApp(linkedProjectAppId(project))}>Open app</Button>}
+      {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to project</Button>}
     </div></section>
   }
   if (artifactsQuery.isLoading) {
@@ -112,7 +113,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
       <section className="artifact-workspace">
         <div className="projects-empty" role="alert">
           <p>This artifact is no longer available.</p>
-          {onOpenProject && <button type="button" onClick={onOpenProject}>Back to project</button>}
+          {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to project</Button>}
         </div>
       </section>
     )
@@ -161,7 +162,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
             <Hammer width={42} height={42} aria-hidden="true" />
             <h2>{status === 'building' ? 'Building your artifact…' : 'Nothing built yet'}</h2>
             <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this artifact to see it here.'}</p>
-            {!readOnly && <button type="button" className="project-build-button" disabled={busy || status === 'building'} onClick={build}><Hammer width={16} height={16} aria-hidden="true" /><span>Build</span></button>}
+            {!readOnly && <Button disabled={busy || status === 'building'} onClick={build}><Hammer width={16} height={16} aria-hidden="true" />Build</Button>}
           </div>
         ) : !viewable ? (
           <div className="project-document__empty" role="alert"><h2>Artifact declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>

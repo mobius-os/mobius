@@ -7,6 +7,7 @@ persistence remain in :mod:`app.chat`.
 
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -14,9 +15,10 @@ from sqlalchemy.orm import Session
 from app import transcript_rows
 from app import models, schemas
 from app.chat_continuity import read_note
+from app.chat_message_identity import assistant_message_run_id
 from app.compaction import CompactionError
 from app.config import get_settings
-from app.continuations import not_owner_speech_label
+from app.continuations import SIDE_QUESTION_MESSAGE_KIND, not_owner_speech_label
 from app.direct_handover import build_direct_handover
 from app.prompt_blocks import as_block_data, json_block_data
 from app.goal_commands import (
@@ -730,13 +732,17 @@ def _latest_compaction_brief(chat_row) -> str | None:
   return None
 
 
-def _conversation_since(chat_row, *, first: int, history_rows: int) -> str | None:
+def _conversation_since(
+  chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+) -> str | None:
   """The newest messages word for word, from transcript row ``first`` up to
   this turn's own (``history_rows``, as for ``_build_resumed_context``), with
-  nothing drawn from before them: neither the chat's note nor an earlier
-  briefing. None when there are none."""
+  nothing drawn from before them: neither the chat's note, an earlier
+  briefing, a side answer nor a reply of ``without_runs``. None when there
+  are none."""
   own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
-         if row.get("kind") != "compaction"]
+         if row.get("kind") not in ("compaction", SIDE_QUESTION_MESSAGE_KIND)
+         and assistant_message_run_id(row.get("id")) not in without_runs]
   try:
     return build_direct_handover("", own)
   except CompactionError:

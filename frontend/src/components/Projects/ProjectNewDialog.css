@@ -8,7 +8,6 @@
 }
 @keyframes project-new-fade { from { opacity: 0; } }
 .project-new {
-  --own-dialog-radius: 18px;
   /* The search window's near black, not a menu's grey. */
   --own-dialog-fill: color-mix(in srgb, var(--bg) 96%, var(--surface));
   width: min(520px, 100%);
@@ -36,14 +35,6 @@
 .project-new__form { display: grid; gap: 18px; }
 .project-new__field { display: grid; gap: 6px; }
 .project-new__field > span, .project-new__group > legend { color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.3; }
-.project-new__field input,
-.project-new__link input {
-  min-width: 0; min-height: 42px; box-sizing: border-box; padding: 0 12px;
-  border: 1px solid var(--border); border-radius: 11px;
-  color: var(--text); background: transparent; font: inherit; font-size: 14px;
-}
-.project-new__field input:focus-visible,
-.project-new__link input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .project-new__group { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
 .project-new__group > legend { margin-bottom: 8px; padding: 0; }
 
@@ -71,12 +62,9 @@
 
 .project-new__invite { display: grid; gap: 12px; padding-bottom: 4px; }
 .project-new__handles {
-  min-height: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  padding: 6px 10px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 11px; background: transparent; color: var(--muted); cursor: text;
+  min-height: 44px; flex-wrap: wrap; gap: 6px; padding-block: 6px; cursor: text;
 }
-.project-new__handles:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-new__handles input { flex: 1; min-width: 140px; height: 30px; padding: 0; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; }
+.project-new__handles input { min-width: 140px; height: 30px; }
 .project-new__chip {
   display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 4px 0 9px;
   border-radius: 999px; color: var(--text); background: var(--surface-2); font-size: 13px; font-weight: 500;
@@ -89,11 +77,11 @@
 .project-new__check small { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; }
 .project-new__notice {
   margin: 0; padding: 9px 11px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 11px;
+  border: 1px solid var(--border); border-radius: 10px;
   color: var(--muted); font-size: 12.5px; line-height: 1.45;
 }
 
-.project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
+.project-new__error { margin: -6px 0 0; color: var(--danger-text); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
 .project-new__import {
   min-height: 44px; padding: 0; border: 0; color: var(--muted); background: transparent;
@@ -102,7 +90,7 @@
 .project-new__import:hover:not(:disabled) { color: var(--text); }
 /* The dialog's main action is ui/Button (lg), pushed to the trailing edge. */
 .project-new__primary { margin-left: auto; }
-.project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-new button:not(:where(.m-btn)):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-new__summary { display: grid; gap: 10px; justify-items: start; }
 .project-new__summary h3 { margin: 0; font-size: 16px; font-weight: 600; }
@@ -110,9 +98,9 @@
 .project-new__summary small { color: var(--muted); font-size: 12.5px; }
 .project-new__done { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
 .project-new__link { width: 100%; display: flex; gap: 8px; }
-.project-new__link input { flex: 1; font-family: var(--mono); font-size: 13px; }
+.project-new__link .m-input { flex: 1; font-family: var(--mono); font-size: 13px; }
 .project-new__link .project-new__primary { margin-left: 0; }
-.project-new__failed { color: var(--danger) !important; }
+.project-new__failed { color: var(--danger-text) !important; }
 .project-new__summary .project-new__actions { width: 100%; }
 
 /* An app's access request fills the window instead of standing as its own card;

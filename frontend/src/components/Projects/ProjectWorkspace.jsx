@@ -18,6 +18,7 @@ import { mintNewChatIntentId, reusableProjectEmptyChat } from '../Shell/newChatP
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
 import { listedProjectChats, liveProjectChat, projectChatActionsFor, withUnsentChats } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
+import Button from '../ui/Button.jsx'
 import { GuestChatList, GuestChatPane, ProjectChatTabs, readPins } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
@@ -637,7 +638,7 @@ export default function ProjectWorkspace({
   const listState = query => (query.isLoading ? (
     <p className="project-nav__empty" role="status">Loading chats…</p>
   ) : query.isError ? (
-    <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
+    <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><Button size="sm" variant="outline" onClick={() => query.refetch()}>Try again</Button></div>
   ) : null)
   const sharedEmpty = <p className="project-nav__empty">{member ? 'Chats others share with the project appear here.' : 'Chats your members share with the project appear here.'}</p>
   // One still being created is only here yet: the shell can't open it.

@@ -548,6 +548,10 @@ function MsgContentInner({
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
+            running={block.status === 'running'}
+            // Anything after it, or the turn's end, means it is over even when
+            // its own end was never reported.
+            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
           />
         )
       }
