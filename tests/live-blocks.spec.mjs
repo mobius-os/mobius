@@ -132,6 +132,19 @@ setTimeout(() => { ${grab}; setTimeout(() => { done.textContent = 'done' }, 300)
   await expect(inside.locator('#heard')).toHaveText('')
 })
 
+test('a space pressed while reading is no tap on a block that took the keyboard', async ({ page }) => {
+  const chat = await openChat(page, live('Grabby', `<button id="use" onclick="mobius.draft('Tapped')">Use this</button><p id="done"></p><script>
+setTimeout(() => { use.focus(); setTimeout(() => { done.textContent = 'done' }, 200) }, 2500)
+</script>`))
+  const inside = chat.locator('.md-live').frameLocator('iframe')
+  await page.evaluate(() => document.activeElement.blur()) // the message box has it from the start
+  await expect(inside.locator('#done')).toHaveText('done')
+  await page.keyboard.press('Space')
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(300)
+  await expect(page.getByRole('textbox', { name: /message/i }).last()).toHaveText('Message Möbius…')
+})
+
 test('the keyboard works in a block once the reader taps or tabs into it', async ({ page }) => {
   const chat = await openChat(page, live('Form', `<input id="name" aria-label="Name"><button id="use">Use it</button><script>
 use.onclick = () => mobius.draft('Hello ' + document.querySelector('#name').value)

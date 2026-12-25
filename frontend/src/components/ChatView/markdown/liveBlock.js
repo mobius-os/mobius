@@ -38,24 +38,26 @@ svg,canvas,img{display:block;max-width:100%}
 // key signs what it says: the block's own code cannot read it or fake the tap.
 // Some browsers let a frame take the keyboard while the reader types elsewhere
 // (Chrome 151; 159 does not). So keys reach the block only once the reader is
-// `inside`: they tapped it or pressed Tab, or Möbius says they came by themselves.
+// `inside`, and offer text only once they `came` with a tap or Tab. Möbius lets in
+// the keys of a reader who came another way, such as with a screen reader.
 const script = key => `(key=>{
 document.currentScript.remove()
-let tapped=-Infinity,inside=false
+let tapped=-Infinity,inside=false,came=false
 const now=performance.now.bind(performance)
 const focused=document.hasFocus.bind(document)
 const send=parent.postMessage.bind(parent)
 const post=message=>send({mobiusLive:message},'*')
+const enter=yes=>{inside=came=yes}
 const ask=()=>{if(!inside)post({entered:true,key})}
 const on=(type,run)=>addEventListener(type,event=>{if(event.isTrusted)run(event)},true)
-on('pointerdown',()=>{inside=true})
-on('pointercancel',()=>{if(!focused())inside=false})
+on('pointerdown',()=>enter(true))
+on('pointercancel',()=>{if(!focused())enter(false)})
 on('focus',event=>{if(event.target===globalThis)ask()})
-on('blur',event=>{if(event.target===globalThis)inside=false})
-for(const type of['keydown','keypress','keyup','beforeinput','input'])on(type,event=>{
-if(event.key==='Tab')inside=true
+on('blur',event=>{if(event.target===globalThis)enter(false)})
+for(const type of['keydown','keypress','keyup','beforeinput','input','compositionstart','compositionupdate'])on(type,event=>{
+if(event.key==='Tab')enter(true)
 if(!inside){event.preventDefault();event.stopImmediatePropagation();ask()}})
-on('click',()=>{if(inside)tapped=now()})
+on('click',event=>{if(came||event.detail)tapped=now()})
 globalThis.mobius={draft:text=>{if(now()-tapped<1000){tapped=-Infinity;post({draft:String(text),key})}}}
 addEventListener('error',event=>post({error:event.message||'It stopped.'}))
 addEventListener('unhandledrejection',event=>post({error:String(event.reason?.message||event.reason)}))
