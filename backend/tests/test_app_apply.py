@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from app import app_apply, app_consent, app_git, applied_app_runtime, icon_assets, models
+from app import app_apply, app_compile_contract, app_consent, app_git, applied_app_runtime, icon_assets, models
 from app.config import get_settings
 from app.database import SessionLocal
 
@@ -1194,6 +1194,34 @@ def test_reapply_unchanged_source_has_no_commit_or_timestamp_change(
   assert repeated.json()["mode"] == "unchanged", (before, repeated.json())
   assert repeated.json()["app"]["updated_at"] == before["updated_at"]
   assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == head
+
+
+def test_reapply_unchanged_source_takes_a_newer_ui_kit(
+  client, auth, tmp_path, monkeypatch,
+):
+  """The kit is bundled in, so the same source on a new kit is a new app."""
+  source = _source()
+  (source / "index.jsx").write_text(
+    "import { Label } from '@mobius/ui'\n"
+    "export default function App() { return <Label /> }\n"
+  )
+  kit = tmp_path / "mobius-ui.js"
+  monkeypatch.setattr(app_compile_contract, "mobius_ui_path", lambda: kit)
+  kit.write_text("export const Label = () => 'kit-one'\n")
+  created = _apply(client, auth, source)
+  assert created.status_code == 200, created.text
+  app_id = created.json()["app"]["id"]
+  head = app_git.head_sha(source, app_git.LOCAL_BRANCH)
+
+  kit.write_text("export const Label = () => 'kit-two'\n")
+  repeated = _apply(client, auth, source)
+
+  assert repeated.status_code == 200, repeated.text
+  assert repeated.json()["mode"] != "unchanged"
+  assert app_git.head_sha(source, app_git.LOCAL_BRANCH) == head
+  with SessionLocal() as db:
+    compiled = Path(db.get(models.App, app_id).compiled_path)
+  assert "kit-two" in compiled.read_text()
 
 
 @pytest.mark.parametrize("module, step, served_while_blocked", [

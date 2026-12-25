@@ -36,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.app_source_check import check_manifest_tree  # noqa: E402
+from app.app_ui_check import check_ui  # noqa: E402
 from app.app_compile_contract import (  # noqa: E402
   ROLLDOWN_WALL_LIMIT_SECS,
   RolldownStalled,
@@ -306,6 +307,12 @@ def main() -> int:
   for detail in reference_warnings:
     print(f"[WARN ] mobius.json: {detail}")
 
+  # The UI check only warns: it points at drift from the Möbius look
+  # (hand-built kit parts, raw colours, tiny text) and never fails an app.
+  ui_findings = check_ui(tree)
+  for finding in ui_findings:
+    print(finding.format())
+
   compile_error = None
   entry = manifest.get("entry")
   if not result.errors and not reference_errors:
@@ -330,7 +337,7 @@ def main() -> int:
 
   name = manifest.get("name") or manifest.get("id") or root.name
   error_count = len(result.errors) + len(reference_errors) + (1 if compile_error else 0)
-  warning_count = len(result.warnings) + len(reference_warnings)
+  warning_count = len(result.warnings) + len(reference_warnings) + len(ui_findings)
   if error_count:
     print(
       f"\n{name}: FAIL — {error_count} error(s), "

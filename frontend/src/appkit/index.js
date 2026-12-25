@@ -17,7 +17,7 @@ export { Card, List, ListRow, Avatar, AppIcon, Badge, StatusIndicator, Divider, 
 export { Modal, BottomSheet, ConfirmDialog, Popover, DropdownMenu, ContextMenu, Tooltip } from './overlays.jsx'
 export { Toast, ToastProvider, useToast, Banner, Alert, Spinner, Skeleton, ProgressBar, EmptyState, ErrorState, LoadingState } from './feedback.jsx'
 
-/* The component list, for a catalogue and checks. */
+/* The component list, for the Design System catalogue and the UI check. */
 export const COMPONENTS = {
   layout: ['AppShell', 'AppHeader', 'PageHeader', 'ContentContainer', 'Section', 'Stack', 'Grid', 'SplitPane', 'BottomNavigation', 'Toolbar'],
   controls: ['Button', 'IconButton', 'Field', 'Input', 'Textarea', 'SearchField', 'Select', 'Checkbox', 'RadioGroup', 'Radio', 'Switch', 'Slider', 'SegmentedControl', 'Tabs'],

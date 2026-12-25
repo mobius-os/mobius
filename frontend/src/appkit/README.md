@@ -13,7 +13,8 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
   bundled into the app's single module. The frame fetches nothing at run time,
   and the iframe sandbox, CSP, permissions and offline behaviour stay as they
   are.
-- **Updates:** a kit change reaches an app at its next apply. To move every installed app at
+- **Updates:** a kit change reaches an app at its next apply (apply now counts
+  a different compiled bundle as a change). To move every installed app at
   once, raise `COMPILED_RUNTIME_ARTIFACT_REVISION`; boot recompiles them.
 - **Version:** `VERSION` (exported) and `data-version` on `<style id="mobius-ui">`.
   Raise the minor number for a new part or prop, the major one for a removed
@@ -21,11 +22,15 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
   carries its own copy until it is rebuilt.
 - **Look:** colours are the live theme's variables (`--bg`, `--surface`,
   `--text`, `--btn-fill`, `--sel-fill`, `--accent`…), so a theme change
-  re-colours an open kit app. Shapes, space and type read the `--m-` tokens;
-  each read carries the shell's value as its fallback.
+  re-colours an open kit app. Shapes, space and type read the `--m-` tokens,
+  which the frame defines with the shell's values (`public/app-frame.html`;
+  `scripts/check-app-frame-tokens.mjs` keeps them equal to `src/index.css`).
 - **Overrides:** the kit's stylesheet is unlayered and sits before the app's
   styles, so an app rule of the same weight wins. Add a class next to the
   `m-` class to adjust a part; do not copy it.
+- **Check:** `validate-app.py` prints `[WARN ] ui:` lines for hand-built kit
+  parts, raw colours, text under 12px and the Sparkle mark (it means the
+  agent is thinking). Mark a deliberate exception with `mobius-ui: allow`.
 
 ## Parts
 
