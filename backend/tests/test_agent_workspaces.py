@@ -2297,6 +2297,26 @@ def test_two_commands_ending_together_say_a_change_once(client, auth, db):
   assert '"menu.txt" (by "Mo")' in second and first is None
 
 
+def test_a_file_whose_name_is_not_text_is_named_and_never_stops_a_turn(client, auth, db):
+  """Git allows such a name, so a pull can bring one in; no change row can hold it."""
+  project, _mo = _project(client, auth, files={"menu.txt": "soup\n"})
+  opened, running = _ws(db, project, "odd-name-opening"), _ws(db, project, "odd-name-command")
+  _run_once(opened)
+  odd = os.path.join(os.fsencode(_root(db, project)), b"caf\xe9.txt")
+
+  def pull():
+    with open(odd, "wb") as file:
+      file.write(b"coffee\n")
+  note = _note_after(running, pull)
+  assert 'now updated in your workspace: "caf?.txt".' in note
+  assert 'now updated in your workspace: "caf?.txt".' in _run_once(opened)
+  assert os.path.exists(os.path.join(os.fsencode(opened.folder), b"caf\xe9.txt"))
+  assert _run_once(opened) is None
+  os.unlink(odd)
+  assert 'gone from your workspace: "caf?.txt".' in _run_once(opened)
+  assert _run_once(opened) is None
+
+
 def test_a_stopped_turn_holds_the_copy_until_the_notes_state_is_written(client, auth, db, monkeypatch):
   import threading
   project, mo = _project(client, auth, files={"menu.txt": "soup\n"})

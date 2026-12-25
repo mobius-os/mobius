@@ -1586,6 +1586,10 @@ def _details(ws: Workspace, report: StepReport, told_clashes: set[str]) -> dict:
   with SessionLocal() as db:
     log = models.ProjectChange
     for path in changed[:2 * NAMES_SHOWN]:
+      try:
+        path.encode()
+      except UnicodeEncodeError:
+        continue  # a name that is not text: no change row holds it, and SQLite refuses to look for it
       row = db.query(log).filter(
         log.project_id == ws.project_id, (log.path == path) | (log.prior_path == path),
       ).order_by(log.id.desc()).first()
