@@ -800,11 +800,6 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     assert "github.event_name == 'pull_request'" not in job
     assert "refs/heads/integration/" not in job
   assert "github.event_name != 'pull_request'" not in backend
-  # Pull requests and main's queue leave the browser suite to the daily run.
-  assert (
-    "if: github.event_name != 'pull_request'"
-    " && github.event.merge_group.base_ref != 'refs/heads/main'\n"
-  ) in e2e
   # e2e is split 3-way to reduce elapsed browser-suite time for the daily,
   # stable and manually dispatched runs without crowding the runner pool.
   assert "fail-fast: false" in e2e
@@ -819,7 +814,6 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   # second hardcoded count, so resizing the matrix can't silently drop
   # coverage by leaving a duplicate total out of sync with it.
   assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in e2e
-  assert "\n    needs:" not in e2e
   assert "cache-from: type=gha" in e2e
   assert "cache-to:" not in e2e
 
@@ -964,8 +958,8 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
 def test_the_browser_check_passes_only_when_every_browser_job_did(
   tmp_path, prefix, event, queue_base, tests, shards, passes,
 ):
-  # Pull requests and main's queue skip the browser jobs; nowhere else may a
-  # skip pass. A workflow that calls this one prefixes every job name.
+  # A pull request may skip the browser jobs and main's queue does; nowhere
+  # else may a skip pass. A workflow that calls this one prefixes every job name.
   jobs = yaml.safe_load(
     (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
   )["jobs"]
@@ -1028,7 +1022,8 @@ esac
     ["bash", "-e", "-c", step["run"]], check=True, capture_output=True,
     env={
       "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_REPO": "o/r", "RESULT": result,
-      "TITLE": step["env"]["TITLE"], "GITHUB_SERVER_URL": "https://github.com",
+      "TITLE": step["env"]["TITLE"], "OWNER": step["env"]["OWNER"],
+      "GITHUB_SERVER_URL": "https://github.com",
       "GITHUB_RUN_ID": "1", "GITHUB_SHA": "bbb",
     },
   )
@@ -1037,6 +1032,8 @@ esac
     assert written == ""
     return
   assert written.startswith(action) and written.count("issue ") == 1
+  if action == "issue create":
+    assert f"--assignee {step['env']['OWNER']}" in written
   if result != "success":
     assert "- tests / e2e-tests (2)" in written
     assert "https://github.com/o/r/compare/aaa...bbb" in written
@@ -1047,7 +1044,7 @@ def test_hosted_concurrency_is_scoped_to_the_pull_request():
     encoding="utf-8"
   )
   assert (
-    "group: tests-pr-${{ github.event.pull_request.number || github.ref }}"
+    "group: tests-pr-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
     in workflow
   )
   # A required-check merge queue needs the suite to run on merge_group too,

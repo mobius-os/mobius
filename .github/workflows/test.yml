@@ -41,9 +41,10 @@ env:
 
 # Only the newest synthetic merge for one exact pull request can land. The PR
 # number is the canonical identity: unlike a source branch it is unique in this
-# repository, stable across head updates, and independent of fork naming.
+# repository, stable across head updates, and independent of fork naming. The
+# workflow name keeps the daily run apart from a manual run on main.
 concurrency:
-  group: tests-pr-${{ github.event.pull_request.number || github.ref }}
+  group: tests-pr-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -224,6 +225,7 @@ jobs:
       backend: ${{ steps.scope.outputs.backend }}
       frontend: ${{ steps.scope.outputs.frontend }}
       upgrade: ${{ steps.scope.outputs.upgrade }}
+      browser: ${{ steps.scope.outputs.browser }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -681,8 +683,9 @@ jobs:
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
 
   e2e:
-    # The browser check. Pull requests and main's merge queue skip the browser
-    # jobs, which passes here: main runs them once a day (daily-tests.yml).
+    # The browser check. main's merge queue skips the browser jobs, and so does a
+    # pull request that does not change them, which passes here: main runs them
+    # once a day (daily-tests.yml).
     # Anywhere else a skipped or cancelled job must not read as success.
     # Require this job, not the shards: a skipped matrix never reports its
     # per-shard names, so a pull request would wait on them forever.
@@ -721,16 +724,20 @@ jobs:
     runs-on: ubuntu-latest
     # Browser tests need a full image build, about a third of a queue run's
     # machine time, so main runs them once a day (daily-tests.yml) instead of on
-    # every merge. A merge into stable still runs them, and Contribute can
-    # dispatch this workflow on a branch to run them before merging.
-    if: github.event_name != 'pull_request' && github.event.merge_group.base_ref != 'refs/heads/main'
+    # every merge. A pull request that changes them and a merge into stable
+    # still run them, and Contribute can dispatch this workflow on a branch.
+    needs: scope
+    if: >-
+      ${{ !cancelled() && needs.scope.outputs.browser != 'false'
+      && github.event.merge_group.base_ref != 'refs/heads/main' }}
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
     # before Playwright starts. Leave enough room for one shard's third of the
     # browser suite and its diagnostic uploads instead of cancelling a healthy
     # run mid-test.
     timeout-minutes: 40
-    # Start with the other suites. Each `needs` is another wait for one of the
-    # organization's shared runners, and the privacy check is required anyway.
+    # Start with the other suites, not after privacy: each job waited for is
+    # another wait for one of the organization's shared runners, and the privacy
+    # check is required anyway. `scope` runs only on pull requests.
     strategy:
       # A shard's own regression must not be hidden by cancelling its siblings,
       # and each shard runs an independent container — one hanging shard has no

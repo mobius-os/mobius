@@ -39,6 +39,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RESULT: ${{ needs.tests.result }}
           TITLE: Daily tests of main are failing
+          OWNER: EdinCodecta  # GitHub notifies the assignee of each new failure
         run: |
           set -euo pipefail
           url="$GITHUB_SERVER_URL/$GH_REPO"
@@ -65,5 +66,6 @@ jobs:
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$body"
           else
-            gh issue create --title "$TITLE" --label bug --label 'area: infrastructure' --body "$body"
+            gh issue create --title "$TITLE" --assignee "$OWNER" \
+              --label bug --label 'area: infrastructure' --body "$body"
           fi
