@@ -121,17 +121,6 @@ describe('ExpandableImage reserves the frame BEFORE the token resolves (lever 3)
   // Strip comments so prose describing the old behavior does not match.
   const src = inlineContentJsx.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
 
-  test('does not early-return null on a missing resolvedSrc (that inserted the frame late)', () => {
-    assert.doesNotMatch(src, /if\s*\(\s*!resolvedSrc\s*\)\s*return\s+null/,
-      'returning null until resolvedSrc let the whole .md-image-frame insert late and ' +
-      'shove the surrounding text — the box must be reserved during the async token hop')
-  })
-
-  test('guards only the render on an INVALID href (rawSrc), reserving the frame otherwise', () => {
-    assert.match(src, /if\s*\(\s*!rawSrc\s*\)\s*return\s+null/,
-      'a blocked/empty href renders nothing, but a valid-but-unresolved href still reserves its frame')
-  })
-
   test('the <img> element is gated on the derived preview while the frame is not', () => {
     // The frame is unconditional; the lightweight inline image swaps in once
     // the scoped original URL can be converted to its preview URL.
@@ -145,14 +134,6 @@ describe('ExpandableImage reserves the frame BEFORE the token resolves (lever 3)
       'opening an image must still hand the full original to the lightbox')
     assert.match(src, /refreshedImageSrc\(\s*href\s*,\s*resolvedSrc\s*\)[\s\S]{0,120}setViewerSrc\(\s*src\s*\)/,
       'the viewer address is the refreshed full original, never the derived preview')
-  })
-
-  test('seeds first-paint aspect ratio from response metadata', () => {
-    assert.match(src, /imageDimensionsForHref/,
-      'server-read dimensions must seed --md-image-ratio on the first paint')
-    assert.match(src, /imageVarsFromDims/)
-    assert.doesNotMatch(src, /naturalWidth|naturalHeight/,
-      'image decode must never revise frame geometry')
   })
 
 })

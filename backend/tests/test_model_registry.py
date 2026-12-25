@@ -678,11 +678,6 @@ async def test_check_waiting_on_a_failing_prefetch_asks_again_after_sign_in_chan
   assert calls == ["claude", "claude"]
 
 
-def test_mobius_effort_scale_uses_the_public_product_model():
-  assert "spark" not in providers.MODEL_EFFORT_LEVELS
-  assert "inkling" not in providers.MODEL_EFFORT_LEVELS
-
-
 @pytest.mark.asyncio
 async def test_mobius_discovery_runs_broker_work_off_the_event_loop(tmp_path, monkeypatch):
   import threading

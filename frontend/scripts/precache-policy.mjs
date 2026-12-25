@@ -23,13 +23,12 @@ export const UNPRECACHED_WORKERS = Object.freeze([
 ])
 
 // Files a fresh install would otherwise download into the precache although no
-// page ever needs them offline: developer test and repro pages, and icons the
-// operating system fetches only when the app is installed (manifest icons and
-// the iOS home-screen icon). They are still served; they are just not
-// installed with every shell generation. `check-offline-build.mjs` asserts the
+// page ever needs them offline: developer repro pages, and icons the operating
+// system fetches only when the app is installed (manifest icons and the iOS
+// home-screen icon). They are still served; they are just not installed with
+// every shell generation. `check-offline-build.mjs` asserts the
 // built manifest honours this list.
 export const PRECACHE_EXCLUDED = Object.freeze([
-  'tests/**',
   'gesture-repros/**',
   'icons/icon-192.png',
   'icons/icon-512.png',

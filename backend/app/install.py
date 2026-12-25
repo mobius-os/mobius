@@ -1347,6 +1347,68 @@ def _update_package_paths(
   return paths
 
 
+def _local_package_accepted(
+  app: models.App, source_dir: Path, merge_base: str | None,
+) -> bool:
+  """Whether the owner made the local mobius.json this app's live package.
+
+  The applied runtime keeps the manifest the live row was built from: install
+  writes the reviewed upstream one, ordinary apply keeps the previous one, and
+  only ``apply --accept-local-package`` takes it from local source. So a
+  runtime manifest that equals the local one yet differs from the last
+  installed upstream one records that acceptance, and also proves the local
+  manifest has not changed since, which an update must not adopt unreviewed.
+  The last installed release is where local source and upstream meet: a parked
+  conflict has already moved ``app.upstream_commit`` past it.
+  """
+  def canonical(raw: bytes | None) -> str | None:
+    if raw is None:
+      return None
+    try:
+      return json.dumps(json.loads(raw), sort_keys=True)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+      return None
+
+  try:
+    installed = merge_base or app_git._run(
+      source_dir, "merge-base", app_git.LOCAL_BRANCH, app_git.UPSTREAM_BRANCH,
+      check=False,
+    ).stdout.strip()
+    if not installed:
+      return False
+    runtime = (applied_app_runtime.runtime_root(app) / "mobius.json").read_bytes()
+    local = app_git.read_blob(source_dir, app_git.LOCAL_BRANCH, "mobius.json")
+    upstream = app_git.read_blob(source_dir, installed, "mobius.json")
+  except (OSError, subprocess.SubprocessError, applied_app_runtime.AppliedRuntimeUnavailable):
+    return False
+  local_package = canonical(local)
+  return (
+    None not in (local_package, upstream)
+    and local_package == canonical(runtime)
+    and local_package != canonical(upstream)
+  )
+
+
+def _merged_package(tree: Mapping[str, bytes]) -> _GitPackageInputs:
+  """The merged files as one package, refused when they do not form one."""
+  try:
+    package = _read_git_candidate_inputs(tree, strict=True)
+    prompt = package.manifest.get("system_prompt")
+    if prompt and len(tree.get(prompt, b"")) > _SYSTEM_PROMPT_MAX_BYTES:
+      raise ValueError(f"system_prompt exceeds {_SYSTEM_PROMPT_MAX_BYTES} bytes")
+  except (ValueError, HTTPException, RecursionError) as exc:
+    reason = exc.detail if isinstance(exc, HTTPException) else exc
+    raise HTTPException(409, detail={
+      "code": "merged_package_invalid",
+      "message": (
+        "The update and the app's local mobius.json do not fit together, so "
+        f"the installed version was left unchanged: {reason}. Correct "
+        "mobius.json, accept the app's local version again, then update."
+      ),
+    }) from exc
+  return package
+
+
 async def _kept_local_bundle_unchanged(
   tree: Mapping[str, bytes], manifest: dict, static_assets: Mapping[str, bytes],
   upstream: Mapping[str, bytes], kept_local: Sequence[str],
@@ -5021,8 +5083,8 @@ async def _install_candidate(
             # writer reconciles the worktree to. A clean verdict that yields
             # no entry (e.g. an unreadable tree) is treated as a conflict
             # rather than half-applying a merge we can't materialise.
-            merged_tree = app_git.read_merged_tree(
-              git_source_dir, merge.merged_tree_oid,
+            merged_tree = await asyncio.to_thread(
+              app_git.read_merged_tree, git_source_dir, merge.merged_tree_oid,
             )
             merged_source = {
               rel: data for rel, data in merged_tree.items()
@@ -5047,6 +5109,37 @@ async def _install_candidate(
                 app_git.read_tree_exec_paths,
                 git_source_dir, merge.merged_tree_oid,
               )
+        if (
+          mode != "conflict"
+          and divergence == "clean_merge"
+          and cloned_update
+          and await asyncio.to_thread(
+            _local_package_accepted, app, git_source_dir, git_merge_base_override,
+          )
+        ):
+          # The owner made the local package the live one, so the merged files
+          # are the package this update installs, not the Store's alone. An app
+          # without its own repository has no Store manifest in Git to merge.
+          package = await asyncio.to_thread(_merged_package, source_tree)
+          manifest = package.manifest
+          app.name = manifest["name"]
+          app.description = manifest.get("description", "")
+          icon_processed = package.icon_processed
+          icon_warning = package.icon_warning
+          static_assets_fetched = package.static_assets
+          job_name = (manifest.get("schedule") or {}).get("job")
+          exec_paths = frozenset({job_name}) if job_name else frozenset()
+          capability_contract, merged_digest = contract_and_digest(manifest)
+          candidate = dataclasses.replace(
+            candidate,
+            manifest=manifest,
+            icon_processed=icon_processed,
+            icon_warning=icon_warning,
+            bundled_job=package.bundled_job,
+            static_assets=static_assets_fetched,
+            capability_contract=capability_contract,
+            capability_digest=merged_digest,
+          )
       else:
         # Known Git origins must keep their real history. A failed clone is
         # an install failure, not permission to invent a disconnected lineage.

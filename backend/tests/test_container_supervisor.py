@@ -102,7 +102,8 @@ def _tear_down_launched_supervisors():
 def _launch(script: str, **env: str) -> subprocess.Popen:
   proc = subprocess.Popen(
     [sys.executable, "-I", str(SUPERVISOR), "sh", "-c", script],
-    env={"PATH": os.environ["PATH"], **env},
+    # A stopped supervisor runs the ledger; never let it reach a live /data.
+    env={"PATH": os.environ["PATH"], "DATA_DIR": "/nonexistent", **env},
     start_new_session=True,
   )
   _launched.append(proc)
@@ -202,6 +203,64 @@ def test_host_stop_is_forwarded_and_reported_as_the_boot_ended(tmp_path):
   # 143 is what `tini -e 143` reports to the host as a clean stop.
   assert proc.wait(timeout=15) == 143
   assert len(_log_lines(log, "boot")) == 1, "a host stop must never start another boot"
+
+
+def test_a_boot_that_ignores_its_stop_is_ended_once_no_matter_how_often_it_is_asked(
+  tmp_path, monkeypatch,
+):
+  # A machine shutdown signals every process, so stop signals arrive twice.
+  monkeypatch.setattr(
+    sys.modules[__name__], "SUPERVISOR", _supervisor_with(tmp_path, BOOT_STOP_SECONDS=1),
+  )
+  proc, log = _start(
+    tmp_path, 'trap "" TERM; echo "boot $$" >> "$BOOT_LOG"; while :; do sleep 0.05; done',
+  )
+  _wait_for(lambda: len(_log_lines(log, "boot")) == 1)
+  asked = time.monotonic()
+  proc.send_signal(signal.SIGTERM)
+  time.sleep(0.4)
+  proc.send_signal(signal.SIGTERM)
+  assert proc.wait(timeout=15) == 143, "a slow host stop is still not a crash"
+  assert 0.9 < time.monotonic() - asked < 5
+
+
+def _supervisor_with(tmp_path: Path, **constants: float) -> Path:
+  source = SUPERVISOR.read_text()
+  for name, value in constants.items():
+    source, found = re.subn(rf"^{name} = .*$", f"{name} = {value}", source, flags=re.M)
+    assert found == 1
+  copy = tmp_path / "bounded_supervisor.py"
+  copy.write_text(source)
+  return copy
+
+
+def _runtime_with_recording_ledger(tmp_path: Path, monkeypatch) -> Path:
+  """The real supervisor beside a ledger that only records how it is called."""
+  runtime = tmp_path / "runtime"
+  runtime.mkdir()
+  shutil.copy(SUPERVISOR, runtime)
+  calls = tmp_path / "ledger-calls"
+  (runtime / "restart_ledger.py").write_text(
+    f"import sys\nopen({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+  )
+  monkeypatch.setattr(sys.modules[__name__], "SUPERVISOR", runtime / SUPERVISOR.name)
+  return calls
+
+
+def test_only_a_host_stop_lets_the_next_boot_continue_paused_chats(tmp_path, monkeypatch):
+  calls = _runtime_with_recording_ledger(tmp_path, monkeypatch)
+  proc, log = _start(tmp_path, FAKE_BOOT)
+  _wait_for(lambda: len(_log_lines(log, "boot")) == 1)
+  boot = int(_log_lines(log, "boot")[0][0])
+  os.kill(boot, signal.SIGKILL)
+  proc.wait(timeout=15)
+  assert not calls.exists(), "a crash must never look like a host stop"
+
+  proc, log = _start(tmp_path, FAKE_BOOT)
+  _wait_for(lambda: len(_log_lines(log, "boot")) == 2)
+  proc.send_signal(signal.SIGTERM)
+  assert proc.wait(timeout=15) == 143
+  assert calls.read_text().splitlines() == ["accept-host-stop"]
 
 
 def test_crash_ends_the_container_instead_of_restarting_in_place(tmp_path):

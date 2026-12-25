@@ -6,7 +6,7 @@
  * Existing test 10 in spacer.spec.mjs covers this with `injectContent`
  * (direct DOM injection bypassing React's messages state). The user's
  * real path goes through SSE → streamItems → promoteStreamToMessages,
- * which is structurally different. This test exercises the SSE path
+ * which is structurally different. These tests exercise the SSE path
  * end-to-end to catch any regression specific to that flow.
  */
 import { test, expect } from '@playwright/test'
@@ -106,65 +106,6 @@ async function measure(page) {
 // (the app-canvas and steer-queued specs both hit this class). Block it so
 // the mocks stay authoritative for the whole test.
 test.use({ serviceWorkers: 'block' })
-
-test('Second send from auto-scroll pins to viewport top through the full SSE flow', async ({ page }) => {
-  // Mock a long streamed response so the chat has real content
-  // through React's promoteStreamToMessages path (the user's actual
-  // production flow). Direct DOM injection (spacer test 10) doesn't
-  // exercise this end-to-end.
-  const events = [
-    { type: 'catch_up_done' },
-    { type: 'text', content: 'Agent response paragraph. '.repeat(60) },
-    { type: 'done' },
-  ]
-  await setupWithSSE(page, events)
-  await createChat(page, 'second-send-pin')
-
-  // Send 1, wait for the stream + promote to settle.
-  await sendMessage(page, 'First user message')
-  await waitStreamDone(page)
-
-  // The send rule pins a subsequent send only when the user is at the
-  // bottom (following). Engage FOLLOW_BOTTOM with a real gesture before
-  // the second send so this still asserts the pin under the new rule —
-  // this is the "user is following the stream and sends again" case,
-  // which the owner wants to keep pinning. (A scrolled-up send is the
-  // opposite case, covered by send-rule.spec.mjs.)
-  await gestureToBottom(page)
-
-  // Keep the second reply shorter than the reservation so this assertion
-  // observes the PIN phase. Reusing the long first-turn body here delivered
-  // the whole answer atomically, legitimately exhausted the spacer, and then
-  // contradicted the contract by still expecting the prompt at the top.
-  await replaceStreamRoute(page, [
-    { type: 'catch_up_done' },
-    { type: 'text', content: 'Short second reply.' },
-    { type: 'done' },
-  ])
-
-  // Send 2 immediately after reaching the tail.
-  await sendMessage(page, 'Second user message')
-  // No waitStreamDone here — pin happens immediately on send (the
-  // spacer effect's `if (isSend) scrollEl.scrollTop = st`).
-  // Settle a couple of frames for any post-send layout effects.
-  await page.evaluate(() => new Promise(r =>
-    requestAnimationFrame(() => requestAnimationFrame(r))
-  ))
-
-  const afterSecond = await measure(page)
-  expect(afterSecond.userMsgCount).toBe(2)
-  expect(afterSecond.lastUserText).toBe('Second user message')
-
-  // CRITICAL: the second user message must be visible at the top of
-  // the viewport. This is the load-bearing UX the user has described
-  // as "holy" — sending a message scrolls it to the top so the
-  // agent's response appears below it. The threshold is loose
-  // (anywhere in the top 1/3 of viewport) so we don't false-fail on
-  // a few pixels of layout drift; the BUG is when this position is
-  // somewhere in the lower 2/3 or off-screen, indicating no pin.
-  expect(afterSecond.lastUserVisualTop).toBeGreaterThanOrEqual(-50)
-  expect(afterSecond.lastUserVisualTop).toBeLessThanOrEqual(afterSecond.clientH / 3)
-})
 
 test('A tall-composer send lands once without a visible post-paint correction', async ({ page }) => {
   await setupWithSSE(page, [

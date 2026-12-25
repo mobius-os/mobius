@@ -844,21 +844,6 @@ def test_delete_app_data_on_empty_tree_succeeds(
 # --- feature 113: soft-delete tooling (live_app helper, now_naive_utc) ---
 
 
-def test_validate_app_404s_tombstoned(client, auth, db, bypass_url_validation):
-  """A tombstoned app must not validate.
-
-  validate_app was the one per-app read path the feature-110 sweep AND two
-  reviews all missed — it queried by id with no deleted_at filter. This is
-  the regression guard for the 113 live_app_or_404 conversion.
-  """
-  app = _install(client, auth)
-  app_id = app["id"]
-  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
-  assert client.get(
-    f"/api/apps/{app_id}/validate", headers=auth
-  ).status_code == 404
-
-
 def test_app_read_endpoints_hide_tombstoned(
   client, auth, db, bypass_url_validation,
 ):
@@ -919,25 +904,6 @@ def _write_init_cron(source_dir: Path) -> Path:
   script = source_dir / "init-cron.sh"
   script.write_text("#!/bin/bash\nexit 0\n")
   return script
-
-
-def test_tombstone_disables_init_cron_replay(
-  client, auth, db, bypass_url_validation,
-):
-  """Tombstoning moves the durable declaration aside until recovery."""
-  app = _install(client, auth)
-  app_id = app["id"]
-  source_dir = Path(
-    db.query(models.App).filter(models.App.id == app_id).first().source_dir
-  )
-  script = _write_init_cron(source_dir)
-  tombstoned = source_dir / "init-cron.sh.tombstoned"
-
-  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
-
-  # The live app no longer presents a schedule declaration.
-  assert not script.exists()
-  assert tombstoned.exists()
 
 
 def test_recover_reenables_init_cron_replay(

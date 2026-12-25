@@ -52,6 +52,7 @@ from app import activity, fs_locks, models, providers
 from app.config import get_settings
 from app.database import get_db
 from app import storage_io
+from app.settled import run_settled
 from app.storage_response import StorageFileResponse
 from app.theme import THEME_CSS_LOCK, save_theme_css
 from app.storage_io import (
@@ -902,8 +903,9 @@ async def write_app_file(
   async with fs_locks.app_storage_lock(app_id):
     recheck_app_identity(db, app_id, expected_nonce)
     before_size = check_write_precondition(file_path, if_match, if_none_match)
-    version = commit_write(
-      data_dir, app_id, path, file_path, content, stored_mime,
+    # The save waits for the disk, which can take most of a second.
+    version = await run_settled(
+      commit_write, data_dir, app_id, path, file_path, content, stored_mime,
       before_size=before_size,
     )
   await _load_changed_model_choice(app, data_dir, path)
@@ -1115,7 +1117,7 @@ async def write_shared_file(
     # off the event loop.
     await asyncio.to_thread(save_theme_css, settings.data_dir, content)
   else:
-    atomic_write(file_path, content)
+    await run_settled(atomic_write, file_path, content)
   # storage_write for shared/* — debounced per (0, path) to match the
   # per-app rate-limit. app_id=0 is the documented platform-level
   # sentinel (see activity.py docstring); scope="shared" disambiguates
