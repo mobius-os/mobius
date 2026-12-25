@@ -26,7 +26,8 @@ The window is the owner's choice: ``tool_output_retention_days`` in
 delete owner data.
 
 Deleting rows frees SQLite pages for reuse. Returning them to the filesystem is
-``database_compaction``'s job, which runs after this sweep.
+``database_compaction``'s job, which runs after this sweep on a database in
+incremental mode.
 """
 
 from __future__ import annotations

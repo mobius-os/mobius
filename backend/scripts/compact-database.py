@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Give the database's free pages back to the filesystem, by hand.
+"""Give the database's free pages back to the filesystem. Explicit, never automatic.
 
-Möbius normally does this by itself (``app/database_compaction.py``): once in a
-restart the owner asked for, then in small steps while it serves. This script is
-for the cases that skips: a database too large for the restart's time budget, a
-volume that had too little room at the time, or less to reclaim than a longer
-restart is worth.
-
-A VACUUM blocks every other connection for its whole run (minutes on a
-multi-gigabyte database) and needs about twice the compacted database free, so
-this runs it only when all of these hold:
+Dropping a column (migration 0123 drops ``chats.messages``) or deleting chats
+leaves free pages inside ``ultimate.db``; SQLite keeps the file at its
+high-water mark until a ``VACUUM`` rewrites it. A VACUUM blocks every writer
+for its whole run (minutes on a multi-gigabyte database) and, in WAL mode,
+needs about twice the compacted database free while it runs (measured 2.00x:
+the rewritten copy goes through the WAL, and SQLite keeps a temporary copy of
+the same size, which this script keeps beside the database so the estimate
+holds). So Möbius never runs it by itself, and this script runs it only when
+all of these hold (it also switches the database to incremental mode, from
+which Möbius returns later free pages itself, see ``app/database_compaction.py``):
 
 * the service is stopped. Two gates, both required: nothing answers the health
   URL (the same fail-safe gate as ``backup-data.py``; a hung server counts as
@@ -36,7 +37,6 @@ database as it was.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import sqlite3
 import sys
@@ -45,19 +45,14 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_lib as lib  # noqa: E402
 
-# Loaded by path: importing the ``app`` package runs its startup hooks, which
-# may be exactly what is broken when this runs from Recovery.
-_SPEC = importlib.util.spec_from_file_location("database_compaction", os.path.join(
-  os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "database_compaction.py"))
-compaction = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(compaction)
-MIB = compaction.MIB
-free_bytes = compaction.free_bytes
-hold_the_database = compaction.hold_the_database
-keep_temporary_copy_beside = compaction.keep_temporary_copy_beside
-
+MIB = 1024 * 1024
+# Measured peak: exactly twice the compacted size (WAL plus temporary copy).
+# The margin covers WAL and temp-file slack.
+HEADROOM_BYTES = 128 * MIB
 WORTH_MIN_BYTES = 64 * MIB
 WORTH_MIN_FRACTION = 0.05
+# How long the exclusive-lock gate waits for another connection to let go.
+LOCK_WAIT_MS = 1000
 
 
 def default_database() -> str:
@@ -65,6 +60,56 @@ def default_database() -> str:
   if url.startswith("sqlite:////"):
     return url.replace("sqlite:////", "/", 1)
   return os.path.join(os.environ.get("DATA_DIR", "/data"), "db", "ultimate.db")
+
+
+def free_bytes(path: str) -> int:
+  stat = os.statvfs(os.path.dirname(os.path.abspath(path)))
+  return stat.f_bavail * stat.f_frsize
+
+
+def file_bytes(path: str) -> int:
+  return sum(os.path.getsize(path + suffix) for suffix in ("", "-wal") if os.path.exists(path + suffix))
+
+
+def measure(connection: sqlite3.Connection) -> dict:
+  page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+  pages = connection.execute("PRAGMA page_count").fetchone()[0]
+  free = connection.execute("PRAGMA freelist_count").fetchone()[0]
+  return {"file": pages * page_size, "reclaimable": free * page_size,
+          "needed": 2 * (pages - free) * page_size + HEADROOM_BYTES}
+
+
+def hold_the_database(connection: sqlite3.Connection) -> bool:
+  """Take SQLite's exclusive lock and keep it for this connection's life.
+
+  Returns False when another connection holds the database. Unlike the health
+  probe this does not depend on a port or an environment variable, and it also
+  stops a service that starts after it.
+  """
+  connection.execute(f"PRAGMA busy_timeout={LOCK_WAIT_MS}")
+  try:
+    connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("COMMIT")
+  except sqlite3.OperationalError as exc:
+    if "locked" not in str(exc).lower():
+      raise
+    return False
+  return True
+
+
+def keep_temporary_copy_beside(connection: sqlite3.Connection, path: str) -> bool:
+  """Make SQLite's temporary VACUUM copy land beside the database, on the
+  volume the free-space estimate is measured on, not wherever TMPDIR points.
+
+  Returns whether it took. The ``SQLITE_TMPDIR`` variable would do it, but
+  SQLite reads it when the library loads, before a script can set it, so this
+  uses the pragma (deprecated, working in the pinned SQLite build; read back
+  here in case a build ignores it).
+  """
+  directory = os.path.dirname(os.path.abspath(path))
+  connection.execute("PRAGMA temp_store_directory='" + directory.replace("'", "''") + "'")
+  return connection.execute("PRAGMA temp_store_directory").fetchall() == [(directory,)]
 
 
 def worth_reclaiming(sizes: dict) -> bool:
@@ -86,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
   connection = sqlite3.connect(args.database, timeout=5, isolation_level=None)
   try:
     connection.execute("PRAGMA busy_timeout=5000")
-    sizes = compaction.measure(connection)
+    sizes = measure(connection)
     free = free_bytes(args.database)
     print(f"database {sizes['file']} bytes, {sizes['reclaimable']} reclaimable; "
           f"a VACUUM needs about {sizes['needed']} bytes free, {free} are")
@@ -116,13 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     # Fold the WAL in first: it is part of what the volume holds and what the
     # estimate above measured.
     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    sizes, free = compaction.measure(connection), free_bytes(args.database)
+    sizes, free = measure(connection), free_bytes(args.database)
     if free < sizes["needed"]:
       print(f"not enough free space: {free} bytes free, about {sizes['needed']} needed", file=sys.stderr)
       return 3
-    before, started = compaction.file_bytes(args.database), time.monotonic()
-    compaction.vacuum(connection)
-    print(f"vacuumed in {time.monotonic() - started:.1f}s: {before} -> {compaction.file_bytes(args.database)} bytes")
+    before, started = file_bytes(args.database), time.monotonic()
+    connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    connection.execute("VACUUM")
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    print(f"vacuumed in {time.monotonic() - started:.1f}s: {before} -> {file_bytes(args.database)} bytes")
     return 0
   finally:
     connection.close()

@@ -234,6 +234,7 @@ write a chat: it is no longer a rollback target.
 ### Space
 
 Dropping the column frees its pages for reuse inside the file; the migration
-does not shrink the file. `backend/app/database_compaction.py` does: one
-`VACUUM` during a later restart requested in Möbius, when it is worth it and
-there is room, and small steps while serving from then on.
+does not shrink the file. A database created since then returns them in small
+steps while serving (`backend/app/database_compaction.py`). An older one needs
+the owner's `scripts/compact-database.py --vacuum` once, which needs about
+twice the compacted database free.

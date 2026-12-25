@@ -1,4 +1,4 @@
-"""The owner's manual database compaction: it reclaims space only when that is
+"""The explicit database compaction step: it reclaims space only when that is
 safe, and says so otherwise."""
 
 import http.server
@@ -41,7 +41,7 @@ def run(database, *flags, health=NO_SERVER):
 
 def small_thresholds(monkeypatch):
   monkeypatch.setattr(compact, "WORTH_MIN_BYTES", 1024 * 1024)
-  monkeypatch.setattr(compact.compaction, "HEADROOM_BYTES", 1024 * 1024)
+  monkeypatch.setattr(compact, "HEADROOM_BYTES", 1024 * 1024)
 
 
 def test_the_report_changes_nothing_and_names_what_a_run_would_reclaim(database, monkeypatch, capsys):
@@ -62,6 +62,14 @@ def test_the_report_warns_when_the_volume_cannot_hold_the_rewrite(database, monk
   output = capsys.readouterr().out
   assert "not enough free space" in output and "more bytes free" in output
   assert "--vacuum" not in output
+
+
+def test_vacuum_turns_on_the_small_steps_that_follow_it(database, monkeypatch):
+  small_thresholds(monkeypatch)
+  assert run(database, "--vacuum") == 0
+  connection = sqlite3.connect(database)
+  assert connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # incremental
+  connection.close()
 
 
 def test_vacuum_shrinks_the_file_and_keeps_every_row(database, monkeypatch):
@@ -119,7 +127,7 @@ def test_it_refuses_while_any_other_connection_holds_the_database(database, monk
   """The health probe knows only one port; the lock gate needs no port and also
   fails for the service's idle connection."""
   small_thresholds(monkeypatch)
-  monkeypatch.setattr(compact.compaction, "LOCK_WAIT_MS", 100)
+  monkeypatch.setattr(compact, "LOCK_WAIT_MS", 100)
   idle = sqlite3.connect(database, isolation_level=None)
   idle.execute("PRAGMA journal_mode=WAL")
   idle.execute("SELECT COUNT(*) FROM chats").fetchall()
@@ -134,7 +142,7 @@ def test_it_refuses_while_any_other_connection_holds_the_database(database, monk
 
 def test_the_lock_is_held_for_the_whole_vacuum_and_released_after(database, monkeypatch):
   small_thresholds(monkeypatch)
-  monkeypatch.setattr(compact.compaction, "LOCK_WAIT_MS", 100)
+  monkeypatch.setattr(compact, "LOCK_WAIT_MS", 100)
   seen = []
   real = compact.hold_the_database
 

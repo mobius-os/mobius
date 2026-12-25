@@ -412,24 +412,6 @@ def _initialize_database(context: StartupContext) -> None:
   record_memory_checkpoint("startup_database_checked")
 
 
-def _compact_database(context: StartupContext) -> None:
-  """Shrink a mostly empty database once, in a restart the owner asked for.
-
-  Nothing else has the database open yet, and no deployment is timing this
-  boot (see ``database_compaction`` and ``booted_from_in_app_restart``).
-  """
-  from app.database import main_database_file
-  from app.database_compaction import compact_at_restart
-  from app.restart_ledger import booted_from_in_app_restart
-
-  path = main_database_file()
-  if path is None or not booted_from_in_app_restart():
-    return
-  result = compact_at_restart(path)
-  if result["status"] not in ("absent", "incremental", "not_worth_it"):
-    context.logger.info("database compaction: %s", result)
-
-
 def _verify_app_identity_cutover(context: StartupContext) -> None:
   from app.database import engine
   from app.schema_migrations import app_identity_cutover_is_current
@@ -919,8 +901,6 @@ DATABASE_STARTUP_TASKS = (
     _verify_app_identity_cutover,
     database_failure_reason="app_identity_cutover_incomplete",
   ),
-  # Before the first long-lived database user (the chat writer below).
-  StartupTask("compact database", _compact_database),
   # Before anything mints a token: a boot on another launcher than the
   # sessions came from signs everyone out first.
   StartupTask("settle launcher sessions", _settle_launcher_sessions),
