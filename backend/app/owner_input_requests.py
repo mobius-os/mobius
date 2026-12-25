@@ -27,7 +27,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, platform_edit_mode
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
@@ -784,14 +784,15 @@ def record_edit_mode_by_owner_message(
   is not touched: the message allows Möbius changes in this chat (and its
   helpers) only (`platform_edit_mode.chat_may_change_mobius`). A retry citing
   the same message returns the record it made. A message typed before the
-  owner's latest Not now in this chat is refused: that answer is newer.
+  owner's latest Not now in this chat, or before they last turned the switch
+  off, is refused: that choice is newer.
   """
   require_valid_key(key)
   normalized = normalize_spec(spec)
-  if not _typed_after_last_decline(db, chat_id, cited):
+  if not _typed_after_last_refusal(db, chat_id, cited):
     raise RequestError(
-      "the owner chose Not now after that message, so it no longer allows "
-      "changing Möbius; only a newer message of theirs can"
+      "the owner chose Not now or turned the switch off after that message, so "
+      "it no longer allows changing Möbius; only a newer message of theirs can"
     )
   earlier = _edit_mode_by_message(db, chat_id, cited)
   if earlier is not None:
@@ -836,20 +837,26 @@ def _edit_mode_by_message(db: Session, chat_id: str, cited: dict[str, Any]) -> m
 
 def owner_message_allows_edit_mode(db: Session, chat_id: str) -> bool:
   """Whether a message the owner typed in this chat allows changing Möbius
-  here. Their latest answer counts, so a later Not now withdraws it."""
+  here. Their latest choice counts, so a later Not now here, or turning the
+  switch off, withdraws it."""
   return any(
-    _typed_after_last_decline(db, chat_id, row.answer_json["owner_message"])
+    _typed_after_last_refusal(db, chat_id, row.answer_json["owner_message"])
     for row in _settled_edit_mode_rows(db, chat_id, OWNER_MESSAGE_ANSWER)
   )
 
 
-def _typed_after_last_decline(db: Session, chat_id: str, cited: dict[str, Any]) -> bool:
-  declined = [
+def _typed_after_last_refusal(db: Session, chat_id: str, cited: dict[str, Any]) -> bool:
+  """Whether the cited message is newer than the owner's latest Not now in
+  this chat and than their last turning the switch off."""
+  refused = [
     row.answered_at for row in _settled_edit_mode_rows(db, chat_id, OWNER_ANSWER)
     if (row.answer_json or {}).get("selected") == [EDIT_MODE_NOT_NOW] and row.answered_at
   ]
+  turned_off_at = platform_edit_mode.turned_off_at()
+  if turned_off_at is not None:
+    refused.append(turned_off_at)
   typed_at = datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
-  return not declined or typed_at > max(declined)
+  return not refused or typed_at > max(refused)
 
 
 def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
