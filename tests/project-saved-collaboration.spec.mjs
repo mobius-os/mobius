@@ -90,6 +90,9 @@ test('two members share saves and live edits, and a stale save never overwrites 
     await expect.poll(() => documentText(bobEditor)).toBe('Alice shared save')
     await expect(bob.getByLabel(/^Also here: .*Editor Alice/)).toBeVisible({ timeout: 15000 })
     await expect(alice.getByLabel(/^Also here: .*Editor Bob/)).toBeVisible({ timeout: 15000 })
+    // fill() selects the text, then types over it. Bob's caret first drawn in
+    // between drops that selection, and the new text lands before the old.
+    await expect(alice.locator('.cm-peer-label')).toHaveText(['Editor Bob'], { timeout: 15000 })
     await aliceEditor.fill('Alice live edit')
     await expect.poll(() => documentText(bobEditor), { timeout: 15000 }).toBe('Alice live edit')
     await expect(bob.locator('.cm-peer-label')).toHaveText(['Editor Alice'], { timeout: 15000 })
