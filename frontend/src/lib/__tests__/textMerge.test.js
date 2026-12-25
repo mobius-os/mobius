@@ -1,7 +1,7 @@
 /* Shared Projects files combine everyone's edits; nothing waits as a draft. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { diffLines, lineEdits, mergeText, splitLines } from '../textMerge.js'
+import { caretIn, diffLines, lineEdits, mergeText, splitLines } from '../textMerge.js'
 
 const base = 'a\nb\nc\nd\ne\n'
 
@@ -88,5 +88,24 @@ test('random edits always merge back to a text containing both sides when apart'
     const merged = mergeText(lines.join(''), mine, theirs)
     assert.ok(merged.text.includes(`mine ${round}\n`) && merged.text.includes(`theirs ${round}\n`))
     assert.equal(merged.clashes.length, 0)
+  }
+})
+
+test('a caret stays beside the same words when the text around it changes', () => {
+  const at = marked => [marked.replace('|', ''), marked.indexOf('|')]
+  for (const [why, before, after] of [
+    ['a line added above its line', 'a\n|b\n', 'a\nnew\n|b\n'],
+    ['a line added above, far from it', 'a\nb\nc|c\n', 'new\na\nb\nc|c\n'],
+    ['a line changed below', 'a|\nb\n', 'a|\nB, longer\n'],
+    ['a line added at the end, after a last line without a break', 'a\nb|', 'a\nb|\nnew'],
+    ['its own line changed before it', 'Rule 1: keep| it', 'Rule one: keep| it'],
+    ['its own line changed after it', 'Rule 1|: keep it', 'Rule 1|: keep it short'],
+    ['the line above went', 'a\nb\n|c', 'a\n|c'],
+    ['its own line went', 'a\nb|b\nc', 'a\n|c'],
+    ['nothing changed', 'a|', 'a|'],
+  ]) {
+    const [text, position] = at(before)
+    const [next, expected] = at(after)
+    assert.equal(caretIn(text, next, position), expected, why)
   }
 })
