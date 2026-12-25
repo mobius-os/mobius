@@ -321,7 +321,31 @@ def _isolate_git_env(monkeypatch, tmp_path, tmp_path_factory):
   )
 
 
+# What an agent may start itself; anything wider needs the runner's measurement.
+_UNADMITTED_WORKERS = 2
+
+
+def _refuse_unadmitted_workers(config) -> None:
+  """Stop an agent's wide test run that bypassed ``scripts/wt-pytest.sh``.
+
+  The runner sizes a run to the memory that is free. Called directly with 24
+  workers, the suite filled an 8 GB container and stalled every chat
+  (2026-12-24). Only agent runs carry the marker, so CI and a person's own
+  machine are unaffected.
+  """
+  if hasattr(config, "workerinput") or os.environ.get("MOBIUS_TEST_ADMITTED") == "1":
+    return
+  workers = getattr(config.option, "numprocesses", None) or 0
+  if os.environ.get("MOBIUS_RUN_MARKER") and workers > _UNADMITTED_WORKERS:
+    raise pytest.UsageError(
+      f"{workers} test workers may not fit in this container's memory. Run this"
+      " checkout's scripts/wt-pytest.sh with the same arguments: it starts as"
+      " many as fit."
+    )
+
+
 def pytest_configure(config):
+  _refuse_unadmitted_workers(config)
   config.addinivalue_line(
     "markers",
     "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
