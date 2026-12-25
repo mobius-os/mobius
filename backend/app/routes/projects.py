@@ -4034,10 +4034,13 @@ async def delete_project_file(
     expected = workspace_files.parse_revision(expected_revision)
     if expected is None:
       raise HTTPException(400, "expected_revision must be a file revision.")
+  actor, by = _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
+    # A member's role can change while their delete waits for the lock.
+    if not await asyncio.to_thread(project_mutations.may_still_write, str(project.id), actor):  # unsettled: read-only (the author's current write standing)
+      raise HTTPException(403, "You can no longer edit this project. Nothing was changed.")
     if target.is_file() or expected is not None:
       # One file goes through the write path: kept as a version, recorded.
-      actor, by = _change_actor(principal)
       try:
         with _storage_refusals():
           _txn, outcomes = await settled.run_settled(
@@ -4063,7 +4066,6 @@ async def delete_project_file(
       raise HTTPException(404, "File not found.")
     # Each file in the folder is kept and recorded through the write path,
     # in a worker thread: a large folder must not stall the event loop.
-    actor, by = _change_actor(principal)
     try:
       with _storage_refusals():
         removal = await settled.run_settled(
