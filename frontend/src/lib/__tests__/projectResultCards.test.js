@@ -49,7 +49,7 @@ test('each result is a card led by its thumbnail, with build log only after a fa
 test('a phone lists results as rows: icon, name and state, with the actions in one menu', () => {
   const markup = render(React.createElement(ProjectArtifacts, { projectId: 'p', onEditSource() {}, compact: true }), 'p', RESULTS)
   assert.doesNotMatch(markup, /project-artifacts__thumb|project-artifacts__tools|artifact-pill/)
-  assert.match(markup, /aria-label="Open Site"[^]*?artifact-identity-icon[^]*?<strong class="settings-item__title">Site<\/strong><small class="settings-item__sub">[^<]* · <span class="project-artifacts__state--ok">Built<\/span>/)
+  assert.match(markup, /aria-label="Open Site"[^]*?project-identity-icon--disc[^]*?<strong class="settings-item__title">Site<\/strong><small class="settings-item__sub">[^<]* · <span class="project-artifacts__state--ok">Built<\/span>/)
   assert.match(markup, /project-artifacts__state--error">Build failed</)
   assert.match(markup, /aria-label="Actions for Site" aria-haspopup="menu" aria-expanded="false"/)
   const reader = render(React.createElement(ProjectArtifacts, { projectId: 'p', canBuild: false, compact: true }), 'p', RESULTS)
@@ -103,4 +103,21 @@ test('a result card gives its name and pill a line of their own, with the action
   assert.match(tools, /flex: 1 1 100%/)
   assert.match(tools, /flex-wrap: wrap/)
   assert.match(tools, /min-width: 0/)
+})
+
+test('a result wears its project type’s drawing, or its output’s when that type has none', () => {
+  const drawing = kind => {
+    const template = { kind, artifact_types: [{ id: 'website' }] }
+    const row = cardOf(render(React.createElement(ProjectArtifacts, { projectId: 'p', template }), 'p', [{ ...RESULTS[0], has_output: false }]), 'Site')
+    return row.match(/project-identity-icon--disc[^]*?lucide-([\w-]+)/)[1]
+  }
+  assert.equal(drawing('game'), 'gamepad-2')
+  assert.equal(drawing('from-a-new-app'), 'globe')
+})
+
+test('a result’s color follows what it is made of', () => {
+  const tone = row => render(React.createElement(ProjectArtifacts, { projectId: 'p', compact: true }), 'p', [{ id: 'r', name: 'R', status: 'ok', ...row }])
+    .match(/data-tinted="true"[^>]*--project-icon-accent:(#\w+)/)[1]
+  const tones = [{ builder: 'app' }, { preview: 'html' }, { preview: 'pdf' }, { preview: 'image' }, {}].map(tone)
+  assert.equal(new Set(tones).size, tones.length)
 })

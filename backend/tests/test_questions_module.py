@@ -1,7 +1,7 @@
 """Unit tests for the questions module (ticket 033).
 
 Locks in the AskUserQuestion lifecycle primitives so the no-timeout
-contract is observable: only `deliver_answer` (user-side resolution)
+contract is observable: only the answer route, through `claim_if`,
 and `cancel` (stop-side) can complete the future. Anything else that
 appears to time out is a leak and must be investigated.
 """
@@ -60,60 +60,6 @@ def test_register_no_op_on_empty_chat_id():
     # Empty chat_id is a defensive no-op — the registry stays empty
     # and the caller's future is left for them to manage.
     assert questions.get("") is None
-    pending.future.cancel()
-
-  asyncio.run(go())
-
-
-def test_deliver_answer_resolves_future_and_returns_true():
-  async def go():
-    pending = _make_pending()
-    questions.register("chat-c", pending)
-    delivered = questions.deliver_answer("chat-c", {"q1": "a"})
-    assert delivered is True
-    assert pending.future.done()
-    assert pending.future.result() == {"q1": "a"}
-    # Entry stays — `claim` is what removes; deliver_answer only
-    # resolves. This mirrors the chats_stream.py path which calls
-    # claim + sets the result inline.
-    assert questions.get("chat-c") is pending
-    questions.cancel("chat-c")
-
-  asyncio.run(go())
-
-
-def test_deliver_answer_returns_false_when_no_pending():
-  async def go():
-    assert questions.deliver_answer("nope", {"x": "y"}) is False
-
-  asyncio.run(go())
-
-
-def test_deliver_answer_idempotent_on_done_future():
-  async def go():
-    pending = _make_pending()
-    pending.future.set_result({"first": "round"})
-    questions.register("chat-d", pending)
-    # Future already done — deliver_answer must NOT raise InvalidState
-    # and MUST return True (entry exists, even if the resolution is
-    # a no-op).
-    assert questions.deliver_answer("chat-d", {"second": "round"}) is True
-    assert pending.future.result() == {"first": "round"}
-    questions.cancel("chat-d")
-
-  asyncio.run(go())
-
-
-def test_claim_atomically_pops_and_returns():
-  async def go():
-    pending = _make_pending()
-    questions.register("chat-e", pending)
-    claimed = questions.claim("chat-e")
-    assert claimed is pending
-    assert questions.get("chat-e") is None
-    # A second claim returns None — atomic remove means no other
-    # caller can re-process the same future.
-    assert questions.claim("chat-e") is None
     pending.future.cancel()
 
   asyncio.run(go())

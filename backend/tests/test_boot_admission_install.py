@@ -46,7 +46,7 @@ def _gate_install(tmp_path: Path):
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="exercises actual root ownership")
-def test_pinned_code_and_private_state_survive_atomic_reinstall(tmp_path):
+def test_as_root_pinned_code_and_private_state_survive_atomic_reinstall(tmp_path):
     result, source, destination, state = _gate_install(tmp_path)
     assert result.returncode == 0, result.stderr
     assert destination.read_bytes() == source.read_bytes()
@@ -77,7 +77,7 @@ def test_pinned_code_and_private_state_survive_atomic_reinstall(tmp_path):
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="exercises actual root ownership")
-def test_unprivileged_process_cannot_replace_code_or_forge_admission():
+def test_as_root_unprivileged_process_cannot_replace_code_or_forge_admission():
     program = """
 import os, sys
 os.setgroups([])
@@ -123,7 +123,7 @@ for path in sys.argv[3:]:
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="exercises actual root ownership")
 @pytest.mark.parametrize("unsafe", ["state_symlink", "state_writable", "state_owner", "code_symlink", "code_writable", "parent_symlink"])
-def test_pin_refuses_untrusted_boundaries_without_replacing_code(tmp_path, unsafe):
+def test_as_root_pin_refuses_untrusted_boundaries_without_replacing_code(tmp_path, unsafe):
     result, source, destination, state = _gate_install(tmp_path)
     assert result.returncode == 0, result.stderr
     original = destination.read_bytes()
@@ -155,7 +155,7 @@ def test_pin_refuses_untrusted_boundaries_without_replacing_code(tmp_path, unsaf
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="exercises actual root ownership")
-def test_invalid_gate_source_does_not_replace_installed_code(tmp_path):
+def test_as_root_invalid_gate_source_does_not_replace_installed_code(tmp_path):
     result, source, destination, _state = _gate_install(tmp_path)
     assert result.returncode == 0, result.stderr
     original = destination.read_bytes()
@@ -469,7 +469,7 @@ def test_wrapped_reinstall_preserves_current_pointer_not_wrapped_base():
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="exercises root-pinned helper publication")
-def test_invalid_adapter_source_prevents_publishing_either_helper(tmp_path):
+def test_as_root_invalid_adapter_source_prevents_publishing_either_helper(tmp_path):
     result, gate_source, destination, _state = _gate_install(tmp_path)
     assert result.returncode == 0, result.stderr
     adapter = destination.with_name("mobius-manual-cutover.py")

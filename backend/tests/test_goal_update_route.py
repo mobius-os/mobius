@@ -8,6 +8,7 @@ from threading import Event
 import pytest
 
 from app import models
+from app.chat_archive import archive_finished_chats
 from tests.goal_fixtures import goal_run as make_goal_run
 from tests.test_goal_plans import _active_goal, _agent_run_auth
 
@@ -526,7 +527,7 @@ def _opt_in_temporary_goal_chat(db, chat_id):
   return chat
 
 
-def test_temporary_goal_chat_archives_only_after_success_and_consumes_opt_in(
+def test_temporary_goal_chat_archives_once_its_successful_turn_ends(
   client, owner_token, db,
 ):
   _, chat_id = _active_goal(client, owner_token, db)
@@ -540,21 +541,25 @@ def test_temporary_goal_chat_archives_only_after_success_and_consumes_opt_in(
 
   completed = _update(client, db, chat_id, {"complete": True})
   assert completed.status_code == 200, completed.text
+  # The Goal completes mid-turn; the chat still has to say so.
+  assert archive_finished_chats(db) == []
+  db.refresh(chat)
+  assert chat.archived_at is None
+  run = db.get(models.ChatRun, "goal-root")
+  run.status, run.ended_at = "completed", datetime.now(UTC)
+  db.commit()
+  assert archive_finished_chats(db) == [chat_id]
   db.refresh(chat)
   assert chat.archived_at is not None
   assert chat.pinned_at is None
   assert chat.deleted_at is None
   assert "archive_on_goal_complete" not in (chat.agent_settings_json or {})
-  archived_at = chat.archived_at
-  again = _update(client, db, chat_id, {"complete": True})
-  assert again.status_code == 200, again.text
-  db.refresh(chat)
-  assert chat.archived_at == archived_at
   restored = client.post(
     f"/api/chats/{chat_id}/unarchive",
     headers={"Authorization": f"Bearer {owner_token}"},
   )
   assert restored.status_code == 200
+  assert archive_finished_chats(db) == [], "a restored chat stays restored"
   db.refresh(chat)
   assert chat.archived_at is None
 

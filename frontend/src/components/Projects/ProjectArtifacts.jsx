@@ -51,7 +51,7 @@ export function projectArtifactsQuery(projectId) {
   }
 }
 
-export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
+export default function ProjectArtifacts({ projectId, template, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
   const queryClient = useQueryClient()
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
@@ -173,7 +173,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
               <div key={artifact.id} className="project-artifacts__card project-artifacts__card--row">
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
-                    <ArtifactIdentityIcon artifact={artifact} size={40} />
+                    <ArtifactIdentityIcon artifact={artifact} template={template} size={40} />
                     <span className="project-artifacts__copy">
                       <strong className="settings-item__title">{name}</strong>
                       {qualifier && <small className="settings-item__sub project-artifacts__qualifier">{qualifier}</small>}
@@ -188,7 +188,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
             return (
               <div key={artifact.id} className="project-artifacts__card">
                 <button type="button" className="project-artifacts__thumb" tabIndex={-1} aria-hidden="true" onClick={() => openResult(artifact.id)}>
-                  <ResultThumbnail projectId={projectId} artifact={artifact} />
+                  <ResultThumbnail projectId={projectId} artifact={artifact} template={template} />
                 </button>
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>

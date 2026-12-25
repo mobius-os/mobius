@@ -3080,6 +3080,8 @@ async def claude_access_token(data_dir: str) -> str:
   fresh = _token_if_fresh(oauth)
   if fresh:
     return fresh
+  import httpx  # local import, as in _refresh_claude_access_token
+
   async with _claude_refresh_lock:
     # Re-read under the lock: a coroutine that refreshed while we waited
     # already wrote a fresh token, so reusing it avoids burning a second
@@ -3088,7 +3090,15 @@ async def claude_access_token(data_dir: str) -> str:
     fresh = _token_if_fresh(oauth)
     if fresh:
       return fresh
-    refreshed = await _refresh_claude_access_token(oauth)
+    try:
+      refreshed = await _refresh_claude_access_token(oauth)
+    except httpx.HTTPStatusError:
+      # A chat's own CLI renews the same single-use sign-in outside this lock.
+      # Refused because it got there first, its token is already stored.
+      fresh = _token_if_fresh(_read_claude_oauth(data_dir)[1])
+      if fresh:
+        return fresh
+      raise
     try:
       _write_claude_oauth(creds_path, refreshed)
     except OSError as exc:

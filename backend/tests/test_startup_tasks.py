@@ -280,14 +280,6 @@ def test_codex_sdk_pin_check_skips_the_baked_fallback_platform(
   startup._check_codex_sdk_pin(context())
 
 
-def test_active_assistant_backfill_command_is_available_to_startup():
-  """Keep the startup task and its writer-owned command in one release."""
-  from app.chat_writer import BackfillAssistantIdentity
-
-  command = BackfillAssistantIdentity(chat_id="legacy-chat")
-  assert command.chat_id == "legacy-chat"
-
-
 @pytest.mark.asyncio
 async def test_schema_mismatch_skips_the_entire_database_startup_phase(
   monkeypatch, caplog,

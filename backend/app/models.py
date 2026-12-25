@@ -316,6 +316,10 @@ class Chat(Base):
   # `through_count` rows; `fork` names the source provider session and the
   # point in it the branch's first turn copies (None when it cannot).
   branch_origin = Column(JSON, nullable=True, default=None)
+  # Where this chat's agent began in its shared project's room: {"access":
+  # which stretch of sharing, "rows": how many transcript rows came before
+  # (project_agent_access.start_in_room)}. Any other access makes it stale.
+  room_start = Column(JSON, nullable=True, default=None)
   # Content-addressed system-prompt snapshot selected when this chat starts
   # its first turn. The provider receives the referenced bytes on every API
   # call (provider SDKs are stateless at that boundary), but Möbius never

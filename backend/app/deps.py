@@ -1546,6 +1546,17 @@ def get_owner_or_app_with_connect_manage(
   )
 
 
+def get_connect_manager_before_a_wait(
+  owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The same check, for a route that then waits on another machine, for up to
+  a command's whole run, and holds no database connection meanwhile. ``owner``
+  leaves the session, so such a route must not use it there."""
+  db.close()
+  return owner
+
+
 def require_account_owner(principal: Principal = Depends(get_principal)) -> None:
   """The owner's own accounts (the Möbius account's profile, sign-in email,
   deployments and credit; the GitHub connection; their public Store

@@ -631,7 +631,13 @@ def _provider_compaction_failure(
   The summarizer serves /compact and manual recovery, so the wording must
   hold for either caller.
   """
+  from app import agent_gateway
+
   unchanged = " Your existing conversation is unchanged."
+  # A guest's summary goes through their own Möbius, which names the sign-in
+  # to fix; a CLI may report its refusal without calling it one.
+  if (refusal := agent_gateway.plain_refusal(text)) is not None:
+    return refusal + unchanged
   kind = classify_provider_error(text, status=status, error_type=error_type)
   if kind is ProviderErrorKind.TOO_LARGE:
     return "The provider rejected the compaction request as too large." + unchanged

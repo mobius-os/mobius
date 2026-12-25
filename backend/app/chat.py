@@ -94,6 +94,7 @@ from app.chat_context import (
   _goal_objective,
   _human_elapsed,
   _last_user_message_elapsed,
+  _conversation_since,
   _latest_compaction_brief,
   _strip_report_html,
   recent_chat_summary_order,
@@ -3100,9 +3101,12 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass for each memory line: every resource park
-  # of the same kind (an owner turn, or background work) asks the same question.
-  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
+  # Measured at most once per pass for each distinct question: parks of the
+  # same kind (an owner turn, or background work) that need the same room for a
+  # shared project's copy (none, usually) all ask the same one.
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  resource_holds: dict[tuple[bool, int], AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -3120,18 +3124,20 @@ async def sweep_reset_parks(
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
       owner_turn = owner_started_run(db, run)
-      if owner_turn not in resource_holds:
-        try:
-          resource_holds[owner_turn] = await agent_turn_deferral(
-            get_settings().data_dir, owner_turn=owner_turn,
+      hold = None
+      try:
+        question = (owner_turn, await asyncio.to_thread(bytes_to_copy, chat_id))
+        if question not in resource_holds:
+          resource_holds[question] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn, copy_bytes=question[1],
           )
-        except Exception:
-          log.warning(
-            "sweep_reset_parks: resource check failed; resuming normally",
-            exc_info=True,
-          )
-          resource_holds[owner_turn] = None
-      if resource_holds[owner_turn] is not None:
+        hold = resource_holds[question]
+      except Exception:
+        log.warning(
+          "sweep_reset_parks: resource check failed; resuming normally",
+          exc_info=True,
+        )
+      if hold is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -5063,6 +5069,9 @@ def turn_failure_block(error_text: str) -> dict:
   text = error_text.strip()
   if text == "Execution interrupted.":
     return {"type": "error", "message": TURN_STOPPED_MESSAGE, "resumable": True}
+  from app import agent_gateway
+  if (refusal := agent_gateway.plain_refusal(text)) is not None:
+    return {"type": "error", "message": refusal}
   if _PROCESS_DIED_RE.search(text):
     _get_logger().warning("agent process ended unexpectedly: %s", text[-2000:])
     return {"type": "error", "message": PROCESS_DIED_MESSAGE, "resumable": True}
@@ -5101,6 +5110,7 @@ def _park_event(
   *,
   provider_id: str | None = None,
   resets_at: datetime | None = None,
+  can_continue: bool = True,
 ) -> dict:
   """The enriched error event a limit kill publishes through the sink.
 
@@ -5117,6 +5127,7 @@ def _park_event(
     resets_at=resets_at.replace(tzinfo=UTC).isoformat() if resets_at is not None else None,
     provider=provider_id,
     parked_at=datetime.now(UTC).isoformat(),
+    can_continue=can_continue,
   )
 
 
@@ -5881,12 +5892,15 @@ async def _admit_run(
   control, which belongs to this run alone, never its later retries,
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
+  # (Imported here: the project modules import this one.)
+  from app.agent_workspaces import bytes_to_copy
+  copy_bytes = await asyncio.to_thread(bytes_to_copy, chat_id)
   lifted: list[str] = []
   while True:
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
-        owner_turn=owner_turn,
+        owner_turn=owner_turn, copy_bytes=copy_bytes,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -5973,6 +5987,8 @@ async def run_chat(
     # project's history.
     from app import agent_workspaces, project_history
     async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
+      if start_hold is not None:
+        start_hold.copied()  # its copy of a shared project, if any
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6015,6 +6031,7 @@ async def run_chat(
       park_reason = exc.resource
       pause = _park_event(
         f"{exc} Your message is saved.", parked_until, park_reason,
+        can_continue=exc.can_continue,
       )
       recovered = False
       if chat_id:
@@ -6925,6 +6942,10 @@ async def _run_chat_impl_with_db(
     record_run_grant(chat_id, run_grant)
     room_role = project_agent_access.role_for(db, project) if run_grant else None
     room_project = project if room_role is not None else None
+  # How many of the chat's first messages a shared project's agent never got.
+  room_unseen = 0
+  if room_project is not None:
+    room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7107,6 +7128,11 @@ async def _run_chat_impl_with_db(
   # hand the same history over twice.
   if starts_fresh and not session_retired and run_policy is None:
     compaction_brief = _latest_compaction_brief(chat_row)
+    if compaction_brief and room_unseen:
+      # It covers the whole chat and its note, also what this agent must not
+      # get, so it gets its own part of the conversation instead.
+      compaction_brief = _conversation_since(
+        chat_row, first=room_unseen, history_rows=len(messages) - 1)
     if compaction_brief:
       # A direct handover carries owner and assistant text word for word, so
       # a literal closing tag inside it must not end the block early.
@@ -7522,6 +7548,7 @@ async def _run_chat_impl_with_db(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
         member=room_member.display_name if room_member is not None else None,
+        unseen=room_unseen > 0,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
@@ -7719,6 +7746,11 @@ async def _run_chat_impl_with_db(
   if _run_generation_superseded(chat_id, run_gen):
     _log_superseded_run(chat_id, "provider-check-auth")
     return chat_queue.TerminalDisposition.STALE_NO_ACTION
+  if auth_error and room_member is not None:
+    from app.agent_gateway import OWNER_AI_NOT_CONNECTED
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db, error_message=OWNER_AI_NOT_CONNECTED,
+    )
   if auth_error:
     # A fresh install may intentionally finish setup without connecting an
     # agent; a returning owner's sole credential can also expire. When no
@@ -7790,6 +7822,10 @@ async def _run_chat_impl_with_db(
       bc=bc, db=db, chat_id=chat_id, run_token=run_token, run_gen=run_gen,
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
+
+  if room_project is not None:
+    project_agent_access.start_in_room(db, chat_id, len(messages) - 1)
+    db.close()
 
   # SDK dispatch: route both Claude and Codex through their official
   # Agent SDK runners.
