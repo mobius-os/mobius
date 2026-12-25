@@ -2,8 +2,8 @@
  * Whether a drawer row waits on its owner (a card or a secure input).
  *
  * The server lists a normally hidden chat exactly while this holds
- * (`listed_in_owner_drawer`), and the drawer files a waiting archived chat
- * under Recents, so the one owner-waiting signal decides both.
+ * (`listed_in_owner_drawer`). It marks a row, and the Archived tab when that
+ * row is archived; it never moves a chat between Recents and Archived.
  */
 export function chatWaitsOnOwner(chat) {
   return chat?.owner_input_kind != null

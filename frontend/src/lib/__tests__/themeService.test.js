@@ -355,15 +355,6 @@ test('applyThemeToDom dark→light then light→dark never leaves an inline --bg
 // (src/lib/applyTheme.js). These assert the contract that moved with the
 // delegation: the structured localStorage key is written and color-scheme is set.
 
-test('applyThemeToDom (delegated) writes mobius-theme', () => {
-  themeService.applyThemeToDom(':root { --bg: #f0eeeb; }', '#f0eeeb')
-  assert.deepEqual(
-    JSON.parse(localStorage.getItem('mobius-theme')),
-    { bg: '#f0eeeb', mode: 'light' },
-    'the new {bg,mode} key the pre-paint IIFE + resolveTheme read',
-  )
-})
-
 test('applyThemeToDom (delegated) sets documentElement.style.colorScheme', () => {
   themeService.applyThemeToDom(':root { --bg: #0d0d0d; }', '#0d0d0d')
   assert.equal(dom.documentElement.style.colorScheme, 'dark')

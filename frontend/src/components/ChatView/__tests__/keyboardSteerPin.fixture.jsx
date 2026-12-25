@@ -5,7 +5,8 @@
 // `window.turn.say(text)` adds to it. A send during the turn is queued. A steer
 // is accepted first; its cut then seals the reply so far, adds the steered rows
 // after it and goes on in a new reply row; `window.turn.holdCut` keeps the cut
-// back until `window.turn.cutNow()`. All content is invented.
+// back until `window.turn.cutNow()`, and `window.turn.holdQueue` keeps a queued
+// send's answer back until `window.turn.queueNow()`. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream } from './ownerFakeServer.js'
 
 const CHAT = 'pin'
@@ -28,6 +29,7 @@ let reply = ''
 let pending = []
 let queueRevision = 1
 let heldCut = null
+let heldQueue = null
 const runtime = () => ({
   ...chat, running: !!replyId, run_id: replyId ? 'run' : null, run_status: replyId ? 'running' : null, runtime_revision: replyId ? 5 : 4,
   active_assistant_message_id: replyId, goal: null, handoff: null, pending_messages: pending, pending_revision: queueRevision, pending_question_id: null,
@@ -49,7 +51,10 @@ window.turn = {
   get running() { return !!replyId },
   get queued() { return pending.map(row => row.content) },
   holdCut: false,
+  holdQueue: false,
+  get steered() { return !!heldCut },
   cutNow() { heldCut() },
+  queueNow() { heldQueue() },
   event(event) { send(event) },
   say(content) { reply += content; text(content) },
 }
@@ -86,7 +91,8 @@ function post(body) {
   if (body.direct_steer) return steer([queue(body)])
   if (replyId) {
     const row = queue(body)
-    return json({ status: 'queued', position: pending.length, ts: row.ts, pending_message: row, pending_revision: queueRevision }, 202)
+    const answer = json({ status: 'queued', position: pending.length, ts: row.ts, pending_message: row, pending_revision: queueRevision }, 202)
+    return window.turn.holdQueue ? new Promise(resolve => { heldQueue = () => resolve(answer) }) : answer
   }
   replyId = 'run'
   reply = 'The new bed goes by the gate. '

@@ -640,7 +640,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   } & set(tools)
   owner_input = tools[platform_tools.OWNER_INPUT_TOOL_NAME]
   assert owner_input["inputSchema"]["properties"]["kind"]["enum"] == [
-    "question", "approval", "restart", "secret",
+    "question", "approval", "restart", "secret", "edit_mode",
   ]
   properties = owner_input["inputSchema"]["properties"]
   assert "platform derives the exact restart" in properties["kind"]["description"]
@@ -1479,6 +1479,65 @@ def test_list_apps_narrows_by_one_exact_filter(monkeypatch):
     control._call_list_apps({"slug": "a", "name": "b"})
 
 
+def test_list_apps_official_shows_what_the_app_store_offers_and_what_is_installed(monkeypatch):
+  control = _control_module()
+  raw = "https://raw.githubusercontent.com/mobius-os"
+  apps = [
+    {"id": 7, "slug": "store", "manifest_url": f"{raw}/app-store/main#manifest-id=store"},
+    {"id": 8, "slug": "workout", "manifest_url": f"{raw}/App-Workout/main#manifest-id=workout"},
+    # Built here: it shares its name with the official app, not its source.
+    {"id": 9, "slug": "habits", "manifest_url": None},
+    # Installed before the app moved to its present repository.
+    {"id": 10, "slug": "social", "manifest_url": "https://raw.githubusercontent.com/hamzamerzic/app-social/main"},
+    # The Store's and Habits' paths on another host are neither of them.
+    {"id": 11, "slug": "store-2", "manifest_url": "https://apps.example/mobius-os/app-store/main"},
+    {"id": 12, "slug": "habits-2", "manifest_url": "https://apps.example/mobius-os/app-habits/main"},
+    # Its listing names the repository it was installed from.
+    {"id": 13, "slug": "pages", "manifest_url": f"{raw}/app-artifacts/main#manifest-id=artifacts"},
+  ]
+  def listing(repository, app_id, name, description, **more):
+    return {"repository": repository, "manifest": {"id": app_id, "name": name, "description": description, **more}}
+
+  listed = [
+    # What the Store shows says more than the manifest's own line.
+    listing("mobius-os/app-workout", "workout", "Workout", "A gym app.", store={"description": "Log every set."}),
+    listing("mobius-os/app-habits", "habits", "Habits", "Track habits."),
+    # Found by the same search, but not ours.
+    listing("someone/mobius-os-notes", "os-notes", "OS Notes", "Notes for mobius-os fans."),
+    listing("mobius-os/app-social", "social", "Social", "Your people."),
+  ]
+  second_page = [
+    listing("mobius-os/app-pages", "pages", "Pages", "Mockups and reports.", store={"category": "creativity"},
+            previous_manifest_url=f"{raw}/app-artifacts/main/mobius.json"),
+  ]
+  search = "/api/community/apps?q=mobius-os&limit=100&offset="
+  replies = {
+    "/api/apps/": apps,
+    f"{search}0": {"items": listed, "next_offset": 100}, f"{search}100": {"items": second_page, "next_offset": None},
+  }
+  monkeypatch.setattr(control, "_agent_api_json", lambda method, path, **_: replies[path])
+
+  assert control._call_list_apps({"official": True}) == [
+    {"name": "Workout", "description": "Log every set.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:gym"},
+    {"name": "Habits", "description": "Track habits.", "installed": False,
+     "store_page": "/shell/?app=7&intent=app:habits"},
+    {"name": "Social", "description": "Your people.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:social"},
+    {"name": "Pages", "description": "Mockups and reports.", "installed": True,
+     "store_page": "/shell/?app=7&intent=app:pages"},
+  ]
+  with pytest.raises(ValueError, match="takes no filter"):
+    control._call_list_apps({"official": True, "slug": "habits"})
+  listed.clear()
+  second_page.clear()
+  with pytest.raises(RuntimeError, match="no official apps"):
+    control._call_list_apps({"official": True})
+  del apps[0]
+  with pytest.raises(RuntimeError, match="App Store is not installed"):
+    control._call_list_apps({"official": True})
+
+
 def test_apply_app_publishes_the_directory_and_returns_where_to_open_it(
   monkeypatch, tmp_path,
 ):
@@ -1777,7 +1836,7 @@ def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   assert len(tool.split()) <= 160
   assert "adding an open key revises it, so a retry never duplicates" in tool
   assert "A refused call records nothing" in tool
-  assert "Only the owner settles approval, restart and secret requests" in tool
+  assert "Only the owner settles approval, restart, edit_mode and secret requests" in tool
   assert "withdrawing it releases the claim" in tool
   for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
     assert policy not in tool, policy

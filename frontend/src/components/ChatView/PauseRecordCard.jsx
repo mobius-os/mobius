@@ -8,7 +8,7 @@ import { errorCardViewModel } from './ErrorCard.jsx'
 import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
 
 const TITLES = {
-  restart: 'Paused for a platform update',
+  restart: 'Paused for a restart',
   ...Object.fromEntries(
     Object.entries(RESOURCE_PAUSE_LABELS).map(([kind, labels]) => [kind, labels.paused]),
   ),

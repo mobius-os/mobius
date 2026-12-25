@@ -23,13 +23,12 @@ export const UNPRECACHED_WORKERS = Object.freeze([
 ])
 
 // Files a fresh install would otherwise download into the precache although no
-// page ever needs them offline: developer test and repro pages, and icons the
-// operating system fetches only when the app is installed (manifest icons and
-// the iOS home-screen icon). They are still served; they are just not
-// installed with every shell generation. `check-offline-build.mjs` asserts the
+// page ever needs them offline: developer repro pages, and icons the operating
+// system fetches only when the app is installed (manifest icons and the iOS
+// home-screen icon). They are still served; they are just not installed with
+// every shell generation. `check-offline-build.mjs` asserts the
 // built manifest honours this list.
 export const PRECACHE_EXCLUDED = Object.freeze([
-  'tests/**',
   'gesture-repros/**',
   'icons/icon-192.png',
   'icons/icon-512.png',
@@ -38,13 +37,15 @@ export const PRECACHE_EXCLUDED = Object.freeze([
   'apple-touch-icon.png',
   // The app UI kit: only the server's app compiler reads it.
   'mobius-ui.js',
+  // The 3D library, which only a live block that uses it downloads.
+  'assets/liveThree-*.js',
 ])
 
 /** Whether a precache manifest URL falls under PRECACHE_EXCLUDED. */
 export function isPrecacheExcluded(url) {
   const path = String(url).replace(/^\//, '')
-  return PRECACHE_EXCLUDED.some(pattern => (pattern.endsWith('/**')
-    ? path.startsWith(pattern.slice(0, -2))
+  return PRECACHE_EXCLUDED.some(pattern => (pattern.includes('*')
+    ? path.startsWith(pattern.slice(0, pattern.indexOf('*')))
     : path === pattern))
 }
 

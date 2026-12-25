@@ -96,7 +96,7 @@
 .knowledge__editor textarea[readonly] { background: transparent; }
 .knowledge__skill:focus-visible { outline: 2px solid var(--focus-edge, var(--accent)); outline-offset: -2px; }
 /* As tall as the Add skill button beside it (44px on touch, below). */
-.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 13.5px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--bg); color: var(--text); }
+.knowledge__name { flex: 1; min-width: 160px; height: 32px; box-sizing: border-box; font: inherit; font-size: 14px; padding: 0 10px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: var(--bg); color: var(--text); }
 .knowledge__name:focus { outline: 0; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 @media (pointer: coarse) { .knowledge__name { height: 44px; font-size: 16px; } }
 
@@ -107,4 +107,8 @@
 /* What needs reading before the text: edits kept for another file, a refused save. */
 .knowledge__file-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 13px; line-height: 1.45; }
 .knowledge__file-note code { font-size: 12.5px; }
+/* On a page, Save stays in view as the text scrolls, and so does what it says:
+   right under that line (.settings-back, a 44px link and its border). */
+.knowledge__notes:empty { display: none; }
+.knowledge__editor--page > .knowledge__notes { position: sticky; top: calc(45px - var(--settings-top)); z-index: 4; background: var(--bg); }
 .knowledge__skill--orphan small:first-of-type { font-style: italic; }

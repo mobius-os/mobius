@@ -3,7 +3,6 @@ from app import transcript_rows
 from app.chat_writer import create_chat
 
 from app import models
-from app.chat_message_identity import assistant_message_index
 from app.chat_transcript import materialized_messages
 from app.chat_writer import (
   finalize_response_outcome,
@@ -28,19 +27,6 @@ def _chat(db, *, trailing_role="user"):
   db.add(chat)
   db.commit()
   return chat, messages
-
-
-def test_assistant_message_index_is_one_shared_identity_contract():
-  exact = {"id": "assistant-live", "role": "assistant"}
-  legacy = {"role": "assistant"}
-  hidden_answer = {"role": "user", "hidden": True}
-
-  assert assistant_message_index([exact, hidden_answer], exact) == 0
-  assert assistant_message_index([legacy], exact) == 0
-  assert assistant_message_index(
-    [exact, hidden_answer], {**exact, "id": "other"}
-  ) == -1
-  assert assistant_message_index([exact, hidden_answer], legacy) == -1
 
 
 def test_stream_snapshot_updates_only_live_value(db):

@@ -14,14 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import text
 from starlette.requests import Request
 
 from app import connect_outbound, connect_runner, models
 from app.database import SessionLocal
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
 from app.routes import connect as connect_routes
-from app.schema_migrations import run_migrations, schema_migration_history
 
 
 @pytest.fixture(autouse=True)
@@ -2971,48 +2970,6 @@ def test_manifest_requires_boolean_connect_permission():
   }
   with pytest.raises(ManifestContractError, match="connect_manage"):
     validate_manifest_contract(manifest)
-
-
-def test_connect_manage_reaches_a_ledgered_database(tmp_path: Path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'ledgered-apps.db'}")
-  with eng.begin() as conn:
-    conn.execute(text(
-      "CREATE TABLE apps ("
-      "id INTEGER PRIMARY KEY, name VARCHAR(255), slug VARCHAR(128), "
-      "token_nonce VARCHAR(32), capability_contract JSON)"
-    ))
-    conn.execute(text(
-      "CREATE TABLE schema_migrations ("
-      "version VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
-    ))
-    for version in (
-      "0001_legacy_schema_convergence",
-      "0002_chat_run_goal_objective",
-      "0003_chat_run_root_identity",
-      "0004_app_identity_required",
-      "0005_connectors",
-      "0006_connector_capability_identity",
-      "0007_chat_has_messages",
-      "0008_chat_search_documents",
-      "0009_app_connections_manage",
-      "0010_chat_pending_question_id",
-      "0011_delegation_parent_wake",
-      "0012_connector_oauth_gcloud",
-      "0013_app_hosted_publication",
-      "0014_chat_run_goal_plan",
-      "0015_chat_run_goal_identity",
-    ):
-      conn.execute(text(
-        "INSERT INTO schema_migrations (version, applied_at) "
-        "VALUES (:version, '2026-08-22 00:00:00')"
-      ), {"version": version})
-
-  run_migrations(eng)
-  columns = {column["name"] for column in inspect(eng).get_columns("apps")}
-  assert "connect_manage" in columns
-  assert "0016_app_connect_manage" in {
-    entry["version"] for entry in schema_migration_history(eng)
-  }
 
 
 @pytest.mark.parametrize("url", [

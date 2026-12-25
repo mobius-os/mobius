@@ -96,6 +96,7 @@ _WAITS = _helper_module("chat_wait.py", "mobius_chat_wait")
 # approval and readiness checks; platform_tools.py is stdlib-only.
 _PLATFORM_TOOLS = _helper_module("../app/platform_tools.py", "mobius_platform_tools")
 _CONTEXT_BUDGET = _helper_module("../app/context_budget.py", "mobius_context_budget")
+_MANIFEST_IDENTITY = _helper_module("../app/manifest_identity.py", "mobius_manifest_identity")
 
 
 def _promote_goal(objective: str, tasks: list[dict] | None = None) -> dict:
@@ -1619,15 +1620,63 @@ def _open_settings(arguments: dict[str, Any]) -> str:
   )
 
 
+def _app_repository(app: dict[str, Any]) -> str:
+  """The GitHub ``owner/repo`` an app was installed from; its slug can differ from its Store id."""
+  root = _MANIFEST_IDENTITY.parse_root_manifest(app.get("manifest_url"))
+  return "/".join(root.repository) if root else ""
+
+
+# Social was installed from here before it moved; its manifest does not say so.
+_MOVED_APPS = {"mobius-os/app-social": "hamzamerzic/app-social"}
+# Every version of the App Store opens Workout by its old id; older ones know no other.
+_STORE_PAGE_IDS = {"mobius-os/app-workout": "gym"}
+
+
+def _official_apps(apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Möbius's own apps, as the Store's server lists them.
+
+  A search for the publisher finds them all; the verified repository says which are ours.
+  """
+  installed = {repo: app["id"] for app in apps if (repo := _app_repository(app))}
+  store = installed.get("mobius-os/app-store")
+  if store is None:
+    raise RuntimeError("the App Store is not installed")
+  official = []
+  offset = 0
+  while offset is not None:
+    page = _agent_api_json(
+      "GET", f"/api/community/apps?q=mobius-os&limit=100&offset={offset}", timeout=60,
+    )
+    for app in page["items"]:
+      repo, manifest = app["repository"].lower(), app["manifest"]
+      if not repo.startswith("mobius-os/"):
+        continue
+      previous = _MOVED_APPS.get(repo) or _app_repository({"manifest_url": manifest.get("previous_manifest_url")})
+      official.append({
+        "name": manifest["name"],
+        "description": (manifest.get("store") or {}).get("description") or manifest["description"],
+        "installed": repo in installed or previous in installed,
+        "store_page": f"/shell/?app={store}&intent=app:{_STORE_PAGE_IDS.get(repo, manifest['id'])}",
+      })
+    offset = page.get("next_offset")
+  if not official:
+    raise RuntimeError("the App Store lists no official apps right now")
+  return official
+
+
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
   filters = {"id", "slug", "name", "source_dir", "chat_id"}
-  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir"})
+  _require_args(LIST_APPS_TOOL, arguments, {*filters, "with_source_dir", "official"})
   given = {key: arguments[key] for key in filters if key in arguments}
   if len(given) > 1:
     raise ValueError("list_apps takes at most one exact filter")
+  if given and arguments.get("official"):
+    raise ValueError("official lists every App Store app; it takes no filter")
   apps = _agent_api_json("GET", "/api/apps/", timeout=30)
   if not isinstance(apps, list):
     raise RuntimeError("the app list was not a list")
+  if arguments.get("official"):
+    return _official_apps(apps)
   compact = []
   for app in apps:
     if not isinstance(app, dict) or any(app.get(k) != v for k, v in given.items()):

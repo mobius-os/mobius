@@ -21,6 +21,7 @@ import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'
 import useMenuKeys from './useMenuKeys.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
+import '../SettingsView/SettingsPage.css'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -50,7 +51,7 @@ export function projectArtifactsQuery(projectId) {
   }
 }
 
-export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
+export default function ProjectArtifacts({ projectId, template, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
   const queryClient = useQueryClient()
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
@@ -135,7 +136,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
       {linkedApp && <div className="project-artifacts__row project-artifacts__row--app">
         <button type="button" className="project-artifacts__main" aria-label={`Open running ${linkedApp.name}`} onClick={onOpenApp}>
           <AppIcon item={linkedApp} label={linkedApp.name} className="project-artifacts__app-icon" />
-          <span className="project-artifacts__copy"><strong>{linkedApp.name}</strong></span>
+          <span className="project-artifacts__copy"><strong className="settings-item__title">{linkedApp.name}</strong></span>
           <span className="artifact-pill">Open app</span><ChevronRight width={16} height={16} aria-hidden="true" />
         </button>
         {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} className="project-artifacts__action" /></div>}
@@ -172,11 +173,11 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
               <div key={artifact.id} className="project-artifacts__card project-artifacts__card--row">
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
-                    <ArtifactIdentityIcon artifact={artifact} size={40} />
+                    <ArtifactIdentityIcon artifact={artifact} template={template} size={40} />
                     <span className="project-artifacts__copy">
-                      <strong>{name}</strong>
-                      {qualifier && <small className="project-artifacts__qualifier">{qualifier}</small>}
-                      <small>{typeName !== name && pill.variant !== 'ready' && `${typeName} · `}<span className={`project-artifacts__state--${pill.variant}`}>{pill.label}</span></small>
+                      <strong className="settings-item__title">{name}</strong>
+                      {qualifier && <small className="settings-item__sub project-artifacts__qualifier">{qualifier}</small>}
+                      <small className="settings-item__sub">{typeName !== name && pill.variant !== 'ready' && `${typeName} · `}<span className={`project-artifacts__state--${pill.variant}`}>{pill.label}</span></small>
                     </span>
                   </button>
                   {actions.length > 0 && <ArtifactMenu name={fullName} qualifier={qualifier} actions={actions} />}
@@ -187,13 +188,13 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
             return (
               <div key={artifact.id} className="project-artifacts__card">
                 <button type="button" className="project-artifacts__thumb" tabIndex={-1} aria-hidden="true" onClick={() => openResult(artifact.id)}>
-                  <ResultThumbnail projectId={projectId} artifact={artifact} />
+                  <ResultThumbnail projectId={projectId} artifact={artifact} template={template} />
                 </button>
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
                     <span className="project-artifacts__copy">
-                      <strong>{name}</strong>
-                      {detail && <small>{detail}</small>}
+                      <strong className="settings-item__title">{name}</strong>
+                      {detail && <small className="settings-item__sub">{detail}</small>}
                     </span>
                     <span className={`artifact-pill artifact-pill--${pill.variant}`}>{pill.label}</span>
                   </button>

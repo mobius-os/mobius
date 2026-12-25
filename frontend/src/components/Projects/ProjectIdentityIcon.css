@@ -14,7 +14,7 @@
   color: var(--text);
   background: color-mix(in srgb, var(--text) 11%, transparent);
 }
-/* A color the owner picked tints the disc and its drawing. */
+/* A color the owner picked, or an artifact's own, tints the disc and its drawing. */
 .project-identity-icon--disc[data-tinted] {
   color: color-mix(in srgb, var(--project-icon-accent) 62%, var(--text));
   background: color-mix(in srgb, var(--project-icon-accent) 20%, transparent);

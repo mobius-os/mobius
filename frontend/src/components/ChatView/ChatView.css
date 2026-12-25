@@ -6074,6 +6074,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
   white-space: nowrap;
 }
+.chat__branch-origin-label--sentence { text-align: center; white-space: normal; }
 .chat__branch-origin-link,
 .chat__branch-origin-title {
   overflow: hidden;

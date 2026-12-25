@@ -120,6 +120,69 @@ def _system_disk_is_data_disk(
           and abs(root_free - data_free) <= _SAME_DISK_FREE_SLACK)
 
 
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
+# Filesystems whose reported size is the volume's own fixed size, so a change
+# in it means the volume was resized. Pooled filesystems such as ZFS report a
+# size that moves as other datasets in the pool write, and an unknown type
+# proves nothing, so neither marks its size as fixed.
+_FIXED_SIZE_FILESYSTEMS = frozenset({"ext2", "ext3", "ext4", "xfs"})
+
+
+def _mount_id(path: str | Path) -> int | None:
+  """The kernel's id for the mount that serves ``path``, from its open fd.
+
+  This is the mount a lookup of ``path`` actually reaches, so a mount stacked
+  over a parent directory that hides an earlier child mount is the answer,
+  whatever mount-point strings mountinfo still lists.
+  """
+  try:
+    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    info = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+  except (OSError, ValueError):
+    return None
+  finally:
+    os.close(fd)
+  for line in info.splitlines():
+    key, _, value = line.partition(":")
+    if key == "mnt_id":
+      try:
+        return int(value.strip())
+      except ValueError:
+        return None
+  return None
+
+
+def _filesystem_type(path: str | Path) -> str | None:
+  """The type of the filesystem that serves ``path``, or None if unknown.
+
+  Matched by mount id, not by the longest mount-point string: mountinfo keeps
+  listing a child mount after another mount covers its parent directory.
+  """
+  mount_id = _mount_id(path)
+  if mount_id is None:
+    return None
+  try:
+    lines = _MOUNTINFO.read_text(encoding="utf-8").splitlines()
+  except (OSError, ValueError):
+    return None
+  for line in lines:
+    fields = line.split()
+    if not fields or fields[0] != str(mount_id) or "-" not in fields:
+      continue
+    sep = fields.index("-")
+    return fields[sep + 1] if sep + 1 < len(fields) else None
+  return None
+
+
+def _size_is_fixed(path: str | Path) -> bool:
+  """Whether the reported size of ``path``'s volume changes only on a resize."""
+  return _filesystem_type(path) in _FIXED_SIZE_FILESYSTEMS
+
+
 def _db_paths() -> list[Path]:
   """The SQLite database file and its WAL/SHM sidecars, if SQLite."""
   from app.config import get_settings
@@ -394,6 +457,7 @@ def capacity_snapshot(
     "mounts": mounts,
     "data_free_bytes": data_free if isinstance(data_free, int) else None,
     "data_total_bytes": mounts["data"].get("total_bytes"),
+    "data_size_fixed": _size_is_fixed(data_dir),
     "alert_tier": tier,
     "alert_ladder": data_alert_ladder(data_total),
     "system_alert_tier": system_tier,

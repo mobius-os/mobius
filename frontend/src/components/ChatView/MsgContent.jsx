@@ -53,7 +53,7 @@ import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 import { goalMessageObjectiveFromText } from './goalProgress.js'
 import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
@@ -102,7 +102,7 @@ function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
     if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
-    return withoutSpeech(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
+    return withoutViews(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
   }
 
   return (
@@ -434,7 +434,7 @@ function MsgContentInner({
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), withoutSpeech(item.markdown_range
+        return fullyRendered ? [[String(idx), withoutViews(item.markdown_range
           ? markdownRangeSource(item.markdown_range) : item.content)]] : []
       }),
     )
@@ -672,7 +672,7 @@ function MsgContentInner({
         // remains.
         const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
         const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
-          && !!continueAnywayCopy
+          && !!continueAnywayCopy && block.pause.can_continue !== false
           && ['automatic', 'recovery'].includes(handoff?.kind)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
