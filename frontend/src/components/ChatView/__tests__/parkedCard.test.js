@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
-import { after, test } from 'node:test'
+import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { upsertTerminalErrorItem } from '../streamReducers.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
@@ -10,7 +11,7 @@ import { isProviderLimitPause, pauseTiming } from '../resetTime.js'
 import { isResourcePause, resourcePausePresentation } from '../waitingPresentation.js'
 
 const vite = await createSsrRenderServer()
-const { default: ErrorCard, retryClockLabel } = await vite.ssrLoadModule(
+const { default: ErrorCard, RetryNextRow, retryClockLabel } = await vite.ssrLoadModule(
   '/src/components/ChatView/ErrorCard.jsx',
 )
 const {
@@ -26,6 +27,7 @@ const { default: MessageCopyButton } = await vite.ssrLoadModule(
 )
 
 after(() => vite.close())
+afterEach(unmountAll)
 
 test('new, legacy, and unknown provider timestamps keep check and reset distinct', () => {
   const check = '2035-03-06T08:45:00Z'
@@ -633,6 +635,19 @@ test('a queued retry is compact: one line for the time and the policy, no countd
     'a finished wait sits as close under the card as the card sits under the reply')
   assert.doesNotMatch(css, /\.chat__recovery-actions--pair[^{]*\{[^}]*grid-template-columns/,
     'Try now and Switch provider are as wide as their labels')
+})
+
+test('a retry named for tomorrow is renamed at midnight while the chat sits idle', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: new Date(2035, 2, 6, 22, 0).getTime() })
+  const row = mount(createElement(RetryNextRow, { retryAt: new Date(2035, 2, 7, 9, 0).toISOString() }))
+  assert.match(row.container.textContent, /Tomorrow 09:00$/)
+  act(() => t.mock.timers.tick(3 * 60 * 60 * 1000))
+  assert.match(row.container.textContent, /Next retry 09:00$/)
+})
+
+test('on touch, action rows keep a 44px target clear of the next one (Review Bot, #2930)', () => {
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-actions,[^{]*\{ row-gap: 12px; \}\s*\.chat__recovery-actions \+ \.chat__recovery-actionbar \{ margin-top: 12px; \}/)
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__text--queued \.chat__recovery-details \{ margin-top: 6px; \}/)
 })
 
 test('limit-card styling and mark stay on provider-limit cards (Review Bot, #2732)', () => {

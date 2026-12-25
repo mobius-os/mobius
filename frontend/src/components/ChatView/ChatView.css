@@ -1096,9 +1096,11 @@
 .chat__recovery-actions .chat__resume { margin-top: 0; }
 /* Rows of actions stay far enough apart that two 44px targets never meet. */
 @media (pointer: coarse) {
+  .chat__recovery-actions,
   .chat__recovery-actionbar,
   .chat__recovery-actions--pair,
   .chat__text--queued .chat__recovery-actionbar { row-gap: 12px; }
+  .chat__recovery-actions + .chat__recovery-actionbar { margin-top: 12px; }
 }
 /* A queued retry (automatic park): a full-width card like a marker, the
    actions on one row (they wrap on a phone), details last. */
@@ -1115,6 +1117,10 @@
 /* Details end the card, so their row's own height is the space below them. */
 .chat__text--queued .chat__recovery-details { margin: 0 0 -10px; }
 .chat__text--queued .chat__recovery-details[open] { margin-bottom: 0; }
+/* The details row starts below the reach of the button above it. */
+@media (pointer: coarse) {
+  .chat__text--queued .chat__recovery-details { margin-top: 6px; }
+}
 .chat__recovery-action--outline {
   border-color: var(--border);
   background: transparent;

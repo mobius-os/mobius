@@ -6,6 +6,7 @@ import LifecycleIcon from './LifecycleIcon.jsx'
 import { ChevronRight, Clock, ExclamationMarkCircle, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
+import { useMinuteNow } from './countdownClock.js'
 import { providerInfoFor } from './providerRegistry.jsx'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import Notice from '../ui/Notice.jsx'
@@ -121,7 +122,10 @@ export function retryClockLabel(iso) {
 
 // The next retry of a queued card on one line: when, and the auto-continue
 // policy that acts on it.
-function RetryNextRow({ retryAt, autoResumeControl }) {
+export function RetryNextRow({ retryAt, autoResumeControl }) {
+  // "Tomorrow 09:00" becomes "09:00" at midnight, and nothing else re-renders
+  // an idle chat.
+  useMinuteNow(!!retryAt)
   const switchId = useId()
   return (
     <div className="chat__retry-next">
