@@ -118,7 +118,10 @@ written exactly as before and the engine only logs where it would differ.
 
 The required PR checks live in `.github/workflows/test.yml`; the commands below mirror them.
 A pull request runs only the suites its files can affect
-(`scripts/ci-test-scope.sh`); the merge queue runs all of them.
+(`scripts/ci-test-scope.sh`); the merge queue runs all of them. The browser
+suite runs in neither: `.github/workflows/daily-tests.yml` runs the whole
+workflow on `main` once a day and keeps one issue open while it fails. Run
+Tests by hand on a branch whose change could break a browser test.
 After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
@@ -311,8 +314,9 @@ returning always preserves the exact visible anchor and never restores
 auto-scroll to a newer tail. New send and lifecycle paths must use the shared
 state machine rather than deriving intent from geometry alone.
 
-**End-to-end (Playwright).** Comprehensive browser checks run in GitHub for pull
-requests. For broad or risky work, select **Draft** in Contribute and use
+**End-to-end (Playwright).** Pull requests and `main`'s merge queue skip the
+browser suite; it runs on `main` once a day, and on a branch when you run the
+Tests workflow there by hand. For broad or risky work, select **Draft** in Contribute and use
 **Send PR** (or **Update PR**). Contribute publishes the exact reviewed branch
 and opens or updates a draft pull request; it does not merge anything. Let the
 hosted pull-request checks run, then use **Request review** once they are green.

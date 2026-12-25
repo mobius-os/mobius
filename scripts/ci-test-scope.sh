@@ -4,7 +4,7 @@
 # Reads repository paths on stdin and prints backend=, frontend= and upgrade=
 # as true or false, the form a GitHub step appends to $GITHUB_OUTPUT.
 #
-# Only pull requests are scoped. The merge queue runs every suite on the exact
+# Only pull requests are scoped. The merge queue runs all three on the exact
 # commit it merges, so a change here that breaks the other side's tests is
 # caught there. A suite is left out only when every changed file belongs to the
 # other side; any path this script does not know counts for both. A few tests do

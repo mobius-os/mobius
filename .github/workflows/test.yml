@@ -25,6 +25,8 @@ on:
     # A release pull request into stable runs the same suite: it is the only
     # test stage between main and the owners who follow Stable.
     branches: [main, stable, 'stack/**']
+  # daily-tests.yml runs this suite on main once a day, browser tests included.
+  workflow_call:
   # Run the same required suite on the merge queue's synthetic groups so
   # 'Require merge queue' has its four checks in the merge_group context.
   merge_group:
@@ -210,7 +212,7 @@ jobs:
 
   scope:
     # A pull request runs only the suites its files can affect; the merge queue
-    # runs all of them on the commit it merges. Everywhere else this job is
+    # runs both sides on the commit it merges. Everywhere else this job is
     # skipped, so its outputs are empty and nothing waits for it. The jobs
     # below run unless an output is exactly 'false', so a failure here runs
     # everything rather than nothing. GitHub counts a skipped job as a pass
@@ -679,8 +681,8 @@ jobs:
         run: scripts/test-transcript-rollback.sh "$PREVIOUS_IMAGE" mobius-test:ci
 
   e2e:
-    # The required browser check. The browser jobs run in the merge queue and on
-    # manual dispatch; an ordinary pull request skips them, which passes here.
+    # The browser check. Pull requests and main's merge queue skip the browser
+    # jobs, which passes here: main runs them once a day (daily-tests.yml).
     # Anywhere else a skipped or cancelled job must not read as success.
     # Require this job, not the shards: a skipped matrix never reports its
     # per-shard names, so a pull request would wait on them forever.
@@ -695,29 +697,33 @@ jobs:
         # needs.e2e-tests.result can read "success" when a shard was cancelled
         # because no runner picked it up (github.com/orgs/community/discussions/211624),
         # so each shard's own conclusion is checked too, and that none is missing.
+        # In the daily run every job name starts with the calling job's.
         env:
           TESTS: ${{ needs.e2e-tests.result }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
           SHARDS: '3'  # the size of the e2e-tests matrix
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "e2e-tests: $TESTS ($GITHUB_EVENT_NAME)"
-          case "$GITHUB_EVENT_NAME $TESTS" in
-            "pull_request skipped") exit 0 ;;
+          run="$GITHUB_EVENT_NAME${QUEUE_BASE:+ $QUEUE_BASE}"
+          echo "e2e-tests: $TESTS ($run)"
+          case "$run $TESTS" in
+            "pull_request skipped" | "merge_group refs/heads/main skipped") exit 0 ;;
             *" success") ;;
             *) exit 1 ;;
           esac
           conclusions=$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name | startswith("e2e-tests (")) | .conclusion')
+            --jq '.jobs[] | select(.name | test("(^| / )e2e-tests \\(")) | .conclusion')
           echo "$conclusions"
           [ "$conclusions" = "$(yes success | head -n "$SHARDS")" ]
 
   e2e-tests:
     runs-on: ubuntu-latest
-    # Browser tests gate the merge queue, not each pull request push: they need
-    # a full image build. Contribute can dispatch this workflow on a branch to
-    # run them earlier.
-    if: github.event_name != 'pull_request'
+    # Browser tests need a full image build, about a third of a queue run's
+    # machine time, so main runs them once a day (daily-tests.yml) instead of on
+    # every merge. A merge into stable still runs them, and Contribute can
+    # dispatch this workflow on a branch to run them before merging.
+    if: github.event_name != 'pull_request' && github.event.merge_group.base_ref != 'refs/heads/main'
     # A cold hosted build can spend roughly 20 minutes populating the GHA cache
     # before Playwright starts. Leave enough room for one shard's third of the
     # browser suite and its diagnostic uploads instead of cancelling a healthy
