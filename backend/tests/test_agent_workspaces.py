@@ -951,9 +951,87 @@ def test_a_message_sent_after_stop_waits_for_the_copy_still_being_made(client, a
   assert not agent_workspaces._needs_seeding(ws) and not agent_workspaces._copying
 
 
-def test_a_stopped_run_that_ends_late_leaves_the_next_run_its_copy(client, auth, db):
-  """The next run's changes keep publishing between tool calls, and nothing
-  calls its copy finished while it works."""
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_a_message_sent_after_stop_needs_room_for_one_copy(client, auth, db, monkeypatch, first_fails):
+  """There is room for one copy, not for two. The stopped run already
+  reserved the one being made; if it fails, the new message reserves its own."""
+  from app import chat as chat_mod
+  from app.resource_pressure import MIB
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-room-{first_fails}-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  stopped, resent = f"stopped-{chat_id}", f"resent-{chat_id}"
+  db.add_all([
+    models.ChatRun(id=stopped, chat_id=chat_id, status="stopped", provider="claude"),
+    models.ChatRun(id=resent, chat_id=chat_id, status="running", provider="claude"),
+  ])
+  db.commit()
+  _measured_free(monkeypatch, 742)
+  monkeypatch.setattr(agent_workspaces, "bytes_to_copy", lambda chat_id: (
+    250 * MIB if agent_workspaces._needs_seeding(agent_workspaces._workspace_for(chat_id)) else 0))
+  begun, go = _held_copies(monkeypatch, first_fails=first_fails)
+  started = []
+
+  async def provider(*_args, run_token, **_kwargs):
+    started.append(run_token)
+    return chat_mod.chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
+
+  monkeypatch.setattr(chat_mod, "_run_chat_impl", provider)
+
+  async def overlap():
+    first = asyncio.create_task(chat_mod.run_chat([], chat_id=chat_id, run_token=stopped))
+    await _until(lambda: begun)
+    second = asyncio.create_task(chat_mod.run_chat([], chat_id=chat_id, run_token=resent))
+    await asyncio.sleep(0.2)
+    assert not second.done()
+    go.set()
+    await asyncio.gather(first, second)
+
+  asyncio.run(overlap())
+  db.expire_all()
+  assert resent in started and db.get(models.ChatRun, resent).park_reason is None
+  assert len(begun) == (2 if first_fails else 1)
+
+
+def test_a_stopped_runs_last_publish_keeps_what_the_next_run_took_in(client, auth, db, monkeypatch):
+  """Both work in one copy. A teammate's new file, taken in between the
+  stopped run's scan and its look at the bases, was published as removed."""
+  import threading
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  stopped = _ws(db, project, "agent-last-publish")
+  resent = asyncio.run(agent_workspaces.prepare(stopped.chat_id))
+  read_bases, scanned, go = agent_workspaces._read_bases, threading.Event(), threading.Event()
+
+  def paused(ws):
+    if ws is stopped and not scanned.is_set():
+      scanned.set()
+      assert go.wait(20)
+    return read_bases(ws)
+
+  monkeypatch.setattr(agent_workspaces, "_read_bases", paused)
+
+  async def overlap():
+    last = asyncio.create_task(agent_workspaces.step(stopped, take_in=False))
+    await _until(scanned.is_set)
+    pm.apply_changes(
+      project_id=project, root=root, actor_key="member:mo", display_name="Mo",
+      changes=[pm.Change("plan.md", b"Mo's plan\n", None)],
+    )
+    first = asyncio.create_task(agent_workspaces.step(resent))
+    await asyncio.wait([first], timeout=1)
+    go.set()
+    await asyncio.gather(last, first)
+
+  asyncio.run(overlap())
+  assert (root / "plan.md").read_text() == "Mo's plan\n" == (resent.folder / "plan.md").read_text()
+
+
+def test_a_stopped_run_that_ends_late_leaves_the_next_run_its_copy(client, auth, db, monkeypatch):
+  """The next run's changes keep publishing between tool calls, no build
+  starts on them half done, and nothing calls its copy finished while it works."""
+  from app import project_autobuild
+  monkeypatch.setattr(project_autobuild, "ENABLED", True)
   project, _mo = _project(client, auth)
   chat_id = f"agent-late-{project[:8]}"
   _agent_chat(db, project, chat_id, "Agent")
@@ -962,14 +1040,19 @@ def test_a_stopped_run_that_ends_late_leaves_the_next_run_its_copy(client, auth,
     stopped, resent = agent_workspaces.session(chat_id), agent_workspaces.session(chat_id)
     await stopped.__aenter__()
     ws = await resent.__aenter__()
+    (ws.folder / "app.py").write_text("half done\n")
+    await agent_workspaces.step(ws, take_in=False)
     await stopped.__aexit__(None, None, None)
-    assert agent_workspaces.active(chat_id) is ws
+    assert agent_workspaces.active(chat_id) is ws and project_autobuild._holds[project]
     assert not agent_workspaces._clean_marker(ws).exists()
     await resent.__aexit__(None, None, None)
-    assert agent_workspaces.active(chat_id) is None
+    assert agent_workspaces.active(chat_id) is None and project not in project_autobuild._holds
     assert agent_workspaces._clean_marker(ws).exists()
 
-  asyncio.run(overlap())
+  try:
+    asyncio.run(overlap())
+  finally:
+    project_autobuild.reset_for_tests()
 
 
 def test_a_chat_outside_shared_projects_has_no_copy_to_make(client, auth, db):

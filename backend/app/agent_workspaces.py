@@ -67,9 +67,10 @@ import logging
 import os
 import shutil
 import subprocess
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from app import (
   line_merge, project_autobuild, project_member_storage, project_scan, project_versions, project_writes, settled,
@@ -102,6 +103,11 @@ def folder_for(chat_id: str) -> Path:
   return workspaces_root() / chat_id / "project"
 
 
+# One lock per chat, not per run: a stopped run still publishing and the next
+# one work in the same copy.
+_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
 @dataclass
 class Workspace:
   chat_id: str
@@ -113,7 +119,7 @@ class Workspace:
   # Whose edits these are when the chat is a project member's own
   # (``project_guest_chats.member_of``); otherwise the agent's.
   author_key: str | None = None
-  lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+  lock: asyncio.Lock = field(init=False)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   kept_newer: list = field(default_factory=list)  # set by the last publish
@@ -131,6 +137,9 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+
+  def __post_init__(self) -> None:
+    self.lock = _locks.setdefault(self.chat_id, asyncio.Lock())
 
   @property
   def actor_key(self) -> str:
@@ -764,6 +773,14 @@ def bytes_to_copy(chat_id: str) -> int:
 _copying: dict[str, asyncio.Task[None]] = {}
 
 
+async def copying_ended(chat_id: str) -> None:
+  """Wait until no run of the chat is making its copy, whether that worked or
+  not. A run asks before ``bytes_to_copy``, so a copy already being made is
+  not counted, and paid for, a second time."""
+  while (copy := _copying.get(chat_id)) is not None:
+    await asyncio.wait([copy])
+
+
 async def prepare(chat_id: str) -> Workspace | None:
   """The chat's workspace (``_workspace_for``), created on first use. The
   caller has admitted the room its copy takes (``bytes_to_copy``)."""
@@ -771,8 +788,8 @@ async def prepare(chat_id: str) -> Workspace | None:
   if ws is None:
     return None
   while _needs_seeding(ws):
-    if (earlier := _copying.get(chat_id)) is not None:
-      await asyncio.wait([earlier])  # if it failed, this run makes its own
+    if chat_id in _copying:
+      await copying_ended(chat_id)  # if that one failed, this run makes its own
       continue
     copy = _copying[chat_id] = asyncio.create_task(asyncio.to_thread(_start_afresh, ws))
     copy.add_done_callback(lambda _done: _copying.pop(chat_id, None))
@@ -1419,15 +1436,19 @@ def session_open(chat_id: str) -> bool:
 
 
 @contextlib.asynccontextmanager
-async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
+async def session(chat_id: str, copied: Callable[[], None] = lambda: None) -> AsyncIterator[Workspace | None]:
   """Around one agent run: prepare the workspace (or nothing for a project
   only the owner works on), take in what changed since the last run, follow
   background writes, and publish what is left at the end. A shared project
   whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder."""
+  agent work in the project folder. ``copied`` is told once its copy takes no
+  more room: it is made, was there already, or failed and was removed."""
   _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
-    ws = await prepare(chat_id)
+    try:
+      ws = await prepare(chat_id)
+    finally:
+      copied()  # with no await first: a run that waited for the copy measures next (``copying_ended``)
     if ws is None:
       yield None
       return
@@ -1450,7 +1471,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
           _clean_marker(ws).write_text(str(SHARING_RULE))  # on this loop: a run starting now removes it
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
-      project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
+      if _in_use[chat_id] == 1:  # else the run that began meanwhile settles the builds they both hold
+        project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
       if _active.get(chat_id) is ws:  # not a run that began after this one was stopped
         _active.pop(chat_id)
       with contextlib.suppress(OSError):

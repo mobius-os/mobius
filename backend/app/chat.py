@@ -5900,7 +5900,8 @@ async def _admit_run(
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
   # (Imported here: the project modules import this one.)
-  from app.agent_workspaces import bytes_to_copy
+  from app.agent_workspaces import bytes_to_copy, copying_ended
+  await copying_ended(chat_id)
   copy_bytes = await asyncio.to_thread(bytes_to_copy, chat_id)
   lifted: list[str] = []
   while True:
@@ -5993,9 +5994,8 @@ async def run_chat(
     # Its work, that last publish included, becomes a version of the
     # project's history.
     from app import agent_workspaces, project_history
-    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
-      if start_hold is not None:
-        start_hold.copied()  # its copy of a shared project, if any
+    copied = start_hold.copied if start_hold is not None else (lambda: None)
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id, copied):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
