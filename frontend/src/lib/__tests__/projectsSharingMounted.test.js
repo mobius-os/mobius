@@ -17,7 +17,7 @@ test('the empty page’s Create a project asks what to make, like New project do
 test('without a Möbius account, New project leads to where signing in is', { skip }, async () => {
   const page = await open({}, PHONE)
   await page.getByRole('button', { name: 'Create a project' }).click()
-  await page.getByRole('switch', { name: /Invite collaborators/ }).click()
+  await page.getByRole('switch', { name: /Invite people/ }).click()
   await page.getByText('To invite people by @handle, sign in to your Möbius account in').waitFor()
   await page.getByRole('button', { name: 'Settings › Accounts › Möbius' }).click()
   assert.deepEqual(await page.evaluate(() => window.opened), ['account'])

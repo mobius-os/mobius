@@ -5,7 +5,8 @@
 // Creations wait until `window.release()` with `?hold=1`; `window.refuse` is a
 // status every creation answers with. An owner's chat loads once
 // `window.loadChats()` is called when `window.holdChats` is set, and
-// `window.server.sent` has the messages it was sent. `?old=1` is an owner's Möbius from before
+// `window.server.sent` has the messages it was sent, `commands` what its
+// `/new` or `/clear` asked the shell for. `?old=1` is an owner's Möbius from before
 // New chat named its chats. `window.server` holds the chats, starting with
 // `window.startWith`; the member's list waits for `window.releaseList()` when
 // `window.holdList` is set. `window.leave()` and `window.enter()` close and open
@@ -30,7 +31,7 @@ const query = new URLSearchParams(location.search)
 const as = query.get('as') || 'owner'
 const id = as === 'handle' ? 'remote-garden' : 'garden'
 const project = { id, name: 'Garden plan', chats: [] }
-const server = window.server = { chats: window.startWith || [], created: [], sent: [], focused: [], opened: [] }
+const server = window.server = { chats: window.startWith || [], created: [], sent: [], focused: [], opened: [], commands: [] }
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 const gates = []
 const lists = []
@@ -73,7 +74,7 @@ window.fetch = async (input, options = {}) => {
     if (window.holdChats) await new Promise(done => loads.push(done))
     return json({ id: chatId, title: 'New chat', messages: [], pending_messages: [], pending_revision: 0, runtime_revision: 1, running: false, total: 0, offset: 0, updated_at: new Date().toISOString() })
   }
-  if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [] })
+  if (path.endsWith('/collaboration')) return json({ role: 'editor', members: [], confined: false })
   if (path.endsWith('/presence')) return json({})
   if (path.endsWith(`/projects/${id}`) || /remote-projects\/garden$/.test(path)) return json(project)
   if (path.endsWith('/history')) return json({ recorded: true, versions: [] })
@@ -83,13 +84,20 @@ window.fetch = async (input, options = {}) => {
 const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 const { api, jsonOrThrow } = await import('../../api/client.js')
 
+const noPins = new Set()
+async function leave(chatId) {
+  server.chats = server.chats.filter(chat => chat.id !== chatId)
+  await client.invalidateQueries({ queryKey: projectQueries.keys.chats(id), exact: true })
+}
+
 function Owner() {
   return (
     <ProjectWorkspace
       project={project}
       visible
       onBack={() => {}}
-      chatActions={{}}
+      pinnedChatIds={noPins}
+      chatActions={{ onDelete: leave, onRemoveFromProject: leave }}
       onOpenChat={chat => server.opened.push(chat.id)}
       onCreateChat={async (chatId, { title } = {}) => {
         const chat = await jsonOrThrow(await api.projects.createChat(id, { id: chatId, title }))
@@ -99,7 +107,7 @@ function Owner() {
       onFocusComposer={chatId => server.focused.push(chatId)}
       renderChat={(chatId, { active, newChat }) => (
         <div className="test-chat" data-id={chatId} data-active={active} data-state={!newChat || newChat.materialized ? 'ready' : newChat.failure || 'creating'} style={{ height: '100%' }}>
-          <ChatView chatId={chatId} hidden={!active} newChatSession={newChat} onNewChatSubmit={newChat?.onSubmit} onNewChatRetry={newChat?.onRetry} />
+          <ChatView chatId={chatId} hidden={!active} newChatSession={newChat} onNewChatSubmit={newChat?.onSubmit} onNewChatRetry={newChat?.onRetry} projectId={id} onNewChatCommand={async request => { server.commands.push(request); return true }} />
         </div>
       )}
     />

@@ -34,7 +34,6 @@
 .projects-sort__menu button,
 .project-menu__popover button,
 .project-finder__add-menu button,
-.project-tree__menu button,
-.project-create-menu__popover > button {
+.project-tree__menu button {
   border-radius: var(--m-radius-menu-row, var(--own-menu-row-radius, 8px));
 }

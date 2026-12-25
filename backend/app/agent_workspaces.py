@@ -70,11 +70,12 @@ import logging
 import os
 import shutil
 import subprocess
+import weakref
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from app import (
   agent_folders, line_merge, member_agent_storage, project_autobuild, project_member_storage, project_scan,
@@ -108,6 +109,11 @@ def folder_for(chat_id: str) -> Path:
   return workspaces_root() / chat_id / "project"
 
 
+# One lock per chat, not per run: a stopped run still publishing and the next
+# one work in the same copy.
+_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
 @dataclass
 class Workspace:
   chat_id: str
@@ -120,7 +126,7 @@ class Workspace:
   # (``project_guest_chats.member_of``); otherwise the agent's.
   author_key: str | None = None
   joined_at: datetime | None = None  # when that member joined
-  lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+  lock: asyncio.Lock = field(init=False)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   kept_newer: list = field(default_factory=list)  # set by the last publish
@@ -136,10 +142,14 @@ class Workspace:
   # The old names of the renames that last publish held back with its batch:
   # taking in keeps them as they are, so each is still a rename (``publish``).
   reused_moves: list = field(default_factory=list)
+  unheld: list = field(default_factory=list)  # files the last publish left out: their base is not kept
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+
+  def __post_init__(self) -> None:
+    self.lock = _locks.setdefault(self.chat_id, asyncio.Lock())
 
   @property
   def actor_key(self) -> str:
@@ -174,6 +184,10 @@ class StepReport:
   # a renamed or edited file was moved onto a name this copy also writes
   # (``project_mutations.PathReused``). It waits for the agent to free that name.
   reused: list[str] = field(default_factory=list)
+  # Changed on both sides, but the version this copy's change was made from is
+  # no longer kept (``project_mutations.BaseMissing``): left out until the
+  # agent saves its text as a new file.
+  unheld: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
   # has a file of its own.
@@ -258,6 +272,13 @@ class StepReport:
         "or edited was moved to that name in the project meanwhile. Your changes stay in your copy and wait. "
         f"Rename your own {_names(self.reused)} to a name the project does not use; then everything "
         "publishes together, and the project's file follows your change."
+      )
+    if self.unheld:
+      parts.append(
+        f"Not published: others changed {_names(self.unheld)} too, and the version you started from is no "
+        "longer kept, so the two cannot be combined. Save your text under a new name and remove the old file: "
+        "yours then publishes as a new file, and the project's version comes back into your copy. "
+        "Everything else you changed is not held up by this."
       )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
@@ -813,6 +834,15 @@ def _needs_seeding(ws: Workspace) -> bool:
   return not ws.folder.exists() or _recorded_project(ws) != ws.project_id
 
 
+def _to_make_ready(ws: Workspace) -> Callable[[Workspace], None] | None:
+  """What the copy still needs before an agent may work in it, if anything."""
+  if _needs_seeding(ws):
+    return _start_afresh
+  if ws.joined_at is not None and not _recorded(ws).get("since_joined"):
+    return _forget_older_history
+  return None
+
+
 @functools.lru_cache(maxsize=8)
 def _counted(project_id: str) -> project_scan.RevisionCache:
   """What ``bytes_to_copy`` last read of a project: a run that waits for room
@@ -847,16 +877,33 @@ def bytes_to_copy(chat_id: str) -> int:
   )
 
 
+# Copies being made, or put right (``_to_make_ready``), now, by chat. Stop
+# frees a chat at once but its copy runs on, so the next message waits for that
+# copy instead of starting a second one in the same folder.
+_copying: dict[str, asyncio.Task[None]] = {}
+
+
+async def copying_ended(chat_id: str) -> None:
+  """Wait until no run of the chat is making its copy, whether that worked or
+  not. A run asks before ``bytes_to_copy``, so a copy already being made is
+  not counted, and paid for, a second time."""
+  while (copy := _copying.get(chat_id)) is not None:
+    await asyncio.wait([copy])
+
+
 async def prepare(chat_id: str) -> Workspace | None:
   """The chat's workspace (``_workspace_for``), created on first use. The
   caller has admitted the room its copy takes (``bytes_to_copy``)."""
   ws = await asyncio.to_thread(_workspace_for, chat_id)
   if ws is None:
     return None
-  if _needs_seeding(ws):
-    await asyncio.to_thread(_start_afresh, ws)
-  elif ws.joined_at is not None and not _recorded(ws).get("since_joined"):
-    await asyncio.to_thread(_forget_older_history, ws)
+  while (make_ready := _to_make_ready(ws)) is not None:
+    if chat_id in _copying:
+      await copying_ended(chat_id)  # if that one failed, this run makes its own
+      continue
+    copy = _copying[chat_id] = asyncio.create_task(asyncio.to_thread(make_ready, ws))
+    copy.add_done_callback(lambda _done: _copying.pop(chat_id, None))
+    await asyncio.shield(copy)
   return ws
 
 
@@ -1028,7 +1075,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.large_unsent = [path for path in unsent if os.path.lexists(ws.root / path)]
   ws.never_published = [path for path in unsent if path not in ws.large_unsent]
   ws.no_room = None
-  ws.reused, ws.reused_moves = [], []
+  ws.reused, ws.reused_moves, ws.unheld = [], [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -1061,6 +1108,11 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # there). Every other rename stays one move.
       fewer = {source: dest for source, dest in renames.items() if dest != taken.path}
       renames = fewer if len(fewer) < len(renames) else {}
+    except pm.BaseMissing as missing:
+      # Only that file waits for the agent (``StepReport.unheld``).
+      if missing.path in ws.unheld:
+        raise
+      ws.unheld.append(missing.path)
 
 
 async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
@@ -1078,6 +1130,8 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       continue
     dest = renames.get(path)
     source, path = (path, dest) if dest else (None, path)
+    if path in ws.unheld:
+      continue
     if dest:
       mine = local[dest]
     if mine is None:
@@ -1142,7 +1196,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       else:
         bases.pop(outcome.path, None)
     elif outcome.result == pm.KEPT:
-      bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
+      # Their edit stands; taking in brings it back. A removal that followed a
+      # rename forgets the name it removed, never the renamed file's base.
+      bases.pop(outcome.moved_from or outcome.path, None)
   await asyncio.to_thread(_write_bases, ws, bases)
   await asyncio.to_thread(_write_executable, ws, agreed_executable, bases)
   _record_removals(
@@ -1461,12 +1517,14 @@ async def step(
       project_autobuild.settle(ws.project_id, turn)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
+  waiting = [path for path in waiting if path not in ws.unheld]
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
                     list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked,
                     unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    over_room=ws.over_room, reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+                    over_room=ws.over_room, reused=list(ws.reused), unheld=list(ws.unheld),
+                    out_of_time=take_in and _out_of_time(until))
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
@@ -1530,15 +1588,19 @@ def session_open(chat_id: str) -> bool:
 
 
 @contextlib.asynccontextmanager
-async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
+async def session(chat_id: str, copied: Callable[[], None] = lambda: None) -> AsyncIterator[Workspace | None]:
   """Around one agent run: prepare the workspace (or nothing for a project
   only the owner works on), take in what changed since the last run, follow
   background writes, and publish what is left at the end. A shared project
   whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder."""
+  agent work in the project folder. ``copied`` is told once its copy takes no
+  more room: it is made, was there already, or failed and was removed."""
   _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
-    ws = await prepare(chat_id)
+    try:
+      ws = await prepare(chat_id)
+    finally:
+      copied()  # with no await first: a run that waited for the copy measures next (``copying_ended``)
     if ws is None:
       async with member_agent_storage.kept_within_room(chat_id, None):
         yield None
@@ -1559,12 +1621,14 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
         # nothing, the turn's ``agent_run_completed`` row still does. Only
         # after it lands does the turn release the builds it held.
         await step(ws, take_in=False, builds=True)
-        if not await asyncio.to_thread(_holds_unpublished, ws):
-          await asyncio.to_thread(_clean_marker(ws).write_text, str(SHARING_RULE))
+        if not await asyncio.to_thread(_holds_unpublished, ws) and _in_use[chat_id] == 1:
+          _clean_marker(ws).write_text(str(SHARING_RULE))  # on this loop: a run starting now removes it
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
-      project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
-      _active.pop(chat_id, None)
+      if _in_use[chat_id] == 1:  # else the run that began meanwhile settles the builds they both hold
+        project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
+      if _active.get(chat_id) is ws:  # not a run that began after this one was stopped
+        _active.pop(chat_id)
       with contextlib.suppress(OSError):
         os.utime(_identity_path(ws))  # last used: reclaim_idle measures idleness from here
   finally:

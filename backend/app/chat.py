@@ -3145,6 +3145,9 @@ async def sweep_reset_parks(
             chat_id=chat_id,
             run_token=run.id,
             parked_until=now + _PARK_MIN_DELAY,
+            # Short of something else now: the card still names its own wait.
+            message=_waiting_message(hold) if hold.resource == run.park_reason else None,
+            can_continue=hold.can_continue,
           )))
         except Exception:
           log.warning(
@@ -5126,6 +5129,11 @@ def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
     return False
 
 
+def _waiting_message(deferred: AgentTurnDeferred) -> str:
+  """What the waiting card of a turn that has not started says."""
+  return f"{deferred} Your message is saved."
+
+
 def _park_event(
   message: str,
   parked_until: datetime,
@@ -5994,6 +6002,9 @@ async def run_chat(
   start_hold = None
   try:
     owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    # (Imported here: the project modules import this one.)
+    from app import agent_workspaces, project_history
+    await agent_workspaces.copying_ended(chat_id)  # a stopped run's copy, whose room it reserved
     start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
@@ -6011,14 +6022,11 @@ async def run_chat(
     async with _browser_lifecycle_lock(chat_id):
       pass
     # In a shared project the agent works in its own copy and publishes
-    # through the project's write path (agent_workspaces). (Imported here:
-    # the project modules import this one.)
+    # through the project's write path (agent_workspaces).
     # Its work, that last publish included, becomes a version of the
     # project's history.
-    from app import agent_workspaces, project_history
-    async with project_history.turn(chat_id), agent_workspaces.session(chat_id):
-      if start_hold is not None:
-        start_hold.copied()  # its copy of a shared project, if any
+    copied = start_hold.copied if start_hold is not None else (lambda: None)
+    async with project_history.turn(chat_id), agent_workspaces.session(chat_id, copied):
       disposition = await _run_chat_impl(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
@@ -6060,7 +6068,7 @@ async def run_chat(
       parked_until = datetime.now(UTC).replace(tzinfo=None) + _PARK_MIN_DELAY
       park_reason = exc.resource
       pause = _park_event(
-        f"{exc} Your message is saved.", parked_until, park_reason,
+        _waiting_message(exc), parked_until, park_reason,
         can_continue=exc.can_continue,
       )
       recovered = False
@@ -6974,9 +6982,11 @@ async def _run_chat_impl_with_db(
     room_role = project_agent_access.role_for(db, project) if run_grant else None
     room_project = project if room_role is not None else None
   # How many of the chat's first messages a shared project's agent never got.
-  room_unseen = 0
+  room_unseen, room_place = 0, None
   if room_project is not None:
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
+    room_place = project_agent_access.place_in_room(
+      db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7165,7 +7175,8 @@ async def _run_chat_impl_with_db(
       # It covers the whole chat and its note, also what this agent must not
       # get, so it gets its own part of the conversation instead.
       compaction_brief = _conversation_since(
-        chat_row, first=room_unseen, history_rows=len(messages) - 1)
+        chat_row, first=room_unseen, history_rows=len(messages) - 1,
+        without_runs=project_agent_access.runs_before_room(db, chat_row))
     if compaction_brief:
       # A direct handover carries owner and assistant text word for word, so
       # a literal closing tag inside it must not end the block early.
@@ -7212,8 +7223,10 @@ async def _run_chat_impl_with_db(
   # Side questions the owner added to the chat ("/btw", then Add to chat)
   # reach the agent once: on this turn, recorded delivered only when the
   # provider call succeeds (AcknowledgeProviderSuccess), like Wait results.
+  # A shared project's agent gets none: each was answered from a session of the
+  # owner's own agent, never the room's, so they stay owed to that agent.
   side_question_cids: tuple[str, ...] = ()
-  if run_policy is None and chat_row is not None:
+  if run_policy is None and chat_row is not None and room_project is None:
     from app.side_questions import owed_side_questions_context
     try:
       owed_side_rows = [
@@ -7855,8 +7868,8 @@ async def _run_chat_impl_with_db(
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
 
-  if room_project is not None:
-    project_agent_access.start_in_room(db, chat_id, len(messages) - 1)
+  if room_place is not None:
+    project_agent_access.start_in_room(db, chat_id, room_place)
     db.close()
 
   # SDK dispatch: route both Claude and Codex through their official

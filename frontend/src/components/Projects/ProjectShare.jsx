@@ -13,6 +13,7 @@ import {
 import { forgetLeftTyping, guestTyping } from '../../lib/typingCopies.js'
 import { forgetDrafts } from '../../lib/projectDraftStore.js'
 import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
+import Button from '../ui/Button.jsx'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -147,10 +148,10 @@ export function UnsavedTextToCopy({ drafts, onDone }) {
         <div key={entry.key} className="project-share__unsaved-item">
           <label htmlFor={`unsaved-${entry.key}`}>{entry.label} <code>{entry.path}</code></label>
           <textarea id={`unsaved-${entry.key}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
-          <button type="button" onClick={() => void copy(entry)}>{copied === entry.key ? 'Copied' : 'Copy'}</button>
+          <Button variant="outline" onClick={() => void copy(entry)}>{copied === entry.key ? 'Copied' : 'Copy'}</Button>
         </div>
       ))}
-      <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
+      <Button className="project-share__unsaved-done" onClick={onDone}>Done</Button>
     </section>
   )
 }
@@ -354,11 +355,11 @@ export default function ProjectShare() {
           ? `This link opens the project as ${returningAs}, with your chats and your place in it as you left them.`
           : 'Your access is limited to the project in this invitation. The owner can remove your access at any time.'}</span>
         {returningAs ? <form onSubmit={join}>
-          <button type="submit" disabled={joining}>{joining ? 'Opening…' : 'Open project'}</button>
+          <Button type="submit" size="lg" block disabled={joining}>{joining ? 'Opening…' : 'Open project'}</Button>
         </form> : <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
-          <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />
-          <button type="submit" disabled={joining || !displayName.trim() || !secret}>{joining ? 'Joining…' : 'Join project'}</button>
+          <input id="project-share-name" className="m-input" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />
+          <Button type="submit" size="lg" block disabled={joining || !displayName.trim() || !secret}>{joining ? 'Joining…' : 'Join project'}</Button>
         </form>}
         {error && <div className="project-share__error" role="alert">{error}</div>}
       </section>

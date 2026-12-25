@@ -44,3 +44,22 @@ export function previewSrcForChatMedia(src) {
     return src
   }
 }
+
+/** The picture reference (toolImageResult.js) an embedded image's checked
+ * address names: this instance's chat media by file, anything else by URL. */
+export function pictureReferenceForSrc(src) {
+  if (!src) return null
+  const { pathname } = new URL(src, 'https://mobius.local')
+  const match = pathname.match(CHAT_MEDIA_PATH_RE)
+  if (!match) return { kind: 'url', src }
+  try {
+    return {
+      kind: match[2] === 'generated-files' ? 'generated' : 'chat',
+      chatId: match[1],
+      collection: match[2],
+      filename: decodeURIComponent(pathname.slice(match[0].length)),
+    }
+  } catch {
+    return { kind: 'url', src }
+  }
+}

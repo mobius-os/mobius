@@ -331,9 +331,7 @@ The shell's `connectivityStore.js` owns reachability, service readiness, and
 restart observation together. A response proves reachability even when the
 service is not ready; delivery requires readiness and no unresolved restart.
 `/api/ready` and `server_restarting` carry the worker's boot identity so an old
-worker cannot acknowledge its own replacement. During a frontend-first
-upgrade, an identity-less legacy restart event can be completed by a ready
-response that includes the new boot-identity field. One response proves both
+worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
 Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
