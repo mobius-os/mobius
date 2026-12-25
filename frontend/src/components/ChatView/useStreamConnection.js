@@ -168,7 +168,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   steered_into_turn     THE CUT. The transcript split has committed: the
  *                         pre-steer assistant segment is sealed and the
  *                         steered user row(s) are in the transcript
- *                         { ts, content, messages }. Published by the live
+ *                         { messages }. Published by the live
  *                         provider handle at its durable seal. Notifies caller
  *                         so it promotes the live stream into its own message,
  *                         re-bases streamItems for the continuation, and
@@ -1538,9 +1538,7 @@ export default function useStreamConnection(chatId, {
             } else {
               streamTurnOwnerRef.current = newStreamTurnOwner()
               onSteeredIntoTurnRef.current?.({
-                ts: event.ts ?? null,
-                content: event.content || '',
-                messages: Array.isArray(event.messages) ? event.messages : null,
+                messages: Array.isArray(event.messages) ? event.messages : [],
                 assistantMessageId: event.assistant_message_id || null,
                 sealedItems: Array.isArray(event.sealed_items)
                   ? event.sealed_items.filter(Boolean)

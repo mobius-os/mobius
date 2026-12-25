@@ -275,10 +275,6 @@ def steered_into_turn_event(
       }
       for msg in stored_messages
     ],
-    # Backward-compatible shape for any existing client still expecting a
-    # single steered row.
-    "ts": stored_messages[-1].get("ts"),
-    "content": stored_messages[-1].get("content", ""),
     **(
       {"assistant_message_id": assistant_message_id}
       if assistant_message_id else {}

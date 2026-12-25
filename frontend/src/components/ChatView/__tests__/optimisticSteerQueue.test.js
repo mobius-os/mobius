@@ -15,10 +15,10 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
     /pendingQueue\.promoteManyByCid\(consumePendingCids\)/,
     'starting a steer must not mutate the durable queue merely to hide its tray rows',
   )
+  const acceptedAt = source.indexOf(
+    "if (result?.status === 'steered') {", source.indexOf('async function steerRowsImpl'))
   const deferred = source.slice(
-    source.indexOf('if (result.cut_deferred) {', source.indexOf('async function steerRowsImpl')),
-    source.indexOf('} else if (', source.indexOf('if (result.cut_deferred) {', source.indexOf('async function steerRowsImpl'))),
-  )
+    acceptedAt, source.indexOf("if (result?.status !== 'steered') {", acceptedAt))
   assert.doesNotMatch(
     deferred,
     /releaseSteerReservation|hydrate|promote|cancelByCid/,
