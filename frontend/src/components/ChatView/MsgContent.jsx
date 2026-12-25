@@ -666,7 +666,7 @@ function MsgContentInner({
         // remains.
         const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
         const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
-          && !!continueAnywayCopy
+          && !!continueAnywayCopy && block.pause.can_continue !== false
           && ['automatic', 'recovery'].includes(handoff?.kind)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.

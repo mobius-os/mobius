@@ -1,6 +1,6 @@
 {
- "revision": 4,
- "digest": "921e694698a89841b9fa8282e50b998c6323a44aaf6f71afa6129b12f1613064",
+ "revision": 6,
+ "digest": "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
  "tools": [
   {
    "name": "spawn_agent",
@@ -142,7 +142,7 @@
   },
   {
    "name": "owner_input",
-   "description": "Record, revise or withdraw something you need from the owner without ending your turn; whatever is open when your turn ends is shown to the owner, who answers each request on its own, and never holds the chat. add records a request under a short stable key (adding an open key revises it, so a retry never duplicates); update changes only the fields you pass; resolve records an answer you have without the owner answering it; withdraw closes one with a reason; list reads the open and settled requests. A refused call records nothing. Only the owner settles approval, restart and secret requests. An approval's add claims its work_key (do not call claim_agent_work first) and withdrawing it releases the claim; if another chat owns the action or it already completed, nothing is recorded and the result (held_by_peer or completed) says what to do.",
+   "description": "Record, revise or withdraw something you need from the owner without ending your turn; whatever is open when your turn ends is shown to the owner, who answers each request on its own, and never holds the chat. add records a request under a short stable key (adding an open key revises it, so a retry never duplicates); update changes only the fields you pass; resolve records an answer you have without the owner answering it; withdraw closes one with a reason; list reads the open and settled requests. A refused call records nothing. Only the owner settles approval, restart, edit_mode and secret requests. An approval's add claims its work_key (do not call claim_agent_work first) and withdrawing it releases the claim; if another chat owns the action or it already completed, nothing is recorded and the result (held_by_peer or completed) says what to do.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -163,9 +163,10 @@
        "question",
        "approval",
        "restart",
-       "secret"
+       "secret",
+       "edit_mode"
       ],
-      "description": "add only; default question. approval: prompt, 2-3 options including a decline or defer choice, and work_key. restart: no other fields; the platform derives the exact restart when it is shown and runs it only when the owner presses Restart now, so never restart yourself (read platform-maintenance). secret: title, fields and a prepared consumer command and cwd, or preset owner_credentials; values go only to that consumer, never to you (read secure-input)."
+      "description": "add only; default question. approval: prompt, 2-3 options including a decline or defer choice, and work_key. restart: no other fields; the platform derives the exact restart when it is shown and runs it only when the owner presses Restart now, so never restart yourself (read platform-maintenance). secret: title, fields and a prepared consumer command and cwd, or preset owner_credentials; values go only to that consumer, never to you (read secure-input). edit_mode: only a one-line reason, while a turn says changing Möbius itself is off; the platform asks Turn on / Not now and Turn on saves the switch. When the owner's own typed message in this chat asked for the change, add owner_message too: it allows it in this chat only, with no card."
      },
      "key": {
       "type": "string",
@@ -325,7 +326,27 @@
      "reason": {
       "type": "string",
       "maxLength": 500,
-      "description": "withdraw and resolve: why; for resolve, the evidence."
+      "description": "withdraw and resolve: why; for resolve, the evidence. edit_mode add or update: what the Möbius change is for, one line (at most 200 characters)."
+     },
+     "owner_message": {
+      "type": "object",
+      "description": "edit_mode add only, with its reason: the owner's own message in this chat that asked for the Möbius change, by its chat_id and cid (or index). Citing the same message again returns its record.",
+      "properties": {
+       "chat_id": {
+        "type": "string"
+       },
+       "cid": {
+        "type": "string"
+       },
+       "index": {
+        "type": "integer",
+        "minimum": 0
+       }
+      },
+      "required": [
+       "chat_id"
+      ],
+      "additionalProperties": false
      },
      "answer": {
       "type": "string",
@@ -598,7 +619,7 @@
   },
   {
    "name": "open_item",
-   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page) or mobius-models (Möbius credit and models) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
+   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page) or mobius-models (Möbius credit and models) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -633,7 +654,7 @@
   },
   {
    "name": "list_apps",
-   "description": "List installed apps as id, name and slug. One exact filter (id, slug, name, source_dir, or chat_id) narrows it. Names are not unique: act on the numeric id. with_source_dir adds each app's source directory.",
+   "description": "List installed apps as id, name and slug. One exact filter (id, slug, name, source_dir, or chat_id) narrows it. Names are not unique: act on the numeric id. with_source_dir adds each app's source directory. official lists the official App Store apps instead: check it when the owner wants something a ready-made app could do, before building one, and suggest the app that fits with a link to its store_page, where they can install it.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -654,6 +675,9 @@
       "type": "string"
      },
      "with_source_dir": {
+      "type": "boolean"
+     },
+     "official": {
       "type": "boolean"
      }
     }

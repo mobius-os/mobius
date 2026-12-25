@@ -90,6 +90,16 @@ export function canStartRefusalFreshSession({
   return !embedded && ownerWorkspace
 }
 
+// Continuing past the disk or process floor risks the whole installation, so
+// the server accepts it only from its owner. Being allowed to manage a chat is
+// not enough: a project member may condense their own chat, never lift a floor.
+export function canContinuePastResourceFloor({
+  embedded = false,
+  ownerWorkspace = isOwnerWorkspace(),
+} = {}) {
+  return !embedded && ownerWorkspace
+}
+
 export function refusalActionSentence({ switchModel = false, freshSession = false } = {}) {
   if (switchModel && freshSession) {
     return 'Switch model, then Resume, or start a fresh session from a summary of this chat.'

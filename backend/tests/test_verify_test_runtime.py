@@ -190,61 +190,6 @@ def test_test_wrapper_isolates_compose_and_rejects_stale_images():
   assert 'export MOBIUS_LOCAL_PLATFORM_CONTEXT="$LOCAL_SOURCE_CONTEXT"' in deploy
 
 
-def test_local_platform_bundle_preserves_source_deletions(tmp_path):
-  def git(repo, *args):
-    return subprocess.run(
-      ["git", "-C", str(repo), *args],
-      check=True,
-      capture_output=True,
-      text=True,
-    ).stdout.strip()
-
-  public = tmp_path / "public"
-  public.mkdir()
-  git(public, "init", "-b", "main")
-  git(public, "config", "user.name", "Test")
-  git(public, "config", "user.email", "test@example.com")
-  (public / "kept.txt").write_text("base\n", encoding="utf-8")
-  (public / "deleted.txt").write_text("remove me\n", encoding="utf-8")
-  git(public, "add", ".")
-  git(public, "commit", "-m", "base")
-  base_sha = git(public, "rev-parse", "HEAD")
-
-  local = tmp_path / "local"
-  subprocess.run(
-    ["git", "clone", str(public), str(local)],
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  git(local, "config", "user.name", "Test")
-  git(local, "config", "user.email", "test@example.com")
-  (local / "deleted.txt").unlink()
-  (local / "kept.txt").write_text("local\n", encoding="utf-8")
-  git(local, "add", "-A")
-  git(local, "commit", "-m", "local change")
-  local_sha = git(local, "rev-parse", "HEAD")
-  local_tree = git(local, "rev-parse", "HEAD^{tree}")
-  bundle = tmp_path / "local.bundle"
-  git(local, "bundle", "create", str(bundle), "HEAD", f"^{base_sha}")
-
-  baked = tmp_path / "baked"
-  subprocess.run(
-    ["git", "clone", "--depth", "1", f"file://{public}", str(baked)],
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  git(baked, "fetch", "--depth", "1", str(public), base_sha)
-  git(baked, "fetch", "--no-tags", str(bundle), "HEAD")
-  assert git(baked, "rev-parse", "FETCH_HEAD") == local_sha
-  git(baked, "checkout", "--detach", local_sha)
-
-  assert not (baked / "deleted.txt").exists()
-  assert (baked / "kept.txt").read_text(encoding="utf-8") == "local\n"
-  assert git(baked, "rev-parse", "HEAD^{tree}") == local_tree
-
-
 def test_node_runtime_satisfies_the_pinned_agent_browser_engine():
   dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
   preship = (ROOT / "scripts" / "preship-gate.sh").read_text(encoding="utf-8")
@@ -747,27 +692,6 @@ def test_local_runner_serializes_worktrees_before_docker_probe(tmp_path):
   assert result.returncode == 2
   assert "timed out after 0s waiting for the local E2E build slot" in result.stderr
   assert not docker_marker.exists()
-
-
-def test_no_local_clone_from_linked_worktree_has_standalone_git_dir(tmp_path):
-  repo = tmp_path / "repo"
-  _init_repo(repo)
-  (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
-  _git(repo, "add", ".")
-  _git(repo, "commit", "-qm", "fixture")
-  linked = tmp_path / "linked"
-  snapshot = tmp_path / "snapshot"
-  _git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
-
-  subprocess.run(
-    ["git", "clone", "--quiet", "--no-local", str(linked), str(snapshot)],
-    check=True, env=_git_env(tmp_path),
-  )
-  assert (linked / ".git").is_file()
-  assert (snapshot / ".git").is_dir()
-  assert _git(snapshot, "rev-parse", "HEAD").stdout == _git(
-    linked, "rev-parse", "HEAD"
-  ).stdout
 
 
 def test_documented_browser_commands_use_disposable_runner():

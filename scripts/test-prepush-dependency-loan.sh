@@ -99,7 +99,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from './lib/__tests__/ssrRenderServer.mjs'
 
 test('renders a component through the real Vite configuration', async () => {
-  const vite = await createSsrRenderServer()
+  // A plugin makes the helper start Vite instead of importing the file directly.
+  const vite = await createSsrRenderServer({ plugins: [{ name: 'use-vite' }] })
   try {
     const { default: Greeting } = await vite.ssrLoadModule('/src/Greeting.jsx')
     assert.equal(renderToStaticMarkup(createElement(Greeting)), '<p>ready</p>')

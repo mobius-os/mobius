@@ -2146,8 +2146,8 @@ def _apply_chat_patch(
     # attached to an update resolver or an auto-filed Goal chat.
     existing = _coerce_agent_settings(chat.agent_settings_json)
     lifecycle = {key: existing[key] for key in (
-      "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
-      "recent_context",
+      "_app_update_resolver_batch", "archive_on_goal_complete",
+      chat_archive.FILE_WHEN_FINISHED, "drawer_hidden", "recent_context",
     ) if key in existing}
     provider = chat.provider or "claude"
     try:
@@ -2292,6 +2292,7 @@ def _apply_chat_patch(
           raise HTTPException(
             status_code=409, detail="Restore this chat before pinning it.",
           )
+        chat_archive.keep_pinned_chat(db, chat)
       elif not superseded:
         chat.pinned_at = None
       db.commit()
