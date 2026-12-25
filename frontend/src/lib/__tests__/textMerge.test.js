@@ -32,6 +32,21 @@ test('the same line changed by both keeps my newer typing and reports theirs', (
   assert.deepEqual(merged.clashes, [{ line: 2, mine: 'mine\n', theirs: 'theirs\n' }])
 })
 
+test('for prose, lines both sides added at one place are both kept, theirs first', () => {
+  const both = (from, mine, theirs) => mergeText(from, mine, theirs, { keepBothAdditions: true })
+  assert.deepEqual(both(base, `${base}mine\n`, `${base}theirs\n`), { text: `${base}theirs\nmine\n`, clashes: [] })
+  // Also when the last line had no line break yet, which mine still has not.
+  assert.deepEqual(both('a', 'a\nmine', 'a\ntheirs'), { text: 'a\ntheirs\nmine', clashes: [] })
+  assert.deepEqual(both('', 'mine', 'theirs'), { text: 'theirs\nmine', clashes: [] })
+  assert.equal(both('a\r\nb', 'a\r\nb\r\nmine', 'a\r\nb\r\ntheirs').text, 'a\r\nb\r\ntheirs\r\nmine')
+  // My own addition, already there with theirs after it, is not added again.
+  assert.equal(both(base, `${base}mine\n`, `${base}mine\ntheirs\n`).text, `${base}mine\ntheirs\n`)
+  assert.equal(both(base, `${base}in\n`, `${base}begin\n`).text, `${base}begin\nin\n`)
+  // Changing the same line is still a clash, and so are additions elsewhere.
+  assert.equal(both('a\n', 'mine\n', 'theirs\n').clashes.length, 1)
+  assert.equal(mergeText(base, `${base}mine\n`, `${base}theirs\n`).clashes.length, 1)
+})
+
 test('identical changes on both sides are not a clash', () => {
   assert.deepEqual(mergeText(base, 'a\nX\nc\nd\ne\n', 'a\nX\nc\nd\ne\n').clashes, [])
 })

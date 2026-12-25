@@ -94,6 +94,7 @@ from app.chat_context import (
   _goal_objective,
   _human_elapsed,
   _last_user_message_elapsed,
+  _conversation_since,
   _latest_compaction_brief,
   _strip_report_html,
   recent_chat_summary_order,
@@ -6949,6 +6950,10 @@ async def _run_chat_impl_with_db(
     record_run_grant(chat_id, run_grant)
     room_role = project_agent_access.role_for(db, project) if run_grant else None
     room_project = project if room_role is not None else None
+  # How many of the chat's first messages a shared project's agent never got.
+  room_unseen = 0
+  if room_project is not None:
+    room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7131,6 +7136,11 @@ async def _run_chat_impl_with_db(
   # hand the same history over twice.
   if starts_fresh and not session_retired and run_policy is None:
     compaction_brief = _latest_compaction_brief(chat_row)
+    if compaction_brief and room_unseen:
+      # It covers the whole chat and its note, also what this agent must not
+      # get, so it gets its own part of the conversation instead.
+      compaction_brief = _conversation_since(
+        chat_row, first=room_unseen, history_rows=len(messages) - 1)
     if compaction_brief:
       # A direct handover carries owner and assistant text word for word, so
       # a literal closing tag inside it must not end the block early.
@@ -7546,6 +7556,7 @@ async def _run_chat_impl_with_db(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
         member=room_member.display_name if room_member is not None else None,
+        unseen=room_unseen > 0,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
@@ -7819,6 +7830,10 @@ async def _run_chat_impl_with_db(
       bc=bc, db=db, chat_id=chat_id, run_token=run_token, run_gen=run_gen,
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
+
+  if room_project is not None:
+    project_agent_access.start_in_room(db, chat_id, len(messages) - 1)
+    db.close()
 
   # SDK dispatch: route both Claude and Codex through their official
   # Agent SDK runners.
