@@ -1438,7 +1438,7 @@ def test_steers_into_live_claude_turn_reserves_durable_pending(
 
   assert res.status_code == 202, res.text
   assert res.json()["status"] == "steered"
-  # The split is deferred, so the response says so and echoes the row as the
+  # The split comes later, so the response echoes the row as the
   # still-queued row it is; the client keeps showing it until the cut.
   assert [m["content"] for m in res.json()["pending_messages"]] == [
     "actually use blue"
@@ -2130,7 +2130,8 @@ def test_codex_never_acknowledged_steer_does_not_lock_send_or_stop():
         timeout=1,
       )
       assert first.status_code == 202
-      assert json.loads(first.body)["pending_messages"]
+      accepted = json.loads(first.body)
+      assert accepted["status"] == "steered" and accepted["pending_messages"]
       await asyncio.wait_for(provider_entered.wait(), timeout=1)
 
       # The provider call above is still waiting, yet an ordinary send acquires
@@ -2279,6 +2280,16 @@ def test_stop_wins_steer_race_send_rechecks_idle(
   ]
   assert len(durable) == 1
   assert durable[0] in _read_messages(chat.id)
+
+
+def test_steer_cut_that_stored_no_new_row_still_tells_the_client_to_rebase():
+  from app.chat_event_sink import steered_into_turn_event
+
+  event = steered_into_turn_event(
+    [], pending_revision=3, sealed_items=[], next_assistant_message_id="next",
+  )
+  assert event["messages"] == []
+  assert event["next_assistant_message_id"] == "next"
 
 
 def test_steer_cut_preserves_hidden_carrier_and_owner_row_metadata():

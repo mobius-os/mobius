@@ -17,6 +17,7 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
   )
   const acceptedAt = source.indexOf(
     "if (result?.status === 'steered') {", source.indexOf('async function steerRowsImpl'))
+  assert.ok(acceptedAt >= 0, 'expected the accepted-steer branch')
   const deferred = source.slice(
     acceptedAt, source.indexOf("if (result?.status !== 'steered') {", acceptedAt))
   assert.doesNotMatch(
