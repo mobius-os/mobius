@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from sqlalchemy import or_, update
 from app import models
 from app.prompt_blocks import json_block_data
@@ -117,10 +118,66 @@ def admit_goal(db, chat_id, goal_id, objective, message=None):
       goal.revision += 1
 
 
+TASK_TEXTS = ("title", "completion_condition", "note", "result")
+GOAL_TEXTS = ("checkpoint", "next_action", "result")
+_FROM_BEFORE = "From before the project was shared"
+
+
+def as_agent_reads(db, goal):
+  """The Goal as its chat's own agent may read it: whole, except in a shared
+  project. That agent runs locked down, and an agent with the owner's whole
+  reach may have written the plan before, so it gets the objective, the steps'
+  ids and states, and only the texts it wrote itself (``stage_room_texts``).
+  People still see everything."""
+  from app.project_agent_access import room_access
+  access = room_access(db, goal.chat_id)
+  if access is None:
+    return goal
+  saved = goal.room_texts or {}
+  own = saved["texts"] if saved.get("access") == access else {}
+  own_goal = own.get("", ())
+  hold = goal.hold_json
+  if isinstance(hold, dict) and hold.get("reason") and "hold" not in own_goal:
+    hold = {**hold, "reason": _FROM_BEFORE}
+  plan = goal.plan_json
+  if isinstance(plan, dict) and isinstance(plan.get("tasks"), list):
+    plan = {**plan, "tasks": [{
+      "title": _FROM_BEFORE,
+      **{key: value for key, value in task.items()
+         if key not in TASK_TEXTS or key in own.get(task["id"], ())},
+    } for task in plan["tasks"]]}
+  return SimpleNamespace(
+    id=goal.id, chat_id=goal.chat_id, objective=goal.objective, status=goal.status,
+    revision=goal.revision, hold_json=hold, plan_json=plan,
+    **{key: getattr(goal, key) if key in own_goal else None for key in GOAL_TEXTS},
+  )
+
+
+def stage_room_texts(db, run, goal, tasks, values) -> None:
+  """Add to the Goal update ``values`` which texts its chat's agent writes with
+  it, when that agent runs in a shared project."""
+  from app.project_agent_access import room_access
+  access = room_access(db, goal.chat_id)
+  if access is None or run.chat_id != goal.chat_id:
+    return
+  saved = goal.room_texts or {}
+  own = {key: set(fields) for key, fields in saved["texts"].items()} \
+    if saved.get("access") == access else {}
+  for task in tasks or ():
+    own.setdefault(task["id"], set()).update(key for key in TASK_TEXTS if key in task)
+  written = {key for key in GOAL_TEXTS if values.get(key)}
+  if values.get("hold_json"):
+    written.add("hold")
+  own.setdefault("", set()).update(written)
+  values["room_texts"] = {
+    "access": access, "texts": {key: sorted(fields) for key, fields in own.items()},
+  }
+
+
 def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=False):
   """The Goal view; ``brief`` shows the per-turn copy within its display limits."""
   from app.goal_context import fit_brief, project_goal
-  payload = project_goal(goal, task_id, role=role)
+  payload = project_goal(as_agent_reads(db, goal), task_id, role=role)
   if role == "coordinator":
     from app.delegations import uncounted_goal_helper_notice
     notice = uncounted_goal_helper_notice(db, goal.chat_id)
@@ -645,6 +702,7 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
       values["checkpoint"] = checkpoint
     if next_action is not None:
       values["next_action"] = next_action
+  stage_room_texts(db, run, goal, tasks, values)
   # The completion CAS is the linearization point: a source that resolves
   # after the friendly blocker read but before this write must still win.
   # Retire only after the guarded terminal transition, never before its check.

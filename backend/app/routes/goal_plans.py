@@ -296,6 +296,24 @@ def _goal_summary(db: Session, goal) -> dict[str, Any]:
   }
 
 
+def _agent_answer(db: Session, run, goal, plan) -> dict[str, Any]:
+  """update_goal's answer to the chat's own agent, ``plan`` being the whole
+  one. In a shared project it leaves out what the owner's agent wrote or
+  started before (``as_agent_reads``)."""
+  from app.goals import as_agent_reads
+  seen = as_agent_reads(db, goal)
+  summary = _goal_summary(db, seen)
+  if seen is not goal:
+    from app.models import Chat
+    plan = serialize_plan(db, run, seen)
+    own = f"project:{db.query(Chat.project_id).filter(Chat.id == goal.chat_id).scalar()}:"
+    for key in ("held_work_keys", "completable_work_keys"):
+      summary[key] = [work_key for work_key in summary[key] if work_key.startswith(own)]
+    if plan is not None:
+      plan["delegations"] = []
+  return {"goal": summary, "plan": plan}
+
+
 async def _attach_run_to_goal(db: Session, chat_id: str, principal: Principal,
                               goal_id: str | None, *, deferring: bool = False):
   """Return this attempt's Goal rows, attaching the attempt when needed.
@@ -447,7 +465,7 @@ async def update_goal(
     rows = presented_goal_rows(db, chat_id)
     if rows is None:
       return {"goal": None, "plan": None}
-    return {"goal": _goal_summary(db, rows[1]), "plan": serialize_plan(db, *rows)}
+    return _agent_answer(db, *rows, serialize_plan(db, *rows))
   from app import chat_queue
   from app.goals import update_goal_record
   record = None
@@ -487,7 +505,7 @@ async def update_goal(
   elif record is not None and record.get("status") == "stopped":
     from app.agent_coordination import settle_claims_with_owner
     await settle_claims_with_owner(chat_id)
-  return {"goal": _goal_summary(db, goal), "plan": plan}
+  return _agent_answer(db, run, goal, plan)
 
 
 class HelperTaskUpdateRequest(BaseModel):

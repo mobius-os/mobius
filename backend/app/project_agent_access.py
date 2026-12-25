@@ -159,6 +159,15 @@ def trust(db: Any, project: Any) -> None:
   sharing_changed(str(project.id))
 
 
+def room_access(db: Any, chat_id: str) -> str | None:
+  """``_room_access`` of the chat with this id, without loading its messages."""
+  from app import models
+  chat = db.query(models.Chat.project_id, models.Chat.created_by_app_id).filter(
+    models.Chat.id == chat_id,
+  ).first()
+  return None if chat is None else _room_access(db, chat)
+
+
 def role_for(db: Any, project: Any) -> AgentRole | None:
   """The role a project's agents run confined by: None (full access) unless
   the project is confined."""
