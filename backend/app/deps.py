@@ -146,8 +146,6 @@ class ProjectPrincipal:
   project_id: str | None = None
   member_id: str | None = None
   display_name: str | None = None
-  # The membership's ``token_epoch`` this pass was given for.
-  member_epoch: int | None = None
 
   @property
   def is_owner(self) -> bool:
@@ -500,7 +498,6 @@ def resolve_project_principal(token: str, db: Session) -> ProjectPrincipal:
     project_id=str(member.project_id),
     member_id=str(member.id),
     display_name=str(member.display_name),
-    member_epoch=member_epoch,
   )
 
 

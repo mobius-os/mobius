@@ -314,7 +314,7 @@ async def send_handle_invite(
 
   def tie_to_place(hosts: set[str]) -> None:
     """Whoever uses the invitation does so from one of ``hosts``. When that is
-    a single Möbius already in the project, it opens the place it has. The
+    a single Möbius already in the project, it takes over the place it has. The
     lock keeps a member from naming another Möbius in between."""
     db.commit()
     db.execute(text("BEGIN IMMEDIATE"))
@@ -485,19 +485,6 @@ def _for_handle(invite: models.ProjectInvite) -> bool:
   return invite.kind == "handle"
 
 
-def _void_earlier_access(db: Session, member: models.ProjectMember, now: datetime) -> None:
-  """Staged in the caller's transaction: every way into this place given
-  before now stops working. Those are its passes, repeating the answer to an
-  invitation already spent on it, and the chats still open with it."""
-  member.token_epoch += 1
-  db.query(models.ProjectInviteRedemption).filter(
-    models.ProjectInviteRedemption.member_id == member.id,
-  ).delete(synchronize_session=False)
-  db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.project_member_id == member.id, models.ChatEmbedGrant.revoked_at.is_(None),
-  ).update({models.ChatEmbedGrant.revoked_at: now}, synchronize_session=False)
-
-
 @router.post("/redeem", dependencies=[Depends(reject_cross_site)])
 def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   """Spend a handle invitation once; repeat the answer to whoever spent it.
@@ -508,10 +495,10 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   a retry with the same key gets a fresh pass for the same membership, with
   the same expiry, rather than a 410 for an invitation it already spent.
 
-  Someone who already has a place in the project gets that one back, with
-  everything that opened it before void (``_void_earlier_access``): a leave
-  still on its way from the time before can no longer end it. A second place
-  of theirs ends, and its chats move to this one.
+  Accepting always makes a new membership. One is never opened again: what
+  was given or is still under way for an earlier one names a membership that
+  has ended, whoever holds it. Someone who already has a place in the project
+  finds its chats in the new one.
   """
   joined = False
   ended: set[str] = set()
@@ -544,28 +531,32 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       if invite.expires_at <= now:
         raise HTTPException(410, GONE)
       handle = (invite.invitee_name or "")[1:33] or None
-      member = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
-      if member is not None and member.revoked_at is None:
-        _void_earlier_access(db, member, now)
-        # In the project twice, from before accepting again opened the place
-        # they had: only this one stays, with the chats of both. A pass to
-        # another one could still leave, which would end this one too.
-        ended = other_places(db, member)
-        project_guest_chats.hand_over(db, ended, str(member.id))
-        stage_end_places(db, ended)
-      else:
-        joined = True
+      place = db.get(models.ProjectMember, invite.accepted_member_id) if invite.accepted_member_id else None
+      if place is not None and place.revoked_at is not None:
+        place = None
+      joined = place is None
+      member = models.ProjectMember(
+        id=str(uuid.uuid4()), project_id=project.id,
+        display_name=invite.invitee_name, role=MEMBER_ROLE,
+        token_epoch=0, joined_at=now, handle=handle,
+      )
+      if joined:
         # Whoever had this @handle before, or the same person on a Möbius that
         # nothing here ties to them.
         ended = {str(row.id) for row in live_handle_members(db, project.id, handle)}
-        stage_end_places(db, ended)
-        member = models.ProjectMember(
-          id=str(uuid.uuid4()), project_id=project.id,
-          display_name=invite.invitee_name, role=MEMBER_ROLE,
-          token_epoch=0, joined_at=now, handle=handle,
-        )
-        db.add(member)
+      else:
+        ended = {str(place.id)} | other_places(db, place)
+        member.relay_url, member.relay_secret_sealed = place.relay_url, place.relay_secret_sealed
+      db.add(member)
       db.flush()
+      if not joined:
+        project_guest_chats.hand_over(db, ended, str(member.id))
+        # Another invitation not used yet takes over this place in turn.
+        db.query(models.ProjectInvite).filter(
+          models.ProjectInvite.accepted_member_id.in_(ended),
+          models.ProjectInvite.kind == "handle", models.ProjectInvite.consumed_at.is_(None),
+        ).update({models.ProjectInvite.accepted_member_id: member.id}, synchronize_session=False)
+      stage_end_places(db, ended)
       invite.consumed_at = now
       invite.accepted_member_id = member.id
       db.add(models.ProjectInviteRedemption(

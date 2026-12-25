@@ -56,8 +56,8 @@ def register_agent_relay(
   A plain def: the address check resolves DNS and the save commits, both in
   a worker thread rather than on the event loop.
 
-  Which Möbius is theirs is the member's own word. An invitation that opens
-  their place was delivered to the one they named before (``/send``), so naming
+  Which Möbius is theirs is the member's own word. An invitation that takes
+  over their place was delivered to the one they named before (``/send``), so naming
   another cuts that tie: it starts a new place instead."""
   if principal.is_owner or not principal.member_id:
     raise HTTPException(403, "Only a project guest registers a relay.")

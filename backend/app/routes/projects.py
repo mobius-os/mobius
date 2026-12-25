@@ -2327,7 +2327,7 @@ def withdraw_handle_invites(
 def live_handle_members(db: Session, project_id: str, handle: str | None):
   """The project's live memberships of one @handle, the newest first: one at
   most, except where someone accepted two invitations before the second
-  opened the place they already had."""
+  replaced the place they already had."""
   return db.query(models.ProjectMember).filter(
     models.ProjectMember.project_id == project_id,
     models.ProjectMember.handle.isnot(None),
@@ -2506,21 +2506,15 @@ def notify_member_change(
 
 
 def end_project_membership(
-  db: Session, project_id: str, member: models.ProjectMember, *, left_at_epoch: int | None = None,
+  db: Session, project_id: str, member: models.ProjectMember, *, by_owner: bool = True,
 ) -> bool:
   """End one person's membership: the owner removed them, which also ends any
   other way in their @handle has (a second membership, an invitation not used
-  yet), or they left (``project_member_access``; ``left_at_epoch`` is the
-  ``token_epoch`` of the pass they left with), which ends only the place that
-  pass opens: a leave can arrive long after they left, and the owner may have
-  invited them again since. False when it had already ended meanwhile, by
-  another tab or the other of the two: that one ended it, and said so. False
-  too for a leave overtaken by their coming back, which ends nothing. From a
-  synchronous route."""
-  by_owner = left_at_epoch is None
-  if not by_owner and not stage_end_places(db, {str(member.id)}, at_epoch=left_at_epoch):
-    db.rollback()
-    return False
+  yet), or they left (``project_member_access``), which ends only this one:
+  a leave can arrive long after they left, and the owner may have invited them
+  again since. False when it had already ended meanwhile, by another tab, the
+  other of the two or their coming back: that one ended it, and said so. From
+  a synchronous route."""
   places = {str(member.id)}
   if by_owner and member.handle:
     places |= {str(row.id) for row in live_handle_members(db, project_id, member.handle)}
@@ -2529,23 +2523,19 @@ def end_project_membership(
   _revoke_member_links(db, str(member.id))
   db.commit()
   db.refresh(member)
-  if by_owner and not ended:
+  if not ended:
     return False
   places_ended(project_id, places)
   return True
 
 
-def stage_end_places(db: Session, places: set[str], *, at_epoch: int | None = None) -> int:
+def stage_end_places(db: Session, places: set[str]) -> int:
   """Staged in the caller's transaction: these memberships end. Every token
   one was ever given, renewals included, stops working at once
-  (``deps.resolve_project_principal``). Returns how many were still live
-  (``at_epoch``: and still at that ``token_epoch``)."""
-  live = db.query(models.ProjectMember).filter(
+  (``deps.resolve_project_principal``). Returns how many were still live."""
+  return db.query(models.ProjectMember).filter(
     models.ProjectMember.id.in_(places), models.ProjectMember.revoked_at.is_(None),
-  )
-  if at_epoch is not None:
-    live = live.filter(models.ProjectMember.token_epoch == at_epoch)
-  return live.update({
+  ).update({
     models.ProjectMember.revoked_at: now_naive_utc(),
     models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
   }, synchronize_session=False)

@@ -15,6 +15,7 @@ import pytest
 
 from app import agent_relay, models, remote_project_access
 from app.config import get_settings
+from app.database import SessionLocal
 from app.routes import project_agent_relay, project_member_access, remote_projects
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
@@ -179,7 +180,7 @@ def test_accepting_again_opens_the_place_they_have_with_its_private_chats(client
 
 def _join_twice(client, auth, db, peers, project, monkeypatch):
   """Two memberships of one person, and two accepted invitations on their own
-  Möbius: what accepting twice left before the second one opened the same place."""
+  Möbius: what accepting twice left before the second one replaced the place."""
   first = _join(client, auth, peers, project)
   with monkeypatch.context() as before:
     before.setattr(invites, "live_handle_members", lambda *_: [])
@@ -285,7 +286,7 @@ def test_an_invitation_sent_while_a_mobius_is_being_registered_is_untied_too(
 
 
 def test_removing_someone_who_is_in_twice_ends_every_way_in(client, auth, db, peers, project):
-  """Two memberships of one @handle, from before a second acceptance opened
+  """Two memberships of one @handle, from before a second acceptance replaced
   the place they already had, and an invitation they have not answered."""
   invite_id = _join(client, auth, peers, project)
   token = _token(db, invite_id)
@@ -324,7 +325,7 @@ def test_someone_new_to_a_handle_never_gets_the_earlier_persons_place(client, au
   assert len(places) == 2 and sum(place.revoked_at is None for place in places) == 1
 
 
-def test_a_place_no_mobius_is_known_for_is_not_reopened_by_its_handle(client, auth, db, peers, project):
+def test_a_place_no_mobius_is_known_for_is_not_taken_over_by_its_handle(client, auth, db, peers, project):
   peers["offline"] = ("/agent-relay",)
   first = _token(db, _join(client, auth, peers, project))
   _join(client, auth, peers, project)
@@ -332,9 +333,9 @@ def test_a_place_no_mobius_is_known_for_is_not_reopened_by_its_handle(client, au
   assert _people(client, auth, project) == (["@bob"], [])
 
 
-def test_an_earlier_person_has_no_way_back_into_a_place_that_was_opened_again(client, auth, db, peers, project):
+def test_an_earlier_person_has_no_way_back_into_a_place_someone_else_took_over(client, auth, db, peers, project):
   """The Möbius a member names as theirs is their own word: the earlier Bob
-  named the one @bob passed to, so the new Bob opens the place he had."""
+  named the one @bob passed to, so the new Bob takes over the place he had."""
   earlier = _join(client, auth, peers, project)
   [spent] = peers["spent"]
   pass_before = {"Authorization": f"Bearer {_token(db, earlier)}"}
@@ -356,7 +357,70 @@ def test_an_earlier_person_has_no_way_back_into_a_place_that_was_opened_again(cl
   assert len(_people(client, auth, project)[0]) == 1
   assert client.get(f"/api/projects/{project}", headers=pass_before).status_code == 401
   assert client.post("/api/project-invites/redeem", json=spent).status_code == 410
-  assert client.get(f"/api/chats/{chat}", headers=open_chat).status_code == 401
+  # The chat moved with the place, and the earlier session has no part in it.
+  assert client.get(f"/api/chats/{chat}", headers=open_chat).status_code == 403
+
+
+@pytest.mark.parametrize("path, body", [
+  ("member-access/renew", None),
+  ("agent-relay", {"url": "https://earlier-bob.example/relay", "secret": "e" * 43}),
+  ("guest-chats", {}),
+  ("guest-chats/{chat}/embed-capability", {"instance_id": "guest-instance-0001"}),
+  ("member-access/leave", None),
+])
+def test_an_earlier_pass_let_in_just_before_accepting_reaches_nothing_after_it(
+  client, auth, db, peers, project, path, body,
+):
+  """The pass was checked, and the rest of its request runs once the place
+  has gone to whoever accepted."""
+  from app.deps import get_project_principal, resolve_project_principal
+  first = _join(client, auth, peers, project)
+  chat, before = _chat(client, auth, first), _token(db, first)
+  _send(client, auth, peers, project)
+  back = []
+
+  def let_in():
+    with SessionLocal() as own:
+      principal = resolve_project_principal(before, own)
+    client.app.dependency_overrides.pop(get_project_principal)
+    back.append(_accept(client, auth, peers))
+    return principal
+
+  client.app.dependency_overrides[get_project_principal] = let_in
+  try:
+    answer = client.post(f"/api/projects/{project}/{path.format(chat=chat)}", json=body)
+  finally:
+    client.app.dependency_overrides.pop(get_project_principal, None)
+  if answer.status_code == 200 and "access_token" in answer.json():
+    assert _opens(client, project, answer.json()["access_token"]) == 401
+  elif answer.status_code == 200 and "capability" in answer.json():
+    session = client.post(
+      "/api/app-chat-embeds/session", json=body, headers={"Authorization": f"Bearer {answer.json()['capability']}"},
+    )
+    assert session.status_code == 401
+  db.expire_all()
+  [place] = db.query(models.ProjectMember).filter_by(project_id=project, revoked_at=None)
+  assert urlsplit(place.relay_url).netloc == HOST
+  assert _chats(client, auth, back[0]) == [chat]
+
+
+def test_a_second_invitation_accepted_after_the_first_keeps_the_place_and_chats(client, auth, db, peers, project):
+  """Both were delivered to the Möbius that has the place."""
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  sent = [_send(client, auth, peers, project)]
+  other = models.ProjectInvite(
+    id="other", project_id=project, token_hash="0" * 64, invitee_name="@bob", kind="handle", role="maintainer",
+    accepted_member_id=db.get(models.ProjectInvite, sent[0]).accepted_member_id,
+    expires_at=now_naive_utc() + timedelta(days=1),
+  )
+  db.add(other)
+  db.commit()
+  back = _accept(client, auth, peers)
+  assert _chats(client, auth, back) == [chat]
+  db.expire_all()
+  [place] = db.query(models.ProjectMember).filter_by(project_id=project, revoked_at=None)
+  assert db.get(models.ProjectInvite, "other").accepted_member_id == place.id
 
 
 def test_accepting_before_the_delivery_has_answered_opens_the_place_they_have(client, auth, db, peers, project, monkeypatch):
