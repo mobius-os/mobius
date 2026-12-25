@@ -28,40 +28,6 @@
 .project-git__summary.is-ready > span { color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
 .project-git__summary.is-warn { border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 32%, var(--border-light)); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 7%, transparent); }
 .project-git__summary.is-warn > span { color: var(--bg); background: var(--warning); }
-.project-git__summary.is-info > span { color: var(--accent-fg); background: var(--accent); }
-
-/* Shared button looks: one filled primary, quiet outlines for the rest. */
-.project-git__connect > button,
-.project-git__guidance > button,
-.project-git__actions button,
-.project-git__push-review button,
-.project-git__empty button {
-  min-height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  padding: 0 16px; border: 1px solid var(--border); border-radius: 10px;
-  color: var(--text); background: transparent;
-  font: inherit; font-size: 14px; font-weight: 500; white-space: nowrap; cursor: pointer;
-}
-.project-git__actions button, .project-git__push-review button { min-height: 36px; }
-:is(.project-git__connect > button, .project-git__guidance > button, .project-git__actions button, .project-git__push-review button, .project-git__empty button):hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-}
-.project-git__connect > button[type="submit"]:not(.is-secondary),
-.project-git__guidance > button,
-.project-git__actions button.is-primary,
-.project-git__push-review button.is-primary {
-  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600;
-}
-.project-git__connect > button[type="submit"]:not(.is-secondary):hover:not(:disabled),
-.project-git__guidance > button:hover:not(:disabled),
-.project-git__actions button.is-primary:hover:not(:disabled),
-.project-git__push-review button.is-primary:hover:not(:disabled) {
-  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
-}
-/* The alternative "connect an existing one" stays a quiet outline. */
-.project-git__connect > button.is-secondary {
-  border-color: var(--border); color: var(--text); background: transparent;
-}
-.project-git button:disabled { opacity: .5; cursor: default; }
 
 /* Section headings with a small tag on the right. */
 .project-git__section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -72,21 +38,11 @@
   color: var(--muted); font-size: 12px;
 }
 .project-git__guidance p { margin: 4px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
-.project-git__guidance > button { margin-top: 14px; }
+.project-git__guidance > .m-btn { margin-top: 14px; }
 
 /* Name field and its button side by side. */
-.project-git__connect { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; }
+.project-git__connect { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; gap: 6px 10px; }
 .project-git__connect label { grid-column: 1 / -1; font-size: 13px; font-weight: 600; line-height: 1.3; }
-.project-git__connect > div {
-  min-height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 10px; background: transparent;
-}
-.project-git__connect > div:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-git__connect > div > svg { flex: none; color: var(--muted); }
-.project-git__connect input {
-  min-width: 0; flex: 1; border: 0; outline: 0;
-  color: var(--text); background: transparent; font: inherit; font-size: 14px;
-}
 .project-git__boundary { margin: 10px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 
 /* The connected repository and its branch. */
@@ -130,16 +86,12 @@
 .project-git__commits span { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .project-git__review-note { margin: 10px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 
-.project-git__notice {
-  margin: 12px 0 0; padding: 10px 12px; border-radius: 10px;
-  color: var(--green-text); background: color-mix(in srgb, var(--green) 9%, transparent); font-size: 13px; line-height: 1.45;
-}
 .project-git__empty { margin: 0; padding: 18px 0; color: var(--muted); font-size: 14px; }
-.project-git__empty button { margin-top: 10px; }
+.project-git__empty .m-btn { margin-top: 10px; }
 
 /* Narrow screens: field and button stack, buttons stay finger-sized. */
 @media (max-width: 520px) {
   .project-git__connect { grid-template-columns: minmax(0, 1fr); }
-  .project-git__connect > button { justify-self: start; }
-  .project-git__connect > div, .project-git button { min-height: 44px; }
+  .project-git__connect > .m-btn { justify-self: start; }
+  .project-git__connect > .m-input-box { min-height: 44px; }
 }

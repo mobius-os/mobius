@@ -20,12 +20,10 @@
 }
 
 /* Only a default, in :where(), so any class that sets a button's type wins:
-   Möbius's shared parts (sidebar rows, ui/Button.css) and Projects' own. */
+   Möbius's shared parts (sidebar rows, ui/Button.css, ui/Input.css) and
+   Projects' own. */
 :where(.projects-directory, .project-workspace) button:not(:where(.project-settings *)) { font: inherit; }
-.projects-directory input,
-.projects-directory select,
-.project-workspace input:not(:where(.project-settings *)),
-.project-workspace textarea:not(:where(.project-settings *)) { font: inherit; }
+:where(.projects-directory, .project-workspace) :where(input, select, textarea):not(:where(.project-settings *)) { font: inherit; }
 
 .projects-directory__header {
   min-height: 52px;
@@ -37,13 +35,10 @@
 }
 .projects-directory__header { position: relative; z-index: 10; }
 
-
 .projects-directory h1,
 .projects-directory h2,
 .project-workspace h1,
 .project-workspace h2 { margin: 0; color: var(--text); }
-
-
 
 .projects-directory__actions {
   min-width: 0;
@@ -52,8 +47,8 @@
   gap: 6px;
 }
 .projects-directory__tool {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -66,47 +61,50 @@
 .projects-directory__tool:hover,
 .projects-directory__tool[aria-expanded="true"] { background: var(--surface); }
 .projects-directory__actions .projects-add-menu { margin-left: 6px; }
-/* Every Projects menu's rows are the size of the Möbius sidebar's menu rows
-   (Drawer.css .drawer__item-action-item); each menu adds only its place. */
+/* Every Projects menu is the Möbius sidebar's row menu (Drawer.css
+   .drawer__item-action-menu): the same inset, row, icon and hover. Its fill,
+   edge, corner and shadow are the shared ones (ui/Menu.css); each menu below
+   adds only its place. */
+.project-menu__popover,
+.projects-sort__menu,
+.project-finder__add-menu,
+.project-tree__menu,
+.project-artifacts__menu .m-menu,
+.project-toolbar__menu .m-menu { padding: 6px; }
 .project-menu__popover button,
 .projects-sort__menu button,
 .project-finder__add-menu button,
 .project-tree__menu button,
 .project-artifacts__menu .m-menu__row,
-.project-toolbar__menu .m-menu__row { min-height: 36px; padding: 0 10px; font: inherit; font-size: 13px; }
+.project-toolbar__menu .m-menu__row { width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+:is(.project-menu__popover, .project-finder__add-menu, .project-tree__menu, .project-artifacts__menu, .project-toolbar__menu) :is([role^="menuitem"], .project-menu__danger) svg { flex: 0 0 auto; opacity: .85; }
+:is(.project-menu__popover, .project-tree__menu, .project-artifacts__menu) .project-menu__danger { color: var(--danger-text, var(--danger)); }
+@media (hover: hover) and (pointer: fine) {
+  .project-menu__popover button:hover,
+  .projects-sort__menu button:hover,
+  .project-finder__add-menu button:hover,
+  .project-tree__menu button:hover,
+  .project-artifacts__menu .m-menu__row:hover:not(:disabled),
+  .project-toolbar__menu .m-menu__row:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 68%, transparent); }
+}
 @media (max-width: 720px) {
   .project-menu__popover button,
   .projects-sort__menu button,
   .project-finder__add-menu button,
   .project-tree__menu button,
   .project-artifacts__menu .m-menu__row,
-  .project-toolbar__menu .m-menu__row { min-height: 44px; padding: 0 11px; font-size: 14px; }
+  .project-toolbar__menu .m-menu__row { min-height: 44px; padding: 9px 11px; font-size: 14px; }
 }
 .projects-sort { position: relative; }
 .projects-sort__menu {
-  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .28);
   position: absolute;
   z-index: 30;
   top: calc(100% + 6px);
   right: 0;
   width: 200px;
-  padding: 5px;
 }
 .projects-sort__heading { padding: 7px 10px 5px; color: var(--muted); font-size: 12px; }
-.projects-sort__menu button {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-.projects-sort__menu button:hover { background: var(--surface-2); }
-.projects-sort__menu button svg { color: var(--accent); }
+.projects-sort__menu button svg { flex: none; margin-left: auto; }
 
 .project-icon-button {
   width: 36px;
@@ -131,59 +129,39 @@
 .project-menu > .project-icon-button[aria-expanded="true"] { background: var(--surface-2); }
 
 .project-menu__popover {
-  --own-menu-radius: 11px;
-  --own-menu-shadow: 0 10px 28px rgba(0, 0, 0, .2);
   position: absolute;
   z-index: 20;
   top: calc(100% + 7px);
   left: 0;
   min-width: 168px;
   display: grid;
-  gap: 2px;
-  padding: 5px;
+  gap: 1px;
 }
-
-.project-menu__popover button {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-
-.project-menu__popover button:hover,
-.project-menu__popover button:focus-visible { background: var(--surface-2); }
-.project-menu__popover .project-menu__danger { color: var(--danger); }
 
 .project-menu__scrim { display: none; }
 .project-actions__popover {
   position: fixed;
   top: auto;
   left: auto;
-  min-width: 216px;
+  width: 224px;
   z-index: 82;
 }
 .project-actions__heading {
   display: grid;
   gap: 2px;
-  padding: 7px 9px 8px;
+  margin: 0 4px 5px;
+  padding: 6px 6px 9px;
   border-bottom: 1px solid var(--border-light);
-  margin-bottom: 2px;
 }
 .project-actions__heading strong {
-  max-width: 240px;
   overflow: hidden;
   color: var(--text);
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 650;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .project-actions__heading small {
-  max-width: 250px;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;
@@ -228,14 +206,15 @@
 }
 .project-actions__error {
   margin: 0 9px 5px;
-  color: var(--danger);
+  color: var(--danger-text);
   font-size: 12px;
   line-height: 1.4;
 }
-.project-actions__confirm { display: grid; gap: 2px; }
+.project-actions__confirm { display: grid; gap: 6px; padding: 2px; }
+.project-actions__confirm button { justify-content: center; border: 1px solid var(--border-light); text-align: center; }
 .project-actions__confirm p {
   margin: 3px 9px;
-  color: var(--danger);
+  color: var(--danger-text);
   font-size: 12px;
   line-height: 1.4;
 }
@@ -248,19 +227,7 @@
   scrollbar-width: var(--shell-scrollbar-width, none);
 }
 
-.projects-empty button,
-.project-document__empty button {
-  min-height: 38px;
-  padding: 0 13px;
-  border: 0;
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--btn-fill, var(--surface-2));
-  box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  font-weight: 600;
-  cursor: pointer;
-}
-.projects-error { margin: 10px clamp(12px, 2vw, 20px); color: var(--danger); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.projects-error { margin: 10px clamp(12px, 2vw, 20px); color: var(--danger-text); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .projects-directory__scroll > .projects-error { margin-left: 0; }
 .projects-empty {
   min-height: 170px;
@@ -345,7 +312,6 @@
 }
 .projects-collection__row { gap: 2px; padding-right: 10px; }
 
-
 /* The options trigger keeps its slot while hidden, so a pin never shifts
    under the pointer when the options appear beside it on hover. */
 .projects-collection__row .project-actions > .project-icon-button {
@@ -360,7 +326,7 @@
 .projects-collection__row .project-actions > .project-icon-button[aria-expanded="true"] {
   visibility: inherit;
 }
-.projects-collection__row--editing { border-color: var(--accent); }
+
 .projects-collection__copy strong { min-width: 0; }
 .projects-collection__rename {
   flex: 1;
@@ -372,33 +338,8 @@
   padding: 6px 8px;
 }
 .projects-collection__rename > label { flex: 1; min-width: 80px; display: grid; gap: 2px; }
-.projects-collection__rename input {
-  width: 100%;
-  height: 36px;
-  padding: 0 9px;
-  border: 1px solid var(--accent);
-  border-radius: 8px;
-  outline: 0;
-  color: var(--text);
-  background: transparent;
-  box-shadow: 0 0 0 2px var(--accent-dim);
-}
-.projects-collection__rename label small { color: var(--danger); font-size: 13px; line-height: 1.4; }
-.projects-collection__rename > button {
-  min-height: 34px;
-  padding: 0 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background: transparent;
-  cursor: pointer;
-}
-.projects-collection__rename > button[type="submit"] {
-  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  color: var(--text);
-  background: var(--btn-fill, var(--surface-2));
-  font-weight: 600;
-}
+.projects-collection__rename .m-input { min-height: 36px; padding-block: 5px; }
+.projects-collection__rename label small { color: var(--danger-text); font-size: 13px; line-height: 1.4; }
 /* A phone or narrow pane: the project's bar, the height of the Möbius bar it
    stands in for, with the drawer opening below it. */
 .project-workspace--compact { --project-bar-height: 46px; }
@@ -412,7 +353,6 @@
   padding: 0 8px 0 4px;
   border-bottom: 1px solid var(--border-light);
 }
-.project-workspace__bar .project-nav__icon { width: 44px; height: 44px; color: var(--text); }
 /* A link guest has nowhere further back than the project's list. */
 .project-workspace__bar .project-nav__name:first-child { padding-left: 12px; }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
@@ -420,14 +360,14 @@
   width: 100%;
   height: 32px;
   padding: 0 8px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
   border-radius: 7px;
   outline: 0;
   color: var(--text);
   background: transparent;
   font-size: 13px;
   font-weight: 600;
-  box-shadow: 0 0 0 2px var(--accent-dim);
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 .project-workspace__view { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
 /* The project's sidebar beside its page; below COMPACT_WIDTH the sidebar is a
@@ -439,8 +379,9 @@
 .project-workspace__frame > .project-nav { flex: 0 0 min(var(--desktop-sidebar-width, 320px), 34%); min-width: 232px; }
 .project-workspace__page { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .project-workspace__results { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 28px 40px; }
-.project-workspace__results > .settings-subhead__title { margin-bottom: 14px; }
-.project-workspace__results > .project-artifacts { max-width: 760px; }
+/* Centred like Settings; the doubled class outranks the title margin reset above. */
+.project-workspace .project-workspace__results > * { max-width: 760px; margin-inline: auto; }
+.project-workspace .project-workspace__results > .settings-subhead__title { margin-bottom: 14px; }
 .project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
 /* The project's own tabs: the Möbius tab strip's look (.shell__tabstrip and
    .shell__tab), above the tab in front. Chats and results stay mounted while
@@ -451,10 +392,6 @@
 .project-tabs__panel > * { flex: 1 1 auto; min-height: 0; }
 .project-tabs__body > [hidden] { display: none; }
 .project-tabs__waiting { flex: 1 1 auto; min-height: 0; }
-.project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:12px;font-weight:600;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-@container project-workspace (max-width: 520px) {
-  .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
-}
 .app-source-workspace__bar {
   min-height: 43px;
   flex: 0 0 auto;
@@ -487,40 +424,6 @@
   white-space: nowrap;
 }
 .app-source-workspace__identity small { color: var(--muted); font-size: 12px; }
-.app-source-workspace__open {
-  min-height: 30px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 9px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background: var(--surface);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.app-source-workspace__open:hover { background: var(--surface-2); }
-.app-source-workspace__open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.project-build-button {
-  min-height: 36px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 11px;
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-light));
-  border-radius: 9px;
-  color: var(--text);
-  background: var(--accent-dim);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.project-build-button:hover { filter: brightness(1.08); }
-.project-build-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-actions--context-only { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; }
 .project-preview { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
@@ -535,9 +438,7 @@
 .project-document__empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 28px; color: var(--muted); text-align: center; }
 .project-document__empty h2 { font-size: 18px; }
 .project-document__empty p { max-width: 46ch; margin: 0; line-height: 1.5; }
-.projects-directory button:disabled,
-.project-workspace button:disabled { cursor: default; opacity: .5; }
-
+:is(.projects-directory, .project-workspace) button:not(:where(.m-btn, .settings__btn)):disabled { cursor: default; opacity: .5; }
 
 .project-finder__conflict {
   display: flex;
@@ -552,18 +453,6 @@
 .project-finder__conflict strong { font-size: 13px; font-weight: 600; }
 .project-finder__conflict span { color: var(--muted); font-size: 12px; line-height: 1.4; }
 .project-finder__conflict > div:last-child { display: flex; flex: 0 0 auto; gap: 5px; }
-.project-finder__conflict button {
-  min-height: 32px;
-  padding: 0 9px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  color: var(--text);
-  background: transparent;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.project-finder__conflict button:first-child { border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); color: var(--text); background: var(--btn-fill, var(--surface-2)); font-weight: 600; }
 /* Typing an earlier visit left unsaved (KeptTyping). */
 .project-finder__kept { flex-wrap: wrap; border-bottom-color: var(--border-light); background: var(--surface); }
 .project-finder__kept > div:first-child { flex: 1 1 240px; }
@@ -632,10 +521,7 @@
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
 .project-finder__commit { display: grid; gap: 6px; padding: 4px 12px 10px; }
 .project-finder__commit > div { display: flex; gap: 8px; }
-.project-finder__commit input { min-width: 0; flex: 1; min-height: 36px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: transparent; font: inherit; font-size: 13.5px; }
-.project-finder__commit input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-finder__commit button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 13.5px; font-weight: 500; cursor: pointer; }
-.project-finder__commit button:disabled { opacity: .5; cursor: default; }
+.project-finder__commit .m-input { flex: 1; min-height: 36px; }
 .project-finder__commit small { color: var(--muted); font-size: 12px; }
 /* The branch and GitHub: one quiet line on the rows' own edges. */
 .project-finder__history { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; color: var(--muted); font-size: 14px; }
@@ -710,32 +596,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-finder__add { position: relative; flex: 0 0 auto; }
 .project-finder__add-menu {
-  --own-menu-row-radius: 6px;
-  --own-menu-line: var(--border);
-  --own-menu-radius: 9px;
-  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: absolute;
   z-index: 30;
   top: calc(100% + 4px);
   right: 0;
   min-width: 200px;
-  display: flex;
-  flex-direction: column;
-  padding: 4px;
+  display: grid;
+  gap: 1px;
 }
-.project-finder__add-menu button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-.project-finder__add-menu button svg { flex: 0 0 auto; color: var(--muted); }
 .project-finder__add-menu button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-finder__add-menu button:hover { background: var(--surface-2); }
 .project-finder__search input {
   min-width: 0;
   width: 100%;
@@ -783,7 +652,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   padding: 0 4px;
   border-radius: 5px;
   color: var(--text);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
   font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .project-finder__git-badge--directory { color: var(--muted); background: var(--surface); }
@@ -889,28 +758,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-name-row :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .project-tree__menu {
-  --own-menu-row-radius: 6px;
-  --own-menu-line: var(--border);
-  --own-menu-radius: 9px;
-  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: fixed;
   z-index: 400;
   min-width: 200px;
-  padding: 4px;
 }
-.project-tree__menu button {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-.project-tree__menu button:hover { background: var(--surface-2); }
-.project-tree__menu .project-menu__danger { color: var(--danger); }
 
 .project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-finder__diff-total b { color: var(--green); font: inherit; }
@@ -965,12 +816,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   background: var(--surface);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: .05em;
-  text-transform: uppercase;
 }
 .project-finder__live-edit textarea { padding: 14px; }
 .project-finder__live-preview iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
-.project-finder__live-preview > p { margin: auto; padding: 24px; color: var(--danger); font-size: 12px; }
+.project-finder__live-preview > p { margin: auto; padding: 24px; color: var(--danger-text); font-size: 12px; }
 .project-markdown__scroll,
 .project-finder__live-preview:has(.project-markdown) { overflow: auto; }
 .project-markdown__scroll { flex: 1; min-width: 0; min-height: 0; }
@@ -1006,7 +855,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-markdown img { max-width: 100%; }
 .project-sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .project-sheet__toolbar { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; gap: 7px; padding: 5px 9px; border-bottom: 1px solid var(--border-light); background: var(--bg); }
-.project-sheet__toolbar button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border-light); border-radius: 7px; color: var(--text); background: var(--surface); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .project-sheet__toolbar span { margin-left: auto; color: var(--muted); font-size: 12px; }
 .project-sheet__scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px; }
 .project-sheet table { width: max(100%, 620px); border: 1px solid var(--border-light); border-collapse: separate; border-spacing: 0; border-radius: 11px; overflow: hidden; background: var(--bg); }
@@ -1206,10 +1054,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-artifacts__state--ready { color: var(--green-text); }
 .project-artifacts__menu { position: relative; flex: none; }
 .project-artifacts__menu > .project-artifacts__action { width: 44px; }
-.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; padding: 5px; overflow-y: auto; }
+.project-artifacts__menu .m-menu { position: absolute; z-index: 5; top: calc(100% + 2px); right: 0; min-width: 184px; overflow-y: auto; }
 .project-artifacts__menu .project-artifacts__menu-list--up { top: auto; bottom: calc(100% + 2px); }
-.project-artifacts__menu .m-menu__row { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
-.project-artifacts__menu .m-menu__row.project-menu__danger { color: var(--danger-text); }
 .project-artifacts__menu .m-menu__row:disabled { opacity: .45; cursor: default; }
 /* ── Status pill ────────────────────────────────────────────────────────────── */
 .artifact-pill {
@@ -1264,27 +1110,13 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
     height: 100%;
     padding: 0;
     border: 0;
-    background: rgba(0, 0, 0, .34);
+    background: transparent;
   }
-  .project-actions__popover {
-    z-index: 82;
-    top: auto !important;
-    right: 10px !important;
-    bottom: max(10px, env(safe-area-inset-bottom)) !important;
-    left: 10px !important;
-    width: auto;
-    padding: 7px;
-    border-radius: 16px;
-    box-shadow: 0 18px 60px rgba(0, 0, 0, .36);
-  }
-  .project-actions__heading { padding: 9px 12px 11px; }
   .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
   .projects-collection__rename { flex-wrap: wrap; }
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
-  .projects-collection__rename > button { flex: 1; }
+  .projects-collection__rename > .m-btn { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .project-build-button span { display: none; }
-  .project-build-button { width: 38px; padding: 0; justify-content: center; }
 }
 
 @container project-workspace (max-width: 620px) {
@@ -1293,15 +1125,14 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-finder__explorer-head { min-height: 46px; padding: 3px 5px 3px 10px; }
   .project-finder__tool { width: 44px; height: 44px; }
   .project-finder__search { height: 42px; }
-  .project-tree__row,
-  .project-finder__tabs { min-height: 40px; }
+  .project-tree__row { min-height: 40px; }
   .project-tree__menu-button { width: 44px; flex-basis: 44px; opacity: .72; }
   .project-artifacts__copy small { display: block; }
   .project-finder__conflict { align-items: stretch; flex-direction: column; gap: 8px; }
   /* Stacked, its basis would be a height. */
   .project-finder__kept > div:first-child { flex-basis: auto; }
   .project-finder__conflict > div:last-child { width: 100%; }
-  .project-finder__conflict button { flex: 1; min-height: 44px; }
+  .project-finder__conflict .m-btn { flex: 1; }
 }
 
 /* No hover to reveal it on a touch screen: every row shows its ⋯, at a
@@ -1345,25 +1176,23 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 
 /* Projects operate at a readable density without changing the surrounding shell. */
-.projects-directory__search { width:min(280px,46vw);display:flex;align-items:center;gap:8px;padding:0 4px 0 12px;min-height:40px;border:1px solid var(--border);border-radius:10px;color:var(--muted);background:var(--surface); }
-.projects-directory__search input { width:100%;min-width:0;min-height:38px;border:0;background:transparent;color:var(--text);outline:0;font-size:14px; }
+.projects-directory__search.m-input-box { width:min(280px,46vw);min-height:var(--m-control-h, 44px);padding-right:4px; }
 .projects-directory__search input::-webkit-search-cancel-button { display:none; }
-.projects-directory__search:focus-within { border-color:var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow:0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .projects-directory__search-close { width:30px;height:30px;display:grid;place-items:center;padding:0;border:0;border-radius:7px;color:var(--muted);background:transparent;cursor:pointer; }
 .projects-directory__search-close:hover { color:var(--text);background:var(--surface-2); }
-.projects-directory__search input::placeholder { color:var(--muted); }
 .projects-directory .project-icon-button { min-width:44px;min-height:44px; }
 .project-workspace .project-finder__tool { min-width:44px;min-height:44px; }
 .project-workspace .project-finder__placeholder p { max-width:42ch;line-height:1.6; }
 .project-workspace .project-finder__placeholder h2 { font-size:20px;font-weight:600; }
 .project-artifacts__row { margin-bottom:8px;background:var(--surface);padding:4px; }
-.projects-directory button:focus-visible,.project-workspace button:focus-visible { outline:2px solid var(--accent);outline-offset:-2px; }
+:is(.projects-directory, .project-workspace) button:not(:where(.m-btn, .settings__btn)):focus-visible { outline:2px solid var(--accent);outline-offset:-2px; }
 /* Projects list: Pinned and Recent, in two columns of quiet rows. */
 .projects-directory__heading { min-width: 0; display: grid; gap: 6px; }
 .projects-directory__heading p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
 .projects-directory__section + .projects-directory__section { margin-top: 22px; }
-/* Section titles as in the Möbius sidebar (Drawer.css .drawer__label). */
-.projects-directory h2.projects-directory__label { margin: 0 6px 6px; color: var(--muted); font-size: 13px; font-weight: 600; line-height: 20px; }
+/* Section titles are the Möbius sidebar's own (Drawer.css .drawer__label),
+   on the rows' edge. */
+.projects-directory .projects-directory__label { margin: 0 0 2px; padding: 6px 10px; color: var(--muted); }
 .projects-collection--rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 28px; }
 @container projects-directory (max-width: 680px) {
   .projects-collection--rows { grid-template-columns: minmax(0, 1fr); }
@@ -1371,7 +1200,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .projects-collection--rows .projects-collection__row { border-color: transparent; background: transparent; }
 .projects-collection--rows .projects-collection__row:hover,
 .projects-collection--rows .projects-collection__row:focus-within { border-color: transparent; background: var(--surface); }
-.projects-collection--rows .projects-collection__row--editing { border-color: var(--accent); }
 .projects-collection--rows .projects-collection__main { min-height: 56px; gap: 12px; padding: 8px 10px; }
 .projects-collection--rows .projects-collection__pin { opacity: 0; }
 .projects-collection--rows .projects-collection__row:hover .projects-collection__pin,
@@ -1393,7 +1221,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-directory__heading p { display: none; }
   .projects-directory__actions { display: contents; }
   .projects-directory__actions .projects-add-menu { grid-area: create; margin: 0; }
-  .projects-directory__search { grid-area: search; width: auto; padding-right: 48px; }
+  .projects-directory__search.m-input-box { grid-area: search; width: auto; padding-right: 48px; }
   .projects-sort { grid-area: search; justify-self: end; position: static; }
   .projects-directory__tool { width: 44px; }
   .projects-directory__tool:hover { background: transparent; }
@@ -1404,7 +1232,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-collection--rows .project-identity-icon { --project-icon-size: 36px !important; }
 }
 
-
 /* Draft source and inherited resources belong beside work, never in an empty-state panel. */
 .project-source-notice {
   flex: 0 0 auto;
@@ -1414,7 +1241,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   font-size: 12px;
   line-height: 1.5;
 }
-.project-update-status { color: var(--green); font-size: 12px; }
+.project-update-status { color: var(--green-text); font-size: 12px; }
 .project-workspace__view { position: relative; }
 /* Changed files are the file tree's own rows, with line counts and Discard.
    Patches use the main pane's full width. */
@@ -1423,7 +1250,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder .project-change-tree--flat .project-tree__main,
 .project-finder-side .project-change-tree--flat .project-tree__main { gap: 9px; padding-left: 12px; }
 .project-change-diff .project-finder__diff-total { align-self: center; }
-.project-change-diff__conflict { flex: none; align-self: center; color: var(--danger); font-size: 12px; font-weight: 600; }
+.project-change-diff__conflict { flex: none; align-self: center; color: var(--danger-text); font-size: 12px; font-weight: 600; }
 .project-change-diff__deleted { color: var(--muted); text-decoration: line-through; }
 .project-change-diff__undo { flex: none; align-self: center; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
 /* Under a mouse Discard takes the counts' place while the row is pointed at,
@@ -1439,7 +1266,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .project-change-diff__undo { width: 44px; height: 44px; }
 }
 .project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 0 0; padding: 8px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
-.project-finder__discard-all:hover { color: var(--danger); background: var(--surface); }
+.project-finder__discard-all:hover { color: var(--danger-text); background: var(--surface); }
 .project-finder__discard-all:disabled { opacity: .5; cursor: default; }
 .project-finder__hint { margin: 0; padding: 6px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .project-finder__hint button { padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
@@ -1471,7 +1298,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-file-diff > p { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .project-artifacts__app-icon { width: 32px; height: 32px; border-radius: 8px; font-size: 13px; }
 .project-artifacts__build { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 6px; }
-.project-artifacts__build > button { justify-content: flex-start; }
 
 .project-workspace__files { display: flex; flex: 1; min-width: 0; min-height: 0; }
 
@@ -1485,8 +1311,3 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   box-shadow: 0 6px 24px color-mix(in srgb, #000 18%, transparent); font-size: 13px;
 }
 .member-project__refresh-error span { flex: 1 1 240px; }
-.member-project__refresh-error button {
-  min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--surface-2); color: var(--text); font: inherit; cursor: pointer;
-}
-@media (pointer: coarse) { .member-project__refresh-error button { min-height: 44px; } }
