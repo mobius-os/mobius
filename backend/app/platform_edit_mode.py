@@ -12,7 +12,8 @@ writes it off (``mark_new_install``), so a new install starts off. Only the
 owner turns it on: the Settings switch, or Turn on on an ``edit_mode``
 request (``owner_input_requests``). While it is off, an owner's own typed
 message asking for a Möbius change allows it in that chat only
-(``chat_may_change_mobius``).
+(``chat_may_change_mobius``), until they pick Not now there or turn the
+switch off again.
 
 The switch is guidance with a speed bump, not a wall: each turn says it is
 off (``turn_context``), and Claude's file tools refuse to write the tree
@@ -24,17 +25,20 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.storage_io import atomic_write
+from app.timeutil import now_naive_utc
 
 log = logging.getLogger("mobius.platform.edit_mode")
 
 STATE_NAME = ".platform-edit-mode.json"
 _KEY = "agent_may_change_mobius"
+_TURNED_OFF_AT = "turned_off_at"
 # Delegations nest only a few levels; a bound keeps a damaged chain finite.
 _MAX_LINEAGE = 16
 
@@ -76,24 +80,40 @@ def platform_root() -> Path:
 
 # ── record ────────────────────────────────────────────────────────────────
 
-def agent_may_change_mobius() -> bool:
-  """The switch. No record means on: an instance that never chose keeps
+def _read_record() -> dict:
+  """The saved switch. No record means on: an instance that never chose keeps
   working as it always has.
 
-  A record that cannot be read means off. Unlike the release channel, off is
-  the safe reading: the agent then asks, and the owner's answer rewrites it.
+  A record that cannot be read is empty, which means off. Unlike the release
+  channel, off is the safe reading: the agent then asks, and the owner's
+  answer rewrites it.
   """
   try:
     raw = json.loads(state_path().read_text())
   except FileNotFoundError:
-    return True
+    return {_KEY: True}
   except (OSError, ValueError):
-    return False
-  return isinstance(raw, dict) and raw.get(_KEY) is True
+    return {}
+  return raw if isinstance(raw, dict) else {}
+
+
+def agent_may_change_mobius() -> bool:
+  return _read_record().get(_KEY) is True
+
+
+def turned_off_at() -> datetime | None:
+  """When the switch was last turned off (naive UTC), which withdraws what the
+  owner's earlier messages allowed. None while it is on, and for a record
+  saved before the time was kept."""
+  saved = _read_record().get(_TURNED_OFF_AT)
+  return datetime.fromisoformat(saved) if saved else None
 
 
 def set_agent_may_change_mobius(allowed: bool) -> None:
-  atomic_write(state_path(), json.dumps({_KEY: allowed}, indent=2), mode=0o600)
+  record: dict[str, bool | str] = {_KEY: allowed}
+  if not allowed:
+    record[_TURNED_OFF_AT] = now_naive_utc().isoformat()
+  atomic_write(state_path(), json.dumps(record, indent=2), mode=0o600)
 
 
 def turn_on_by_owner_answer() -> None:
@@ -152,7 +172,8 @@ def chat_may_change_mobius(db: Session, chat_id: str) -> bool:
   Yes for the chat an update bound to merge its changes, and for a chat
   whose owner asked for a Möbius change in their own message there (an
   ``edit_mode`` request settled by that message) and has not picked Not now
-  there since. A helper follows the chat that started it.
+  there or turned the switch off since. A helper follows the chat that
+  started it.
   """
   return _lineage_may_change(db, _chat_lineage(db, chat_id))
 

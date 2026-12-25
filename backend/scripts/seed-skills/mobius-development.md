@@ -21,6 +21,22 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.
 
+## Interface details
+
+For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`).
+
+- **Text and the control opposite it share one centre line.** Centre the row
+  (`align-items: center`). Never align a heading to the bottom of a taller
+  button, or pin a button to the top of its row; rows of one list use one rule.
+- **A control looks like its neighbours.** Same height, text size, weight and
+  outline: a picker beside small buttons is drawn as a small button.
+- **The touch area is not the drawn size.** On coarse pointers extend it to
+  44px invisibly. In new controls drawn with smaller text, put the 16px that
+  stops iOS zooming on focus behind `@supports (-webkit-touch-callout: none)`,
+  not behind a width query.
+- **Measure, don't eyeball.** Compare the centres from `getBoundingClientRect()`
+  at phone and desktop width, for every row on the screen you changed.
+
 ## Code invariants
 
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
@@ -86,7 +102,8 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an
   `edit_mode` request; an owner's typed message asking for a Möbius change
-  allows it in that chat and its helpers only. While it is off, each turn
+  allows it in that chat and its helpers only, until they pick Not now there
+  or turn the switch off again. While it is off, each turn
   says so and Claude's file tools refuse to write the tree; Bash and Codex
   get the turn's words only. Platform-owned writers stay outside it: the
   updater runs as server code, and the chat an update binds to merge its

@@ -720,6 +720,19 @@ def _latest_compaction_brief(chat_row) -> str | None:
   return None
 
 
+def _conversation_since(chat_row, *, first: int, history_rows: int) -> str | None:
+  """The newest messages word for word, from transcript row ``first`` up to
+  this turn's own (``history_rows``, as for ``_build_resumed_context``), with
+  nothing drawn from before them: neither the chat's note nor an earlier
+  briefing. None when there are none."""
+  own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
+         if row.get("kind") != "compaction"]
+  try:
+    return build_direct_handover("", own)
+  except CompactionError:
+    return None
+
+
 def _build_resumed_context(
   chat_row, *, history_rows: int, keep_task: bool = False,
 ) -> str | None:

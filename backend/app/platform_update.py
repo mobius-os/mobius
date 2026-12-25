@@ -4654,7 +4654,7 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure.
+  """Mark for filing only once the exact update is confirmed; retain on DB failure.
 
   The caller holds the reconcile lock, which every binding writer also holds.
   """
@@ -4672,12 +4672,13 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: could not verify resolver activation", exc_info=True)
     return
   try:
-    from app import chat_archive, models
+    from app import chat_archive, drawer_pins, models
     from app.database import SessionLocal
-    with SessionLocal() as db:
+    with drawer_pins.serialized_write(), SessionLocal() as db:
       chat = db.get(models.Chat, binding.get("chat_id"))
-      if chat is not None and chat.deleted_at is None and chat.created_by_app_id is None:
-        chat_archive.archive_chat(db, chat)
+      if chat is not None and chat.created_by_app_id is None:
+        chat_archive.stage_file_when_finished(chat)
+        db.commit()
   except Exception:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return

@@ -28,6 +28,7 @@ from app.publication import _TOKEN_RE, resolve_active_publication
 # The owner lane owns path safety, body decoding, listing and the CAS write
 # core; the anonymous lane reuses them rather than re-deriving any of them.
 from app.routes import storage as storage_routes
+from app.settled import run_settled
 
 
 router = APIRouter(prefix="/api/public-storage", tags=["public-storage"])
@@ -312,7 +313,8 @@ async def write_public_value(
     )
     if charged_after > PUBLIC_WRITE_SUBTREE_MAX_BYTES:
       raise HTTPException(413, "This app's public submission area is full.")
-    version = storage_routes.commit_write(
+    version = await run_settled(
+      storage_routes.commit_write,
       settings.data_dir, grant.app_id, actual, file_path, content, stored_mime,
       before_size=before_size,
     )

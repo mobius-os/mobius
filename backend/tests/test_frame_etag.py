@@ -100,10 +100,6 @@ def test_frame_route_serves_compound_etag(client, owner_token):
   frame), i.e. two parts joined by '-', not the app-only ETag."""
   app = _create_app(client, owner_token)
   r = client.get(f"/api/apps/{app['id']}/frame")
-  if r.status_code == 404:
-    # No app-frame.html resolvable in this environment (bare local
-    # checkout); the unit tests above still cover the logic.
-    return
   assert r.status_code == 200, r.text
   etag = r.headers.get("etag", "")
   assert etag.startswith('W/"') and "-" in etag, etag

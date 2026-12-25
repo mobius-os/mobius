@@ -1,11 +1,14 @@
 """Shared test fixtures."""
 
 import os
+import socketserver
 import tempfile
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.pool import Pool
 
 # Never turn a live application process into a test runner. This check must
 # happen before the test overrides below: docker exec inherits production's
@@ -111,7 +114,7 @@ if not (_static / "index.html").is_file():
     encoding="utf-8",
   )
 
-from app.database import Base, engine
+from app.database import Base, engine, open_wal_anchor
 
 # Environment overrides cannot retarget an engine or Settings singleton that
 # an earlier collected module already imported. Check the actual bind before
@@ -127,6 +130,21 @@ if (
     "use scripts/wt-pytest.sh and import fixtures before app modules.",
     returncode=2,
   )
+
+
+def _skip_fsync(connection, _record):
+  connection.execute("PRAGMA synchronous=OFF")
+
+
+# Test databases are thrown away, so their commits need not reach the disk. The
+# app's engine sets synchronous=FULL in its own listener, which runs after a
+# listener on every pool, so it needs one of its own.
+event.listen(Pool, "connect", _skip_fsync)
+event.listen(engine, "connect", _skip_fsync)
+
+# shutdown() waits for the serving loop's next poll: half a second by default,
+# at the end of every test that runs a local HTTP server.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 from app.schema_migrations import (
   _add_transcript_rows, _create_chat_search_tables, _retire_transcript_mirror,
@@ -303,7 +321,31 @@ def _isolate_git_env(monkeypatch, tmp_path, tmp_path_factory):
   )
 
 
+# What an agent may start itself; anything wider needs the runner's measurement.
+_UNADMITTED_WORKERS = 2
+
+
+def _refuse_unadmitted_workers(config) -> None:
+  """Stop an agent's wide test run that bypassed ``scripts/wt-pytest.sh``.
+
+  The runner sizes a run to the memory that is free. Called directly with 24
+  workers, the suite filled an 8 GB container and stalled every chat
+  (2026-12-24). Only agent runs carry the marker, so CI and a person's own
+  machine are unaffected.
+  """
+  if hasattr(config, "workerinput") or os.environ.get("MOBIUS_TEST_ADMITTED") == "1":
+    return
+  workers = getattr(config.option, "numprocesses", None) or 0
+  if os.environ.get("MOBIUS_RUN_MARKER") and workers > _UNADMITTED_WORKERS:
+    raise pytest.UsageError(
+      f"{workers} test workers may not fit in this container's memory. Run this"
+      " checkout's scripts/wt-pytest.sh with the same arguments: it starts as"
+      " many as fit."
+    )
+
+
 def pytest_configure(config):
+  _refuse_unadmitted_workers(config)
   config.addinivalue_line(
     "markers",
     "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
@@ -389,6 +431,10 @@ def fresh_db():
   activity_mod._reset_for_tests()
   from app.routes import client_signal as client_signal_mod
   client_signal_mod._reset_for_tests()
+  # As the running server does, keep one idle connection so the last session to
+  # close does not checkpoint and delete the WAL. A test that ends a lifespan
+  # closes it, so every test makes sure it is open.
+  open_wal_anchor()
   # The single-writer chat-persistence actor is a process singleton the
   # FastAPI lifespan starts in production. TestClient(app) (no `with`)
   # doesn't run lifespan, and the C2 live write paths now route through
@@ -442,6 +488,8 @@ def fresh_db():
   # no record, so on (platform_edit_mode).
   from app import platform_edit_mode as _edit_mode
   _edit_mode.state_path().unlink(missing_ok=True)
+  # Nor a release channel record, so it follows Main (platform_channel).
+  _platform_channel.STATE_PATH.unlink(missing_ok=True)
   # The shared Möbius provider holds broker identity/balance reads briefly;
   # one test's linked account must not answer the next test's auth check.
   from app.providers import mobius_account_changed as _forget_mobius_reads

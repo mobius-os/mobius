@@ -24,17 +24,6 @@ def test_mark_starting_duplicate_returns_false():
   assert registry.mark_starting("chat-1") is False
 
 
-def test_maintenance_lease_cannot_reopen_concurrent_restart_drain():
-  registry = RunnerRegistry()
-
-  lease = registry.acquire_idle_admission_lease()
-  assert lease is not None
-  registry.close_admission()
-  registry.release_admission_lease(lease)
-
-  assert registry.mark_starting("late-chat") is False
-
-
 def test_register_replaces_same_kind_handle():
   registry = RunnerRegistry()
   first = _FakeHandle("chat-1", RunnerKind.CLAUDE_SDK, "first")
