@@ -1,6 +1,9 @@
-/* @mobius/ui controls: Button, IconButton. */
-import { forwardRef } from 'react'
-import { cx } from './internal.js'
+/* @mobius/ui controls: Button, IconButton, Field, Input, Textarea, Select,
+   SearchField, Checkbox, RadioGroup, Radio, Switch, Slider, SegmentedControl,
+   Tabs, Tab, TabPanel. */
+import { Children, createContext, forwardRef, isValidElement, useContext, useRef, useState } from 'react'
+import { Search, X } from '@openai/apps-sdk-ui/components/Icon'
+import { cx, rovingKeyDown, useStableId } from './internal.js'
 import { Spinner } from './feedback.jsx'
 
 /* variant: filled (default, the one main action) | outline | ghost | strong
@@ -40,3 +43,225 @@ export const IconButton = forwardRef(function IconButton({ label, icon, variant 
     </Button>
   )
 })
+
+/* Label, hint and error around any control. The control gets the ids. */
+const FieldContext = createContext(null)
+export function Field({ label, hint, error, children, id, className }) {
+  const controlId = useStableId(id, 'field')
+  const hintId = hint ? `${controlId}-hint` : undefined
+  const errorId = error ? `${controlId}-error` : undefined
+  const describedBy = [hintId, errorId].filter(Boolean).join(' ') || undefined
+  return (
+    <FieldContext.Provider value={{ id: controlId, labelId: label ? `${controlId}-label` : undefined, describedBy, invalid: !!error }}>
+      <div className={cx('m-field', className)}>
+        {label ? <label className="m-field__label" id={`${controlId}-label`} htmlFor={controlId}>{label}</label> : null}
+        {children}
+        {hint ? <p className="m-field__hint" id={hintId}>{hint}</p> : null}
+        {error ? <p className="m-field__error" id={errorId} role="alert">{error}</p> : null}
+      </div>
+    </FieldContext.Provider>
+  )
+}
+function useFieldProps(rest) {
+  const field = useContext(FieldContext)
+  if (!field) return rest
+  return {
+    id: rest.id ?? field.id,
+    'aria-describedby': rest['aria-describedby'] ?? field.describedBy,
+    'aria-invalid': rest['aria-invalid'] ?? (field.invalid || undefined),
+    ...rest,
+  }
+}
+
+export const Input = forwardRef(function Input({ className, ...rest }, ref) {
+  return <input ref={ref} className={cx('m-input', className)} {...useFieldProps(rest)} />
+})
+
+export const Textarea = forwardRef(function Textarea({ className, ...rest }, ref) {
+  return <textarea ref={ref} className={cx('m-textarea', className)} {...useFieldProps(rest)} />
+})
+
+/* options: [{ value, label, disabled }] or <option> children. */
+export const Select = forwardRef(function Select({ options, className, children, ...rest }, ref) {
+  return (
+    <select ref={ref} className={cx('m-select', className)} {...useFieldProps(rest)}>
+      {options ? options.map((o) => <option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>) : children}
+    </select>
+  )
+})
+
+/* One search control: icon, field and × in one rounded box with one ring.
+   × clears, gives focus back to the field and keeps its own focus ring. */
+export const SearchField = forwardRef(function SearchField(
+  { value, defaultValue = '', onChange, onClear, clearLabel = 'Clear search', placeholder = 'Search', label, className, onKeyDown, ...rest },
+  ref,
+) {
+  const inner = useRef(null)
+  const field = useContext(FieldContext)
+  const [own, setOwn] = useState(defaultValue)
+  const controlled = value !== undefined
+  const current = controlled ? value : own
+  const set = (next) => { if (!controlled) setOwn(next); onChange?.(next) }
+  const setRef = (el) => { inner.current = el; if (typeof ref === 'function') ref(el); else if (ref) ref.current = el }
+  return (
+    <div className={cx('m-search', className)}>
+      <Search className="m-search__icon" aria-hidden="true" />
+      <input
+        ref={setRef} type="search" className="m-search__input" placeholder={placeholder}
+        aria-label={label || (field?.labelId ? undefined : placeholder)} value={current}
+        onChange={(e) => set(e.target.value)}
+        onKeyDown={(e) => {
+          onKeyDown?.(e)
+          if (e.key === 'Escape' && current && !e.defaultPrevented) { e.preventDefault(); set(''); onClear?.() }
+        }}
+        {...useFieldProps(rest)}
+      />
+      {current ? (
+        <button type="button" className="m-search__clear" aria-label={clearLabel}
+          onClick={() => { set(''); onClear?.(); inner.current?.focus() }}>
+          <X aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  )
+})
+
+export const Checkbox = forwardRef(function Checkbox({ label, description, className, disabled, ...rest }, ref) {
+  return (
+    <label className={cx('m-check', className)} data-disabled={disabled ? '' : undefined}>
+      <input ref={ref} type="checkbox" disabled={disabled} {...rest} />
+      <span>{label}{description ? <span className="m-field__hint" style={{ display: 'block' }}>{description}</span> : null}</span>
+    </label>
+  )
+})
+
+const RadioContext = createContext(null)
+export function RadioGroup({ label, name, value, defaultValue, onChange, children, className }) {
+  const groupName = useStableId(name, 'radio')
+  const [own, setOwn] = useState(defaultValue)
+  const current = value !== undefined ? value : own
+  const set = (next) => { if (value === undefined) setOwn(next); onChange?.(next) }
+  return (
+    <fieldset className={cx('m-radio-group', className)}>
+      {label ? <legend>{label}</legend> : null}
+      <RadioContext.Provider value={{ name: groupName, current, set }}>{children}</RadioContext.Provider>
+    </fieldset>
+  )
+}
+export function Radio({ value, label, description, disabled, className }) {
+  const group = useContext(RadioContext)
+  return (
+    <label className={cx('m-check', className)} data-disabled={disabled ? '' : undefined}>
+      <input type="radio" name={group?.name} value={value} disabled={disabled}
+        checked={group ? group.current === value : undefined}
+        onChange={() => group?.set(value)} />
+      <span>{label}{description ? <span className="m-field__hint" style={{ display: 'block' }}>{description}</span> : null}</span>
+    </label>
+  )
+}
+
+/* On is the accent track with the knob on the right; the knob's place says
+   it again without colour. With `label` it is a whole 44px row. */
+export const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onChange, label, description, disabled, className, onClick, 'aria-describedby': describedBy, ...rest }, ref) {
+  const [own, setOwn] = useState(defaultChecked)
+  const inField = useFieldProps({ ...rest, ...(describedBy ? { 'aria-describedby': describedBy } : {}) })
+  const labelId = useStableId(undefined, 'switch')
+  const on = checked !== undefined ? checked : own
+  const toggle = () => { if (disabled) return; const next = !on; if (checked === undefined) setOwn(next); onChange?.(next) }
+  if (!label) {
+    return (
+      <button ref={ref} type="button" role="switch" aria-checked={on} disabled={disabled} className={cx('m-switch', className)}
+        {...inField} onClick={(e) => { e.stopPropagation(); onClick?.(e); toggle() }} />
+    )
+  }
+  // One handler on the row: a press on the switch itself bubbles up to it.
+  return (
+    <div className={cx('m-switch-row', className)} {...rest} onClick={(e) => { onClick?.(e); toggle() }}>
+      <span className="m-switch-row__text" id={labelId}>
+        <span style={{ display: 'block' }}>{label}</span>
+        {description ? <span className="m-field__hint">{description}</span> : null}
+      </span>
+      <button ref={ref} type="button" role="switch" aria-checked={on} disabled={disabled} className="m-switch"
+        aria-labelledby={labelId} aria-describedby={describedBy} />
+    </div>
+  )
+})
+
+export const Slider = forwardRef(function Slider({ min = 0, max = 100, step = 1, value, defaultValue, onChange, className, ...rest }, ref) {
+  return (
+    <input ref={ref} type="range" className={cx('m-slider', className)} min={min} max={max} step={step}
+      value={value} defaultValue={defaultValue} onChange={(e) => onChange?.(Number(e.target.value))} {...useFieldProps(rest)} />
+  )
+})
+
+/* The one Tab stop of a group: the chosen item, or the first that can be
+   chosen when the value matches none of them. */
+function tabStop(items, value) {
+  const chosen = items.findIndex((item) => item.value === value && !item.disabled)
+  return chosen >= 0 ? chosen : items.findIndex((item) => !item.disabled)
+}
+
+/* Two to five choices of one setting. options: [{ value, label, title }]. */
+export function SegmentedControl({ options, value, onChange, label, block, className }) {
+  const refs = useRef([])
+  const field = useContext(FieldContext)
+  const stop = tabStop(options, value)
+  return (
+    <div role="radiogroup" aria-label={label} aria-labelledby={label ? undefined : field?.labelId} aria-describedby={field?.describedBy} className={cx('m-seg', className)} data-block={block ? '' : undefined}
+      onKeyDown={(e) => rovingKeyDown(e, refs.current, { orientation: 'both', onMove: (el) => onChange?.(options[refs.current.indexOf(el)].value) })}>
+      {options.map((o, i) => {
+        const on = o.value === value
+        return (
+          <button key={o.value} ref={(el) => { refs.current[i] = el }} type="button" role="radio"
+            aria-checked={on} tabIndex={i === stop ? 0 : -1} data-value={o.value}
+            disabled={o.disabled} title={o.title} className="m-seg__item" onClick={() => onChange?.(o.value)}>{o.label}</button>
+        )
+      })}
+    </div>
+  )
+}
+
+/* Tabs: one tab stop for the whole list, arrows move and select (the ARIA
+   pattern Reflection was missing), Home and End jump to the ends.
+   <Tabs value onChange label><Tab value="a">A</Tab>…</Tabs> plus <TabPanel value="a">.
+   variant="segmented" draws the same tabs as a segmented bar (grey thumb),
+   block stretches it to the full width. */
+const TabsContext = createContext(null)
+export function Tabs({ value, onChange, label, children, className, idPrefix, variant, block }) {
+  const seg = variant === 'segmented'
+  const base = useStableId(idPrefix, 'tabs')
+  const refs = useRef([])
+  const tabs = Children.toArray(children).filter((c) => isValidElement(c) && c.type === Tab)
+  const stop = tabStop(tabs.map((tab) => tab.props), value)
+  const panels = Children.toArray(children).filter((c) => !(isValidElement(c) && c.type === Tab))
+  return (
+    <TabsContext.Provider value={{ base, value }}>
+      <div className={cx('m-tabs', className)}>
+        <div role="tablist" aria-label={label} className={cx('m-tabs__list', seg && 'm-seg')}
+          data-block={seg && block ? '' : undefined}
+          onKeyDown={(e) => rovingKeyDown(e, refs.current, { onMove: (el) => onChange?.(tabs[refs.current.indexOf(el)].props.value) })}>
+          {tabs.map((tab, i) => {
+            const on = tab.props.value === value
+            return (
+              <button key={tab.props.value} ref={(el) => { refs.current[i] = el }} type="button" role="tab"
+                id={`${base}-tab-${tab.props.value}`} aria-controls={`${base}-panel-${tab.props.value}`}
+                aria-selected={on} tabIndex={i === stop ? 0 : -1} data-value={tab.props.value} disabled={tab.props.disabled}
+                title={tab.props.title} aria-label={tab.props['aria-label']}
+                className={seg ? 'm-seg__item' : 'm-tabs__tab'} onClick={() => onChange?.(tab.props.value)}>{tab.props.children}</button>
+            )
+          })}
+        </div>
+        {panels}
+      </div>
+    </TabsContext.Provider>
+  )
+}
+export function Tab() { return null }
+export function TabPanel({ value, children, className }) {
+  const ctx = useContext(TabsContext)
+  if (!ctx || ctx.value !== value) return null
+  return (
+    <div role="tabpanel" id={`${ctx.base}-panel-${value}`} aria-labelledby={`${ctx.base}-tab-${value}`}
+      tabIndex={0} className={cx('m-tabs__panel', className)}>{children}</div>
+  )
+}

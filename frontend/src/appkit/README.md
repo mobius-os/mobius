@@ -1,7 +1,7 @@
 # @mobius/ui — the Möbius UI Kit for mini-apps
 
 ```jsx
-import { AppShell, AppHeader, Button, Card, ListRow, EmptyState } from '@mobius/ui'
+import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } from '@mobius/ui'
 ```
 
 ## How it reaches an app
@@ -47,12 +47,22 @@ Every part takes `className` and passes other props to its element.
 |---|---|
 | `Button` | `variant` `filled`/`outline`/`ghost`/`strong`, `color` (`danger`), `size` `sm`/`md`/`lg`, `block`, `loading`, `icon`, `iconEnd`, `href` |
 | `IconButton` | `label` (required, also the tooltip), `icon`, `variant` (`ghost`), `size` |
+| `Field` | `label`, `hint`, `error`; wires id, `aria-describedby`, `aria-invalid` to its child |
+| `Input`, `Textarea` | native props; 16px on touch so phones do not zoom |
+| `Select` | `options` `[{ value, label }]` or `<option>` children |
+| `SearchField` | `value` + `onChange(text)` or `defaultValue`, `onClear`, `clearLabel`, `placeholder`, `label`. Escape clears. |
+| `Checkbox` | `label`, `description` |
+| `RadioGroup` / `Radio` | group: `label`, `name`, `value`/`defaultValue`, `onChange`; radio: `value`, `label`, `description` |
+| `Switch` | `checked`/`defaultChecked`, `onChange(bool)`, `label`, `description` |
+| `Slider` | `min`, `max`, `step`, `value`/`defaultValue`, `onChange(number)` |
+| `SegmentedControl` | `options` `[{ value, label, title }]`, `value`, `onChange`, `label`, `block` |
+| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs |
 
 ### Content
 | Part | Props |
 |---|---|
 | `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
-| `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row) |
+| `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row, e.g. `Switch`) |
 | `AppIcon` | `name`, `src`, `size` (40) |
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
 | `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |

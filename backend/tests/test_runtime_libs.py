@@ -123,12 +123,15 @@ def test_mobius_ui_kit_compiles_into_the_app_with_one_react(tmp_path):
   output = tmp_path / "kit-app.js"
   report_path = tmp_path / "kit-app-meta.json"
   entry.write_text(
-    """import { AppShell, AppHeader, Button, ContentContainer, Section } from '@mobius/ui'
+    """import { AppShell, AppHeader, Button, Card, SearchField, ListRow, List, EmptyState } from '@mobius/ui'
 
 export default function KitFixture() {
   return (
     <AppShell header={<AppHeader title="Kit" actions={<Button>New</Button>} />}>
-      <ContentContainer><Section title="Section">Body</Section></ContentContainer>
+      <SearchField label="Search" />
+      <Card title="Card">Body</Card>
+      <List><ListRow title="Row" /></List>
+      <EmptyState title="Empty" />
     </AppShell>
   )
 }

@@ -67,3 +67,16 @@ test('an app without a name still draws its icon, and hover keeps a selected row
   assert.match(KIT_CSS, /\.m-row\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
   assert.match(KIT_CSS, /\.m-card\[data-interactive\]:hover:not\(\[data-selected\]\)/)
 })
+
+test('fields name their control, and a group always keeps one Tab stop', async () => {
+  const { Field, SearchField, SegmentedControl, Switch, Tabs, Tab } = await vite.ssrLoadModule('/src/appkit/index.js')
+  const field = child => renderToStaticMarkup(h(Field, { id: 'f', label: 'Role', hint: 'Who can edit' }, child))
+  assert.doesNotMatch(field(h(SearchField, {})), /aria-label="Search"/)
+  assert.match(field(h(Switch, {})), /<button[^>]*role="switch"[^>]*id="f"/)
+  assert.match(field(h(SegmentedControl, { options: [{ value: 1, label: 'One' }] })), /role="radiogroup" aria-labelledby="f-label" aria-describedby="f-hint"/)
+  const options = [{ value: 1, label: 'One', disabled: true }, { value: 2, label: 'Two' }]
+  for (const value of [undefined, '', 'gone', 1, 2]) {
+    assert.match(renderToStaticMarkup(h(SegmentedControl, { options, value })), /tabindex="0" data-value="2"/)
+    assert.match(renderToStaticMarkup(h(Tabs, { value }, options.map(o => h(Tab, { key: o.value, ...o }, o.label)))), /tabindex="0" data-value="2"/)
+  }
+})
