@@ -1621,7 +1621,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert updated.json()["app"]["name"] == "Local package name"
   assert updated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
   row = db.query(models.App).populate_existing().filter_by(id=app_id).one()
   assert row.manifest_url == store_manifest_url
@@ -1657,7 +1658,8 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
   assert repeated.json()["mode"] == "unchanged"
   assert repeated.json()["warnings"] == [
     "Local package declarations are active, including permissions, schedules, "
-    "and skills; a future reviewed Store update may replace them."
+    "and skills; a Store update merges its changes into them until mobius.json "
+    "is edited again."
   ]
 
   # Ordinary Store apply must recover the approved skill list from the durable

@@ -70,7 +70,8 @@ _STATIC_ASSETS_BACKUP_ASSET_PREFIX = "assets"
 _STATIC_ASSETS_BACKUP_METADATA_PREFIX = "metadata"
 _LOCAL_PACKAGE_WARNING = (
   "Local package declarations are active, including permissions, schedules, "
-  "and skills; a future reviewed Store update may replace them."
+  "and skills; a Store update merges its changes into them until mobius.json "
+  "is edited again."
 )
 
 STORE_LOCAL_PACKAGE_DIVERGED = (
