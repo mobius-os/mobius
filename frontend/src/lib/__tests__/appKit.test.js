@@ -6,7 +6,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 after(() => vite.close())
-const { Button, IconButton, AppHeader, Section } = await vite.ssrLoadModule('/src/appkit/index.js')
+const { Button, IconButton, AppHeader, Section, ListRow } = await vite.ssrLoadModule('/src/appkit/index.js')
 const { KIT_CSS } = await vite.ssrLoadModule('/src/appkit/styles.js')
 
 test('a disabled or loading link has no address and no click handler (Review Bot, #2932)', () => {
@@ -22,6 +22,17 @@ test('a disabled or loading link has no address and no click handler (Review Bot
   const link = Button.render({ href: '/x', onClick, children: 'Open' }, null)
   assert.equal(link.props.href, '/x')
   assert.equal(link.props.onClick, onClick)
+})
+
+test('a disabled link row has no address and no click handler', () => {
+  const row = props => ListRow.render({ title: 'Row', href: '/x', onClick() {}, ...props }, null).props.children[0]
+  assert.equal(row({}).props.href, '/x')
+  const off = row({ disabled: true })
+  assert.equal(off.type, 'a')
+  assert.equal(off.props.href, undefined)
+  assert.equal(off.props.onClick, undefined)
+  assert.equal(off.props['aria-disabled'], 'true')
+  assert.equal(off.props['data-interactive'], undefined)
 })
 
 test('a section shows its description without a title', () => {
@@ -48,4 +59,11 @@ test('button variant, size, tone and state rules sit in :where()', () => {
   assert.ok(at('.m-btn:where([data-variant="ghost"][data-icon-only]) {') < at('.m-btn:where([data-color="danger"]) {'))
   assert.ok(at('.m-btn:where([data-color="danger"]) {') < at('.m-btn:where([data-loading]) {'))
   assert.match(KIT_CSS, /:where\(\[data-icon-only\]\)::after \{ inset: min\(0px,/)
+})
+
+test('an app without a name still draws its icon, and hover keeps a selected row\'s fill', async () => {
+  const { AppIcon } = await vite.ssrLoadModule('/src/appkit/index.js')
+  assert.doesNotThrow(() => renderToStaticMarkup(h(AppIcon, { name: null })))
+  assert.match(KIT_CSS, /\.m-row\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
+  assert.match(KIT_CSS, /\.m-card\[data-interactive\]:hover:not\(\[data-selected\]\)/)
 })

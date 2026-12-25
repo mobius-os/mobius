@@ -1,7 +1,7 @@
 # @mobius/ui — the Möbius UI Kit for mini-apps
 
 ```jsx
-import { AppShell, AppHeader, Button } from '@mobius/ui'
+import { AppShell, AppHeader, Button, Card, ListRow, EmptyState } from '@mobius/ui'
 ```
 
 ## How it reaches an app
@@ -48,10 +48,23 @@ Every part takes `className` and passes other props to its element.
 | `Button` | `variant` `filled`/`outline`/`ghost`/`strong`, `color` (`danger`), `size` `sm`/`md`/`lg`, `block`, `loading`, `icon`, `iconEnd`, `href` |
 | `IconButton` | `label` (required, also the tooltip), `icon`, `variant` (`ghost`), `size` |
 
+### Content
+| Part | Props |
+|---|---|
+| `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
+| `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row) |
+| `AppIcon` | `name`, `src`, `size` (40) |
+| `Badge` | `tone` `count`/`success`/`warning`/`danger` |
+| `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |
+
 ### Feedback
 | Part | Props |
 |---|---|
+| `Alert` | `tone` `info`/`success`/`warning`/`danger`, `title`, `actions` |
 | `Spinner` | `size`, `label` |
+| `EmptyState` | `title`, `icon`, `actions`, children (one line of help) |
+| `ErrorState` | `title`, `onRetry`, `retryLabel`, `actions` |
+| `LoadingState` | `label` |
 
 States drawn by every interactive part: hover (pointer devices only),
 pressed, selected, `:focus-visible` ring, disabled, loading, error. Reduced
