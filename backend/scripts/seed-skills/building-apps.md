@@ -875,8 +875,10 @@ menus, and draw its own component in a chat. Declare it in `mobius.json`:
   the result ("Save to Notes").
 - A **component** is what the app draws, in its usual sandboxed frame with the
   permissions the owner accepted. With `"in": ["reply"]` an agent can also write
-  it into an answer (below).
-- There is no separate permission: a Store app that asks for permissions adds
+  it into an answer, and with `"in": ["new-chat"]` it draws over a new chat
+  (both below).
+- None of this is a permission of its own, except reading what is typed in a new
+  chat (`chat.draft.read`, below). A Store app that asks for permissions adds
   nothing until the owner has answered them when first opening it, and that
   answer covers all of this.
 - A place this Möbius does not know is left out. If a component cannot start or
@@ -974,6 +976,37 @@ never shown there, and Copy leaves the block out, so write the answer itself in
 the reply. Tell agents in the app's skill when to add the block and what `data`
 holds. For a one-off drawing or calculator an agent needs no app: it writes a
 live block itself.
+
+**Drawing over a new chat.** A component with `"in": ["new-chat"]` (weather, a
+pet, a seasonal touch) covers an empty chat from when something is written until
+it is sent. It is see-through and out of reach: taps, focus and screen readers
+go to the chat, so draw nothing the owner has to use or read. Its `data` is the
+scene, and each change arrives through `blockSession.subscribe(message => …)` as
+a message of type `moebius:app-block-init` with the new scene in
+`message.data.data`:
+
+| Field | |
+|---|---|
+| `width`, `height` | the chat, which your frame fills; everything below is in its CSS pixels |
+| `composer` | `{left, right, top}` of the message box |
+| `picture` | `{x, y, size, src}` of the picture above the greeting (`x`, `y` its centre), or null |
+| `edits`, `empty` | a count that grows as the owner writes, and whether nothing is written |
+| `pointer` | `{x, y, taps}`, a few times a second, or null |
+| `leaving` | the message was sent: finish within two seconds |
+| `text`, `caret` | only with `"capabilities": {"chat.draft.read": {"version": 1}}`: the words, and `{x, y}` where they are being written, or null |
+
+- Nothing shows until your first `setState({view: {}})`; `{view: {done: true}}`
+  ends it, also when the owner switched it off in your app.
+- Ask for `chat.draft.read` only if what you draw answers the words, and still
+  work without it. `edits` then grows with about every tenth one: where the
+  caret stands and the rhythm of the keys would give the words away.
+- It cannot ask the owner anything, copy, or use the microphone, camera or
+  calls, whatever the app may do on its own screen.
+- At most two drawings run in a chat, in the order of the apps' names. Each
+  starts as the owner begins to write, and goes when the chat leaves the screen.
+- It runs beside someone typing: keep a frame's work to a few milliseconds, stop
+  when nothing moves and while `window.mobius.visible` is false, and respect
+  `prefers-reduced-motion`.
 
 ## Storage — `window.mobius.storage` is the default
 

@@ -1,4 +1,5 @@
 import { trayHelpers } from './goalHelpers.js'
+import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
@@ -7369,6 +7370,9 @@ export default function ChatView({
             </div>
           )}
         </div>
+      )}
+      {!embedded && !readOnly && (
+        <NewChatLayers text={input} active={showEmpty} hidden={hidden} />
       )}
       {showLoadError && (
         <div className="chat__empty-wrap">

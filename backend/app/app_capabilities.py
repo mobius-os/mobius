@@ -351,6 +351,21 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {},
     "hard_limits": {},
   },
+  # The words themselves, for a component drawn over a new chat; without it
+  # one is told only that something was typed (`appExtras.js` layers).
+  "chat.draft.read": {
+    "version": 1,
+    "kind": "session",
+    "title": "Read what you type in a new chat",
+    "description": (
+      "See the words of a new chat's first message while you write it, so "
+      "what this app draws there can react to them."
+    ),
+    "risk": "messages",
+    "lifecycle": "active_frame",
+    "default_limits": {},
+    "hard_limits": {},
+  },
   "device.storage": {
     "version": 1,
     "kind": "invoke",

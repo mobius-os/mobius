@@ -25,15 +25,15 @@ test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
 attachCleanup()
 
 let token
-const install = (request, manifest) => applyApp(request, token, {
+const install = (request, manifest, capabilities = {}) => applyApp(request, token, {
   slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
-  capabilities: { 'chat.blocks.passive': { version: 1 } }, manifest,
+  capabilities: { 'chat.blocks.passive': { version: 1 }, ...capabilities }, manifest,
 })
 
-async function setUp(page, request) {
+async function setUp(page, request, capabilities) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) })
+  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) }, capabilities)
   expect(app.contributes.frame_digest).toBeTruthy()
 }
 
@@ -215,6 +215,40 @@ test('opening a component moves the chat only as far as showing it takes, and sc
   await page.waitForTimeout(400)
   await first.getByText('First.').scrollIntoViewIfNeeded()
   await expect(opened.getByRole('button', { name: 'More 1' })).toBeVisible()
+})
+
+test('an app draws over a new chat while it is written, out of reach and without the words', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const layer = page.locator('.new-chat-layer')
+  const greeting = page.locator('.chat__empty-title')
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await expect(greeting).toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('hello')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).edits).toBeGreaterThan(0)
+  const { composer, height, ...rest } = await scene()
+  expect(composer.top).toBeLessThan(height)
+  expect(rest.empty).toBe(false)
+  expect(rest).not.toHaveProperty('text')
+  expect(rest).not.toHaveProperty('caret')
+  await expect(box, 'it never takes the keyboard').toBeFocused()
+  await greeting.click() // refused by Playwright if the drawing were in the way
+})
+
+test('an app that may read a new chat is given its words and the caret', async ({ page, request }) => {
+  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('textbox', { name: /message/i }).last().click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).text).toBe('hello')
+  expect((await scene()).caret).toEqual({ x: expect.any(Number), y: expect.any(Number) })
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {

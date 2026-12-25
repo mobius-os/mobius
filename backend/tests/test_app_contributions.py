@@ -28,11 +28,11 @@ def test_places_this_mobius_does_not_know_are_left_out():
   found = app_contributions.normalize({
     "contributes": {
       "actions": [{**SAVE, "in": ["message", "calendar"]}],
-      "components": [{**SAVER, "in": ["reply", "map-pin"]}],
+      "components": [{**SAVER, "in": ["reply", "new-chat", "map-pin"]}],
     },
   })
   assert found["actions"][0]["in"] == ["message"]
-  assert found["components"][0]["in"] == ["reply"]
+  assert found["components"][0]["in"] == ["new-chat", "reply"]
 
 
 @pytest.mark.parametrize("manifest, says", [
@@ -53,6 +53,15 @@ def test_what_an_app_adds_is_never_a_question_of_its_own():
   adds, _ = contract_and_digest(_manifest({**SAVER, "in": ["reply"]}, actions=[SAVE]))
   assert diff_contracts(base, adds)["widens"] is False
   assert app_consent.rows_from_contract(adds) == app_consent.rows_from_contract(base)
+
+
+def test_reading_a_new_chats_words_is_a_question_of_its_own():
+  sky = _manifest({**SAVER, "in": ["new-chat"]})
+  draws, _ = contract_and_digest(sky)
+  reads, _ = contract_and_digest({**sky, "capabilities": {"chat.draft.read": {"version": 1}}})
+  assert diff_contracts(contract_and_digest({})[0], draws)["widens"] is False
+  assert diff_contracts(draws, reads)["widens"] is True
+  assert app_consent.rows_from_contract(reads) != app_consent.rows_from_contract(draws)
 
 
 def test_frame_components_run_only_the_applied_bundle_and_nothing_passive(client, auth, db):
