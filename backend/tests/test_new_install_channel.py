@@ -1,8 +1,28 @@
 """A new self-hosted install follows Stable; every other instance keeps its channel."""
 
+import shutil
+import subprocess
+
 import pytest
 
-from app import models, owner_provision, platform_channel, setup_code
+from app import models, owner_provision, platform_channel, platform_edit_mode, setup_code
+
+OFFICIAL = "https://github.com/mobius-os/mobius.git"
+
+
+def _installed_from(origin: str | None) -> None:
+  root = platform_edit_mode.platform_root()
+  shutil.rmtree(root, ignore_errors=True)
+  subprocess.run(["git", "init", "-q", str(root)], check=True)
+  if origin:
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", origin], check=True)
+
+
+@pytest.fixture(autouse=True)
+def official_install():
+  _installed_from(OFFICIAL)
+  yield
+  shutil.rmtree(platform_edit_mode.platform_root(), ignore_errors=True)
 
 
 def _provision(db):
@@ -22,6 +42,19 @@ def test_the_desktop_bootstrap_starts_a_new_install_on_stable(db):
   _provision(db)
 
   assert platform_channel.read_channel() == "stable"
+
+
+@pytest.mark.parametrize("origin", [
+  "https://github.com/someone/mobius.git", "https://git.example.com/mirrors/mobius.git", None,
+])
+def test_an_install_from_another_source_keeps_following_its_main(db, origin):
+  """A fork or mirror may carry no Stable releases, so it would be offered nothing."""
+  _installed_from(origin)
+
+  _provision(db)
+
+  assert not platform_channel.STATE_PATH.exists()
+  assert platform_channel.read_channel() == "main"
 
 
 def test_a_saved_choice_is_kept(db):

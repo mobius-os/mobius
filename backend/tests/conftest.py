@@ -501,13 +501,11 @@ def owner_token(client):
     "password": "testpassword123",
   })
   assert r.status_code == 200, r.text
-  # Setup starts a new install on Stable with the agent's edit mode off. Tests
-  # model an existing instance, which has neither record unless a test writes
-  # it; test_new_install_channel and test_platform_edit_mode prove the
-  # new-install defaults.
+  # Setup starts a new install with the agent's edit mode off. Tests model an
+  # existing instance, where it stays on unless a test turns it off;
+  # test_platform_edit_mode proves the new-install default.
   from app import platform_edit_mode
   platform_edit_mode.state_path().unlink(missing_ok=True)
-  _platform_channel.STATE_PATH.unlink(missing_ok=True)
   return r.json()["access_token"]
 
 
