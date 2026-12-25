@@ -5901,8 +5901,7 @@ async def _admit_run(
   helpers, queued follow-ups or other chats. Memory is never lifted.
   """
   # (Imported here: the project modules import this one.)
-  from app.agent_workspaces import bytes_to_copy, copying_ended
-  await copying_ended(chat_id)
+  from app.agent_workspaces import bytes_to_copy
   copy_bytes = await asyncio.to_thread(bytes_to_copy, chat_id)
   lifted: list[str] = []
   while True:
@@ -5973,6 +5972,9 @@ async def run_chat(
   start_hold = None
   try:
     owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    # (Imported here: the project modules import this one.)
+    from app import agent_workspaces, project_history
+    await agent_workspaces.copying_ended(chat_id)  # a stopped run's copy, whose room it reserved
     start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
@@ -5990,11 +5992,9 @@ async def run_chat(
     async with _browser_lifecycle_lock(chat_id):
       pass
     # In a shared project the agent works in its own copy and publishes
-    # through the project's write path (agent_workspaces). (Imported here:
-    # the project modules import this one.)
+    # through the project's write path (agent_workspaces).
     # Its work, that last publish included, becomes a version of the
     # project's history.
-    from app import agent_workspaces, project_history
     copied = start_hold.copied if start_hold is not None else (lambda: None)
     async with project_history.turn(chat_id), agent_workspaces.session(chat_id, copied):
       disposition = await _run_chat_impl(
