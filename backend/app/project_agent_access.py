@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,43 @@ def runs_before_room(db: Any, chat: Any) -> set[str]:
     models.ChatRun.chat_id == chat.id, models.ChatRun.id != first.id,
     models.ChatRun.started_at <= first.started_at,
   )}
+
+
+def room_runs(db: Any, chat_id: str) -> Any | None:
+  """Selects a chat's runs in the project's room; None while its agent has
+  the owner's whole reach. The room's agent may know only what these asked:
+  before its first turn there is saved it asked nothing."""
+  from sqlalchemy import false, or_, select
+  from app import models
+  chat = db.query(
+    models.Chat.id, models.Chat.project_id, models.Chat.created_by_app_id, models.Chat.room_start,
+  ).filter(models.Chat.id == chat_id).first()
+  access = None if chat is None else _room_access(db, chat)
+  if access is None:
+    return None
+  first = _first_room_run(db, chat) if (chat.room_start or {}).get("access") == access else None
+  runs = select(models.ChatRun.id).where(models.ChatRun.chat_id == chat.id)
+  if first is None:
+    return runs.where(false())
+  return runs.where(or_(
+    models.ChatRun.id == first.id, models.ChatRun.started_at > first.started_at,
+  ))
+
+
+def _first_room_run(db: Any, chat: Any) -> Any | None:
+  """The run that entered the room. A place saved by the 0144 migration does
+  not name it, but starts at its message or its reply."""
+  from app import models
+  from app.chat_message_identity import assistant_message_run_id
+  start = chat.room_start
+  if start.get("run"):
+    return db.get(models.ChatRun, start["run"])
+  for seq in (start["rows"], start["rows"] + 1):
+    row = transcript_rows.at(db, chat.id, seq) or {}
+    if row.get("role") == "assistant":
+      run_id = assistant_message_run_id(row.get("id"))
+      return db.get(models.ChatRun, run_id) if run_id else None
+  return None
 
 
 def place_in_room(
@@ -328,13 +366,16 @@ class ProjectRoom(Room):
   guest: bool = False
 
   @classmethod
-  def for_project(cls, role: AgentRole, *, guest: bool = False, **kwargs: Any) -> "ProjectRoom":
+  def for_project(
+    cls, role: AgentRole, *, uploads: Path, guest: bool = False, **kwargs: Any,
+  ) -> "ProjectRoom":
     """``for_run`` plus the download door (starting the exit, so call it
-    off the event loop)."""
+    off the event loop), with the folder of the files its agent was given
+    (``room_files.open_folder``) for the chat's uploads."""
     from app import egress_proxy
     room = cls.for_run(role, **kwargs)
     door = egress_proxy.address() if PACKAGES in role.tools else None
-    room = cls(**{**room.__dict__, "door": door, "guest": guest})
+    room = cls(**{**room.__dict__, "door": door, "guest": guest, "uploads": uploads})
     room._full_mark.unlink(missing_ok=True)  # an earlier turn's
     return room
 

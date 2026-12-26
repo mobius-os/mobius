@@ -733,14 +733,18 @@ def _latest_compaction_brief(chat_row) -> str | None:
 
 
 def _conversation_since(
-  chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+  db, chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+  files: Collection[str],
 ) -> str | None:
   """The newest messages word for word, from transcript row ``first`` up to
   this turn's own (``history_rows``, as for ``_build_resumed_context``), with
   nothing drawn from before them: neither the chat's note, an earlier
-  briefing, a side answer nor a reply of ``without_runs``. None when there
-  are none."""
-  own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
+  briefing, a side answer, a reply of ``without_runs``, an answer to an
+  earlier request nor a file not among ``files``. None when there are none."""
+  from app.room_files import text_for_room
+  own = [{**row, "content": text_for_room(db, chat_row.id, [row], row["content"], files)}
+         if row.get("role") == "user" and isinstance(row.get("content"), str) else row
+         for row in transcript_rows.history(chat_row)[first:history_rows]
          if row.get("kind") not in ("compaction", SIDE_QUESTION_MESSAGE_KIND)
          and assistant_message_run_id(row.get("id")) not in without_runs]
   try:
