@@ -1362,19 +1362,32 @@ function focusIsFree(box) {
 }
 function useShellBack(open, onBack) {
 	const latest = useLatest(onBack);
+	const target = useRef(null);
 	const [turn, setTurn] = useState(0);
-	useEffect(() => {
-		if (!open) return void 0;
-		let target = window.mobius?.nav?.open?.("dialog", () => {
-			target = null;
+	const seen = useRef(0);
+	const register = useCallback(() => {
+		target.current = window.mobius?.nav?.open?.("dialog", () => {
+			target.current = null;
 			latest.current();
 			setTurn((n) => n + 1);
 		});
-		return () => target?.close();
+	}, [latest]);
+	useEffect(() => {
+		if (!open) return void 0;
+		register();
+		return () => {
+			target.current?.close();
+			target.current = null;
+		};
+	}, [open, register]);
+	useLayoutEffect(() => {
+		if (seen.current === turn) return;
+		seen.current = turn;
+		if (open) register();
 	}, [
-		open,
 		turn,
-		latest
+		open,
+		register
 	]);
 }
 function Modal({ open, onClose, title, label, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {

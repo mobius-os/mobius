@@ -43,16 +43,28 @@ function focusIsFree(box) {
    Outside the shell there is no `nav` and nothing happens. */
 function useShellBack(open, onBack) {
   const latest = useLatest(onBack)
+  const target = useRef(null)
   const [turn, setTurn] = useState(0)
-  useEffect(() => {
-    if (!open) return undefined
-    let target = window.mobius?.nav?.open?.('dialog', () => {
-      target = null
+  const seen = useRef(0)
+  const register = useCallback(() => {
+    target.current = window.mobius?.nav?.open?.('dialog', () => {
+      target.current = null
       latest.current()
       setTurn((n) => n + 1)
     })
-    return () => target?.close()
-  }, [open, turn, latest])
+  }, [latest])
+  useEffect(() => {
+    if (!open) return undefined
+    register()
+    return () => { target.current?.close(); target.current = null }
+  }, [open, register])
+  // Still open after Back: ask for the next one, before the effect of a dialog
+  // that Back opened ("Discard changes?"), so that one stays on top.
+  useLayoutEffect(() => {
+    if (seen.current === turn) return
+    seen.current = turn
+    if (open) register()
+  }, [turn, open, register])
 }
 
 /* placement: "auto" (a sheet from the bottom in a frame narrower than 520px,

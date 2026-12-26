@@ -33,6 +33,25 @@ test('Back closes an open dialog, and a dialog that must stay takes the next Bac
   }
 })
 
+test('Back goes to the question that Back opened, wherever it is placed', { skip }, async () => {
+  for (const place of ['inside', 'before', 'after']) {
+    const page = await open({ case: 'discard', place }, { viewport })
+    const back = async () => { await page.evaluate(() => window.back()); await settled(page) }
+    await page.getByRole('button', { name: 'Open' }).click()
+    for (const answer of [back, () => page.getByRole('button', { name: 'Cancel' }).click()]) {
+      await back()
+      assert.equal(await dialogs(page), 2, `${place}: Back asks`)
+      await answer()
+      await settled(page)
+      assert.equal(await dialogs(page), 1, `${place}: the question closes, the sheet stays`)
+      assert.equal(await page.evaluate(() => window.backTargets()), 1, place)
+    }
+    await back()
+    assert.equal(await dialogs(page), 2, `${place}: Back still asks after Cancel`)
+    assert.deepEqual(await page.evaluate(() => window.log), [], place)
+  }
+})
+
 test('a closed dialog gives focus back, unless the app moved it on', { skip }, async () => {
   const page = await open({ case: 'save' }, { viewport })
   await page.getByRole('button', { name: 'Open' }).click()

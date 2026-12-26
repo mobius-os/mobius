@@ -1,21 +1,31 @@
 // The @mobius/ui parts that only a real page can show (appKitMounted.test.js):
 // where focus goes, what a press reaches, where a floating part lands.
 // `?case=` names the scene. `window.mobius.nav` is the shell's Back, faked:
-// `window.back()` presses it.
+// `window.back()` presses it. As in the shell, Back and `close()` both take the
+// newest entry off the history, whichever target asked.
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AppShell, Button, ConfirmDialog, DropdownMenu, IconButton, Modal, Popover, Tooltip } from '../../appkit/index.js'
 
-const targets = []
+const targets = new Map()
+const entries = []
+let nextId = 0
 window.log = []
-window.back = () => targets.pop()?.onBack()
-window.backTargets = () => targets.length
+window.back = () => {
+  const id = entries.pop()
+  const onBack = targets.get(id)
+  targets.delete(id)
+  if (onBack) onBack()
+  else window.log.push('left the app')
+}
+window.backTargets = () => targets.size
 window.mobius = {
   nav: {
     open(label, onBack) {
-      const target = { onBack }
-      targets.push(target)
-      return { close() { const i = targets.indexOf(target); if (i >= 0) targets.splice(i, 1) } }
+      const id = nextId++
+      targets.set(id, onBack)
+      entries.push(id)
+      return { close() { if (targets.delete(id)) entries.pop() } }
     },
   },
 }
@@ -27,6 +37,19 @@ const cases = {
       <>
         <Button onClick={() => setOpen(true)}>Open</Button>
         <ConfirmDialog open={open} title="Delete?" onConfirm={() => {}} onCancel={dismissible === 'no' ? undefined : () => setOpen(false)} />
+      </>
+    )
+  },
+  discard: function Discard({ place }) {
+    const [open, setOpen] = useState(false)
+    const [asking, setAsking] = useState(false)
+    const ask = <ConfirmDialog open={asking} title="Discard changes?" onConfirm={() => { setAsking(false); setOpen(false) }} onCancel={() => setAsking(false)} />
+    return (
+      <>
+        <Button onClick={() => setOpen(true)}>Open</Button>
+        {place === 'before' ? ask : null}
+        <Modal open={open} onClose={() => setAsking(true)} title="Edit"><input aria-label="Name" />{place === 'inside' ? ask : null}</Modal>
+        {place === 'after' ? ask : null}
       </>
     )
   },
