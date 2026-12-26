@@ -14,6 +14,7 @@ import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft
 import { clearChatOutbox } from '../components/ChatView/chatOutbox.js'
 import { setActiveSharedBrowserGrantId, sharedBrowserCacheBuster } from '../lib/sharedBrowserWorkspace.js'
 import { notifyAppSignedOut } from '../lib/nativeSession.js'
+import { MOBIUS_RUNTIME_URL } from '../lib/publicFile.js'
 import {
   reportNetworkReachable,
   verifyConnectivity,
@@ -388,8 +389,7 @@ export async function endExpiredOwnerSession({ credential } = {}) {
 export async function clearAppRuntimeData(appId) {
   const cleanups = []
   try {
-    const runtimeUrl = `${BASE}/mobius-runtime.js`
-    const runtime = await import(/* @vite-ignore */ runtimeUrl)
+    const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
     cleanups.push(runtime.purgeAppRuntimeData?.(appId))
   } catch {
     // The server-side wipe already succeeded. Local cleanup is best-effort and
