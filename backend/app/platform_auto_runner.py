@@ -373,7 +373,18 @@ async def _catch_up_finished(session_factory, state: dict) -> dict | None:
   if not unseen_done and not waiting_done:
     await _stand_down(state, status)
     return None
+  # ``needs_restart`` reports only the highest activation level, so a local
+  # proxy edit can hide a server restart that is still required.
+  restart_required = (
+    platform_activation.ActivationLevel.SERVER_RESTART.value
+    in status["activation"]["required_actions"]
+  )
   confirmed: dict = {}
+
+  def still_owed(fresh: dict, target: str | None) -> bool:
+    # A postponed restart for this release stays owed until it is done.
+    # Without one, a required restart belongs to later local work.
+    return restart_required and fresh.get("owed_restart") == target
 
   def finished(fresh: dict, target: str | None) -> None:
     if fresh.get("owed_restart") == target:
@@ -382,13 +393,15 @@ async def _catch_up_finished(session_factory, state: dict) -> dict | None:
   def mutate(fresh: dict) -> None:
     if fresh.get("pending"):
       return
-    if unseen_done and fresh.get("unconfirmed") == unseen:
+    if (unseen_done and fresh.get("unconfirmed") == unseen
+        and not still_owed(fresh, unseen["target_sha"])):
       fresh["unconfirmed"] = None
       confirmed["run"] = record_run(
         fresh, "updated", target_sha=unseen["target_sha"], chat_id=unseen["chat_id"],
       )
       finished(fresh, unseen["target_sha"])
-    elif waiting_done and fresh.get("last_run") == last:
+    elif (waiting_done and fresh.get("last_run") == last
+          and not still_owed(fresh, waiting["target_sha"])):
       finished(fresh, waiting["target_sha"])
       if not line:
         fresh["owner_step"] = None
