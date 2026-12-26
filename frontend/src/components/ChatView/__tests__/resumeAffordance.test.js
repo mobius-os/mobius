@@ -156,7 +156,7 @@ test('MsgContent memo compares onResume so a stable ref skips re-render', () => 
 
 test('ChatView wires the shared live/saved recovery surface to the separate Resume transaction', () => {
   {
-    const element = sliceElement(chatView, '<AssistantReply')
+    const element = sliceElement(chatView, '<Reply')
     assert.match(element, /onResume=\{[^}]*handleResume\}/)
     assert.match(element, /resumeState=\{resumeState\}/)
     assert.doesNotMatch(element, /onResume=\{[^}]*doSend/)
@@ -280,7 +280,7 @@ test('both attention nudges observe a node published by the card, not a lookup',
   // sliced to its OWN text first: an unbounded wildcard between the tag and the
   // prop lets one call site satisfy both patterns, which makes deleting the
   // refs from the shared live/saved reply — the reported bug — undetectable.
-  const replyElement = sliceElement(chatView, '<AssistantReply')
+  const replyElement = sliceElement(chatView, '<Reply')
   assert.match(replyElement, /pendingQuestionRef=\{pendingQuestionRef\}/,
     'all live and saved replies must publish the pending question through the shared ref')
   assert.match(replyElement, /resumeCardRef=\{resumeCardRef\}/,
