@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from app import transcript_rows
+from app.agent_activity import control_tool_name
 from app.events import tool_output_exit_code
 from app.memory_recall import (
   RecallBinding,
@@ -13,8 +14,9 @@ from app.memory_recall import (
   settle_recall,
 )
 from app.owner_card_receipts import owner_card_receipt_id
-from app.owner_input_activity import request_action
+from app.owner_input_activity import request_action, request_failed
 from app.peer_message import bounded_peer_message
+from app.platform_tools import CONTROL_TOOL_NAMES
 from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.tool_sources import normalize_tool_sources
 
@@ -422,6 +424,35 @@ def _quiet_routine_call(block: dict) -> bool:
   )
 
 
+# Messages to other agents, Memory lookups and notifications: the shell's
+# MESSAGE_CONTROLS and NotifyControl (ChatView/activityGrouping.js).
+_MOMENT_CONTROLS = frozenset({
+  "send_agent_message", "message_agent", "read_agent_message",
+  "memory_search", "memory_read", "notify_owner",
+})
+
+
+def _stands_alone(block: dict) -> bool:
+  """Whether the shell draws this call beside a reply's one line, not in it.
+
+  Mirrors the tool half of ``staysOutsideReplyFold`` in the shell. A compact
+  run holding such a call cannot fold, so its ordinary steps would leave the
+  line, and its count, once the reply is saved. A failed call to a connected
+  service or an app stands alone too; Möbius's own controls are the agent's to
+  retry. Breaking a run too often is harmless, since the shell joins
+  neighbouring runs again; missing a break is not.
+  """
+  tool = block.get("tool")
+  if not isinstance(tool, str):
+    return False
+  control = control_tool_name(tool)
+  if control is None:
+    return tool.startswith(("mcp__", "mobius_connector_")) and request_failed(block)
+  return control in _MOMENT_CONTROLS or (
+    control not in CONTROL_TOOL_NAMES and request_failed(block)
+  )
+
+
 def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   """Keep notable one-line activity beats out of a folded metadata run.
 
@@ -453,6 +484,8 @@ def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   # bounded marker is all its dedicated card needs after raw MCP output is
   # omitted from a compact chat read.
   if bounded_peer_message(block.get("peer_message")) is not None:
+    return True
+  if _stands_alone(block):
     return True
   # A generation anchors its picture. A native view owns its snapshot, path
   # and digest, just as an image Read below owns its path. Keep each intact
@@ -617,6 +650,11 @@ def _compact_activity_run(
     "entries": _compact_activity_entries(blocks, binding=binding),
     "tool_count": sum(
       block.get("type") == "tool" for _, block in blocks
+    ),
+    # The entries keep one thought for all of them; the reply's step count
+    # needs how many there were.
+    "thinking_count": sum(
+      block.get("type") == "thinking" for _, block in blocks
     ),
   }
 

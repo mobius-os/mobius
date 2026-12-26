@@ -3,7 +3,7 @@ import { assistantBlockKey } from './streamPromotion.js'
 import { marked } from 'marked'
 import { peerRecordTool, peerTime, storedBlockRange } from './peerTimeline.js'
 import { cardMessageBlock, suppressedQuestionToolIndices } from './streamReducers.js'
-import { isActivityRunEntry } from './activityGrouping.js'
+import { isActivityRunEntry, staysOutsideReplyFold } from './activityGrouping.js'
 import { sliceMarkdownRange } from './markdown/steerMarkdownRange.js'
 
 function sliceTextBlock(block, start, end = block.content.length) {
@@ -108,10 +108,10 @@ export function mergeAdjacentPeerActivityEntries(entries = []) {
   })
 }
 
-const isMergeableActivityEntry = entry => {
+const isMergeableActivityEntry = (entry, folding) => {
   const item = entry?.item
   return item?.type === 'activity'
-    || isActivityRunEntry(entry)
+    || (isActivityRunEntry(entry) && !(folding && staysOutsideReplyFold(item)))
 }
 
 const namespacedEntries = (entries, namespace) => entries.map(entry => ({
@@ -119,11 +119,28 @@ const namespacedEntries = (entries, namespace) => entries.map(entry => ({
   idx: namespace == null ? entry.idx : `${namespace}:${entry.idx}`,
 }))
 
+/** A saved reply's entries, with the messages and helper results recorded
+ *  inside a compact run (its `positioned_entries`) beside it instead: they
+ *  stand on their own next to the reply's line, and the run's steps fold into
+ *  it, as both do live. The run is a sample of its steps, so a moment from its
+ *  middle stands after it. Pure. */
+export function standMomentsBesideRuns(entries) {
+  return entries.flatMap(entry => {
+    const moments = mergePositionedActivityEntries([], entry?.item?.positioned_entries)
+    if (!moments.length) return [entry]
+    const { positioned_entries: _moments, ...item } = entry.item
+    const leads = moment => Number.isInteger(item.start) && moment.positionIndex <= item.start
+    return [...moments.filter(leads), { ...entry, item }, ...moments.filter(moment => !leads(moment))]
+  })
+}
+
 /** Compact activity blocks are storage/render optimization boundaries, not
  * conversation boundaries. When several saved assistant fragments meet with
  * no prose or card between them, represent their adjacent compact/raw runs as
- * one disclosure while retaining every lazy-detail range for expansion. */
-export function mergeAdjacentCompactActivityEntries(entries = []) {
+ * one disclosure while retaining every lazy-detail range for expansion.
+ * `folding`: the reply draws one line, and what stands outside it (messages,
+ * helper results, a failed service call) keeps its own row between runs. */
+export function mergeAdjacentCompactActivityEntries(entries = [], { folding = false } = {}) {
   // Providers can persist empty text separators at stream-cut boundaries.
   // They are already invisible to groupActivityRuns and must not split the
   // higher-level compact activity either.
@@ -134,13 +151,13 @@ export function mergeAdjacentCompactActivityEntries(entries = []) {
   ))
   const output = []
   for (let start = 0; start < visibleEntries.length;) {
-    if (!isMergeableActivityEntry(visibleEntries[start])) {
+    if (!isMergeableActivityEntry(visibleEntries[start], folding)) {
       output.push(visibleEntries[start])
       start += 1
       continue
     }
     let end = start + 1
-    while (end < visibleEntries.length && isMergeableActivityEntry(visibleEntries[end])) end += 1
+    while (end < visibleEntries.length && isMergeableActivityEntry(visibleEntries[end], folding)) end += 1
     const run = visibleEntries.slice(start, end)
     if (run.length < 2 || !run.some(isCompactActivityEntry)) {
       output.push(...run)

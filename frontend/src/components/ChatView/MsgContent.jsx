@@ -6,6 +6,7 @@ import {
   mergeAdjacentCompactActivityEntries,
   mergeAdjacentPeerActivityEntries,
   mergePositionedActivityEntries,
+  standMomentsBesideRuns,
 } from './activityPosition.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
@@ -17,7 +18,7 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, isActivityRunEntry, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
 import { ReplyFoldContext } from './replyFoldContext.js'
 import ReplyFoldLine from './ReplyFoldLine.jsx'
 import QuestionCard from './QuestionCard.jsx'
@@ -401,10 +402,13 @@ function MsgContentInner({
     // into its earlier activity line (joinRoutineToActivity).
     // Folding paged app receipts removes separators between compact runs.
     // Merge only afterward so newly adjacent work shares one disclosure.
+    const operationEntries = foldAppActivityOperations(
+      isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
+    )
+    // A reply's folded work (AssistantReply's ReplyFoldContext).
+    const folding = fold?.headKey != null && msg.role === 'assistant'
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      foldAppActivityOperations(
-        isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
-      ),
+      folding ? standMomentsBesideRuns(operationEntries) : operationEntries, { folding },
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
     // checks below. msg.blocks.length would be wrong here: a skipped twin means
@@ -814,18 +818,21 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
-    // A reply's folded work (AssistantReply's ReplyFoldContext). Each node of
-    // work keeps one slot and key from its first running step to the finished
-    // reply, so nothing on screen is drawn anew or moves: its folded steps are
-    // empty there while the line is closed and show there, in order, once it
-    // is opened. Moments, the running step and a row the reader left open
-    // stay drawn.
-    const folding = fold?.headKey != null && msg.role === 'assistant'
+    // Each node of folded work keeps one slot and key from its first running
+    // step to the finished reply, so nothing on screen is drawn anew or moves:
+    // its folded steps are empty there while the line is closed and show there,
+    // in order, once it is opened. Moments, the running step and a row the
+    // reader left open stay drawn.
     const canFold = item => folding && (item.reply_folded || foldsIntoReplyLine(item, fold.live))
     const entriesOf = node => node.group || [node.single]
     const foldedNodes = nodes.map(node => entriesOf(node).some(entry => canFold(entry.item)))
+    // Messages beside a saved run each keep a row, as beside its steps live.
+    const besideRun = nodeIdx => [nodes[nodeIdx - 1], nodes[nodeIdx + 1]]
+      .some(node => node?.single?.item.type === 'activity')
     const holdsWork = nodes.map((node, nodeIdx) => foldedNodes[nodeIdx]
-      || (!!fold && (node.group ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+      || (!!fold && (node.group
+        ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+          || (folding && besideRun(nodeIdx) && node.group.every(isActivityRunEntry))
         : node.single.item.type === 'activity')))
     // The line goes just before the first folded block. It is a keyed sibling,
     // so when the run ends and an earlier note folds, React moves the same
