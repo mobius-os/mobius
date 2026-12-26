@@ -98,6 +98,7 @@ from app import activity, launcher_side, models, request_body_limits, stall_reco
 from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
+  app_devices_router,
   agent_gateway_router,
   agent_relay_router,
   app_agent_router,
@@ -1319,6 +1320,7 @@ app.include_router(auth_router)
 app.include_router(apps_router)
 app.include_router(app_services_router)
 app.include_router(app_consent_router)
+app.include_router(app_devices_router)
 app.include_router(storage_router)
 app.include_router(fs_router)
 app.include_router(projects_router)

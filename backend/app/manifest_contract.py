@@ -32,6 +32,7 @@ BOOLEAN_PERMISSIONS = (
   "channels_manage",
   "store_review",
   "helper_activity_read",
+  "use_devices",
   "location_history_read",
 )
 # What an app's service may pay for from the owner's credits, as

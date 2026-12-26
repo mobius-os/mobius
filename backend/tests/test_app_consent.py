@@ -225,6 +225,11 @@ def test_helper_activity_read_has_a_non_critical_row():
   assert "helper_activity_read" in app_consent.HANDLED_DATA_KEYS
 
 
+def test_using_paired_devices_is_a_critical_row_of_its_own():
+  rows = app_consent.rows_from_contract(_contract(use_devices=True))
+  assert [(r["id"], r["critical"]) for r in rows] == [("use_devices", True)]
+
+
 def test_reviewing_for_the_store_is_a_critical_row_of_its_own():
   rows = app_consent.rows_from_contract(_contract(store_review=True))
   assert [(r["id"], r["critical"]) for r in rows] == [("store_review", True)]

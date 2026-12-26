@@ -63,6 +63,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -75,10 +76,11 @@ from fastapi import (
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from slowapi import Limiter
+from sqlalchemy.orm import Session
 
 from app import browser_access, connect_outbound, connect_runner, connect_output, models
 from app.config import get_settings
-from app.database import SessionLocal
+from app.database import SessionLocal, get_db
 from app.deps import (
   Principal,
   get_connect_manager_before_a_wait,
@@ -319,6 +321,7 @@ class _ActiveCommand:
     not_after: float | None = None,
     fingerprint: str | None = None,
     browser_grant_id: str | None = None,
+    app: str | None = None,
   ) -> None:
     self.request_id = request_id
     self.timeout = timeout
@@ -336,6 +339,8 @@ class _ActiveCommand:
     # A guest-started command carries its grant so revocation can find and
     # stop it, also after a restart.
     self.browser_grant_id = browser_grant_id
+    # The installation id of the app whose service started it (host_allows_app).
+    self.app = app
     # The public final result, set once when the command finishes.
     self.result: dict | None = None
     self._changed = asyncio.Event()
@@ -381,6 +386,7 @@ class _ActiveCommand:
       # Records written before the grant epoch retired also hold
       # browser_grant_epoch/browser_owner_id/browser_owner_token_epoch; unused.
       browser_grant_id=record.get("browser_grant_id"),
+      app=record.get("app"),
     )
 
   def record(self) -> dict:
@@ -395,6 +401,8 @@ class _ActiveCommand:
     }
     if self.browser_grant_id is not None:
       record["browser_grant_id"] = self.browser_grant_id
+    if self.app is not None:
+      record["app"] = self.app
     # Replay needs the command only during the short pre-start dispatch window.
     # Do not retain command text (which may contain sensitive arguments) for the
     # remainder of a long-running command.
@@ -490,6 +498,8 @@ def _finish_command(host_id: str, request_id: str, result: dict) -> bool:
   if command is None:
     return False
   public_result = _format_result(request_id, result)
+  if command.app is not None:
+    public_result["app"] = command.app
   finished_at = _now()
   output_seq = result.get("output_seq")
   # The terminal record commits before the registry changes or waiters resolve.
@@ -512,6 +522,13 @@ def _finish_command_as_lost(
     "exit_code": 125,
     "outcome": "lost",
   })
+
+
+def cancel_app_commands(host_id: str, install_id: str) -> None:
+  """Ask the machine to stop what one app's service still runs there."""
+  for command in list(_host_commands(host_id).values()):
+    if command.app == install_id:
+      _cancel_command(host_id, command)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:
@@ -1167,6 +1184,64 @@ def _connect_error(status: int, detail: str, code: str) -> JSONResponse:
   return JSONResponse(status_code=status, content={"detail": detail, "code": code})
 
 
+def app_declares_devices(app: models.App) -> bool:
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data")
+  return isinstance(data, dict) and data.get("use_devices") is True
+
+
+def host_allows_app(host: dict, install_id: str | None) -> bool:
+  """Whether the owner allowed this installation of an app on this machine."""
+  return bool(install_id) and install_id in (host.get("allowed_apps") or [])
+
+
+@dataclass(frozen=True)
+class CommandSender:
+  """Who sends a command: ``app`` is the installation id of an app using a
+  machine the owner allowed it, or None for whoever manages every machine."""
+  app: str | None = None
+  browser_grant_id: str | None = None
+
+  def owns(self, app: str | None) -> bool:
+    """An app reaches only the commands it started itself."""
+    return self.app is None or self.app == app
+
+
+def get_command_sender(
+  host_id: str,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> CommandSender:
+  """The owner, an app that manages paired machines, or an app's own service on
+  a machine the owner allowed for that app (``routes/app_devices``).
+
+  The last is the reviewed service only, never the app's frame, and never when
+  a shared-browser guest or a delegated helper invoked it: the owner allowed
+  the app for their own use. The app row and the machine's record are read on
+  every request, so an update that drops the permission, or a withdrawal,
+  takes effect at once. The session is closed first: the routes wait on
+  another machine and hold no database connection meanwhile."""
+  app = db.get(models.App, principal.app_id) if principal.app_id is not None else None
+  if app is None or app.connect_manage or not app_declares_devices(app):
+    get_owner_or_app_with_connect_manage(principal, db)
+    db.close()
+    return CommandSender(browser_grant_id=principal.browser_grant_id)
+  if not principal.app_is_service or principal.browser is not None or principal.delegation_id:
+    raise HTTPException(
+      status_code=403,
+      detail="Only the app's own service, used by the installation owner, can use a device.",
+    )
+  host = _load_host(host_id)
+  if host is None or not host_allows_app(host, app.install_id):
+    raise HTTPException(status_code=403, detail={
+      "code": "device_not_allowed",
+      "message": f"Allow {app.name} to use this device first.",
+    })
+  sender = CommandSender(app=app.install_id)
+  db.close()
+  return sender
+
+
 def _started_response(command: _ActiveCommand) -> dict:
   return {"request_id": command.request_id, "state": command.state}
 
@@ -1186,16 +1261,17 @@ def _command_grant_active(command: _ActiveCommand) -> bool:
 async def exec_on_host(
   host_id: str,
   body: ExecBody,
-  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
-  _principal: Principal = Depends(get_principal),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
-  # get_principal already proved the guest's grant and session are live.
-  browser_grant_id = (
-    _principal.browser_grant_id if isinstance(_principal, Principal) else None
-  )
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
+  # Withdrawing runs on this event loop too, and nothing below waits before the
+  # command is registered, so a withdrawal either refuses it here or stops it.
+  if sender.app is not None and not host_allows_app(host, sender.app):
+    raise HTTPException(status_code=403, detail={
+      "code": "device_not_allowed", "message": "This device is no longer allowed.",
+    })
   ch = _channels.get(host_id)
   request_id = body.request_id or secrets.token_hex(8)
   fingerprint = _command_fingerprint(
@@ -1207,7 +1283,7 @@ async def exec_on_host(
   )
   finished = _ledger_read(connect_output.finished, host_id, request_id)
   if finished is not None:
-    if finished["fingerprint"] != fingerprint:
+    if finished["fingerprint"] != fingerprint or not sender.owns(finished["result"].get("app")):
       raise HTTPException(
         status_code=409,
         detail="That request id already belongs to a different command.",
@@ -1219,7 +1295,7 @@ async def exec_on_host(
   commands = _host_commands(host_id)
   command = commands.get(request_id)
   if command is not None:
-    if command.fingerprint != fingerprint:
+    if command.fingerprint != fingerprint or not sender.owns(command.app):
       raise HTTPException(
         status_code=409,
         detail="That request id already belongs to a different command.",
@@ -1269,7 +1345,8 @@ async def exec_on_host(
     cwd=body.cwd,
     not_after=not_after,
     fingerprint=fingerprint,
-    browser_grant_id=browser_grant_id,
+    browser_grant_id=sender.browser_grant_id,
+    app=sender.app,
   )
   commands[request_id] = command
   _persist_commands(host_id)
@@ -1316,7 +1393,7 @@ async def read_command_output(
   request_id: str,
   after: int = 0,
   wait: float = 0,
-  _owner: models.Owner = Depends(get_connect_manager_before_a_wait),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
   """Return output chunks from sequence `after`, waiting up to `wait` seconds.
 
@@ -1333,7 +1410,8 @@ async def read_command_output(
     entry, page, complete = _ledger_read(
       connect_output.view, host_id, request_id, after,
     )
-    if command is None and entry is None:
+    owner_app = command.app if command is not None else ((entry or {}).get("result") or {}).get("app")
+    if (command is None and entry is None) or not sender.owns(owner_app):
       raise HTTPException(status_code=404, detail="Connect has no command with that id.")
     if command is None or page["chunks"] or _now() >= deadline:
       result = entry["result"] if entry else None
@@ -1352,13 +1430,13 @@ async def read_command_output(
 async def cancel_host_command(
   host_id: str,
   request_id: str,
-  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+  sender: CommandSender = Depends(get_command_sender),
 ) -> dict:
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
   command = _find_command(host_id, request_id)
-  if command is None:
+  if command is None or not sender.owns(command.app):
     raise HTTPException(status_code=404, detail="That command is no longer running.")
   _cancel_command(host_id, command)
   state = "finished" if command.result is not None else command.state

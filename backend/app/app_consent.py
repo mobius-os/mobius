@@ -37,7 +37,8 @@ CRITICAL = frozenset({
   "filesystem_access", "manage_apps", "manage_skills", "connections_manage",
   "connect_manage", "identity_manage", "credits_manage", "railway_manage",
   "channels_manage", "store_review", "spend_credits",
-  "agent_start", "project_builders", "setup", "workspace.screen-control",
+  "agent_start", "project_builders", "setup", "use_devices",
+  "workspace.screen-control",
 })
 
 _CHAT_TEXT = {
@@ -78,6 +79,9 @@ _FLAGS = (
    "Can add, change and remove tool (MCP) connections."),
   ("connect_manage", "connect_manage", "Manage paired computers",
    "Can pair, unpair and manage computers that run work for you."),
+  ("use_devices", "use_devices", "Use your paired devices",
+   "Can see the names of the devices paired in Connect. It can run commands on "
+   "one only after you allow that device."),
   ("identity_manage", "identity_manage", "Manage your sign-in identity",
    "Can manage the mobius.you sign-in link and identity."),
   ("credits_manage", "credits_manage", "Manage your credits and earnings",
