@@ -28,7 +28,7 @@ button.app-extra-frame__start { color: var(--text); text-decoration: underline; 
 /* The frame is only a window onto what the app draws: the chat or sheet shows through. */
 .app-extra-frame .canvas-wrap, .app-extra-frame .canvas { background: transparent; }
 
-/* Its own line under everything, so it covers nothing. On a wide screen the
-   sidebar lies over its left part. */
-.app-safe-mode { position: relative; z-index: 1; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px calc(6px + env(safe-area-inset-bottom)) 16px; border-top: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; line-height: 18px; }
-@media (min-width: 1024px) { .app-safe-mode { justify-content: flex-end; } }
+/* Its own line under everything, so it covers nothing, and the one that keeps
+   clear of the home indicator. To the right: a sidebar lies over its left. */
+.app-safe-mode { position: relative; z-index: 1; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 6px 12px calc(6px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px))); border-top: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; line-height: 18px; }
+.shell:has(> .app-safe-mode) > .shell__content { --shell-bottom-inset: 0px; }

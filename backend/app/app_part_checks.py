@@ -104,7 +104,8 @@ def message(found: list[tuple[models.App, dict[str, Any]]]) -> str:
     "For each one, compare the two versions and carry over what the app needs: what it "
     "relied on, and for a part it replaces also what Möbius's own version gained. Read "
     "building-apps.md \"Changing a part of Möbius\" first, change only the app, and call "
-    "`apply_app` on it even when nothing needed changing: that marks it as checked. Then "
+    "`apply_app` on it even when nothing needed changing: that marks it as checked. Keeping "
+    "a part the owner already has working needs no permission to change Möbius itself. Then "
     "look at the part on screen, and tell the owner in a sentence or two what changed.",
   ])
 

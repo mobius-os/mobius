@@ -20,6 +20,7 @@ import { recordClientError } from './errorLog.js'
  *  gain names, never lose or change one. */
 const toolkit = { Button, Spinner, apiFetch }
 
+const RETRY_MS = 5000
 const RUNNING_KEY = 'mobius:page-code-running'
 const STOPPED_KEY = 'mobius:page-code-stopped'
 // app id -> the version asked for, and the parts of the last one that ran.
@@ -112,7 +113,11 @@ async function load(app) {
     response = await apiFetch(`/apps/${app.id}/page-code?v=${encodeURIComponent(app.contributes.page_version)}`)
   } catch { /* no connection */ }
   if (!response || [502, 503, 504].includes(response.status)) {
-    asked.delete(app.id) // Out of reach or restarting: the next part drawn asks again.
+    // Out of reach or restarting: ask again when it may answer, unless a newer version was asked for.
+    asked.delete(app.id)
+    const again = () => { if (!asked.has(app.id)) loadPageCode(app) }
+    if (navigator.onLine === false) window.addEventListener('online', again, { once: true })
+    else setTimeout(again, RETRY_MS)
     return null
   }
   if (!response.ok) throw new Error(`The app’s page code could not be read (${response.status}).`)

@@ -60,8 +60,8 @@ HOW_TO_ASK_PARENT = (
 )
 _OFF = (
   "Changing Möbius itself is off on this Möbius: do not edit /data/platform "
-  "(its code, constitution and shipped skills) or have an app change parts of "
-  "Möbius (`contributes.parts`)."
+  "(its code, constitution and shipped skills) or give an app a new part of "
+  "Möbius to change (`contributes.parts`)."
 )
 _NOT_WRITTEN = (
   "Changing Möbius itself is off on this Möbius, so files under "

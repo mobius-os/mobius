@@ -56,13 +56,15 @@ test('a file that exports no component leaves Möbius’s own part, and a restar
     return (id === 5 && answers.pop()) || new Response(code)
   })
   t.mock.method(console, 'error', () => {})
+  const { setTimeout: wait } = globalThis
+  const later = []
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => (ms === 5000 ? later.push(run) : wait(run, ms, ...rest)))
   const Box = part('box', () => createElement('own-box'))
   loadPageCode(word)
   loadPageCode(late)
-  await until(() => asked === 1)
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await until(() => later.length)
   assert.equal(pageCode(late), null)
-  loadPageCode(late)
+  later.forEach(run => run())
   await until(() => pageCode(late))
   assert.equal(asked, 2)
   assert.equal(renderToStaticMarkup(createElement(AppExtrasContext.Provider,
