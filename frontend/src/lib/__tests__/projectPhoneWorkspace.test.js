@@ -418,3 +418,43 @@ test('a chat the shell asked for and then left stays behind when the project is 
   act(() => view.shell.ask('chat:7'))
   assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'])
 }))
+
+// Files in front on a phone, with one file that can be built. `build` answers
+// each request the menu's "Build as" sends.
+async function buildFromFiles(build) {
+  const answer = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const unanswered = globalThis.fetch
+  globalThis.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') return build(answer)
+    if (/\/files\?/.test(url)) return answer({ entries: [{ name: 'page.jsx', path: 'page.jsx', type: 'file', size: 3 }] })
+    return unanswered(url, options)
+  }
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  try {
+    const { container } = openRestored()
+    await settle()
+    const actions = button(container, 'Actions for page.jsx')
+    actions.getBoundingClientRect = () => ({ left: 0, bottom: 0 })
+    click(actions)
+    click(document.body.querySelectorAll('button').find(node => node.textContent.includes('Build as')))
+    await settle()
+    return container
+  } finally {
+    globalThis.fetch = unanswered
+  }
+}
+
+const FILES_IN_FRONT = { tabs: ['chat:7'], activeTab: 'chat:7', files: 'files', drawer: true }
+
+test('a file built from a phone’s Files opens in front of the list', () => withSaved(FILES_IN_FRONT, async () => {
+  const container = await buildFromFiles(answer => answer({ id: 'page' }))
+  assert.equal(drawerShown(container), false)
+  assert.equal(container.querySelectorAll('.artifact-workspace').length, 1)
+}))
+
+test('a build that fails from a phone’s Files says so in the list, which stays in front', () => withSaved(FILES_IN_FRONT, async () => {
+  const container = await buildFromFiles(answer => answer({ detail: 'The builder is busy.' }, 409))
+  assert.ok(drawerShown(container))
+  assert.deepEqual(container.querySelector('.project-nav-overlay').querySelectorAll('.projects-error').map(node => node.textContent), ['The builder is busy.'])
+  assert.equal(container.querySelectorAll('.projects-error').length, 1, 'and not also on the page behind it')
+}))
