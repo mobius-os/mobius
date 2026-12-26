@@ -172,10 +172,8 @@ export const KIT_CSS = css`
   .m-textarea { min-height: 88px; resize: vertical; }
   .m-input::placeholder, .m-textarea::placeholder { color: var(--muted); opacity: 1; }
   .m-input:focus-visible, .m-textarea:focus-visible, .m-select:focus-visible { outline: none; border-color: var(--focus-edge, var(--accent)); box-shadow: 0 0 0 1px var(--focus-edge, var(--accent)); }
-  .m-input[aria-invalid="true"], .m-textarea[aria-invalid="true"] { border-color: var(--danger); }
+  .m-input[aria-invalid="true"], .m-textarea[aria-invalid="true"], .m-select[aria-invalid="true"] { border-color: var(--danger); }
   .m-input:disabled, .m-textarea:disabled, .m-select:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
-  /* A phone keeps 16px in fields so iOS does not zoom the frame. */
-  @media (pointer: coarse) { .m-input, .m-textarea, .m-select, .m-search__input { font-size: var(--m-text-input-touch, 16px); } }
   .m-select { appearance: none; padding-right: 36px; cursor: pointer;
     background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
     background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
@@ -184,6 +182,9 @@ export const KIT_CSS = css`
   .m-search { position: relative; display: flex; align-items: center; width: 100%; min-width: 0;
     min-height: var(--m-control-h, 44px); border: 1px solid var(--border); border-radius: var(--m-radius-pill, 999px); background: var(--surface); }
   .m-search:focus-within { border-color: var(--focus-edge, var(--accent)); box-shadow: 0 0 0 1px var(--focus-edge, var(--accent)); }
+  .m-search:has([aria-invalid="true"]), .m-seg[aria-invalid="true"] { border-color: var(--danger); }
+  .m-search:has(.m-search__input:disabled) { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-search__input:disabled { cursor: not-allowed; }
   .m-search__icon { flex: none; width: var(--m-icon-sm, 16px); height: var(--m-icon-sm, 16px); margin-left: 14px; color: var(--muted); pointer-events: none; }
   .m-search__input { flex: 1; min-width: 0; height: 100%; min-height: 42px; padding: 0 8px 0 10px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--m-text-body, 14px); }
   .m-search__input:focus, .m-search__input:focus-visible { outline: none; }
@@ -193,6 +194,10 @@ export const KIT_CSS = css`
   .m-search__clear svg { width: 16px; height: 16px; }
   @media (pointer: coarse) { .m-search__clear { width: 44px; height: 42px; margin-right: 0; } }
   @media (hover: hover) { .m-search__clear:hover { background: var(--hover-wash, var(--surface-2)); color: var(--text); } }
+
+  /* A phone keeps 16px in fields so iOS does not zoom the frame. After every
+     field rule above, which it has to beat at the same weight. */
+  @media (pointer: coarse) { .m-input, .m-textarea, .m-select, .m-search__input { font-size: var(--m-text-input-touch, 16px); } }
 
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
@@ -211,6 +216,8 @@ export const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
+  .m-switch-row[data-disabled] { cursor: not-allowed; }
+  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
@@ -231,8 +238,10 @@ export const KIT_CSS = css`
   .m-tabs__tab[aria-selected="true"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; border-radius: 2px; background: var(--text); }
   .m-tabs__tab:focus-visible { outline-offset: -2px; }
   .m-tabs__list.m-seg { box-shadow: none; }
+  .m-tabs__list.m-seg:not([data-block]) { width: fit-content; }
+  .m-seg__item:disabled, .m-tabs__tab:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-tabs__panel { padding-top: var(--m-space-4, 16px); }
-  @media (hover: hover) { .m-tabs__tab:hover { color: var(--text); } }
+  @media (hover: hover) { .m-tabs__tab:hover:not(:disabled) { color: var(--text); } }
 
   /* ---------- Content ---------- */
   .m-card { display: flex; flex-direction: column; gap: var(--m-space-2, 8px); padding: var(--m-space-4, 16px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); color: inherit; text-align: left; min-width: 0; }

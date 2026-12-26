@@ -1,6 +1,6 @@
 /* Small helpers the @mobius/ui components share: class joining, stable ids,
    the stylesheet injection and focus handling. Not part of the public API. */
-import { useId } from 'react'
+import { useEffect, useId, useLayoutEffect } from 'react'
 import { KIT_CSS } from './styles.js'
 
 export const VERSION = '1.2.0'
@@ -27,6 +27,8 @@ export function ensureStyles(doc = typeof document === 'undefined' ? null : docu
   }
 }
 
+export const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
 export function useStableId(given, prefix = 'm') {
   const auto = useId()
   return given || `${prefix}-${auto.replace(/:/g, '')}`
@@ -36,6 +38,8 @@ export function useStableId(given, prefix = 'm') {
    segmented controls, menus and bottom navigation. orientation "both" is for
    radio groups, where all four arrows count. */
 export function rovingKeyDown(event, items, { orientation = 'horizontal', loop = true, onMove } = {}) {
+  // Alt, Ctrl and Cmd with an arrow belong to the browser (Back, line start).
+  if (event.altKey || event.ctrlKey || event.metaKey) return false
   const next = []
   const prev = []
   if (orientation !== 'horizontal') { next.push('ArrowDown'); prev.push('ArrowUp') }
