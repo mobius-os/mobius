@@ -99,7 +99,11 @@ export default function ProgressRail({
   items, ariaLabel, resetKey, onClearItem, onActionItem,
 }) {
   const [detailsKey, setDetailsKey] = useState(null)
-  useEffect(() => setDetailsKey(null), [resetKey])
+  const [detailsFor, setDetailsFor] = useState(resetKey)
+  if (detailsFor !== resetKey) {
+    setDetailsFor(resetKey)
+    setDetailsKey(null)
+  }
   if (!items.length) return null
   const detailItem = items.find(item => item.details)
   const errorItem = items.find(item => item.clearError || item.actionError)

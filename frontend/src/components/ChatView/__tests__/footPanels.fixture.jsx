@@ -2,7 +2,8 @@
 // real components and CSS, for footPanels.test.js. `?waits=N`, `?helpers=N`
 // and `?queue=` (a JSON list of messages) choose what it holds. `?opening=1`
 // waits for the test: `openChat.mount()`, `.show()` once the text is ready,
-// `.queue(messages)` for messages queued later.
+// `.queue(messages)` for messages queued later, `.edit(cid)` for the one in the
+// chat box.
 import { useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
@@ -14,12 +15,15 @@ import GoalPlanDetails from '../GoalPlanDetails.jsx'
 import ProgressRail from '../ProgressRail.jsx'
 import QueuedMessages from '../QueuedMessages.jsx'
 import WaitingChip from '../WaitingChip.jsx'
+import { restingFootHeight } from '../footHeight.js'
 import { progressRailViewModel } from '../goalProgress.js'
 import useStillOpening from '../hooks/useStillOpening.js'
 
 const params = new URLSearchParams(location.search)
 const count = name => Number(params.get(name)) || 0
 document.documentElement.dataset.theme = params.get('theme') || 'dark'
+// The theme's colours come from the server; without them the dividers have no width.
+for (const name of ['--text', '--border', '--border-light']) document.documentElement.style.setProperty(name, '#777')
 const now = Date.now()
 const helpers = Array.from({ length: count('helpers') }, (_, index) => ({
   delegation_id: `helper-${index + 1}`, task_key: `example-${index + 1}`, title: `Checking part ${index + 1}`,
@@ -50,6 +54,9 @@ function Foot() {
   const [ready, setReady] = useState(!opening)
   const [queue, setQueue] = useState(() => JSON.parse(params.get('queue') || '[]'))
   openChat.show = () => flushSync(() => setReady(true))
+  openChat.restingHeight = () => restingFootHeight(footRef.current)
+  const [editing, setEditing] = useState(null)
+  openChat.edit = cid => flushSync(() => setEditing(cid))
   openChat.queue = messages => flushSync(() => setQueue(messages))
   useStillOpening(footRef, ready)
   return (
@@ -59,9 +66,11 @@ function Foot() {
           {params.get('goal') !== '0' && <ProgressRail items={goal} resetKey="release" onClearItem={() => {}} />}
           <WaitingChip waits={waits} helpers={helpers} chatId="foot-fixture" onCancel={() => {}} />
         </div>
-        <QueuedMessages items={queue} chatId="foot-fixture" turnActive steerActive
+        <QueuedMessages items={queue} chatId="foot-fixture" turnActive steerActive inComposerCid={editing}
           onCancel={() => {}} onSteerOne={() => {}} onEditInComposer={() => {}} />
-        <div data-composer style={{ height: 48, borderRadius: 24, border: '1px solid var(--border)', maxWidth: 720, margin: 'auto' }} />
+        <div data-composer style={{ height: 48, borderRadius: 24, border: '1px solid var(--border)', maxWidth: 720, margin: 'auto' }}>
+          {opening && <button className="composer-plus__icon-drop" />}
+        </div>
       </div>
     </div>
   )

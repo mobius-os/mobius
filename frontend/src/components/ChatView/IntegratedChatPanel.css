@@ -90,7 +90,7 @@
   background: var(--bg);
   border-radius: 0 0 12px 12px;
 }
-.chat:has(> .integrated-chat-layer--rise) .chat__handoffs--open { border-radius: inherit; }
+.chat:has(> .integrated-chat-layer--rise) .chat__handoffs:has(.chat__handoff-list) { border-radius: inherit; }
 .chat:has(> .integrated-chat-layer--rise) .chat__floating-actions { visibility: hidden; }
 .integrated-chat-layer--leaving .integrated-chat__scrim { opacity: 0; }
 .integrated-chat-layer--leaving .integrated-chat {

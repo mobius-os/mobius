@@ -151,18 +151,22 @@ test('every row opens upward and stays under the pointer, so the same press clos
     const { context, page } = await open({ width, height: 780, ...stack, queue })
     try {
       await settled(page)
+      const resting = () => page.evaluate(() => window.openChat.restingHeight())
       const top = () => page.locator('.chat__foot-handoffs').evaluate(el => el.getBoundingClientRect().top)
       for (const [name, selector] of rows) {
         const row = page.locator(selector).first()
         const box = await row.boundingBox()
         const closedTop = await top()
+        const reserved = await resting()
         const press = () => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
         await press()
         assert.equal((await row.boundingBox()).y, box.y, `${name} at ${width}px stays put as it opens`)
+        assert.equal(await resting(), reserved, `${name} draws over the chat as it opens`)
         await settled(page)
         assert.equal(await row.getAttribute('aria-expanded'), 'true', `${name} opens`)
         assert.equal((await row.boundingBox()).y, box.y, `${name} at ${width}px stays put once open`)
         assert.ok(await top() < closedTop - 20, `${name} opens upward`)
+        assert.equal(await resting(), reserved, `${name} draws over the chat once open`)
         await press()
         await page.waitForFunction(from => document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top === from, closedTop)
         assert.equal(await row.getAttribute('aria-expanded'), 'false', `the same press closes ${name}`)
@@ -174,6 +178,65 @@ test('every row opens upward and stays under the pointer, so the same press clos
       assert.equal((await list.boundingBox()).y, y, 'closing the queue leaves its line in place')
     } finally { await context.close() }
   }
+})
+
+// The chat reserves this much below its last message (useScrollMode).
+test('the chat keeps the same room whatever is open, and gives the queue its own', { skip }, async () => {
+  const queue = [{ cid: 'a', content: LONG }, { cid: 'b', content: 'And the light one' }]
+  for (const [height, waits, helpers] of [[360, 4, 0], [780, 4, 0], [780, 0, 1]]) {
+    const { context, page } = await open({ width: 390, height, waits, helpers, queue })
+    try {
+      const resting = () => page.evaluate(() => window.openChat.restingHeight())
+      const reserved = await resting()
+      assert.equal(reserved, await page.locator('.chat__foot').evaluate(foot => foot.offsetHeight), 'closed, it is the foot itself')
+      for (const selector of [
+        '.chat__progress-rail button[aria-expanded]', '.chat__handoff-summary button',
+        '.chat__handoff-group .chat__wait-summary', '.chat__wait-command-toggle', 'button.queued__toggle',
+      ]) {
+        const row = page.locator(selector).first()
+        if (helpers && !await row.count()) continue // one helper has no waits to open
+        await row.click()
+        await settled(page)
+        assert.equal(await resting(), reserved, `${selector} open too, in a ${height}px window`)
+      }
+      await page.locator('.queued__hdr').click()
+      await page.waitForFunction(() => !document.querySelector('.queued__row'))
+      assert.ok(await resting() < reserved - 60, 'a closed queue gives its room back to the chat')
+    } finally { await context.close() }
+  }
+})
+
+test('a closed queue lists only the message being edited, also while it closes', { skip }, async () => {
+  const queue = ['a', 'b', 'c', 'd'].map(cid => ({ cid, content: `Message ${cid}` }))
+  const { context, page } = await open({ width: 390, height: 780, queue, ready: '.queued' })
+  try {
+    const rows = page.locator('.queued__row')
+    await page.locator('.queued__hdr').click()
+    await page.waitForFunction(() => !document.querySelector('.queued__row'))
+    await page.evaluate(() => window.openChat.edit('b'))
+    await settled(page)
+    assert.deepEqual(await rows.locator('.queued__text').allTextContents(), ['Message b'])
+    const closing = await page.evaluate(() => {
+      window.openChat.edit(null)
+      return [...document.querySelectorAll('.queued__text')].map(node => node.textContent)
+    })
+    assert.deepEqual(closing, ['Message b'], 'the others do not appear on the way out')
+    await page.waitForFunction(() => !document.querySelector('.queued__row'))
+    await page.locator('.queued__hdr').click()
+    assert.equal(await rows.count(), 4)
+  } finally { await context.close() }
+})
+
+test('a message that fits its line again does not open by itself later', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 780, ready: '.queued',
+    queue: [{ cid: 'a', content: 'Then check the dark theme on the phone too, please' }] })
+  try {
+    await page.locator('button.queued__toggle').click()
+    await page.setViewportSize({ width: 1280, height: 780 })
+    await page.waitForSelector('div.queued__toggle')
+    await page.setViewportSize({ width: 390, height: 780 })
+    assert.equal(await page.locator('button.queued__toggle').getAttribute('aria-expanded'), 'false')
+  } finally { await context.close() }
 })
 
 test('a row pressed again before it finished opening ends closed', { skip }, async () => {
@@ -239,6 +302,7 @@ test('what a chat holds when it opens is already still; what arrives later eases
     })
     for (const row of ['chat__progress-rail', 'queued']) assert.ok(result.mounting.includes(row), `${row} has an entrance`)
     for (const row of ['chat__progress-rail', 'queued']) assert.ok(!result.shown.includes(row), `${row} is at rest once the text shows`)
+    assert.ok(result.shown.includes('composer-plus__icon-drop'), 'the icon for an app that changed plays in full')
     assert.deepEqual(result.rest, ['1', true])
     assert.ok(result.later.includes('queued'), 'a message queued later still eases in')
   } finally { await context.close() }

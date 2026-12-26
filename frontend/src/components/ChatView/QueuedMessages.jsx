@@ -52,15 +52,16 @@ function QueuedRow({
   const [textRef, cut] = useCutShort(preview)
   const moreText = cut || multiline
   const canOpen = moreText || !!filesLabel
-  const shown = open && canOpen
+  // Wide enough again, it does not come back open when the screen narrows.
+  if (open && !canOpen) setOpen(false)
   const Line = canOpen ? 'button' : 'div'
 
   return (
     <div
-      className={`queued__row${shown ? ' queued__row--expanded' : ''}${inComposer ? ' queued__row--in-composer' : ''}`}
+      className={`queued__row${inComposer ? ' queued__row--in-composer' : ''}`}
       role="listitem"
     >
-      <FootRise open={shown}>
+      <FootRise open={open}>
         <div className="queued__full">
           {moreText && <p className="queued__full-text">{text}</p>}
           {filesLabel && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={key} pending />}
@@ -73,9 +74,8 @@ function QueuedRow({
             type: 'button',
             // Keep composer focus (and the soft keyboard) put when opening.
             onPointerDown: event => event.preventDefault(),
-            onClick: () => setOpen(!shown),
-            'aria-expanded': shown,
-            'aria-label': `${shown ? 'Collapse' : 'Expand'} message: ${preview || filesLabel}`,
+            onClick: () => setOpen(!open),
+            'aria-expanded': open,
           } : {})}
         >
           {single
@@ -84,7 +84,7 @@ function QueuedRow({
           {single && <span className="chat__sr-only">{hint}: </span>}
           {(!filesOnly || rejected) && (
             <span className="queued__summary">
-              {text && <span ref={textRef} className={`queued__text${shown && moreText ? ' queued__text--repeated' : ''}`}>{preview}</span>}
+              {text && <span ref={textRef} className={`queued__text${open && moreText ? ' queued__text--repeated' : ''}`}>{preview}</span>}
               {rejected && <span className="queued__rejection" role="status">
                 Send rejected. Your message is kept here.
               </span>}
@@ -218,6 +218,7 @@ export default function QueuedMessages({
   restarting = false, onSendHeld, sharedGuest = false,
 }) {
   const [collapsed, setCollapsed] = useState(false)
+  const [keptCid, setKeptCid] = useState(null)
 
   if (!items || items.length === 0) return null
 
@@ -235,11 +236,15 @@ export default function QueuedMessages({
   // A collapsed tray still shows the row open in the chat box: with no strip
   // above the box, that row and its Stop editing are the edit's only cue and
   // its only touch exit.
-  const onlyEdited = collapsed && !single && items.some(msg => cidOf(msg) === inComposerCid)
+  const closed = collapsed && !single
+  const onlyEdited = closed && items.some(msg => cidOf(msg) === inComposerCid)
+  // Still the only one listed while it sinks away after the edit.
+  const kept = onlyEdited ? inComposerCid : closed ? keptCid : null
+  if (kept !== keptCid) setKeptCid(kept)
 
   // The row's `cid` is minted once at compose time and never changes across
   // the optimistic→confirm ts update, so an opened row stays open.
-  const rows = items.map((msg, index) => (onlyEdited && cidOf(msg) !== inComposerCid ? null : <QueuedRow
+  const rows = items.map((msg, index) => (kept && cidOf(msg) !== kept ? null : <QueuedRow
     key={cidOf(msg)} msg={msg} chatId={chatId} number={index + 1} single={single} hint={hint}
     inComposer={inComposerCid === cidOf(msg)} inComposerSaving={inComposerSaving} onStopEditing={onStopEditing}
     steerActive={steerActive} steerBusy={steerBusy} onSteerOne={onSteerOne}
@@ -252,7 +257,7 @@ export default function QueuedMessages({
       role="list"
       aria-label="Queued messages"
     >
-      <FootRise open={single || !collapsed || onlyEdited}>
+      <FootRise reserved open={!closed || onlyEdited}>
         {/* Two layers: the scroller is reversed, which keeps its lower end put. */}
         <div className="queued__items"><div className="queued__rows">{rows}</div></div>
       </FootRise>

@@ -18,7 +18,9 @@
    ║      reserves --composer-h + the same safe-area value      ║
    ║      + 16px so the last message clears the                  ║
    ║      pill and gesture area as it grows                     ║
-   ║      (chips, queue tray, multi-line input).                ║
+   ║      (chips, queue tray, multi-line input). What a foot    ║
+   ║      row opens is left out and draws over the chat         ║
+   ║      (footHeight.js).                                      ║
    ║                                                            ║
    ║   3. Empty-state wrap centers in the chat area with a      ║
    ║      FIXED 140px bottom reservation (NOT --composer-h).    ║
@@ -5744,11 +5746,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overscroll-behavior: contain;
 }
 
-/* Room for an open message above the rows below it. */
-.queued__items:has(.queued__row--expanded) {
-  max-height: calc(var(--composer-room, 100dvh) * 0.55);
-}
-
 .queued__rows {
   flex-shrink: 0;
 }
@@ -5772,7 +5769,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .queued__row {
   transition: background 0.15s;
 }
-.queued__row--expanded {
+.queued__row:has(> .chat__foot-rise) {
   background: color-mix(in srgb, var(--text) 4%, transparent); /* CONTRACT: one quiet tint holds an open message and its line together */
 }
 
