@@ -413,13 +413,18 @@ def result_receiving_goals(db, chat_id, run_id, *, receipt=False):
 def _deferral_handoff_queries(db, run, goal):
   from app.chat_waits import _goal_waits, _FIRED_UNDELIVERED
   from app.goal_dependencies import outstanding_dependencies
+  from app.project_agent_access import holds_background_results
 
   admitted_waits = run.admitted_wait_results_json if run.provider_execution_admitted else ()
   admitted_dependencies = run.admitted_dependency_results_json if run.provider_execution_admitted else ()
-  return (("wait:", _goal_waits(db, goal.chat_id, goal.id).filter(
+  waits = _goal_waits(db, goal.chat_id, goal.id).filter(
     (models.ChatWait.status == "armed") | (_FIRED_UNDELIVERED
       & models.ChatWait.id.notin_(admitted_waits or ())),
-  )), ("dependency:", outstanding_dependencies(db).filter(
+  )
+  if holds_background_results(db, goal.chat_id):
+    # No result comes to continue this chat but the one of a Restart card.
+    return (("wait:", waits.filter(models.ChatWait.kind == "platform_activation")),)
+  return (("wait:", waits), ("dependency:", outstanding_dependencies(db).filter(
     models.GoalDependency.waiting_chat_id == goal.chat_id,
     models.GoalDependency.waiting_goal_id == goal.id,
     models.GoalDependency.resolved_at.is_(None)
@@ -433,10 +438,15 @@ def _unseen_goal_result_queries(db, run, goal):
   Provider success receipts happen after the agent's tools finish. Results
   already carried by this admitted run may therefore retire with its explicit
   outcome, but a newly resolved result must reach a receiving turn first.
+  Results held from a shared project's agent reach no turn of the chat, so
+  they never keep its Goal open; an outcome retires them with the Goal.
   """
   from app.chat_waits import _goal_waits, _FIRED_UNDELIVERED
   from app.goal_dependencies import outstanding_dependencies
+  from app.project_agent_access import holds_background_results
 
+  if holds_background_results(db, goal.chat_id):
+    return ()
   admitted_waits = run.admitted_wait_results_json if run.provider_execution_admitted else ()
   admitted_dependencies = run.admitted_dependency_results_json if run.provider_execution_admitted else ()
   return (("wait:", _goal_waits(db, goal.chat_id, goal.id).filter(

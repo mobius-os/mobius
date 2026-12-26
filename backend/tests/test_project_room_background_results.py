@@ -11,9 +11,11 @@ from app import (
   chat as chat_mod, chat_start, chat_waits, delegations, goal_dependencies, models,
 )
 from app.chat_writer import PromotePending, get_writer
+from app.goal_plans import GoalPlanError
+from app.goals import update_goal_record
 from app.timeutil import now_naive_utc
 from tests.test_delegations import _seed_delegation, _seed_idle_parent_wake_root
-from tests.test_goal_dependency_delivery import _dependency, _run
+from tests.test_goal_dependency_delivery import _dependency, _run, _source_claim
 from tests.test_project_agent_access import (
   _bare_chat, _project, _run_turn, _share, _trust, _unshare,
 )
@@ -133,6 +135,70 @@ def test_a_goal_dependencys_result_is_held_with_the_others(client, auth, db):
   [handoff] = goal_dependencies.goal_dependency_handoffs(db, goal)
   assert handoff["automatic"] is False
   assert row.result_disposition is None and row.received_run_id is None
+
+
+@pytest.mark.parametrize("edit", [{"complete": True}, {"defer": "The owner asked to stop here"}])
+@pytest.mark.parametrize("kind", ["wait", "dependency", "unfinished dependency"])
+def test_a_held_result_does_not_keep_the_shared_chats_goal_open(client, auth, db, kind, edit):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  run = _run(db, chat, "goal-run", "goal")
+  goal = db.get(models.ChatGoal, "goal")
+  if kind == "wait":
+    _wait(db, chat.id)
+    row = db.get(models.ChatWait, "w-1")
+    row.goal_id = goal.id
+  else:
+    row = _dependency(db, chat, run, settled=kind == "dependency")
+    # The owner's agent never got it, and no agent in the room will.
+    run.admitted_dependency_results_json = []
+  db.commit()
+  if kind != "unfinished dependency" or "defer" in edit:
+    with pytest.raises(GoalPlanError, match=row.id):
+      update_goal_record(db, run, goal, goal.revision, **edit)
+    db.rollback()
+  _share(client, auth, project["id"])
+  db.expire_all()
+  update_goal_record(db, run, goal, goal.revision, **edit)
+  db.expire_all()
+  if "defer" in edit:
+    assert (goal.status, row.result_disposition) == ("stopped", None)
+  else:
+    assert (goal.status, row.result_disposition) == ("completed", "retired_by_goal_outcome")
+
+
+def test_a_shared_projects_goal_cannot_be_deferred_past_a_restart_card(client, auth, db):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  run = _run(db, chat, "goal-run", "goal")
+  goal = db.get(models.ChatGoal, "goal")
+  _wait(db, chat.id, "armed", "platform_activation")
+  db.get(models.ChatWait, "w-1").goal_id = goal.id
+  db.commit()
+  _share(client, auth, project["id"])
+  db.expire_all()
+  with pytest.raises(GoalPlanError, match="wait:w-1"):
+    update_goal_record(db, run, goal, goal.revision, defer="Later")
+
+
+def test_no_follow_up_is_promised_for_work_still_under_way_elsewhere(client, auth, db):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  source = _bare_chat(db, None)
+  source_run = _run(db, source, "source-run", "source-goal")
+  claim = _source_claim(db, source)
+  row = _dependency(db, chat, _run(db, chat, "goal-run", "goal"), settled=False)
+  row.target_claim_id, row.target_chat_id = claim.id, source.id
+  row.target_acquisition_id = claim.acquisition_id
+  source_run.status = "running"
+  db.commit()
+  goal = db.get(models.ChatGoal, "goal")
+  [handoff] = goal_dependencies.goal_dependency_handoffs(db, goal)
+  assert handoff["automatic"] is True
+  _share(client, auth, project["id"])
+  db.expire_all()
+  [handoff] = goal_dependencies.goal_dependency_handoffs(db, goal)
+  assert (handoff["automatic"], handoff["resume_blocker"]) == (False, "project_shared")
 
 
 def test_results_queued_before_sharing_leave_the_queue_unread(client, auth, db):

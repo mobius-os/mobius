@@ -5,6 +5,7 @@ import StopFollowingAction from './StopFollowingAction.jsx'
 import { DependencyRowTexts } from './DependencyFullText.jsx'
 
 import { Check, Clock } from '@openai/apps-sdk-ui/components/Icon'
+import { KEPT_WHILE_SHARED } from './waitingPresentation.js'
 import { goalTaskDisplayStatus, goalDependencyOutcomeLabel } from './goalProgress.js'
 import { goalHelpers } from './goalHelpers.js'
 import {
@@ -144,7 +145,9 @@ export default function GoalPlanDetails({ plan, holdReason = null, dependencies 
                   <DependencyLink dependency={dependency} onInternalNav={onInternalNav} />
                   {!settled && onStopFollowing && <StopFollowingAction dependency={dependency} onStopFollowing={onStopFollowing} />}
                 </span>}
-                meta={dependency.outcome || settled
+                meta={dependency.resume_blocker === 'project_shared' && !settled
+                  ? dependency.outcome ? `${goalDependencyOutcomeLabel(dependency)} · ${KEPT_WHILE_SHARED}` : `The result is ${KEPT_WHILE_SHARED}`
+                  : dependency.outcome || settled
                   ? goalDependencyOutcomeLabel(dependency)
                   : dependency.source_deleted ? 'The chat was deleted'
                   : SOURCE_RECOVERY_BLOCKERS.has(dependency.resume_blocker)

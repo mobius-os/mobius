@@ -151,6 +151,7 @@ test('finished-but-undelivered checks show the blocker, not expired polling prom
     ['provider_park', 'waiting for agent availability'],
     ['live_turn', 'waiting for current turn'],
     ['resume_failed', 'follow-up needs attention'],
+    ['project_shared', 'held while the project is shared'],
   ]) {
     const wait = {
       id: 'owed-result', kind: 'command', status: 'met',
