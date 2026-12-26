@@ -122,11 +122,11 @@ export function Toolbar({ children, className, label, ...rest }) {
 Toolbar.Spacer = function ToolbarSpacer() { return <span className="m-toolbar__spacer" /> }
 
 /* items: [{ id, label, icon }]. Arrow keys move between items. */
-export function BottomNavigation({ items, value, onChange, label = 'Sections', className }) {
+export function BottomNavigation({ items, value, onChange, label = 'Sections', className, ...rest }) {
   const refs = useRef([])
   return (
     <nav className={cx('m-bottom-nav', className)} aria-label={label}
-      onKeyDown={(e) => rovingKeyDown(e, refs.current)}>
+      onKeyDown={(e) => rovingKeyDown(e, refs.current)} {...rest}>
       {items.map((item, i) => (
         <button key={item.id} type="button" ref={(el) => { refs.current[i] = el }}
           className="m-bottom-nav__item" aria-current={item.id === value ? 'page' : undefined}

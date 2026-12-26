@@ -4,7 +4,10 @@
 // `window.back()` presses it.
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { AppShell, Button, ConfirmDialog, DropdownMenu, IconButton, Modal, Popover, Tooltip } from '../../appkit/index.js'
+import {
+  AppIcon, AppShell, Avatar, BottomNavigation, Button, CodeBlock, ConfirmDialog, ContentContainer, DropdownMenu, FilePreview,
+  IconButton, Modal, Popover, ProgressBar, Section, Table, Tooltip, useToast,
+} from '../../appkit/index.js'
 
 const targets = []
 window.log = []
@@ -70,8 +73,39 @@ const cases = {
       </>
     )
   },
+  toasts: function Toasts() {
+    const toast = useToast()
+    window.show = toast.show
+    return null
+  },
+  content: function Content() {
+    const columns = [
+      { key: 'who', label: 'Supplier' }, { key: 'due', label: 'Due', numeric: true }, { key: 'net', label: 'Net', numeric: true },
+      { key: 'gross', label: 'Gross', numeric: true }, { key: 'state', label: 'State' },
+    ]
+    const rows = [{ id: 1, who: 'Instrumentation', due: '2026-12-24', net: '€12,450.00', gross: '€14,940.00', state: 'Outstanding' }]
+    const missing = 'data:image/png;base64,broken'
+    return (
+      <ContentContainer>
+        <Table caption="First" columns={columns} rows={rows} />
+        <div style={{ height: 900 }} />
+        <Table caption="Second" columns={columns} rows={rows} />
+        <FilePreview name="quarterly-report-final.pdf" size={2400000} actions={<><Button size="sm">Open</Button><Button size="sm">Download</Button><Button size="sm">Remove</Button></>} />
+        <FilePreview name="photo.png" src={missing} />
+        <FilePreview name="README" />
+        <CodeBlock title="services/ingestion/pipeline/normalise_measurements_v2.py" code="x = 1" />
+        <Avatar name="Ada Lovelace" src={missing} />
+        <AppIcon name="Lab notes" src={missing} />
+        <Section title="Progress"><ProgressBar label="Unknown" value={0 / 0} /><ProgressBar label="Half" value={50} /></Section>
+      </ContentContainer>
+    )
+  },
 }
 
+// The app's frame fills its page, as in the shell.
+document.head.insertAdjacentHTML('beforeend', '<style>html, body, #root { height: 100%; margin: 0; }</style>')
+
+const nav = ['Today', 'Saved articles', 'Collections', 'Everything else', 'You'].map(label => ({ id: label, label, icon: <svg /> }))
 const query = Object.fromEntries(new URLSearchParams(location.search))
 const Case = cases[query.case]
-createRoot(document.getElementById('root')).render(<AppShell><Case {...query} /></AppShell>)
+createRoot(document.getElementById('root')).render(<AppShell bottomNav={query.nav && <BottomNavigation items={nav} value="Today" />}><Case {...query} /></AppShell>)

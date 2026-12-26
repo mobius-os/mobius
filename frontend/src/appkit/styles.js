@@ -127,16 +127,20 @@ export const KIT_CSS = css`
     background: var(--bg); border-top: 1px solid var(--border-light);
   }
   .m-bottom-nav__item {
-    flex: 1 1 0; max-width: 120px; min-height: 48px;
+    flex: 1 1 0; min-width: 0; max-width: 120px; min-height: 47px; padding: 0 2px;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
     border: 0; border-radius: var(--m-radius-control, 8px); background: transparent; color: var(--muted);
     font: inherit; font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); cursor: pointer;
   }
   .m-bottom-nav__item[aria-current="page"] { color: var(--text); font-weight: var(--m-weight-semibold, 600); }
+  @media (hover: hover) { .m-bottom-nav__item:hover { color: var(--text); } }
+  .m-bottom-nav__item:active { background: var(--hover-wash, var(--surface-2)); color: var(--text); }
+  /* One line, so the bar keeps the 56px the page and the toasts leave for it. */
+  .m-bottom-nav__item span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .m-bottom-nav__item svg { width: var(--m-icon, 20px); height: var(--m-icon, 20px); }
 
   /* ---------- Focus, shared ---------- */
-  :where(.m-app) :where(button, [href], input, select, textarea, [tabindex], summary):focus-visible {
+  :where(.m-app, .m-toasts) :where(button, [href], input, select, textarea, [tabindex], summary):focus-visible {
     outline: var(--m-focus-ring, 2px solid var(--accent)); outline-offset: var(--m-focus-gap, 2px);
   }
 
@@ -336,21 +340,26 @@ export const KIT_CSS = css`
   .m-divider { border: 0; border-top: 1px solid var(--border-light); margin: var(--m-space-3, 12px) 0; width: 100%; }
   .m-divider[data-orientation="vertical"] { border-top: 0; border-left: 1px solid var(--border-light); width: auto; height: auto; align-self: stretch; margin: 0 var(--m-space-2, 8px); }
 
-  .m-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); }
-  .m-table { width: 100%; border-collapse: collapse; font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
-  .m-table th { position: sticky; top: 0; background: var(--surface); color: var(--muted); font-weight: var(--m-weight-medium, 500); text-align: left; white-space: nowrap; }
+  /* Positioned, so a hidden caption stays in here and cannot make the app scroll. */
+  .m-table-wrap { position: relative; width: 100%; overflow-x: auto; border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); }
+  .m-table { width: 100%; border-collapse: collapse; overflow-wrap: break-word; font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
+  .m-table th { background: var(--surface); color: var(--muted); font-weight: var(--m-weight-medium, 500); text-align: left; white-space: nowrap; }
   .m-table th, .m-table td { padding: 10px 12px; border-bottom: 1px solid var(--border-light); vertical-align: top; }
   .m-table tr:last-child td { border-bottom: 0; }
-  .m-table td[data-numeric], .m-table th[data-numeric] { text-align: right; font-variant-numeric: tabular-nums; }
+  .m-table td[data-numeric], .m-table th[data-numeric] { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
   .m-code { position: relative; margin: 0; border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); overflow: hidden; }
-  .m-code__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 0 4px 0 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: var(--m-text-secondary, 12px); }
+  .m-code__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 4px 4px 4px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: var(--m-text-secondary, 12px); }
+  .m-code__head > span { min-width: 0; overflow-wrap: anywhere; }
+  .m-code__head > .m-btn { flex: none; }
   .m-code pre { margin: 0; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 20px; white-space: pre; tab-size: 2; }
 
-  .m-file { display: flex; align-items: center; gap: var(--m-space-3, 12px); min-height: 56px; padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); min-width: 0; }
+  .m-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2, 8px) var(--m-space-3, 12px); min-height: 56px; padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); min-width: 0; }
   .m-file__thumb { flex: none; width: 40px; height: 40px; border-radius: var(--m-radius-control, 8px); background: var(--surface-2); display: grid; place-items: center; overflow: hidden; color: var(--muted); font-size: var(--m-fs-12, 12px); font-weight: 600; text-transform: uppercase; }
+  .m-file__thumb svg { width: var(--m-icon, 20px); height: var(--m-icon, 20px); }
   .m-file__thumb img { width: 100%; height: 100%; object-fit: cover; }
-  .m-file__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .m-file__text { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .m-file__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--m-space-1, 4px); margin-left: auto; }
   .m-file__name { display: block; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); font-weight: var(--m-weight-medium, 500); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .m-file__meta { color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); }
 
@@ -402,7 +411,7 @@ export const KIT_CSS = css`
   /* ---------- Feedback ---------- */
   .m-toasts { position: fixed; left: 50%; bottom: calc(var(--m-space-4, 16px) + var(--m-bottom-nav-h, 0px) + var(--mobius-safe-bottom, 0px)); z-index: var(--m-z-toast, 1100);
     display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(420px, calc(100vw - 32px)); transform: translateX(-50%); pointer-events: none;
-    font-family: var(--font); line-height: var(--m-leading-body, 20px); }
+    font-family: var(--font); line-height: var(--m-leading-body, 20px); overflow-wrap: anywhere; }
   /* The region stands beside the app's root, so it takes the bar's height here. */
   .m-app[data-bottom-nav] ~ .m-toasts { --m-bottom-nav-h: 56px; }
   .m-toast { display: flex; align-items: center; gap: var(--m-space-3, 12px); width: 100%; min-height: 44px; padding: 8px 8px 8px 14px; pointer-events: auto;
@@ -455,6 +464,7 @@ export const KIT_CSS = css`
   @media (prefers-reduced-motion: reduce) {
     .m-app *, .m-dialog, .m-toast, .m-popover { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
     .m-spinner { animation: m-spin 1.6s linear infinite !important; }
+    .m-progress[data-indeterminate] .m-progress__bar { animation: m-indeterminate 2.4s ease-in-out infinite !important; }
     .m-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: none; }
   }
   @media (forced-colors: active) {
