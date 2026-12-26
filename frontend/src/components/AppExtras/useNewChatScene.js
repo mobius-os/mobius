@@ -35,10 +35,12 @@ export function readScene(pane) {
   }
 }
 
-/** The scene around `anchor`'s parent, or null until it can be measured. */
+/** The scene around `anchor`'s parent, or null until it can be measured. Once
+ *  the first message is sent it stops following the message box: what is
+ *  written there next is another message. */
 export default function useNewChatScene(anchor, { text, active }) {
   const [scene, setScene] = useState(null)
-  const now = useRef({ text, active, edits: 0, taps: 0, pointer: null })
+  const now = useRef({ text, active, edits: 1, taps: 0, pointer: null })
   const frame = useRef(0)
   const read = useRef(() => {})
 
@@ -48,7 +50,7 @@ export default function useNewChatScene(anchor, { text, active }) {
       frame.current = 0
       const { active: writing, text: draft, edits, taps, pointer } = now.current
       const places = readScene(pane)
-      if (places) setScene({ ...places, edits, empty: !draft, text: draft, pointer: pointer && { ...pointer, taps }, leaving: !writing })
+      if (places) setScene({ ...places, caret: writing ? places.caret : null, edits, empty: !draft, text: draft, pointer: pointer && { ...pointer, taps }, leaving: !writing })
     }
     read.current = () => { if (!frame.current) frame.current = requestAnimationFrame(update) }
     let quiet = 0
@@ -79,13 +81,9 @@ export default function useNewChatScene(anchor, { text, active }) {
   }, [anchor])
 
   useEffect(() => {
-    now.current.text = text
-    now.current.edits += 1
+    const { text: last, edits } = now.current
+    Object.assign(now.current, { active, text: active ? text : '', edits: active && text !== last ? edits + 1 : edits })
     read.current()
-  }, [text])
-  useEffect(() => {
-    now.current.active = active
-    read.current()
-  }, [active])
+  }, [text, active])
   return scene
 }

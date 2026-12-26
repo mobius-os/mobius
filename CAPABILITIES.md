@@ -1285,7 +1285,8 @@ so it reaches no host capability, dialog or clipboard. It is told where things
 are and, roughly, that the owner is writing (`layerScene`); the words, the
 caret and each edit are the separate capability `chat.draft.read`, sent only
 while the accepted contract holds it. As for any capability, a local app's own
-manifest is that acceptance. What it is told still shows when a line fills and
+manifest is that acceptance. Nothing written after the first message is sent
+reaches it. What it is told still shows when a line fills and
 when the box is emptied. At most two run in a chat, on the page's own budget: a slow one
 can slow writing, and a determined one could time the page's own work.
 

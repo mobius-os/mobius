@@ -3,7 +3,8 @@
    app's own sandboxed frame, see-through, and out of reach of taps, focus and
    screen readers: the chat works as if it were not there. What it is told is
    `layerScene`'s to say. Nothing loads until something is written. */
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { runningLayers } from '../../lib/appExtras.js'
 import { appFrameVersion } from '../../lib/appVersion.js'
 import { FRAME_FEATURE, layerReport, layerScene } from '../../lib/frameExtra.js'
 import { AppCanvas } from '../ChatView/markdown/AppBlockParts.jsx'
@@ -55,16 +56,16 @@ function Layer({ id, app, component, readsDraft, scene, onEnd }) {
 function Layers({ layers, text, active, onGone }) {
   const anchor = useRef(null)
   const scene = useNewChatScene(anchor, { text, active })
-  const [done, setDone] = useState(NOTHING)
+  const [ended, onEnd] = useReducer((list, id) => (
+    list.some(end => end.id === id) ? list : [...list, { id, leaving: !active }]), NOTHING)
   useEffect(() => {
     if (active) return undefined
     const timer = setTimeout(onGone, GOODBYE_MS)
     return () => clearTimeout(timer)
   }, [active, onGone])
-  const onEnd = useCallback(id => setDone(ids => (ids.includes(id) ? ids : [...ids, id])), [])
   return <>
     <span ref={anchor} hidden />
-    {scene && layers.filter(({ id }) => !done.includes(id)).map(layer => (
+    {scene && runningLayers(layers, ended).map(layer => (
       <Layer key={layer.id} {...layer} scene={scene} onEnd={onEnd} />
     ))}
   </>
@@ -77,6 +78,10 @@ export default function NewChatLayers({ text, active, hidden }) {
     id: `${app.slug}/${component.id}:${app.contributes.frame_digest}`, app, component, readsDraft,
   })), [extras])
   const [out, setOut] = useState(false)
+  // A refused send brings the new chat back. The drawings start over: one may
+  // have finished its goodbye, or be about to.
+  const [turn, setTurn] = useState({ active, count: 0 })
+  if (turn.active !== active) setTurn({ active, count: turn.count + (active ? 1 : 0) })
   const last = useRef(text)
   useEffect(() => {
     const typed = text !== last.current
@@ -86,5 +91,5 @@ export default function NewChatLayers({ text, active, hidden }) {
   }, [text, active, hidden])
   const onGone = useCallback(() => setOut(false), [])
   if (!out || hidden || !layers.length) return null
-  return <Layers layers={layers} text={text} active={active} onGone={onGone} />
+  return <Layers key={turn.count} layers={layers} text={text} active={active} onGone={onGone} />
 }

@@ -251,6 +251,25 @@ test('an app that may read a new chat is given its words and the caret', async (
   expect((await scene()).caret).toEqual({ x: expect.any(Number), y: expect.any(Number) })
 })
 
+test('a refused first message brings the drawing back with the draft', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.route(/\/api\/chats\/[^/]+\/messages$/, route => route.request().method() !== 'POST' ? route.fallback()
+    : route.fulfill({ status: 422, json: { detail: 'Refused' } }))
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const first = await layer.elementHandle()
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect.poll(() => first.evaluate(node => node.isConnected)).toBe(false)
+  await expect(box).toHaveText('hello')
+  await box.click()
+  await page.keyboard.type('!')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+})
+
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {
   await setUp(page, request)
   const chat = await openChat(page, [`${lines(80)}\n\n${block('One')}\n\nBetween.\n\n${block('Two')}`])

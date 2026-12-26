@@ -992,7 +992,7 @@ a message of type `moebius:app-block-init` with the new scene in
 | `picture` | `{x, y, size, src}` of the picture above the greeting (`x`, `y` its centre), or null |
 | `edits`, `empty` | a count that grows as the owner writes, and whether nothing is written |
 | `pointer` | `{x, y, taps}`, a few times a second, or null |
-| `leaving` | the message was sent: finish within two seconds |
+| `leaving` | the message was sent: finish within two seconds. What is written from then on is another message, which you are told nothing of |
 | `text`, `caret` | only with `"capabilities": {"chat.draft.read": {"version": 1}}`: the words, and `{x, y}` where they are being written, or null |
 
 - Nothing shows until your first `setState({view: {}})`; `{view: {done: true}}`
@@ -1002,8 +1002,10 @@ a message of type `moebius:app-block-init` with the new scene in
   caret stands and the rhythm of the keys would give the words away.
 - It cannot ask the owner anything, copy, or use the microphone, camera or
   calls, whatever the app may do on its own screen.
-- At most two drawings run in a chat, in the order of the apps' names. Each
-  starts as the owner begins to write, and goes when the chat leaves the screen.
+- At most two drawings run in a chat, one per app (its first such component),
+  in the order of the apps' names; the next app takes the place of one that
+  ends while the owner writes. Each starts as the owner begins to write, goes
+  when the chat leaves the screen, and starts over if the send is refused.
 - It runs beside someone typing: keep a frame's work to a few milliseconds, stop
   when nothing moves and while `window.mobius.visible` is false, and respect
   `prefers-reduced-motion`.

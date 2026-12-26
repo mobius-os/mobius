@@ -2,7 +2,7 @@
    may report. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildExtras, NO_EXTRAS } from '../appExtras.js'
+import { buildExtras, NO_EXTRAS, runningLayers } from '../appExtras.js'
 import { createActiveFrames, frameReport, FRAME_HEIGHT, layerReport, layerScene } from '../frameExtra.js'
 import { appSlashCommands, matchSlashCommands } from '../../components/ChatView/slashCommands.js'
 
@@ -42,11 +42,20 @@ test('an app draws over a new chat, and reads the words only with the owner’s 
   assert.equal(buildExtras([grant(1)]).layers[0].readsDraft, true)
   assert.equal(buildExtras([grant(2)]).layers[0].readsDraft, false)
   assert.deepEqual(buildExtras([notes, app('snow', { components: [sky], frame_digest: null })]).layers, [])
-  const crowd = ['three', 'one', 'two'].map(slug => app(slug, { components: [sky] }))
-  assert.deepEqual(buildExtras(crowd).layers.map(layer => layer.app.slug), ['one', 'three'], 'two at most, by name')
   const report = (view, sessionId = 's') => layerReport({ type: 'moebius:app-block-state', sessionId, view }, 's')
   assert.deepEqual([report({}), report({ done: true }), report({ declined: true })], [{ done: false }, { done: true }, { done: true }])
   assert.deepEqual([report(null), report({}, 'other')], [null, null])
+})
+
+test('two drawings run, one per app, and the next app takes a place given up while writing', () => {
+  const sky = id => ({ id, title: 'Sky', in: ['new-chat'] })
+  const crowd = ['three', 'one', 'two'].map(slug => app(slug, { components: [sky('sky'), sky('rain')] }))
+  const { layers } = buildExtras(crowd)
+  assert.deepEqual(layers.map(layer => `${layer.app.slug}/${layer.component.id}`), ['one/sky', 'three/sky', 'two/sky'])
+  const running = ended => runningLayers(layers.map(({ app: { slug } }) => ({ id: slug })), ended).map(layer => layer.id)
+  assert.deepEqual(running([]), ['one', 'three'], 'by name')
+  assert.deepEqual(running([{ id: 'one', leaving: false }]), ['three', 'two'])
+  assert.deepEqual(running([{ id: 'one', leaving: true }]), ['three'], 'none starts during the goodbye')
 })
 
 test('without permission a drawing cannot work the words out', () => {
