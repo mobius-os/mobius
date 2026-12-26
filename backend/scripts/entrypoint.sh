@@ -1085,6 +1085,7 @@ _start_platform_restart_poller
 # similar — the probe waits on the outcome (/api/health 200), not on a
 # process name. See feedback_pgrep_self_match_in_monitor_loops.md.
 _health_url="http://127.0.0.1:${_public_port}/api/health"
+_ready_url="http://127.0.0.1:${_public_port}/api/ready"
 (
   _waited=0
   until curl -sf "$_health_url" > /dev/null 2>&1; do
@@ -1106,7 +1107,13 @@ _health_url="http://127.0.0.1:${_public_port}/api/health"
   fi
   echo "Platform health probe: /api/health OK."
   # The served commit started; forget its unready boots (see _platform_servable).
+  # /api/health answers even when the database update failed and no chat can
+  # run, so only /api/ready may say so. A server that never gets there stays
+  # counted, and the next boots can return to the version before it.
   if [ "$_use_platform" -eq 1 ]; then
+    until curl -sf "$_ready_url" > /dev/null 2>&1; do
+      sleep 5
+    done
     _platform_boot ready
   fi
 ) &

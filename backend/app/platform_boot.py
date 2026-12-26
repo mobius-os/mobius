@@ -34,8 +34,8 @@ decides whether served source may run on it:
   its code runs. Counts this boot against the served commit. A boot that ends
   up serving the built-in copy for another reason never counts.
 ``ready``
-  Run by the entrypoint's health probe once the served platform answers. The
-  commit is good, so its count is forgotten.
+  Run by the entrypoint once ``/api/ready`` says the served platform can serve
+  chats. The commit is good, so its count is forgotten.
 
 A nonzero exit means this image cannot establish a state it may serve from
 ``/data/platform``; the entrypoint then refuses to serve that tree (for
