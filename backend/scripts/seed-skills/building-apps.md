@@ -414,7 +414,11 @@ manifest, layered by how always-on they are:
   picks the whole list and its default, add `"chosen_models": "<file>.json"`
   instead and write `{"models": [rows], "default_model": "id"}` to that file
   through the storage API; a valid list replaces the declared models. Neither
-  flag asks for a new permission in an update review.
+  flag asks for a new permission in an update review. Settings does not list an
+  app's provider, so give the app a button that calls
+  `window.mobius.modelControls.open()` (check that it is a function): Möbius
+  shows the owner which models the picker offers and which one runs background
+  tasks. It resolves when the sheet closes.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
