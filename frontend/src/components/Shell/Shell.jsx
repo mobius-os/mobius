@@ -967,9 +967,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     focus = false,
     submit = false,
     restoreExistingDraft = false,
+    adoptSavedDraft = false,
   } = {}) => {
     if (chatId == null) return
-    if (draft == null && !focus && !restoreExistingDraft) return
+    if (draft == null && !focus && !restoreExistingDraft && !adoptSavedDraft) return
     composerRequestTokenRef.current += 1
     const request = {
       chatId,
@@ -978,10 +979,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       focus: focus === true,
       submit: submit === true,
       restoreExistingDraft: restoreExistingDraft === true,
+      adoptSavedDraft: adoptSavedDraft === true,
     }
     composerRequestRef.current = request
     setComposerRequest(request)
   }, [])
+
+  // A chat's saved draft changed outside its composer (an app's answer sheet
+  // added a reply it could not send, with its files): a ChatView the shell
+  // retains takes the saved draft whole, never as typed text.
+  const adoptSavedChatDraft = useCallback(chatId => requestComposer(chatId, { adoptSavedDraft: true }), [requestComposer])
 
   function focusDesktopChatPaneComposer(chatId) {
     if (!supportsDesktopPaneComposerFocus()) return
@@ -5656,8 +5663,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // heavy game cannot starve the drawer and its sound stops first.
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
-                // An app's key request waits over the app while the owner looks at it.
-                keyRequests={!isSharedBrowserAccess}
+                // The owner's own shell: an app's key request waits over the app
+                // while the owner looks at it, and an app may show another
+                // chat's request for the owner to answer there.
+                ownerShell={!isSharedBrowserAccess}
+                onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}
                 storageGeneration={app?.storage_generation}
                 appName={app?.name}

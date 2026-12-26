@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
   dispatchOwnerRequests, ownerRequestsRecord, forgetOwnerRequestsRecords, forgetSharedFileStores,
 } from './ownerCardHarness.js'
@@ -846,6 +846,38 @@ test('an offscreen copy never rescues an answer the copy on screen sent, and sho
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
+// An app's answer sheet (OwnerRequestAnswerSheet) is this panel over the same
+// record, listing one of the chat's requests while the chat's own block, here
+// the other copy, may hold them all.
+test('an app’s sheet for one request sends only its answer and leaves the block’s other drafts', async () => {
+  const sheet = mount([publish])
+  sheet.show({ onlyListed: true })
+  try {
+    otherCopy({ type: 'type', request: tone, text: 'Casual' })
+    otherCopy({ type: 'type', request: publish, text: 'why now?' })
+    assert.equal(editor(sheet.tree(), 'Publish the notes?').props.value, 'why now?', 'the block’s reply, to go on with')
+    type(sheet, 'Publish the notes?', 'why now? and who reviewed it?')
+    click(submit(sheet.tree()))
+    await tick()
+    assert.deepEqual(sheet.sent[0].answers, [{ request_id: 'r-publish', revision: 1, text: 'why now? and who reviewed it?' }])
+    assert.deepEqual(sheet.rescued, [])
+    sheet.panel.unmount()
+    assert.deepEqual(Object.keys(savedDrafts()), ['r-tone'])
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual')
+  } finally { sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('an app’s sheet never draws what the block pressed or sent for another request', () => {
+  const sheet = mount([publish])
+  try {
+    otherCopy({ type: 'press', entry: { id: 'r-restart', index: 0, request: restart, answer: null, files: [] } })
+    assert.ok(entryNode(sheet, 'r-restart'), 'the chat’s block shows it')
+    sheet.show({ onlyListed: true })
+    assert.equal(entryNode(sheet, 'r-restart'), undefined)
+    assert.ok(entryNode(sheet, 'r-publish'))
+  } finally { sheet.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
 test('typing left on a request closed while off screen is rescued once, on coming on screen', () => {
   const view = mount([tone, regions])
   view.show({ authoritative: true })
@@ -1056,6 +1088,67 @@ test('an agent’s "(Recommended)" shows as a tag beside the label; the answer s
       assert.equal(byClass(chosen, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
+})
+
+test('an app’s suggestion only tags its option on its request; nothing is picked or sent until the owner taps', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily' }],
+  }
+  const view = mount([pick, publish])
+  try {
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Copy first (Recommended)', by: 'Planner' } })
+    const tagOf = label => byClass(option(view.tree(), label), 'qcard__opt-tag')[0]?.props.children
+    assert.equal(tagOf('Copy first'), 'Recommended · Suggested by Planner')
+    assert.equal(tagOf('Rewrite lazily'), undefined)
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Rewrite lazily', by: 'Planner' } })
+    assert.equal(tagOf('Rewrite lazily'), 'Suggested by Planner')
+    // Another request's option with the same label is not tagged.
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Publish', by: 'Planner' } })
+    assert.equal(tagOf('Publish'), undefined)
+    assert.equal(option(view.tree(), 'Rewrite lazily').props['aria-checked'], false)
+    assert.equal(submit(view.tree()).props.disabled, true)
+    click(option(view.tree(), 'Rewrite lazily'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['1'] }])
+  } finally { view.panel.unmount() }
+})
+
+test('a surface’s submit gate decides Submit and a reply box’s Enter alike', async () => {
+  const view = mount([tone])
+  try {
+    let counts = false
+    const asked = []
+    const enter = { key: 'Enter' }
+    view.show({ submitGate: event => { asked.push(event === enter ? 'enter' : 'click'); return counts } })
+    type(view, 'How formal?', 'Casual')
+    // Refused either way: nothing is sent, and the reply stays to send.
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual([view.sent, asked], [[], ['enter', 'click']])
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    counts = true
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    await tick()
+    assert.deepEqual(view.sent.map(body => body.answers), [[{ request_id: 'r-tone', revision: 1, text: 'Casual' }]])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply box’s Enter hands its key event to the submit shortcut, for the gate to judge', () => {
+  const shortcuts = []
+  const box = renderHook(CustomAnswerArea, {
+    canSubmit: true, value: 'Casual', onChange: () => {},
+    onSubmitShortcut: (card, event) => shortcuts.push([card, event]),
+  })
+  try {
+    const textarea = elements(box.result.current).find(node => node.type === 'textarea')
+    const card = { id: 'card' }
+    const enter = { key: 'Enter', preventDefault() {}, currentTarget: { closest: () => card } }
+    textarea.props.onKeyDown(enter)
+    assert.deepEqual(shortcuts, [[card, enter]])
+  } finally { box.unmount() }
 })
 
 test('the owner’s own reply is the last row of an entry, numbered after the options', () => {

@@ -1676,6 +1676,30 @@ peer before relaying its signals, and keep the top centre of the screen clear
 for that prompt and the shell's call indicator with End. The `media.call`
 section of the platform `CAPABILITIES.md` has the contract.
 
+To let the owner answer a question or approval that one of their chats is
+waiting on without leaving your app, declare `chat.owner-requests.answer`
+(`{"version": 1, "reason": "..."}`) and call it from the tap itself:
+
+```js
+button.onclick = async () => {
+  const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests.answer', {
+    chatId, requestId, revision, // the request's exact id and revision, as the chat shows it
+    suggested: 'Merge',          // optional: an option label to mark as your suggestion
+  })
+  // 'answered' | 'dismissed' | 'stale' | 'not_found' | 'refused'
+}
+```
+
+The shell shows that chat's own card in a sheet over your app and only the
+owner's tap there answers, with their own session; your app never answers,
+never sees the answer, and gets only the outcome. `suggested` only tags that
+option; nothing is picked for the owner. A restart or secret request resolves
+`refused` (open the chat instead), a request no longer open `not_found`, and a
+changed `revision` shows the current wording without your suggestion. Outside
+the owner's own shell it rejects with `error.code` `unavailable`, and without
+a live tap with `denied`. "Answering a chat's request from an app" in the
+platform `CAPABILITIES.md` has the contract.
+
 ## Local zoom surfaces
 
 The Möbius shell keeps its toolbar, drawer, chat, and app frame at one stable

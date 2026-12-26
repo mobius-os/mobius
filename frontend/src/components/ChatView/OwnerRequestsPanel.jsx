@@ -144,12 +144,24 @@ export function newCid() {
  * revisions shown and throws on failure: they stop (or start again) needing
  * the owner, and nothing about them changes here. Each request says whether
  * it is muted (`request.muted`); a new or reworded one is not.
+ *
+ * `suggestion` (`{ requestId, label, by }`), from an app the owner answers
+ * through (ownerRequestAnswer.js), tags that request's option with that
+ * label as suggested by `by`. It only marks the row: nothing is picked.
+ * `submitGate(event)`, from a surface that raises the card over something
+ * else (OwnerRequestAnswerSheet's answer guard), says whether the press or
+ * key behind a Submit counts; both Submit and a reply box's Enter ask it.
+ * `onlyListed`, from a surface that shows some of the chat's requests (that
+ * sheet), draws nothing the chat's shared record holds of any other.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, offscreen = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
+  suggestion = null,
+  submitGate = null,
+  onlyListed = false,
 }) {
   const [local, dispatch] = useOwnerRequestsLocal(chatId)
   const rescuing = () => ownerRequestsRescuing(chatId)
@@ -340,7 +352,8 @@ export default function OwnerRequestsPanel({
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
-  const view = ownerRequestsView(requests, local, new Set(recorded), new Set(presentation?.sending || NONE))
+  const drawn = onlyListed ? { ...local, held: heldOf(requests, local.held) } : local
+  const view = ownerRequestsView(requests, drawn, new Set(recorded), new Set(presentation?.sending || NONE))
   const { submit } = view
 
   // The server bounds one submission's files: count those of open entries,
@@ -398,6 +411,12 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => { onDrawsChange?.(draws) }, [draws]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
   useLayoutEffect(() => () => onDrawsChange?.(false), []) // eslint-disable-line react-hooks/exhaustive-deps -- unmount draws nothing
   if (placementHidden || !draws) return null
+
+  // Submit and a reply box's Enter: the one way in, through the gate.
+  const submitFrom = event => {
+    if (submitGate && !submitGate(event)) return
+    void submitAnswers()
+  }
 
   async function submitAnswers() {
     if (!submit.ready) return
@@ -502,7 +521,7 @@ export default function OwnerRequestsPanel({
     </span>
   )
   const submitControl = showSubmit && (
-    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitFrom}>
       {sentOnly ? 'Submitted' : submit.label}
     </button>
   )
@@ -544,7 +563,7 @@ export default function OwnerRequestsPanel({
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
-                  onSubmitShortcut: submitAnswers,
+                  onSubmitShortcut: (_card, event) => submitFrom(event),
                   canSubmit: submit.ready,
                   onInternalNav,
                   chatId,
@@ -554,6 +573,7 @@ export default function OwnerRequestsPanel({
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
+                  suggested: suggestion?.requestId === entry.id ? suggestion : null,
                 })}
           </div>,
         ])}
@@ -579,6 +599,9 @@ export default function OwnerRequestsPanel({
 const sentFileChips = files => (files || []).map((file, index) => ({
   ...file, id: file.id || `sent-${index}-${file.name}`, status: 'done',
 }))
+
+// Of what this tab sent or pressed (`held`), only what answers `requests`.
+const heldOf = (requests, held) => Object.fromEntries((requests || []).filter(({ id }) => held[id]).map(({ id }) => [id, held[id]]))
 
 /** An entry still open, which a block stepped aside folds into its line. */
 
@@ -751,7 +774,7 @@ function requestLinks(links, onInternalNav) {
 // prompt, the context and the links.
 export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
-  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null,
 }) {
   const { request, state, answer, files } = entry
   const { prompt, links } = linkedPrompt(request)
@@ -789,11 +812,15 @@ export function answerEntry({
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
           {options.map((option, index) => {
             const shown = shownOptionLabel(option.label)
+            const tags = [
+              shown.recommended && 'Recommended',
+              suggested && [option.label, shown.label].includes(suggested.label) && `Suggested by ${suggested.by || 'the app'}`,
+            ].filter(Boolean)
             return optionRow({
               rowKey: option.id,
               rowClass: 'owner-requests__opt',
               label: shown.label,
-              tag: shown.recommended ? 'Recommended' : '',
+              tag: tags.join(' · '),
               number: index + 1,
               description: option.description,
               descriptionId: `${textId}-opt${option.id}`,

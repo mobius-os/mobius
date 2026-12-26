@@ -1069,6 +1069,8 @@ Add primitives only after a real app needs them. Likely families are:
 - `notifications.request`, `share.open`
 - `device.midi`, `device.serial`, `device.bluetooth`
 - `display.fullscreen`, `display.wake_lock`
+- `chat.owner-requests.answer` (the owner answers another chat's request over
+  the app)
 
 The current `workspace.screen-control` provider is intentionally narrower than
 a general DOM or browser-debugging bridge. Only an app-owned support chat can
@@ -1185,6 +1187,65 @@ session API; the app remains responsible for presentation, interpretation, and
 licensing of the bytes. A `read` consumer sends `control('next')` after taking
 ownership of every `chunk` event, so neither message port accumulates a whole
 large package in memory.
+
+### Answering a chat's request from an app
+
+`chat.owner-requests.answer` lets an app that lists decisions waiting in the
+owner's chats let the owner answer one without leaving the app. The app never
+answers: it asks the owner's own shell to show that chat's open question or
+approval on the chat's own card (`OwnerRequestsPanel`) in a sheet over the
+app, and only the owner's tap there answers it.
+
+```json
+"capabilities": {
+  "chat.owner-requests.answer": {
+    "version": 1,
+    "reason": "Answer waiting decisions without leaving the app."
+  }
+}
+```
+
+```js
+// Inside the click handler: the sheet opens only in answer to a live tap.
+const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests.answer', {
+  chatId, requestId, revision, suggested: 'Merge',
+})
+// outcome: 'answered' | 'dismissed' | 'stale' | 'not_found' | 'refused'
+```
+
+- **Authority is unchanged.** The shell reads the chat and submits the
+  owner's answer with the owner's own session through the chat's ordinary
+  answer route (`POST /api/chats/{id}/input-requests/answers`), so the chat
+  access check and the request's exact id and revision
+  (`owner_input_requests.offered`) stay the boundary. There is no new token,
+  grant or answer role; the app learns only the outcome, never the answer.
+- **Who and when.** Only the owner's own shell serves it: a shared browser, a
+  chat block, a standalone app page or a public app gets `unavailable`. The
+  shell also requires its own document's transient user activation (a tap in
+  the frame activates its ancestors), so an app cannot raise the sheet
+  unprompted (`denied`); a browser that cannot report activation does not
+  block. One sheet at a time in the owner's whole shell, whichever app pane
+  asks (`busy`); hiding the app or detaching its frame takes the sheet down
+  (`aborted`).
+- **Which request.** `chatId` and `requestId` name one request the chat
+  currently shows the owner (its `owner_requests` entry). Anything else,
+  including a chat the owner cannot read, resolves `not_found` without a
+  sheet. Restart and secret requests resolve `refused` without a sheet: a
+  restart is pressed in its chat and a secret goes to its sealed form, so open
+  the chat instead. When the optional `revision` differs from the request's
+  current one, the sheet shows the current wording with a notice and without
+  the app's suggestion.
+- **The suggestion.** `suggested` is an option label as the request offers
+  it. The card only tags that option "Suggested by <app>"; nothing is picked,
+  and Submit, like on the shell's other sheets over an app, wakes only after
+  the sheet has been seen still for a moment.
+- **Outcomes.** `answered` once the server accepted the owner's answer here;
+  `dismissed` when the owner closed the sheet without sending an answer (once
+  an answer is on its way, the sheet stays until the server settles it);
+  `stale` when the owner's Submit found that the request had closed, or its
+  chat had been deleted or become unreadable, since the sheet opened (what
+  the owner typed reaches that chat's message box when it is next opened);
+  `refused` as above, or when the server refused the owner's answer.
 
 ### Phone location tracking
 
