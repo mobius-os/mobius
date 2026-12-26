@@ -1,8 +1,9 @@
-/* Small helpers the @mobius/ui components share: class joining and the
-   stylesheet injection. Not part of the public API. */
+/* Small helpers the @mobius/ui components share: class joining, stable ids,
+   the stylesheet injection and focus handling. Not part of the public API. */
+import { useEffect, useId, useLayoutEffect } from 'react'
 import { KIT_CSS } from './styles.js'
 
-export const VERSION = '1.0.0'
+export const VERSION = '1.2.0'
 
 export function cx(...parts) {
   return parts.filter(Boolean).join(' ')
@@ -24,4 +25,35 @@ export function ensureStyles(doc = typeof document === 'undefined' ? null : docu
     const first = doc.head.querySelector('style:not(#mobius-theme), link[rel="stylesheet"]')
     doc.head.insertBefore(style, first ? first : null)
   }
+}
+
+export const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
+export function useStableId(given, prefix = 'm') {
+  const auto = useId()
+  return given || `${prefix}-${auto.replace(/:/g, '')}`
+}
+
+/* Arrow keys move between items of a group: roving focus for tabs,
+   segmented controls, menus and bottom navigation. orientation "both" is for
+   radio groups, where all four arrows count. */
+export function rovingKeyDown(event, items, { orientation = 'horizontal', loop = true, onMove } = {}) {
+  // Alt, Ctrl and Cmd with an arrow belong to the browser (Back, line start).
+  if (event.altKey || event.ctrlKey || event.metaKey) return false
+  const next = []
+  const prev = []
+  if (orientation !== 'horizontal') { next.push('ArrowDown'); prev.push('ArrowUp') }
+  if (orientation !== 'vertical') { next.push('ArrowRight'); prev.push('ArrowLeft') }
+  const list = items.filter((el) => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true')
+  const index = list.indexOf(document.activeElement)
+  let target = null
+  if (next.includes(event.key)) target = list[index + 1] || (loop ? list[0] : null)
+  else if (prev.includes(event.key)) target = list[index - 1] || (loop ? list[list.length - 1] : null)
+  else if (event.key === 'Home') target = list[0]
+  else if (event.key === 'End') target = list[list.length - 1]
+  if (!target) return false
+  event.preventDefault()
+  target.focus()
+  onMove?.(target)
+  return true
 }
