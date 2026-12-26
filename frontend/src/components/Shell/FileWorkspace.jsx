@@ -1,139 +1,164 @@
 /* A read-only workspace view of the original file, using the owner filesystem reader. */
-import { useEffect, useState } from 'react'
-import { apiFetch } from '../../api/client.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  ArrowLeft, Check, Code, Copy, Download, FileDocument, Search,
+} from '@openai/apps-sdk-ui/components/Icon'
+import { writeClipboardText } from '../../runtime/clipboard.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
-import { workspaceFileName } from '../../lib/workspaceFile.js'
-import ProjectPdfPreview, { PdfPages, PdfZoom, pdfZoomActions, usePdfView } from '../Projects/ProjectPdfPreview.jsx'
-import ProjectToolbar, { ToolbarActions } from '../Projects/ProjectToolbar.jsx'
-import '../Projects/Projects.css'
+import { fileExtension, workspaceFileName } from '../../lib/workspaceFile.js'
+import { openWorkspaceFile, readFileResponse } from '../../lib/workspaceFileReader.js'
+import { IconButton } from '../FileView/FileControls.jsx'
+import FileFind from '../FileView/FileFind.jsx'
+import FileImageView from '../FileView/FileImageView.jsx'
+import FilePdfView from '../FileView/FilePdfView.jsx'
+import FileTextView from '../FileView/FileTextView.jsx'
+import Spinner from '../ui/Spinner.jsx'
 import './FileWorkspace.css'
 
-const RASTER_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'])
-const TOO_LARGE = 'This file is too large to open here. Ask the agent to work with it instead.'
+const DONE_MS = 1400
+// Formatting parses the whole file at once; a longer one opens as source.
+const MAX_FORMATTED_CHARS = 500_000
 
-async function readFileResponse(url, signal) {
-  const response = await apiFetch(url, { signal, timeoutMs: 20000, cache: 'no-store' })
-  if (response.ok) return response
-  if (response.status === 401 || response.status === 403) throw new Error('You don’t have access to this file.')
-  if (response.status === 404) throw new Error('This file no longer exists or has moved.')
-  if (response.status === 413) throw new Error(TOO_LARGE)
-  throw new Error('Couldn’t open this file.')
+/** True for a moment after `mark()`, for a button that confirms what it did. */
+function useDone() {
+  const [done, setDone] = useState(false)
+  useEffect(() => {
+    if (!done) return undefined
+    const timer = setTimeout(() => setDone(false), DONE_MS)
+    return () => clearTimeout(timer)
+  }, [done])
+  return [done, useCallback(() => setDone(true), [])]
 }
 
-async function fileReaderUrl(path, signal) {
-  // The reader takes a path relative to its configured root, not /data.
-  // Check that boundary before reading so a different root cannot open a
-  // same-named file by accident.
-  const { root } = await (await readFileResponse('/fs/tree?limit=1', signal)).json()
-  const prefix = root === '/' ? '/' : `${root}/`
-  if (typeof root !== 'string' || !root.startsWith('/') || !path.startsWith(prefix)) {
-    throw new Error('This file is outside the configured file workspace.')
-  }
-  return `/fs/read?${new URLSearchParams({ path: path.slice(prefix.length) })}`
-}
-
-export default function FileWorkspace({ path, onBack }) {
-  const name = workspaceFileName(path)
-  const [revision, retry] = useState(0)
-  const [view, setView] = useState(null)
-  const [downloadError, setDownloadError] = useState('')
-  const [downloading, setDownloading] = useState(false)
-  const pdfView = usePdfView()
-  const current = view?.revision === revision ? view : null
-
+function useWorkspaceFile(path) {
+  const [attempt, setAttempt] = useState(0)
+  const [file, setFile] = useState(null)
   useEffect(() => {
     const controller = new AbortController()
-    const { signal } = controller
-    let imageUrl
-    void (async () => {
-      try {
-        const url = await fileReaderUrl(path, signal)
-        const file = await (await readFileResponse(`${url}&meta=1`, signal)).json()
-        const mime = file.mime_type
-        let content
-        if (!file.downloadable && (file.is_binary || mime === 'application/pdf' || RASTER_TYPES.has(mime))) {
-          // These previews read the whole file, which the reader refuses past its cap.
-          content = { kind: 'no-preview', text: TOO_LARGE }
-        } else if (mime === 'application/pdf') {
-          content = { kind: 'pdf', data: new Uint8Array(await (await readFileResponse(url, signal)).arrayBuffer()) }
-        } else if (RASTER_TYPES.has(mime)) {
-          const image = await (await readFileResponse(url, signal)).blob()
-          if (signal.aborted) return
-          imageUrl = URL.createObjectURL(image)
-          content = { kind: 'image', src: imageUrl }
-        } else if (!file.is_binary) {
-          const response = await readFileResponse(`${url}&head=1`, signal)
-          content = { kind: 'text', text: await response.text(), truncated: response.headers.has('X-Mobius-Truncated') }
-        } else {
-          content = { kind: 'no-preview', text: 'This file type doesn’t have a preview.' }
-        }
-        // A truncated head means the file is past the cap, even if it grew after metadata.
-        const downloadUrl = file.downloadable && !content.truncated ? url : null
-        if (!signal.aborted) setView({ ...content, url: downloadUrl, revision })
-      } catch (error) {
-        if (!signal.aborted) setView({ kind: 'error', text: error.message, revision })
-      }
-    })()
+    let src
+    openWorkspaceFile(path, controller.signal).then(opened => {
+      if (controller.signal.aborted) return
+      if (opened.blob) src = URL.createObjectURL(opened.blob)
+      setFile({ ...opened, src })
+    }, error => {
+      if (!controller.signal.aborted) setFile({ kind: 'error', message: error.message })
+    })
     return () => {
       controller.abort()
-      if (imageUrl) URL.revokeObjectURL(imageUrl)
+      if (src) URL.revokeObjectURL(src)
     }
-  }, [path, revision])
+  }, [attempt, path])
+  const retry = () => { setFile(null); setAttempt(value => value + 1) }
+  const fail = message => setFile(current => ({ kind: 'no-preview', message, url: current.url }))
+  return [file, retry, fail]
+}
+
+/**
+ * `reveal` ({ line }) names a line to open at; a new object asks again.
+ * `onOpenLink` follows a link to another file.
+ */
+export default function FileWorkspace({ path, reveal, onBack, onOpenLink }) {
+  const name = workspaceFileName(path)
+  const [file, retry, fail] = useWorkspaceFile(path)
+  const [source, setSource] = useState(!!reveal?.line)
+  const [finding, setFinding] = useState(false)
+  const [ready, setReady] = useState('')
+  const [notice, setNotice] = useState('')
+  const [downloading, setDownloading] = useState(false)
+  const [copied, markCopied] = useDone()
+  const [pathCopied, markPathCopied] = useDone()
+  const scrollerRef = useRef(null)
+
+  useEffect(() => { if (reveal?.line) setSource(true) }, [reveal])
+
+  const hasText = typeof file?.text === 'string'
+  const formattable = file?.kind === 'image' ? hasText
+    : file?.kind === 'text' && ['md', 'markdown'].includes(fileExtension(path)) && file.text.length <= MAX_FORMATTED_CHARS
+  const formatted = formattable && !source
+  const shown = file?.kind === 'image' && hasText && source ? 'text' : file?.kind
+  const mode = `${shown}:${formatted}`
+  const markReady = useCallback(() => setReady(mode), [mode])
+  // Text and PDFs report when they have something to show; the rest is immediate.
+  const opening = !file || (['text', 'pdf'].includes(shown) && ready !== mode)
+  const searchable = shown === 'text'
 
   async function download() {
-    if (!current?.url || downloading) return
+    if (downloading) return
     setDownloading(true)
-    setDownloadError('')
+    setNotice('')
     try {
       // The preview reads decode text for display; Download saves the exact bytes.
-      saveBlobAs(await (await readFileResponse(`${current.url}&raw=1`)).blob(), name)
+      saveBlobAs(await (await readFileResponse(`${file.url}&raw=1`)).blob(), name)
     } catch (error) {
-      setDownloadError(error.message)
+      setNotice(error.message)
     } finally {
       setDownloading(false)
     }
   }
+  async function copy(text, done) {
+    if (await writeClipboardText(text)) done()
+    else setNotice('Copying isn’t available in this browser.')
+  }
+  function closeFind() {
+    setFinding(false)
+    scrollerRef.current?.focus({ preventScroll: true })
+  }
+  function onKeyDown(event) {
+    if (searchable && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f') {
+      event.preventDefault()
+      setFinding(true)
+      event.currentTarget.querySelector('.file-find input')?.select()
+    } else if (event.key === 'Escape' && finding) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeFind()
+    }
+  }
 
+  const folders = path.split('/').slice(2, -1)
   return (
-    <section className="file-workspace" aria-label={`File: ${name}`}>
+    <section className="file-workspace" aria-label={`File: ${name}`} onKeyDown={onKeyDown}>
       <header className="file-workspace__header">
-        {onBack && <button type="button" onClick={onBack}>Back</button>}
-        <div className="file-workspace__identity">
-          <h2>{name}</h2>
-          <p title={path}>{path}</p>
-        </div>
-        {current?.url && <button type="button" onClick={download} disabled={downloading}>{downloading ? 'Downloading…' : 'Download'}</button>}
+        {onBack && <IconButton icon={ArrowLeft} label="Back" onClick={onBack} />}
+        {finding && searchable
+          ? <FileFind scrollerRef={scrollerRef} contentKey={ready} onClose={closeFind} />
+          : <>
+            <button type="button" className="file-workspace__path" title={`Copy path: ${path}`}
+              aria-label={`Copy path: ${path}`} onClick={() => copy(path, markPathCopied)}>
+              {/* The tab already names the file; without tabs the header does. */}
+              {pathCopied ? 'Path copied' : onBack ? <strong>{name}</strong>
+                : folders.length ? folders.map((folder, index) => <span key={index}>{folder}</span>) : <span>data</span>}
+            </button>
+            {formattable && <IconButton icon={source ? FileDocument : Code}
+              label={source ? 'Show formatted' : 'Show source'} onClick={() => setSource(value => !value)} />}
+            {searchable && <IconButton icon={Search} label="Find in file" onClick={() => setFinding(true)} />}
+            {hasText && !file.truncated && <IconButton icon={copied ? Check : Copy}
+              label={copied ? 'Copied' : 'Copy contents'} onClick={() => copy(file.text, markCopied)} />}
+            {file?.url && <IconButton icon={Download} label={downloading ? 'Downloading…' : 'Download'}
+              disabled={downloading} onClick={download} />}
+          </>}
       </header>
-      {downloadError && <p className="file-workspace__status" role="alert">{downloadError}</p>}
-      {!current && <p className="file-workspace__status" role="status">Opening file…</p>}
-      {current?.kind === 'error' && <div className="file-workspace__status" role="alert">
-        <p>{current.text}</p>
-        <button type="button" onClick={() => retry(value => value + 1)}>Try again</button>
-      </div>}
-      {current?.kind === 'no-preview' && <p className="file-workspace__status">
-        {current.text}{current.url && ' Use Download to open it in a compatible app.'}
+      {notice && <p className="file-workspace__status" role="alert">{notice}</p>}
+      {file?.truncated && <p className="file-workspace__status">
+        Showing the beginning of a file too large to open here. Ask the agent to work with the whole file.
       </p>}
-      {current?.kind === 'text' && <>
-        {current.truncated && <p className="file-workspace__status">
-          Showing the beginning of a file too large to open here. Ask the agent to work with the whole file.
+      <div className="file-workspace__view">
+        {opening && <div className="file-workspace__opening"><Spinner size={20} label="Opening file" /></div>}
+        {file?.kind === 'error' && <div className="file-workspace__status" role="alert">
+          <p>{file.message}</p>
+          <button type="button" className="file-workspace__retry" onClick={retry}>Try again</button>
+        </div>}
+        {file?.kind === 'no-preview' && <p className="file-workspace__status">
+          {file.message}{file.url && ' Use Download to open it in a compatible app.'}
         </p>}
-        <pre className="file-workspace__text" aria-label="File contents" tabIndex={0}>{current.text || 'Empty file'}</pre>
-      </>}
-      {current?.kind === 'image' && <div className="file-workspace__image">
-        <img src={current.src} alt={name} onError={() => setView({
-          kind: 'no-preview', text: 'This image couldn’t be displayed.', url: current.url, revision: current.revision,
-        })} />
-      </div>}
-      {current?.kind === 'pdf' && <>
-        {pdfView.shown && <ProjectToolbar>
-          <PdfPages view={pdfView} />
-          <PdfZoom view={pdfView} />
-          <div className="project-toolbar__end">
-            <ToolbarActions actions={pdfZoomActions(pdfView).map(action => ({ ...action, inMenu: true }))} />
-          </div>
-        </ProjectToolbar>}
-        <ProjectPdfPreview title={name} data={current.data} view={pdfView} />
-      </>}
+        {file && <div key={mode} className="file-workspace__content" data-opening={opening || undefined}>
+          {shown === 'text' && <FileTextView path={path} text={file.text} formatted={formatted} reveal={reveal}
+            scrollerRef={scrollerRef} onReady={markReady} onOpenLink={onOpenLink} />}
+          {shown === 'image' && <FileImageView src={file.src} name={name}
+            onError={() => (hasText ? setSource(true) : fail('This image couldn’t be displayed.'))} />}
+          {shown === 'pdf' && <FilePdfView data={file.data} name={name} onReady={markReady} />}
+        </div>}
+      </div>
     </section>
   )
 }

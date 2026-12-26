@@ -21,7 +21,10 @@ import '../../../lib/softKeyboard.js'
 import { saveBlobAs } from '../../../lib/saveFile.js'
 import { isPlainLeftClick, openInternalLink } from '../internalLink.js'
 import { isOwnerWorkspace } from '../../../lib/workspaceStorage.js'
-import { workspaceFileHref, workspaceFileLink, workspaceFilePath } from '../../../lib/workspaceFile.js'
+import {
+  looksLikeFile, workspaceFileHref, workspaceFileLine, workspaceFileLink, workspaceFileReference,
+} from '../../../lib/workspaceFile.js'
+import FileChip from './FileChip.jsx'
 import '../lightbox.css'
 
 const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
@@ -94,8 +97,12 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
 
   if (token.type === 'codespan') {
     const code = <code className="md-inline-code">{token.text}</code>
-    const file = onInternalNav && isOwnerWorkspace() && workspaceFilePath(token.text)
-    return file ? <WorkspaceFileLink path={file} onInternalNav={onInternalNav}>{code}</WorkspaceFileLink> : code
+    const file = onInternalNav && isOwnerWorkspace() && workspaceFileReference(token.text)
+    if (!file) return code
+    // A path that may be a folder keeps its full name in view.
+    return looksLikeFile(file.path)
+      ? <FileChip {...file} onInternalNav={onInternalNav} />
+      : <WorkspaceFileLink {...file} onInternalNav={onInternalNav}>{code}</WorkspaceFileLink>
   }
 
   if (token.type === 'link') {
@@ -116,7 +123,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
       const opens = onInternalNav && isOwnerWorkspace()
       const label = <InlineContent tokens={token.tokens} inLink={opens || inLink} />
       return opens
-        ? <WorkspaceFileLink path={file} onInternalNav={onInternalNav}>{label}</WorkspaceFileLink>
+        ? <WorkspaceFileLink path={file} line={workspaceFileLine(url)} onInternalNav={onInternalNav}>{label}</WorkspaceFileLink>
         : label
     }
     const projectDownload = projectFileDownloadTarget(href, location.origin, BASE)
@@ -204,8 +211,8 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
   return token.raw || token.text || ''
 }
 
-function WorkspaceFileLink({ path, onInternalNav, children }) {
-  const href = workspaceFileHref(path)
+function WorkspaceFileLink({ path, line, onInternalNav, children }) {
+  const href = workspaceFileHref(path, line)
   return (
     <a className="md-workspace-file" href={href} title={`Open file: ${path}`}
       onClick={event => openInternalLink(event, href, onInternalNav)}>

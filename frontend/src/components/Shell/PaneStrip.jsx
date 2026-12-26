@@ -5,6 +5,7 @@ import ProjectArtifactIcon from '../Projects/ProjectArtifactIcon.jsx'
 import * as tabModel from './tabModel.js'
 import { stripH } from './paneModel.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import FileKindIcon from '../ui/FileKindIcon.jsx'
 
 // Each direction owns 40% of the one-shot cycle, so 1000/14.4 ms per clipped pixel
 // keeps travel at a readable 36px/s. The cycle runs once, returns to the beginning,
@@ -228,6 +229,7 @@ export function PaneTab({
         onContextMenu={onContextMenu}
       >
         {tab.kind === 'project' && <FolderKanban className="shell__tab-identity" size={14} aria-hidden="true" />}
+        {tab.kind === 'file' && <FileKindIcon path={tab.id} className="shell__tab-identity" size={14} />}
         {tab.kind === 'artifact' && <ProjectArtifactIcon artifact={artifact} template={template} className="shell__tab-identity" size={14} strokeWidth={2} aria-hidden="true" />}
         <span ref={titleRef} className="shell__tab-text">
           <span className="shell__tab-text-inner">{label}</span>

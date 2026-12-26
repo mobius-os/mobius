@@ -11,6 +11,7 @@ import {
   deriveChatSurfaceOwners,
   oneChatModeHandoff,
   oneChatSurfaceKey,
+  nextFileCover,
   standardContentSurface,
 } from '../chatSurfaceModel.js'
 import {
@@ -280,4 +281,16 @@ test('leaving Builder hands its only chat to the Standard screen the reducer sel
   assert.deepEqual(oneChatModeHandoff(builder, leaving), { from: 'builder:chat:b', to: 'standard:chat:b' })
   assert.equal(oneChatModeHandoff(builder, setViewMode(builder, 'single')), null,
     'setViewMode alone keeps Standard on A, a different chat')
+})
+
+test('a file stays in front only while the chat opened from it gets ready', () => {
+  const onFile = { key: 'file:/data/a.md', cover: null }
+  assert.equal(nextFileCover(onFile, 'file:/data/a.md'), onFile)
+  const toChat = nextFileCover(onFile, 'chat:one')
+  assert.deepEqual(toChat, { key: 'chat:one', cover: { path: '/data/a.md', chatId: 'one', phase: 'held' } })
+  // Moving on again, or to anything that is not a chat, needs no cover.
+  assert.equal(nextFileCover(toChat, 'chat:two').cover, null)
+  assert.equal(nextFileCover(toChat, 'file:/data/a.md').cover, null)
+  assert.equal(nextFileCover(onFile, 'app:4').cover, null)
+  assert.equal(nextFileCover(onFile, null).cover, null)
 })

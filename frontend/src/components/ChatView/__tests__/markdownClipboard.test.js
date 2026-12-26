@@ -697,3 +697,9 @@ test('chat prose and the composer share the Markdown clipboard boundary', () => 
   assert.doesNotMatch(composer, /setSelectionRange\(next\.caret/,
     'paste must not introduce a second requestAnimationFrame caret path')
 })
+
+test('a file chip copies as the full path it stands for, not its short name', () => {
+  const chip = element('a', [text('a.js'), text('line 3')], { href: '/shell/?file=x', 'data-file-path': '/data/a.js:3' })
+  assert.equal(markdownFromFragment(fragment([text('See '), chip])), 'See `/data/a.js:3`')
+  assert.equal(plainTextFromFragment(fragment([text('See '), chip])), 'See /data/a.js:3')
+})

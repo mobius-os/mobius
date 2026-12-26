@@ -1,0 +1,32 @@
+/* A file named in a message. Two classes, to outrank the prose-link rule. */
+.md-blocks .file-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  height: 24px;
+  margin: -2px 0;
+  padding: 0 9px 0 7px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 24px;
+  text-decoration: none;
+  vertical-align: baseline;
+  transition: background .16s;
+}
+.file-chip > .file-kind { align-self: center; }
+.file-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip__line { flex: none; color: var(--muted); font-weight: 400; white-space: nowrap; }
+/* The sender's bubble is already --surface-2. */
+.chat__msg--user .md-blocks .file-chip,
+.md-blocks .file-chip:active { background: color-mix(in srgb, var(--text) 16%, var(--bg)); }
+@media (hover: hover) and (pointer: fine) {
+  .md-blocks .file-chip:hover { background: color-mix(in srgb, var(--text) 16%, var(--bg)); }
+  .chat__msg--user .md-blocks .file-chip:hover { background: color-mix(in srgb, var(--text) 24%, var(--bg)); }
+}
+@media (pointer: coarse) {
+  .md-blocks .file-chip { height: 32px; margin: -2px 0; line-height: 32px; }
+}

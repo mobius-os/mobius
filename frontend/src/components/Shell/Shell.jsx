@@ -4,7 +4,7 @@ import {
   letSystemStreamOwnListRefresh,
 } from './shellListReconciliation.js'
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
-import { workspaceFileLink, workspaceFileName } from '../../lib/workspaceFile.js'
+import { workspaceFileLine, workspaceFileLink, workspaceFileName } from '../../lib/workspaceFile.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
 import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
@@ -206,6 +206,7 @@ import {
   FOCUSED_BUILDER_CHAT_SURFACE,
   STANDARD_CHAT_WORLD,
   deriveAppToChatCover,
+  nextFileCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
   oneChatModeHandoff,
@@ -318,6 +319,9 @@ const incomingProjectCopy = (() => {
   try { session = window.sessionStorage } catch { /* fragment-only in restricted browsers */ }
   return consumeProjectCopyRequest(window.location.href, session)
 })()
+
+// How long a file may cover a chat that is still loading.
+const FILE_COVER_CAP_MS = 1200
 
 export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null }) {
   // Desktop density (whole-pixel 0.9 sizes from 1024px) belongs to the shell
@@ -722,6 +726,21 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     appToChatCoverRef.current = next
     setAppToChatCover(next)
   }, [standardSurface])
+  // Derived while rendering, so the outgoing file is never unmounted in between.
+  const [fileExit, setFileExit] = useState({ key: fullBleedKey, cover: null })
+  const currentFileExit = nextFileCover(fileExit, fullBleedKey)
+  if (currentFileExit !== fileExit) setFileExit(currentFileExit)
+  const fileCover = currentFileExit.cover
+  const releaseFileCover = useCallback(chatId => setFileExit(current => (
+    current.cover?.phase === 'held' && current.cover.chatId === String(chatId)
+      ? { ...current, cover: { ...current.cover, phase: 'leaving' } } : current
+  )), [])
+  useEffect(() => {
+    if (fileCover?.phase !== 'held') return undefined
+    // A chat that is slow to load shows its own loading state instead.
+    const timer = setTimeout(() => releaseFileCover(fileCover.chatId), FILE_COVER_CAP_MS)
+    return () => clearTimeout(timer)
+  }, [fileCover, releaseFileCover])
   // The EFFECTIVE-mode-gated Settings takeover flag (finding F3): true only when the
   // takeover actually PAINTS — false in builder AND during a single-mode drag
   // preview (effectiveViewMode 'panes'). Every PAINT gate below reads
@@ -1539,6 +1558,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         current?.token === presentation.token ? null : current
       ))
     }
+    releaseFileCover(id)
     const appCover = appToChatCoverRef.current
     if (
       appCover
@@ -1551,6 +1571,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [
     focusedPaneViewIdRef,
     markInitialVisualReady,
+    releaseFileCover,
     workspaceStateRef,
   ])
 
@@ -3075,11 +3096,17 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection,
   })
 
+  // The line the latest file link asked for. A fresh object asks again.
+  const [fileReveal, setFileReveal] = useState(() => {
+    const url = new URL(window.location.href)
+    return { path: workspaceFileLink(url), line: workspaceFileLine(url) }
+  })
   const handleChatInternalNav = useCallback((url, composer) => {
     const filePath = workspaceFileLink(url)
     if (!filePath) return handleAppOrChatLink(url, composer)
     if (sharedBrowserAccess) return
     const contentRect = contentRectRef.current
+    setFileReveal({ path: filePath, line: workspaceFileLine(url) })
     navToRef.current('file', { filePath, contentRect })
   }, [contentRectRef, handleAppOrChatLink, sharedBrowserAccess])
 
@@ -6061,22 +6088,30 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         {!sharedBrowserAccess && [...new Set([
           ...openTabs.filter(tab => tab.kind === 'file').map(tab => tab.id),
           activeFilePath,
+          fileCover?.path,
         ])].filter(Boolean).map(filePath => {
           const key = tabModel.tabKey(tabModel.fileTab(filePath))
           const paned = workspaceChromeActive ? visibleTabRects.get(key) : null
           const fullBleed = !paned && fullBleedKey === key
           // File reads only happen for visible panes; closing or switching away
           // releases the read and image/PDF resources instead of caching bytes.
-          if (!paned && !fullBleed) return null
+          const cover = !paned && !fullBleed && fileCover?.path === filePath ? fileCover.phase : null
+          if (!paned && !fullBleed && !cover) return null
           return (
             <div
               key={key}
               id={paned ? panePanelDomId(paned.paneId, key) : undefined}
               role={paned ? 'tabpanel' : undefined}
               aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
+              aria-hidden={cover ? true : undefined}
+              inert={!!cover}
               data-tab-key={paned ? key : undefined}
               data-mode-pane-vt={paned ? paned.paneId : undefined}
-              className={paned ? 'shell__view shell__view--paned' : 'shell__view shell__view--active'}
+              className={paned ? 'shell__view shell__view--paned'
+                : `shell__view shell__view--active${cover ? ` shell__file-view--${cover}` : ''}`}
+              onAnimationEnd={cover === 'leaving' ? event => {
+                if (event.target === event.currentTarget) setFileExit(current => ({ ...current, cover: null }))
+              } : undefined}
               style={paned ? {
                 top: paned.y, left: paned.x, width: paned.w, height: paned.h,
                 ...modeViewTransitionStyle('pane', paned.paneId, key),
@@ -6085,7 +6120,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId }) : undefined}
             >
               <LazySurface label="file-workspace" recoveryKey={key}>
-                <FileWorkspace path={filePath} onBack={fullBleed && !shellTabStripVisible ? navigateBackward : undefined} />
+                <FileWorkspace
+                  path={filePath}
+                  reveal={fileReveal.path === filePath ? fileReveal : null}
+                  onBack={(fullBleed || cover) && !shellTabStripVisible ? navigateBackward : undefined}
+                  onOpenLink={handleChatInternalNav}
+                />
               </LazySurface>
             </div>
           )
