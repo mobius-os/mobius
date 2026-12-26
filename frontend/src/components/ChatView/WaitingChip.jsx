@@ -202,11 +202,12 @@ export default function WaitingChip({
 }) {
   // Rows move to a new parent when the stack folds into its summary or a row
   // changes group, and React remounts a row whose parent changed. So what the
-  // reader opened lives here, keyed by each row's own id: the expanded card
+  // reader opened lives here, keyed by each row's own id: each open card
   // (with its revealed command, which collapsing hides) and each wait's Stop
   // request. The open helper preview lives above the stack, with the chat
   // (HelperPanelHost), so it also outlives its row leaving the stack.
-  const [expanded, setExpanded] = useState({ key: null, command: false })
+  // Each card opens on its own: closing another one below would move the tapped line.
+  const [opened, setOpened] = useState({})
   const [stops, stopWait] = useWaitStops(onCancel)
   const panel = useHelperPanel()
   const [listOpen, setListOpen] = useDisclosureState(chatId, HANDOFF_LIST_DISCLOSURE)
@@ -219,16 +220,16 @@ export default function WaitingChip({
   }, [summarized, listOpen, setListOpen])
   if (hidden || (!waits.length && !hasHelpers && !resourcePause)) return null
 
-  const toggle = key => setExpanded(current => ({ key: current.key === key ? null : key, command: false }))
+  const toggle = key => setOpened(({ [key]: open, ...others }) => (open ? others : { ...others, [key]: { command: false } }))
   const automatic = handoff?.kind === 'automatic'
   const waitCard = wait => (
     <WaitCard
       key={wait.id}
       wait={wait}
-      expanded={expanded.key === wait.id}
+      expanded={!!opened[wait.id]}
       onToggle={() => toggle(wait.id)}
-      commandShown={expanded.key === wait.id && expanded.command}
-      onToggleCommand={() => setExpanded(current => ({ ...current, command: !current.command }))}
+      commandShown={!!opened[wait.id]?.command}
+      onToggleCommand={() => setOpened(current => ({ ...current, [wait.id]: { command: !current[wait.id]?.command } }))}
       stop={stops[wait.id]}
       onCancel={onCancel && (() => stopWait(wait.id))}
       onRevealRecovery={onRevealRecovery}
@@ -245,7 +246,7 @@ export default function WaitingChip({
             resourcePause={resourcePause}
             handoff={handoff}
             onRevealRecovery={onRevealRecovery}
-            expanded={expanded.key === 'resource'}
+            expanded={!!opened.resource}
             onToggle={() => toggle('resource')}
           />
         )}

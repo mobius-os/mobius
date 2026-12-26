@@ -75,7 +75,7 @@ const settled = page => page.evaluate(() => Promise.all(document.getAnimations()
 async function scrollAndProbe(page, selector, past = 40) {
   return page.evaluate(({ selector, past }) => {
     const stack = document.querySelector('.chat__foot .chat__waits')
-    const card = document.querySelector('.chat__wait-card--expanded')
+    const card = document.querySelector('.chat__wait-card:has(> .chat__foot-rise)')
     stack.scrollTop += card.getBoundingClientRect().bottom - stack.getBoundingClientRect().bottom - past
     const target = document.querySelector(selector)
     const box = target.getBoundingClientRect()
@@ -100,9 +100,9 @@ test('ungrouped stack: an open wait keeps its line pinned and reachable while it
     try {
       assert.equal(await page.locator('.chat__handoff-summary').count(), 0, 'three waits stay ungrouped')
       await page.locator('.chat__wait-rows > .chat__wait-card .chat__wait-summary').last().click()
-      await page.waitForSelector('.chat__wait-rows > .chat__wait-card--expanded')
+      await page.waitForSelector('.chat__wait-rows > .chat__wait-card:has(> .chat__foot-rise)')
       await settled(page)
-      const probe = await scrollAndProbe(page, '.chat__wait-card--expanded > .chat__wait-line')
+      const probe = await scrollAndProbe(page, '.chat__wait-card:has(> .chat__foot-rise) > .chat__wait-line')
       const at = `${width}px ${theme}`
       assert.ok(probe.overflow > 0, `${at}: the stack scrolls`)
       assert.ok(Math.abs(probe.targetBottom - probe.stackBottom) <= 1, `${at}: the open line is pinned at the stack's bottom (${probe.targetBottom} vs ${probe.stackBottom})`)
@@ -119,7 +119,7 @@ test('grouped list: the Handoffs summary stays pinned and its collapse control s
       if (await summary.getAttribute('aria-expanded') !== 'true') await summary.click()
       await page.waitForSelector('.chat__handoff-group .chat__wait-card')
       await page.locator('.chat__handoff-group .chat__wait-card .chat__wait-summary').first().click()
-      await page.waitForSelector('.chat__handoff-group .chat__wait-card--expanded')
+      await page.waitForSelector('.chat__handoff-group .chat__wait-card:has(> .chat__foot-rise)')
       await settled(page)
       const probe = await scrollAndProbe(page, '.chat__handoff-summary .chat__wait-summary')
       const at = `${width}px ${theme}`
@@ -249,6 +249,48 @@ test('in a full list, scrolled or not, an opened row stays put and shows what it
       assert.equal(await row.getAttribute('aria-expanded'), 'false', `${at}: the same press closes it`)
     } finally { await context.close() }
   }
+})
+
+test('opening a wait above an open one moves neither, and a closing line stays pinned', { skip }, async () => {
+  for (const waits of [3, 9]) {
+    const { context, page } = await open({ width: 390, height: 780, waits })
+    try {
+      const summary = page.locator('.chat__handoff-summary button')
+      if (await summary.count() && await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+      await settled(page)
+      const lines = page.locator('.chat__wait-card .chat__wait-summary:not(.chat__handoff-summary *)')
+      const last = await lines.count() - 1
+      const y = async index => Math.round((await lines.nth(index).boundingBox()).y)
+      const lower = await y(last)
+      await lines.nth(last).click()
+      await settled(page)
+      const upper = await y(last - 1)
+      const box = await lines.nth(last - 1).boundingBox()
+      const press = () => page.mouse.click(box.x + box.width / 3, box.y + box.height / 2)
+      await press()
+      await settled(page)
+      assert.deepEqual([await y(last), await y(last - 1)], [lower, upper], `${waits} waits`)
+      await press()
+      await settled(page)
+      assert.equal(await lines.nth(last - 1).getAttribute('aria-expanded'), 'false', 'the same press closes it')
+    } finally { await context.close() }
+  }
+  const { context, page } = await open({ width: 390, height: 260, waits: 3 })
+  try {
+    await page.locator('.chat__wait-card .chat__wait-summary').last().click()
+    await settled(page)
+    const drop = await page.evaluate(async () => {
+      const list = document.querySelector('.chat__waits')
+      const line = [...document.querySelectorAll('.chat__wait-summary')].at(-1)
+      list.scrollTop = -list.scrollHeight
+      const past = () => line.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom
+      line.click()
+      let most = past()
+      for (let i = 0; i < 6; i += 1) { await new Promise(requestAnimationFrame); most = Math.max(most, past()) }
+      return most
+    })
+    assert.ok(drop <= 1, `a closing line stays in view (${drop}px below the list)`)
+  } finally { await context.close() }
 })
 
 test('a Goal without a plan opens to its whole text over the chat', { skip }, async () => {

@@ -11,7 +11,7 @@ export default function WaitingCard({
 }) {
   const label = stateLabel ? `${stateLabel}${text ? ` · ${text}` : ''}` : text
   return (
-    <section className={`chat__wait-card${expanded ? ' chat__wait-card--expanded' : ''}`} aria-label={ariaLabel}>
+    <section className="chat__wait-card" aria-label={ariaLabel}>
       <FootRise open={expanded}>
         <div className="chat__wait-details">
           <dl className="chat__wait-detail-list">

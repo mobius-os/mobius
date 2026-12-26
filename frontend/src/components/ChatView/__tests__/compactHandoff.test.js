@@ -247,7 +247,7 @@ test('Waiting panel preserves expanded evidence, action and Stop errors and disa
     ariaLabel: 'handoff details', onToggle: () => {}, rows: [{ label: 'Handled by', value: 'Deployment service' }],
     action: { label: 'View recovery', onClick: () => {}, disabled: true, error: 'Please try again.' },
   }))
-  assert.match(html, /chat__wait-card--expanded/)
+  assert.match(html, /chat__wait-details/)
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /Deployment service/)
   assert.match(html, /class="chat__wait-cancel" disabled=""/)
