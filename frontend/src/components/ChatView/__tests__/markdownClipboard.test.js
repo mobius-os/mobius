@@ -697,3 +697,22 @@ test('chat prose and the composer share the Markdown clipboard boundary', () => 
   assert.doesNotMatch(composer, /setSelectionRange\(next\.caret/,
     'paste must not introduce a second requestAnimationFrame caret path')
 })
+
+test('copying a web address shown as itself gives the address, not a link around it', () => {
+  const address = 'https://github.com/mobius-os/mobius/pull/2543'
+  const link = (label = address, attrs = {}) => element('a', [text(label)], { href: address, ...attrs })
+  const copied = (...children) => markdownFromFragment(element('p', children))
+  assert.equal(copied(link()), address)
+  assert.equal(copied(text('see '), link(), text(' and'), element('br'), link()), `see ${address} and  \n${address}`)
+  // Anything Markdown would not link again to the same place stays a full link.
+  const full = (label = address, target = label) => `[${label}](${target})`
+  const other = href => element('a', [text(href)], { href })
+  assert.equal(copied(link('the fix')), full('the fix', address))
+  assert.equal(copied(link(address, { title: 'Pull' })), `[${address}](${address} "Pull")`)
+  assert.equal(copied(link(), text('abc')), `${full()}abc`)
+  assert.equal(copied(text('one'), link()), `one${full()}`)
+  assert.equal(copied(link(), text('.'), element('strong', [text('b')])), `${full()}.**b**`)
+  assert.equal(copied(element('em', [link()]), text('s')), `_${full()}_s`)
+  assert.equal(copied(link(), element('button', [text('Open')]), text('abc')), `${full()}abc`)
+  for (const href of ['https://example.com/a.', 'https://example.com/(a']) assert.equal(copied(other(href)), full(href))
+})

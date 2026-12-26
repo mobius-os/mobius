@@ -63,6 +63,7 @@ const BLOCK_TAGS = new Set([
   'p', 'ul', 'ol', 'li', 'pre', 'blockquote', 'table', 'hr',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div',
 ])
+const INLINE_FORMAT_TAGS = new Set(['strong', 'b', 'em', 'i', 'del', 's'])
 
 /** Join serialized children, starting a block on its own line when it follows
  * inline text in the same parent (a list item's text and its nested list).
@@ -242,6 +243,20 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
+/** Whether a link shows only its own web address and stands alone, so that the
+ * bare address links to the same place again. Anything but a space or a line
+ * break beside it could become part of a bare address, a wrapping emphasis
+ * marker too, and parentheses can end one early: those stay a full link. */
+function isBareAddress(node, href) {
+  if (node.textContent !== href || !/^https?:\/\/[^\s<()]*[\p{L}\p{N}/#=-]$/u.test(href)) return false
+  if (INLINE_FORMAT_TAGS.has(tagOf(node.parentNode))) return false
+  const siblings = childrenOf(node.parentNode)
+  const at = siblings.indexOf(node)
+  const isClear = (sibling, space) => !sibling || tagOf(sibling) === 'br'
+    || (sibling.nodeType === TEXT_NODE && space.test(sibling.textContent))
+  return isClear(siblings[at - 1], /\s$/) && isClear(siblings[at + 1], /^\s/)
+}
+
 function markdownNode(node, linePrefix = '') {
   if (!node) return ''
   if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
@@ -283,6 +298,7 @@ function markdownNode(node, linePrefix = '') {
     const href = node.getAttribute?.('href') || ''
     if (!href) return label
     const title = node.getAttribute?.('title')
+    if (!title && isBareAddress(node, href)) return href
     return `[${label}](${href}${title ? ` "${title.replace(/"/g, '\\"')}"` : ''})`
   }
   if (tag === 'img') {
