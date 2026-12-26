@@ -279,7 +279,7 @@ class GoalUpdateRequest(BaseModel):
 
 
 def _goal_summary(db: Session, goal) -> dict[str, Any]:
-  from app.agent_work_claims import completable_claim_keys, open_claim_keys
+  from app.agent_work_claims import completable_claim_keys, keys_agent_may_see, open_claim_keys
   from app.goals import goal_hold
   from app.delegations import uncounted_goal_helper_notice
   notice = uncounted_goal_helper_notice(db, goal.chat_id)
@@ -289,9 +289,11 @@ def _goal_summary(db: Session, goal) -> dict[str, Any]:
     "objective": goal.objective, "next_action": goal.next_action,
     **(notice if notice["uncounted_helpers"] else {}),
     "result": goal.result,
-    "held_work_keys": sorted(open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)),
-    "completable_work_keys": sorted(completable_claim_keys(
-      db, chat_id=goal.chat_id, goal_id=goal.id,
+    "held_work_keys": sorted(keys_agent_may_see(
+      db, goal.chat_id, open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id),
+    )),
+    "completable_work_keys": sorted(keys_agent_may_see(
+      db, goal.chat_id, completable_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id),
     )),
   }
 
@@ -302,16 +304,9 @@ def _agent_answer(db: Session, run, goal, plan) -> dict[str, Any]:
   started before (``as_agent_reads``)."""
   from app.goals import as_agent_reads
   seen = as_agent_reads(db, goal)
-  summary = _goal_summary(db, seen)
   if seen is not goal:
-    from app.models import Chat
-    plan = serialize_plan(db, run, seen)
-    own = f"project:{db.query(Chat.project_id).filter(Chat.id == goal.chat_id).scalar()}:"
-    for key in ("held_work_keys", "completable_work_keys"):
-      summary[key] = [work_key for work_key in summary[key] if work_key.startswith(own)]
-    if plan is not None:
-      plan["delegations"] = []
-  return {"goal": summary, "plan": plan}
+    plan = serialize_plan(db, run, seen, name_helpers=False)
+  return {"goal": _goal_summary(db, seen), "plan": plan}
 
 
 async def _attach_run_to_goal(db: Session, chat_id: str, principal: Principal,
@@ -486,6 +481,7 @@ async def update_goal(
           cancel=body.cancel, defer=body.defer,
           finished_claims=body.finished_claims,
           claim_reports={key: report.model_dump(exclude_none=True) for key, report in body.claim_reports.items()},
+          by_room=principal.app_agent is not None,
         )
         db.refresh(goal)
     except (GoalPlanError, GoalPlanConflict) as exc:

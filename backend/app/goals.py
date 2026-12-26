@@ -1,6 +1,8 @@
 """Goal intent and attempt admission. No provider state or transcript inference."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -120,58 +122,82 @@ def admit_goal(db, chat_id, goal_id, objective, message=None):
 
 TASK_TEXTS = ("title", "completion_condition", "note", "result")
 GOAL_TEXTS = ("checkpoint", "next_action", "result")
-_FROM_BEFORE = "From before the project was shared"
+FROM_BEFORE = "Private, from before the project was shared"
+
+
+def _text_digest(text) -> str:
+  return hashlib.sha256(json.dumps(text).encode()).hexdigest()
+
+
+def _room_digests(goal, access) -> dict:
+  saved = goal.room_texts or {}
+  return saved["texts"] if saved.get("access") == access else {}
 
 
 def as_agent_reads(db, goal):
   """The Goal as its chat's own agent may read it: whole, except in a shared
   project. That agent runs locked down, and an agent with the owner's whole
-  reach may have written the plan before, so it gets the objective, the steps'
-  ids and states, and only the texts it wrote itself (``stage_room_texts``).
-  People still see everything."""
+  reach may have written the plan before or still be writing it, so it gets the
+  objective, the steps' ids and states, and only the texts it wrote itself
+  (``stage_room_texts``). ``FROM_BEFORE`` stands for each other one, so it
+  knows there is one. People still see everything."""
   from app.project_agent_access import room_access
   access = room_access(db, goal.chat_id)
   if access is None:
     return goal
-  saved = goal.room_texts or {}
-  own = saved["texts"] if saved.get("access") == access else {}
-  own_goal = own.get("", ())
+  written = _room_digests(goal, access)
+
+  def readable(owner, field, text):
+    own = not text or written.get(owner, {}).get(field) == _text_digest(text)
+    return text if own else FROM_BEFORE
+
   hold = goal.hold_json
-  if isinstance(hold, dict) and hold.get("reason") and "hold" not in own_goal:
-    hold = {**hold, "reason": _FROM_BEFORE}
+  if isinstance(hold, dict) and "reason" in hold:
+    hold = {**hold, "reason": readable("", "hold", hold["reason"])}
   plan = goal.plan_json
   if isinstance(plan, dict) and isinstance(plan.get("tasks"), list):
     plan = {**plan, "tasks": [{
-      "title": _FROM_BEFORE,
-      **{key: value for key, value in task.items()
-         if key not in TASK_TEXTS or key in own.get(task["id"], ())},
+      key: readable(task["id"], key, value) if key in TASK_TEXTS else value
+      for key, value in task.items()
     } for task in plan["tasks"]]}
   return SimpleNamespace(
     id=goal.id, chat_id=goal.chat_id, objective=goal.objective, status=goal.status,
     revision=goal.revision, hold_json=hold, plan_json=plan,
-    **{key: getattr(goal, key) if key in own_goal else None for key in GOAL_TEXTS},
+    **{key: readable("", key, getattr(goal, key)) for key in GOAL_TEXTS},
   )
 
 
-def stage_room_texts(db, run, goal, tasks, values) -> None:
-  """Add to the Goal update ``values`` which texts its chat's agent writes with
-  it, when that agent runs in a shared project."""
+def without_placeholders(tasks):
+  """A room agent's task edits without the texts it only passes back as it was
+  shown them: ``FROM_BEFORE`` never replaces the text it stands for."""
+  return tasks and [
+    {key: value for key, value in task.items()
+     if key not in TASK_TEXTS or value != FROM_BEFORE}
+    if isinstance(task, dict) else task for task in tasks
+  ]
+
+
+def stage_room_texts(db, goal, tasks, values) -> None:
+  """Add to the Goal update ``values`` of a shared project's agent which texts
+  it writes with it. Each is recorded by its digest, so one that anyone else
+  writes over later is no longer that agent's to read, whoever and however."""
   from app.project_agent_access import room_access
   access = room_access(db, goal.chat_id)
-  if access is None or run.chat_id != goal.chat_id:
+  if access is None:
     return
-  saved = goal.room_texts or {}
-  own = {key: set(fields) for key, fields in saved["texts"].items()} \
-    if saved.get("access") == access else {}
-  for task in tasks or ():
-    own.setdefault(task["id"], set()).update(key for key in TASK_TEXTS if key in task)
-  written = {key for key in GOAL_TEXTS if values.get(key)}
+  texts = {owner: dict(fields) for owner, fields in _room_digests(goal, access).items()}
+  if tasks:
+    saved = {task["id"]: task for task in values["plan_json"]["tasks"]}
+    for edit in tasks:
+      texts.setdefault(edit["id"], {}).update({
+        key: _text_digest(saved[edit["id"]][key])
+        for key in TASK_TEXTS if key in edit and key in saved[edit["id"]]
+      })
+  own = {key: values[key] for key in GOAL_TEXTS if values.get(key)}
   if values.get("hold_json"):
-    written.add("hold")
-  own.setdefault("", set()).update(written)
-  values["room_texts"] = {
-    "access": access, "texts": {key: sorted(fields) for key, fields in own.items()},
-  }
+    own["hold"] = values["hold_json"]["reason"]
+  texts.setdefault("", {}).update({key: _text_digest(text) for key, text in own.items()})
+  values["room_texts"] = {"access": access, "texts": texts}
 
 
 def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=False):
@@ -427,7 +453,8 @@ def _helper_blockers(db, run, goal) -> list[str]:
   what reaches the coordinator, so blocking would be uncleared forever.
   """
   from app.delegations import _self_resuming_helper_rows
-  from app.goal_plans import active_goal_helpers, goal_helper_tree
+  from app.goal_plans import EARLIER_HELPER, active_goal_helpers, goal_helper_tree
+  from app.project_agent_access import room_access
 
   tree = goal_helper_tree(db, run, goal)
   tree_ids, owners, frontier = set(), {goal.chat_id}, list(tree)
@@ -439,7 +466,7 @@ def _helper_blockers(db, run, goal) -> list[str]:
              .filter(models.Delegation.id.in_(tree_ids))} if tree_ids else set()
   # A still-working helper is already named by its task; list it only once.
   active = active_goal_helpers(tree)
-  return list(active.values()) + [
+  blockers = list(active.values()) + [
     "helper:" + row.id
     for row, _status in _self_resuming_helper_rows(db, owners)
     if row.app_id is None and row.id not in active and (
@@ -447,6 +474,7 @@ def _helper_blockers(db, run, goal) -> list[str]:
       or (row.parent_chat_id == goal.chat_id and row.goal_id == goal.id)
     )
   ]
+  return [EARLIER_HELPER] if blockers and room_access(db, goal.chat_id) else blockers
 
 
 def result_receiving_goals(db, chat_id, run_id, *, receipt=False):
@@ -511,7 +539,12 @@ def _unseen_goal_result_queries(db, run, goal):
 def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
                        cancel=None, defer=None, tasks=None, finished_claims=(),
-                       claim_reports=None):
+                       claim_reports=None, by_room=False):
+  """``by_room`` says a shared project's own agent writes, by its room's key:
+  who writes decides what it may read back, not whether the project is shared
+  at that moment."""
+  if by_room:
+    tasks = without_placeholders(tasks)
   # Completion may also file the chat. Take the drawer lock before the first
   # Goal write, in the same order as an owner's archive transaction.
   if complete is not None:
@@ -522,19 +555,21 @@ def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         next_action=next_action, complete=complete,
         cannot_complete=cannot_complete, cancel=cancel, defer=defer,
         tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
+        by_room=by_room,
       )
   return _update_goal_record(
     db, run, goal, expected_revision, checkpoint=checkpoint,
     next_action=next_action, complete=complete,
     cannot_complete=cannot_complete, cancel=cancel, defer=defer,
     tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
+    by_room=by_room,
   )
 
 
 def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
                        cancel=None, defer=None, tasks=None, finished_claims=(),
-                       claim_reports=None):
+                       claim_reports=None, by_room=False):
   from app.goal_plans import (
     GoalPlanConflict, GoalPlanError, named_ids, normalize_tasks, staged_task_edits,
   )
@@ -681,8 +716,10 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         + named_ids(blockers),
         code="goal_completion_blocked", completion_blockers=blockers,
       )
-    from app.agent_work_claims import completable_claim_keys, held_claims_hint
-    held = completable_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)
+    from app.agent_work_claims import completable_claim_keys, held_claims_hint, keys_agent_may_see
+    held = keys_agent_may_see(
+      db, goal.chat_id, completable_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id),
+    )
     unknown = set(finished_claims) - held
     if unknown:
       raise GoalPlanError(
@@ -702,7 +739,8 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
       values["checkpoint"] = checkpoint
     if next_action is not None:
       values["next_action"] = next_action
-  stage_room_texts(db, run, goal, tasks, values)
+  if by_room:
+    stage_room_texts(db, goal, tasks, values)
   # The completion CAS is the linearization point: a source that resolves
   # after the friendly blocker read but before this write must still win.
   # Retire only after the guarded terminal transition, never before its check.

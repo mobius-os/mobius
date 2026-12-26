@@ -701,6 +701,11 @@ def _active_helper_nodes(nodes: list[dict[str, Any]], inherited_task: str | None
   return active
 
 
+# What a shared project's agent is told instead of a helper's name: it starts
+# none itself, so the owner's own agent started and named each of them.
+EARLIER_HELPER = "a helper from before the project was shared"
+
+
 def _helper_key(node: dict[str, Any]) -> str:
   return str(node.get("task_key") or node["id"])
 
@@ -721,7 +726,10 @@ def active_goal_helpers(tree: list[dict[str, Any]]) -> dict[str, str]:
 
 def serialize_plan(
   db: Session, physical: models.ChatRun, root: models.ChatGoal,
+  *, name_helpers: bool = True,
 ) -> dict[str, Any] | None:
+  """The Goal's plan and progress. Without ``name_helpers``, for a shared
+  project's agent, a helper only shows as the reason the Goal can't finish."""
   raw = root.plan_json
   if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), list):
     return None
@@ -745,7 +753,9 @@ def serialize_plan(
       unsettled_chain(by_id, key, parent))))
   delegations = _delegation_tree(db, physical, root)
   active_helpers = _active_helper_nodes(delegations)
-  active_execution_keys = [_helper_key(node) for node in active_helpers]
+  active_execution_keys = [
+    _helper_key(node) if name_helpers else EARLIER_HELPER for node in active_helpers
+  ]
   # Plan tasks with a helper still working: such a task is not counted complete
   # even if it was marked so, because its execution has not settled.
   tasks_with_active_helpers = {
@@ -789,7 +799,7 @@ def serialize_plan(
     "revision": int(root.revision or 0),
     "updated_at": raw.get("updated_at"),
     "tasks": tasks,
-    "delegations": delegations,
+    "delegations": delegations if name_helpers else [],
     "summary": {
       "completed": completed,
       "total": len(tasks),

@@ -405,7 +405,7 @@ class ChatGoal(Base):
   hold_json = Column(JSON, nullable=True)
   # The texts a shared project's own agent wrote in this Goal, the only ones
   # it may read back (goals.as_agent_reads): {"access": which stretch of
-  # sharing, "texts": {task id, or "" for the Goal: [field]}}.
+  # sharing, "texts": {task id, or "" for the Goal: {field: text digest}}}.
   room_texts = Column(JSON, nullable=True)
   revision = Column(Integer, nullable=False, default=0, server_default="0")
   checkpoint = Column(Text, nullable=True)
