@@ -152,6 +152,9 @@ from app.schema_migrations import (
 from app.main import app
 from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
+from app.routes.contribution_relay import _limiter as contribution_relay_limiter
+from app.routes.github import _limiter as github_limiter
+from app.routes.github_access import _limiter as github_access_limiter
 from app.routes.notifications import limiter as notifications_limiter
 
 # platform_boot is image-owned boot code that runs before Settings exists, so
@@ -175,9 +178,14 @@ from app import auth as _password_auth
 
 _password_auth.BCRYPT_ROUNDS = 4
 
-# Disable rate limiters during tests.
+# Disable rate limiters during tests. A CI shard imports only its own test
+# files, so a limiter one test file switches off at import is switched off
+# here for every file.
 app.state.limiter.enabled = False
 auth_limiter.enabled = False
+contribution_relay_limiter.enabled = False
+github_limiter.enabled = False
+github_access_limiter.enabled = False
 notifications_limiter.enabled = False
 
 
@@ -650,11 +658,34 @@ def no_real_in_process_restart(request, monkeypatch):
 # heaviest first, to the least-loaded slice by their recorded duration in
 # shard_weights.json; a file without a record weighs the median. A full run
 # with MOBIUS_TEST_RECORD_WEIGHTS=1 rewrites the record.
+#
+# When the run collects the whole test directory (CI's plain `pytest`), the
+# slices are planned from the test files on disk and other slices' files are
+# never imported: importing every module only to deselect four fifths of
+# them cost each CI shard a minute. Any narrower run (named files or node
+# ids, --ignore, --lf, --sw) or one whose discovery settings differ (-o, -c,
+# or a config file that changes which files, classes or functions hold tests)
+# still shards what it collected.
 import collections as _collections
 import json as _json
 import statistics as _statistics
 
 _SHARD_WEIGHTS = _Path(__file__).with_name("shard_weights.json")
+_TESTS_DIR = _Path(__file__).parent
+# pytest's stock discovery settings, which the plan's disk scan assumes: every
+# file under tests/ matching python_files is collected and holds tests. A
+# config file pytest finds by itself can change any of them, for example a
+# python_functions that leaves most files without tests, and the
+# post-collection assignment counts only files that hold collected tests.
+_SUITE_DISCOVERY = {
+  "python_files": ("test_*.py", "*_test.py"),
+  "python_classes": ("Test",),
+  "python_functions": ("test",),
+  "norecursedirs": ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"),
+  "collect_imported_tests": True,
+}
+_SUITE_FILE_PATTERNS = _SUITE_DISCOVERY["python_files"]
+_SHARD_PLAN = pytest.StashKey[dict]()
 _recorded_weights: _collections.Counter = _collections.Counter()
 
 
@@ -675,20 +706,82 @@ def _requested_shard():
   return index, total
 
 
-def pytest_collection_modifyitems(config, items):
-  shard = _requested_shard()
-  if shard is None:
-    return
-  index, total = shard
+def _shard_owners(files, total):
+  """Each test file's slice, 1..total."""
   weights = _json.loads(_SHARD_WEIGHTS.read_text()) if _SHARD_WEIGHTS.exists() else {}
   default = _statistics.median(weights.values()) if weights else 1.0
-  files = {_test_file(item.nodeid) for item in items}
   loads = {slot: 0.0 for slot in range(1, total + 1)}
   owner = {}
   for path in sorted(files, key=lambda f: (-weights.get(f, default), f)):
     slot = min(loads, key=lambda s: (loads[s], s))
     owner[path] = slot
     loads[slot] += weights.get(path, default)
+  return owner
+
+
+def _discovery_setting(config, name):
+  try:
+    value = config.getini(name)
+  except ValueError:  # a pytest too old to have the setting discovers as stock
+    return _SUITE_DISCOVERY[name]
+  return tuple(value) if isinstance(value, list) else value
+
+
+def _collects_whole_suite(config):
+  narrowing = ("ignore", "ignore_glob", "lf", "stepwise")
+  # -o and -c can change what pytest discovers (python_files, norecursedirs,
+  # python_classes, ...), which the disk scan cannot follow.
+  discovery = ("override_ini", "inifilename")
+  if any(config.getoption(name, None) for name in (*narrowing, *discovery)):
+    return False
+  if any(_discovery_setting(config, name) != stock for name, stock in _SUITE_DISCOVERY.items()):
+    return False
+  tests = _TESTS_DIR.resolve()
+  return bool(config.args) and all(
+    _Path(config.invocation_params.dir, arg).resolve() in (tests, tests.parent)
+    for arg in config.args)
+
+
+def _suite_test_files(root):
+  """Every file plain `pytest` collects from the test directory, as node ids."""
+  files = {path for pattern in _SUITE_FILE_PATTERNS for path in _TESTS_DIR.rglob(pattern)}
+  return {path.relative_to(root).as_posix() for path in files}
+
+
+def _shard_plan(config):
+  """The whole suite's file -> slice map, or None to shard after collection."""
+  if _SHARD_PLAN not in config.stash:
+    shard = _requested_shard()
+    plan = None
+    if shard is not None and _collects_whole_suite(config) and _TESTS_DIR.is_relative_to(config.rootpath):
+      plan = _shard_owners(_suite_test_files(config.rootpath), shard[1])
+    config.stash[_SHARD_PLAN] = plan
+  return config.stash[_SHARD_PLAN]
+
+
+def pytest_ignore_collect(collection_path, config):
+  plan = _shard_plan(config)
+  if plan is None or not collection_path.is_relative_to(config.rootpath):
+    return None
+  slot = plan.get(collection_path.relative_to(config.rootpath).as_posix())
+  if slot is not None and slot != _requested_shard()[0]:
+    return True
+  return None
+
+
+def pytest_collection_modifyitems(config, items):
+  shard = _requested_shard()
+  if shard is None:
+    return
+  index, total = shard
+  files = {_test_file(item.nodeid) for item in items}
+  owner = _shard_plan(config)
+  if owner is None:
+    owner = _shard_owners(files, total)
+  elif not files <= owner.keys():
+    raise pytest.UsageError(
+      "MOBIUS_TEST_SHARD plans slices from the test files under tests/; move "
+      "these collected files there: " + ", ".join(sorted(files - owner.keys())))
   keep = [item for item in items if owner[_test_file(item.nodeid)] == index]
   if len(keep) != len(items):
     config.hook.pytest_deselected(
