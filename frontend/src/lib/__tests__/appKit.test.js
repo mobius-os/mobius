@@ -81,6 +81,7 @@ test('a card keeps words, values and bold parts in one text block', async () => 
   assert.equal(html('3 links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
   assert.equal(html(3, ' links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
   assert.equal(html('Saved ', h('b', null, 3), ' today'), '<div class="m-card"><div class="m-card__body">Saved <b>3</b> today</div></div>')
+  assert.equal(html('', h('button', null, 'Open')), '<div class="m-card"><button>Open</button></div>')
   assert.equal(html(h('p', null, 'Own')), '<div class="m-card"><p>Own</p></div>')
 })
 
@@ -88,6 +89,7 @@ test('a disabled card is off, and a chosen row says so', async () => {
   const { Card } = await vite.ssrLoadModule('/src/appkit/index.js')
   assert.match(renderToStaticMarkup(h(Card, { onClick() {}, disabled: true }, 'x')), /^<button type="button" disabled=""/)
   assert.equal(Card.render({ as: 'a', onClick() {}, disabled: true }, null).props.onClick, undefined)
+  assert.equal(renderToStaticMarkup(h(Card, { as: 'a', href: '/x', disabled: true }, h('b', null, 'x'))), '<a aria-disabled="true" class="m-card" role="link"><b>x</b></a>')
   const row = props => renderToStaticMarkup(h(ListRow, { title: 'Row', onClick() {}, ...props }))
   assert.match(row({ selected: true }), /aria-pressed="true"/)
   assert.match(row({ selected: false }), /aria-pressed="false"/)
@@ -101,4 +103,10 @@ test('content and state parts pass other props on, and initials keep an emoji wh
     assert.match(renderToStaticMarkup(h(Part, { id: 'x', 'data-a': 'b' })), /^<(div|span)[^>]*id="x"[^>]*data-a="b"/)
   }
   assert.match(renderToStaticMarkup(h(AppIcon, { name: '🎵 music' })), />🎵M</)
+})
+
+test('a row\'s right side never squeezes its badges or chevron', () => {
+  assert.match(KIT_CSS, /\.m-row__trail \{[^}]*min-width: min-content/)
+  assert.match(KIT_CSS, /\.m-row__chevron \{ flex: none/)
+  assert.match(KIT_CSS, /\.m-row__trail \.m-status \{ overflow-wrap: break-word/)
 })
