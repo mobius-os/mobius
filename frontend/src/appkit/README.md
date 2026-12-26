@@ -44,7 +44,7 @@ Every part takes `className`; the ones built on one element pass other props to 
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
-| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as` |
+| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as`. A column stretches its children, buttons too; `align="start"` keeps their own width. |
 | `Grid` | `min` column width (160), `gap` |
 | `SplitPane` | `side`, `show` (`main`/`side` when narrow), `sideWidth` (320) |
 | `Toolbar` | `label`; `Toolbar.Spacer` pushes the rest to the end |
@@ -60,16 +60,16 @@ Every part takes `className`; the ones built on one element pass other props to 
 | `Select` | `options` `[{ value, label }]` or `<option>` children |
 | `SearchField` | `value` + `onChange(text)` or `defaultValue`, `onClear`, `clearLabel`, `placeholder`, `label`. Escape clears. |
 | `Checkbox` | `label`, `description` |
-| `RadioGroup` / `Radio` | group: `label`, `name`, `value`/`defaultValue`, `onChange`; radio: `value`, `label`, `description` |
+| `RadioGroup` / `Radio` | group: `label`, `name`, `value`/`defaultValue`, `onChange`, `disabled`; radio: `value`, `label`, `description` |
 | `Switch` | `checked`/`defaultChecked`, `onChange(bool)`, `label`, `description` |
 | `Slider` | `min`, `max`, `step`, `value`/`defaultValue`, `onChange(number)` |
-| `SegmentedControl` | `options` `[{ value, label, title }]`, `value`, `onChange`, `label`, `block` |
-| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs |
+| `SegmentedControl` | `options` `[{ value, label, title, disabled }]`, `value`, `onChange`, `label`, `block`, `disabled` |
+| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs. `TabPanel` stands inside `Tabs`. With tabs in `AppHeader`, give `idPrefix` and mark the content yourself: `role="tabpanel"`, `id` = `prefix-panel-value`, `aria-labelledby` = `prefix-tab-value`. |
 
 ### Content
 | Part | Props |
 |---|---|
-| `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
+| `Card` | `title`, `onClick` (whole card is one button), `selected`, `disabled`, `variant`. Words with values or bold parts in them stay one text block. |
 | `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row, e.g. `Switch`) |
 | `Avatar` | `name` (initials), `src`, `size` (32) |
 | `AppIcon` | `name`, `src`, `size` (40) |
@@ -83,13 +83,13 @@ Every part takes `className`; the ones built on one element pass other props to 
 ### Overlays
 | Part | Props |
 |---|---|
-| `Modal` | `open`, `onClose`, `title`, `footer`, `placement` `auto` (sheet under 520px)/`center`/`bottom`, `width`, `initialFocus`, `dismissible`. Native `<dialog>`: focus stays inside, Escape closes, focus returns. Without `onClose` (work in progress) it stays open and its × is disabled. |
+| `Modal` | `open`, `onClose`, `title`, `footer`, `placement` `auto` (sheet under 520px)/`center`/`bottom`, `width`, `initialFocus`, `dismissible`, `label` (a name when there is no `title`). Native `<dialog>`: focus stays inside, Escape and the shell's Back close, focus returns unless the app moved it. Do not add a `nav.open` of your own for it. Without `onClose` (work in progress) it stays open and its × is disabled. |
 | `BottomSheet` | `Modal` from the bottom |
-| `ConfirmDialog` | `open`, `title`, `message`, `confirmLabel`, `cancelLabel`, `tone` (`danger`), `onConfirm`, `onCancel`, `busy`. Cancel has focus first. |
+| `ConfirmDialog` | `open`, `title`, `message`, `confirmLabel`, `cancelLabel`, `tone` (`danger`), `onConfirm`, `onCancel`, `busy`, `label`. Cancel has focus first. |
 | `Popover` | `open`, `onClose`, `anchorRef` or `point`, `align`, `label`, `role`. Takes focus when it opens; opens above a dialog when its anchor is in one. |
 | `DropdownMenu` | `trigger` (an element), `items` `[{ id, label, icon, onSelect, danger, disabled } \| { separator: true }]`, `label`, `align` |
 | `ContextMenu` | `items`, `label`; right click, long press, Shift+F10 |
-| `Tooltip` | `content`; on hover and keyboard focus only |
+| `Tooltip` | `content`; on hover and keyboard focus only. Centred under its button, above it at the bottom of the frame. |
 
 ### Feedback
 | Part | Props |
