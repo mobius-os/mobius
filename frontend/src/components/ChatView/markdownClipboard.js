@@ -63,6 +63,7 @@ const BLOCK_TAGS = new Set([
   'p', 'ul', 'ol', 'li', 'pre', 'blockquote', 'table', 'hr',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div',
 ])
+const INLINE_FORMAT_TAGS = new Set(['strong', 'b', 'em', 'i', 'del', 's'])
 
 /** Join serialized children, starting a block on its own line when it follows
  * inline text in the same parent (a list item's text and its nested list).
@@ -242,15 +243,20 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
-/** Whether a link shows only its own web address, and Markdown would link that
- * address again by itself: it must end where the text around it starts. */
+/** Whether a link shows only its own web address and Markdown would link that
+ * bare address again, to the same place. Unsure cases stay a full link: only
+ * plain text, a line break or nothing may stand next to it, no emphasis marker
+ * may touch it, and parentheses can end a bare address early. */
 function isBareAddress(node, href) {
-  if (node.textContent !== href || !/^https?:\/\/[^\s<]*[\p{L}\p{N}/#=&-]$/u.test(href)) return false
+  if (node.textContent !== href || !/^https?:\/\/[^\s<()]*[\p{L}\p{N}/#=-]$/u.test(href)) return false
+  if (INLINE_FORMAT_TAGS.has(tagOf(node.parentNode))) return false
   const siblings = childrenOf(node.parentNode)
   const at = siblings.indexOf(node)
-  const before = siblings[at - 1]?.textContent || ''
-  const after = siblings[at + 1]?.textContent || ''
-  return !/[\p{L}\p{N}]$/u.test(before) && /^[.,;:!?)]*(?:\s|$)/.test(after)
+  const [before, after] = [siblings[at - 1], siblings[at + 1]].map(sibling => (
+    !sibling || tagOf(sibling) === 'br' ? '' : sibling.nodeType === TEXT_NODE ? sibling.textContent : null
+  ))
+  return before !== null && after !== null
+    && !/[\p{L}\p{N}]$/u.test(before) && /^[.,;:!?)]*(?:\s|$)/.test(after)
 }
 
 function markdownNode(node, linePrefix = '') {

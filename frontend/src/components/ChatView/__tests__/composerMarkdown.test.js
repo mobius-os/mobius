@@ -174,9 +174,11 @@ test('a line followed by a lone dash or equals stays plain text while a list is 
 })
 test('a link whose text is a web address keeps that text and hides only its target', () => {
   const address = 'https://example.com/pull/2'
-  for (const [text, label] of [[`one[${address}](${address})`, address], [`[see ${address}](https://other.example)`, `see ${address}`]]) {
-    const gone = hidden(presentation(text)).sort((a, b) => a.from - b.from)
-    const shown = [...text].filter((_, i) => !gone.some(span => span.from <= i && i < span.to)).join('')
-    assert.equal(shown, text.startsWith('one') ? `one${label}` : label)
+  for (const [text, visible] of [
+    [`one[${address}](${address})`, `one${address}`],
+    [`[see ${address}](https://other.example)`, `see ${address}`],
+  ]) {
+    const gone = hidden(presentation(text))
+    assert.equal([...text].filter((_, i) => !gone.some(span => span.from <= i && i < span.to)).join(''), visible)
   }
 })
