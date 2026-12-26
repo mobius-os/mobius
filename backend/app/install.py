@@ -4032,6 +4032,63 @@ def _apply_manifest_metadata(
   app.project_templates_json = manifest.get("project_templates") or None
 
 
+def _write_app_files(
+  source_dir: Path,
+  manifest: dict,
+  plan: ActivationPlan,
+  journal: InstallJournal,
+  *,
+  app_name: str,
+) -> None:
+  """Write the accepted source tree and its static files, all undoable."""
+  if not plan.cloned_install:
+    for rel, content in plan.source_tree.items():
+      target = source_dir / rel
+      backup = (
+        target.with_suffix(".jsx.bak")
+        if rel == "index.jsx"
+        else target.with_name(target.name + ".bak")
+      )
+      target.parent.mkdir(parents=True, exist_ok=True)
+      _assert_within(source_dir, target, f"source_files {rel}")
+      _write_source_file(
+        target,
+        content,
+        backup,
+        journal.created_paths,
+        journal.rollback_actions,
+        journal.commit_actions,
+      )
+      if rel in plan.exec_paths or rel in plan.git_exec_paths:
+        target.chmod(0o755)
+    _prune_dropped_source_files(
+      source_dir,
+      plan.dropped_source_paths,
+      journal.rollback_actions,
+      journal.commit_actions,
+    )
+    if not plan.cloned_update:
+      _check_source_completeness(
+        app_name=app_name,
+        manifest=manifest,
+        # Validate the published package against its own manifest, not the
+        # reconciled tree.  A clean update merge may legitimately retain
+        # locally applied sibling modules which the upstream manifest cannot
+        # declare; checking that merged tree makes every later synthetic
+        # fallback misdiagnose those preserved edits as a broken release.
+        source_tree=plan.published_source_tree,
+        static_assets=plan.static_assets,
+      )
+
+  _write_static_assets(
+    source_dir,
+    plan.static_assets,
+    journal.created_paths,
+    journal.rollback_actions,
+    journal.commit_actions,
+  )
+
+
 async def _activate_install_source(
   db: Session,
   *,
@@ -4070,52 +4127,10 @@ async def _activate_install_source(
   _reject_if_source_dir_taken(db, str(source_dir), exclude_id=app.id)
   source_dir.mkdir(parents=True, exist_ok=True)
   python_declared = python_lock(manifest) is not None
-  jsx_file = source_dir / "index.jsx"
-  if not plan.cloned_install:
-    for rel, content in plan.source_tree.items():
-      target = source_dir / rel
-      backup = (
-        jsx_file.with_suffix(".jsx.bak")
-        if rel == "index.jsx"
-        else target.with_name(target.name + ".bak")
-      )
-      target.parent.mkdir(parents=True, exist_ok=True)
-      _assert_within(source_dir, target, f"source_files {rel}")
-      _write_source_file(
-        target,
-        content,
-        backup,
-        journal.created_paths,
-        journal.rollback_actions,
-        journal.commit_actions,
-      )
-      if rel in plan.exec_paths or rel in plan.git_exec_paths:
-        target.chmod(0o755)
-    _prune_dropped_source_files(
-      source_dir,
-      plan.dropped_source_paths,
-      journal.rollback_actions,
-      journal.commit_actions,
-    )
-    if not plan.cloned_update:
-      _check_source_completeness(
-        app_name=str(manifest.get("name") or app.slug),
-        manifest=manifest,
-        # Validate the published package against its own manifest, not the
-        # reconciled tree.  A clean update merge may legitimately retain
-        # locally applied sibling modules which the upstream manifest cannot
-        # declare; checking that merged tree makes every later synthetic
-        # fallback misdiagnose those preserved edits as a broken release.
-        source_tree=plan.published_source_tree,
-        static_assets=plan.static_assets,
-      )
-
-  _write_static_assets(
-    source_dir,
-    plan.static_assets,
-    journal.created_paths,
-    journal.rollback_actions,
-    journal.commit_actions,
+  # Off the loop: every file is synced to disk before the next one is written.
+  await settled.run_settled(
+    _write_app_files, source_dir, manifest, plan, journal,
+    app_name=str(manifest.get("name") or app.slug),
   )
   # The source dir now holds exactly what the commit below records.
   runtime_manifest = json.dumps(manifest, sort_keys=True).encode()

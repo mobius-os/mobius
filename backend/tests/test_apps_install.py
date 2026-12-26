@@ -3653,6 +3653,33 @@ def test_app_update_leaves_the_database_writable_until_its_final_commit(
   assert sorted(alias.service_id for alias in aliases) == ["lock-kept", "lock-new"]
 
 
+def test_an_installs_files_are_written_off_the_event_loop(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """Each file waits for the disk. On the event loop, one app update once
+  froze the whole server for 14.9 seconds."""
+  written = []
+  real_write = install._write_source_file
+
+  def write(target, *args):
+    try:
+      asyncio.get_running_loop()
+      written.append((target.name, "on the loop"))
+    except RuntimeError:
+      written.append((target.name, "in a worker"))
+    real_write(target, *args)
+
+  monkeypatch.setattr(install, "_write_source_file", write)
+
+  installed = _install_simple(
+    client, auth, "https://off-loop.test/repo/", _simple_manifest("off-loop"),
+  )
+
+  assert installed.status_code == 201, installed.text
+  assert ("index.jsx", "in a worker") in written
+  assert {where for _name, where in written} == {"in a worker"}
+
+
 def test_app_rename_leaves_the_database_writable_until_its_final_commit(
   client, auth, db, bypass_url_validation,
 ):
