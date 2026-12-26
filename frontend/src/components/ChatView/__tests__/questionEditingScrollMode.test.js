@@ -194,6 +194,17 @@ test('typing can still reveal an editor that would be covered at the old positio
   }), null, 'the native reveal was needed and already fits')
 })
 
+test('an opened part is shown from its first line, moving no further than that takes', () => {
+  const at = (editorBottom, editorHeight) => modeForInlineEditorReveal({
+    ...bottomCardTranscript({ scrollTop: 1500, cardBottom: 900, editorBottom, editorHeight }), ...bottomViewport, fromTop: true,
+  })
+  assert.equal(at(700, 300), null, 'already in view')
+  assert.equal(at(832, 300).offset, 2000 - 1600, 'clears the composer by 8px')
+  // Taller than the view: its top reaches the top, and no more.
+  assert.equal(at(1200, 1000).offset, 2000 - 1692)
+  assert.equal(at(1200, 1300), null, 'being read further down')
+})
+
 
 test('opening the keyboard from the bottom keeps the Q&A tail in view', () => {
   const { scrollEl, editor } = bottomCardTranscript({

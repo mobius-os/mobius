@@ -3,7 +3,8 @@
 Advanced extension for Möbius mini-apps. Read it alongside
 `building-apps-quickstart.md` and `visual-testing.md` when work needs packaging,
 services/fetching, privileged storage, embedded agents, device capabilities,
-immersive mode, navigation, or app deletion/recovery.
+immersive mode, navigation, adding to Möbius's screens, or
+app deletion/recovery.
 
 This file contains only the advanced contract and deltas from the base
 workflow. For an ordinary local create or straightforward update, the
@@ -544,6 +545,12 @@ most 16384.
   with that one intent. That embedded view may open a chat or an app, nothing
   else, and never restores or overwrites the app's saved place in the shell.
   If the app is not installed, the block keeps its snapshot and says so.
+- An ordinary link to one item, `/shell/?app=<slug>&intent=<kind>:<item>`, alone
+  in its paragraph is drawn as a card with the app's icon and name. Two kinds
+  also show a picture, read from the app's own storage: `map:<id>` from
+  `maps/<id>.json` (`center` as `{lat, lon}`, `zoom`, `places`), and
+  `artifact:<id>` from `versions/<id>/v<n>.html`, where `<n>` is
+  `current_version` in `artifacts/<id>.json`.
 - Every block is captioned "From this conversation": its title, facts and
   badges are the agent's words, not status the app verified. The caption is
   hidden only while a passive session shows the app's own confirmation rows.
@@ -844,6 +851,129 @@ feature ignores `direct` and draws "Not now" and Confirm, so keep `activate`
 there.
 
 ---
+
+### Adding to Möbius's screens
+
+An app can put buttons on chat replies, the message box and the sidebar's item
+menus, and draw its own component in a chat. Declare it in `mobius.json`:
+
+```json
+"contributes": {
+  "actions": [
+    {"id": "save", "title": "Save to Notes", "in": ["message"], "opens": "saver"}
+  ],
+  "components": [
+    {"id": "saver", "title": "Save to Notes"}
+  ]
+}
+```
+
+- An **action** is a button; pressing it opens one of the app's components. It
+  may sit in `message` (the "…" under a finished reply), `composer` (the Brain
+  menu and the `/` menu), and `chat`, `app` and `project` (that item's menu in
+  the sidebar). `title` is what the button says, at most 40 characters: name
+  the result ("Save to Notes").
+- A **component** is what the app draws, in its usual sandboxed frame with the
+  permissions the owner accepted. With `"in": ["reply"]` an agent can also write
+  it into an answer (below).
+- There is no separate permission: a Store app that asks for permissions adds
+  nothing until the owner has answered them when first opening it, and that
+  answer covers all of this.
+- A place this Möbius does not know is left out. If a component cannot start or
+  crashes, Möbius shows what was there without it, so never make one the only
+  way to reach something.
+
+**What a component is given:** `component` (its id), `place`, and `data`.
+Opened by an action, `data` is `{action, item}`:
+
+| Where | `item` |
+|---|---|
+| a reply | `{kind: "message", chatId, messageId, text, markdown}`: its words, and the same with formatting |
+| the message box | `{kind: "composer", chatId, draft}` |
+| a chat, app or project | `{kind: "chat" \| "app" \| "project", id, name}` |
+
+In a `reply`, `data` is the block's own. All of it is untrusted text: validate it, and do nothing with an effect until
+the owner acts in the component.
+
+**A component** is drawn by the app's entry module, which must export
+`appBlockSessions`. When `props.blockSession.features` has `component-v1`, draw
+the component instead of the app's screen, and report its size:
+
+```jsx
+export const appBlockSessions = true
+
+export default function App({ appId, blockSession }) {
+  if (!blockSession?.features.includes('component-v1')) return <Screen appId={appId} />
+  const { component, place, data } = blockSession.data
+  return <Saver session={blockSession} item={data.item} />
+}
+
+function Saver({ session, item }) {
+  const root = useRef(null)
+  const [active, setActive] = useState(false)
+  useLayoutEffect(() => {
+    const report = () => session.setState({ view: { height: root.current.offsetHeight, active } })
+    report()
+    const observer = new ResizeObserver(report)
+    observer.observe(root.current)
+    return () => observer.disconnect()
+  }, [session, active])
+  return <div ref={root}>…</div>
+}
+```
+
+- `height`: CSS pixels, 24 to 640. Möbius shows the title in its place until the
+  first report, so report as soon as you can draw. When its usual height is
+  known, declare it as `"height"` on the component and that room is kept from
+  the start. It opens under the reply, or
+  in a small window for the message box and the sidebar.
+- `active: true` while it does something the owner started, such as playing or
+  downloading. One in an answer keeps running when it is scrolled away only
+  while it is active; an idle one there may be let go at any time and starts
+  over from `data`. One an action opened stays until it is closed. An app has at most
+  one active at a time: a new one closes the earlier if an action opened it, and
+  otherwise starts it over, so one in an answer must start idle. Leaving the
+  chat always ends it and closes one an action opened, so save what must survive
+  in the app's storage.
+- `done: true` closes one an action opened; `height` is not needed with it. From the message box, add
+  `insert: "text"` to put text into the owner's draft; only the owner sends it.
+- One the owner opened with a button may start its sound at once; anywhere else
+  a browser wants a tap inside the component first. Be ready for either.
+  Take keyboard focus only in one the owner opened: anywhere else they may be
+  typing a message.
+- `declined: true` when it can draw nothing from what it was given: Möbius shows
+  what was there without it.
+- It may ask the shell to open a chat, an app or Settings, nothing else; one in
+  an answer only right after a press or key in it, so ask first and save after. For an
+  app, itself included: `window.parent.postMessage({type: 'moebius:open-app',
+  appId, intent}, '*')`; the app then gets
+  `{type: 'moebius:app-intent', intent}` as a message from `window.parent`.
+- Draw no outer card, background or page padding: the chat or window it is in
+  shows through.
+- Under a reply Möbius adds nothing around it, so give one an action opened its
+  own Cancel or Done.
+- The same app may be open elsewhere: what a component saves through
+  `window.mobius.storage` reaches the app's other `subscribe()`rs at once.
+
+**A component in an answer.** For something Möbius's own card cannot do (a
+player, a picker), the agent writes a block with `"interaction": "view"`, and
+the app's `reply` component draws its `data`. Prefer an ordinary block or a
+passive session when a card, status or Confirm is enough.
+
+````text
+```mobius-app
+{"app":"example","interaction":"view","intent":"show:reply","title":"Example",
+ "data":{"items":["One","Two"]}}
+```
+````
+
+An app with several `reply` components also names one with `"component"`.
+Without the app, while it waits for the owner's permission, or if the component
+crashes, the block is the ordinary card with its `title` and link. `data` is
+never shown there, and Copy leaves the block out, so write the answer itself in
+the reply. Tell agents in the app's skill when to add the block and what `data`
+holds. For a one-off drawing or calculator an agent needs no app: it writes a
+live block itself.
 
 ## Storage — `window.mobius.storage` is the default
 

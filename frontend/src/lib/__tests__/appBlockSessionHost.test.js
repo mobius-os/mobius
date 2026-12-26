@@ -31,6 +31,7 @@ test('the init envelope carries the session and its document generation, nothing
   const session = { sessionId: 's', actions: [{ key: 'a' }], retain: true, checkpoint: { id: 'c', data: 'd' }, extra: 'x' }
   assert.deepEqual(blockSessionEnvelope(session, 4), { sessionId: 's', generation: 4, actions: [{ key: 'a' }], items: [],
     features: [], checkpoint: { id: 'c', data: 'd' }, retain: true, recoveryError: null })
+  assert.deepEqual(blockSessionEnvelope({ ...session, data: { a: 1 } }, 4).data, { a: 1 }, 'a view adds the data its block carries')
   assert.deepEqual(blockSessionEnvelope({ ...session, features: ['row-state'] }, 4).features, ['row-state'],
     'the host tells the document which report fields it draws')
   assert.deepEqual(blockSessionEnvelope({ ...session, items: [{ intent: 'review:a' }] }, 4).items, [{ intent: 'review:a' }],

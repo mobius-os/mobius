@@ -894,6 +894,9 @@
       font-family: var(--font);
       font-size: 14px;
     }
+    /* An app's own component in a chat or a small window sits on whatever is
+       behind it, over the background a live theme change sets inline. */
+    html[data-mobius-component], html[data-mobius-component] body { background: transparent !important; }
     #error-panel {
       display: none;
       flex-direction: column;
@@ -1626,6 +1629,7 @@
         generation: session.generation,
         actions: Array.isArray(session.actions) ? session.actions : [],
         items: Array.isArray(session.items) ? session.items : [],
+        data: session.data || null,
         features: Array.isArray(session.features) ? session.features : [],
         context: session.context && typeof session.context.chatId === 'string'
           ? Object.freeze({ chatId: session.context.chatId, latest: session.context.latest !== false,
@@ -2195,6 +2199,7 @@
         // A malformed passive request still fails closed as passive.
         passiveRequested = Boolean(msg.blockSession);
         currentBlockSession = blockSessionApi(msg.blockSession);
+        document.documentElement.toggleAttribute('data-mobius-component', Boolean(currentBlockSession?.data));
         waitForNavigationReady = msg.waitForNavigationReady === true;
         currentNavLocation = typeof msg.navLocation === 'string' ? msg.navLocation : null;
         if (typeof window.__mobiusHydrateLocalStorage === 'function') {

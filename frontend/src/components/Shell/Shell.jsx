@@ -5432,6 +5432,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
         onWidthChange={setDesktopSidebarWidth}
