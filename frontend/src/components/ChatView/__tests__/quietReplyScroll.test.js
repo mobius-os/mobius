@@ -138,6 +138,9 @@ for (const viewport of SIZES) {
     try {
       await wheel(following.page, 4000)
       assert.equal((await measure(following.page, ANSWER)).mode, 'FOLLOW_BOTTOM')
+      for (const { page } of [following, back]) {
+        assert.equal(await page.locator('.chat__reply-fold:visible').count(), 0, 'nothing has folded yet')
+      }
       await finish(following.page)
       const answer = await measure(following.page, ANSWER)
       assert.equal(answer.mode, 'FOLLOW_BOTTOM', 'the reader still follows the tail')

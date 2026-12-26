@@ -6886,7 +6886,9 @@ export default function ChatView({
   const projectedTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
-    !hidden && transcriptPaintable,
+    // Read beside the transcript, not after it shows: these rows then appear
+    // with it instead of moving it.
+    !hidden && !provisionalNewChat,
     streamItems,
   )
   // Settled pause history joins its resume notice only where the projected

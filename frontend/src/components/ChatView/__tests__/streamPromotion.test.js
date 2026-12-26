@@ -954,3 +954,18 @@ test('a reply promoted at the end of its stream carries when its run ended', asy
     items: [{ type: 'text', content: 'hello' }],
   })[1].run_ended_ts, undefined, 'an older server without the field leaves it unset')
 })
+
+test('a run cut by a message sent mid-run gets its end time on every one of its rows', () => {
+  const rows = [
+    { role: 'assistant', id: 'earlier', run_ended_ts: 1 },
+    { role: 'assistant', id: 'run', blocks: [{ type: 'text', content: 'Looking.' }] },
+    { role: 'user', ts: 5, steered: true },
+  ]
+  const promote = (messages, extra) => promoteAssistantStream(messages, {
+    items: [{ type: 'text', content: 'Done.' }], assistantMessageId: 'run:assistant:1', ...extra,
+  }).map(message => message.run_ended_ts)
+  assert.deepEqual(promote(rows, { runEndedTs: 9 }), [1, 9, undefined, 9], 'appended')
+  assert.deepEqual(promote([...rows, { role: 'assistant', id: 'run:assistant:1', blocks: [] }], { runEndedTs: 9 }),
+    [1, 9, undefined, 9], 'over its saved partial')
+  assert.deepEqual(promote(rows, {}), [1, undefined, undefined, undefined], 'not while the run goes on')
+})

@@ -151,6 +151,14 @@ const BOOKKEEPING = new Set([
   'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
 ])
 
+/** Another agent's message as the chat's activity shows it, not a tool call. */
+export const isTimelineMail = item => item?.type === 'tool' && item.tool === 'PeerMessage'
+  && typeof item.tool_use_id === 'string' && item.tool_use_id.startsWith('peer-')
+
+// What reached the agent while it worked. It folds with the work but is not a
+// step of it, so the block reads the same before the activity read places it.
+const isArrival = item => item.type === 'helper_result' || isTimelineMail(item)
+
 function isBookkeeping(item) {
   if (item.type === 'activity') {
     // A saved run lists every kind of step it holds, though not every step.
@@ -167,7 +175,7 @@ const FULL_PARAGRAPH = 160
 const isFuller = (text, last) => text.length > last.length && (text.length >= FULL_PARAGRAPH || text.includes('\n'))
 
 function foldSteps(item) {
-  if (item.type === 'helper_result') return 0 // the step that launched it counts
+  if (isArrival(item)) return 0
   if (item.type !== 'activity') return 1
   const entries = item.entries || []
   const tools = Number.isInteger(item.tool_count) ? item.tool_count
@@ -208,7 +216,7 @@ export function foldFinishedReply(rows) {
     if (boundary) message = null
     else if (foldsIntoReplyLine(block)) {
       steps += foldSteps(block)
-      if (message && !isBookkeeping(block)) message.workAfter = true
+      if (message && !isArrival(block) && !isBookkeeping(block)) message.workAfter = true
     } else if (proseOf(block).trim()) {
       if (message?.workAfter) {
         notes.push(message)

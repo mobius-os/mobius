@@ -123,9 +123,33 @@ for (const viewport of SIZES) {
       await ended(page)
       await settled(page)
       assert.equal(await folds.count(), 2, 'both parts fold when it ends')
+      assert.deepEqual(await folds.locator('.chat__activity-label-text').allTextContents(),
+        ['Worked for 2 min · 5 steps', 'Worked for 2 min · 6 steps'], 'both with the run\'s time at once')
       assert.equal(await page.getByText('Searched Memory').first().isVisible(), false, 'its steps are inside')
       assert.equal(await above.isVisible(), true, 'what the agent said last before the message stays')
       assert.ok(near(await top(), before), `the owner's message holds (${before} -> ${await top()})`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}
+
+for (const viewport of SIZES) {
+  test(`the moment a message lands mid-run moves and folds nothing (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await open(viewport, 'lead=1&upto=7')
+    try {
+      await wheel(page, 4000)
+      const step = page.locator('.chat__reply:visible').getByText('mostly wiring').first()
+      const top = async () => (await step.boundingBox()).y
+      const before = await top()
+      await page.evaluate(() => window.steerNow())
+      await page.locator('.chat__msg--user:visible', { hasText: 'Keep the switch small' }).waitFor({ timeout: 30000 })
+      await settled(page)
+      await next(page)
+      assert.equal(await page.locator('.chat__reply-fold:visible').count(), 0, 'the work above it stays open')
+      assert.equal(await page.getByText('Searched Memory').first().isVisible(), true)
+      assert.ok(near(await top(), before), `what was on screen holds (${before} -> ${await top()})`)
       assert.deepEqual(errors, [])
     } finally {
       await page.close()
