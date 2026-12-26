@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { ExpandableImage, refreshedImageSrc } from './InlineContent.jsx'
 import ImageLightbox from './ImageLightbox.jsx'
+import { OpenChatPictureContext } from '../chatPicturesContext.js'
 import PanePortal from '../../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
 import { projectResolvedGalleryItems } from './imageGallery.js'
@@ -31,6 +32,8 @@ export default function ImageGallery({ images, mediaDimensions }) {
   const [canPrevious, setCanPrevious] = useState(false)
   const [canNext, setCanNext] = useState(false)
   const [viewerKey, setViewerKey] = useState(null)
+  // In a chat its images open in the chat's gallery instead of the rail's own.
+  const inChat = !!useContext(OpenChatPictureContext)
   const viewerRequestRef = useRef(0)
   const claimViewer = usePaneViewerTurn()
   const historyDismiss = useHistoryDismiss(() => {
@@ -230,7 +233,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
               imageIndex={index}
               loading={index === 0 ? 'eager' : 'lazy'}
               onResolved={registerResolved}
-              onOpen={openViewer}
+              onOpen={inChat ? undefined : openViewer}
               mediaDimensions={mediaDimensions}
             />
           </div>

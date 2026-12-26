@@ -33,7 +33,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from app import file_checks, fs_locks, line_merge, models, project_knowledge, project_versions, settled, workspace_files
 from app.database import SessionLocal
@@ -73,6 +73,31 @@ def _owner_name(db: Session) -> str:
   return (owner.username if owner is not None and owner.username else "") or "The owner"
 
 
+def _assistant_name(db: Session) -> str:
+  return f"{_owner_name(db)}’s assistant"
+
+
+def shown_name(db: Session, actor_key: str | None, display_name: str | None) -> str:
+  """Who made a change, as anyone in the project may be told: never the title
+  of the owner's chat an agent made it in."""
+  if str(actor_key).startswith("agent:"):
+    return _assistant_name(db)
+  return str(display_name or "Someone")
+
+
+def author_name(db: Session, row: models.ProjectChange) -> str:
+  return shown_name(db, row.actor_key, row.display_name)
+
+
+def kept_by_name(db: Session, row: models.ProjectEditClash) -> str:
+  """Who made the newer edit, as the replaced person may be told. An older row
+  can hold the title of the owner's chat, and nothing in it tells that from
+  the owner's own name, so it names the owner."""
+  if row.kept_actor != "owner" or row.kept_by == _assistant_name(db):
+    return row.kept_by
+  return _owner_name(db)
+
+
 def last_edit(db: Session, project_id: str, path: str, target: Path | None) -> tuple[str, str, datetime]:
   """Who made a project file's current version and when: (actor, name, time).
 
@@ -82,10 +107,7 @@ def last_edit(db: Session, project_id: str, path: str, target: Path | None) -> t
     models.ProjectChange.project_id == project_id, models.ProjectChange.path == path,
   ).order_by(models.ProjectChange.id.desc()).first()
   if row is not None:
-    actor = person_actor(row.actor_key)
-    if str(row.actor_key).startswith("agent:"):
-      return actor, f"{_owner_name(db)}’s assistant", row.created_at
-    return actor, str(row.display_name or "Someone"), row.created_at
+    return person_actor(row.actor_key), author_name(db, row), row.created_at
   at = now_naive_utc()
   try:
     if target is not None and target.is_file():
@@ -185,8 +207,7 @@ def replaced_person(project_id: str, path: str, revision: str) -> tuple[str, str
     ).order_by(models.ProjectChange.id.desc()).first()
     if row is None:
       return ("owner", _owner_name(db), now_naive_utc())
-    by = f"{_owner_name(db)}’s assistant" if str(row.actor_key).startswith("agent:") else str(row.display_name or "Someone")
-    return person_actor(row.actor_key), by, row.created_at
+    return person_actor(row.actor_key), author_name(db, row), row.created_at
 
 
 def clash_for(
@@ -272,7 +293,7 @@ def _told_for_transaction(db: Session, row: models.ProjectEditClash) -> bool:
 
 
 
-def open_notes(db: Session, project_id: str, actor: str) -> list[models.ProjectEditClash]:
+def unanswered(db: Session, project_id: str, actor: str) -> Query:
   """The person's unanswered notes that have not faded yet, oldest first."""
   clash = models.ProjectEditClash
   return db.query(clash).filter(
@@ -280,7 +301,12 @@ def open_notes(db: Session, project_id: str, actor: str) -> list[models.ProjectE
     clash.state == REPLACED,
     clash.replaced_actor == actor,
     clash.created_at > now_naive_utc() - NOTE_FADES_AFTER,
-  ).order_by(clash.created_at.asc()).limit(20).all()
+  ).order_by(clash.created_at.asc())
+
+
+def open_notes(db: Session, project_id: str, actor: str) -> list[models.ProjectEditClash]:
+  """The notes shown to a person at once."""
+  return unanswered(db, project_id, actor).limit(20).all()
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -330,14 +356,14 @@ def _replaced_text(project_id: str, path: str, base: str | None, replaced: str, 
   return {"places": shown, "cut": shown != places}
 
 
-def note_view(row: models.ProjectEditClash) -> dict[str, Any]:
+def note_view(db: Session, row: models.ProjectEditClash) -> dict[str, Any]:
   return {
     "id": row.id,
     "path": row.path,
     "text": _replaced_text(
       str(row.project_id), row.path, row.base_revision, row.replaced_revision, row.kept_revision,
     ),
-    "kept_by": row.kept_by,
+    "kept_by": kept_by_name(db, row),
     "kept_at": _iso(row.kept_at),
     "replaced_at": _iso(row.replaced_at),
     "created_at": _iso(row.created_at),

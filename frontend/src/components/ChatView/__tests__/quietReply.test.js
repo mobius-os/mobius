@@ -10,6 +10,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import MOMENTS from '../../../../../backend/tests/fixtures/reply_moments.json' with { type: 'json' }
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 globalThis.location = { origin: 'http://localhost' }
@@ -30,7 +31,7 @@ const { _resetDisclosureStateForTests } = await vite.ssrLoadModule('/src/compone
 const {
   foldFinishedReply, foldsIntoReplyLine, replyFoldLabel, replyFoldTick, staysOutsideReplyFold,
 } = await vite.ssrLoadModule('/src/components/ChatView/activityGrouping.js')
-const { mergeAdjacentCompactActivityEntries } = await vite.ssrLoadModule('/src/components/ChatView/activityPosition.js')
+const { mergeAdjacentCompactActivityEntries, standMomentsBesideRuns } = await vite.ssrLoadModule('/src/components/ChatView/activityPosition.js')
 
 const tool = (id, name, input, extra = {}) => ({ type: 'tool', tool: name, tool_use_id: id, input, output: '', status: 'done', ...extra })
 const text = content => ({ type: 'text', content })
@@ -128,8 +129,8 @@ test('the owner-facing moments stay out of the line; ordinary work and harmless 
   ]) assert.equal(foldsIntoReplyLine(item), true, JSON.stringify(item).slice(0, 80))
   const compact = { type: 'activity', tool_count: 7, entries: [{ idx: 0, item: tool('c1', 'Bash', 'ls') }] }
   assert.equal(foldsIntoReplyLine(compact), true)
-  assert.equal(foldsIntoReplyLine({ ...compact, positioned_entries: [{ idx: 'peer-1', item: { type: 'helper_result', status: 'completed' } }] }), false,
-    'a compact run holding a helper result stays as it is')
+  assert.equal(foldsIntoReplyLine({ ...compact, positioned_entries: [{ idx: 'peer-1', item: { type: 'helper_result', status: 'completed' } }] }), true,
+    'a helper result recorded inside a run stands beside it, so the steps fold')
   assert.equal(foldFinishedReply([{ key: 'k', message: { role: 'assistant', blocks: [compact, text(FINAL)] } }]).steps, 7)
 })
 
@@ -183,18 +184,17 @@ test('an answer never folds behind the closing up or the sign-off that follows i
     'an earlier message folds once a fuller answer replaces it')
 })
 
-test('the spoken companion of a reply does not count as its answer, and the Listen control never folds', () => {
-  const spoken = `<section data-chat-speech hidden>\n<script type="application/mobius-speech+json">${JSON.stringify({
-    version: 1, locale: 'en', segments: [{ text: 'A long spoken version. '.repeat(20) }],
-  })}</script>\n</section>`
+test("an app's view in a reply does not count as its answer, and never folds", () => {
+  const view = `\`\`\`mobius-app\n${JSON.stringify({ app: 'example', interaction: 'view', intent: 'show:reply', title: 'Example',
+    data: { text: 'Content for the app. '.repeat(20) } })}\n\`\`\``
   const answer = 'Mix flour, water and salt, then rest the dough overnight. '.repeat(4).trim()
   const work = tool('w', 'Bash', 'date')
   const folded = (...blocks) => foldFinishedReply([{ key: 'k', message: { role: 'assistant', blocks } }])
     .rows[0].message.blocks.map(block => !!block.reply_folded)
-  assert.deepEqual(folded(text(answer), work, text(`Tap **Listen**.\n\n${spoken}`)), [false, false, false])
-  assert.deepEqual(folded(text('Short answer.'), work, text(spoken)), [false, false, false], 'only the companion after it')
-  assert.deepEqual(folded(text(`Tap **Listen**.\n\n${spoken}`), work, text(answer)), [false, false, false])
-  assert.deepEqual(folded(text(PROGRESS_1), work, text(`${answer}\n\n${spoken}`)), [true, false, false], 'progress still folds')
+  assert.deepEqual(folded(text(answer), work, text(`Here it is.\n\n${view}`)), [false, false, false])
+  assert.deepEqual(folded(text('Short answer.'), work, text(view)), [false, false, false], 'only the view after it')
+  assert.deepEqual(folded(text(`Here it is.\n\n${view}`), work, text(answer)), [false, false, false])
+  assert.deepEqual(folded(text(PROGRESS_1), work, text(`${answer}\n\n${view}`)), [true, false, false], 'progress still folds')
 })
 
 test('the line says how long the work took and how many steps', () => {
@@ -260,7 +260,9 @@ test('live: the line counts up, cheaply, and never says Working while it waits o
   assert.equal(waits([{ type: 'question', question_id: 'q', questions: [{ question: 'Header or Settings?' }] }]), true)
   assert.equal(waits([{ type: 'secure_input', request_id: 's', status: 'pending' }]), true, 'a secure input still to fill')
   assert.equal(waits([{ type: 'secure_input', request_id: 's', status: 'filled' }]), false)
-  assert.equal(waits([tool('o1', 'mcp__mobius_control__owner_input', '{"kind":"approval"}', { status: 'running' })]), true)
+  assert.equal(waits([tool('o1', 'mcp__mobius_control__owner_input', '{"op":"add","kind":"approval"}', { status: 'running' })]), false,
+    'recording a request does not stop the run')
+  assert.equal(waits([tool('o2', 'AskUserQuestion', '{}', { status: 'running' })]), true, 'a provider question does')
   assert.equal(waits([{ type: 'question', question_id: 'q', questions: [], answers: { q: 'Header' } }, tool('t9', 'Edit', 'a.js')]), false)
   assert.equal(foldFinishedReply(rowsOf(twoRows([{ type: 'question', question_id: 'q', questions: [] }]))).waiting, false,
     'a finished reply is never waiting by this rule')
@@ -379,4 +381,71 @@ test('a resumed run gets its own line after its continuation card, counting only
   assert.match(resumed, line(false, 'Working for [^<]* · 1 step'))
   assert.match(resumed, /npm run build/, 'the running step shows')
   assert.ok(!resumed.includes('src/a.jsx'), 'the finished edit is in the line')
+})
+
+test('the shell and the saved copy agree on which calls stand beside the line', () => {
+  const call = ({ tool: name, input, ...extra }) => tool('c1', name, input, extra)
+  for (const item of MOMENTS.stand_alone) assert.equal(staysOutsideReplyFold(call(item)), true, JSON.stringify(item))
+  for (const item of MOMENTS.fold) assert.equal(foldsIntoReplyLine(call(item)), true, JSON.stringify(item))
+})
+
+// Rows a reader sees while the line is closed, as [count on the line, other rows].
+const shown = html => {
+  const labels = [...html.matchAll(/class="chat__(?:activity-label-text|tool-name)"[^>]*>([^<]*)</g)].map(match => match[1])
+  const at = labels.findIndex(label => /^Work(ing|ed)/.test(label))
+  return [labels[at], labels.filter((_, index) => index !== at)]
+}
+
+test('a saved reply shows the same line, count and rows as before it was saved', () => {
+  const steps = [thinking('a', 10), tool('s1', 'Bash', 'ls'), thinking('b', 10), tool('s2', 'Bash', 'pwd')]
+  const message = tool('h1', 'mcp__mobius_control__message_agent', 'review')
+  const later = [tool('s3', 'Bash', 'npm test'), thinking('c', 10), tool('s4', 'Edit', 'a.js')]
+  const run = (start, blocks) => ({
+    type: 'activity', activity_id: `0:${start}`, message_index: 0, start, end: start + blocks.length,
+    tool_count: blocks.filter(block => block.type === 'tool').length,
+    thinking_count: blocks.filter(block => block.type === 'thinking').length,
+    entries: blocks.filter((block, at) => block.type === 'tool' || at === blocks.findIndex(other => other.type === 'thinking'))
+      .map((item, at) => ({ item, idx: start + at })),
+  })
+  const reply = blocks => [{ role: 'assistant', id: 'run', ts: 1000, run_ended_ts: 126000, blocks: [...blocks, text(FINAL)] }]
+  const whole = shown(render(reply([...steps, message, ...later])))
+  const saved = shown(render(reply([run(0, steps), { ...message, raw_index: 4 }, run(5, later)])))
+  assert.match(whole[0], /· 7 steps$/)
+  assert.equal(whole[1].length, 1, 'only the message stands beside the line')
+  assert.deepEqual(saved, whole)
+})
+
+test('moments recorded inside a saved run stand beside it in the order they happened', () => {
+  const at = positionIndex => ({ idx: `peer-${positionIndex}`, positionIndex, item: { type: 'helper_result', status: 'completed' } })
+  const run = { idx: 0, item: { type: 'activity', start: 5, end: 9, tool_count: 4, entries: [], positioned_entries: [at(7), at(5), at(4)] } }
+  const out = standMomentsBesideRuns([run])
+  assert.deepEqual(out.map(entry => entry.positionIndex ?? 'run'), [4, 5, 'run', 7])
+  assert.equal(out[2].item.positioned_entries, undefined)
+})
+
+test('live: steps started together keep one row, whatever order they finish in', () => {
+  const at = states => {
+    const last = states.length - 1
+    return [{ role: 'assistant', id: 'run', ts: 1000, blocks: [
+      text('Starting.'), tool('p', 'Bash', 'ls'),
+      ...states.map((status, index) => tool(`s${index}`, 'Bash', `cmd ${index}`, { status, ...(index === last ? { reply_activity_live: true } : {}) })),
+    ] }]
+  }
+  const rows = states => shown(render(at(states), { isStreaming: true }))
+  const [run, done] = ['running', 'done']
+  let steps = 1
+  for (const states of [[run, run, run, run], [run, done, run, run], [run, done, run, done], [done, done, run, done]]) {
+    const [label, others] = rows(states)
+    assert.equal(others.length, 1, `${states}: one row (${others})`)
+    const count = Number(label.match(/(\d+) steps?$/)[1])
+    assert.ok(count >= steps, `${states}: the count never goes back (${steps} -> ${count})`)
+    steps = count
+  }
+  const plan = foldFinishedReply(rowsOf(at([run, done, run, run])), { live: true })
+  assert.equal(plan.steps, 2, 'the finished one counts while it waits in the row')
+  const apart = foldFinishedReply([{ key: 'k', message: { role: 'assistant', blocks: [
+    tool('a', 'Bash', 'server', { status: run }), text('Meanwhile.'), tool('b', 'Bash', 'ls'), tool('c', 'Bash', 'pwd', { status: run }),
+  ] } }], { live: true })
+  assert.equal(apart.steps, 1)
+  assert.ok(!apart.rows[0].message.blocks.some(block => block.reply_step_held), 'a step still running before a message holds nothing after it')
 })

@@ -6,7 +6,10 @@ import { X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { copyByteLabel, projectCopyRequest } from '../../lib/projectCopies.js'
 import { settingsQueries } from '../../hooks/queries.js'
+import Button from '../ui/Button.jsx'
 import './ProjectCopy.css'
+// The window's Close is the New project window's.
+import './ProjectNewDialog.css'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 // What saving does and doesn't do. Claude's own skill loading (an owner setting, off by
@@ -44,18 +47,18 @@ export default function ProjectCopyImport({ url, onImported, onClose }) {
   }
   return createPortal(<div className="project-copy-overlay" onPointerDown={event => { if (event.target === event.currentTarget && !busy) onClose() }}>
     <section ref={containerRef} className="project-copy project-copy-dialog" role="dialog" aria-modal="true" aria-labelledby="project-copy-import-title" tabIndex={-1}>
-      <header><h2 id="project-copy-import-title">Save your own copy</h2><button aria-label="Close" disabled={busy} onClick={onClose}><X width={20} height={20} /></button></header>
+      <header><h2 id="project-copy-import-title">Save your own copy</h2><button type="button" className="project-new__close" aria-label="Close" disabled={busy} onClick={onClose}><X width={18} height={18} /></button></header>
       <p>From <strong className="project-copy__origin">{source}</strong></p>
       {preview.isPending && <p role="status">Reviewing the shared files…</p>}
-      {preview.isError && <div role="alert"><p className="project-copy__error">{preview.error.message}</p><button onClick={() => preview.refetch()}>Try again</button></div>}
+      {preview.isError && <div role="alert"><p className="project-copy__error">{preview.error.message}</p><Button variant="outline" onClick={() => preview.refetch()}>Try again</Button></div>}
       {preview.data && <form onSubmit={save}>
-        <label htmlFor="project-copy-name">Name for your copy</label><input id="project-copy-name" required maxLength={255} disabled={busy || saveStarted} value={name ?? preview.data.name} onChange={event => setName(event.target.value)} />
+        <label htmlFor="project-copy-name">Name for your copy</label><input id="project-copy-name" className="m-input" required maxLength={255} disabled={busy || saveStarted} value={name ?? preview.data.name} onChange={event => setName(event.target.value)} />
         <details><summary>{preview.data.files.length} files · {copyByteLabel(preview.data.total_bytes)}</summary><div className="project-copy__files">{preview.data.files.map(file => <div key={file.path}><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></div>)}</div></details>
         {preview.data.copy_warning && <p className="project-copy__warning">{preview.data.copy_warning}</p>}
         <p>You’ll get a new project, separate from the original. Changes won’t be shared in either direction. No GitHub account needed.</p>
         <CopyBoundary />
         {error && <p className="project-copy__error" role="alert">{error} Try saving again to recover this same copy, without creating a duplicate.</p>}
-        <div className="project-copy__actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="project-copy__primary" type="submit" disabled={busy || !(name ?? preview.data.name).trim()}>{busy ? 'Saving your copy…' : 'Save my copy'}</button></div>
+        <div className="project-copy__actions"><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button type="submit" disabled={busy || !(name ?? preview.data.name).trim()}>{busy ? 'Saving your copy…' : 'Save my copy'}</Button></div>
       </form>}
     </section>
   </div>, windowHost)

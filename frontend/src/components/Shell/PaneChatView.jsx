@@ -29,6 +29,7 @@ function PaneChatView({
   onNewChatSubmit,
   onNewChatChoice,
   onNewChatRetry,
+  projectId = null,
   onNewChatCommand,
   onBranchChat,
   artifactsAppId = null,
@@ -164,6 +165,7 @@ function PaneChatView({
         onNewChatSubmit={onNewChatSubmit}
         onNewChatChoice={onNewChatChoice}
         onNewChatRetry={onNewChatRetry}
+        projectId={projectId}
         onNewChatCommand={onNewChatCommand}
         onBranchChat={onBranchChat}
         hidden={!runtimeActive}

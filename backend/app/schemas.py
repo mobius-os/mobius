@@ -378,6 +378,19 @@ class AppOut(BaseModel):
 
   @computed_field
   @property
+  def contributes(self) -> dict | None:
+    """What this app adds to Möbius's screens now, with the compiled code
+    that draws it."""
+    from app import app_contributions
+    from app.app_capabilities import frame_component_digest
+
+    active = app_contributions.active(self)
+    if not active["components"]:
+      return None
+    return {**active, "frame_digest": frame_component_digest(self)}
+
+  @computed_field
+  @property
   def frame_version(self) -> str:
     """The app frame's reload key; see app_compile_contract.app_frame_version."""
     from app.app_compile_contract import app_frame_version
@@ -811,6 +824,9 @@ class ChatMessage(BaseModel):
   # single-writer rules in ARCHITECTURE.md (Chat persistence — single-writer actor).
   role: str
   content: str
+  # Set by the chat writer on the message a run starts with: the cid of its
+  # first stored row, since the row's position can change while the turn loads.
+  cid: str | None = None
 
 
 class ChatRequest(BaseModel):

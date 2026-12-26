@@ -2581,7 +2581,7 @@ async def test_run_claude_sdk_turn_requests_summarized_thinking(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_precompact_hook_publishes_context_compaction_marker(monkeypatch):
+async def test_precompact_hook_publishes_that_compacting_started(monkeypatch):
   clients = _install_fake_client(monkeypatch)
   bus = _Bus()
   await _run_turn("chat-compaction", bc=bus, cwd="/data")
@@ -2591,10 +2591,61 @@ async def test_precompact_hook_publishes_context_compaction_marker(monkeypatch):
 
   assert result == {"continue_": True}
   assert {
-    "type": "context_compacted",
+    "type": "context_compacting",
     "provider": "claude",
     "trigger": "manual",
   } in bus.events
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_while_a_helper_runs_opens_no_marker(monkeypatch):
+  """The hook does not name whose compaction it is, and a helper's end may
+  never reach this stream, so an open marker could stay on for its whole run."""
+  bus = _Bus()
+  opened = []
+
+  class _Client(_OneStreamClient):
+    def _messages(self):
+      return [
+        _task_started("agent-1", "spawn-1", "sess-helper"),
+        _task_done("agent-1", "spawn-1", "sess-helper"),
+        AssistantMessage(
+          content=[TextBlock(text="Done.")],
+          model="claude-sonnet", session_id="sess-helper",
+        ),
+        _success_result("sess-helper", cost=0.02),
+      ]
+
+    async def receive_response(self):
+      hook = self.options.hooks["PreCompact"][0].hooks[0]
+      async for message in super().receive_response():
+        yield message
+        # The runner has handled `message` once it asks for the next one.
+        before = len(bus.events)
+        await hook({"trigger": "auto"}, None, {})
+        opened.append(any(
+          event["type"] == "context_compacting" for event in bus.events[before:]
+        ))
+
+  _install_fake_client(monkeypatch, _Client)
+  monkeypatch.setattr(
+    claude_sdk_runner, "_persist_session_id", _ignore_session_persistence,
+  )
+  await _run_turn("chat-helper-compaction", bc=bus, cwd="/data")
+  assert opened[:2] == [False, True]
+
+
+def test_compact_boundary_publishes_that_compacting_finished():
+  bus = _Bus()
+  dispatch_sdk_message(
+    SystemMessage(subtype="compact_boundary", data={}), bus, None,
+  )
+  # A helper's own compaction is not this chat's.
+  dispatch_sdk_message(
+    SystemMessage(subtype="compact_boundary", data={"parent_tool_use_id": "tu_1"}),
+    bus, None,
+  )
+  assert bus.events == [{"type": "context_compacted", "provider": "claude"}]
 
 
 def test_unhandled_sdk_events_are_logged_not_broadcast(caplog):

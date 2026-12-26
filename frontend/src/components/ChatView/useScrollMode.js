@@ -1195,6 +1195,23 @@ export default function useScrollMode({
     applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-question-top')
   }, [applyExplicitReaderMode, revealConversationTail, scrollRef])
 
+  // Part of a reply the reader just opened, or that grew under their hands:
+  // moved only as far as it takes to clear the composer, from its first line.
+  // One already in view leaves the reader's place alone, and so does one that
+  // grew (`grown`) after they scrolled its first line away.
+  const revealOpenedPart = useCallback((partEl, { grown = false } = {}) => {
+    const scrollEl = scrollRef.current
+    const scrollRect = scrollEl?.getBoundingClientRect()
+    if (!scrollRect || !partEl) return
+    const visibleBottom = Math.min(scrollRect.bottom, footRef.current?.getBoundingClientRect().top ?? Infinity)
+    const { top } = partEl.getBoundingClientRect()
+    if (grown && (top < scrollRect.top || top > visibleBottom)) return
+    const nextMode = modeForInlineEditorReveal({
+      scrollEl, editor: partEl, visibleTop: scrollRect.top, visibleBottom, fromTop: true,
+    })
+    if (nextMode) applyExplicitReaderMode(scrollEl, nextMode, 'reader:opened-part')
+  }, [applyExplicitReaderMode, footRef, scrollRef])
+
   // The jump-to-latest control: unlike the question/resume nudges (which only
   // reveal a card as a settled hold), tapping "jump to latest" is an explicit
   // request to RESUME following, matching use-stick-to-bottom's scrollToBottom.
@@ -2922,6 +2939,7 @@ export default function useScrollMode({
     followEntryAnswerResponse,
     revealConversationTail,
     revealPendingQuestion,
+    revealOpenedPart,
     revealAnchor,
     reenterSavedLocation,
     reapplyActiveMode,

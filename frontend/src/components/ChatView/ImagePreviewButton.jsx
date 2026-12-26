@@ -1,5 +1,7 @@
-/* Shared trigger for the chat's zoomable image lightbox. */
-import { useState } from 'react'
+/* Shared trigger for the chat's zoomable image lightbox. A `picture`
+   (chatPictures.js) opens in the chat's gallery where there is one. */
+import { useContext, useState } from 'react'
+import { OpenChatPictureContext } from './chatPicturesContext.js'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
 import PanePortal from '../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../ui/PaneHost.jsx'
@@ -8,6 +10,7 @@ import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 export default function ImagePreviewButton({
   src,
   alt = '',
+  picture,
   buttonClassName,
   imageClassName,
   intrinsicWidth,
@@ -18,6 +21,7 @@ export default function ImagePreviewButton({
   onError,
 }) {
   const [open, setOpen] = useState(false)
+  const openChatPicture = useContext(OpenChatPictureContext)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
   // Opening at once still claims the pane's viewer, so an open that was
   // waiting for a token elsewhere in the pane cannot land on top of this one.
@@ -33,6 +37,10 @@ export default function ImagePreviewButton({
         aria-label={`Open ${alt || 'image'} preview`}
         onPointerDown={onPointerDown}
         onClick={() => {
+          if (picture && openChatPicture) {
+            openChatPicture({ ...picture, src })
+            return
+          }
           claimViewer()
           historyDismiss.open()
           setOpen(true)

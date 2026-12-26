@@ -954,6 +954,25 @@ export function closeAllToolLifecycles(prev) {
   })
 }
 
+/** The compaction marker, in the block shape the server saves (events.py): its
+ *  start appends it running, its end settles that one or, when only the end
+ *  was reported, appends it settled. */
+export function applyCompactionEvent(prev, event) {
+  if (event.type === 'context_compacted') {
+    const index = prev.findLastIndex(item => item.type === 'context_compaction')
+    if (prev[index]?.status === 'running') {
+      const { status: _status, ...settled } = prev[index]
+      return prev.map((item, at) => (at === index ? settled : item))
+    }
+  }
+  return [...prev, {
+    type: 'context_compaction',
+    ...(event.type === 'context_compacting' ? { status: 'running' } : {}),
+    ...(event.provider ? { provider: event.provider } : {}),
+    ...(event.trigger ? { trigger: event.trigger } : {}),
+  }]
+}
+
 /**
  * Apply a terminal error using the same ordering contract as the durable
  * transcript reducer. A planned restart can arrive after an unanswered
@@ -1280,6 +1299,8 @@ export function reconcileStreamItems(prev, next) {
     }
     if (shallowEqualItem(p, n)) return p
     changed = true
+    // A settled compaction says so by having no status, which a merge would keep.
+    if (n.type === 'context_compaction') return n
     return { ...p, ...n }
   })
   return changed ? result : prev

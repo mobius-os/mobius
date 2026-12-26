@@ -559,12 +559,12 @@ const AppCanvas = forwardRef(function AppCanvas({
   navigationTarget = true,
   pendingIntent = null,
   // Optional transcript block session (see 6b above).
-  blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
+  ownerOpened = false, blockSession = null, blockEvent = null, blockRefresh = null, onBlockState, onBlockCapability,
   shellShortcuts = null,
   onNavPush, onNavPop, onNavReset, onNavForwardResult,
   // Opens where credits are bought, for a Pay sheet the balance can't cover.
   onAddCredits,
-  onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+  onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
   onMediaSession, onShellShortcut,
 }, hostRef) {
   // Before app code can play: app frames cannot set the page's audio session.
@@ -1254,6 +1254,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       // panel becomes visible (existing behaviour).
       if (msg.type === 'moebius:frame-error' && String(msg.appId) === String(appId)) {
         dispatchSwap({ type: 'frame-error', version: srcVersion })
+        if (srcVersion === liveVersionRef.current) onFrameError?.()
         return
       }
       // Token-expiry recovery. The parent-side module broker can read a 401/403
@@ -1612,7 +1613,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     return () => window.removeEventListener('message', onMessage)
   }, [
     appId, appSlug, onNavPush, onNavPop, onNavForwardResult,
-    onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
+    onAppFocus, onImmersive, onIntentDelivered, onAppError, onFrameError, onHostRequest,
     queryClient, supportsImmersiveMenu,
   ])
 
@@ -2309,8 +2310,10 @@ const AppCanvas = forwardRef(function AppCanvas({
               // lets an app open the device share sheet from a tap; the browser
               // still requires that user gesture and shows its own sheet. Pointer
               // lock is a sandbox flag in the frame's response CSP (backend
-              // `app_frame_csp`), not a feature.
-              allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
+              // `app_frame_csp`), not a feature. `ownerOpened`: the press that
+              // opened this frame was the owner asking for it, so it may start
+              // its sound without a second tap inside.
+              allow={`clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *${ownerOpened ? '; autoplay *' : ''}`}
               allowFullScreen
               onLoad={() => handleFrameLoad(v)}
             />

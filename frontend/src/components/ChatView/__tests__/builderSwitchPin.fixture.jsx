@@ -4,7 +4,8 @@
 // scroll;
 // `other` only makes Builder hold two tabs. A send is saved as the server saves
 // it and starts a turn whose reply streams on until `window.turn.end()`, in the
-// server's recorded order (ownerFakeServer.js).
+// server's recorded order (ownerFakeServer.js); `window.turn.event(event)` sends
+// one of the turn's events.
 // `window.outage(true)` makes the backend unreachable; `window.creates` lists
 // the ids New chat asked to create since the page loaded. All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
@@ -56,6 +57,7 @@ const runningStream = () => eventStream(controller => {
 
 window.turn = {
   get running() { return !!running },
+  event(event) { live.enqueue(encode({ assistant_message_id: running.runId, ...event })) },
   end() {
     const { chatId, runId } = running
     const endedAt = Date.now()
