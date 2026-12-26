@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app import activity, app_consent, app_git, models, theme
+from app import activity, app_consent, app_git, app_page_code, models, theme
 from app.app_capabilities import (
   block_module_digest,
   device_asset_origins,
@@ -648,6 +648,22 @@ def get_module(
     media_type="application/javascript",
     headers=headers,
   )
+
+
+@router.get("/{app_id}/page-code")
+async def get_page_code(
+  app_id: int,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner),
+):
+  """The script of the parts of Möbius this app draws. It runs in the shell's
+  page with the owner's full access: only the owner's own session may fetch it,
+  and only apps made on this Möbius have one (``app_contributions``)."""
+  app = live_app(db, app_id)
+  path = await app_page_code.ensure_bundle(app) if app else None
+  if path is None:
+    raise HTTPException(status_code=404, detail="This app draws no part of Möbius.")
+  return FileResponse(path, media_type="text/plain", headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/{app_id}/validate")

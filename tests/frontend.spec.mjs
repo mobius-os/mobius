@@ -516,17 +516,20 @@ test.describe('Scroll position', () => {
       {
         role: 'assistant',
         content: textBlocks.map(block => block.content).join('\n\n'),
-        blocks: [
-          ...textBlocks,
-          {
-            type: 'tool',
-            tool: 'Bash',
-            input: 'verify keyboard scrolling',
-            output: 'done',
-            status: 'done',
-            tool_use_id: 'keyboard-scroll-tool',
-          },
-        ],
+        blocks: textBlocks,
+      },
+      { role: 'user', content: 'Scroll restore check', ts: 1700000001000 },
+      {
+        role: 'assistant',
+        content: '',
+        blocks: [{
+          type: 'tool',
+          tool: 'Bash',
+          input: 'verify keyboard scrolling',
+          output: 'done',
+          status: 'done',
+          tool_use_id: 'keyboard-scroll-tool',
+        }],
       },
     ]
 
@@ -566,8 +569,8 @@ test.describe('Scroll position', () => {
     const initialTop = await page.evaluate(
       () => document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0,
     )
-    // The finished reply's trailing command sits behind its one line (#2829);
-    // that line is the focusable control at the transcript's tail.
+    // The last reply is one command, folded into its block (#2829); the block's
+    // line is the focusable control at the transcript's tail.
     await page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header').focus()
     await page.keyboard.press('PageUp')
     await expect.poll(

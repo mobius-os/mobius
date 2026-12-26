@@ -1278,7 +1278,24 @@ only right after a press or key in it. Its session lists
 untrusted, like an intent. It reports a height, which the host bounds, whether
 it is in use, and that it is done. Idle ones share the session frames' cap; one
 in use, or opened from a button, keeps its frame until it stops, is closed or
-its chat leaves the screen, and only one per app may be in use.
+its chat leaves the screen, and only one per app may be in use. One placed in
+`new-chat` is drawn over a new chat instead, inert and click-through, while its
+first message is written (`NewChatLayers.jsx`). Its canvas is never `visible`,
+so it reaches no host capability, dialog or clipboard. It is told where things
+are and, roughly, that the owner is writing (`layerScene`); the words, the
+caret and each edit are the separate capability `chat.draft.read`, sent only
+while the accepted contract holds it. As for any capability, a local app's own
+manifest is that acceptance. Nothing written after the first message is sent
+reaches it. What it is told still shows when a line fills and
+when the box is emptied. At most two run in a chat, on the page's own budget: a slow one
+can slow writing, and a determined one could time the page's own work.
+
+**Parts** (`contributes.parts`) are outside this boundary by design: their code
+wraps or replaces a named piece of the shell, in its page and as the owner, and
+no grant can hold it back. Only an app made on this Möbius has any
+(`page_code_allowed`), only the owner's own session can fetch the script
+(`GET /api/apps/{id}/page-code`), and safe mode (`/shell/?safe=1`) leaves every
+contribution out.
 
 Each frame document has a host-assigned generation, echoed by the frame in
 `frame-mounted` and every `app-block-state`. Negotiation, reported state
