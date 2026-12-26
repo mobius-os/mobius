@@ -229,7 +229,7 @@ const KIT_CSS = css`
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
   .m-check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent-fill, var(--accent)); cursor: inherit; }
-  .m-check[data-disabled] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
+  .m-check:has(:disabled) { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-radio-group { display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; min-width: 0; }
   .m-radio-group > legend { padding: 0; margin-bottom: 4px; font-size: var(--m-text-row, 13px); font-weight: var(--m-weight-medium, 500); }
 
@@ -243,8 +243,8 @@ const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
-  .m-switch-row[data-disabled] { cursor: not-allowed; }
-  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-switch-row:has(.m-switch:disabled) { cursor: not-allowed; }
+  .m-switch-row:has(.m-switch:disabled) .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
@@ -305,8 +305,9 @@ const KIT_CSS = css`
   /* A state inside the subtitle is part of that line of text. */
   .m-row__subtitle .m-status { gap: 7px; font: inherit; }
   .m-row[data-wrap] .m-row__title, .m-row[data-wrap] .m-row__subtitle { white-space: normal; }
-  .m-row__trail { flex: 0 1 auto; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
-  .m-row__chevron { width: 16px; height: 16px; color: var(--muted); }
+  .m-row__trail { flex: 0 1 auto; min-width: min-content; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+  .m-row__trail .m-status { overflow-wrap: break-word; }
+  .m-row__chevron { flex: none; width: 16px; height: 16px; color: var(--muted); }
 
   .m-avatar { flex: none; display: inline-grid; place-items: center; width: var(--m-avatar, 32px); height: var(--m-avatar, 32px); border-radius: 50%; overflow: hidden;
     background: var(--surface-2); color: var(--text); font-size: calc(var(--m-avatar, 32px) * 0.4); font-weight: var(--m-weight-semibold, 600); }
@@ -317,6 +318,8 @@ const KIT_CSS = css`
 
   .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
+  /* A chosen row or card may have the same fill as these, so they step off it. */
+  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(:is(.m-app-icon, .m-avatar):not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
@@ -347,6 +350,7 @@ const KIT_CSS = css`
   .m-code__head > span { min-width: 0; overflow-wrap: anywhere; }
   .m-code__head > .m-btn { flex: none; }
   .m-code pre { margin: 0; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 20px; white-space: pre; tab-size: 2; }
+  .m-code pre:focus-visible { outline-offset: -2px; }
 
   .m-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2, 8px) var(--m-space-3, 12px); min-height: 56px; padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); min-width: 0; }
   .m-file__thumb { flex: none; width: 40px; height: 40px; border-radius: var(--m-radius-control, 8px); background: var(--surface-2); display: grid; place-items: center; overflow: hidden; color: var(--muted); font-size: var(--m-fs-12, 12px); font-weight: 600; text-transform: uppercase; }
@@ -471,6 +475,8 @@ const KIT_CSS = css`
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
     .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+    .m-progress { border: 1px solid ButtonText; }
+    .m-progress__bar { background: Highlight; }
   }
 `;
 
@@ -1110,6 +1116,7 @@ const IconButton = forwardRef(function IconButton({ label, icon, variant = "ghos
 const FieldContext = createContext(null);
 function Field({ label, hint, error, children, id, className }) {
 	const controlId = useStableId(id, "field");
+	const [ownId, setOwnId] = useState(null);
 	const hintId = hint ? `${controlId}-hint` : void 0;
 	const errorId = error ? `${controlId}-error` : void 0;
 	const describedBy = [hintId, errorId].filter(Boolean).join(" ") || void 0;
@@ -1118,7 +1125,8 @@ function Field({ label, hint, error, children, id, className }) {
 			id: controlId,
 			labelId: label ? `${controlId}-label` : void 0,
 			describedBy,
-			invalid: !!error
+			invalid: !!error,
+			setOwnId
 		},
 		children: /* @__PURE__ */ jsxs("div", {
 			className: cx("m-field", className),
@@ -1126,7 +1134,7 @@ function Field({ label, hint, error, children, id, className }) {
 				label ? /* @__PURE__ */ jsx("label", {
 					className: "m-field__label",
 					id: `${controlId}-label`,
-					htmlFor: controlId,
+					htmlFor: ownId ?? controlId,
 					children: label
 				}) : null,
 				children,
@@ -1147,6 +1155,12 @@ function Field({ label, hint, error, children, id, className }) {
 }
 function useFieldProps(rest) {
 	const field = useContext(FieldContext);
+	const setOwnId = field?.setOwnId;
+	useIsoLayoutEffect(() => {
+		if (!setOwnId || rest.id === void 0) return void 0;
+		setOwnId(rest.id);
+		return () => setOwnId(null);
+	}, [setOwnId, rest.id]);
 	if (!field) return rest;
 	return {
 		...rest,
@@ -1246,7 +1260,6 @@ const SearchField = forwardRef(function SearchField({ value, defaultValue = "", 
 const Checkbox = forwardRef(function Checkbox({ label, description, className, disabled, ...rest }, ref) {
 	return /* @__PURE__ */ jsxs("label", {
 		className: cx("m-check", className),
-		"data-disabled": disabled ? "" : void 0,
 		children: [/* @__PURE__ */ jsx("input", {
 			ref,
 			type: "checkbox",
@@ -1294,7 +1307,6 @@ function Radio({ value, label, description, disabled, className, ...rest }) {
 	const off = disabled || group?.disabled;
 	return /* @__PURE__ */ jsxs("label", {
 		className: cx("m-check", className),
-		"data-disabled": off ? "" : void 0,
 		children: [/* @__PURE__ */ jsx("input", {
 			type: "radio",
 			name: group?.name,
@@ -1317,6 +1329,7 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 	const [own, setOwn] = useState(defaultChecked);
 	const field = useContext(FieldContext);
 	const inField = useFieldProps({
+		id: label ? void 0 : rest.id,
 		"aria-describedby": describedBy,
 		"aria-invalid": invalid
 	});
@@ -1345,11 +1358,10 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 	});
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-switch-row", className),
-		"data-disabled": disabled ? "" : void 0,
 		...rest,
 		onClick: (e) => {
 			onClick?.(e);
-			toggle();
+			if (!e.currentTarget.querySelector(".m-switch").matches(":disabled")) toggle();
 		},
 		children: [/* @__PURE__ */ jsxs("span", {
 			className: "m-switch-row__text",
@@ -1523,7 +1535,8 @@ function TabPanel({ value, children, className, ...rest }) {
 // src/appkit/content.jsx
 const Card = forwardRef(function Card({ title, children, onClick, selected, disabled, variant, className, as, ...rest }, ref) {
 	const Tag = as || (onClick ? "button" : "div");
-	const parts = Children.toArray(children);
+	const inactiveLink = Tag === "a" && !!disabled;
+	const parts = Children.toArray(children).filter((part) => part !== "");
 	const words = parts.filter((part) => typeof part !== "object");
 	const Body = words.length === parts.length ? "p" : "div";
 	return /* @__PURE__ */ jsxs(Tag, {
@@ -1538,6 +1551,10 @@ const Card = forwardRef(function Card({ title, children, onClick, selected, disa
 		"aria-pressed": onClick && selected !== void 0 ? !!selected : void 0,
 		"data-variant": variant,
 		...rest,
+		...inactiveLink ? {
+			href: void 0,
+			role: "link"
+		} : null,
 		children: [title ? /* @__PURE__ */ jsx("h3", {
 			className: "m-card__title",
 			children: title
@@ -1824,19 +1841,32 @@ function focusIsFree(box) {
 }
 function useShellBack(open, onBack) {
 	const latest = useLatest(onBack);
+	const target = useRef(null);
 	const [turn, setTurn] = useState(0);
-	useEffect(() => {
-		if (!open) return void 0;
-		let target = window.mobius?.nav?.open?.("dialog", () => {
-			target = null;
+	const seen = useRef(0);
+	const register = useCallback(() => {
+		target.current = window.mobius?.nav?.open?.("dialog", () => {
+			target.current = null;
 			latest.current();
 			setTurn((n) => n + 1);
 		});
-		return () => target?.close();
+	}, [latest]);
+	useEffect(() => {
+		if (!open) return void 0;
+		register();
+		return () => {
+			target.current?.close();
+			target.current = null;
+		};
+	}, [open, register]);
+	useLayoutEffect(() => {
+		if (seen.current === turn) return;
+		seen.current = turn;
+		if (open) register();
 	}, [
-		open,
 		turn,
-		latest
+		open,
+		register
 	]);
 }
 function Modal({ open, onClose, title, label, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {

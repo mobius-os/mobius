@@ -212,7 +212,7 @@ def test_failed_command_acks_with_exception_but_actor_survives():
     actor.stop(timeout=5)
 
 
-def test_actor_dispatch_failure_is_operator_visible_in_chat_log():
+def test_actor_dispatch_failure_is_operator_visible_in_chat_log(monkeypatch):
   """An actor commit failure must land in the chat.log /api/debug/logs reads.
 
   The actor logs via `moebius.chat.writer`, a CHILD of `moebius.chat`, so its
@@ -230,7 +230,7 @@ def test_actor_dispatch_failure_is_operator_visible_in_chat_log():
   import logging
   from pathlib import Path
 
-  from app import chat as chat_mod
+  from app import chat as chat_mod, chat_logging
   from app.config import get_settings
 
   class _BoomOnFinalize:
@@ -256,10 +256,12 @@ def test_actor_dispatch_failure_is_operator_visible_in_chat_log():
   # Build the production chat.log handler on `moebius.chat` the same way the
   # running server does (lazy, memoized), then point the debug endpoint's path
   # computation at the same file. Truncate so we assert only on this turn.
+  # The handler keeps the folder of whichever test in this process first used it,
+  # which may be that test's temporary one, so build it afresh here.
+  monkeypatch.setattr(chat_logging, "_chat_log_handler", None)
+  monkeypatch.setattr(logging.getLogger("moebius.chat"), "handlers", [])
   chat_log_path = Path(get_settings().data_dir) / "logs" / "chat.log"
-  logger = chat_mod._get_logger()
-  for handler in logger.handlers:
-    handler.flush()
+  chat_mod._get_logger()
   chat_log_path.parent.mkdir(parents=True, exist_ok=True)
   chat_log_path.write_text("", encoding="utf-8")
 
@@ -273,8 +275,7 @@ def test_actor_dispatch_failure_is_operator_visible_in_chat_log():
       bad.result(timeout=5)
   finally:
     actor.stop(timeout=5)
-    for handler in logging.getLogger("moebius.chat").handlers:
-      handler.flush()
+    chat_logging.get_chat_log_handler().close()
 
   contents = chat_log_path.read_text(encoding="utf-8")
   # The consumer's `except Exception` logs `chat writer command failed: <cmd>`

@@ -132,11 +132,11 @@ function MapPreview({ appId, itemId, near, fallbackIcon }) {
 export default function AppLinkPreview({ appId, card, fallbackIcon }) {
   const appsQuery = appQueries.list.useQuery()
   const appMissing = !appId && (appsQuery.data !== undefined || appsQuery.isError)
-  const artifact = card.kindKey === 'artifact'
+  const artifact = card.picture === 'artifact'
   const [hostRef, near, visible] = usePreviewViewport(artifact)
   const Preview = artifact ? ArtifactPreview : MapPreview
   return (
-    <span ref={hostRef} className={`md-app-card__visual md-app-card__visual--${card.app}`} aria-hidden="true">
+    <span ref={hostRef} className={`md-app-card__visual md-app-card__visual--${card.picture}`} aria-hidden="true">
       <Preview key={`${appId}:${card.itemId}`} {...{ appId, appMissing, itemId: card.itemId, near, visible, fallbackIcon }} />
     </span>
   )

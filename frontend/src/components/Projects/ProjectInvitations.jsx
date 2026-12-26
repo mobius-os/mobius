@@ -89,7 +89,7 @@ export default function ProjectInvitations({ onOpenRemote }) {
   return (
     <div className="project-invitations projects-collection">
       {pending.length > 0 && <section aria-labelledby="project-invitations-heading">
-        <h2 className="projects-directory__label" id="project-invitations-heading">Invitations {waiting > 0 && <span>{waiting}</span>}</h2>
+        <h2 className="drawer__label drawer__label--section projects-directory__label" id="project-invitations-heading">Invitations {waiting > 0 && <span>{waiting}</span>}</h2>
         <div className="project-invitations__list">
           {pending.map(row => (
             <div className="project-invitations__invite" key={row.id}>
@@ -112,7 +112,7 @@ export default function ProjectInvitations({ onOpenRemote }) {
       </section>}
 
       {shared.length > 0 && <section aria-labelledby="project-shared-heading">
-        <h2 className="projects-directory__label" id="project-shared-heading">Shared with you</h2>
+        <h2 className="drawer__label drawer__label--section projects-directory__label" id="project-shared-heading">Shared with you</h2>
         <div className="projects-collection--list">
           {shared.map(row => (
             <div className="projects-collection__row" key={row.id}>

@@ -277,6 +277,7 @@ async def start_programmatic_chat_continuation(
                   )
                   for message in transcript_rows.history(chat)
                 ]
+                history[-1].cid = continuation_id
                 orphaned = {
                   "history": history,
                   "promoted": continuation,

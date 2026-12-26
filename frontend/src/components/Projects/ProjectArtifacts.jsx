@@ -16,6 +16,7 @@ import {
 } from '../../lib/projectArtifacts.js'
 import { dropBuildLogsOfBuilding, settleBuildLog } from '../../lib/projectArtifactViews.js'
 import AppIcon from '../AppIcon.jsx'
+import Button from '../ui/Button.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'
@@ -139,12 +140,12 @@ export default function ProjectArtifacts({ projectId, template, onOpen, onEditSo
           <span className="project-artifacts__copy"><strong className="settings-item__title">{linkedApp.name}</strong></span>
           <span className="artifact-pill">Open app</span><ChevronRight width={16} height={16} aria-hidden="true" />
         </button>
-        {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} className="project-artifacts__action" /></div>}
+        {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} /></div>}
       </div>}
       {artifactsQuery.isLoading ? (
         <p className="projects-empty" role="status">Loading artifacts…</p>
       ) : artifactsQuery.isError ? (
-        <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><button type="button" onClick={() => artifactsQuery.refetch()}>Try again</button></div>
+        <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><Button onClick={() => artifactsQuery.refetch()}>Try again</Button></div>
       ) : artifacts.length === 0 ? (
         !linkedApp && <p className="projects-empty project-artifacts__empty">Build a supported file from its actions, or ask a project chat to create something.</p>
       ) : (

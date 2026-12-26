@@ -165,8 +165,10 @@ test('ChatView wires the shared live/saved recovery surface to the separate Resu
 
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(block, /min-height:\s*44px/,
-    'the Resume button must be at least 44px tall (touch floor)')
+  assert.match(block, /min-height:\s*32px/,
+    'the Resume button is drawn at the shared row-action size')
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-action::after \{[^}]*inset: -7px 0;/,
+    'a thumb still gets 44px (touch floor): 30px inside the border plus 7px on each side')
   assert.match(block, /background:\s*var\(--btn-fill\b/,
     'Resume carries the neutral button fill so it reads as the primary action')
   assert.match(block, /font-weight:\s*6\d\d/,

@@ -210,3 +210,29 @@ export function lineEdits(current, next) {
     insert: change.lines.join(''),
   }))
 }
+
+/**
+ * Where a caret at `position` in `current` belongs once the text is `next`:
+ * beside the same words, also when lines before it came or went. Lines added
+ * right above its line push it down with that line, and lines added after it
+ * leave it where it is.
+ */
+export function caretIn(current, next, position) {
+  // Both texts end their last line here, so it is the same line with and
+  // without a break after it.
+  const text = current + '\n'
+  let moved = position
+  for (const edit of lineEdits(text, next + '\n')) {
+    const removed = text.slice(edit.from, edit.to)
+    let same = 0
+    while (same < removed.length && removed[same] === edit.insert[same]) same += 1
+    let tail = 0
+    while (tail < Math.min(removed.length, edit.insert.length) - same && removed.at(-1 - tail) === edit.insert.at(-1 - tail)) tail += 1
+    const from = edit.from + same
+    const to = edit.to - tail
+    if (position < from || (position === from && same > 0)) continue
+    const inserted = edit.insert.length - same - tail
+    moved += position >= to ? inserted - (to - from) : Math.min(0, inserted - (position - from))
+  }
+  return Math.min(moved, next.length)
+}

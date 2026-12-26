@@ -1,6 +1,7 @@
 // A project's Instructions page with a long file, for
 // projectSettingsNotesMounted.test.js. `?compact=1` lays it out as on a phone.
 // `window.answer` is how saves are answered: 'save', 'error' or 'drop';
+// `window.slow` is how many milliseconds each takes;
 // `window.theirs` is what someone else saves first; `window.removeFile()` deletes the file behind the page.
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -16,6 +17,7 @@ let file = { content: LONG, revision: 'r1' }
 window.answer = 'save'
 window.removeFile = () => { file = null; return client.invalidateQueries({ queryKey: ['projects', 'knowledge-file'] }) }
 window.fetch = async (url, { method = 'GET', body } = {}) => {
+  if (window.slow) await new Promise(done => setTimeout(done, window.slow))
   if (String(url).includes('/knowledge')) return Response.json(KNOWLEDGE)
   if (String(url).includes('/changes')) return Response.json({ cursor: 0, changes: [], truncated: false })
   if (!String(url).includes('/file?')) return Response.json({})
