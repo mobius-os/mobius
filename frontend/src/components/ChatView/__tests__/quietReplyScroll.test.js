@@ -128,6 +128,41 @@ for (const viewport of SIZES) {
   })
 }
 
+// A message sent mid-run leaves two parts of the reply, which fold together
+// when the run ends.
+for (const viewport of SIZES) {
+  test(`two parts folding at once lose no reader (${viewport.width}px)`, { skip }, async () => {
+    const query = '&long=1&cut=22'
+    const following = await openLive(viewport, query)
+    const back = await openLive(viewport, query)
+    try {
+      await wheel(following.page, 4000)
+      assert.equal((await measure(following.page, ANSWER)).mode, 'FOLLOW_BOTTOM')
+      await finish(following.page)
+      const answer = await measure(following.page, ANSWER)
+      assert.equal(answer.mode, 'FOLLOW_BOTTOM', 'the reader still follows the tail')
+      assert.ok(answer.top > 0 && answer.top < viewport.height - 120, `the answer is in full view (${answer.top})`)
+
+      // Reading the message they sent, with folding work above and below it.
+      const sent = back.page.locator('.chat__msg--user:visible', { hasText: 'Keep the switch small' })
+      await wheel(back.page, 4000)
+      const box = await sent.boundingBox()
+      await wheel(back.page, box.y - viewport.height / 3)
+      const before = await measure(back.page, 'Keep the switch small')
+      assert.notEqual(before.mode, 'FOLLOW_BOTTOM', 'the reader has left the tail')
+      await finish(back.page)
+      const after = await measure(back.page, 'Keep the switch small')
+      // The steps at the top of their view fold away, so what follows moves up.
+      assert.ok(after.top >= 0 && after.top <= before.top + 1,
+        `the message they were reading stays in view, no lower (${before.top} -> ${after.top})`)
+      assert.deepEqual([...following.errors, ...back.errors], [])
+    } finally {
+      await following.page.close()
+      await back.page.close()
+    }
+  })
+}
+
 for (const viewport of SIZES) {
   test(`opening and closing the block keeps its line in place, by keyboard (${viewport.width}px)`, { skip }, async () => {
     const page = await shell.browser.newPage({ viewport })

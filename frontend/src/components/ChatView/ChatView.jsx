@@ -7076,6 +7076,7 @@ export default function ChatView({
     const replyRoot = assistantReplyRoot(group.rows[0].message)
     // The running run is still writing this reply (see runningRoot).
     const continuingRun = !!runningRoot && replyRoot === runningRoot
+    const running = continuingRun || (active && activeAssistantIsStreaming)
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
     const last = active || (lastVisibleMessageIndex >= 0
@@ -7117,7 +7118,8 @@ export default function ChatView({
       liveQuestionId={answerableQuestionId}
       pendingQuestionRef={pendingQuestionRef}
       resumeCardRef={resumeCardRef}
-      isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
+      isStreaming={running && groupFooter?.state !== 'settled'}
+      running={running}
       isLastMsg={last}
       liveTail={liveTail}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}

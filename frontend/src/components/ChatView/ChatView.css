@@ -2501,6 +2501,8 @@
    reader's place holds; a step that stays (a failed service call) shows there. */
 .chat__reply-lead { align-self: stretch; min-width: 0; margin-bottom: var(--activity-block-gap, 8px); }
 .chat__reply-lead:empty { display: none; }
+/* Alone in its row, the next row's own space separates it from the answer. */
+.chat__reply-rows > :not(:last-child) .chat__reply-lead:not(:has(~ :not(:empty))) { margin-bottom: 0; }
 .chat__reply-fold-part { align-self: stretch; min-width: 0; }
 .chat__text ~ .chat__reply-fold-part:not(:empty),
 .chat__reply-fold-part:not(:empty) + .chat__text--assistant {

@@ -6,6 +6,8 @@
 // opens it while that reply is still running, streamed up to its answer (or
 // `?upto=N` steps, `window.next()` sending each next one; `?ask=1` ends the
 // stream on a question to the owner); `window.answer()` streams the answer
+// (`?cut=N`: a message arrived after N steps and the reply goes on below it;
+// the owner's, or with `&by=helper` a helper's result, which shows no row)
 // and `window.finish()` ends the run the way the server does (`done`, then
 // the saved reply). The test serves the picture. All content is invented.
 import { json, encode, eventStream, respond, respondStream, shellRead, systemStream } from './fakeShellServer.js'
@@ -105,20 +107,31 @@ let sentEvents = 0
 const ASK = { type: 'question', question_id: 'q-header', questions: [{ question: 'Keep the switch in the header, or move it to Settings?', options: [{ label: 'Header' }, { label: 'Settings' }] }] }
 
 const RUN = 'run-quiet'
+const cut = Number(params.get('cut')) || 0
+const SECTION = cut ? `${RUN}:assistant:1` : RUN
+export const STEER = 'Keep the switch small, please.'
+const steer = params.get('by') === 'helper'
+  ? { role: 'user', id: 'u-steer', cid: 'c-steer', content: 'Helper finished.', steered: true, hidden: true, kind: 'delegation_result' }
+  : { role: 'user', id: 'u-steer', cid: 'c-steer', content: STEER, steered: true, steered_owner: true }
 const replyStart = now - 120000
 let phase = params.get('state') === 'live' ? 'live' : 'done'
 let endedAt = now
 let live = null
 const system = systemStream()
 
-const saved = () => phase === 'live'
-  ? [...messages, { role: 'assistant', id: RUN, ts: replyStart, blocks: savedBlocks().slice(0, sentSteps) }]
-  : [...messages, { role: 'assistant', id: RUN, ts: replyStart, run_ended_ts: endedAt, blocks: savedBlocks() }]
+const saved = () => {
+  const blocks = phase === 'live' ? savedBlocks().slice(0, sentSteps) : savedBlocks()
+  const ended = phase === 'live' ? {} : { run_ended_ts: endedAt }
+  const section = (id, blocks) => ({ role: 'assistant', id, ts: replyStart, ...ended, blocks })
+  return [...messages, ...(cut
+    ? [section(RUN, blocks.slice(0, cut)), { ...steer, ts: now - 60000 }, section(SECTION, blocks.slice(cut))]
+    : [section(RUN, blocks)])]
+}
 const running = () => phase === 'live'
 const detail = () => ({
   ...chats[0], messages: saved(), offset: 0, total: saved().length, running: running(),
   run_id: running() ? RUN : null, run_status: running() ? 'running' : 'completed', runtime_revision: running() ? 3 : 4,
-  active_assistant_message_id: running() ? RUN : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running() ? SECTION : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: 1,
 })
 const runtime = () => {
@@ -130,9 +143,9 @@ window.streamOpens = 0
 const stream = () => eventStream(controller => {
   live = controller
   window.streamOpens += 1
-  controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: RUN }))
+  controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: SECTION }))
   // The final reply has not arrived yet: the run is still working.
-  for (const event of STEPS.slice(0, sentSteps).flatMap(stepEvents)) controller.enqueue(encode(event))
+  for (const event of STEPS.slice(cut, sentSteps).flatMap(stepEvents)) controller.enqueue(encode(event))
   // `?ask=1`: the run now waits on the owner's answer.
   if (params.get('ask')) controller.enqueue(encode(ASK))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))

@@ -3,12 +3,13 @@
 // (quietReply.fixture.jsx) that sends the reply one step at a time:
 // - nothing folds, and nothing already on screen moves or goes, while it runs;
 // - a dropped stream or a reload mid-run still shows everything;
+// - a message the owner sends mid-run folds nothing above it;
 // - a run waiting on the owner has not finished, so it has not folded.
 // quietReplyBlock.test.js holds what happens when the run ends.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedShell, settled } from './mountedShellHarness.js'
-import { SIZES, wheel, next, snapshot, near, livePages } from './quietReplyLivePage.js'
+import { SIZES, wheel, next, snapshot, near, ended, livePages } from './quietReplyLivePage.js'
 
 const shell = await mountedShell(() => 'quietReply.fixture.jsx', 'the mounted live quiet-reply test')
 const { skip } = shell
@@ -101,3 +102,33 @@ test('a run waiting on the owner has not finished: its work and the question bot
     await page.close()
   }
 })
+
+for (const viewport of SIZES) {
+  test(`a message sent mid-run leaves the work above it on screen until the run ends (${viewport.width}px)`, { skip }, async () => {
+    const { page, errors } = await open(viewport, 'cut=6&upto=9')
+    const above = page.locator('.chat__reply:visible', { hasText: 'mostly wiring' })
+    const folds = page.locator('.chat__reply-fold:visible')
+    try {
+      await wheel(page, 4000)
+      const message = page.locator('.chat__msg--user:visible', { hasText: 'Keep the switch small' })
+      assert.equal(await folds.count(), 0, 'nothing folds while the run goes on')
+      assert.equal(await above.getByText('Searched Memory').first().isVisible(), true)
+      await page.evaluate(() => window.answer())
+      await page.getByText('remembers your choice').first().waitFor({ timeout: 30000 })
+      await settled(page)
+      assert.equal(await folds.count(), 0)
+      const top = async () => (await message.boundingBox()).y
+      const before = await top()
+      await page.evaluate(() => window.finish())
+      await ended(page)
+      await settled(page)
+      assert.equal(await folds.count(), 2, 'both parts fold when it ends')
+      assert.equal(await page.getByText('Searched Memory').first().isVisible(), false, 'its steps are inside')
+      assert.equal(await above.isVisible(), true, 'what the agent said last before the message stays')
+      assert.ok(near(await top(), before), `the owner's message holds (${before} -> ${await top()})`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+}

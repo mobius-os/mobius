@@ -37,6 +37,9 @@ function AssistantReply({
   sealedSteerAssistant,
   chatId,
   isStreaming = false,
+  // The run writing this reply still works, though a message the owner sent
+  // meanwhile may have closed this section of it (then not `isStreaming`).
+  running = isStreaming,
   isLastMsg = true,
   liveTail = false,
   footer = null,
@@ -91,10 +94,10 @@ function AssistantReply({
   const activity = useMemo(() => presentAssistantActivity(proseRows, {
     activeIndex: liveActivityIndex, positions,
   }), [proseRows, liveActivityIndex, positions])
-  // Everything shows while the agent works; once it ends, its work folds into
-  // one block above the answer (see foldFinishedReply).
-  const plan = useMemo(() => (isStreaming ? null : foldFinishedReply(activity.rows)),
-    [activity.rows, isStreaming])
+  // Everything shows while the agent works; once its run ends, the work folds
+  // into one block above the answer (see foldFinishedReply).
+  const plan = useMemo(() => (running ? null : foldFinishedReply(activity.rows)),
+    [activity.rows, running])
   const rows = plan ? plan.rows : activity.rows
   const openingRows = useMemo(() => replyOpening(activity.rows.map(row => row.message)), [activity.rows])
   // Copy names this answer to ChatView's one handler, which builds the text

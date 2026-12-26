@@ -1943,10 +1943,11 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. While a reply runs the shell shows all its work; once it ends the
-work folds into one block above the answer, except a failed service or app
-call. A run ends at each such call and carries its tool and thought counts, so
-the block holds and counts the same steps before and after the reply is saved;
+message. While a run works the shell shows all its work, above a message the
+owner sent meanwhile too; once the run ends the work folds into one block above
+each answer, except a failed service or app call. An `activity` ends at each
+such call and carries its tool and thought counts, so the block holds and
+counts the same steps before and after the reply is saved;
 `backend/tests/fixtures/reply_moments.json` holds the cases both sides are
 tested against. Repeated steps are bounded by activity variety rather than raw
 call count. Only an explicit disclosure resolves that exact range through

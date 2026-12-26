@@ -1,6 +1,7 @@
 // When a run ends, all of a reply's work folds into one block above the answer
 // (foldFinishedReply), in the same real App as quietReplyLive.test.js:
 // - the block takes the work, a row the reader opened included;
+// - the answer keeps its place under it however many rows the reply spans;
 // - opening it changes nothing but the space right under it;
 // - a reader back in the work is left at the reply;
 // - words copied from it are the words selected;
@@ -97,6 +98,37 @@ test('a saved run inside the block reads its steps when opened, and stays open i
     await page.close()
   }
 })
+
+for (const viewport of SIZES) {
+  test(`the answer sits as close under the block when a helper's result split the reply (${viewport.width}px)`, { skip }, async () => {
+    const page = await shell.browser.newPage({ viewport })
+    const gap = async query => {
+      await page.goto(`${shell.origin}/shell/?chat=quiet&state=done${query}`)
+      await line(page).waitFor({ timeout: 60000 })
+      await settled(page)
+      const measured = () => page.evaluate(() => {
+        const reply = [...document.querySelectorAll('.chat__reply')].findLast(node => node.checkVisibility())
+        const answer = [...reply.querySelectorAll('.chat__text')].findLast(node => node.checkVisibility())
+        return answer.getBoundingClientRect().top - reply.querySelector('.chat__reply-fold').getBoundingClientRect().bottom
+      })
+      const closed = await measured()
+      await line(page).click()
+      await settled(page)
+      const opened = await measured()
+      // The chat remembers an open block; the next page starts closed too.
+      await line(page).click()
+      await settled(page)
+      return [closed, opened]
+    }
+    try {
+      const whole = await gap('')
+      const split = await gap('&cut=8&by=helper')
+      whole.forEach((space, at) => assert.ok(near(split[at], space), `${at ? 'open' : 'closed'}: ${split[at]} against ${space}`))
+    } finally {
+      await page.close()
+    }
+  })
+}
 
 test('a picture a step made stays on screen when the step folds', { skip }, async () => {
   const page = await shell.browser.newPage({ viewport: SIZES[0] })
