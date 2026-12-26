@@ -162,6 +162,21 @@ def mobius_runtime_path() -> Path:
   return next((path for path in candidates if path.is_file()), candidates[-1])
 
 
+def mobius_ui_path() -> Path:
+  """Locate the UI Kit apps import as ``@mobius/ui``.
+
+  Built from frontend/src/appkit/ by scripts/build-runtime.mjs and checked in
+  beside the frame runtime, with the same live-clone-first rule: a kit fix
+  reaches every app at its next compile (and at the boot-time rebuild a
+  revision bump triggers), not only after a new image.
+  """
+  candidates = [
+    Path(__file__).resolve().parents[2] / "frontend" / "public" / "mobius-ui.js",
+    Path("/app/shell-src/public/mobius-ui.js"),
+  ]
+  return next((path for path in candidates if path.is_file()), candidates[-1])
+
+
 def _package_root(specifier: str) -> str:
   """Return the package root for a supported bare import or subpath."""
   clean = specifier.removesuffix("/*")
@@ -248,6 +263,7 @@ def rolldown_command(
   """
   aliases = [
     ("mobius-runtime", str(mobius_runtime_path())),
+    ("@mobius/ui", str(mobius_ui_path())),
     *((specifier, str(path)) for specifier, path in runtime_library_aliases()),
   ]
   config = {
@@ -257,6 +273,7 @@ def rolldown_command(
     "sourceRoot": str(source_root),
     "nodeModules": str(runtime_node_path()),
     "mobiusRuntime": str(mobius_runtime_path()),
+    "mobiusUi": str(mobius_ui_path()),
     "runtimeInject": str(runtime_inject_path()),
     "banner": COMPILED_RUNTIME_BANNER,
     "aliases": aliases,
