@@ -240,6 +240,11 @@ def test_an_update_that_drops_the_permission_ends_the_access(remote, db):
   db.commit()
   assert remote.run("service").status_code == 403
   assert remote.devices().status_code == 422
+  # The owner's answer is theirs: declaring the permission again finds it.
+  app.capability_contract = _contract(use_devices=True)
+  db.commit()
+  assert {d["name"]: d["allowed"] for d in remote.devices().json()["devices"]} == {
+    "Mac": True, "Server": False}
 
 
 def test_deleting_the_app_stops_its_commands_and_forgets_the_device(remote):

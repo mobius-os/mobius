@@ -80,8 +80,8 @@ _FLAGS = (
   ("connect_manage", "connect_manage", "Manage paired computers",
    "Can pair, unpair and manage computers that run work for you."),
   ("use_devices", "use_devices", "Use your paired devices",
-   "Can see the names of the devices paired in Connect. It can run commands on "
-   "one only after you allow that device."),
+   "Can see the names of the devices paired in Connect, and run commands on the "
+   "ones you allow."),
   ("identity_manage", "identity_manage", "Manage your sign-in identity",
    "Can manage the mobius.you sign-in link and identity."),
   ("credits_manage", "credits_manage", "Manage your credits and earnings",

@@ -539,7 +539,7 @@ def end_app_access(host_id: str, install_id: str) -> None:
 
 
 def forget_app(install_id: str) -> None:
-  """End one app's access to every machine, before the app is deleted."""
+  """End one app's access to every machine, when the app is deleted or restored."""
   for host in _list_hosts():
     if install_id in (host.get("allowed_apps") or []):
       end_app_access(host["id"], install_id)

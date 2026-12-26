@@ -910,8 +910,9 @@ it, and an app restored from the trash must be allowed again. Source:
   unpairing and every other Connect route stay with `connect_manage`.
 - **Ending access takes effect at once.** After a withdrawal or deleting the
   app, the next command is refused and the running ones are asked to stop. An
-  update that drops the permission refuses the next command; one already
-  running ends by itself or at its timeout.
+  update that drops the permission refuses the next command, while one already
+  running ends by itself or at its timeout. The owner's answers stay: an update
+  that declares the permission again finds the same devices allowed.
 
 ## First-open consent for Store apps
 
