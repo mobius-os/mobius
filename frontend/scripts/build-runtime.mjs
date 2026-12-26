@@ -16,15 +16,26 @@ const frontendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const BUNDLES = [
   { input: 'src/runtime/index.js', output: 'public/mobius-runtime.js', label: 'mini-app runtime' },
   { input: 'src/publicHost/index.js', output: 'public/mobius-public-host.js', label: 'public app host' },
+  // The UI Kit apps import as '@mobius/ui'. React and the SDK icons stay
+  // bare imports: the app compiler resolves them to the one platform copy, so
+  // a kit app never carries a second React.
+  {
+    input: 'src/appkit/index.js',
+    output: 'public/mobius-ui.js',
+    label: 'mini-app UI kit',
+    external: ['react', 'react/jsx-runtime', 'react-dom', '@openai/apps-sdk-ui/components/Icon'],
+    jsx: true,
+  },
 ]
 
-async function buildBundle({ input, output, label }) {
+async function buildBundle({ input, output, label, external = [], jsx = false }) {
   const bundle = await rolldown({
     cwd: frontendDir,
     input,
     platform: 'browser',
     tsconfig: false,
-    transform: { target: 'es2022' },
+    external,
+    transform: jsx ? { target: 'es2022', jsx: 'react-jsx' } : { target: 'es2022' },
   })
   let result
   try {

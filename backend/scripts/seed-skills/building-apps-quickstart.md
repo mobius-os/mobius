@@ -95,7 +95,74 @@ export default function App({ appId, token }) {
 }
 ```
 
-Keep a single module-level stylesheet and render it once:
+Build the interface from the Möbius UI Kit. `@mobius/ui` is part of the
+platform, like `react`: the compiler bundles it into the app, so it works
+offline and needs no install. Its parts already follow the Möbius look (the
+live theme's colours, the shared corners, spacing, type, 44px targets, focus
+rings, reduced motion, keyboard and screen-reader behaviour). A theme change
+reaches every app at once; a kit fix reaches an app at its next apply.
+
+This is for new apps and new screens. Leave the look of an existing app alone
+unless its owner asked for a redesign: a small fix does not move it to the kit,
+even when `validate-app.py` says the app does not use it.
+
+```jsx
+import { useState } from 'react'
+import { Plus } from '@openai/apps-sdk-ui/components/Icon'
+import {
+  AppShell, AppHeader, ContentContainer, Section, Button, IconButton,
+  SearchField, List, ListRow, EmptyState,
+} from '@mobius/ui'
+
+export default function App() {
+  const [query, setQuery] = useState('')
+  const items = []
+  return (
+    <AppShell header={<AppHeader title="Reading list" subtitle="12 saved"
+      actions={<IconButton label="Add" icon={<Plus />} />} />}>
+      <ContentContainer>
+        <SearchField value={query} onChange={setQuery} placeholder="Search" />
+        <Section title="Saved">
+          {items.length
+            ? <List inset>{items.map(i => <ListRow key={i.id} title={i.title} chevron onClick={() => {}} />)}</List>
+            : <EmptyState title="Nothing saved yet" actions={<Button>Add a link</Button>}>Saved links show up here.</EmptyState>}
+        </Section>
+      </ContentContainer>
+    </AppShell>
+  )
+}
+```
+
+What the kit has (props are in `frontend/src/appkit/README.md`):
+
+- layout: `AppShell`, `AppHeader`, `PageHeader`, `ContentContainer`,
+  `Section`, `Stack`, `Grid`, `SplitPane`, `Toolbar`, `BottomNavigation`.
+  A screen opened from another one gives `AppHeader` a
+  `back={{ label: 'Lists', onClick }}` instead of a title and starts its
+  content with `<PageHeader large title=… />`. The button is all the kit
+  gives it: for the phone's Back, follow "Back-gesture support" in
+  `building-apps.md`;
+- controls: `Button`, `IconButton`, `Field`, `Input`, `Textarea`, `Select`,
+  `SearchField`, `Checkbox`, `RadioGroup`/`Radio`, `Switch`, `Slider`,
+  `SegmentedControl`, `Tabs`/`Tab`/`TabPanel`;
+- content: `Card`, `List`, `ListRow`, `Avatar`, `AppIcon`, `Badge`,
+  `StatusIndicator`, `Divider`, `Table`, `CodeBlock`, `FilePreview`;
+- overlays: `Modal`, `BottomSheet`, `ConfirmDialog`, `Popover`,
+  `DropdownMenu`, `ContextMenu`, `Tooltip`;
+- feedback: `useToast` (call it in a component inside `AppShell`, not in the
+  one that renders it), `Banner`, `Alert`, `Spinner`,
+  `Skeleton`, `ProgressBar`, `EmptyState`, `ErrorState`, `LoadingState`.
+
+Use a kit part wherever one fits; do not rebuild a header, button, search
+field, list row, tab bar, sheet or toast by hand. Write your own markup and
+CSS only for what makes the app itself: the board, the chart, the game, the
+player. To adjust a kit part, add your own class next to its `m-` class
+(your rule comes later in the page and wins at the same weight) rather than
+copying it. `validate-app.py` warns when an app redraws a kit part by hand or
+types raw colours and sizes.
+
+For the app's own parts, keep a single module-level stylesheet and render it
+once:
 
 ```jsx
 const CSS = `
@@ -163,7 +230,9 @@ A few defaults keep every app readable and operable:
 - **Reduced motion:** under `prefers-reduced-motion: reduce`, replace movement
   with an instant or opacity change, including JS-driven animation.
 - **Modals:** focus moves in and stays, Escape and Back close, and focus
-  returns to the opener (catalog Sheet).
+  returns to the opener. The kit's `Modal`, `BottomSheet` and `ConfirmDialog` do
+  all of it, Back included; a dialog of your own registers Back itself (catalog
+  Sheet).
 - **Dates and times:** format with `Intl` in the viewer's locale and time zone
   rather than a hardcoded locale.
 
