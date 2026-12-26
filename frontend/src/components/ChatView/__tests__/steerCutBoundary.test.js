@@ -40,7 +40,7 @@ function sliceBranch(source, fromNeedle, toNeedle) {
 }
 
 test('a steer has no duplicate accepted event beside its settlement outcomes', () => {
-  // The send's own 202 already carries `cut_deferred` + the still-queued row,
+  // The send's own 202 already carries the still-queued row,
   // so a second "accepted" SSE event would be a parallel channel reconciling
   // the same tray from the same pre-cut snapshot — racing the response it
   // duplicates. The steer wire has only terminal settlement outcomes: the
@@ -183,7 +183,7 @@ test('a deferred steer resolves only its OWN row, in any order', () => {
     "if (result?.status === 'steered') {",
     "if (result?.status === 'started') {",
   )
-  const deferred = sliceBranch(steeredBranch, 'if (result.cut_deferred) {', '} else {')
+  const deferred = sliceBranch(steeredBranch, '} else {', "if (result?.status === 'queued' ||")
   assert.match(
     deferred,
     /pendingQueue\.confirmQueued\(queuedMsg\.cid, \{/,
@@ -198,11 +198,6 @@ test('a deferred steer resolves only its OWN row, in any order', () => {
     !deferred.includes('forgetSendIntent'),
     'response and SSE delivery can race, so only the authoritative cut may '
     + 'consume the cid-keyed send intent',
-  )
-  assert.match(
-    steeredBranch,
-    /\} else \{[\s\S]*?pendingQueue\.cancelByCid\(queuedMsg\.cid\)/,
-    'an older immediate-cut response still drops the tray entry immediately',
   )
 })
 
@@ -221,7 +216,7 @@ test('every delayed send intent uses the same cid-keyed ledger', () => {
   assert.match(cut, /forgetSendIntent\(\{ cidList: steeredMessages\.map\(cidOf\) \}\)/)
 })
 
-test('every steered branch resolves the optimistic in-flight mark', () => {
+test('a steered response resolves the optimistic in-flight mark', () => {
   // `clearInFlight`'s fallthrough deliberately excludes `steered`, so a steered
   // branch that resolves nothing would leak the mark forever and every later
   // hydrate would preserve the row as a permanent ghost chip.
@@ -230,15 +225,8 @@ test('every steered branch resolves the optimistic in-flight mark', () => {
     "if (result?.status === 'steered') {",
     "if (result?.status === 'started') {",
   )
-  for (const resolver of [
-    /pendingQueue\.confirmQueued\(/,
-    /pendingQueue\.cancelByCid\(/,
-  ]) {
-    assert.match(steeredBranch, resolver)
-  }
-  // Neither resolver may sit behind a shape check on the response body: a
-  // stripped/older `pending_messages` must not leave the mark set.
-  const deferred = sliceBranch(steeredBranch, 'if (result.cut_deferred) {', '} else {')
+  // The confirmation may not sit behind a shape check on the response body.
+  const deferred = sliceBranch(steeredBranch, '} else {', "if (result?.status === 'queued' ||")
   const confirmAt = deferred.indexOf('pendingQueue.confirmQueued(')
   const guardAt = deferred.indexOf('Array.isArray(result.pending_messages)')
   assert.ok(guardAt >= 0 && confirmAt > guardAt)
@@ -256,7 +244,9 @@ test('the fast-forward path keeps an accepted deferred row hidden until the cut'
     'async function steerRowsImpl(steerRowsList, pressIntent = null) {',
     '\n  // STEER (fast-forward): inject the queued messages into the LIVE turn',
   )
-  const deferred = sliceBranch(ff, 'if (result.cut_deferred) {', '} else if (')
+  const deferred = sliceBranch(
+    ff, "if (result?.status === 'steered') {", "if (result?.status !== 'steered') {",
+  )
   assert.match(
     ff,
     /pendingQueue\.reserveForSteer\(consumePendingCids\)/,

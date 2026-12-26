@@ -331,9 +331,7 @@ The shell's `connectivityStore.js` owns reachability, service readiness, and
 restart observation together. A response proves reachability even when the
 service is not ready; delivery requires readiness and no unresolved restart.
 `/api/ready` and `server_restarting` carry the worker's boot identity so an old
-worker cannot acknowledge its own replacement. During a frontend-first
-upgrade, an identity-less legacy restart event can be completed by a ready
-response that includes the new boot-identity field. One response proves both
+worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
 Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
@@ -1945,8 +1943,13 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. Repeated steps are bounded by activity variety rather than raw call
-count. Only an explicit disclosure resolves that exact range through
+message. A run ends at every call the shell draws beside a reply's one
+"Working for" line (messages, Memory, notifications, failed service and app
+calls), and carries its tool and thought counts, so a saved reply keeps the
+line, count and rows it had live; `backend/tests/fixtures/reply_moments.json`
+holds the cases both sides are tested against. Repeated steps are bounded by
+activity variety rather than raw call count. Only an explicit disclosure
+resolves that exact range through
 `GET /api/chats/{id}/activity-detail`; the live assistant stays self-contained.
 Mounted runtime reconciliation uses `GET /api/chats/{id}/runtime`, whose ORM
 projection raiseloads every unrequested field. Both projections carry `updated_at` as the

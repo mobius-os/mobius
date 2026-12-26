@@ -210,8 +210,6 @@ def test_dependency_fingerprint_comes_from_the_image_rules():
 
   assert paths == sorted({
     "Dockerfile",
-    "backend/legacy_runtime/jose/__init__.py",
-    "backend/legacy_runtime/verify_jose.py",
     "backend/requirements.lock",
     "backend/requirements.txt",
     "frontend/package-lock.json",

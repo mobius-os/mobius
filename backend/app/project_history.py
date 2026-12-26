@@ -7,6 +7,8 @@ same: Möbius records a version
 
 - before an agent's turn, of what people changed since the last one, so the
   agent's own version holds only the agent's work;
+- before files are deleted through Möbius, of what they hold then
+  (``before_delete``), so undoing the delete brings all of it back;
 - when the turn ends (``turn``), named by the agent (``name_turn``); and
 - once people's own edits have been quiet for ``QUIET_S`` (``people_changed``).
 
@@ -47,10 +49,10 @@ not account for is the work of the agent whose turn it is.
 A member sees the versions made since they joined, no earlier one: when
 someone joins, whatever is not kept yet becomes a version first, and theirs
 start after it (``seen_from``). ``shared.json`` beside the repository holds
-where each member's start, and who wrote what is not kept yet. Losing it only
-starts them later.
+where each member's start, and what is known of the files not kept yet
+(``_Work``). Losing it only starts them later.
 
-``record`` and ``undo`` run under the project's source lock.
+``record``, ``before_delete`` and ``undo`` run under the project's source lock.
 """
 
 from __future__ import annotations
@@ -92,6 +94,7 @@ HISTORY_MAX_BYTES = 256 * 1024 * 1024
 VERSIONS_KEPT = 20
 OWNER = "owner"
 _BRANCH = "refs/heads/main"
+_NO_FILE = "000000"  # the mode Git gives a file that is not there
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _VERSION_ID = re.compile(r"[0-9a-f]{40}")
 # Git must keep every file byte for byte, whatever the project's own
@@ -402,12 +405,27 @@ def _trim(repo: Path) -> None:
       saved.unlink(missing_ok=True)
 
 
+_UNKNOWN = "?"
+_KEPT = "git:"
+
+
+@dataclass(eq=False)
+class _Work:
+  """One file since the last version, wherever it was moved: who changed it,
+  what it should hold by the change log, and the names it was moved away
+  from. What it holds is a content revision, the last version's own (``_KEPT``
+  and its Git id), None for no file, or ``_UNKNOWN``."""
+  by: dict[str, Actor]
+  holds: str | None
+  came_from: set[str] = field(default_factory=set)
+
+
 @dataclass
 class _Shared:
   """Whose work the project's next versions hold, and who may see which."""
   cursor: int | None = None  # the change log is read up to here
-  # Who wrote each file that no version holds yet.
-  pending: dict[str, list[Actor]] = field(default_factory=dict)
+  # What the log said, up to there, of each file that no version holds yet.
+  pending: dict[str, _Work] = field(default_factory=dict)
   # Each member's versions come after this one ("": all of them).
   members: dict[str, str] = field(default_factory=dict)
 
@@ -419,10 +437,11 @@ def _shared_file(project_id: str) -> Path:
 def _read_shared(project_id: str) -> _Shared:
   try:
     saved = json.loads(_shared_file(project_id).read_text(encoding="utf-8"))
-    return _Shared(
-      saved["cursor"], {path: [Actor(*by) for by in actors] for path, actors in saved["pending"].items()},
-      saved["members"],
-    )
+    holds, came_from = saved.get("holds", {}), saved.get("came_from", {})  # older files have neither
+    return _Shared(saved["cursor"], {
+      path: _Work({key: Actor(key, name) for key, name in by}, holds.get(path, _UNKNOWN), set(came_from.get(path, ())))
+      for path, by in saved["pending"].items()
+    }, saved["members"])
   except (OSError, ValueError, KeyError, TypeError):
     return _Shared()
 
@@ -435,14 +454,16 @@ def _write_shared(project_id: str, shared: _Shared) -> None:
   temp = target.with_suffix(".tmp")
   temp.write_text(json.dumps({
     "cursor": shared.cursor, "members": shared.members,
-    "pending": {path: [[actor.key, actor.name] for actor in actors] for path, actors in shared.pending.items()},
+    "pending": {path: [[actor.key, actor.name] for actor in work.by.values()] for path, work in shared.pending.items()},
+    "holds": {path: work.holds for path, work in shared.pending.items()},
+    "came_from": {path: sorted(work.came_from) for path, work in shared.pending.items() if work.came_from},
   }), encoding="utf-8")
   os.replace(temp, target)
 
 
 def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | None = None,
            busy: frozenset[str] = frozenset(), fallback: Actor | None = None, only: set[str] | None = None,
-           undoes: str | None = None) -> list[str]:
+           apart_from: str | None = None, undoes: str | None = None) -> list[str]:
   """Keep what is not kept yet of the project, a version for each person or
   agent, and return the new versions' ids.
 
@@ -450,9 +471,10 @@ def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | No
   project it is then the only one: others may be in the middle of theirs. In
   a private one only people's work is logged, and it is never half done.
   Without it, everyone's but those of ``busy`` (the actors whose agents are at
-  work). ``only`` limits it to some files, whoever wrote them. A file nobody
-  logged is by ``fallback``, or the owner. When someone joined since the last
-  version, everything is kept first: their versions start after it."""
+  work). ``only`` limits it to some files, whoever wrote them, except those
+  that ``apart_from`` alone did. A file nobody logged is by ``fallback``, or the
+  owner. When someone joined since the last version, everything is kept first:
+  their versions start after it."""
   staged = _stage(project.id, project.root)
   if staged is None and _tip(repository(project.id)):
     return []
@@ -460,31 +482,42 @@ def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | No
   repo, parent, tree = (staged.repo, staged.parent, staged.tree) if staged else (repository(project.id), None, None)
   changed = _changed(repo, parent, tree) if parent else {}
   aside = staged.seen.aside & changed.keys() if staged else frozenset()
-  writers, shared.cursor = _writers(project, shared, staged, changed, fallback or project.owner)
-  if aside and ".gitignore" in writers:
+  works, shared.cursor = _works(project, shared, staged, changed, fallback or project.owner)
+  if aside and ".gitignore" in works:
     # Who changed the rules also decided what they take in or leave out.
-    writers.update((path, writers[".gitignore"]) for path in aside)
+    for path in aside:
+      works[path].by = works[".gitignore"].by
     if only is not None and ".gitignore" in only:
       only = only | aside
+  if only is not None:
+    # One version holds the whole move: the file, and each name it left that
+    # nothing else has now.
+    for path, work in works.items():
+      move = {path, *(name for name in work.came_from & changed.keys() if changed[name][0] == _NO_FILE)}
+      if move & only:
+        only = only | move
   joined = [member for member in project.members if member not in shared.members] if only is None else []
 
   groups: list[tuple[list[Actor], list[str]]] = []
-  left = {path: actors for path, actors in writers.items() if only is None or path in only}
+  left = {
+    path: work.by for path, work in works.items()
+    if only is None or (path in only and work.by.keys() != {apart_from})
+  }
   def take(actor: Actor) -> None:
-    paths = [path for path, actors in left.items() if actor.key in {one.key for one in actors}]
+    paths = [path for path, by in left.items() if actor.key in by]
     if paths:
-      by = {actor.key: actor}
+      together = {actor.key: actor}
       for path in paths:
-        for one in left.pop(path):
-          by.setdefault(one.key, one)
-      groups.append((list(by.values()), paths))
+        for key, one in left.pop(path).items():
+          together.setdefault(key, one)
+      groups.append((list(together.values()), paths))
 
   if turn_of is not None:
     take(turn_of)
   if turn_of is None or joined or not project.shared:
     if not joined and only is None:
-      left = {path: actors for path, actors in left.items() if not busy & {actor.key for actor in actors}}
-    for actor in {actor.key: actor for actors in left.values() for actor in actors}.values():
+      left = {path: by for path, by in left.items() if not busy & by.keys()}
+    for actor in {key: actor for by in left.values() for key, actor in by.items()}.values():
       take(actor)
 
   made = []
@@ -500,14 +533,14 @@ def record(project: "Recorded", *, turn_of: Actor | None = None, title: str | No
     )
     made.append(parent)
     for path in paths:
-      del writers[path]
-  shared.pending = writers
+      del works[path]
+  shared.pending = works
   shared.members = {
     member: shared.members.get(member, parent or "") for member in project.members
     if member in shared.members or member in joined
   }
   _write_shared(project.id, shared)
-  if staged and staged.seen.aside != (waiting := aside & writers.keys()):
+  if staged and staged.seen.aside != (waiting := aside & works.keys()):
     _write_seen(project.id, replace(staged.seen, aside=waiting))
   if made:
     _tidy(repo)
@@ -520,10 +553,10 @@ def _changed(repo: Path, parent: str, tree: str) -> dict[str, tuple[str, str]]:
   return {path: tuple(entry.split(" ")[1:4:2]) for entry, path in zip(parts[::2], parts[1::2])}
 
 
-def _writers(project: "Recorded", shared: _Shared, staged: _Staged | None, changed: dict,
-             unlogged: Actor) -> tuple[dict[str, list[Actor]], int]:
-  """Who wrote each changed file since its last version, and how far the
-  change log was read for it."""
+def _works(project: "Recorded", shared: _Shared, staged: _Staged | None, changed: dict,
+           unlogged: Actor) -> tuple[dict[str, _Work], int]:
+  """What is known of each changed file since its last version, and how far
+  the change log was read for it."""
   from app import models
   from app.database import SessionLocal
   from app.project_activity import PROJECT_CHANGE_LIMIT
@@ -544,47 +577,33 @@ def _writers(project: "Recorded", shared: _Shared, staged: _Staged | None, chang
   if not changed:
     return {}, cursor
   works = _follow(project, shared, staged, rows, changed, unlogged if unlogged.is_agent and not project.shared else None)
-  return {path: works.get(path) or [unlogged] for path in changed}, cursor
+  for work in works.values():
+    work.by = work.by or {unlogged.key: unlogged}
+  return works, cursor
 
 
 def _by(project: "Recorded", row) -> Actor:
   return project.owner if row.actor_key == OWNER else Actor(row.actor_key, row.display_name)
 
 
-_UNKNOWN = "?"
-_KEPT = "git:"
-
-
-@dataclass(eq=False)
-class _Work:
-  """One file since the last version, wherever it was moved: who changed it,
-  and what it should hold by the change log. That is a content revision, the
-  last version's own (``_KEPT`` and its Git id), None for no file, or
-  ``_UNKNOWN``."""
-  by: dict[str, Actor]
-  holds: str | None
-
-
 def _follow(project: "Recorded", shared: _Shared, staged: _Staged, rows: list, changed: dict,
-            agent: Actor | None) -> dict[str, list[Actor]]:
-  """Who changed each file, following the change log from the last version. A
-  moved file takes its writers along, and its old name shares them, so that
-  one version holds the whole move. With ``agent``, one that writes the folder
-  directly, a file that holds something else than the log says is also its
-  work."""
+            agent: Actor | None) -> dict[str, _Work]:
+  """The work on each changed file, following the change log from the last
+  version. A moved file takes its writers along, and its old name shares them,
+  so that one version holds the whole move. With ``agent``, one that writes the
+  folder directly, a file that holds something else than the log says is also
+  its work."""
   from app.project_files import _within
   kept = {}
   for entry in filter(None, _git(staged.repo, "ls-tree", "-r", "-z", staged.parent).split("\0")):
     mode_kind_oid, path = entry.split("\t", 1)
     kept[path] = _KEPT + mode_kind_oid.split(" ")[2]
   works: dict[str, _Work] = {}
-  left: dict[str, list[_Work]] = {}  # an old name: what moved away from it
   into: list[tuple[str, Actor]] = []  # where something was moved, and by whom
 
   def work(path: str) -> _Work:
     if path not in works:
-      by = {actor.key: actor for actor in shared.pending.get(path, ())}
-      works[path] = _Work(by, _UNKNOWN if path in shared.pending else kept.get(path))
+      works[path] = shared.pending.get(path) or _Work({}, kept.get(path))
     return works[path]
 
   def files_in(folder: str) -> list[str]:  # or the file itself
@@ -600,7 +619,7 @@ def _follow(project: "Recorded", shared: _Shared, staged: _Staged, rows: list, c
         if agent and was.holds not in (_UNKNOWN, None):
           was.by.setdefault(agent.key, agent)
         moved.by = {**moved.by, **was.by, actor.key: actor}
-        left.setdefault(path, []).append(moved)
+        moved.came_from |= {path} | was.came_from
         works[path], works[to] = _Work({actor.key: actor}, None), moved
     elif row.kind == "path_deleted":
       for path in files_in(row.path):
@@ -627,17 +646,19 @@ def _follow(project: "Recorded", shared: _Shared, staged: _Staged, rows: list, c
         content = _KEPT + oid if oid else kept.get(path)
       if now.holds not in (_UNKNOWN, content):
         now.by.setdefault(agent.key, agent)
-  return {
-    path: list({key: actor for one in (works[path], *left.get(path, ())) for key, actor in one.by.items()}.values())
-    for path in changed
-  }
+  by = {path: dict(works[path].by) for path in changed}
+  for moved in works.values():
+    for name in moved.came_from & by.keys():
+      by[name].update(moved.by)
+  return {path: replace(works[path], by=by[path]) for path in changed}
 
 
 def _was(repo: Path, holds: str | None, revision: str | None) -> bool:
   """Whether a save that replaced ``revision`` found what the log said."""
   if holds is not None and holds.startswith(_KEPT):
-    holds = project_scan.revision_of(
-      app_git._run(repo, "cat-file", "blob", holds.removeprefix(_KEPT), text=False, read_only=True).stdout)
+    kept = app_git._run(repo, "cat-file", "blob", holds.removeprefix(_KEPT), text=False, check=False, read_only=True)
+    # Its version may have been let go meanwhile (``_trim``).
+    holds = _UNKNOWN if kept.returncode else project_scan.revision_of(kept.stdout)
   return holds in (_UNKNOWN, revision)
 
 
@@ -650,7 +671,7 @@ def _tree_with(repo: Path, parent: str, files: dict[str, tuple[str, str]]) -> st
   try:
     _git(repo, "read-tree", parent, env=env)
     _git(repo, "update-index", "--replace", "-z", "--index-info", env=env, input="".join(
-      f"{'0' if mode == '000000' else mode} {oid}\t{path}\0" for path, (mode, oid) in files.items()
+      f"{'0' if mode == _NO_FILE else mode} {oid}\t{path}\0" for path, (mode, oid) in files.items()
     ))
     return _git(repo, "write-tree", env=env).strip()
   finally:
@@ -1079,6 +1100,26 @@ async def _record(project: Recorded, *, turn_of: Actor | None = None, title: str
       announce(project.id)
   except Exception:
     log.exception("could not record a version of project %s", project.id)
+
+
+def before_delete(project_id: str, paths: set[str], *, turn_of: str | None = None) -> None:
+  """Keep what the files at ``paths`` hold now, whoever wrote them and however
+  recently: ``project_mutations.apply_changes`` removes them next. With
+  ``turn_of``, the agent whose turn removes them, what it alone wrote stays
+  part of that turn's version. Never stops the delete: without room, that
+  keeps its own copy or is refused."""
+  try:
+    if (project := recorded_project(project_id)) is None:
+      return
+    # In a private project nothing logged what the agent at work wrote (``undo``).
+    working = next(iter(_working.get(project.id, {}).values()), None)
+    fallback = working.actor if working and not project.shared else None
+    if record(project, only=paths, apart_from=turn_of, fallback=fallback):
+      announce(project.id)
+  except NoRoom:
+    log.warning("not enough free space to record project %s", project_id)
+  except Exception:
+    log.exception("could not record a version of project %s", project_id)
 
 
 async def catch_up(project: Recorded) -> None:

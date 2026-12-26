@@ -20,6 +20,9 @@ from pathlib import Path
 
 from PIL import Image, ImageColor
 
+# The logo as SVG and the scripts that draw it and export every image are kept in
+# pull request #3006, not here:
+# https://github.com/mobius-os/mobius/tree/8fbc4e5089dec0108a652b4f66f0a0dc87e6953c/assets/logo
 MARK_PATH = "icons/mark-512.png"
 
 # Served path -> square pixel size. The mark keeps its maskable safe-zone

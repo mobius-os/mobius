@@ -235,7 +235,7 @@ export const KIT_CSS = css`
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
   .m-check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent-fill, var(--accent)); cursor: inherit; }
-  .m-check[data-disabled] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
+  .m-check:has(:disabled) { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-radio-group { display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; min-width: 0; }
   .m-radio-group > legend { padding: 0; margin-bottom: 4px; font-size: var(--m-text-row, 13px); font-weight: var(--m-weight-medium, 500); }
 
@@ -249,8 +249,8 @@ export const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
-  .m-switch-row[data-disabled] { cursor: not-allowed; }
-  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-switch-row:has(.m-switch:disabled) { cursor: not-allowed; }
+  .m-switch-row:has(.m-switch:disabled) .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
@@ -311,8 +311,9 @@ export const KIT_CSS = css`
   /* A state inside the subtitle is part of that line of text. */
   .m-row__subtitle .m-status { gap: 7px; font: inherit; }
   .m-row[data-wrap] .m-row__title, .m-row[data-wrap] .m-row__subtitle { white-space: normal; }
-  .m-row__trail { flex: 0 1 auto; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
-  .m-row__chevron { width: 16px; height: 16px; color: var(--muted); }
+  .m-row__trail { flex: 0 1 auto; min-width: min-content; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+  .m-row__trail .m-status { overflow-wrap: break-word; }
+  .m-row__chevron { flex: none; width: 16px; height: 16px; color: var(--muted); }
 
   .m-avatar { flex: none; display: inline-grid; place-items: center; width: var(--m-avatar, 32px); height: var(--m-avatar, 32px); border-radius: 50%; overflow: hidden;
     background: var(--surface-2); color: var(--text); font-size: calc(var(--m-avatar, 32px) * 0.4); font-weight: var(--m-weight-semibold, 600); }
@@ -323,6 +324,8 @@ export const KIT_CSS = css`
 
   .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
+  /* A chosen row or card may have the same fill as these, so they step off it. */
+  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(.m-app-icon:not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }

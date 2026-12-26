@@ -14,10 +14,10 @@ from sqlalchemy.orm import Session
 
 from app import activity, app_consent, app_git, models, theme
 from app.app_capabilities import (
+  block_module_digest,
   device_asset_origins,
   named_asset_origins,
   normalize_runtime_capabilities,
-  passive_block_module_digest,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -413,9 +413,9 @@ def _frame_etag(
     parts.append(str(int(app.updated_at.timestamp() * 1_000_000)))
   # The frame embeds its passive-session admission, so a revoked or changed
   # admission must not revalidate as the cached frame.
-  passive = passive_block_module_digest(app)
-  if passive:
-    parts.append(f"p{passive[:16]}")
+  blocks = block_module_digest(app)
+  if blocks:
+    parts.append(f"p{blocks[:16]}")
   # The frame's policy names the app's direct origins, so a granted, widened
   # or withdrawn grant must not revalidate as the cached frame.
   if direct_origins:
@@ -524,7 +524,7 @@ def get_frame(
   # Per-app server-side substitution of the app/chat ids the runtime needs.
   html = html.replace(
     "var _FRAME_PASSIVE_BLOCK_DIGEST = null",
-    f"var _FRAME_PASSIVE_BLOCK_DIGEST = {json.dumps(passive_block_module_digest(app))}",
+    f"var _FRAME_PASSIVE_BLOCK_DIGEST = {json.dumps(block_module_digest(app))}",
   )
   html = html.replace(
     "var _FRAME_APP_ID = 'unknown'",

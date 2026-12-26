@@ -138,6 +138,22 @@ note_option_value() {
   return 0
 }
 
+# A URL may hold only ASCII, and curl sends other bytes as typed, which the
+# server refuses with a bare 400. Everything else in the target stays as is.
+percent_encode_non_ascii() {
+  local LC_ALL=C
+  local text="$1" encoded="" index byte
+  for ((index = 0; index < ${#text}; index++)); do
+    byte="${text:index:1}"
+    if [[ "$byte" == [$'\x80'-$'\xff'] ]]; then
+      printf -v byte '%d' "'$byte"
+      printf -v byte '%%%02X' "$((byte & 255))"
+    fi
+    encoded+="$byte"
+  done
+  printf '%s' "$encoded"
+}
+
 resolved=()
 has_body=false
 has_content_type=false
@@ -173,7 +189,7 @@ for argument in "$@"; do
       exit 2
     fi
     has_api_target=true
-    argument="${API_BASE_URL%/}$argument"
+    argument="${API_BASE_URL%/}$(percent_encode_non_ascii "$argument")"
   elif [[ "$argument" == http://* || "$argument" == https://* \
        || "$argument" == --url || "$argument" == --url=* ]]; then
     printf '%s\n' \

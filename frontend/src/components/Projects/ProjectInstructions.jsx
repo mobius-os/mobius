@@ -8,10 +8,9 @@
    files too, edited the same way; reference files have no screen of their
    own. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
-import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { keepProjectVersion, writeProjectFile } from '../../api/projectFiles.js'
@@ -20,6 +19,9 @@ import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { openSaves, saveTypedText, textRevision } from '../../lib/projectTextSave.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
+import Button from '../ui/Button.jsx'
+import Notice from '../ui/Notice.jsx'
+import SteadyTextarea from './SteadyTextarea.jsx'
 import './ProjectInstructions.css'
 
 // How long a 'Saved' note stays.
@@ -227,7 +229,9 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       })
       await fileQuery.refetch()
       const left = draftAfterSave(draftRef.current, saveId, sent, result)
-      setDraft(current => draftAfterSave(current, saveId, sent, result))
+      // Shown before the next key can land: typed into the text from before
+      // the save, it would take the other person's change out again.
+      flushSync(() => setDraft(current => draftAfterSave(current, saveId, sent, result)))
       setStatus(left ? '' : 'Saved')
       await onSaved?.()
     } catch (error) {
@@ -248,15 +252,15 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // Only a file that never loaded blocks the editor: a failed refresh keeps
   // the text box, and with it any draft, and says so beside it.
   if (loaded == null) {
-    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><button type="button" onClick={() => void fileQuery.refetch()}>Try again</button></div>
+    if (fileQuery.isError) return <div role="alert"><p className="projects-error">{fileQuery.error.message}</p><Button variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button></div>
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
   // A removed file has its own note, with what to do about it.
   const failed = !saving && !removed && draft?.error
   const message = failed || status || (dirty && !saving ? 'Unsaved changes' : '')
-  const saveButton = !readOnly && <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
-  const discardButton = draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>
+  const saveButton = !readOnly && <Button size="sm" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</Button>
+  const discardButton = draft != null && <Button size="sm" variant="outline" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</Button>
   // On a page of its own, the header has room for a word; why a save failed
   // sits above the text.
   const isPage = actionsNode !== undefined
@@ -266,7 +270,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       {refreshFailed && (
         <div className="knowledge__refresh-error" role="alert">
           <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
-          <button type="button" onClick={() => void fileQuery.refetch()}>Try again</button>
+          <Button size="sm" variant="outline" onClick={() => void fileQuery.refetch()}>Try again</Button>
         </div>
       )}
       {/* Kept in view beside Save on a page, so a long file never hides why it
@@ -278,12 +282,12 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         {!readOnly && removed && !saving && (
           <div className="knowledge__file-note" role="status">
             <span>This file was removed or renamed since you started. Your text is still here: copy it, or save it as a new file at <code>{path}</code>.</span>
-            <button type="button" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</button>
+            <Button size="sm" variant="outline" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</Button>
           </div>
         )}
         {pageNote && <div className="knowledge__file-note" role="alert">{failed}</div>}
       </div>
-      <textarea
+      <SteadyTextarea
         aria-label={label}
         value={value}
         rows={rows}
@@ -421,8 +425,8 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
       </ul>
       {!readOnly && (
         <form className="knowledge__actions" onSubmit={create}>
-          <input className="knowledge__name" aria-label="New skill name" placeholder="New skill name" value={name} maxLength={64} autoComplete="off" enterKeyHint="done" onChange={event => { setName(event.target.value); setError('') }} />
-          <button type="submit" disabled={!slug || busy}>{busy ? 'Adding…' : 'Add skill'}</button>
+          <input className="m-input knowledge__name" aria-label="New skill name" placeholder="New skill name" value={name} maxLength={64} autoComplete="off" enterKeyHint="done" onChange={event => { setName(event.target.value); setError('') }} />
+          <Button type="submit" size="lg" disabled={!slug || busy}>{busy ? 'Adding…' : 'Add skill'}</Button>
         </form>
       )}
       {error && <p className="projects-error" role="alert">{error}</p>}
@@ -465,7 +469,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   // keeps the editors mounted, so their drafts and the leave warning survive,
   // and shows the error with Try again above them.
   if (knowledge == null) {
-    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
+    if (query.isError) return <div role="alert"><p className="projects-error">{query.error.message}</p><Button variant="outline" onClick={() => query.refetch()}>Try again</Button></div>
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   return (
@@ -473,24 +477,20 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
       {query.isError && (
         <div className="knowledge__refresh-error" role="alert">
           <p className="projects-error">Couldn’t refresh this: {query.error.message} Your unsaved text is kept.</p>
-          <button type="button" onClick={() => void query.refetch()}>Try again</button>
+          <Button size="sm" variant="outline" onClick={() => void query.refetch()}>Try again</Button>
         </div>
       )}
       {knowledge.review_pending && (
-        <div className="knowledge__review" role="status">
-          <ShieldAlert size={18} aria-hidden="true" />
-          <span>
-            <strong>This project came from someone else, with its own instructions, memory or skills.</strong>
-            <small>{isOwner
+        <Notice tone="warning" className="knowledge__review" role="status" title="This project came from someone else, with its own instructions, memory or skills.">
+          <p>{isOwner
               ? `Möbius doesn’t give them to agents until you turn them on, because someone else wrote them. You can read them in Files first.${claudeLoadsSkills ? ' Claude’s own skill loading is on, so Claude can still find them in the files.' : ''}`
-              : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</small>
-          </span>
-          {isOwner && <button type="button" className="knowledge__primary" disabled={reviewBusy} onClick={async () => {
+              : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</p>
+          {isOwner && <Button size="sm" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
             try { setKnowledge(await jsonOrThrow(await api.projects.reviewKnowledge(projectId), 'Could not turn them on')) } catch (error) { setReviewError(error.message) } finally { setReviewBusy(false) }
-          }}>Use them</button>}
-          {reviewError && <p className="projects-error" role="alert">{reviewError}</p>}
-        </div>
+          }}>Use them</Button>}
+          {reviewError && <p className="settings-message settings-message--error" role="alert">{reviewError}</p>}
+        </Notice>
       )}
       <div hidden={view !== 'instructions'}>
       {shownInstructions !== currentInstructions && (
