@@ -27,3 +27,7 @@ button.app-extra-frame__start { color: var(--text); text-decoration: underline; 
 
 /* The frame is only a window onto what the app draws: the chat or sheet shows through. */
 .app-extra-frame .canvas-wrap, .app-extra-frame .canvas { background: transparent; }
+
+.new-chat-layer { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+.new-chat-layer.is-starting { visibility: hidden; }
+.new-chat-layer .canvas-wrap, .new-chat-layer .canvas { background: transparent; pointer-events: none; }

@@ -1,4 +1,5 @@
 import { trayHelpers } from './goalHelpers.js'
+import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
@@ -7369,6 +7370,11 @@ export default function ChatView({
             </div>
           )}
         </div>
+      )}
+      {!embedded && !readOnly && (
+        // Accepted or waiting to be sent, a first message may have no row yet.
+        <NewChatLayers text={input} hidden={hidden}
+          active={showEmpty && !hadMessagesRef.current && pendingQueue.pendingMessages.length === 0} />
       )}
       {showLoadError && (
         <div className="chat__empty-wrap">

@@ -2,8 +2,8 @@
    may report. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildExtras, NO_EXTRAS } from '../appExtras.js'
-import { createActiveFrames, frameReport, FRAME_HEIGHT } from '../frameExtra.js'
+import { buildExtras, NO_EXTRAS, runningLayers } from '../appExtras.js'
+import { createActiveFrames, frameReport, FRAME_HEIGHT, layerReport, layerScene } from '../frameExtra.js'
 import { appSlashCommands, matchSlashCommands } from '../../components/ChatView/slashCommands.js'
 
 const frame = { id: 'saver', title: 'Save', in: [] }
@@ -32,6 +32,39 @@ test('only what the server admits now is shown', () => {
   assert.equal(admitted.reply('notes', 'saver'), null, 'a component opened by a button is not for replies')
   assert.deepEqual(buildExtras([{ ...notes, contributes: null }]).actions('message'), [])
   assert.deepEqual(buildExtras([{ ...notes, deleted_at: 'now' }]).actions('message'), [])
+})
+
+test('an app draws over a new chat, and reads the words only with the owner’s permission', () => {
+  const sky = { id: 'sky', title: 'Sky', in: ['new-chat'] }
+  const snow = app('snow', { components: [sky] })
+  const grant = version => ({ ...snow, capability_contract: { runtime: { 'chat.draft.read': { version } } } })
+  assert.deepEqual(buildExtras([snow]).layers, [{ app: snow, component: sky, readsDraft: false }])
+  assert.equal(buildExtras([grant(1)]).layers[0].readsDraft, true)
+  assert.equal(buildExtras([grant(2)]).layers[0].readsDraft, false)
+  assert.deepEqual(buildExtras([notes, app('snow', { components: [sky], frame_digest: null })]).layers, [])
+  const report = (view, sessionId = 's') => layerReport({ type: 'moebius:app-block-state', sessionId, view }, 's')
+  assert.deepEqual([report({}), report({ done: true }), report({ declined: true })], [{ done: false }, { done: true }, { done: true }])
+  assert.deepEqual([report(null), report({}, 'other')], [null, null])
+})
+
+test('two drawings run, one per app, and the next app takes a place given up while writing', () => {
+  const sky = id => ({ id, title: 'Sky', in: ['new-chat'] })
+  const crowd = ['three', 'one', 'two'].map(slug => app(slug, { components: [sky('sky'), sky('rain')] }))
+  const { layers } = buildExtras(crowd)
+  assert.deepEqual(layers.map(layer => `${layer.app.slug}/${layer.component.id}`), ['one/sky', 'three/sky', 'two/sky'])
+  const running = ended => runningLayers(layers.map(({ app: { slug } }) => ({ id: slug })), ended).map(layer => layer.id)
+  assert.deepEqual(running([]), ['one', 'three'], 'by name')
+  assert.deepEqual(running([{ id: 'one', leaving: false }]), ['three', 'two'])
+  assert.deepEqual(running([{ id: 'one', leaving: true }]), ['three'], 'none starts during the goodbye')
+})
+
+test('without permission a drawing cannot work the words out', () => {
+  const scene = { width: 400, composer: { left: 0, right: 400, top: 700 }, caret: { x: 40.5, y: 720 }, edits: 11, empty: false, text: 'hello', leaving: false }
+  assert.equal(layerScene(scene, true), scene)
+  const told = layerScene(scene, false)
+  assert.deepEqual(told, { width: 400, composer: scene.composer, edits: 2, empty: false, leaving: false })
+  const next = { ...scene, caret: { x: 48, y: 720 }, edits: 12, text: 'hello!' }
+  assert.deepEqual(layerScene(next, false), told, 'the next key tells it nothing')
 })
 
 test('message-box buttons are commands too, after Möbius’s own', () => {
