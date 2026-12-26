@@ -22,16 +22,16 @@ export default function useNotificationCenter(queryClient) {
   // can acknowledge notices, once its DOM is attached.
   const displayed = open && trayMounted
   const trayRef = useCallback(node => setTrayMounted(Boolean(node)), [])
-  const openRef = useRef(open)
   const rootRef = useRef(null)
   const bellRef = useRef(null)
-  openRef.current = open
 
   const unreadQuery = notificationQueries.unreadCount.useQuery()
   const newQuery = notificationQueries.newCount.useQuery()
-  // Read before the tray opens, so its approvals line is there from the first
-  // frame and never pushes the notifications down.
+  // Read before the tray opens and kept current while it is closed, so the
+  // approvals line and the newest notifications are there from the first frame
+  // and nothing pushes them down.
   notificationQueries.approvals.useQuery()
+  notificationQueries.list.useQuery()
   const session = useSessionNotices(displayed)
   const unreadCount = (unreadQuery.data ?? 0) + session.unreadCount
   const newCount = (newQuery.data ?? 0) + session.newCount
@@ -125,7 +125,7 @@ export default function useNotificationCenter(queryClient) {
   const reconcile = useCallback(() => {
     notificationQueries.unreadCount.invalidate(queryClient)
     notificationQueries.newCount.invalidate(queryClient)
-    if (openRef.current) notificationQueries.list.invalidate(queryClient)
+    notificationQueries.list.invalidate(queryClient)
   }, [queryClient])
   const onCreated = useCallback(() => {
     notificationQueries.unreadCount.invalidate(queryClient)

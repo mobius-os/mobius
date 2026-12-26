@@ -41,17 +41,17 @@ after(async () => {
   if (cacheDir) await rm(cacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function visit(t, mode) {
+async function visit(t, mode, history = () => []) {
   const context = await browser.newContext({ viewport: { width: 390, height: 797 } })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   const release = Promise.withResolvers()
   t.after(async () => { release.resolve(); await context.close() })
   let seen = 0
-  await page.route(url => url.pathname.startsWith('/api/'), route => {
+  await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/notifications/seen-all') seen += 1
-    const json = path === '/api/notifications' ? [] : { count: seen ? 0 : 1 }
+    const json = path === '/api/notifications' ? await history() : { count: seen ? 0 : 1 }
     return route.fulfill({ json })
   })
   await page.route('**/NotificationsView.jsx*', async route => {
@@ -113,19 +113,42 @@ test('mounting the tray acknowledges notices already present or arriving during 
 })
 
 test('a slow history shows no loading words, and is marked busy until it arrives', { skip }, async t => {
-  const { page, bell, panel } = await visit(t, 'allow')
   const history = Promise.withResolvers()
-  t.after(() => history.resolve())
-  await page.route(url => url.pathname === '/api/notifications', async route => {
-    await history.promise
-    await route.fulfill({ json: [] })
-  })
+  t.after(() => history.resolve([]))
+  const { bell, panel } = await visit(t, 'allow', () => history.promise)
   await bell.click()
   const busy = panel.locator('.notifications__content[aria-busy="true"]')
   await busy.waitFor()
   assert.doesNotMatch(await panel.innerText(), /loading/i)
-  history.resolve()
+  history.resolve([])
   await busy.waitFor({ state: 'detached' })
+})
+
+test('the first open paints the tray and its newest notifications at once, without a loading line', { skip }, async t => {
+  const row = title => ({ id: title, title, source_type: 'agent', sent_at: '2026-10-12T12:00:00Z', read_at: null })
+  let rows = [row('Before')]
+  const { page, bell } = await visit(t, 'allow', () => rows)
+  // The idle download; importing it again waits until it has run.
+  await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/NotificationsView.jsx')))
+  await page.evaluate(() => import('/src/components/NotificationsView/NotificationsView.jsx'))
+  // An arrival while the tray is closed is there on opening too.
+  rows = [row('Arrived while closed'), ...rows]
+  const refreshed = page.waitForResponse(async response => new URL(response.url()).pathname === '/api/notifications'
+    && (await response.text()).includes('Arrived while closed'))
+  await page.evaluate(() => window.trayTest.arrival())
+  await refreshed
+  await page.evaluate(() => new Promise(resolve => requestIdleCallback(resolve)))
+  const opened = await bell.evaluate(async button => {
+    let fallback = false
+    const watch = new MutationObserver(() => { fallback ||= Boolean(document.querySelector('.lazy-panel-status')) })
+    watch.observe(document.body, { subtree: true, childList: true })
+    button.click()
+    await new Promise(requestAnimationFrame)
+    watch.disconnect()
+    return { fallback, text: document.querySelector('#notification-preview')?.innerText ?? '' }
+  })
+  assert.equal(opened.fallback, false)
+  for (const title of ['Before', 'Arrived while closed']) assert.ok(opened.text.includes(title), title)
 })
 
 // Search and the shortcut list download when first opened. A download that
