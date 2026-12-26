@@ -9,7 +9,7 @@ and force failure modes.
 
 import asyncio
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import json
@@ -31,6 +31,7 @@ from app import (
   transcript_rows,
 )
 from app.config import get_settings
+from app.timeutil import now_naive_utc
 from test_app_fixtures import accept_app_consent, create_local_app
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
@@ -4366,6 +4367,96 @@ def _prepare_conflict_resolver_apps(client, auth, suffixes):
     assert updated.json()["mode"] == "conflict"
     apps.append((installed.json()["id"], app_dir, manifest["name"]))
   return apps
+
+
+def test_update_check_reports_the_live_chat_working_on_a_pending_update(
+  client, auth, bypass_url_validation, monkeypatch,
+):
+  """The Store says who works on a blocked update, and when that chat waits
+  for the owner; an app checking only itself hears nothing of the chat."""
+  from app.auth import create_app_token
+  from app.database import SessionLocal
+
+  async def start_turn(*_args, **_kwargs):
+    return True
+
+  monkeypatch.setattr("app.routes.apps._start_conflict_resolver_turn", start_turn)
+  running = set()
+  monkeypatch.setattr("app.chat.is_chat_running", running.__contains__)
+  app_id, _dir, _name = _prepare_conflict_resolver_apps(client, auth, ("live",))[0]
+
+  def resolver(headers=auth):
+    response = client.get(f"/api/apps/{app_id}/update-check", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["pending_update_state"] == "needs_resolution"
+    return response.json()["resolver"]
+
+  assert resolver() is None
+  opened = client.post(f"/api/apps/{app_id}/conflict-resolver-chat", headers=auth)
+  assert opened.status_code == 200, opened.text
+  chat_id = opened.json()["chat_id"]
+  def says(handoff, **flags):
+    return {"chat_id": chat_id, "handoff": handoff, "running": False,
+            "awaiting_owner": False, "needs_owner": False, **flags}
+
+  assert resolver() == says("none")
+
+  running.add(chat_id)
+  assert resolver() == says("working", running=True)
+
+  # Stopped at a usage limit: it is not working, and by default only the
+  # owner's Resume in that chat moves it.
+  running.clear()
+  with SessionLocal() as db:
+    db.add(models.ChatRun(
+      id="resolver-run", chat_id=chat_id, status="parked", park_reason="limit",
+      parked_until=now_naive_utc() + timedelta(days=2),
+    ))
+    db.commit()
+  assert resolver() == says("recovery")
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, "resolver-run").status = "completed"
+    db.commit()
+
+  # Its turn ended on a saved wait it continues from by itself.
+  with SessionLocal() as db:
+    db.add(models.ChatWait(
+      id="resolver-wait", chat_id=chat_id, description="the build",
+      kind="timer", status="armed", next_check_at=now_naive_utc() + timedelta(hours=1),
+      deadline_at=now_naive_utc() + timedelta(hours=1),
+    ))
+    db.commit()
+  assert resolver() == says("automatic")
+  with SessionLocal() as db:
+    db.delete(db.get(models.ChatWait, "resolver-wait"))
+    db.commit()
+
+  with SessionLocal() as db:
+    db.get(models.Chat, chat_id).pending_question_id = "question-1"
+    db.commit()
+  waiting = says("owner_input", awaiting_owner=True, needs_owner=True)
+  assert resolver() == waiting
+
+  monkeypatch.setattr("app.app_consent.session_valid", lambda *_args: True)
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).one()
+    token = create_app_token(app_id, owner.username, owner.token_epoch)
+  as_app = {"Authorization": f"Bearer {token}"}
+  assert resolver(as_app) is None
+  with SessionLocal() as db:
+    db.get(models.App, app_id).manage_apps = True
+    db.commit()
+  assert resolver(as_app) == waiting
+
+  # A chat left over from an earlier release of the update is not this one's.
+  with SessionLocal() as db:
+    db.get(models.App, app_id).conflict_resolver_upstream_commit = "0" * 40
+    db.commit()
+  assert resolver() is None
 
 
 def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(

@@ -312,6 +312,31 @@ async def test_a_shared_browser_guest_cannot_mute(client, auth, chat, db, run_au
 
 
 @pytest.mark.asyncio
+async def test_a_muted_request_stops_the_store_asking_about_a_blocked_update(
+  client, auth, chat, db, run_auth, monkeypatch,
+):
+  """The Store asks for the owner while the chat list does, and still knows
+  that the chat fixing the update waits for an answer afterwards."""
+  from app.routes import apps
+  chat_id = await _shown_two(db, chat, monkeypatch)
+  app = models.App(name="Blocked", slug="blocked", description="", jsx_source="",
+                   source_dir="/data/apps/blocked", conflict_resolver_chat_id=chat_id,
+                   conflict_resolver_upstream_commit="a" * 40)
+  db.add(app)
+  db.commit()
+  app_id = app.id
+
+  def resolver():
+    get_writer().submit(Barrier()).result(timeout=5)
+    found = apps._pending_update_resolver(app_id, "a" * 40)
+    return found.handoff, found.awaiting_owner, found.needs_owner
+
+  assert resolver() == ("owner_input", True, True)
+  assert _mute(client, auth, chat_id).status_code == 200
+  assert resolver() == ("owner_input", True, False)
+
+
+@pytest.mark.asyncio
 async def test_a_muted_request_keeps_a_review_chats_next_move(
   client, auth, chat, db, run_auth, monkeypatch,
 ):

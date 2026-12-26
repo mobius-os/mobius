@@ -737,6 +737,22 @@ class UpdateCandidateRejection(BaseModel):
   message: str
 
 
+class UpdateResolverOut(BaseModel):
+  """The chat fitting a pending update around the owner's changes, live now.
+
+  ``handoff`` is the chat list's word for what moves the chat next: "working",
+  "automatic" (it goes on by itself, after a helper, a wait or a limit),
+  "owner_input", "recovery" (the owner has to press Resume there), "blocked",
+  "on_hold", or "none" when nothing will. The flags read as in an app's chat
+  list: ``running`` is a live turn, ``awaiting_owner`` a question the owner
+  has not answered, and ``needs_owner`` one they have not set aside either."""
+  chat_id: str
+  handoff: str
+  running: bool
+  awaiting_owner: bool
+  needs_owner: bool
+
+
 class UpdateCheckOut(BaseModel):
   """Git-native update detection: fetched upstream source vs recorded upstream.
 
@@ -761,6 +777,9 @@ class UpdateCheckOut(BaseModel):
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
   needs_resolution: bool = False
+  # The chat bound to this pending update; null when none was opened for it.
+  # Only the owner and an app manager are told.
+  resolver: UpdateResolverOut | None = None
   upstream_version: str | None = None
   local_version: str | None = None
   # The recorded pristine source base. This is a real upstream Git commit for
