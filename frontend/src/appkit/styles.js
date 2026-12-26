@@ -325,7 +325,7 @@ export const KIT_CSS = css`
   .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
   /* A chosen row or card may have the same fill as these, so they step off it. */
-  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(.m-app-icon:not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
+  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(:is(.m-app-icon, .m-avatar):not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
@@ -356,6 +356,7 @@ export const KIT_CSS = css`
   .m-code__head > span { min-width: 0; overflow-wrap: anywhere; }
   .m-code__head > .m-btn { flex: none; }
   .m-code pre { margin: 0; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 20px; white-space: pre; tab-size: 2; }
+  .m-code pre:focus-visible { outline-offset: -2px; }
 
   .m-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2, 8px) var(--m-space-3, 12px); min-height: 56px; padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); min-width: 0; }
   .m-file__thumb { flex: none; width: 40px; height: 40px; border-radius: var(--m-radius-control, 8px); background: var(--surface-2); display: grid; place-items: center; overflow: hidden; color: var(--muted); font-size: var(--m-fs-12, 12px); font-weight: 600; text-transform: uppercase; }
@@ -480,5 +481,7 @@ export const KIT_CSS = css`
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
     .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+    .m-progress { border: 1px solid ButtonText; }
+    .m-progress__bar { background: Highlight; }
   }
 `
