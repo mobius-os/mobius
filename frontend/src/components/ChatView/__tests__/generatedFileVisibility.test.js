@@ -38,6 +38,9 @@ const { default: AssistantReply } = await vite.ssrLoadModule(
 const { assistantReplyGroups } = await vite.ssrLoadModule(
   '/src/components/ChatView/assistantReplies.js',
 )
+const { persistDisclosureOpen } = await vite.ssrLoadModule(
+  '/src/components/ChatView/disclosureState.js',
+)
 
 after(() => vite.close())
 
@@ -279,6 +282,7 @@ for (const isStreaming of [true, false]) {
       type: 'tool', tool: 'PeerMessage', tool_use_id: 'peer-review',
       status: 'done', input: '', output: '',
     }
+    persistDisclosureOpen('chat-generated-file', 'assistant-file:reply-fold', !isStreaming)
     const html = renderToStaticMarkup(createElement(AssistantReply, {
       replyGroup: assistantReplyGroups([generatedMessage]).get(0),
       activeMirrorMsg: { ...generatedMessage, blocks: [peer, ...rawBlocks] },
@@ -290,9 +294,11 @@ for (const isStreaming of [true, false]) {
       }],
       chatId: 'chat-generated-file', isStreaming,
     }))
-    // Live, the peer step names the stretch; finished, the reply's block counts
-    // it with the command.
-    assert.match(html, isStreaming ? /Exchang(?:ing|ed) messages/i : /Worked · 2 steps/)
+    // The message shows in both; finished, it is in the reply's block (open
+    // here), whose line counts the command alone.
+    assert.match(html, /Exchang(?:ing|ed) messages/i)
+    if (!isStreaming) assert.match(html, /Worked · 1 step</)
+    persistDisclosureOpen('chat-generated-file', 'assistant-file:reply-fold', false)
     assert.equal(html.includes('chat__attach-file'), !isStreaming)
   })
 }
