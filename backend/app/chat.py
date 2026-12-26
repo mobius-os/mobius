@@ -3657,10 +3657,8 @@ def _message_for_room(
   separate rows, from the one named ``cid`` on."""
   from app.room_files import text_for_room
   first = transcript_rows.client_message_seq(db, chat_row, cid) if cid else None
-  if first is None:
-    return content
-  return text_for_room(
-    db, chat_row.id, transcript_rows.history(chat_row)[first:], content, files)
+  rows = [] if first is None else transcript_rows.history(chat_row)[first:]
+  return text_for_room(db, chat_row.id, rows, content, files)
 
 
 def _reseed_context(chat_id: str, resumed_context: str | None,
@@ -7004,7 +7002,7 @@ async def _run_chat_impl_with_db(
     room_place = project_agent_access.place_in_room(
       db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
     from app.room_files import given_files
-    room_files = given_files(db, chat_row, first=room_unseen)
+    room_files = given_files(db, chat_row, first=room_unseen, cid=messages[-1].cid)
     raw_user_message = user_message = _message_for_room(
       db, chat_row, messages[-1].cid, raw_user_message, room_files)
   # A retired session is not resumed: its own history would keep the model

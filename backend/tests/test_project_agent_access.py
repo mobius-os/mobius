@@ -296,8 +296,9 @@ def test_the_project_prompt_states_its_reach(tmp_path):
   assert "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1):
-  """One turn: a new message, or what waits in the queue."""
+async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1, start=None):
+  """One turn: a new message, what waits in the queue, or what the writer
+  command ``start`` builds for its run id."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_writer import Barrier, PromotePending, StartTurn, get_writer
@@ -323,7 +324,8 @@ async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1):
   monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
   monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
   run_id = str(uuid.uuid4())
-  started = get_writer().submit(PromotePending(chat_id=chat_id, run_token=run_id) if queued else StartTurn(
+  started = get_writer().submit(start(run_id) if start else PromotePending(
+    chat_id=chat_id, run_token=run_id) if queued else StartTurn(
     chat_id=chat_id, run_token=run_id,
     user_msg={"role": "user", "content": "Look.", "ts": ts, "cid": f"m-{run_id}"},
     title_source="Look.", default_provider="claude",

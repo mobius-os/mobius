@@ -50,9 +50,12 @@ def _given_with(db: Any, chat_id: str, rows: Iterable[dict]) -> set[str]:
           for name in attachment_names(answer_for_agent(db, chat_id, row).get("attachments"))}
 
 
-def given_files(db: Any, chat: Any, *, first: int) -> set[str]:
+def given_files(db: Any, chat: Any, *, first: int, cid: str | None) -> set[str]:
   """The files of the messages the agent got, from transcript row ``first`` on
-  (``unseen_messages``), this turn's own included."""
+  (``unseen_messages``), and of this turn's own, from the row named ``cid`` on:
+  a resumed turn carries rows saved before it."""
+  own = transcript_rows.client_message_seq(db, chat, cid) if cid else None
+  first = first if own is None else min(first, own)
   return _given_with(db, chat.id, transcript_rows.attachment_bodies(db, chat, first=first))
 
 

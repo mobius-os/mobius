@@ -4,13 +4,19 @@ answers; the owner still sees and answers them, and an agent they trust again
 gets them back."""
 
 import re
+from datetime import timedelta
 
 import pytest
 
-from app import models, owner_input_requests as requests, project_agent_access, transcript_rows
-from app.chat_writer import AppendPending, get_writer
+from app import (
+  chat as chat_module, models, owner_input_requests as requests, project_agent_access, transcript_rows,
+)
+from app.chat_writer import (
+  AppendPending, RecoverWedgedRun, StartContinuation, StartTurn, get_writer,
+)
 from app.compaction_context import compaction_context
 from app.routes.chats_stream import _content_with_uploads
+from app.timeutil import now_naive_utc
 from tests.goal_fixtures import persist_goal_fixture
 from tests.owner_input_fixtures import item
 from tests.test_project_agent_access import (
@@ -263,6 +269,64 @@ async def test_a_file_sent_into_a_running_turn_is_given_to_the_room(client, auth
   assert "SECRET" not in steered and f"→ {room.uploads / 'plan.txt'} (" in steered
   assert "attached to this message" in steered
   assert [path.name for path in room.uploads.iterdir()] == ["plan.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", ["by the owner", "by itself"])
+@pytest.mark.parametrize("first", [True, False])
+async def test_a_turn_paused_before_it_started_still_gets_its_file(
+  client, auth, db, monkeypatch, first, resumed,
+):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+
+  def message(name):
+    _upload(client, auth, chat, name)
+    db.expire_all()
+    files = [{"name": name}]
+    return {"role": "user", "cid": name, "ts": 5, "attachments": files,
+            "content": _content_with_uploads(db.get(models.Chat, chat.id), f"Read {name}.", files)}
+
+  def start(name):
+    sent = message(name)
+    return lambda run_id: StartTurn(chat_id=chat.id, run_token=run_id, user_msg=sent)
+
+  def replied(ts):  # as every turn that reached its agent
+    db.expire_all()
+    transcript_rows.append(db, db.get(models.Chat, chat.id), {
+      "role": "assistant", "id": f"reply-{ts}", "content": "Done.", "ts": ts})
+    db.commit()
+
+  await _run_turn(chat.id, monkeypatch, start=start("SECRET.txt"))
+  replied(6)
+  _share(client, auth, project["id"])
+  if not first:
+    await _run_turn(chat.id, monkeypatch)
+    replied(7)
+  get_writer().submit(start("plan.txt")("paused")).result(timeout=5)
+  due = now_naive_utc() + timedelta(seconds=60)
+  get_writer().submit(RecoverWedgedRun(
+    chat_id=chat.id, run_token="paused", parked_until=due, park_reason="storage",
+    interruption_block=chat_module._park_event("Waiting for space.", due, "storage"),
+  )).result(timeout=5)
+
+  def resume(run_id):
+    if resumed == "by the owner":
+      return StartTurn(chat_id=chat.id, run_token=run_id, resume_run_id="paused", owner_input=True, user_msg={
+        "role": "user", "content": "", "kind": "continuation", "continuation_reason": "manual",
+        "cid": "resume", "ts": 10})
+    return StartContinuation(chat_id=chat.id, run_token=run_id, root_run_id="paused", cid="resume",
+                             reason="storage", supersedes_run_token="paused")
+
+  if resumed == "by itself":
+    db.expire_all()
+    db.get(models.ChatRun, "paused").status = "resume_pending"
+    db.commit()
+  told = await _run_turn(chat.id, monkeypatch, start=resume)
+  assert "Read plan.txt." in told["user_message"] and "- plan.txt → " in told["user_message"]
+  assert "SECRET" not in _told(told) and _given(told) == {"plan.txt"}
+  later = await _run_turn(chat.id, monkeypatch)
+  assert "SECRET" not in _told(later) and _given(later) == {"plan.txt"}
 
 
 def test_a_rooms_edits_never_reach_an_earlier_request(client, auth, db):
