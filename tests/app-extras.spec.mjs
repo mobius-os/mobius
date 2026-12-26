@@ -28,14 +28,21 @@ attachCleanup()
 let token
 const install = (request, manifest, capabilities = {}) => applyApp(request, token, {
   slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
-  capabilities: { 'chat.blocks.passive': { version: 1 }, ...capabilities }, manifest,
+  capabilities: { 'chat.blocks.passive': { version: 1 }, ...capabilities },
+  manifest: { source_files: ['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'], ...manifest },
+  files: Object.fromEntries(['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'].map(name => [name, read(name)])),
 })
 
-async function setUp(page, request, capabilities) {
+const everything = JSON.parse(read('contributes.json'))
+// A drawing goes over Möbius's own start screen here, not the app's.
+const drawing = { ...everything, parts: [] }
+
+async function setUp(page, request, { capabilities, contributes = everything } = {}) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) }, capabilities)
-  expect(app.contributes.frame_digest).toBeTruthy()
+  const { app } = await install(request, { contributes }, capabilities)
+  expect(app.contributes.parts.map(entry => entry.part)).toEqual(contributes.parts.map(entry => entry.part))
+  return `${app.id}:${app.contributes.page_version}`
 }
 
 // What it adds shows in every chat, so it is taken back for the tests after these.
@@ -44,7 +51,7 @@ test.afterEach(async ({ request }) => {
   expect(app.contributes).toBeNull()
 })
 
-async function openChat(page, assistant) {
+async function openChat(page, assistant, query = '', state = {}) {
   await page.route(/\/api\/chats(?:\?.*)?$/, route => route.request().method() !== 'GET' ? route.fallback()
     : route.fulfill({ json: [{
       id: CHAT_ID, title: 'Extras', created_at: '2026-10-23T00:00:00Z', updated_at: '2026-10-23T00:00:00Z',
@@ -56,12 +63,12 @@ async function openChat(page, assistant) {
         { id: `u${index}`, role: 'user', content: `Question ${index}`, ts: 1700000000000 + index * 2, blocks: [] },
         { id: `a${index}`, role: 'assistant', content, ts: 1700000000001 + index * 2, blocks: [] },
       ]),
-      total: assistant.length * 2, offset: 0, ...runtimeSnapshot(),
+      total: assistant.length * 2, offset: 0, ...runtimeSnapshot(), ...state,
     } }))
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => route.fulfill({ status: 204, body: '' }))
-  await page.goto(`${BASE}/shell/?chat=${CHAT_ID}`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${BASE}/shell/?chat=${CHAT_ID}${query}`, { waitUntil: 'domcontentloaded' })
   const chat = page.locator('[data-chat-surface="painted"]')
-  await expect(chat.locator('.chat__reply')).toHaveCount(assistant.length)
+  await expect(chat.locator('.chat__reply:not(.chat__reply--foot)')).toHaveCount(assistant.length)
   return chat
 }
 
@@ -193,6 +200,16 @@ test('a window opened from the sidebar closes when its component opens something
   await expect(page.frameLocator('iframe').getByText('Open', { exact: true })).toBeVisible()
 })
 
+test('an app’s reply is drawn once when open questions sit between the answer and its footer', async ({ page, request }) => {
+  await setUp(page, request, { contributes: { parts: [{ part: 'reply', file: 'ui/reply.jsx' }] } })
+  const chat = await openChat(page, ['Here.'], '', { owner_block_run_id: 'a0', owner_requests_version: 1, owner_requests: [
+    { id: 'r1', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] },
+  ] })
+  await expect(chat.getByText('How formal?')).toBeVisible()
+  await expect(chat.locator('.chat__reply--foot'), 'the footer is below the question').toHaveCount(1)
+  await expect(chat.locator('.fixture-reply')).toHaveCount(1)
+})
+
 test('opening a component moves the chat only as far as showing it takes, and scrolling away keeps it', async ({ page, request }) => {
   await setUp(page, request)
   const chat = await openChat(page, ['First.', 'Second.', lines(80)])
@@ -218,8 +235,58 @@ test('opening a component moves the chat only as far as showing it takes, and sc
   await expect(opened.getByRole('button', { name: 'More 1' })).toBeVisible()
 })
 
+test('an app wraps the message box and replaces the start screen, and Möbius’s own come back if it breaks', async ({ page, request }) => {
+  const pageCode = await setUp(page, request)
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('button', { name: 'My own start screen' }).click()
+  await expect(box).toHaveText('Plan my day')
+  await expect(page.getByText('What\'s on your mind?')).toHaveCount(0)
+
+  await openChat(page, ['Here.'])
+  await page.getByRole('button', { name: 'Fill in' }).click()
+  await expect(box).toHaveText('From Extras fixture')
+  // Typing keeps the box it is in: nothing remounts between renders.
+  await box.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type(' and more')
+  await expect(box).toHaveText('From Extras fixture and more')
+  await page.getByRole('button', { name: 'Break' }).click()
+  await expect(page.locator('.fixture-row')).toHaveCount(0)
+  await expect(box).toHaveText('From Extras fixture and more')
+
+  // Leaving a healthy page is not a hang; a start that finds one keeps the code off.
+  await openChat(page, ['Here.'])
+  await expect(page.locator('.fixture-row')).toBeVisible()
+  const note = (id, name) => page.evaluate(async ([id, name]) => {
+    const mine = (await navigator.locks.query()).held.find(lock => lock.name.startsWith('page-code-')).name
+    localStorage.setItem('mobius:page-code-running', JSON.stringify([`${name || mine} ${id}`]))
+  }, [id, name])
+  await note(pageCode)
+  const second = await page.context().newPage()
+  await second.goto(page.url(), { waitUntil: 'domcontentloaded' })
+  await expect(second.locator('.fixture-row'), 'another open window is not a hang').toBeVisible()
+  await second.close()
+  await note(pageCode, 'page-code-gone')
+  let chat = await openChat(page, ['Here.'])
+  await expect(chat.getByRole('button', { name: 'More for this reply' })).toHaveCount(1)
+  await expect(box).toBeVisible()
+  await expect(page.locator('.fixture-row')).toHaveCount(0)
+  await page.evaluate(() => localStorage.removeItem('mobius:page-code-stopped'))
+
+  chat = await openChat(page, ['Here.\n\n' + block('One')], '&safe=1')
+  await expect(chat.locator('.md-app-block')).toContainText('View One')
+  await expect(page.locator('.fixture-row, .fixture-reply, .app-extras-reply, .app-extra-frame, .app-extras-menu')).toHaveCount(0)
+  await page.goto(`${BASE}/shell/?chat=${CHAT_ID}`, { waitUntil: 'domcontentloaded' })
+  await expect(page.getByText('Opened without app additions'), 'the tab stays in it, and says so').toBeVisible()
+  await expect(page.locator('.fixture-row')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Turn back on' }).click()
+  await expect(page.locator('.fixture-row')).toBeVisible()
+  await expect(page.getByText('Opened without app additions')).toHaveCount(0)
+})
+
 test('an app draws over a new chat while it is written, out of reach and without the words', async ({ page, request }) => {
-  await setUp(page, request)
+  await setUp(page, request, { contributes: drawing })
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const layer = page.locator('.new-chat-layer')
   const greeting = page.locator('.chat__empty-title')
@@ -241,7 +308,7 @@ test('an app draws over a new chat while it is written, out of reach and without
 })
 
 test('an app that may read a new chat is given its words and the caret', async ({ page, request }) => {
-  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await setUp(page, request, { contributes: drawing, capabilities: { 'chat.draft.read': { version: 1 } } })
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('textbox', { name: /message/i }).last().click()
   await page.keyboard.type('hello')
@@ -253,7 +320,7 @@ test('an app that may read a new chat is given its words and the caret', async (
 })
 
 test('a refused first message brings the drawing back with the draft', async ({ page, request }) => {
-  await setUp(page, request)
+  await setUp(page, request, { contributes: drawing })
   await page.route(/\/api\/chats\/[^/]+\/messages$/, route => route.request().method() !== 'POST' ? route.fallback()
     : route.fulfill({ status: 422, json: { detail: 'Refused' } }))
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
@@ -272,7 +339,7 @@ test('a refused first message brings the drawing back with the draft', async ({ 
 })
 
 test('a first message that waits to be sent ends the drawing', async ({ page, request }) => {
-  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await setUp(page, request, { contributes: drawing, capabilities: { 'chat.draft.read': { version: 1 } } })
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const box = page.getByRole('textbox', { name: /message/i }).last()
   await box.click()

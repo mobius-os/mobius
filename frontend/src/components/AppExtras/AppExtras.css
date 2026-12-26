@@ -31,3 +31,8 @@ button.app-extra-frame__start { color: var(--text); text-decoration: underline; 
 .new-chat-layer { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
 .new-chat-layer.is-starting { visibility: hidden; }
 .new-chat-layer .canvas-wrap, .new-chat-layer .canvas { background: transparent; pointer-events: none; }
+
+/* Its own line under everything, so it covers nothing, and the one that keeps
+   clear of the home indicator. To the right: a sidebar lies over its left. */
+.app-safe-mode { position: relative; z-index: 1; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 6px 12px calc(6px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px))); border-top: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; line-height: 18px; }
+.shell:has(> .app-safe-mode) > .shell__content { --shell-bottom-inset: 0px; }
