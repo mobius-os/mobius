@@ -14,6 +14,7 @@ conftest's setup) so it does not poison sibling tests that share the process
 singleton.
 """
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -225,6 +226,26 @@ def test_database_boot_retries_lock_contention(monkeypatch):
   assert main_module._init_db() == DatabaseBootResult()
   assert calls == 2
   assert sleeps == [1]
+
+
+def test_database_boot_prepares_a_new_database_before_its_first_table(
+  tmp_path, monkeypatch,
+):
+  path = str(tmp_path / "ultimate.db")
+  modes = []
+
+  def create_all(**_kwargs):
+    with sqlite3.connect(path) as connection:
+      modes.append(connection.execute("PRAGMA auto_vacuum").fetchone()[0])
+
+  monkeypatch.setattr("app.database.main_database_file", lambda: path)
+  monkeypatch.setattr(main_module.Base.metadata, "create_all", create_all)
+  monkeypatch.setattr(main_module, "run_migrations", lambda _engine: None)
+  monkeypatch.setattr(main_module, "mapped_schema_gaps", lambda _engine: [])
+
+  main_module._init_db()
+
+  assert modes == [2]  # incremental
 
 
 def test_database_boot_does_not_retry_broken_migration_sql(monkeypatch):
