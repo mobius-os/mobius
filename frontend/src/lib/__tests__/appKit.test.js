@@ -72,5 +72,33 @@ test('an app without a name still draws its icon, and hover keeps a selected row
   const { AppIcon } = await vite.ssrLoadModule('/src/appkit/index.js')
   assert.doesNotThrow(() => renderToStaticMarkup(h(AppIcon, { name: null })))
   assert.match(KIT_CSS, /\.m-row\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
-  assert.match(KIT_CSS, /\.m-card\[data-interactive\]:hover:not\(\[data-selected\]\)/)
+  assert.match(KIT_CSS, /\.m-card\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
+})
+
+test('a card keeps words, values and bold parts in one text block', async () => {
+  const { Card } = await vite.ssrLoadModule('/src/appkit/index.js')
+  const html = (...children) => renderToStaticMarkup(h(Card, null, ...children))
+  assert.equal(html('3 links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
+  assert.equal(html(3, ' links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
+  assert.equal(html('Saved ', h('b', null, 3), ' today'), '<div class="m-card"><div class="m-card__body">Saved <b>3</b> today</div></div>')
+  assert.equal(html(h('p', null, 'Own')), '<div class="m-card"><p>Own</p></div>')
+})
+
+test('a disabled card is off, and a chosen row says so', async () => {
+  const { Card } = await vite.ssrLoadModule('/src/appkit/index.js')
+  assert.match(renderToStaticMarkup(h(Card, { onClick() {}, disabled: true }, 'x')), /^<button type="button" disabled=""/)
+  assert.equal(Card.render({ as: 'a', onClick() {}, disabled: true }, null).props.onClick, undefined)
+  const row = props => renderToStaticMarkup(h(ListRow, { title: 'Row', onClick() {}, ...props }))
+  assert.match(row({ selected: true }), /aria-pressed="true"/)
+  assert.match(row({ selected: false }), /aria-pressed="false"/)
+  assert.doesNotMatch(row({}), /aria-pressed/)
+  assert.doesNotMatch(row({ selected: true, role: 'option' }), /aria-pressed/)
+})
+
+test('content and state parts pass other props on, and initials keep an emoji whole', async () => {
+  const { AppIcon, StatusIndicator, Alert, EmptyState, ErrorState, LoadingState } = await vite.ssrLoadModule('/src/appkit/index.js')
+  for (const Part of [AppIcon, StatusIndicator, Alert, EmptyState, ErrorState, LoadingState]) {
+    assert.match(renderToStaticMarkup(h(Part, { id: 'x', 'data-a': 'b' })), /^<(div|span)[^>]*id="x"[^>]*data-a="b"/)
+  }
+  assert.match(renderToStaticMarkup(h(AppIcon, { name: '🎵 music' })), />🎵M</)
 })

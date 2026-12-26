@@ -39,7 +39,7 @@ Every part takes `className` and passes other props to its element.
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
-| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as` |
+| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as`. A column stretches its children, buttons too; `align="start"` keeps their own width. |
 | `Grid` | `min` column width (160), `gap` |
 
 ### Controls
@@ -51,7 +51,7 @@ Every part takes `className` and passes other props to its element.
 ### Content
 | Part | Props |
 |---|---|
-| `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
+| `Card` | `title`, `onClick` (whole card is one button), `selected`, `disabled`, `variant`. Words with values or bold parts in them stay one text block. |
 | `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row) |
 | `AppIcon` | `name`, `src`, `size` (40) |
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
