@@ -8,5 +8,9 @@
     {"id": "given", "title": "Given", "in": ["reply"]},
     {"id": "player", "title": "Player"},
     {"id": "sky", "title": "Sky", "in": ["new-chat"]}
+  ],
+  "parts": [
+    {"part": "composer", "file": "ui/composer.jsx"},
+    {"part": "new-chat", "file": "ui/start.jsx", "replaces": true}
   ]
 }

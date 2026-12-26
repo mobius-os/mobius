@@ -39,6 +39,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -2736,6 +2737,8 @@ async def test_apply_rebuilds_frontend_but_no_restart_when_update_is_frontend_on
     lambda repo, source_oid: hook_calls.append((repo, source_oid)) or "",
   )
   monkeypatch.setattr(pu, "_rebuild_frontend", fake_rebuild)
+  app_checks = AsyncMock()
+  monkeypatch.setattr("app.app_part_checks.check", app_checks)
 
   res = await pu.apply_platform_update(
     SimpleNamespace(), **_apply_plan(served, new, platform),
@@ -2747,6 +2750,8 @@ async def test_apply_rebuilds_frontend_but_no_restart_when_update_is_frontend_on
   assert res["needs_restart"] is False
   assert calls == [(platform, new)]
   assert hook_calls == [(platform, new)]
+  # No restart follows, so startup's look at apps' parts happens here.
+  app_checks.assert_awaited_once()
 
 
 def test_boot_refreshes_hooks_from_installed_upstream(clone_env, monkeypatch):

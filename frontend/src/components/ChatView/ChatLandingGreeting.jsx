@@ -5,10 +5,11 @@
    (`draft`): one never replaces text the owner typed or left there.
    Without a place it is the Möbius greeting. */
 import { useContext } from 'react'
+import { part } from '../AppExtras/part.jsx'
 import { ChatLandingContext } from './chatLandingContext.js'
 import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
 
-export default function ChatLandingGreeting({ onSuggestion = null, draft = '' }) {
+function ChatLandingGreeting({ onSuggestion = null, draft = '' }) {
   const place = useContext(ChatLandingContext)
   const suggestions = onSuggestion && !draft?.trim() ? place?.suggestions || [] : []
   return (
@@ -38,3 +39,5 @@ export default function ChatLandingGreeting({ onSuggestion = null, draft = '' })
     </>
   )
 }
+
+export default part('new-chat', ChatLandingGreeting)
