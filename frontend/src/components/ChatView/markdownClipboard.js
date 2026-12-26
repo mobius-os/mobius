@@ -242,6 +242,17 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
+/** Whether a link shows only its own web address, and Markdown would link that
+ * address again by itself: it must end where the text around it starts. */
+function isBareAddress(node, href) {
+  if (node.textContent !== href || !/^https?:\/\/[^\s<]*[\p{L}\p{N}/#=&-]$/u.test(href)) return false
+  const siblings = childrenOf(node.parentNode)
+  const at = siblings.indexOf(node)
+  const before = siblings[at - 1]?.textContent || ''
+  const after = siblings[at + 1]?.textContent || ''
+  return !/[\p{L}\p{N}]$/u.test(before) && /^[.,;:!?)]*(?:\s|$)/.test(after)
+}
+
 function markdownNode(node, linePrefix = '') {
   if (!node) return ''
   if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
@@ -283,6 +294,7 @@ function markdownNode(node, linePrefix = '') {
     const href = node.getAttribute?.('href') || ''
     if (!href) return label
     const title = node.getAttribute?.('title')
+    if (!title && isBareAddress(node, href)) return href
     return `[${label}](${href}${title ? ` "${title.replace(/"/g, '\\"')}"` : ''})`
   }
   if (tag === 'img') {

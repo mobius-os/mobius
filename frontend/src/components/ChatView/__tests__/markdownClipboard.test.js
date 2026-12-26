@@ -697,3 +697,18 @@ test('chat prose and the composer share the Markdown clipboard boundary', () => 
   assert.doesNotMatch(composer, /setSelectionRange\(next\.caret/,
     'paste must not introduce a second requestAnimationFrame caret path')
 })
+
+test('copying a web address shown as itself gives the address, not a link around it', () => {
+  const address = 'https://github.com/mobius-os/mobius/pull/2543'
+  const link = (label = address, attrs = {}) => element('a', [text(label)], { href: address, ...attrs })
+  const copied = (...children) => markdownFromFragment(element('p', children))
+  assert.equal(copied(link()), address)
+  assert.equal(copied(text('see '), link(), text(', then '), element('strong', [link()])), `see ${address}, then **${address}**`)
+  // Anything Markdown would not link again, or that the bare address would lose, stays a link.
+  assert.equal(copied(link('the fix')), `[the fix](${address})`)
+  assert.equal(copied(link(address, { title: 'Pull' })), `[${address}](${address} "Pull")`)
+  assert.equal(copied(link(), text('abc')), `[${address}](${address})abc`)
+  assert.equal(copied(text('one'), link()), `one[${address}](${address})`)
+  const dotted = 'https://example.com/a.'
+  assert.equal(copied(element('a', [text(dotted)], { href: dotted })), `[${dotted}](${dotted})`)
+})
