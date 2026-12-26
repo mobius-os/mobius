@@ -105,6 +105,16 @@ async function setupShellBasics(page) {
       }),
     })
   })
+  // A chat reads its activity as soon as it opens; the server always answers
+  // with an events list, never the catch-all's bare `{}`.
+  await page.route(/\/api\/chats\/[^/?]+\/activity(?:\?.*)?$/, route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events: [], next_before: null }),
+    })
+  })
   // Without it the chat bootstrap renders the offline New Chat fallback instead of the canvas.
   await mockDeliveryReady(page)
   await page.route(/\/api\/theme$/, route =>
