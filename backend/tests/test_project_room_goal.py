@@ -13,6 +13,9 @@ from app.goals import FROM_BEFORE, resume_context, update_goal_record
 from app.goal_plans import EARLIER_HELPER, serialize_goal
 from tests.goal_fixtures import persist_goal_fixture
 from tests.test_delegations import _seed_delegation
+from tests.test_goal_distributed_scenarios import (  # noqa: F401 (started is a fixture)
+  _brief, _goal_parent, _helper_headers, _helper_run, _spawned, started,
+)
 from tests.test_project_agent_access import (
   PACKAGES, _project, _room_key, _run_turn, _share, _trust, _unshare,
 )
@@ -119,12 +122,44 @@ def test_a_room_sees_that_a_text_is_private_and_cannot_blank_it_by_accident(clie
   assert '"has_note":true' in brief and '"has_result":true' in brief
   [step, _next] = update()["plan"]["tasks"]
   assert {step[key] for key in ("title", "note", "result", "completion_condition")} == {FROM_BEFORE}
-  after = update(tasks=[{**{key: step[key] for key in ("id", "title", "note", "result")},
-                         "status": "completed"}])
+  after = update(next_action=FROM_BEFORE, tasks=[
+    {**{key: step[key] for key in ("id", "title", "note", "result")}, "status": "completed"}])
   assert after["plan"]["tasks"][0]["status"] == "completed"
   db.expire_all()
   saved = goal.plan_json["tasks"][0]
-  assert saved["title"] == saved["note"] == saved["result"] == SECRET
+  assert saved["title"] == saved["note"] == saved["result"] == goal.next_action == SECRET
+
+
+def test_an_earlier_helper_keeps_its_assignment_and_nobody_saves_a_placeholder(
+  client, auth, owner_token, db, started,
+):
+  project = _project(client, auth)
+  chat_id = _goal_parent(client, owner_token, db)
+  db.get(models.Chat, chat_id).project_id = project["id"]
+  goal = db.get(models.ChatGoal, "release-goal")
+  goal.plan_json = {**goal.plan_json, "tasks": [
+    {**task, "note": SECRET} for task in goal.plan_json["tasks"]]}
+  goal.next_action = SECRET
+  db.commit()
+  helper = _spawned(client, owner_token, db, chat_id, "builder", "backend")
+  run_id = _helper_run(db, helper, "builder-run")
+  before = _brief(client, db, helper, run_id)["goal"]
+  _share(client, auth, project["id"])
+  assert _brief(client, db, helper, run_id)["goal"] == before
+  assert FROM_BEFORE not in json.dumps(before) and SECRET in json.dumps(before)
+
+  # What sharing hides, the owner's own agent may still send back as shown.
+  db.expire_all()
+  saved = goal.plan_json["tasks"]
+  passed_back = [{"id": "backend-api", "title": FROM_BEFORE, "note": FROM_BEFORE}]
+  sent = client.post(f"/api/chats/{helper.child_chat_id}/goal/tasks", json={"tasks": passed_back},
+                     headers=_helper_headers(db, helper, run_id))
+  assert sent.status_code == 200, sent.text
+  db.expire_all()
+  update_goal_record(db, db.get(models.ChatRun, "coord-run"), goal, goal.revision,
+                     tasks=passed_back, next_action=FROM_BEFORE)
+  db.expire_all()
+  assert goal.plan_json["tasks"] == saved and goal.next_action == SECRET
 
 
 def test_refusals_name_no_earlier_helper_or_claim(client, auth, db):

@@ -168,8 +168,10 @@ def as_agent_reads(db, goal):
 
 
 def without_placeholders(tasks):
-  """A room agent's task edits without the texts it only passes back as it was
-  shown them: ``FROM_BEFORE`` never replaces the text it stands for."""
+  """Task edits without the texts an agent only passes back as it was shown
+  them: ``FROM_BEFORE`` never replaces the text it stands for, whoever writes.
+  Sharing also hides texts from an agent with the owner's whole reach that is
+  still at work in the chat."""
   return tasks and [
     {key: value for key, value in task.items()
      if key not in TASK_TEXTS or value != FROM_BEFORE}
@@ -203,7 +205,10 @@ def stage_room_texts(db, goal, tasks, values) -> None:
 def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=False):
   """The Goal view; ``brief`` shows the per-turn copy within its display limits."""
   from app.goal_context import fit_brief, project_goal
-  payload = project_goal(as_agent_reads(db, goal), task_id, role=role)
+  # A shared project's agent starts no helpers, so a helper has the owner's
+  # whole reach, and still needs the assignment it was given.
+  seen = goal if role == "helper" else as_agent_reads(db, goal)
+  payload = project_goal(seen, task_id, role=role)
   if role == "coordinator":
     from app.delegations import uncounted_goal_helper_notice
     notice = uncounted_goal_helper_notice(db, goal.chat_id)
@@ -543,8 +548,9 @@ def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   """``by_room`` says a shared project's own agent writes, by its room's key:
   who writes decides what it may read back, not whether the project is shared
   at that moment."""
-  if by_room:
-    tasks = without_placeholders(tasks)
+  tasks = without_placeholders(tasks)
+  next_action = None if next_action == FROM_BEFORE else next_action
+  checkpoint = None if checkpoint == FROM_BEFORE else checkpoint
   # Completion may also file the chat. Take the drawer lock before the first
   # Goal write, in the same order as an owner's archive transaction.
   if complete is not None:
