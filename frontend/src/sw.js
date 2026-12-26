@@ -3,9 +3,9 @@
  *
  * What this file owns:
  *   - Precaching the Vite-hashed shell bundle. The manifest is
- *     INJECTED at build time via `self.__WB_MANIFEST`, so cache
- *     names are content-hashed automatically — no hand-edited
- *     `VERSION = 'vN'` to remember to bump.
+ *     INJECTED at build time via `self.__WB_MANIFEST`, so each
+ *     entry carries its content revision automatically — no
+ *     hand-edited `VERSION = 'vN'` to remember to bump.
  *   - Runtime caching for the few URLs that aren't part of the
  *     shell bundle but still benefit from caching: `/vendor/*`
  *     (immutable bundled libs), `esm.sh/*` (versioned remote
@@ -192,10 +192,11 @@ self.addEventListener('message', (event) => {
 // immutable. See sw-precache-assets.js for the single versioned inventory.
 
 // Inject point — Workbox replaces `self.__WB_MANIFEST` with the precache
-// manifest derived from the Vite build's content-hashed assets. The result
-// is that every release's shell precache lives under a unique
-// content-versioned cache name; `cleanupOutdatedCaches()` purges
-// older precaches when this SW activates.
+// manifest derived from the Vite build's content-hashed assets. All releases
+// share one precache, with entries keyed by revision, so an installing update
+// sits beside the active release; its own activation then removes the entries
+// it does not list. `cleanupOutdatedCaches()` only drops precaches named by
+// older Workbox versions.
 addPlugins([opaqueFramePublicAssetCorsPlugin])
 const shellManifest = self.__WB_MANIFEST
 const revisionedPrecacheUrl = revisionedPrecacheLookup(shellManifest)

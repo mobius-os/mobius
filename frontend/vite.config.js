@@ -95,9 +95,9 @@ function revisionPublicFiles() {
 // recipes, so we keep ownership of the SW and let
 // the plugin only INJECT the precache manifest (`self.__WB_MANIFEST`)
 // into it. That replaces the previous hand-edited `VERSION = 'vN'`
-// constant with build-content-hashed cache names — every Vite
-// build produces a new precache identity, old caches get purged
-// on activate by `cleanupOutdatedCaches`, no manual bumps.
+// constant with a content revision per precache entry: a changed
+// file is fetched again, and activation removes the entries the new
+// build no longer lists, with no manual bumps.
 export default defineConfig({
   cacheDir,
   // Desktop density at whole pixels (scripts/postcss-desktop-density.mjs):
