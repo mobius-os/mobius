@@ -59,6 +59,34 @@
   line-height: 1.6;
 }
 
+/* A live block is only a window onto what the agent drew: the chat shows
+   through, and one quiet line below names it. */
+.md-live { margin: 4px 0; padding: 0 8px; }
+/* The page inside keeps 2px clear for focus rings. */
+.md-live__view { position: relative; margin: 0 -2px; overflow: hidden; transition: height .15s ease-out; }
+.md-live__view iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+.md-live__by {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.md-live__by button {
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+@media (pointer: coarse) { .md-live__by button { min-height: 44px; } }
+@media (prefers-reduced-motion: reduce) { .md-live__view { transition: none; } }
+.chat__text--assistant:has(.md-live) { align-self: stretch; width: 100%; }
+
 .md-code-copy {
   position: absolute;
   right: 7px;
@@ -391,10 +419,10 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 /* Assistant rows use align-items:flex-start so ordinary prose stays only as
    wide as its contents. An image-only reply has no intrinsic text width,
-   though, and a percentage-sized rail or scene would otherwise collapse to
-   0px (or to the width of a short lead-in sentence). Stretch only gallery-
-   and scene-bearing reply blocks so they can use the transcript's width. */
-.chat__text--assistant:has(.md-image-gallery, .md-orbit) {
+   though, and a percentage-sized rail would otherwise collapse to 0px (or
+   to the width of a short lead-in sentence). Stretch only gallery-bearing
+   reply blocks so they can use the transcript's width. */
+.chat__text--assistant:has(.md-image-gallery) {
   align-self: stretch;
   width: 100%;
 }
@@ -533,11 +561,10 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 .md-blocks strong { font-weight: 600; }
 
-/* A standalone internal app link becomes a real item preview while retaining
-   the anchor as its no-JavaScript and modified-click fallback. */
+/* A standalone link to an app's item: its icon, title and app, with a picture
+   above for the kinds that have one. */
 .md-app-card {
   width: min(100%, 34rem);
-  min-height: 13rem;
   display: flex;
   flex-direction: column;
   margin: 0.75rem 0;
@@ -546,10 +573,10 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   border-radius: 1rem;
   color: var(--text);
   background: var(--surface);
-  text-decoration: none;
   touch-action: pan-y;
   transition: border-color 150ms ease, background 150ms ease, transform 90ms ease;
 }
+.md-blocks .md-app-card { text-decoration: none; }
 .md-app-card:hover {
   border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
@@ -567,8 +594,8 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   background: var(--surface-2);
   isolation: isolate;
 }
-.md-app-card__visual--mapbook,
-.md-app-card__visual--maps {
+.md-app-card--pictured { min-height: 13rem; }
+.md-app-card__visual--map {
   background:
     radial-gradient(circle at 55% 38%, color-mix(in srgb, var(--green) 24%, transparent), transparent 48%),
     var(--surface-2);
@@ -637,14 +664,6 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 }
 .md-app-card__app-icon { width: 2.25rem; height: 2.25rem; object-fit: contain; }
 .md-app-card__text { min-width: 0; display: flex; flex-direction: column; gap: 0.25rem; }
-.md-app-card__eyebrow {
-  color: var(--text);
-  font-size: 0.6875rem;
-  line-height: 1.2;
-  font-weight: 760;
-  letter-spacing: 0.075em;
-  text-transform: uppercase;
-}
 .md-app-card__text strong {
   overflow: hidden;
   color: var(--text);
@@ -657,70 +676,8 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 .md-app-card__chevron { flex: none; color: var(--muted); }
 
 @media (max-width: 32rem) {
-  .md-app-card { min-height: 12rem; }
+  .md-app-card--pictured { min-height: 12rem; }
   .md-app-card__visual { height: 7.5rem; min-height: 7.5rem; }
-}
-
-.md-orbit {
-  position: relative;
-  min-width: 0;
-  margin: 0.125rem 0.5rem;
-  overflow: hidden;
-  border-radius: 0.875rem;
-  background: var(--surface);
-}
-.md-orbit canvas, .md-orbit--loading {
-  display: block;
-  width: 100%;
-  height: auto;
-  aspect-ratio: 2 / 1;
-  min-height: 12.5rem;
-  max-height: 21rem;
-  touch-action: pan-y;
-  cursor: grab;
-}
-.md-orbit canvas:active { cursor: grabbing; }
-.md-orbit__stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* Scene backdrops can be fixed colours, so a notice brings its own surface. */
-.md-orbit__notice {
-  margin: 0.75rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.5rem;
-  background: var(--surface);
-  color: var(--text);
-}
-.md-orbit__notice--over {
-  position: absolute;
-  inset: auto 0 0;
-}
-.md-orbit__notice button {
-  margin-left: 0.5rem;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-weight: 600;
-  text-decoration: underline;
-  cursor: pointer;
-}
-.md-orbit--tree {
-  background: radial-gradient(ellipse at 50% 42%, #182925, #080e13 76%);
-}
-.md-orbit--ball {
-  background: radial-gradient(ellipse at 50% 38%, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface) 72%);
-}
-.md-orbit--tree canvas, .md-orbit--tree.md-orbit--loading {
-  height: clamp(18rem, 55svh, 33rem);
-  min-height: 0;
-  max-height: none;
-  aspect-ratio: auto;
-}
-.md-orbit--ball canvas, .md-orbit--ball.md-orbit--loading {
-  height: clamp(16rem, 45svh, 26rem);
-  min-height: 0;
-  max-height: none;
-  aspect-ratio: auto;
 }
 
 /* Native generated pictures share Markdown's full-size viewer, not upload thumbs.

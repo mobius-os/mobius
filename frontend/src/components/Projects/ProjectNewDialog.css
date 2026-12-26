@@ -1,4 +1,4 @@
-/* New project: a centered card choosing name, type and collaborators together. */
+/* New project: a centered card choosing name, type and people together. */
 .project-new__overlay {
   position: fixed; z-index: 330; inset: 0;
   display: flex; align-items: center; justify-content: center;
@@ -8,11 +8,10 @@
 }
 @keyframes project-new-fade { from { opacity: 0; } }
 .project-new {
-  --own-dialog-radius: 18px;
   /* The search window's near black, not a menu's grey. */
   --own-dialog-fill: color-mix(in srgb, var(--bg) 96%, var(--surface));
   width: min(520px, 100%);
-  max-height: calc(100dvh - 40px);
+  position: relative; max-height: calc(100dvh - 40px);
   display: flex; flex-direction: column;
   overflow: hidden;
   color: var(--text);
@@ -31,47 +30,43 @@
 .project-new__body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 20px 20px; scrollbar-width: thin; }
 
 .project-new__form { display: grid; gap: 18px; }
-.project-new__field { display: grid; gap: 6px; }
-.project-new__field > span, .project-new__group > legend { color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.3; }
-.project-new__field input,
-.project-new__link input {
-  min-width: 0; min-height: 42px; box-sizing: border-box; padding: 0 12px;
-  border: 1px solid var(--border); border-radius: 11px;
-  color: var(--text); background: transparent; font: inherit; font-size: 14px;
-}
-.project-new__field input:focus-visible,
-.project-new__link input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-new__group { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
-.project-new__group > legend { margin-bottom: 8px; padding: 0; }
+/* The chosen type's icon stands beside the name, as it will in the project. */
+.project-new__name { display: flex; align-items: center; gap: 12px; }
+.project-new__name .m-input { flex: 1; }
+.project-new__group { min-width: 0; display: grid; gap: 10px; }
 
 /* One tile per type, side by side: its icon and one word. The chosen type's
    description is the line below, two lines tall so choosing never moves the
    window. */
 .project-new__types { display: grid; grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)); gap: 6px; }
 .project-new__type {
-  min-width: 0; min-height: 72px;
+  position: relative; min-width: 0; min-height: 90px;
   display: grid; align-content: center; justify-items: center; gap: 8px;
   padding: 8px 2px;
-  border: 1px solid var(--border-light); border-radius: 12px;
-  color: var(--muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer;
-  transition: border-color .12s, color .12s;
+  border: 1px solid var(--border-light); border-radius: 14px;
+  color: var(--muted); background: transparent; font: inherit; font-size: 12.5px; cursor: pointer;
+  transition: border-color .12s, background-color .12s, color .12s;
 }
-.project-new__type > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-new__type > span:not(.project-identity-icon) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-new__type:hover:not(:disabled) { color: var(--text); border-color: var(--border); }
-.project-new__type[aria-checked="true"] { color: var(--text); border-color: color-mix(in srgb, var(--text) 55%, var(--border)); }
+.project-new__type[aria-checked="true"] {
+  color: var(--text); font-weight: 500;
+  border-color: var(--border); background: var(--sel-fill, var(--surface-2));
+}
+/* This type's app has to be downloaded first. */
+.project-new__download { position: absolute; top: 6px; right: 6px; }
 .project-new__about {
   display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   min-height: 2.8em; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.4;
 }
 
-.project-new__invite { display: grid; gap: 12px; padding-bottom: 4px; }
+.project-new__options { display: grid; padding: 0 14px; border: 1px solid var(--border-light); border-radius: 14px; }
+.project-new__options > .project-new__check { min-height: 62px; gap: 12px; padding-block: 8px; box-sizing: border-box; }
+.project-new__invite { display: grid; gap: 12px; padding-bottom: 10px; }
 .project-new__handles {
-  min-height: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  padding: 6px 10px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 11px; background: transparent; color: var(--muted); cursor: text;
+  min-height: 44px; flex-wrap: wrap; gap: 6px; padding-block: 6px; cursor: text;
 }
-.project-new__handles:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.project-new__handles input { flex: 1; min-width: 140px; height: 30px; padding: 0; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; }
+.project-new__handles input { min-width: 140px; height: 30px; }
 .project-new__chip {
   display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 4px 0 9px;
   border-radius: 999px; color: var(--text); background: var(--surface-2); font-size: 13px; font-weight: 500;
@@ -84,20 +79,35 @@
 .project-new__check small { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; }
 .project-new__notice {
   margin: 0; padding: 9px 11px; box-sizing: border-box;
-  border: 1px solid var(--border); border-radius: 11px;
+  border: 1px solid var(--border); border-radius: 10px;
   color: var(--muted); font-size: 12.5px; line-height: 1.45;
 }
 
-.project-new__error { margin: -6px 0 0; color: var(--danger); font-size: 13px; line-height: 1.45; }
+.project-new__error { margin: -6px 0 0; color: var(--danger-text); font-size: 13px; line-height: 1.45; }
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
-.project-new__import {
-  min-height: 44px; padding: 0; border: 0; color: var(--muted); background: transparent;
-  font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+/* Import's menu hangs below its button, outside the window; where there is no
+   room below, as on a phone, it opens above. */
+.project-new__import > button {
+  anchor-name: --project-new-import;
+  min-height: 44px; display: inline-flex; align-items: center; gap: 6px; margin-left: -10px; padding: 0 10px;
+  border: 0; border-radius: 8px; color: var(--muted); background: transparent; font: inherit; cursor: pointer;
 }
-.project-new__import:hover:not(:disabled) { color: var(--text); }
+.project-new__import > button:hover:not(:disabled), .project-new__import > button[aria-expanded="true"] { color: var(--text); }
+.project-new__import > .m-menu {
+  width: 220px; display: grid; gap: 2px; padding: 6px; box-sizing: border-box; color: var(--text);
+  position-anchor: --project-new-import;
+}
+@supports (position-area: bottom) {
+  .project-new__import > .m-menu { inset: auto; position-area: bottom span-right; margin: 4px 0; position-try-fallbacks: flip-block; }
+}
+.project-new__import .m-menu__row {
+  min-height: 36px; display: flex; align-items: center; gap: 12px; padding: 0 10px;
+  border: 0; color: var(--text); background: transparent; font: inherit; text-align: left; cursor: pointer;
+}
+.project-new__import .m-menu__row:hover, .project-new__import .m-menu__row:focus-visible { background: var(--surface-2); }
 /* The dialog's main action is ui/Button (lg), pushed to the trailing edge. */
 .project-new__primary { margin-left: auto; }
-.project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-new button:not(:where(.m-btn)):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-new__summary { display: grid; gap: 10px; justify-items: start; }
 .project-new__summary h3 { margin: 0; font-size: 16px; font-weight: 600; }
@@ -105,10 +115,21 @@
 .project-new__summary small { color: var(--muted); font-size: 12.5px; }
 .project-new__done { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
 .project-new__link { width: 100%; display: flex; gap: 8px; }
-.project-new__link input { flex: 1; font-family: var(--mono); font-size: 13px; }
+.project-new__link .m-input { flex: 1; font-family: var(--mono); font-size: 13px; }
 .project-new__link .project-new__primary { margin-left: 0; }
-.project-new__failed { color: var(--danger) !important; }
+.project-new__failed { color: var(--danger-text) !important; }
 .project-new__summary .project-new__actions { width: 100%; }
+
+/* An app's access request fills the window instead of standing as its own card;
+   the window's Close shares its title row. */
+.project-new__head[data-access] { position: absolute; z-index: 1; top: 0; right: 0; }
+.project-new:has(> .project-new__head[data-access]) > .project-new__body { padding-top: 18px; }
+.project-new .app-consent {
+  width: 100%; max-height: none; margin: 0; padding: 0; overflow: visible;
+  border: 0; border-radius: 0; background: none; box-shadow: none;
+}
+.project-new .app-consent__head { padding-right: 46px; }
+.project-new .app-consent__list { max-height: none; padding-right: 0; }
 
 /* The import screens keep their compact list styling inside the card. */
 .project-new__legacy.project-create-menu__popover {
@@ -118,6 +139,7 @@
 
 @media (max-width: 560px) {
   .project-new__overlay { align-items: flex-end; padding: 0; }
+  .project-new__import .m-menu__row { min-height: 44px; }
   .project-new { max-height: 92dvh; border-radius: var(--m-radius-sheet, 18px) var(--m-radius-sheet, 18px) 0 0; }
 }
 @media (prefers-reduced-motion: reduce) { .project-new, .project-new__overlay { animation: none; } }

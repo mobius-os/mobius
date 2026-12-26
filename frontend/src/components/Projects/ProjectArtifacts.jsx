@@ -16,6 +16,7 @@ import {
 } from '../../lib/projectArtifacts.js'
 import { dropBuildLogsOfBuilding, settleBuildLog } from '../../lib/projectArtifactViews.js'
 import AppIcon from '../AppIcon.jsx'
+import Button from '../ui/Button.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ArtifactIdentityIcon from './ArtifactIdentityIcon.jsx'
 import ResultThumbnail from './ResultThumbnail.jsx'
@@ -51,7 +52,7 @@ export function projectArtifactsQuery(projectId) {
   }
 }
 
-export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
+export default function ProjectArtifacts({ projectId, template, onOpen, onEditSource, canBuild = true, linkedApp, onOpenApp, compact = false }) {
   const queryClient = useQueryClient()
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
@@ -139,12 +140,12 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
           <span className="project-artifacts__copy"><strong className="settings-item__title">{linkedApp.name}</strong></span>
           <span className="artifact-pill">Open app</span><ChevronRight width={16} height={16} aria-hidden="true" />
         </button>
-        {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} className="project-artifacts__action" /></div>}
+        {canBuild && <div className="project-artifacts__build"><ApplyAppSourceButton projectId={projectId} app={linkedApp} onError={setError} /></div>}
       </div>}
       {artifactsQuery.isLoading ? (
         <p className="projects-empty" role="status">Loading artifacts…</p>
       ) : artifactsQuery.isError ? (
-        <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><button type="button" onClick={() => artifactsQuery.refetch()}>Try again</button></div>
+        <div className="projects-empty" role="alert"><p>Artifacts are unavailable.</p><Button onClick={() => artifactsQuery.refetch()}>Try again</Button></div>
       ) : artifacts.length === 0 ? (
         !linkedApp && <p className="projects-empty project-artifacts__empty">Build a supported file from its actions, or ask a project chat to create something.</p>
       ) : (
@@ -173,7 +174,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
               <div key={artifact.id} className="project-artifacts__card project-artifacts__card--row">
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>
-                    <ArtifactIdentityIcon artifact={artifact} size={40} />
+                    <ArtifactIdentityIcon artifact={artifact} template={template} size={40} />
                     <span className="project-artifacts__copy">
                       <strong className="settings-item__title">{name}</strong>
                       {qualifier && <small className="settings-item__sub project-artifacts__qualifier">{qualifier}</small>}
@@ -188,7 +189,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
             return (
               <div key={artifact.id} className="project-artifacts__card">
                 <button type="button" className="project-artifacts__thumb" tabIndex={-1} aria-hidden="true" onClick={() => openResult(artifact.id)}>
-                  <ResultThumbnail projectId={projectId} artifact={artifact} />
+                  <ResultThumbnail projectId={projectId} artifact={artifact} template={template} />
                 </button>
                 <div className="project-artifacts__meta">
                   <button type="button" className="project-artifacts__main" aria-label={`Open ${fullName}`} onClick={() => openResult(artifact.id)}>

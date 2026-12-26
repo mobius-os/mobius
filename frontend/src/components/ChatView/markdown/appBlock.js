@@ -104,6 +104,12 @@ export function appBlockFromToken(token) {
     // `"interaction": "inline"` asks for a passive session (see appBlockSession.js);
     // the host grants it only to an admitted app, otherwise the block is static.
     session: inline && value.interaction === 'inline',
+    // `"interaction": "view"` asks for the app's own component in the reply,
+    // drawn from `data` (components/AppExtras). `component` names which one,
+    // for an app with several.
+    view: inline && value.interaction === 'view',
+    component: typeof value.component === 'string' ? value.component : '',
+    data: value.data && typeof value.data === 'object' ? value.data : null,
     // `"expand": false` (only the JSON boolean) offers no inline app view:
     // actions open the app at their intent instead. Sessions are unaffected.
     expand: value.expand !== false,

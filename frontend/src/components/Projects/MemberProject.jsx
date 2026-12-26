@@ -5,6 +5,9 @@ import { projectQueries } from '../../hooks/queries.js'
 import { guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
 import { followProject } from '../../lib/projectLive.js'
 import { projectCollaborationKey, roleAllows } from '../../lib/projectMembership.js'
+import Button from '../ui/Button.jsx'
+import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
+import ChatGreeting from './ChatGreeting.jsx'
 import { GuestChatPane } from './GuestChats.jsx'
 import ProjectWorkspace from './ProjectWorkspace.jsx'
 import './Projects.css'
@@ -39,22 +42,37 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (requestedTab?.tab) setTabRequest(requestedTab) }, [requestedTab?.key])
   const openChat = chat => setTabRequest({ tab: `chat:${chat.id}`, key: Date.now() })
-  // New chat: the member's own chat on the owner's Möbius, as a project tab.
-  async function createChat() {
-    const chat = await startGuestChat(projectId)
-    await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-    openChat(chat)
+  // The chat New chat last opened takes the cursor once its frame is up.
+  const [focusedChat, setFocusedChat] = useState('')
+  // Until then nothing holds the keyboard: left on New chat, each space typed
+  // would open another one.
+  function focusNewChat(chatId) {
+    document.activeElement?.blur?.()
+    setFocusedChat(chatId)
+  }
+  // The member's own chat on the owner's Möbius, listed as soon as it exists:
+  // New chat names it (`chatId`) and has its tab open already. A list read that
+  // began before the chat existed must not land after it.
+  async function createChat(chatId) {
+    const chat = await startGuestChat(projectId, chatId)
+    const queryKey = guestChatsKey(projectId)
+    await queryClient.cancelQueries({ queryKey })
+    const listed = queryClient.getQueryData(queryKey)
+    if (listed) queryClient.setQueryData(queryKey, [chat, ...listed.filter(row => row.id !== chat.id)])
+    const read = queryClient.invalidateQueries({ queryKey })
+    // Not read yet: this chat alone is not the list, and would pass for one
+    // that no longer has the other open chats.
+    if (!listed) await read
+    return chat
   }
   // Opening the project lands in a chat, as it does for the owner: the
-  // member's untouched blank one, or a new one (the host never stacks two).
+  // member's untouched blank one, or a new one (opening adds no blanks).
   // A viewer has none, and a member whose own Möbius or model can't carry a
   // chat here (403, 422) keeps the Start a chat button, which says why.
   async function startingChat() {
     if (!membership.canEdit) return null
     try {
-      const chat = await startGuestChat(projectId)
-      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      return chat
+      return await createChat()
     } catch (cause) {
       if (cause?.status === 403 || cause?.status === 422) return null
       throw cause
@@ -99,9 +117,9 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
-        <button type="button" onClick={retry}>Try again</button>
-        {workspace.onBack && <button type="button" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</button>}
-        {workspace.onLeave && <button type="button" onClick={workspace.onLeave}>Leave project</button>}
+        <Button onClick={retry}>Try again</Button>
+        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</Button>}
+        {workspace.onLeave && <Button variant="outline" onClick={workspace.onLeave}>Leave project</Button>}
       </div>
     )
   }
@@ -118,7 +136,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         <span>{accessEnded
           ? `You no longer have access to ${name}. Copy anything you still need: it can’t be saved here.`
           : `Couldn’t reach ${name}: ${refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.`}</span>
-        <button type="button" onClick={retry}>Try again</button>
+        <Button size="sm" variant="outline" onClick={retry}>Try again</Button>
       </div>
     )}
     <ProjectWorkspace
@@ -127,12 +145,22 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
       onOpenChat={openChat}
       onCreateChat={createChat}
       onStartChat={startingChat}
-      renderChat={chatId => <MemberProjectChat projectId={projectId} chatId={chatId} />}
+      onFocusComposer={focusNewChat}
+      onReplaceChat={(_from, to) => setFocusedChat(to)}
+      // The frame is a document of its own, so its chat greets as Möbius does,
+      // and what stands in for it does too.
+      renderChat={(chatId, { newChat }) => (
+        <ChatLandingContext.Provider value={null}>
+          <MemberProjectChat projectId={projectId} chatId={chatId} newChat={newChat} focus={chatId === focusedChat} />
+        </ChatLandingContext.Provider>
+      )}
       project={{ ...detail.data, id: projectId }}
       membership={{
         role: membership.role,
+        memberId: membership.query.data?.member_id || '',
         ownerName: ownerName || owner?.display_name || '',
         members: membership.members,
+        fileCap: membership.query.data?.file_cap || null,
       }}
     />
     </>
@@ -141,8 +169,9 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
 
 // One of the member's chats: a tab of the project, or (from a layout saved
 // before chats opened there) a shell tab of its own, with `onOpenProject`. The chat lives on the owner's Möbius and opens in the embedded
-// chat frame (GuestChats).
-export function MemberProjectChat({ projectId, chatId, onOpenProject = null }) {
+// chat frame (GuestChats). `newChat` is its session while it is being created
+// (useProjectNewChats): the greeting stands in, and says why if it can't be.
+export function MemberProjectChat({ projectId, chatId, newChat = null, focus = false, onOpenProject = null }) {
   const [error, setError] = useState('')
   const chats = useQuery(guestChatsQuery(projectId))
   // The frame is opened once the role is known: whether it offers the model
@@ -151,19 +180,28 @@ export function MemberProjectChat({ projectId, chatId, onOpenProject = null }) {
   const chat = chats.data?.find(row => String(row.id) === String(chatId)) || null
   return (
     <div className="remote-project-chat">
-      {chats.isLoading || membership.query.isLoading ? <p className="projects-empty" role="status">Opening chat…</p>
+      {newChat ? (
+        <ChatGreeting>
+          {newChat.failure && (
+            <>
+              <p className="chat__empty-sub" role="alert">{newChat.failure === 'offline' ? 'You’re offline.' : newChat.reason || 'Couldn’t start a new chat.'}</p>
+              <button type="button" className="chat__empty-action" onClick={newChat.onRetry}>Retry</button>
+            </>
+          )}
+        </ChatGreeting>
+      ) : chats.isLoading || membership.query.isLoading ? <p className="projects-empty" role="status">Opening chat…</p>
         : chats.isError ? (
           <div className="projects-empty" role="alert">
             <p>{chats.error?.message || 'Chats are unavailable.'}</p>
-            <button type="button" onClick={() => chats.refetch()}>Try again</button>
+            <Button onClick={() => chats.refetch()}>Try again</Button>
           </div>
         ) : !chat ? (
           <div className="projects-empty" role="alert">
             <p>This chat is no longer shared with you.</p>
-            {onOpenProject && <button type="button" onClick={onOpenProject}>Back to the project</button>}
+            {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to the project</Button>}
           </div>
         ) : (
-          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} onBack={onOpenProject} onError={setError} />
+          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />
         )}
       {error && <p className="projects-error" role="alert">{error}</p>}
     </div>

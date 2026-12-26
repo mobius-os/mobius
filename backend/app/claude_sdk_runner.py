@@ -687,11 +687,44 @@ def _turn_identity_hook(env_file: str):
   return before_tool_identity
 
 
+# The file tools that write a path, checked against "Let the agent change
+# Möbius itself" (platform_edit_mode). An exact-name matcher (see
+# _ANSWER_CHECK_KEY_TOOL), so other calls pay no round trip.
+_PLATFORM_WRITE_TOOLS = "Write|Edit|MultiEdit|NotebookEdit"
+
+
+def platform_write_hook(chat_id: str):
+  """Refuse a file tool's write to Möbius's own code while this chat may not
+  change it. A speed bump, not a wall: Bash stays a deliberate path."""
+  from app import platform_edit_mode
+
+  async def before_platform_write(hook_input, tool_use_id, context):
+    del tool_use_id, context
+    tool_input = hook_input.get("tool_input")
+    if not isinstance(tool_input, dict):
+      return {"continue_": True}
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    refusal = await asyncio.to_thread(
+      platform_edit_mode.platform_write_refusal, chat_id, path, hook_input.get("cwd"),
+    )
+    if refusal is None:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PreToolUse",
+      "permissionDecision": "deny",
+      "permissionDecisionReason": refusal,
+    }}
+
+  return before_platform_write
+
+
 def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]]:
   """The SDK hook table, from one turn's callbacks or a warm process's router."""
   before_tool = [HookMatcher(
     matcher="|".join(_ANSWER_CHECK_CARD_TOOLS),
     hooks=[callbacks.before_card],
+  ), HookMatcher(
+    matcher=_PLATFORM_WRITE_TOOLS, hooks=[callbacks.before_platform_write],
   ), HookMatcher(matcher="^mcp__.+$", hooks=[callbacks.before_app_tool])]
   if turn_identity:
     # Without its identity a call must not run at all, never as nobody.
@@ -1971,6 +2004,7 @@ async def run_claude_sdk_turn(
   # turn scope because the hooks below are built before `_run_once` constructs
   # it, and the card-end hook must reach the live handle to own the turn's end.
   active_client: ActiveClaudeClient | None = None
+  native_work: NativeContinuationTracker | None = None
   # Generated deliverables use a chat-private directory, so provenance does
   # not depend on serializing unrelated chats that share cwd=/data.
   from app.config import get_settings
@@ -2031,9 +2065,11 @@ async def run_claude_sdk_turn(
 
   # The Claude SDK fires PreCompact before it auto- or manually compacts the
   # running session. Möbius does not influence that memory-management action;
-  # it publishes a small product event so the moment is visible in the same
-  # timeline position as Codex's ContextCompactedNotification, then logs it for
-  # operators too.
+  # it publishes that compacting started, so the chat shows it for the many
+  # seconds it takes (the later compact_boundary message settles it, see
+  # claude_events), then logs it for operators too. The hook also fires for a
+  # native helper's compaction without naming the helper, whose end may never
+  # reach this stream, so while one runs only the end is shown.
   # Returns continue_=True — the established "observe and proceed" shape in this
   # file — so compaction is never blocked.
   async def precompact_hook(
@@ -2051,11 +2087,15 @@ async def run_claude_sdk_turn(
     if compaction_refresh is not None:
       compaction_refresh.mark_compacted()
     log.info(
-      "Claude context compacted for chat %s (trigger=%s)",
+      "Claude context compacting for chat %s (trigger=%s)",
       chat_id, trigger,
     )
+    if hook_input.get("agent_id") or (
+      native_work is not None and native_work.helpers_running
+    ):
+      return {"continue_": True}
     try:
-      event = {"type": "context_compacted", "provider": "claude"}
+      event = {"type": "context_compacting", "provider": "claude"}
       if trigger is not None:
         event["trigger"] = trigger
       bc.publish(event)
@@ -2491,6 +2531,7 @@ async def run_claude_sdk_turn(
 
   async def _run_once(turn_files: ExitStack, *, allow_reuse: bool) -> RunnerResult:
     nonlocal current_session_id, cost_usd, active_client, provider_responded
+    nonlocal native_work
     nonlocal warm_lost_before_prompt
     # Most recent provider rate-limit reset time seen this attempt (from any
     # RateLimitEvent). Threaded into the terminal result so a 429/limit kill
@@ -2516,6 +2557,7 @@ async def run_claude_sdk_turn(
       can_use_tool=can_use_tool,
       user_prompt_submit=queued_prompt_hook,
       before_card=visible_answer_before_card_hook,
+      before_platform_write=platform_write_hook(chat_id),
       before_app_tool=message_before_app_tool_hook,
       after_tool=after_tool_hook,
       after_card_failure=card_call_failed_hook,
@@ -2768,7 +2810,7 @@ async def run_claude_sdk_turn(
     # them.
     helper_result: dict[str, Any] | None = None
     awaiting_helper = False
-    native_work: NativeContinuationTracker | None = None
+    native_work = None
     # Whether Claude sent anything for this turn: a kept process that fails
     # before that never took the prompt, so the turn may run again anew.
     turn_started = False

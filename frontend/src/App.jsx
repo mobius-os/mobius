@@ -19,6 +19,7 @@ import { isNativeSignOutAvailable } from './lib/nativeSession.js'
 import { shellReloadNavigationTransitionIsActive } from './lib/shellReloadNavigationTransition.js'
 import { opensDegradedRepairChat } from './lib/errorRecovery.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
+import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
@@ -451,7 +452,7 @@ function AppRoot() {
     <Suspense fallback={<RouteLoading />}>
       {STANDALONE_APP
         ? <StandaloneApp initialApp={STANDALONE_APP} />
-        : <Shell onInitialVisualReady={markShellVisualReady} />}
+        : <AppExtrasProvider><Shell onInitialVisualReady={markShellVisualReady} /></AppExtrasProvider>}
     </Suspense>
   )
 }

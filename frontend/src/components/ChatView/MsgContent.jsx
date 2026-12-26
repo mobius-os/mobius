@@ -6,6 +6,7 @@ import {
   mergeAdjacentCompactActivityEntries,
   mergeAdjacentPeerActivityEntries,
   mergePositionedActivityEntries,
+  standMomentsBesideRuns,
 } from './activityPosition.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
@@ -17,7 +18,7 @@ import {
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
+import { foldAppActivityOperations, foldsIntoReplyLine, isActivityRunEntry, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
 import { ReplyFoldContext } from './replyFoldContext.js'
 import ReplyFoldLine from './ReplyFoldLine.jsx'
 import QuestionCard from './QuestionCard.jsx'
@@ -53,7 +54,7 @@ import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 import { goalMessageObjectiveFromText } from './goalProgress.js'
 import GoalHistoryCard from './GoalHistoryCard.jsx'
 import WaitHistoryCard from './WaitHistoryCard.jsx'
@@ -67,12 +68,6 @@ import HelperResultCard from './HelperResultCard.jsx'
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>
 // itself, not the static history above it.
-// When a provider wait began (epoch ms), from the pause note's `parked_at`.
-function parkedAtMs(block) {
-  const at = Date.parse(block?.pause?.parked_at || '')
-  return Number.isFinite(at) ? at : null
-}
-
 function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnswer }) {
   // Ordinary questions are answerable iff this block IS the chat's durable open question
   // (liveQuestionId = pending_question_id) and still unanswered — matched by id,
@@ -102,7 +97,7 @@ function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
     // is visible; falling back to msg.content here would copy the hidden tail.
     if (markdownByIndex) return markdownByIndex.get(index) ?? ''
     if (msg.role === 'user') return stripAugmentation(msg.content ?? '')
-    return withoutSpeech(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
+    return withoutViews(msg.markdown_range ? markdownRangeSource(msg.markdown_range) : msg.content ?? '')
   }
 
   return (
@@ -407,10 +402,13 @@ function MsgContentInner({
     // into its earlier activity line (joinRoutineToActivity).
     // Folding paged app receipts removes separators between compact runs.
     // Merge only afterward so newly adjacent work shares one disclosure.
+    const operationEntries = foldAppActivityOperations(
+      isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
+    )
+    // A reply's folded work (AssistantReply's ReplyFoldContext).
+    const folding = fold?.headKey != null && msg.role === 'assistant'
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      foldAppActivityOperations(
-        isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
-      ),
+      folding ? standMomentsBesideRuns(operationEntries) : operationEntries, { folding },
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
     // checks below. msg.blocks.length would be wrong here: a skipped twin means
@@ -434,7 +432,7 @@ function MsgContentInner({
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), withoutSpeech(item.markdown_range
+        return fullyRendered ? [[String(idx), withoutViews(item.markdown_range
           ? markdownRangeSource(item.markdown_range) : item.content)]] : []
       }),
     )
@@ -554,6 +552,10 @@ function MsgContentInner({
         return (
           <ContextCompactionMarker
             key={assistantBlockKey(block, i)}
+            running={block.status === 'running'}
+            // Anything after it, or the turn's end, means it is over even when
+            // its own end was never reported.
+            live={isActiveAnswer && isStreaming && i === lastEntryIdx}
           />
         )
       }
@@ -672,7 +674,7 @@ function MsgContentInner({
         // remains.
         const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
         const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
-          && !!continueAnywayCopy
+          && !!continueAnywayCopy && block.pause.can_continue !== false
           && ['automatic', 'recovery'].includes(handoff?.kind)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
@@ -711,10 +713,6 @@ function MsgContentInner({
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
             autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
-            // The bar starts when the provider wait began: the note's own
-            // park time. The reply's timestamp is its admission, often long
-            // before the park, so without a park time only the countdown shows.
-            waitStartedAt={parkedAtMs(block)}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,
@@ -820,18 +818,21 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
-    // A reply's folded work (AssistantReply's ReplyFoldContext). Each node of
-    // work keeps one slot and key from its first running step to the finished
-    // reply, so nothing on screen is drawn anew or moves: its folded steps are
-    // empty there while the line is closed and show there, in order, once it
-    // is opened. Moments, the running step and a row the reader left open
-    // stay drawn.
-    const folding = fold?.headKey != null && msg.role === 'assistant'
+    // Each node of folded work keeps one slot and key from its first running
+    // step to the finished reply, so nothing on screen is drawn anew or moves:
+    // its folded steps are empty there while the line is closed and show there,
+    // in order, once it is opened. Moments, the running step and a row the
+    // reader left open stay drawn.
     const canFold = item => folding && (item.reply_folded || foldsIntoReplyLine(item, fold.live))
     const entriesOf = node => node.group || [node.single]
     const foldedNodes = nodes.map(node => entriesOf(node).some(entry => canFold(entry.item)))
+    // Messages beside a saved run each keep a row, as beside its steps live.
+    const besideRun = nodeIdx => [nodes[nodeIdx - 1], nodes[nodeIdx + 1]]
+      .some(node => node?.single?.item.type === 'activity')
     const holdsWork = nodes.map((node, nodeIdx) => foldedNodes[nodeIdx]
-      || (!!fold && (node.group ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+      || (!!fold && (node.group
+        ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
+          || (folding && besideRun(nodeIdx) && node.group.every(isActivityRunEntry))
         : node.single.item.type === 'activity')))
     // The line goes just before the first folded block. It is a keyed sibling,
     // so when the run ends and an earlier note folds, React moves the same

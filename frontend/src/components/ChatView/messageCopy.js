@@ -5,20 +5,20 @@ import { markdownClipboardHtml, plainTextFromFragment } from './markdownClipboar
 import { markdownRangeSource } from './markdown/steerMarkdownRange.js'
 import { inlineMarkdownHtml, markdownHtml } from './markdown/markdownParser.js'
 import { questionCardOpen } from './questionOpen.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 
 const isSystemRow = msg => !msg || msg.kind === 'compaction'
   || isContinuationMessage(msg) || isSideQuestionMessage(msg)
 
 /** What "copy this message" means: the message's prose — text blocks joined
  *  by blank lines — never tool output, thinking, question cards, or error
- *  chrome (each has its own surface), nor a reply's hidden spoken companion.
+ *  chrome (each has its own surface), nor an app's view in a reply.
  *  User text is stripped of hidden augmentation exactly as it renders, so the
  *  clipboard matches the screen. System rows (compaction, continuation
  *  markers, side questions) copy nothing. */
 export function messageCopyText(msg) {
   if (isSystemRow(msg)) return ''
-  const clean = (t) => (msg.role === 'user' ? stripAugmentation(t) : withoutSpeech(t))
+  const clean = (t) => (msg.role === 'user' ? stripAugmentation(t) : withoutViews(t))
   if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
     return msg.blocks
       .filter((b) => b?.type === 'text' && b.content)
@@ -70,7 +70,7 @@ export function replyProse(messages, { liveQuestionId = null } = {}) {
         const part = questionCopyPart(block, liveQuestionId)
         if (part) parts.push(part)
       } else if (block?.type === 'text' && block.content?.trim()) {
-        const markdown = withoutSpeech(block.markdown_range
+        const markdown = withoutViews(block.markdown_range
           ? markdownRangeSource(block.markdown_range) : block.content).trim()
         if (markdown && !errors.has(markdown)) parts.push({ message, block: index, markdown })
       }

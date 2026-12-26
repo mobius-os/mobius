@@ -174,7 +174,9 @@ function ignoredElement(node) {
     || classHas(node, 'md-code-copy')
     || classHas(node, 'chat__cursor')
     || classHas(node, 'katex-html')
-    || classHas(node, 'spoken')
+    || classHas(node, 'app-extra-frame')
+    || classHas(node, 'md-live__by')
+    || classHas(node, 'app-extras-reply')
   )
 }
 

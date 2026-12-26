@@ -281,11 +281,11 @@ RUN cd ./shell-src \
 RUN mkdir -p /tmp/pdfjs-install && cd /tmp/pdfjs-install \
     && npm init -y >/dev/null \
     && npm install --no-audit --no-fund --silent \
-      --engine-strict --strict-allow-scripts pdfjs-dist@6.4.299 \
-    && mkdir -p /app/static/vendor/pdfjs@6.4.299 \
-    && cp node_modules/pdfjs-dist/build/pdf.mjs /app/static/vendor/pdfjs@6.4.299/pdf.mjs \
-    && cp node_modules/pdfjs-dist/build/pdf.worker.mjs /app/static/vendor/pdfjs@6.4.299/pdf.worker.mjs \
-    && ln -s pdfjs@6.4.299 /app/static/vendor/pdfjs \
+      --engine-strict --strict-allow-scripts pdfjs-dist@6.5.438 \
+    && mkdir -p /app/static/vendor/pdfjs@6.5.438 \
+    && cp node_modules/pdfjs-dist/build/pdf.mjs /app/static/vendor/pdfjs@6.5.438/pdf.mjs \
+    && cp node_modules/pdfjs-dist/build/pdf.worker.mjs /app/static/vendor/pdfjs@6.5.438/pdf.worker.mjs \
+    && ln -s pdfjs@6.5.438 /app/static/vendor/pdfjs \
     && cd / && rm -rf /tmp/pdfjs-install /root/.npm
 
 # KaTeX browser assets — the package's JavaScript is bundled when an app imports
@@ -322,20 +322,12 @@ COPY scripts/test-image-fingerprint.sh /tmp/test-image-inputs/scripts/test-image
 COPY Dockerfile /tmp/test-image-inputs/Dockerfile
 COPY backend/app/platform_activation.py /tmp/test-image-inputs/backend/app/platform_activation.py
 COPY backend/requirements.txt backend/requirements.lock /tmp/test-image-inputs/backend/
-COPY backend/legacy_runtime/ /tmp/test-image-inputs/backend/legacy_runtime/
 COPY backend/sqlite_runtime/build.sh backend/sqlite_runtime/verify.py /tmp/test-image-inputs/backend/sqlite_runtime/
 COPY frontend/package.json frontend/package-lock.json /tmp/test-image-inputs/frontend/
 RUN MOBIUS_TEST_IMAGE_INPUT_ROOT=/tmp/test-image-inputs \
       /tmp/test-image-inputs/scripts/test-image-fingerprint.sh \
       > /app/test-image-fingerprint \
     && rm -rf /tmp/test-image-inputs
-
-# /data/platform survives image replacement and can predate the PyJWT migration.
-# Install the narrow historical import surface on the standard interpreter path;
-# entrypoint intentionally clears PYTHONPATH before starting the platform.
-COPY backend/legacy_runtime/jose/ /usr/local/lib/python3.12/site-packages/jose/
-COPY backend/legacy_runtime/verify_jose.py /tmp/verify-legacy-jose.py
-RUN python /tmp/verify-legacy-jose.py && rm /tmp/verify-legacy-jose.py
 
 # Whole-repo platform seed. /data is a runtime volume, so bake the real clone
 # under /app and let entrypoint copy it into /data/platform on first boot. The
@@ -534,7 +526,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
 # ON_FAILURE never revives a clean stop) and the host never sees it. Host stops
 # and crashes still end the container with their own status; see its docstring.
 # `-e 143` reports a host's SIGTERM stop (a redeploy or `docker stop`) as a
-# clean exit 0: `su` and uvicorn re-raise SIGTERM after shutting down, so
+# clean exit 0: uvicorn re-raises SIGTERM after shutting down, so
 # without the remap Railway records each one as "Deployment crashed" and emails
 # the owner. Real failures keep their own status, and SIGKILL/OOM still exits 137.
 ENTRYPOINT ["/usr/bin/tini", "-s", "-e", "143", "--", "python3", "-I", "/app/runtime/container_supervisor.py"]

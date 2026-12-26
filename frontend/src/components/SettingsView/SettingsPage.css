@@ -15,7 +15,7 @@
 .settings-group__head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
   margin: 0 0 10px;
@@ -533,20 +533,34 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   box-sizing: border-box;
   /* Fixed, so choosing a longer label never moves the text beside it. */
   width: 104px;
-  min-height: 34px;
+  min-height: 32px;
   padding: 4px 30px 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--m-radius-control, 8px);
-  background: var(--surface);
+  background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
 }
 .provider-usage__limit-select option { background: var(--surface); color: var(--text); }
 .provider-usage__limit-select:disabled { opacity: var(--m-disabled-opacity, 0.6); }
 .provider-usage__limit-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* Touch size; 16px text so iOS never zooms on focus. */
-@media (max-width: 520px) { .provider-usage__limit-select { min-height: 44px; font-size: 16px; } }
+/* A thumb gets 44px, as on small buttons, without a taller drawn picker. A
+   select has no ::after, so its field draws the border instead. */
+@media (pointer: coarse) {
+  .provider-usage__limit-field::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--m-radius-control, 8px);
+    pointer-events: none;
+  }
+  .provider-usage__limit-select { min-height: 44px; margin-block: -6px; border-color: transparent; }
+}
+/* iOS alone zooms the page on focusing text under 16px. */
+@supports (-webkit-touch-callout: none) { .provider-usage__limit-select { font-size: 16px; } }
 
 /* A native label makes the whole row activate its switch. */
 .settings-item--toggle { cursor: pointer; -webkit-tap-highlight-color: transparent; }
@@ -658,28 +672,6 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 .settings-field__hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .settings-field__hint strong { color: var(--text); font-weight: 600; }
 .settings-field__hint--error { color: var(--danger-text, var(--danger)); }
-.settings-input {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  min-height: 40px;
-  padding: 8px 11px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
-  font-size: 14px;
-  outline: 0;
-}
-.settings-input::placeholder { color: var(--muted); opacity: 0.8; }
-/* A focused field gets a brighter grey edge plus a 1px ring of the same
-   colour, so the change reads as a thicker edge, not only a slightly
-   lighter one (the edge alone is ~2.3:1 against the resting border in
-   light mode). */
-.settings-input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
-.settings-input[aria-invalid="true"] { border-color: var(--danger); }
-.settings-input--multiline { min-height: 120px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.4; }
 .settings-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .settings-switch-row__title { display: block; color: var(--text); font-size: 13.5px; line-height: 1.35; }
 .settings-switch-row__sub { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }

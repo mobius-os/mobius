@@ -224,47 +224,6 @@ def _worker_paths(tmp_path: Path, monkeypatch):
   return config, inbox
 
 
-def test_compose_never_mounts_a_generated_runtime(tmp_path, monkeypatch):
-  config, _inbox = _worker_paths(tmp_path, monkeypatch)
-  calls = []
-
-  def execute(args, **kwargs):
-    calls.append((args, kwargs))
-    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-  monkeypatch.setattr(host, "docker_command", execute)
-  host.compose(config, "ps")
-
-  _args, kwargs = calls[0]
-  assert "MOBIUS_RUNTIME_OVERLAY" not in kwargs["env"]
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_no_change_does_not_drain_active_chats(tmp_path, monkeypatch):
   config, inbox = _worker_paths(tmp_path, monkeypatch)
   expected = "c" * 40

@@ -13,6 +13,7 @@ import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
+import Button from '../ui/Button.jsx'
 import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import { useDiffLayout } from './DiffLayout.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, extensionOf } from './ProjectFileTree.jsx'
@@ -212,9 +213,11 @@ export default function ProjectFinder({
   // text here is not saved until that is done. And `choices`, where
   // only a choice can go on (a save's `choice`): nothing saves that file, by
   // itself, on Done or on leaving it, until the choice is made.
+  const typingScope = source.typingScope ?? source.id
   const stay = useMemo(() => ({
-    copies: typingCopies(source.id), leaving: new Map(), saves: {}, choices: {}, open: true,
-  }), [source.id])
+    copies: typingCopies(typingScope), leaving: new Map(), saves: {}, choices: {}, open: true,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [source.id, typingScope])
   const { copies } = stay
   // That typing is shown or saved here again: it goes on from here alone.
   const endLeaving = useCallback(path => {
@@ -1583,11 +1586,13 @@ export default function ProjectFinder({
   useEffect(() => { onUnsavedChangeRef.current?.(unsaved) }, [unsaved])
 
   const inspecting = !!selected
-  const keptTyping = <KeptTyping key={source.id} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
+  const keptTyping = <KeptTyping key={`${source.id} ${typingScope}`} source={source} busy={busy} onKeep={readOnly ? null : keepTyping} />
   const selectedName = selected ? selected.split('/').pop() : ''
 
   const hasVersioning = !!gitStatus?.available
   const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
+  // The conflict card's first answer is its filled button.
+  const savesMine = !!remoteChange?.unsure && !remoteChange.replaced
   // The project's changes: where its history stands, Commit, and every changed
   // file with Discard. Inside a project it is the sidebar's Changes level.
   const changesBody = (
@@ -1607,7 +1612,7 @@ export default function ProjectFinder({
       )}
       {canCommit && (
         <form className="project-finder__commit" onSubmit={commitChanges}>
-          <div><input aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</button></div>
+          <div><input className="m-input" aria-label="What changed?" value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><Button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit'}</Button></div>
           {String(source.id).startsWith('member:') && <small>The owner controls publishing separately.</small>}
         </form>
       )}
@@ -1662,7 +1667,7 @@ export default function ProjectFinder({
           {changesBody}
         </details>
       )}
-      {!inProject && gitQuery.isError && <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button>}
+      {!inProject && gitQuery.isError && <Button size="sm" variant="outline" onClick={() => gitQuery.refetch()}>Retry changes</Button>}
 
       {!inProject && <div className="project-finder__bar">
         <label className="project-finder__search">
@@ -1800,7 +1805,7 @@ export default function ProjectFinder({
                     <span>There’s no room left for collaborators’ changes, so what was typed here together is kept but not in the file. Saving puts it in the file as your change.</span>
                   </div>
                   <div>
-                    <button type="button" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</button>
+                    <Button size="sm" disabled={savingHeld} onClick={() => void saveHeld()}>{savingHeld ? 'Saving…' : 'Save it now'}</Button>
                   </div>
                 </div>
               ) : shownNotSaved && (
@@ -1830,14 +1835,15 @@ export default function ProjectFinder({
                             : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
                   </div>
                   <div>
-                    {remoteChange.unsure && !remoteChange.replaced && (
-                      <button type="button" disabled={busy || saving} onClick={saveMine}>Save mine</button>
+                    {savesMine && (
+                      <Button size="sm" disabled={busy || saving} onClick={saveMine}>Save mine</Button>
                     )}
-                    <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
+                    <Button size="sm" variant={savesMine ? 'outline' : 'filled'} disabled={busy || saving} onClick={() => void saveConflictCopy()}>
                       Keep as a new file
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
                       disabled={busy || saving}
                       onClick={() => {
                         if (!remoteChange.deleted) {
@@ -1850,7 +1856,7 @@ export default function ProjectFinder({
                       }}
                     >
                       {remoteChange.deleted ? 'Close file' : 'Load latest'}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -1861,8 +1867,8 @@ export default function ProjectFinder({
                   csvLike && fileView === 'preview' && !windowed ? (
                     <div className="project-sheet" data-editing={editing || undefined}>
                       {editing && <div className="project-sheet__toolbar" role="toolbar" aria-label="Spreadsheet actions">
-                        <button type="button" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</button>
-                        <button type="button" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</button>
+                        <Button size="sm" variant="outline" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</Button>
+                        <Button size="sm" variant="outline" onClick={appendCsvColumn}><Plus size={14} aria-hidden="true" /> Column</Button>
                         <span>{csvRows.length > 1 ? `${csvRows.length - 1} rows` : 'No data rows'}</span>
                       </div>}
                       <div className="project-sheet__scroll">
@@ -1934,7 +1940,7 @@ export default function ProjectFinder({
                 ) : fileKind === 'pdf' ? (
                   <ProjectPdfPreview data={pdfData} title={selected} view={pdfView} />
                 ) : fileKind === 'binary' ? (
-                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><button type="button" onClick={() => downloadFile()}>Download</button></div>
+                  <div className="project-document__empty"><File size={42} strokeWidth={1.4} /><h2>Preview unavailable</h2><p>This file is preserved as-is and can be downloaded.</p><Button variant="outline" onClick={() => downloadFile()}>Download</Button></div>
                 ) : fileKind === 'error' ? (
                   <div className="project-document__empty" role="alert"><File size={42} strokeWidth={1.4} /><h2>Couldn’t open this file</h2><p>{fileError || 'The file may have moved or become unavailable.'}</p></div>
                 ) : (

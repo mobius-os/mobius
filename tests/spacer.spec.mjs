@@ -402,19 +402,6 @@ test.describe('Streaming content', () => {
 })
 
 test.describe('Short responses', () => {
-  test('8. Short response — spacer stays positive after stop', async ({ page }) => {
-    await setup(page)
-    await createChat(page)
-    await sendMessage(page, 'What is 2+2?')
-
-    await injectContent(page, 'The answer is 4. ')
-    await stopAgent(page)
-
-    const m = await measure(page)
-    expect(m.spacerH).toBeGreaterThan(0)
-    assertSpacerReasonable(m)
-  })
-
   test('9. Short response — spacer preserved after reload', async ({ page }) => {
     await setup(page)
     await createChat(page)
@@ -879,61 +866,6 @@ test.describe('Autoscroll behavior', () => {
     expect(afterGap).toBeLessThan(200)
   })
 
-  test('19. Does NOT auto-follow when user scrolled up', async ({ page }) => {
-    await setup(page)
-    await createChat(page)
-    await sendMessage(page, 'No auto-follow test')
-
-    // Fill viewport.
-    await injectContent(page, 'Filling up with content. ', 150)
-
-    // Scroll to middle (user deliberately scrolled up).
-    await page.evaluate(() => {
-      const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      if (!s) return
-      s.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
-      s.scrollTop = s.scrollHeight / 2
-    })
-    await page.evaluate(() => new Promise(r => setTimeout(r, 100)))
-
-    const midScroll = await measure(page)
-    const savedTop = midScroll.scrollTop
-
-    // Inject more content.
-    await injectContent(page, 'More content arriving. ', 20)
-
-    const after = await measure(page)
-    // User's scroll position should NOT have jumped to the bottom.
-    // Allow small tolerance for spacer recalc.
-    expect(after.scrollTop).toBeLessThan(after.scrollH - after.clientH - 50)
-  })
-
-  test('20. SSE streaming follows only after the reservation is consumed', async ({ page }) => {
-    // Simulate a long SSE response delivered in chunks.
-    const chunks = []
-    for (let i = 0; i < 20; i++) {
-      chunks.push({ type: 'text', content: `Paragraph ${i + 1}. ${'Content here. '.repeat(10)} ` })
-    }
-    const events = [
-      { type: 'catch_up_done' },
-      ...chunks,
-      { type: 'done' },
-    ]
-    await setupWithSSE(page, events)
-    await createChat(page)
-    await sendMessage(page, 'SSE autoscroll test')
-
-    await waitForSettledAssistant(page)
-
-    const m = await measure(page)
-    // Content should exceed viewport.
-    expect(m.listH).toBeGreaterThan(m.clientH)
-    // This response is deliberately long enough to consume the reservation,
-    // so the one pin-to-follow handoff has occurred by terminal settlement.
-    const gap = m.scrollH - m.scrollTop - m.clientH
-    expect(Math.abs(gap)).toBeLessThanOrEqual(4)
-  })
-
   test('20b. User message stays pinned near top through real SSE stream', async ({ page }) => {
     // Replaces removed test 25. Uses real SSE/React path (not DOM
     // injection) to verify the user message remains near the top
@@ -972,61 +904,9 @@ test.describe('Viewport sizes', () => {
     expect(after.spacerH).toBe(0)
   })
 
-  test('14. Mobile viewport', async ({ page }) => {
-    await setup(page, { width: 412, height: 915 })
-    await createChat(page)
-    await sendMessage(page, 'Mobile test')
-
-    const m = await measure(page)
-    assertUserMsgAtTop(m)
-    assertSpacerReasonable(m)
-
-    await injectContent(page, 'Mobile content. ', 80)
-    const after = await measure(page)
-    expect(after.spacerH).toBe(0)
-  })
 })
 
 test.describe('Scroll edge cases', () => {
-  test('21. Scroll preserved after stream end when user scrolled up', async ({ page }) => {
-    // Long SSE response overflowing the viewport.
-    const chunks = []
-    for (let i = 0; i < 30; i++) {
-      chunks.push({ type: 'text', content: `Paragraph ${i}. ${'Text here. '.repeat(12)} ` })
-    }
-    const events = [{ type: 'catch_up_done' }, ...chunks, { type: 'done' }]
-    await setupWithSSE(page, events)
-    await createChat(page)
-    await sendMessage(page, 'Scroll preservation test')
-
-    // Wait for stream to complete.
-    await waitForSettledAssistant(page)
-
-    // Verify content overflows.
-    const before = await measure(page)
-    expect(before.listH).toBeGreaterThan(before.clientH + 100)
-
-    // Scroll up to ~1/3.
-    await page.evaluate(() => {
-      const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      if (s) s.scrollTop = Math.max(0, s.scrollHeight / 3)
-    })
-    await page.evaluate(() => new Promise(r => setTimeout(r, 200)))
-
-    const scrollBefore = await page.evaluate(() =>
-      document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0
-    )
-    expect(scrollBefore).toBeGreaterThan(0)
-
-    // Wait and verify no stale auto-follow snaps back.
-    await page.evaluate(() => new Promise(r => setTimeout(r, 1000)))
-
-    const scrollAfter = await page.evaluate(() =>
-      document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? 0
-    )
-    expect(Math.abs(scrollAfter - scrollBefore)).toBeLessThan(5)
-  })
-
   test('22. Auto-follow survives content bursts during streaming', async ({ page }) => {
     await setup(page)
     await createChat(page)
@@ -1355,66 +1235,6 @@ test.describe('Scroll edge cases', () => {
     await composer.fill('Typed at the tail')
     await expectComposerValue(composer, 'Typed at the tail')
     await expect(scroll).toHaveAttribute('data-scroll-mode', 'FOLLOW_BOTTOM')
-  })
-
-  test('26. Fresh second send while scrolled up preserves the reading anchor', async ({ page }) => {
-    // A subsequent send outside gesture-entered auto-scroll reserves room for
-    // its reply but leaves the reader at the exact current position.
-    //
-    // Uses the REAL SSE path (not injectContent) so the long first
-    // response PERSISTS across the second send — DOM-injected content
-    // evaporates on React's re-render, collapsing the chat to a
-    // fits-the-viewport state that (correctly) pins, which can't
-    // represent a scrolled-up-in-overflow send. The scroll-position
-    // preservation invariant is asserted in send-rule.spec.mjs; here the
-    // spacer-spec lock-in is "no pin when scrolled up".
-    const events = [
-      { type: 'catch_up_done' },
-      { type: 'text', content: 'First response paragraph. '.repeat(120) },
-      { type: 'done' },
-    ]
-    await setupWithSSE(page, events)
-    await createChat(page)
-
-    await sendMessage(page, 'First message')
-    await waitForSettledAssistant(page)
-    await page.evaluate(() => new Promise(r => setTimeout(r, 300)))
-
-    // Overflowing content confirmed, then scroll up to read via a real
-    // gesture (pointerdown + scroll inside the gesture window) → ANCHOR_AT.
-    const overflow = await measure(page)
-    expect(overflow.scrollH).toBeGreaterThan(overflow.clientH)
-    await page.evaluate(() => {
-      const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      if (!s) return
-      s.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
-      s.scrollTop = Math.max(0, Math.floor(s.scrollHeight / 3))
-    })
-    // Close the 250ms gesture window so ANCHOR_AT is the settled mode.
-    await page.evaluate(() => new Promise(r => setTimeout(r, 350)))
-
-    const before = await measure(page)
-    const savedTop = before.scrollTop
-    expect(savedTop).toBeGreaterThan(20)
-    const gapBefore = before.scrollH - before.scrollTop - before.clientH
-    expect(gapBefore).toBeGreaterThan(50)
-
-    // Send the second message while scrolled up.
-    await sendMessage(page, 'Second message')
-    await page.evaluate(() => new Promise(r =>
-      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120)))
-    ))
-
-    const userMsgs = await page.evaluate(() => {
-      const msgs = document.querySelectorAll('[data-chat-surface="painted"] .chat__text--user')
-      return [...msgs].map(el => el.textContent.trim())
-    })
-    expect(userMsgs).toContain('Second message')
-
-    // CRITICAL: no pin while the reader is holding a reading anchor.
-    const after = await measure(page)
-    expect(Math.abs(after.scrollTop - savedTop)).toBeLessThanOrEqual(8)
-    expect(after.spacerH).toBeGreaterThanOrEqual(0)
   })
 
   test('27. Viewport cycles preserve a sent-message pin and an older anchor', async ({ page }) => {

@@ -40,7 +40,8 @@ export function serverChecksCombinedSaves(source) {
  * Takes someone else's newer text (`theirs`) into typing not saved yet,
  * typed on `base`. Resolves to { text, clashed }, or null when the typing
  * must stop for a choice: both sides changed the same lines on a source
- * whose server would not notice the typing replaced the other edit.
+ * whose server would not notice the typing replaced the other edit. A source
+ * of prose says `keepBothAdditions` (textMerge.js).
  *
  * Edits on different lines combine, and the typing continues from `theirs`.
  * On the same lines the newest typing wins (`clashed`): its save must keep
@@ -51,7 +52,7 @@ export function serverChecksCombinedSaves(source) {
  * happen.
  */
 export function takeInNewerText(source, { text, base }, theirs) {
-  const merged = mergeText(base, text, theirs)
+  const merged = mergeText(base, text, theirs, { keepBothAdditions: source.keepBothAdditions })
   const clashed = merged.clashes.length > 0
   if (clashed && !serverChecksCombinedSaves(source)) return null
   return { text: merged.text, clashed }
@@ -288,8 +289,10 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       stillLast()
       const combined = takeInNewerText(source, { text, base: typed }, landed.saved)
       if (!combined) throw needsChoice({ content: landed.saved, revision: landed.revision })
+      // On a clash, what the person was looking at: `typed`. The text that
+      // landed can hold others' edits this editor never showed.
       opened = combined.clashed
-        ? { revision: await textRevision(landed.save.text), text: landed.save.text }
+        ? { revision: await textRevision(typed), text: typed }
         : { revision: landed.revision, text: landed.saved }
       mine = combined.text
       from = landed.saved
@@ -299,12 +302,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       handedOver = false
       continue
     }
-    if (again) {
-      // It never landed: go on from where it stood.
-      mine = mergeText(save.typed, text, save.text).text;
-      ({ from, expected, opened } = save)
-      again = null
-    }
+    // It never landed: this typing starts over, on what it was typed on.
+    if (again) handedOver = false
+    again = null
     const latest = await readText(source, path).finally(stillLast)
     const combined = takeInNewerText(source, { text: mine, base: from }, latest.content)
     if (!combined) throw needsChoice(latest)
@@ -318,7 +318,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
     from = latest.content
     expected = latest.revision
   }
-  throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
+  const busy = new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
+  busy.code = 'kept_changing'
+  throw busy
 }
 
 // Why a save didn't land, in words for the person typing. One that got no

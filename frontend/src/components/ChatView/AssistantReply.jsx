@@ -15,6 +15,8 @@ import { REVEAL_FOLDED_EVENT, ReplyFoldContext, ReplyFoldLineContext } from './r
 import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
+import ReplyExtras, { ReplyMenu } from '../AppExtras/ReplyExtras.jsx'
+import { replySlot } from '../../lib/openedExtras.js'
 
 // Both the component and payload stay memoized: a composer edit must not
 // recreate the expensive answer tree or its live-to-saved disclosure identities.
@@ -129,6 +131,12 @@ function AssistantReply({
   const fold = useMemo(() => ({ open: foldOpen, live: planLive, headKey }), [foldOpen, planLive, headKey])
   const foldLine = useMemo(() => ({ open: foldOpen, toggle: toggleFold, plan }), [foldOpen, toggleFold, plan])
   const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
+  // What an app is given of this reply: its own text, not what is drawn on screen.
+  const messageId = presentationRows.at(-1).message.id
+  const readItem = useCallback(() => {
+    const { plainText = '', markdown = '' } = copy(null, answerKey) || {}
+    return { kind: 'message', chatId, messageId: String(messageId ?? ''), text: plainText, markdown }
+  }, [copy, answerKey, chatId, messageId])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
   if (!msg) return null
 
@@ -155,6 +163,7 @@ function AssistantReply({
   />
   // One footer per complete answer stretch, never per internal run. A
   // working stretch reserves its line so settling does not jump.
+  const extrasSlot = replySlot(chatId, answerKey)
   const metaRow = footer && <MessageMetaRow
     // When the reply settled: when the run that wrote its last row ended.
     // Until the server reports that, its start, and the row says so (a
@@ -167,11 +176,13 @@ function AssistantReply({
     // by the id the server stored it under.
     branch={settled && onBranch && branchThroughId != null
       ? () => onBranch(String(branchThroughId)) : undefined}
+    more={settled && copy ? <ReplyMenu slot={extrasSlot} read={readItem} /> : null}
     side="start"
     visible={metaVisible}
   >
     {references}
   </MessageMetaRow>
+  const extras = footer && <ReplyExtras slot={extrasSlot} onInternalNav={messageProps.onInternalNav} />
   // A tap on the reply reveals its footer for a moment, as on owner rows.
   const reveal = settled && onRevealMeta ? event => onRevealMeta(event, answerKey) : undefined
   // The footer apart (footerPart 'only'): the asking message's own footer,
@@ -182,6 +193,7 @@ function AssistantReply({
     return metaRow ? <li className="chat__reply chat__reply--foot" onClick={reveal}
       onPointerEnter={settled ? onFooterIntent : undefined} onFocus={settled ? onFooterIntent : undefined}>
       {metaRow}
+      {extras}
     </li> : null
   }
   return <PeerTimelineContext.Provider value={displayTimeline}><li
@@ -241,6 +253,7 @@ function AssistantReply({
       })}
     </ul></ReplyFoldContext.Provider></ReplyFoldLineContext.Provider>
     {footerPart === 'inside' && metaRow}
+    {footerPart === 'inside' && extras}
   </li></PeerTimelineContext.Provider>
 }
 

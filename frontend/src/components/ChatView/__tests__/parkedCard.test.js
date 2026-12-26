@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
-import { after, test } from 'node:test'
+import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { upsertTerminalErrorItem } from '../streamReducers.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
@@ -10,10 +11,11 @@ import { isProviderLimitPause, pauseTiming } from '../resetTime.js'
 import { isResourcePause, resourcePausePresentation } from '../waitingPresentation.js'
 
 const vite = await createSsrRenderServer()
-const { default: ErrorCard, retryClockLabel, retryProgress } = await vite.ssrLoadModule(
+const { default: ErrorCard, RetryNextRow, retryClockLabel } = await vite.ssrLoadModule(
   '/src/components/ChatView/ErrorCard.jsx',
 )
 const {
+  canContinuePastResourceFloor,
   canStartRefusalFreshSession,
   refusalActionSentence,
 } = await vite.ssrLoadModule('/src/components/ChatView/ErrorCard.jsx')
@@ -25,6 +27,7 @@ const { default: MessageCopyButton } = await vite.ssrLoadModule(
 )
 
 after(() => vite.close())
+afterEach(unmountAll)
 
 test('new, legacy, and unknown provider timestamps keep check and reset distinct', () => {
   const check = '2035-03-06T08:45:00Z'
@@ -173,19 +176,6 @@ const settingsView = readFileSync(
   new URL('../../SettingsView/SettingsView.jsx', import.meta.url), 'utf8',
 )
 const waitingChip = readFileSync(new URL('../WaitingChip.jsx', import.meta.url), 'utf8')
-
-test('ErrorCard renders a parked card for a provider-limit pause', () => {
-  assert.match(errorCard, /isProviderLimitPause\(block\.pause\)/,
-    'the card must key provider-limit classification on the shared predicate')
-  assert.match(errorCard, /Provider reports the limit resets/,
-    'a parked block must lead with a plain-language reset outcome')
-  assert.match(errorCard, /'Waiting for provider'/,
-    'enabled automatic continuation is the authoritative state')
-  assert.match(errorCard, /className="chat__retry-next"/,
-    'a queued retry names its next retry time in one panel')
-  assert.match(msgContent, /recoveryCredit\?\.actionLabel \|\| 'Try now'/,
-    'a park names a reported paid continuation while retaining a safe retry fallback')
-})
 
 test('the rendered limit card explains automatic and early recovery states', () => {
   const block = {
@@ -420,20 +410,6 @@ test('the one block renderer owns ErrorCard for both active sources', () => {
     'the persisted surface must not hand-roll its own error card body')
 })
 
-test('the reset formatter is a defensive, viewer-local, day-aware helper', () => {
-  assert.match(resetTime, /export function formatResetTime/,
-    'formatResetTime must be an exported pure helper (shared by the SR status)')
-  assert.match(resetTime, /Number\.isNaN\(d\.getTime\(\)\)/,
-    'an unparseable timestamp must degrade (no crash, no garbage label)')
-  assert.match(resetTime, /formatTime\(d\)/,
-    'the reset uses the shared local 24-hour clock formatter')
-  assert.match(resetTime, /tomorrow at/,
-    'the label is day-aware — a 7-day park must not read as a bare time')
-  assert.match(errorCard,
-    /import \{ formatResetTime, isProviderLimitPause, pauseTiming \} from '\.\/resetTime\.js'/,
-    'ErrorCard must consume the shared formatter, not a private copy')
-})
-
 test('streamItemToBlock carries the pause descriptor through promote', () => {
   assert.match(
     promotion,
@@ -614,21 +590,6 @@ test('resource parks appear in the standard Waiting surface', () => {
     'the screen-reader status must describe the actual automatic handoff for every resource kind')
 })
 
-test('the park card keeps provider mechanics behind progressive disclosure', () => {
-  assert.match(errorCard, /chat__recovery-copy/,
-    'the plain-language outcome is the visible supporting copy')
-  assert.match(errorCard, /Technical details/,
-    'the raw provider payload stays available on demand')
-  assert.match(errorCard, /Möbius will continue automatically/,
-    'the enabled state promises only the behavior the policy owns')
-  assert.match(css, /\.chat__recovery-details\s*\{/,
-    'technical detail has a quiet disclosure style')
-  assert.match(errorCard, /chat__recovery-details-chevron/,
-    'technical detail has an explicit visible disclosure indicator')
-  assert.match(css, /\[open\] \.chat__recovery-details-chevron[\s\S]*rotate\(90deg\)/,
-    'the disclosure indicator reflects its open state')
-})
-
 test('a queued retry shows its next retry time once, with the auto-continue policy beside it', () => {
   const block = { type: 'error', resumable: true, message: 'raw',
     pause: { kind: 'usage_limit', check_at: '2035-03-06T08:45:00Z', resets_at: '2035-03-06T08:45:00Z' } }
@@ -637,13 +598,13 @@ test('a queued retry shows its next retry time once, with the auto-continue poli
     isLastMsg: true, onResume() {}, onChooseModel() {}, onAutoResumeChange() {},
     autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
   }))
-  assert.equal(html.match(/class="chat__retry-next"/g)?.length, 1, 'one next-retry panel')
+  assert.equal(html.match(/class="chat__retry-next"/g)?.length, 1, 'one next-retry row')
   assert.match(html, /class="chat__retry-auto"><label class="chat__retry-next-label" for="([^"]+)">Auto-continue<\/label>[\s\S]*?role="switch" aria-checked="true"[^>]*id="\1"/,
-    'the enabled policy is the chat menu switch, labelled, and reversible from the panel')
+    'the enabled policy is the chat menu switch, labelled, and reversible from the row')
   assert.doesNotMatch(html, /Auto-continue this chat|>Turn off auto-continue</,
     'the action bar does not repeat the policy')
   const status = html.slice(html.indexOf('chat__error-status'), html.indexOf('chat__retry-next'))
-  assert.doesNotMatch(status, /<button/, 'the panel and its toggle sit outside the status body')
+  assert.doesNotMatch(status, /<button/, 'the row and its toggle sit outside the status body')
   const order = ['chat__retry-auto', '>Try now<', '>Switch provider<', 'Technical details'].map(label => html.indexOf(label))
   assert.ok(order.every(index => index > 0))
   assert.deepEqual([...order].sort((a, b) => a - b), order,
@@ -651,48 +612,42 @@ test('a queued retry shows its next retry time once, with the auto-continue poli
   assert.equal(retryClockLabel('2035-03-06T08:45:00Z')?.includes('2035'), true, 'a later day names its date')
 })
 
-test('a queued retry shows the time left and how much of the wait has passed', () => {
-  const now = Date.parse('2035-03-06T08:00:00Z')
-  const checkAt = '2035-03-06T09:12:00Z'
-  assert.deepEqual(retryProgress(now - 48 * 60000, checkAt, now), { remaining: 'in 1h 12m', fraction: 0.4 })
-  assert.equal(retryProgress(null, checkAt, now).fraction, null, 'no start, no bar')
-  assert.equal(retryProgress(now, '2035-03-06T08:20:00Z', now).remaining, 'in 20m')
-  assert.equal(retryProgress(now, '2035-03-06T08:00:30Z', now).remaining, 'in a minute')
-  assert.deepEqual(retryProgress(now - 60000, '2035-03-06T07:00:00Z', now), { remaining: 'now', fraction: null })
-  assert.equal(retryProgress(null, null, now), null)
-  // The bar starts when the run was parked (pause.parked_at), never at the
-  // reply's own timestamp: a 20-minute reply then a 5-minute wait starts at 0,
-  // not at 80% (Review Bot, #2732).
-  const queuedCard = (pause, ts) => renderToStaticMarkup(createElement(MsgContent, {
-    msg: { role: 'assistant', content: '', ts, blocks: [{ type: 'error', resumable: true, message: 'raw', pause }] },
+test('a queued retry is compact: one line for the time and the policy, no countdown or bar', () => {
+  const html = renderToStaticMarkup(createElement(MsgContent, {
+    msg: { role: 'assistant', content: '', blocks: [{ type: 'error', resumable: true, message: 'raw',
+      pause: { kind: 'usage_limit', check_at: new Date(Date.now() + 3600000).toISOString(),
+        parked_at: new Date(Date.now() - 3600000).toISOString() } }] },
     isLastMsg: true, onResume() {}, onChooseModel() {}, onAutoResumeChange() {},
     autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
   }))
-  const checkSoon = new Date(Date.now() + 5 * 60000).toISOString()
-  const fresh = queuedCard({ kind: 'usage_limit', check_at: checkSoon, parked_at: new Date().toISOString() }, Date.now() - 20 * 60000)
-  assert.match(fresh, /class="chat__retry-progress" aria-hidden="true"><span style="transform:scaleX\(0(\.0\d*)?\)/,
-    'a wait that just began starts at the start, however long the reply ran')
-  const unknown = queuedCard({ kind: 'usage_limit', check_at: checkSoon }, Date.now() - 20 * 60000)
-  assert.doesNotMatch(unknown, /chat__retry-progress/, 'with no park time there is no bar')
-  assert.match(unknown, /class="chat__retry-next-left">in [45]m</, 'only the countdown')
-  const html = queuedCard({ kind: 'usage_limit', check_at: new Date(Date.now() + 3600000).toISOString(),
-    parked_at: new Date(Date.now() - 3600000).toISOString() }, Date.now() - 7200000)
-  assert.match(html, /class="chat__retry-next-left">in (59m|1h)</, 'the time left sits beside the clock')
-  assert.match(html, /class="chat__retry-progress" aria-hidden="true"><span style="transform:scaleX\(0\.[45]/,
-    'the bar starts at the park and ends at the retry')
-  assert.match(css, /\.chat__retry-auto \{[^}]*min-height: 44px;/,
+  assert.match(html, /class="chat__retry-next-time">[^<]*\d{1,2}:\d{2}/, 'the row names the clock time')
+  assert.doesNotMatch(html, /chat__retry-progress|>in (59m|1h)</, 'the time is said once, without a timer')
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__retry-auto \{ min-height: 44px; \}/,
     'the auto-continue row is a full touch target')
-  assert.match(css, /\.chat__retry-auto > label \{[^}]*align-self: stretch;[^}]*min-height: 44px;/,
+  assert.match(css, /\.chat__retry-auto > label \{[^}]*align-self: stretch;/,
     'the label fills the row, so a tap anywhere on it toggles the switch')
   assert.match(html, /class="m-notice chat__text--error chat__text--parked chat__text--limit chat__text--queued" data-tone="warning"/,
     'a limit card is a warning Notice')
   const mark = html.slice(html.indexOf('chat__lifecycle-icon'), html.indexOf('chat__error-status'))
   assert.match(mark, /<svg/, 'it keeps the warning mark')
-  assert.doesNotMatch(html.slice(0, html.indexOf('chat__error-status')), /chat__retry-next/, 'the time lives in the retry panel, not beside the title')
+  assert.doesNotMatch(html.slice(0, html.indexOf('chat__error-status')), /chat__retry-next/, 'the time lives in the retry row, not beside the title')
   assert.match(css, /:root \.chat__text--limit \+ \.chat__wait-history \{ margin-top: 0; \}/,
     'a finished wait sits as close under the card as the card sits under the reply')
-  assert.match(css, /\.chat__text--limit \.chat__recovery-actions--pair \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/,
-    'Try now and Switch provider share one width')
+  assert.doesNotMatch(css, /\.chat__recovery-actions--pair[^{]*\{[^}]*grid-template-columns/,
+    'Try now and Switch provider are as wide as their labels')
+})
+
+test('a retry named for tomorrow is renamed at midnight while the chat sits idle', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: new Date(2035, 2, 6, 22, 0).getTime() })
+  const row = mount(createElement(RetryNextRow, { retryAt: new Date(2035, 2, 7, 9, 0).toISOString() }))
+  assert.match(row.container.textContent, /Tomorrow 09:00$/)
+  act(() => t.mock.timers.tick(3 * 60 * 60 * 1000))
+  assert.match(row.container.textContent, /Next retry 09:00$/)
+})
+
+test('on touch, action rows keep a 44px target clear of the next one (Review Bot, #2930)', () => {
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-actions,[^{]*\{ row-gap: 12px; \}\s*\.chat__recovery-actions \+ \.chat__recovery-actionbar \{ margin-top: 12px; \}/)
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__text--queued \.chat__recovery-details \{ margin-top: 6px; \}/)
 })
 
 test('limit-card styling and mark stay on provider-limit cards (Review Bot, #2732)', () => {
@@ -797,7 +752,7 @@ test('manual restart recovery never promises automatic continuation', () => {
 })
 
 test('manual recovery remains available while only storage and process waits offer a warned override', () => {
-  for (const kind of ['memory', 'storage', 'processes', 'model_capacity']) {
+  for (const kind of ['memory', 'storage', 'processes', 'busy_host', 'model_capacity']) {
     const props = {
       msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind } }] },
       isLastMsg: true, onResume() {}, resumeState: {}, canContinueAnyway: true,
@@ -847,23 +802,33 @@ for (const [name, overrides] of [
 }
 
 test('only the installation owner is offered Continue anyway; guests and embeds keep Resume', () => {
-  // ChatView derives the prop from the same owner rule as a fresh session.
-  assert.match(chatView, /canContinueAnyway=\{canStartFreshSession\}/)
+  // Any embed, even one that may condense its own chat: a project member's
+  // chat holds `chat:lifecycle`, and was offered a button the server refuses.
+  assert.match(chatView, /const canContinueAnyway = canContinuePastResourceFloor\(\{ embedded \}\)/)
+  assert.match(chatView, /canContinueAnyway=\{canContinueAnyway\}/)
   const props = {
     msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
     isLastMsg: true, onResume() {}, resumeState: {}, handoff: { kind: 'recovery' },
   }
   for (const viewer of [{ embedded: true }, { ownerWorkspace: false }]) {
     const html = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, canContinueAnyway: canStartRefusalFreshSession(viewer),
+      ...props, canContinueAnyway: canContinuePastResourceFloor(viewer),
     }))
     assert.doesNotMatch(html, /Continue anyway|If the disk fills completely/)
     assert.match(html, /class="chat__resume chat__recovery-action"[^>]*>(Resume|Try now)<\/button>/)
   }
   const owner = renderToStaticMarkup(createElement(MsgContent, {
-    ...props, canContinueAnyway: canStartRefusalFreshSession({ embedded: false, ownerWorkspace: true }),
+    ...props, canContinueAnyway: canContinuePastResourceFloor({ embedded: false, ownerWorkspace: true }),
   }))
   assert.match(owner, />Continue anyway<\/button>/)
+
+  // Nor is the owner, when continuing could not start the turn either.
+  const hopeless = renderToStaticMarkup(createElement(MsgContent, {
+    ...props, canContinueAnyway: true,
+    msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage', can_continue: false } }] },
+  }))
+  assert.doesNotMatch(hopeless, /Continue anyway|If the disk fills completely/)
+  assert.match(hopeless, />(Resume|Try now)<\/button>/)
 })
 
 for (const state of [{ pending: true }, { unavailable: true }]) {

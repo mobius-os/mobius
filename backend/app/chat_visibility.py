@@ -54,8 +54,8 @@ def listed_in_owner_drawer(chat: models.Chat, *, waiting_on_owner: bool) -> bool
   a pending secure input) is listed even when it is normally hidden, so a
   background or app chat can never ask a question nobody can find. It returns
   to its stored place once nothing waits; no stored flag changes. Archived
-  chats are always listed, and the drawer files a waiting one under Recents
-  for the same reason. Helper chats ask their parent, never the owner, so they
+  chats are always listed and stay under Archived while they wait; the drawer
+  marks that tab instead. Helper chats ask their parent, never the owner, so they
   stay hidden.
   """
   return waiting_on_owner or visible_in_owner_drawer(chat)

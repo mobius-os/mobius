@@ -7,41 +7,27 @@ const paragraph = (href, text = 'Open "Where to eat" →') => ({
   tokens: [{ type: 'link', href, tokens: [{ type: 'text', text }] }],
 })
 
-test('internal artifact and map links become app preview cards', () => {
-  assert.deepEqual(
-    appLinkCardFromParagraph(
-      paragraph('/shell/?app=mapbook&intent=map:city-restaurants'),
-    ),
-    {
-      href: '/shell/?app=mapbook&intent=map:city-restaurants',
-      app: 'mapbook',
-      appName: 'Maps',
-      intent: 'map:city-restaurants',
-      itemId: 'city-restaurants',
-      kindKey: 'map',
-      kind: 'Saved map',
-      title: 'Where to eat',
-      iconSrc: '/apps/mapbook/icon-192.png',
-    },
-  )
-  assert.equal(
-    appLinkCardFromParagraph(
-      paragraph('/shell/?app=pages&intent=artifact:tip-calculator', 'Open "Tip Calculator" →'),
-    )?.kind,
-    'Page',
-  )
-  assert.equal(
-    appLinkCardFromParagraph(paragraph('/shell/?app=maps&intent=map:future-native-map'))?.appName,
-    'Maps',
-  )
+test('a standalone link to an item of any app becomes its card', () => {
+  assert.deepEqual(appLinkCardFromParagraph(paragraph('/shell/?app=mapbook&intent=map:city-restaurants')), {
+    href: '/shell/?app=mapbook&intent=map:city-restaurants',
+    app: 'mapbook',
+    itemId: 'city-restaurants',
+    picture: 'map',
+    title: 'Where to eat',
+    iconSrc: '/apps/mapbook/icon-192.png',
+  })
+  const card = (href, text) => appLinkCardFromParagraph(paragraph(href, text))
+  assert.equal(card('/shell/?app=pages&intent=artifact:tip', 'Open "Tip Calculator" →').title, 'Tip Calculator')
+  assert.equal(card('/shell/?app=kanban&intent=card:board%2F12').picture, null)
+  // Only an item id a picture can be read for has one.
+  assert.equal(card('/shell/?app=pages&intent=artifact:../private').picture, null)
 })
 
 test('ordinary, mixed, external, and malformed links stay ordinary markdown', () => {
   assert.equal(appLinkCardFromParagraph(paragraph('https://example.com/shell/?app=mapbook&intent=map:x')), null)
   assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=mapbook')), null)
-  assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=mapbook&intent=artifact:x')), null)
-  assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=pages&intent=artifact:../private')), null)
-  assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=notes&intent=artifact:x')), null)
+  assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=../x&intent=map:x')), null)
+  assert.equal(appLinkCardFromParagraph(paragraph('/shell/?app=notes&intent=home')), null)
   assert.equal(appLinkCardFromParagraph({
     type: 'paragraph',
     tokens: [

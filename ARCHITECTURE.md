@@ -331,9 +331,7 @@ The shell's `connectivityStore.js` owns reachability, service readiness, and
 restart observation together. A response proves reachability even when the
 service is not ready; delivery requires readiness and no unresolved restart.
 `/api/ready` and `server_restarting` carry the worker's boot identity so an old
-worker cannot acknowledge its own replacement. During a frontend-first
-upgrade, an identity-less legacy restart event can be completed by a ready
-response that includes the new boot-identity field. One response proves both
+worker cannot acknowledge its own replacement. One response proves both
 readiness and identity; there is no secondary health probe or timer fallback.
 
 Boot runs `create_all`, append-only migrations, and `mapped_schema_gaps()` before
@@ -360,7 +358,7 @@ not part of the baked boot infrastructure.
 | `settled.py` | Thread work a cancelled caller must wait out. Under a lock, each thread call uses `run_settled`, so a cancel lands at the next call and never starts a new step, such as a public GitHub write. A whole section is settled only where an in-process rollback must run (App Apply, the tombstone purge). A plain `asyncio.to_thread` is allowed only for a read, marked `# unsettled: read-only (<reason>)`. `test_settled.py` lints direct calls in lock blocks; the markers are reviewed claims |
 | `timeutil.py` | `now_naive_utc()` + `SOFT_DELETE_TTL`; SQLite stores naive datetimes (mixing aware/naive `TypeError`s on compare) |
 | `presence.py` | Chat-broadcast presence (`has_watchers(chat_id)`) — `push.notify_owner` uses it to skip a push when a live SSE subscriber is already watching |
-| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`deliver_answer`/`get`/`claim`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
+| `questions.py` | The AskUserQuestion pending-future registry + lifecycle (`_pending` dict; `register`/`get`/`claim_if`/`cancel`) — both SDK runners insert into it, `POST /messages` resolves, Stop cancels |
 
 ### Routes (`backend/app/routes/`)
 
@@ -1223,6 +1221,16 @@ before a crash/OOM, an acknowledgement skipped by a failed handshake, or an
 acknowledgement left across another boot authorizes nothing. Transcript text is
 presentation, never restart-cause evidence.
 
+A stop the host asks for (a machine reboot, `docker restart`, a redeploy) uses
+the same nonce, stamp and acknowledgement. On SIGTERM the platform stamps its
+live runs and records an intent within the five seconds the container supervisor
+gives a stopping boot. The supervisor, which received the stop signal itself, has the ledger
+accept that intent after the boot ends, and a boot within ten minutes continues
+the chats. A crash or OOM kill sends no stop signal, so its chats still wait for
+a manual Resume, and so do the chats of a second host stop within ten minutes of
+one that was continued: a host that keeps stopping Möbius must not keep
+relaunching the work that may be causing it.
+
 | Event | Durable result | Boot/sweep result |
 |-------|----------------|-------------------|
 | Provider usage/rate limit | exact run `parked` until reset | notify; continue if the usage policy is on |
@@ -1935,8 +1943,13 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. Repeated steps are bounded by activity variety rather than raw call
-count. Only an explicit disclosure resolves that exact range through
+message. A run ends at every call the shell draws beside a reply's one
+"Working for" line (messages, Memory, notifications, failed service and app
+calls), and carries its tool and thought counts, so a saved reply keeps the
+line, count and rows it had live; `backend/tests/fixtures/reply_moments.json`
+holds the cases both sides are tested against. Repeated steps are bounded by
+activity variety rather than raw call count. Only an explicit disclosure
+resolves that exact range through
 `GET /api/chats/{id}/activity-detail`; the live assistant stays self-contained.
 Mounted runtime reconciliation uses `GET /api/chats/{id}/runtime`, whose ORM
 projection raiseloads every unrequested field. Both projections carry `updated_at` as the

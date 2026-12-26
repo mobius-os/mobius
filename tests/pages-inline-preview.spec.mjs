@@ -116,7 +116,7 @@ test('inline Pages previews skip the app-icon flash and reuse the last page whil
   }
 })
 
-test('a missing Pages app shows fallback only after app lookup settles', async ({ page }) => {
+test('a link to a missing app becomes an ordinary link only after app lookup settles', async ({ page }) => {
   const base = process.env.MOBIUS_URL || 'http://localhost:8001'
   const chatId = 'c0d0a123-8870-4c43-b2fa-1f3a19857752'
   await installMockProviderUsage(page)
@@ -144,7 +144,8 @@ test('a missing Pages app shows fallback only after app lookup settles', async (
     await expect(visual).toBeVisible()
     await expect(visual.locator('iframe, .md-app-card__preview-fallback')).toHaveCount(0)
     releaseApps()
-    await expect(visual.locator('.md-app-card__preview-fallback')).toHaveCount(1)
+    await expect(visual).toHaveCount(0)
+    await expect(page.locator('[data-chat-surface=painted] .chat__reply').getByRole('link', { name: 'Missing page' })).toBeVisible()
   } finally {
     releaseApps()
   }

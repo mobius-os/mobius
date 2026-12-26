@@ -157,12 +157,16 @@ function textOnly(tokens) {
   })
 }
 
-export function markdownImageHrefs(text) {
-  const hrefs = []
+export function markdownImages(text) {
+  const images = []
   md.walkTokens(tokenize(text), token => {
-    if (token.type === 'image') hrefs.push(token.href)
+    if (token.type === 'image') images.push(token)
   })
-  return hrefs
+  return images
+}
+
+export function markdownImageHrefs(text) {
+  return markdownImages(text).map(image => image.href)
 }
 
 const escapeHtml = text => text.replace(/[&<>"]/g, char => (

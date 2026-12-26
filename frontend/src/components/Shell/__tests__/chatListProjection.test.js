@@ -162,7 +162,7 @@ test('owner-input events project kind while only questions update their durable 
   assert.equal(answered[0].pending_question_id, null)
 })
 
-test('owner-input event normalization supports both shell generations', () => {
+test('owner-input events keep the question id only when they carry one', () => {
   assert.deepEqual(ownerInputChangeFromEvent({
     inputKind: 'secure_input',
   }), { kind: 'secure_input' })
@@ -170,9 +170,6 @@ test('owner-input event normalization supports both shell generations', () => {
     inputKind: 'question',
     questionId: 'question-1',
   }), { kind: 'question', questionId: 'question-1' })
-  assert.deepEqual(ownerInputChangeFromEvent({
-    questionId: 'legacy-question',
-  }), { kind: 'question', questionId: 'legacy-question' })
   assert.deepEqual(ownerInputChangeFromEvent({
     questionId: null,
   }), { kind: null, questionId: null })

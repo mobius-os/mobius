@@ -3,7 +3,7 @@ import {
   serviceCallFailed,
 } from './toolActivityLabel.js'
 import { suppressedQuestionToolIndices } from './streamReducers.js'
-import { withoutSpeech } from './markdown/speechCarrier.js'
+import { withoutViews } from './markdown/replyViews.js'
 
 /** The one display rule for agent work. Everything the agent does or receives
  * while working (tools, including peer messages; thinking; compact activity;
@@ -144,18 +144,19 @@ export function staysOutsideReplyFold(item) {
 export const isLiveStep = item => !!item?.reply_activity_live || !!item?.reply_tail_held || item?.status === 'running'
 
 export function foldsIntoReplyLine(item, live = false) {
-  if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item) || (live && isLiveStep(item))) return false
-  // A compact run holding one of those moments stays as it is.
-  return item.type !== 'activity' || ![...(item.entries || []), ...(item.positioned_entries || [])]
-    .some(entry => staysOutsideReplyFold(entry?.item))
+  if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
+  if (live && (isLiveStep(item) || item.reply_step_held)) return false
+  // The server ends a compact run at each of those moments
+  // (chat_transcript._stands_alone). A run cached before it did stays as it is.
+  return item.type !== 'activity' || !(item.entries || []).some(entry => staysOutsideReplyFold(entry?.item))
 }
 
-// What the reader sees of a text block: a spoken companion is no prose, though
-// the Listen control it draws keeps its place like anything else shown.
-const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutSpeech(block.content) : '')
-// Prose that shows a picture, an app, a 3D scene or a link on its own line
+// What a text block says: a view is a control, not prose, though it
+// keeps its place like anything else shown.
+const proseOf = block => (block?.type === 'text' && typeof block.content === 'string' ? withoutViews(block.content) : '')
+// Prose that shows a picture, an app, a live block or a link on its own line
 // (which can draw a card) keeps its place.
-const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|3d)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
+const SHOWS_SOMETHING = /!\[[^\]]*\]\(|```mobius-(?:app|live)|^\s*\[[^\]]*\]\(\S+\)\s*$/m
 
 // Closing up after an answer: thinking, saves, plans, and Goal, Wait, request and
 // claim calls. None of it makes the prose before it a progress note.
@@ -183,24 +184,43 @@ function foldSteps(item) {
   const entries = item.entries || []
   const tools = Number.isInteger(item.tool_count) ? item.tool_count
     : entries.filter(entry => entry?.item?.type === 'tool').length
-  return tools + entries.filter(entry => entry?.item?.type === 'thinking').length
+  // The run's entries keep one thought for all of them.
+  const thoughts = Number.isInteger(item.thinking_count) ? item.thinking_count
+    : entries.filter(entry => entry?.item?.type === 'thinking').length
+  return tools + thoughts
 }
 
 const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.length ? message.blocks
   : message.content ? [{ type: 'text', content: message.content, markdown_range: message.markdown_range }] : []
 
-// A running reply that is waiting for the owner's answer or approval.
+// A running reply that is waiting for the owner's answer. An `owner_input`
+// call only records a request and returns; the agent works on.
 const asksOwner = block => (block?.type === 'question' && !block.answers)
   || (block?.type === 'secure_input' && block.status === 'pending')
   || (block?.type === 'tool' && block.status === 'running'
-    && (bareControlName(block.tool) === 'owner_input' || ['AskUserQuestion', 'request_user_input'].includes(block.tool)))
+    && ['AskUserQuestion', 'request_user_input'].includes(block.tool))
+
+// Steps started together share one row and finish in any order. A finished one
+// stays in that row until every step before it is done too; folding it from the
+// middle would split the row in two, then join it again.
+function holdBehindRunningSteps(seq) {
+  let running = false
+  for (const entry of seq) {
+    const { block } = entry
+    if (block?.type === 'text' && !block.content?.trim()) continue // an invisible separator
+    if (!isAgentWorkBlock(block) || staysOutsideReplyFold(block)) running = false
+    else if (block.status === 'running') running = true
+    else if (running && !isLiveStep(block)) entry.block = { ...block, reply_step_held: true }
+  }
+}
 
 /** The one line a reply's rows fold into, or null when nothing folds. Prose
  *  folds only once the run is over, and only when real work and then more
  *  prose follow it: the last prose (the answer), a fuller answer before a
  *  short sign-off, and prose leading into a card, an error or a
  *  Goal/Wait/continuation card stay. `live` keeps the current step out
- *  (foldsIntoReplyLine) and all prose on screen; `holdTail` counts the last
+ *  (foldsIntoReplyLine) and all prose on screen, and a step finished behind
+ *  one still running in its row (`reply_step_held`); `holdTail` counts the last
  *  step as current when nothing has marked one yet. Folded prose is marked
  *  `reply_folded`; work is classified where it is drawn. `headKey` is the
  *  row that draws the line, at its first folded block. Pure. */
@@ -218,6 +238,7 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
   })
   const held = live && holdTail && isAgentWorkBlock(seq.at(-1)?.block) ? seq.at(-1) : null
   if (held) held.block = { ...held.block, reply_tail_held: true }
+  if (live) holdBehindRunningSteps(seq)
   // What the agent wrote between two pieces of real work is one message.
   const notes = []
   let last = ''
@@ -230,21 +251,24 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
       steps += foldSteps(block)
       if (head < 0) head = i
       if (message && !isBookkeeping(block)) message.workAfter = true
+    } else if (block?.reply_step_held) {
+      // Finished: counted now, though it waits in its row.
+      steps += foldSteps(block)
     } else if (proseOf(block).trim()) {
       if (message?.workAfter) {
         notes.push(message)
         message = null
       }
-      message ||= { at: [], text: '', speaks: false }
+      message ||= { at: [], text: '', shows: false }
       message.at.push(i)
       const prose = proseOf(block)
-      message.speaks ||= prose !== block.content
+      message.shows ||= prose !== block.content
       message.text = `${message.text}\n${prose}`.trim()
       last = message.text
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
   const folded = live ? []
-    : notes.filter(({ text, speaks }) => !speaks && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
+    : notes.filter(({ text, shows }) => !shows && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
   if (folded.length && (head < 0 || folded[0] < head)) head = folded[0]
   if (head < 0) return null
   const marked = new Map()
@@ -254,7 +278,9 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
     marked.set(at, blocks)
   }
   for (const i of folded) mark(seq[i], { ...seq[i].block, reply_folded: true })
-  if (held) mark(held, held.block)
+  for (const entry of seq) {
+    if (entry === held || entry.block?.reply_step_held) mark(entry, entry.block)
+  }
   const visible = rows.filter(row => !row.message.hidden)
   return {
     rows: rows.map((row, at) => marked.has(at)

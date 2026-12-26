@@ -27,7 +27,8 @@ def _request_args(block: dict) -> dict:
   return args
 
 
-def _request_failed(block: dict) -> bool:
+def request_failed(block: dict) -> bool:
+  """Whether a finished call to a tool server did not do what was asked."""
   observation = block.get("observation")
   if (block.get("status") == "failed" or block.get("output_exit_code")
       or (isinstance(observation, dict) and observation.get("outcome") == "failed")):
@@ -58,9 +59,9 @@ def request_action(block: dict) -> tuple[str, str, bool] | None:
   op, kind = args.get("op"), args.get("kind")
   if op not in ("add", "update", "resolve", "withdraw", "list"):
     op = "unknown"
-  if kind not in ("approval", "secret", "restart"):
+  if kind not in ("approval", "secret", "restart", "edit_mode"):
     kind = "question"
-  return op, kind, _request_failed(block)
+  return op, kind, request_failed(block)
 
 
 def request_key(block: dict) -> str | None:
@@ -86,7 +87,7 @@ def with_resolution_prompts(messages: list[dict], *, db: Session, chat_id: str) 
           or block.get("tool") not in OWNER_INPUT_TOOLS):
         continue
       args = _request_args(block)
-      if args.get("op") != "resolve" or _request_failed(block):
+      if args.get("op") != "resolve" or request_failed(block):
         continue
       fields = [args.get(name) for name in ("key", "source", "answer", "reason")]
       if all(isinstance(value, str) and value.strip() for value in fields):

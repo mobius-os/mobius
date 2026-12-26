@@ -43,7 +43,7 @@ import uuid
 from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from PIL import Image
 
@@ -1679,12 +1679,16 @@ def _install_delegated_approval_handler(codex: Any, *, chat_id: str) -> None:
     )
 
 
-def _publish_codex_context_compaction(bc: Any, chat_id: str) -> None:
+def _publish_codex_context_compaction(
+  bc: Any,
+  chat_id: str,
+  event_type: Literal["context_compacting", "context_compacted"],
+) -> None:
   """Make provider-native compaction visible without affecting the turn."""
-  log.info("Codex context compacted for chat %s", chat_id)
+  log.info("Codex %s for chat %s", event_type, chat_id)
   try:
     bc.publish({
-      "type": "context_compacted",
+      "type": event_type,
       "provider": "codex",
     })
   except Exception:
@@ -1869,8 +1873,8 @@ async def _run_codex_sdk_turn(
   config_overrides = _codex_config_overrides()
   if app_room is not None:
     # A confined app agent: only its declared control tools, no platform
-    # hooks but the one a project copy needs, and the model reached through
-    # the gateway (agent_roles.Room).
+    # hooks but those a project copy and a compaction need, and the model
+    # reached through the gateway (agent_roles.Room).
     connector_thread_config = codex_turn_mcp_config(
       None, control_enabled=app_room.offers_tools,
       app_agent_tools=app_room.control_tools, app_tool_names=app_room.app_tools,
@@ -1878,6 +1882,8 @@ async def _run_codex_sdk_turn(
     config_overrides.extend(app_room.codex_overrides(provider_overrides))
     if app_room.works_in_copy:
       config_overrides.append(_codex_owner_card_hook_override())
+    if compaction_refresh is not None:
+      config_overrides.append(_codex_goal_brief_hook_override())
     if codex_bin is None:
       raise RuntimeError("Codex is not installed, so this app's agent cannot start.")
     launch_args = app_room.codex_launch_args(codex_bin, config_overrides)
@@ -2077,7 +2083,7 @@ async def _run_codex_sdk_turn(
       # keyed without per-turn facts); this thread trusts only the ones it
       # uses. Every turn needs its recorded-result end hook; a lazy Goal
       # refresher also covers coordinator promotion after provider entry.
-      # A room has no Goals and no turn-ending result: asking the owner
+      # A room has no turn-ending result: asking the owner
       # (owner_input) never ends a turn, and it has no helper or key request.
       # An agent in its own copy of a project needs the same hook for its step
       # after each command (agent_workspaces): nothing else brings in what
@@ -2088,7 +2094,7 @@ async def _run_codex_sdk_turn(
       )
       brief_hooks = (
         [_codex_goal_brief_hook_override()]
-        if compaction_refresh is not None and app_room is None else []
+        if compaction_refresh is not None else []
       )
       if required_hooks or brief_hooks:
         connector_thread_config = await _codex_platform_hook_thread_config(
@@ -2453,6 +2459,9 @@ async def _run_codex_sdk_turn(
           # earlier text a deliberate separate block, even if the provider
           # omitted its completion notification.
           open_agent_message_item_id = None
+          if isinstance(item, sdk["ContextCompactionThreadItem"]):
+            _publish_codex_context_compaction(bc, chat_id, "context_compacting")
+            continue
           if isinstance(item, sdk["CollabAgentToolCallThreadItem"]):
             # One provider-neutral Task block hosts every helper activation in
             # this turn. Codex may announce ThreadStarted before or after its
@@ -2543,7 +2552,7 @@ async def _run_codex_sdk_turn(
               if delivery is not ImageDelivery.SHOWN:
                 image_delivery_output = _IMAGE_DELIVERY_OUTPUT[delivery]
           if isinstance(item, sdk["ContextCompactionThreadItem"]):
-            _publish_codex_context_compaction(bc, chat_id)
+            _publish_codex_context_compaction(bc, chat_id, "context_compacted")
             continue
           if isinstance(item, sdk["AgentMessageThreadItem"]):
             item_id = str(getattr(item, "id", None) or "")
@@ -2626,7 +2635,7 @@ async def _run_codex_sdk_turn(
         if isinstance(payload, sdk["ContextCompactedNotification"]):
           # Compatibility for older app-server releases. Current v2 servers
           # expose compaction as a ContextCompactionThreadItem instead.
-          _publish_codex_context_compaction(bc, chat_id)
+          _publish_codex_context_compaction(bc, chat_id, "context_compacted")
           continue
 
         if isinstance(payload, sdk["AccountRateLimitsUpdatedNotification"]):

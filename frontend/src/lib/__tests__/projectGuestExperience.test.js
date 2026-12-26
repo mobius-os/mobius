@@ -46,6 +46,7 @@ const hooks = shimHooksFor({
       export const api = { projects: {
         renewMemberAccess: id => globalThis.__shareSession.renew(id),
         leaveProject: id => globalThis.__shareSession.leave(id),
+        checkInvite: secret => globalThis.__shareSession.check(secret),
         redeemInvite: payload => globalThis.__shareSession.redeem(payload),
       } }
       export async function jsonOrThrow(response) { return response.json() }
@@ -67,6 +68,7 @@ const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/Gue
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
 const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { typingCopies, guestTypingScope, leftTyping } = await vite.ssrLoadModule('/src/lib/typingCopies.js')
 const { inviteDigest } = await vite.ssrLoadModule('/src/lib/projectGuestSession.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -155,24 +157,20 @@ test('a viewer opens on no chat', async () => {
   assert.equal(await props.onStartChat(), null)
 })
 
-test('untouched blanks stay off a member’s list, except the one open now', () => {
+test('untouched blanks stay off a member’s list, also the one open now', () => {
   const chats = [
     { id: 'used', title: 'Beds', mine: true, has_messages: true },
-    { id: 'blank', title: 'New chat', mine: true, has_messages: false },
     { id: 'open', title: 'New chat', mine: true, has_messages: false },
   ]
-  const render = activeChatId => renderToStaticMarkup(React.createElement(
+  const listed = renderToStaticMarkup(React.createElement(
     QueryClientProvider,
     { client: new QueryClient() },
     React.createElement(GuestChatList, {
-      projectId: 'project-9', chats, activeChatId, onOpenChat() {}, empty: React.createElement('p', null, 'Nothing yet'),
+      projectId: 'project-9', chats, activeChatId: 'open', onOpenChat() {}, empty: React.createElement('p', null, 'Nothing yet'),
     }),
   ))
-  const listed = render('open')
   assert.match(listed, />Beds</)
-  assert.equal((listed.match(/>New chat</g) || []).length, 1)
-  assert.match(listed, /aria-current="page"[^>]*>[^]*?>New chat</)
-  assert.equal((render('').match(/>New chat</g) || []).length, 0)
+  assert.doesNotMatch(listed, />New chat</)
   assert.match(renderToStaticMarkup(React.createElement(
     QueryClientProvider,
     { client: new QueryClient() },
@@ -280,6 +278,7 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     cancel: () => { share.cancelled += 1 },
     renew: async id => { share.renewed.push(id); return ok({ access_token: 'fresh-pass' }) },
     leave: async id => { share.left.push(id); return { ok: true, status: 204 } },
+    check: async () => ok({ member_name: null }),
     redeem: async () => { throw new Error('no invitation') },
     ...session,
   }
@@ -504,6 +503,186 @@ test('opening the spent invitation again in the same browser returns to its proj
     assert.deepEqual(other.share.renewed, [])
   } finally {
     other.close()
+  }
+})
+
+test('a member’s own new link greets them by name and opens the project without asking for one', async () => {
+  const secret = 'members-new-link-0123456789abcdef'
+  const sent = []
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${secret}`,
+    session: {
+      check: async invite => ok({ member_name: invite === secret ? 'Kim' : null }),
+      redeem: async payload => { sent.push(payload); return ok({ access_token: 'kims-pass', project: { id: 'project-9' } }) },
+    },
+  })
+  try {
+    await settle(() => page.all().some(element => element.type === 'form'))
+    assert.ok(page.all().some(element => element.props.children === 'Welcome back, Kim'))
+    assert.equal(page.all().some(element => element.type === 'input'), false)
+    await page.all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    await flush()
+    assert.deepEqual(sent, [{ invite: secret }])
+    assert.ok(page.workspace())
+    assert.equal(page.kept().token, 'kims-pass')
+  } finally {
+    page.close()
+  }
+})
+
+test('a link that opens nothing says so before asking for a name; no answer leaves the form', async () => {
+  const detail = 'This link has expired or was already used.'
+  const used = openSharePage({
+    path: '/project-invite', hash: '#a-used-invitation-0123456789',
+    session: { check: async () => ({ ok: false, status: 410, json: async () => ({ detail }) }) },
+  })
+  try {
+    await settle(() => used.all().some(element => element.props.children === detail))
+    assert.equal(used.all().some(element => element.type === 'form'), false)
+  } finally {
+    used.close()
+  }
+  const deleted = openSharePage({
+    path: '/project-invite', hash: '#a-deleted-projects-invitation-0123456789',
+    session: { check: async () => ({ ok: false, status: 404, json: async () => ({ detail: 'Project not found.' }) }) },
+  })
+  try {
+    await settle(() => deleted.all().some(element => element.props.children === 'The project it was for has been deleted.'))
+    assert.equal(deleted.all().some(element => element.type === 'form'), false)
+  } finally {
+    deleted.close()
+  }
+  const offline = openSharePage({
+    path: '/project-invite', hash: '#an-unanswered-invitation-0123456789',
+    session: { check: async () => { throw new Error('offline') } },
+  })
+  try {
+    await settle(() => offline.all().some(element => element.type === 'input'))
+  } finally {
+    offline.close()
+  }
+})
+
+test('a Möbius that never answers about a link still lets its page open, with the form', async () => {
+  const { api } = await vite.ssrLoadModule('/src/api/client.js')
+  const saved = { fetch: globalThis.fetch, timeout: AbortSignal.timeout }
+  const limits = []
+  let expire
+  AbortSignal.timeout = ms => {
+    const control = new AbortController()
+    limits.push(ms)
+    expire = () => control.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+    return control.signal
+  }
+  globalThis.fetch = (_url, options) => new Promise((_resolve, reject) => {
+    options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+  })
+  const page = openSharePage({
+    path: '/project-invite', hash: '#an-unanswered-invitation-0123456789',
+    session: { check: secret => api.projects.checkInvite(secret) },
+  })
+  try {
+    await settle(() => limits.length)
+    assert.deepEqual(limits, [10_000])
+    assert.equal(page.all().some(element => element.type === 'input'), false)
+    expire()
+    await settle(() => page.all().some(element => element.type === 'input'))
+  } finally {
+    page.close()
+    globalThis.fetch = saved.fetch
+    AbortSignal.timeout = saved.timeout
+  }
+})
+
+test('another link opened in the same tab is the one the page is about', async () => {
+  const used = 'a-used-invitation-0123456789'
+  const kims = 'kims-new-link-0123456789abcdef'
+  const slow = 'a-slow-invitation-0123456789'
+  const sent = []
+  let answerSlow, answerJoin
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${used}`,
+    session: {
+      check: async invite => {
+        if (invite === used) return { ok: false, status: 410, json: async () => ({ detail: 'It was used.' }) }
+        if (invite === slow) return new Promise(resolve => { answerSlow = () => resolve(ok({ member_name: 'Someone else' })) })
+        return ok({ member_name: 'Kim' })
+      },
+      redeem: payload => {
+        sent.push(payload)
+        return new Promise(resolve => { answerJoin = () => resolve(ok({ access_token: 'kims-pass', project: { id: 'project-9' } })) })
+      },
+    },
+  })
+  const says = text => page.all().some(element => element.props.children === text)
+  // As a browser does for an address that differs only after the #.
+  const openLink = secret => { window.location.hash = `#${secret}`; page.listeners.get('hashchange')?.() }
+  try {
+    await settle(() => says('This link doesn’t work any more'))
+    openLink(kims)
+    await settle(() => says('Welcome back, Kim'))
+
+    // From a welcome too; opened while the page is still asking, the last one counts.
+    openLink(slow)
+    await settle(() => answerSlow)
+    assert.equal(says('Welcome back, Kim'), false)
+    openLink(used)
+    answerSlow()
+    await settle(() => says('This link doesn’t work any more'))
+    assert.ok(says('It was used.'))
+
+    // While joining, the page stays with the link it is joining by.
+    openLink(kims)
+    await settle(() => says('Welcome back, Kim'))
+    const joining = page.all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    openLink(used)
+    await flush()
+    assert.ok(says('Welcome back, Kim'))
+    answerJoin()
+    await joining
+    await flush()
+    assert.deepEqual(sent, [{ invite: kims }])
+    assert.ok(page.workspace())
+    assert.equal(page.listeners.has('hashchange'), false)
+  } finally {
+    page.close()
+  }
+})
+
+test('typing in a file that never saved waits on the end screen, through a reload, until the guest is done', async () => {
+  const own = signedPass('member-a', 5000)
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: own } }, session: { renew: async () => ok({ access_token: own }) } })
+  const drafts = view => view.all().find(element => element.type === UnsavedTextToCopy)?.props
+  const texts = view => (drafts(view)?.drafts || []).map(entry => [entry.path, entry.text])
+  let kept
+  try {
+    await settle(() => page.workspace())
+    const mine = typingCopies(guestTypingScope('project-9', 'member-a'))
+    const others = typingCopies(guestTypingScope('project-9', 'member-b'))
+    mine.note('notes.md', 'my last words')
+    others.note('notes.md', 'someone else’s')
+    // The owner removes them while the editor is open: nothing was copied yet.
+    page.listeners.get('mobius:ephemeral-auth-expired')()
+    assert.ok(page.endedScreen())
+    assert.deepEqual(texts(page), [['notes.md', 'my last words']])
+    mine.close() // the editor goes with the project's screen
+    others.drop('notes.md')
+    others.close()
+    kept = new Map(page.values)
+  } finally {
+    page.close()
+  }
+  // The phone discarded that page: opened again, with no pass, it still offers the text.
+  const stored = Object.fromEntries([...kept].filter(([key]) => key !== SESSION_KEY).map(([key, value]) => [key, JSON.parse(value)]))
+  const reopened = openSharePage({ stored })
+  try {
+    await settle(() => reopened.endedScreen())
+    assert.deepEqual(texts(reopened), [['notes.md', 'my last words']])
+    drafts(reopened).onDone()
+    assert.equal(drafts(reopened), undefined)
+    assert.deepEqual(leftTyping(guestTypingScope('project-9', 'member-a')), [])
+  } finally {
+    reopened.close()
   }
 })
 
@@ -998,7 +1177,7 @@ test('a guest can leave a project that was deleted, from the screen that cannot 
   const leave = () => {}
   const screen = props => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(MemberProject, { projectId, ...props })))
-  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button">Leave<\/button>/)
+  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button"[^>]*>Leave<\/button>/)
   assert.doesNotMatch(screen({}), /Leave/)
 })
 

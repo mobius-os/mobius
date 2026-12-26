@@ -133,8 +133,8 @@ test('QuestionCard gives the custom answer area a durable accessible name', () =
 
 test('context compaction is a provider-neutral accessible timeline marker', () => {
   const source = read('../ContextCompactionMarker.jsx')
-  assert.match(source, /role="note" aria-label="Context compacted"/)
-  assert.match(source, />Context compacted<\/span>/)
+  assert.match(source, /!live \? 'Context compacted'/)
+  assert.match(source, /role=\{live \? 'status' : 'note'\}\s+aria-label=\{label\}/)
   assert.doesNotMatch(source, /PROVIDER_LABELS|compactionMeta|block\?\.provider/)
 })
 

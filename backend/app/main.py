@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import shlex
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -287,10 +288,18 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
+  from app.database import main_database_file
+  from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
+      if (path := main_database_file()) is not None:
+        try:
+          prepare_new_database(path)
+        except sqlite3.Error as exc:
+          # It only decides how free space is returned later.
+          print(f"WARNING: could not prepare a new database: {exc}")
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
@@ -426,9 +435,13 @@ async def lifespan(app):
   setup_task = app_setup.start() if (
     database_boot.serviceable and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
   ) else None
+  from app import restart_util
+  if database_boot.serviceable:
+    restart_util.pause_chats_on_host_stop()
   try:
     yield
   finally:
+    await restart_util.finish_host_stop_pause()
     if setup_task is not None:
       setup_task.cancel()
       await asyncio.gather(setup_task, return_exceptions=True)

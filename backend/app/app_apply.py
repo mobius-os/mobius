@@ -22,7 +22,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app import (
-  app_git, app_project_chats, app_python_env, chat_app_artifacts, icon_assets,
+  app_contributions, app_git, app_project_chats, app_python_env, chat_app_artifacts, icon_assets,
   managed_paths, models, pending_update, service_preload, timeutil, tracing,
 )
 from app.app_capabilities import (
@@ -70,7 +70,8 @@ _STATIC_ASSETS_BACKUP_ASSET_PREFIX = "assets"
 _STATIC_ASSETS_BACKUP_METADATA_PREFIX = "metadata"
 _LOCAL_PACKAGE_WARNING = (
   "Local package declarations are active, including permissions, schedules, "
-  "and skills; a future reviewed Store update may replace them."
+  "and skills; a Store update merges its changes into them until mobius.json "
+  "is edited again."
 )
 
 STORE_LOCAL_PACKAGE_DIVERGED = (
@@ -604,6 +605,7 @@ def _apply_local_manifest_runtime(
     model_provider=manifest.get("model_provider"),
     agent_access=manifest.get("agent"),
     setup=manifest.get("setup"),
+    contributes=app_contributions.normalize(manifest),
   )
 
 

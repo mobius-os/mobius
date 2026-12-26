@@ -1132,12 +1132,12 @@ fi
 # never closes on its own — so a SIGTERM that reached uvicorn alone would leave
 # it in shutdown limbo: serving nothing, never exiting, the boot never ending
 # ("pressed Restart, server never came back").
-# The bound that actually applies to a boot's stop is shorter: the util-linux
-# `su` below forwards SIGTERM (the container supervisor's for an in-app
-# Restart, the host's for a stop) to uvicorn, waits 2 s, then SIGKILLs it, so
-# the boot ends about 2 s after the signal. The in-app restart drains live
-# turns before any signal is sent, so that cut loses nothing.
-_uvicorn_flags="--host 0.0.0.0 --port $_public_port --timeout-graceful-shutdown 10"
+# The container supervisor kills a boot that has not ended five seconds after
+# its stop signal, so this leaves the shutdown steps after the connections time
+# to finish. The in-app restart drains live turns before any signal is sent;
+# for a host's stop the app pauses them in that same window
+# (restart_util.pause_chats_on_host_stop).
+_uvicorn_flags="--host 0.0.0.0 --port $_public_port --timeout-graceful-shutdown 2"
 # `$_env_scrub` is applied to the uvicorn exec so the served process runs with
 # the SAME scrubbed GIT_*/PYTHONPATH the import probe validated — a leaked
 # GIT_DIR must not redirect the app's git ops, and no stray PYTHONPATH may
@@ -1151,5 +1151,12 @@ else
   _start_cmd="$_start_cmd && exec $_env_scrub uvicorn app.main:app $_uvicorn_flags"
 fi
 
-exec su -s /bin/sh mobius -c \
-  "$_start_cmd"
+# setpriv, not su: su stays between the supervisor and uvicorn, and a second
+# stop signal makes it kill uvicorn at once. A machine shutdown signals every
+# process as well as the supervisor, which forwards its own, so that is the
+# normal case there. Core dumps stay off, as in the login session su opened: a
+# crashing agent browser would otherwise write its memory onto the data volume.
+ulimit -Sc 0
+exec setpriv --reuid=mobius --regid=mobius --init-groups \
+  env HOME="$(getent passwd mobius | cut -d: -f6)" USER=mobius LOGNAME=mobius \
+  SHELL=/bin/sh /bin/sh -c "$_start_cmd"

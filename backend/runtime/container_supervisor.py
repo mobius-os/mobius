@@ -19,7 +19,11 @@ This frozen, root-owned process sits between ``tini`` and ``entrypoint.sh``:
   ``/run``, so per-boot files there must be cleared by the boot that owns them.
 * Stop signals (``SIGTERM``, ``SIGINT``, ``SIGHUP``, ``SIGQUIT``) belong to the
   host. They are forwarded, and the supervisor then exits with the boot's own
-  status, so ``tini -e 143`` still reports a host stop as a clean exit.
+  status, so ``tini -e 143`` still reports a host stop as a clean exit. Before
+  exiting it has the restart ledger accept the pause the platform recorded for
+  its working chats, so they continue when the host starts Möbius again.
+* A boot asked to stop, by either, gets ``BOOT_STOP_SECONDS`` and is then
+  killed, however many stop signals arrive meanwhile.
 * Any other end of the boot (a crash, a failed start, the restart path's
   ``SIGKILL`` backstop) is never retried here. It ends the container with its
   real status, so the host's own restart policy keeps owning crash recovery and
@@ -37,6 +41,7 @@ import contextlib
 import ctypes
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -50,6 +55,8 @@ SUPERVISOR_PID_ENV = "MOBIUS_SUPERVISOR_PID"
 # The boot's identity. entrypoint.sh keeps an inherited value and only mints a
 # fresh one when it is unset.
 BOOT_ID_ENV = "MOBIUS_BOOT_ID"
+# Inside the ten seconds Docker allows by default before it kills the container.
+BOOT_STOP_SECONDS = 5
 # Leftovers get a polite SIGTERM, then SIGKILL. Uvicorn's own graceful window
 # has already passed by the time the boot's main process exits.
 LEFTOVER_TERM_GRACE_SECONDS = 5.0
@@ -57,6 +64,7 @@ LEFTOVER_KILL_GRACE_SECONDS = 5.0
 _PR_SET_CHILD_SUBREAPER = 36
 _PYTHON_IGNORED_SIGNALS = (signal.SIGPIPE, signal.SIGXFSZ)
 _PROC = Path("/proc")
+_RESTART_LEDGER = Path(__file__).with_name("restart_ledger.py")
 
 
 def _log(message: str) -> None:
@@ -167,21 +175,45 @@ def exit_status(wait_status: int) -> int:
   return os.waitstatus_to_exitcode(wait_status)
 
 
+def _accept_host_stop() -> None:
+  """Let the next boot continue the chats the platform paused for this stop.
+
+  Best effort: without it those chats wait for a manual Resume.
+  """
+  try:
+    subprocess.run(
+      [sys.executable, "-P", str(_RESTART_LEDGER), "accept-host-stop"],
+      stdout=subprocess.DEVNULL, timeout=5, check=False,
+    )
+  except (OSError, subprocess.SubprocessError) as error:
+    _log(f"could not record the host stop: {error}")
+
+
 class Supervisor:
   def __init__(self, command: list[str]) -> None:
     self.command = command
     self.child: int | None = None
     self.restart_requested = False
     self.stop_signal: int | None = None
+    self.stop_timed_out = False
     self.boots_started = 0
 
   def _on_planned_restart(self, signum, frame) -> None:
     self.restart_requested = True
-    self._signal_child(signal.SIGTERM)
+    self._stop_child(signal.SIGTERM)
 
   def _on_host_stop(self, signum, frame) -> None:
     self.stop_signal = signum
+    self._stop_child(signum)
+
+  def _on_stop_timeout(self, signum, frame) -> None:
+    self.stop_timed_out = True
+    self._signal_child(signal.SIGKILL)
+
+  def _stop_child(self, signum: int) -> None:
     self._signal_child(signum)
+    if self.child is not None and signal.getitimer(signal.ITIMER_REAL)[0] == 0:
+      signal.setitimer(signal.ITIMER_REAL, BOOT_STOP_SECONDS)
 
   def _signal_child(self, signum: int) -> None:
     if self.child is None:
@@ -214,6 +246,7 @@ class Supervisor:
       if self.stop_signal is not None:
         return False
       self.restart_requested = False
+      self.stop_timed_out = False
       self.boots_started += 1
       # fork and exec, like tini, rather than posix_spawn: where clone3 is
       # unavailable (container seccomp profiles commonly reject it), glibc's
@@ -234,6 +267,7 @@ class Supervisor:
       pid, status = os.waitpid(-1, 0)
       if pid == self.child:
         self.child = None
+        signal.setitimer(signal.ITIMER_REAL, 0)
         return status
 
   def run(self) -> int:
@@ -241,11 +275,16 @@ class Supervisor:
     signal.signal(PLANNED_RESTART_SIGNAL, self._on_planned_restart)
     for signum in HOST_STOP_SIGNALS:
       signal.signal(signum, self._on_host_stop)
+    signal.signal(signal.SIGALRM, self._on_stop_timeout)
     while True:
       if not self._start_boot():
         return 128 + self.stop_signal
       status = self._wait_for_boot()
-      if not self.restart_requested or self.stop_signal is not None:
+      if self.stop_signal is not None:
+        _accept_host_stop()
+        # Killing a slow stop is still the stop the host asked for.
+        return 128 + self.stop_signal if self.stop_timed_out else exit_status(status)
+      if not self.restart_requested:
         return exit_status(status)
       survivors = clear_leftover_processes()
       if survivors:
