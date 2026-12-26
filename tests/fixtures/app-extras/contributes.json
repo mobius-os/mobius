@@ -6,6 +6,7 @@
   ],
   "components": [
     {"id": "given", "title": "Given", "in": ["reply"]},
-    {"id": "player", "title": "Player"}
+    {"id": "player", "title": "Player"},
+    {"id": "sky", "title": "Sky", "in": ["new-chat"]}
   ]
 }

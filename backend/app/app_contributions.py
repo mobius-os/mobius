@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from typing import Any
 
 ACTION_PLACES = frozenset({"message", "composer", "chat", "app", "project"})
-COMPONENT_PLACES = frozenset({"reply"})
+COMPONENT_PLACES = frozenset({"reply", "new-chat"})
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _TITLE_MAX = 40

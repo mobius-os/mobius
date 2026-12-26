@@ -10,6 +10,7 @@ import { expect, test } from '@playwright/test'
 import { applyApp } from './app-source.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { attachCleanup } from './_chatTracker.mjs'
+import { disconnectDelivery } from './_connectivity.mjs'
 import { mountReplyFooter } from './_replyFooterFixture.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
@@ -25,15 +26,15 @@ test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
 attachCleanup()
 
 let token
-const install = (request, manifest) => applyApp(request, token, {
+const install = (request, manifest, capabilities = {}) => applyApp(request, token, {
   slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
-  capabilities: { 'chat.blocks.passive': { version: 1 } }, manifest,
+  capabilities: { 'chat.blocks.passive': { version: 1 }, ...capabilities }, manifest,
 })
 
-async function setUp(page, request) {
+async function setUp(page, request, capabilities) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) })
+  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) }, capabilities)
   expect(app.contributes.frame_digest).toBeTruthy()
 }
 
@@ -215,6 +216,78 @@ test('opening a component moves the chat only as far as showing it takes, and sc
   await page.waitForTimeout(400)
   await first.getByText('First.').scrollIntoViewIfNeeded()
   await expect(opened.getByRole('button', { name: 'More 1' })).toBeVisible()
+})
+
+test('an app draws over a new chat while it is written, out of reach and without the words', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const layer = page.locator('.new-chat-layer')
+  const greeting = page.locator('.chat__empty-title')
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await expect(greeting).toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('hello')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).edits).toBeGreaterThan(0)
+  const { composer, height, ...rest } = await scene()
+  expect(composer.top).toBeLessThan(height)
+  expect(rest.empty).toBe(false)
+  expect(rest).not.toHaveProperty('text')
+  expect(rest).not.toHaveProperty('caret')
+  await expect(box, 'it never takes the keyboard').toBeFocused()
+  await greeting.click() // refused by Playwright if the drawing were in the way
+})
+
+test('an app that may read a new chat is given its words and the caret', async ({ page, request }) => {
+  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('textbox', { name: /message/i }).last().click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).text).toBe('hello')
+  expect((await scene()).caret).toEqual({ x: expect.any(Number), y: expect.any(Number) })
+})
+
+test('a refused first message brings the drawing back with the draft', async ({ page, request }) => {
+  await setUp(page, request)
+  await page.route(/\/api\/chats\/[^/]+\/messages$/, route => route.request().method() !== 'POST' ? route.fallback()
+    : route.fulfill({ status: 422, json: { detail: 'Refused' } }))
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const first = await layer.elementHandle()
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect.poll(() => first.evaluate(node => node.isConnected)).toBe(false)
+  await expect(box).toHaveText('hello')
+  await box.click()
+  await page.keyboard.type('!')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+})
+
+test('a first message that waits to be sent ends the drawing', async ({ page, request }) => {
+  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  await disconnectDelivery(page, { alsoAbort: sent => sent.method() === 'POST' && /\/messages$/.test(sent.url()) })
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect(page.locator('.queued__row').filter({ hasText: 'hello' })).toBeVisible()
+  await expect(page.locator('.chat__empty-title'), 'the chat still looks new').toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('second one')
+  await page.waitForTimeout(500)
+  await expect(layer, 'the next message is not the first').toHaveCount(0)
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {
