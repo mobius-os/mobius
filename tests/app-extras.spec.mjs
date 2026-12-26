@@ -237,6 +237,11 @@ test('an app draws over a new chat while it is written, out of reach and without
   expect(rest).not.toHaveProperty('text')
   expect(rest).not.toHaveProperty('caret')
   await expect(box, 'it never takes the keyboard').toBeFocused()
+  const chat = await page.locator('.chat--empty').boundingBox()
+  expect(await layer.boundingBox(), 'it covers the chat').toEqual(chat)
+  const picture = page.locator('.chat__empty-glyph')
+  await expect(picture, 'it may move the picture').toHaveCSS('rotate', '5deg')
+  await expect(picture, 'only so far').toHaveCSS('scale', '1.25')
   await greeting.click() // refused by Playwright if the drawing were in the way
 })
 
