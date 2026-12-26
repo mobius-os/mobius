@@ -379,15 +379,19 @@ class AppOut(BaseModel):
   @computed_field
   @property
   def contributes(self) -> dict | None:
-    """What this app adds to Möbius's screens now, with the compiled code
-    that draws it."""
-    from app import app_contributions
+    """What this app adds to Möbius's screens and changes in them now, with the
+    compiled code that draws each."""
+    from app import app_contributions, app_page_code
     from app.app_capabilities import frame_component_digest
 
     active = app_contributions.active(self)
-    if not active["components"]:
+    if not (active["components"] or active["parts"]):
       return None
-    return {**active, "frame_digest": frame_component_digest(self)}
+    return {
+      **active,
+      "frame_digest": frame_component_digest(self),
+      "page_version": app_page_code.page_version(self),
+    }
 
   @computed_field
   @property

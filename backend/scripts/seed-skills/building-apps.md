@@ -3,7 +3,7 @@
 Advanced extension for Möbius mini-apps. Read it alongside
 `building-apps-quickstart.md` and `visual-testing.md` when work needs packaging,
 services/fetching, privileged storage, embedded agents, device capabilities,
-immersive mode, navigation, adding to Möbius's screens, or
+immersive mode, navigation, changing Möbius's screens, or
 app deletion/recovery.
 
 This file contains only the advanced contract and deltas from the base
@@ -855,7 +855,8 @@ there.
 ### Adding to Möbius's screens
 
 An app can put buttons on chat replies, the message box and the sidebar's item
-menus, and draw its own component in a chat. Declare it in `mobius.json`:
+menus, draw its own component in a chat, and change parts of Möbius itself
+(below). Declare it in `mobius.json`:
 
 ```json
 "contributes": {
@@ -974,6 +975,77 @@ never shown there, and Copy leaves the block out, so write the answer itself in
 the reply. Tell agents in the app's skill when to add the block and what `data`
 holds. For a one-off drawing or calculator an agent needs no app: it writes a
 live block itself.
+
+### Changing a part of Möbius
+
+When the owner wants Möbius itself to look or work differently (another message
+box, a row above it, a different sidebar or start screen, diagrams in place of
+some code blocks), do it in an app rather than in `/data/platform`: an update
+then never conflicts with it, and the owner undoes it by removing the app.
+
+```json
+"source_files": ["ui/composer.jsx"],
+"contributes": {"parts": [{"part": "composer", "file": "ui/composer.jsx"}]}
+```
+
+```jsx
+import { Button } from 'mobius/page'
+
+export default function Composer({ Original, app, ...props }) {
+  return <>
+    <div style={{ pointerEvents: 'auto' }}>
+      <Button size="sm" onClick={() => props.onInputChange('Plan my day')}>Plan my day</Button>
+    </div>
+    <Original {...props} />
+  </>
+}
+```
+
+| `part` | What it is | Its props are those of |
+|---|---|---|
+| `composer` | the message box | `ChatView/ChatInputBar.jsx` |
+| `drawer` | the sidebar | `Drawer/Drawer.jsx` |
+| `reply` | one whole answer; with `footerPart` `'apart'`, Möbius draws its time and buttons further down, so leave them out | `ChatView/AssistantReply.jsx` |
+| `code-block` | one code block, as `token` (`lang`, `text`) | `ChatView/markdown/blocks.jsx` |
+| `new-chat` | a new chat's greeting | `ChatView/ChatLandingGreeting.jsx` |
+
+(under `/data/platform/frontend/src/components/`)
+
+- The file's default export gets the part's own props, `app`
+  (`{id, slug, name}`), and `Original`: what was there before it. Draw
+  `<Original {...props} />` with something around it, with changed props, or
+  only sometimes. Prefer this: Möbius's own part keeps improving underneath.
+- `"replaces": true` leaves `Original` out: the file draws the whole part, and
+  every later change to Möbius's own has to be carried over by hand.
+- When several apps change one part, they apply in order of app name, each
+  around the one before.
+- Möbius's own part may show for a moment before the app's code is in, and the
+  change draws the part anew, so keep nothing in it that a restart would lose.
+- It runs in Möbius's page with the owner's full access, so only an app made on
+  this Möbius can do it; a Store app's parts are left out. Never put code you
+  have not read in one.
+- It counts as changing Möbius itself. While your turn says that is off, ask
+  with an `edit_mode` request before adding a part, or cite the owner's message
+  when they asked for this change. Keeping an existing one working needs no
+  asking.
+- Import `react` as usual, and `Button`, `Spinner` and `apiFetch(path, options)`
+  (a signed-in `fetch` for `/api`) from `mobius/page`. There is no
+  `window.mobius`; read the app's data with `apiFetch('/storage/apps/<id>/…')`.
+- Above the message box, taps pass through to the chat: give your own controls
+  `pointerEvents: 'auto'`, as here.
+- If it crashes, Möbius's own part shows instead. Code that stopped the page
+  from loading stays off until the app changes, and `/shell/?safe=1` opens
+  Möbius without anything from apps, in that tab, until the owner presses
+  **Turn back on** in the note it shows. Tell the owner that address; from a
+  phone's installed app, open it in the browser.
+- Apply remembers the version of the part the app was written for. When a
+  Möbius update takes away a prop a wrap may use, or changes a part it
+  replaces, an agent is asked in a new chat to compare the versions and fix the
+  app; `apply_app` marks it as checked.
+- What no part covers still means editing `/data/platform` (`mobius-development`).
+  A new part is one line in `app_contributions.PARTS` and `part('name', X)`
+  around a component declared as `function X({ …its props }) {`, which is what an
+  update is compared by (a test checks it).
 
 ## Storage — `window.mobius.storage` is the default
 

@@ -43,7 +43,7 @@ test('the confirmation lists in plain words what turning it on allows, and that 
   assert.equal(EDIT_MODE_CONFIRM.points.length, 4)
   assert.match(EDIT_MODE_CONFIRM.points[0], /Möbius’s own code: the chat screen, the server, and the instructions and skills/)
   assert.equal(EDIT_MODE_CONFIRM.points[2], 'A mistake can break parts of Möbius. The agent can undo its changes.')
-  assert.match(EDIT_MODE_CONFIRM.points[3], /apps, files and settings don’t depend on this switch/)
+  assert.match(EDIT_MODE_CONFIRM.points[3], /apps, files and settings don’t depend on this switch, except an app that changes Möbius’s own screens/)
 })
 
 // The row's data hook is replaced so the row renders from a fixed state.

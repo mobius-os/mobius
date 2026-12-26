@@ -219,6 +219,7 @@ test('app-code route matches frame and module for any app id', () => {
   assert.equal(isAppCodeRoute('/api/apps/1/frame'), true)
   assert.equal(isAppCodeRoute('/api/apps/1/module'), true)
   assert.equal(isAppCodeRoute('/api/apps/4203/module'), true)
+  assert.equal(isAppCodeRoute('/api/apps/1/page-code'), true)
 })
 
 test('app-code route rejects everything else', () => {

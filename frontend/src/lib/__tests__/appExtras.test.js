@@ -1,5 +1,5 @@
-/* Which of the apps' buttons and components Möbius shows, and what a component
-   may report. */
+/* Which of the apps' buttons, components and parts Möbius shows, and what a
+   component in a frame may report. */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildExtras, NO_EXTRAS } from '../appExtras.js'
@@ -9,7 +9,7 @@ import { appSlashCommands, matchSlashCommands } from '../../components/ChatView/
 const frame = { id: 'saver', title: 'Save', in: [] }
 const action = { id: 'save', title: 'Save to Notes', opens: 'saver', in: ['message', 'composer'] }
 const app = (slug, contributes) => ({ id: slug.length, slug, name: slug[0].toUpperCase() + slug.slice(1),
-  contributes: { actions: [], components: [], frame_digest: 'd', ...contributes } })
+  contributes: { actions: [], components: [], parts: [], frame_digest: 'd', page_version: null, ...contributes } })
 const notes = app('notes', { actions: [action], components: [frame] })
 
 test('a place shows each app’s buttons, in a steady order, with nothing app-specific', () => {
@@ -24,12 +24,14 @@ test('a place shows each app’s buttons, in a steady order, with nothing app-sp
 
 test('only what the server admits now is shown', () => {
   const view = { id: 'reader', title: 'Reader', in: ['reply'] }
-  const declared = { actions: [action], components: [frame, view] }
+  const declared = { actions: [action], components: [frame, view], parts: [{ part: 'composer', file: 'ui/box.jsx', replaces: false }] }
   const refused = buildExtras([app('notes', { ...declared, frame_digest: null })])
-  assert.deepEqual([refused.actions('message'), refused.reply('notes')], [[], null])
-  const admitted = buildExtras([app('notes', declared)])
+  assert.deepEqual([refused.actions('message'), refused.reply('notes'), refused.parts('composer')], [[], null, []])
+  const admitted = buildExtras([app('notes', { ...declared, page_version: 'v' })])
   assert.equal(admitted.reply('notes').component, view)
   assert.equal(admitted.reply('notes', 'saver'), null, 'a component opened by a button is not for replies')
+  assert.equal(admitted.parts('composer')[0].app.slug, 'notes')
+  assert.deepEqual(admitted.parts('drawer'), [])
   assert.deepEqual(buildExtras([{ ...notes, contributes: null }]).actions('message'), [])
   assert.deepEqual(buildExtras([{ ...notes, deleted_at: 'now' }]).actions('message'), [])
 })

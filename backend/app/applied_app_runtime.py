@@ -18,7 +18,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from app import app_git, app_python_env
+from app import app_git, app_page_code, app_python_env
 from app.config import get_settings
 from app.manifest_contract import (
   MANIFEST_MAX_BYTES,
@@ -412,6 +412,7 @@ def prune_runtime(app, *, previous_revision: str | None = None) -> int:
       if root.name not in keep:
         shutil.rmtree(root)
         removed += 1
+    app_page_code.prune(parent, keep)
     # These same locks pin every process that runs from an app env.
     app_python_env.prune_envs(
       get_settings().data_dir, app.id,

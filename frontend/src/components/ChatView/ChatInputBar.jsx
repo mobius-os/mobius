@@ -107,6 +107,7 @@ import ComposerMicIcon from './ComposerMicIcon.jsx'
 import SlashMenu from './SlashMenu.jsx'
 import ComposerExtras, { composerItem } from '../AppExtras/ComposerExtras.jsx'
 import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
 import { composerSlot, openExtra } from '../../lib/openedExtras.js'
 import {
   SLASH_COMMANDS,
@@ -364,7 +365,7 @@ export function PrimaryAction({
  * The bar does NOT own send state — ChatView's doSend handles that.
  * The bar's only job: composition + the Send/Stop/Mic resolution.
  */
-export default function ChatInputBar({
+function ChatInputBar({
   chatId,
   hidden = false,
   input,
@@ -1069,3 +1070,5 @@ export default function ChatInputBar({
     </form></>
   )
 }
+
+export default part('composer', ChatInputBar)

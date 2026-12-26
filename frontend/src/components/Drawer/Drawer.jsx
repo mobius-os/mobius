@@ -49,6 +49,7 @@ import {
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
 import ExtraSheet from '../AppExtras/ExtraSheet.jsx'
 import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
@@ -114,7 +115,7 @@ function scrollBelowViewport(root) {
   return root.scrollHeight - root.scrollTop - root.clientHeight
 }
 
-export default function Drawer({
+function Drawer({
   open,
   onInternalNav,
   persistent = false,
@@ -1444,6 +1445,8 @@ export default function Drawer({
     </>
   )
 }
+
+export default part('drawer', Drawer)
 
 function NowPlaying({ session, app, onOpen, onControl }) {
   const appName = app?.name || 'App'

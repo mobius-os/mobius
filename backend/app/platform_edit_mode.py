@@ -3,7 +3,9 @@
 "Möbius itself" is the working tree of ``/data/platform``: the shell, the
 server, the constitution and the skills Möbius ships. Its ``.git`` folder is
 not part of it, so the updater's frozen merge copies stay reachable. Apps,
-pages, the theme, Memory and ``/data/shared`` are outside the switch.
+pages, the theme, Memory and ``/data/shared`` are outside the switch, except
+giving an app a part of Möbius to draw (``app_contributions``), which is asked
+for the same way.
 
 The switch is one per-instance record, read like the release channel's
 (``platform_channel``): no record means on, so an instance that existed
@@ -58,7 +60,8 @@ HOW_TO_ASK_PARENT = (
 )
 _OFF = (
   "Changing Möbius itself is off on this Möbius: do not edit /data/platform "
-  "(its code, constitution and shipped skills)."
+  "(its code, constitution and shipped skills) or give an app a new part of "
+  "Möbius to change (`contributes.parts`)."
 )
 _NOT_WRITTEN = (
   "Changing Möbius itself is off on this Möbius, so files under "

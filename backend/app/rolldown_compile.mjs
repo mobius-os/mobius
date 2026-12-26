@@ -43,6 +43,34 @@ function readConfinement(config) {
 }
 
 
+// The shell's page runs the parts of Möbius an app draws as one classic script.
+// Its entry hands every part to the page, and React and the toolkit come from
+// the page, so app and shell share one React.
+const PAGE_ENTRY = '\0mobius-page-entry'
+const PAGE_HOST = '\0mobius-page-host:'
+
+function pageModules(config) {
+  const { parts, hostModules } = config.page
+  const files = Object.values(parts)
+    .map((file) => JSON.stringify(path.resolve(config.sourceRoot, file)))
+  const entry = `${files.map((file, index) => `import C${index} from ${file}`).join('\n')}
+globalThis.__mobiusPage.define({${Object.keys(parts)
+    .map((name, index) => `${JSON.stringify(name)}: C${index}`).join(', ')}})`
+  return {
+    name: 'mobius-page-parts',
+    resolveId(source) {
+      if (source === PAGE_ENTRY) return PAGE_ENTRY
+      return hostModules.includes(source) ? PAGE_HOST + source : null
+    },
+    load(id) {
+      if (id === PAGE_ENTRY) return entry
+      if (!id.startsWith(PAGE_HOST)) return null
+      return `module.exports = globalThis.__mobiusPage.modules[${JSON.stringify(id.slice(PAGE_HOST.length))}]`
+    },
+  }
+}
+
+
 async function main() {
   if (process.argv.length !== 3) {
     throw new Error('usage: node rolldown_compile.mjs <json-config>')
@@ -53,11 +81,11 @@ async function main() {
   )
   const rolldownUrl = pathToFileURL(requireFromRuntime.resolve('rolldown')).href
   const { rolldown } = await import(rolldownUrl)
-  const entryId = path.resolve(config.entry)
+  const entryId = config.page ? null : path.resolve(config.entry)
   const readable = readConfinement(config)
 
   const bundle = await rolldown({
-    input: config.entry,
+    input: config.page ? PAGE_ENTRY : config.entry,
     platform: 'browser',
     tsconfig: false,
     resolve: { alias: Object.fromEntries(config.aliases) },
@@ -75,7 +103,7 @@ async function main() {
       }
       defaultHandler(level, log)
     },
-    plugins: [{
+    plugins: [config.page && pageModules(config), {
       name: 'mobius-mini-app-contract',
       resolveId(source) {
         if (/\.css(?:$|[?#])/.test(source)) throw new Error(config.cssImportError)
@@ -100,7 +128,7 @@ async function main() {
   let generated
   try {
     generated = await bundle.generate({
-      format: 'es',
+      format: config.page ? 'iife' : 'es',
       codeSplitting: false,
       minify: true,
       sourcemap: false,

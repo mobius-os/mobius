@@ -11,7 +11,7 @@ export const EDIT_MODE_CONFIRM = Object.freeze({
     'The agent may edit Möbius’s own code: the chat screen, the server, and the instructions and skills Möbius ships with.',
     'Some changes apply at once, others after a restart.',
     'A mistake can break parts of Möbius. The agent can undo its changes.',
-    'Your apps, files and settings don’t depend on this switch.',
+    'Your apps, files and settings don’t depend on this switch, except an app that changes Möbius’s own screens.',
   ]),
   confirmLabel: 'Turn on',
 })

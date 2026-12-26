@@ -615,6 +615,7 @@ def test_each_turn_says_it_is_off_and_nothing_while_it_is_on(chat):
   _off()
   context = platform_edit_mode.turn_context(chat.id)
   assert context.startswith("Changing Möbius itself is off on this Möbius")
+  assert "contributes.parts" in context, "an app that changes Möbius's screens too"
   assert "owner_input kind edit_mode" in context and "owner_message" in context
 
 

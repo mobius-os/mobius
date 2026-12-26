@@ -543,6 +543,13 @@ async def _complete_platform_swap(context: StartupContext) -> None:
       await platform_update.create_platform_conflict_resolver_chat(db)
 
 
+async def _check_app_parts(context: StartupContext) -> None:
+  """Hand an agent the apps whose parts of Möbius this version changed."""
+  from app import app_part_checks
+
+  await app_part_checks.check()
+
+
 def _confirm_platform_swap_loaded(context: StartupContext) -> None:
   """Confirm an update this started server settles by itself, or start the
   bounded check that waits for its container replacement's confirmation."""
@@ -980,7 +987,9 @@ DATABASE_STARTUP_TASKS = (
     _route_diagnostics_to_chat_log,
     checkpoint="startup_app_source_ready",
   ),
-  # Last, after every fallible startup step: this server loaded the late
+  # After every fallible startup step: this server loaded the late
   # edits merged back at boot, so the swap no longer needs its rollback.
   StartupTask("confirm platform update swap", _confirm_platform_swap_loaded),
+  # Only once the version stays: an agent may change apps to fit it. Fails quietly.
+  StartupTask("check apps' parts of Möbius", _check_app_parts),
 )

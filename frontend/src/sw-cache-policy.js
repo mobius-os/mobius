@@ -319,10 +319,10 @@ export function shouldServeCacheFirst(hasCached, gated) {
 }
 
 // PURE: the per-app code routes the SW serves cache-first — the iframe runtime
-// frame and the compiled module. Kept in lockstep with the registerRoute
+// frame, the compiled module and the parts of Möbius it draws. Kept in lockstep with the registerRoute
 // matcher in sw.js and the server routes in backend/app/routes/apps.py.
 export function isAppCodeRoute(pathname) {
-  return /^\/api\/apps\/\d+\/(frame|module)$/.test(pathname)
+  return /^\/api\/apps\/\d+\/(frame|module|page-code)$/.test(pathname)
 }
 
 // PURE: transient install/auth parameters never define app-code identity.

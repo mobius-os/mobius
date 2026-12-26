@@ -7662,7 +7662,7 @@ async def _apply_platform_update_guarded(
   """
   async with _APPLY_LOCK:
     started.set()
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
       _apply_platform_update_sync,
       plan_id=plan_id,
       current_sha=current_sha,
@@ -7671,6 +7671,12 @@ async def _apply_platform_update_guarded(
       repo=repo,
       allow_image_activation=allow_image_activation,
     )
+  if result["state"] == PlatformUpdateState.UP_TO_DATE.value:
+    # Live without the restart whose startup checks this.
+    from app import app_part_checks
+
+    await app_part_checks.check()
+  return result
 
 
 def _apply_platform_update_sync(
@@ -8021,6 +8027,15 @@ async def finish_platform_overlay_update(
       )
       raise
     settle_admission(progress)
+    if operation_started and progress["result"] == "updated":
+      try:
+        impact = await asyncio.to_thread(_platform_activation_impact, repo, read_host=True)
+        if _state_for_activation(impact) is PlatformUpdateState.UP_TO_DATE:
+          from app import app_part_checks
+
+          await app_part_checks.check()
+      except Exception:
+        log.exception("could not tell whether apps' parts need a check")
     if operation_started and progress["result"] == "conflict":
       try:
         await _notify_reconflicted_resolver(progress["plan_id"])

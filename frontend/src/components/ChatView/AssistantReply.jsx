@@ -16,6 +16,7 @@ import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
 import ReplyExtras, { ReplyMenu } from '../AppExtras/ReplyExtras.jsx'
+import { part } from '../AppExtras/part.jsx'
 import { replySlot } from '../../lib/openedExtras.js'
 
 // Both the component and payload stay memoized: a composer edit must not
@@ -257,4 +258,8 @@ function AssistantReply({
   </li></PeerTimelineContext.Provider>
 }
 
-export default memo(AssistantReply)
+/** The footer drawn apart (`footerPart="only"`): Möbius's own, since an app's
+ *  `reply` part draws the answer and this is a second piece of the same one. */
+export const ReplyFooter = memo(AssistantReply)
+
+export default part('reply', memo(AssistantReply))
