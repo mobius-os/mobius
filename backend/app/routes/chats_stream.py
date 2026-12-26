@@ -280,6 +280,11 @@ _OWNER_HELPER_REFUSALS = {
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
   ),
+  "project_shared": (
+    "This helper started before the project was shared, so its result can't "
+    "go to the shared chat. Message it once the project is private and "
+    "trusted again."
+  ),
   "followup_owner_unavailable": (
     "This helper's original work has ended, so a new result would have "
     "nowhere to go. Ask its parent chat to start a new helper."

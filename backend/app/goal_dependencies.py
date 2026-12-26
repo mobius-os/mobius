@@ -277,7 +277,7 @@ def goal_dependency_handoffs(db, goal, *, include_foreign_context=True):
     blocker = (dependency_resume_blocker(db, row) if row.resolved_at is not None
       else dependency_source_blocker(db, row) or held)
     if goal.status != "open":
-      blocker = "goal_held" if goal.status == "stopped" else "goal_closed"
+      blocker = held or "goal_held" if goal.status == "stopped" else "goal_closed"
     # Temporary owner-input/provider/restart barriers retain a real result;
     # exhausted carriers and unavailable sources do not promise a future wake.
     automatic = blocker not in {"manual_resume", "source_missing", "owner_not_progressing",

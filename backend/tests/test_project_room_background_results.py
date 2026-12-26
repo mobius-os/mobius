@@ -16,6 +16,7 @@ from app.goals import update_goal_record
 from app.timeutil import now_naive_utc
 from tests.test_delegations import _seed_delegation, _seed_idle_parent_wake_root
 from tests.test_goal_dependency_delivery import _dependency, _run, _source_claim
+from tests.test_helper_owner_messages import _seed as _seed_helper
 from tests.test_project_agent_access import (
   _bare_chat, _project, _run_turn, _share, _trust, _unshare,
 )
@@ -197,8 +198,25 @@ def test_no_follow_up_is_promised_for_work_still_under_way_elsewhere(client, aut
   assert handoff["automatic"] is True
   _share(client, auth, project["id"])
   db.expire_all()
-  [handoff] = goal_dependencies.goal_dependency_handoffs(db, goal)
-  assert (handoff["automatic"], handoff["resume_blocker"]) == (False, "project_shared")
+  # Continuing a Goal on hold brings its result no sooner.
+  for status in ("open", "stopped"):
+    goal.status = status
+    [handoff] = goal_dependencies.goal_dependency_handoffs(db, goal)
+    assert (handoff["automatic"], handoff["resume_blocker"]) == (False, "project_shared")
+
+
+@pytest.mark.parametrize("child_status", ["running", "completed"])
+def test_the_owner_reads_why_an_earlier_helper_takes_no_message(client, auth, db, child_status):
+  project = _project(client, auth)
+  helper = _seed_helper(db, "earlier", child_status=child_status)
+  db.get(models.Chat, helper.parent_chat_id).project_id = project["id"]
+  db.commit()
+  _share(client, auth, project["id"])
+  refused = client.post(f"/api/chats/{helper.child_chat_id}/messages", headers=auth, json={"content": "Go on."})
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["reason"] == "project_shared"
+  assert "once the project is private and trusted again" in detail["message"]
 
 
 def test_results_queued_before_sharing_leave_the_queue_unread(client, auth, db):
