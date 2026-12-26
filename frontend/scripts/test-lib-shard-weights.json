@@ -610,7 +610,6 @@
   "src/lib/__tests__/swCachePolicy.test.js": 0.3,
   "src/lib/__tests__/swNavigationDenylist.test.js": 0.3,
   "src/lib/__tests__/swNotificationTarget.test.js": 0.2,
-  "src/lib/__tests__/swOutgoingShell.test.js": 0.3,
   "src/lib/__tests__/swPinnedProxy.test.js": 0.4,
   "src/lib/__tests__/swPrecacheAssets.test.js": 0.2,
   "src/lib/__tests__/swShellLists.test.js": 0.3,
