@@ -71,7 +71,7 @@ export const KIT_CSS = css`
   @container m-app (max-width: 359px) {
     .m-app-header__actions { flex-basis: 100%; justify-content: flex-end; }
   }
-  .m-app { container: m-app / inline-size; }
+  .m-app { container: m-app / size; }
 
   .m-page-header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--m-space-3, 12px); margin: 0 0 var(--m-space-4, 16px); }
   .m-page-header__titles { flex: 1 1 220px; min-width: 0; }
@@ -97,6 +97,8 @@ export const KIT_CSS = css`
   .m-section + .m-section { margin-top: var(--m-space-6, 24px); }
   .m-stack > .m-section { margin-top: 0; }
   .m-section__head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--m-space-3, 12px); }
+  .m-section__titles { flex: 1; min-width: 0; }
+  .m-section__actions { display: flex; align-items: center; gap: var(--m-space-2, 8px); flex: none; }
   .m-section__title { margin: 0; font-size: var(--m-text-read, 15px); line-height: var(--m-leading-read, 24px); font-weight: var(--m-weight-semibold, 600); }
   .m-section__description { margin: 0; color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
 
@@ -237,7 +239,9 @@ export const KIT_CSS = css`
   .m-card[data-variant="plain"] { border-color: transparent; background: transparent; padding: 0; }
   .m-card[data-interactive] { cursor: pointer; font: inherit; width: 100%; transition: background-color var(--m-dur-micro, 160ms) ease; }
   .m-card[data-selected] { background: var(--sel-fill, var(--surface-2)); border-color: var(--focus-edge, var(--border)); }
-  @media (hover: hover) { .m-card[data-interactive]:hover:not([data-selected]) { background: color-mix(in srgb, var(--surface) 92%, var(--text)); } }
+  @media (hover: hover) { .m-card[data-interactive]:hover:not(:disabled, [data-selected], [aria-disabled="true"]) { background: color-mix(in srgb, var(--surface) 92%, var(--text)); } }
+  .m-card[data-interactive]:active:not(:disabled, [aria-disabled="true"]) { background: color-mix(in srgb, var(--surface) 86%, var(--text)); }
+  .m-card:disabled, .m-card[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-card__title { margin: 0; font-size: var(--m-text-read, 15px); line-height: var(--m-leading-read, 24px); font-weight: var(--m-weight-semibold, 600); }
   .m-card__body { margin: 0; color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
 
@@ -255,33 +259,35 @@ export const KIT_CSS = css`
   .m-row[aria-current="true"], .m-row[aria-selected="true"], .m-row[data-selected] { background: var(--sel-fill, var(--surface-2)); }
   .m-row:disabled, .m-row[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   @media (hover: hover) { .m-row[data-interactive]:hover:not(:disabled, [data-selected], [aria-current="true"], [aria-selected="true"]) { background: var(--hover-wash, var(--surface-2)); } }
+  .m-row[data-interactive]:active:not(:disabled) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-row:focus-visible { outline-offset: -2px; }
   .m-row__lead { flex: none; display: grid; place-items: center; }
   .m-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .m-row__title { font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); font-weight: var(--m-weight-medium, 500); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]) .m-row__title { font-weight: var(--m-weight-semibold, 600); }
   .m-row__subtitle { color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* A state inside the subtitle is part of that line of text. */
   .m-row__subtitle .m-status { gap: 7px; font: inherit; }
   .m-row[data-wrap] .m-row__title, .m-row[data-wrap] .m-row__subtitle { white-space: normal; }
-  .m-row__trail { flex: none; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+  .m-row__trail { flex: 0 1 auto; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
   .m-row__chevron { width: 16px; height: 16px; color: var(--muted); }
-  .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); }
+  .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); line-height: 1; font-size: calc(var(--m-app-icon, 40px) * 0.35); font-weight: var(--m-weight-semibold, 600); }
   .m-app-icon:has(img) { background: none; }
   .m-app-icon img { width: 100%; height: 100%; object-fit: cover; }
 
-  .m-badge { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
+  .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
-  .m-badge[data-tone="warning"] { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning-text, var(--warning)); }
+  .m-badge[data-tone="warning"] { background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent); color: var(--warning-text, var(--warning)); }
 
   .m-status { display: inline-flex; align-items: center; gap: 8px; padding-left: var(--m-dot-ring, 3px); color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
   .m-status__dot { flex: none; width: 8px; height: 8px; border-radius: 50%; color: var(--muted); background: currentColor;
     box-shadow: 0 0 0 var(--m-dot-ring, 3px) color-mix(in srgb, currentColor var(--m-dot-ring-mix, 22%), transparent); }
   .m-status[data-state="running"] .m-status__dot { color: var(--m-dot-accent, var(--accent)); }
   .m-status[data-state="success"] .m-status__dot { color: var(--m-dot-green, var(--green)); }
-  .m-status[data-state="waiting"] .m-status__dot { color: var(--m-dot-warning, var(--warning)); }
+  .m-status[data-state="waiting"] .m-status__dot { color: var(--m-dot-warning, var(--warning-fill, var(--warning))); }
   .m-status[data-state="error"] .m-status__dot { color: var(--m-dot-danger, var(--danger)); }
   .m-status[data-state="running"] .m-status__dot { animation: m-pulse 1.4s ease-in-out infinite; }
 
@@ -291,7 +297,7 @@ export const KIT_CSS = css`
   .m-alert__mark { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--accent); }
   .m-alert[data-tone="danger"] .m-alert__mark { background: var(--danger); }
   .m-alert[data-tone="success"] .m-alert__mark { background: var(--green); }
-  .m-alert[data-tone="warning"] .m-alert__mark { background: var(--warning); }
+  .m-alert[data-tone="warning"] .m-alert__mark { background: var(--warning-fill, var(--warning)); }
   .m-alert[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .m-alert__text { flex: 1; min-width: 0; }
   .m-alert__title { margin: 0; font-weight: var(--m-weight-semibold, 600); font-size: var(--m-text-body, 14px); }

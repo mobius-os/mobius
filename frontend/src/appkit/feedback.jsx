@@ -12,9 +12,9 @@ export function Spinner({ size = 20, label = 'Loading', className }) {
 
 /* tone: info (default) | success | warning | danger. The dot repeats the
    tone; the title says it in words. */
-export function Alert({ tone = 'info', title, children, actions, className }) {
+export function Alert({ tone = 'info', title, children, actions, className, ...rest }) {
   return (
-    <div className={cx('m-alert', className)} data-tone={tone} role={tone === 'danger' ? 'alert' : 'status'}>
+    <div className={cx('m-alert', className)} data-tone={tone} role={tone === 'danger' ? 'alert' : 'status'} {...rest}>
       <span className="m-alert__mark" aria-hidden="true" />
       <div className="m-alert__text">
         {title ? <p className="m-alert__title">{title}</p> : null}
@@ -25,9 +25,9 @@ export function Alert({ tone = 'info', title, children, actions, className }) {
   )
 }
 
-function StateBlock({ icon, title, children, actions, tone, className, role }) {
+function StateBlock({ icon, title, children, actions, tone, className, ...rest }) {
   return (
-    <div className={cx('m-state', className)} data-tone={tone} role={role}>
+    <div className={cx('m-state', className)} data-tone={tone} {...rest}>
       {icon !== null ? <span className="m-state__mark" aria-hidden="true">{icon}</span> : null}
       {title ? <h3 className="m-state__title">{title}</h3> : null}
       {children ? <p className="m-state__body">{children}</p> : null}
@@ -38,23 +38,23 @@ function StateBlock({ icon, title, children, actions, tone, className, role }) {
 
 /* Empty: say what is missing and the one action that fills it. Never the
    Sparkle: in Möbius that mark means the agent is thinking. */
-export function EmptyState({ icon = <Archive />, title = 'Nothing here yet', children, actions, className }) {
-  return <StateBlock icon={icon} title={title} actions={actions} className={className}>{children}</StateBlock>
+export function EmptyState({ icon = <Archive />, title = 'Nothing here yet', children, actions, ...rest }) {
+  return <StateBlock icon={icon} title={title} actions={actions} {...rest}>{children}</StateBlock>
 }
 
 /* Error: what went wrong in plain words and Try again. */
-export function ErrorState({ title = 'Something went wrong', children, onRetry, retryLabel = 'Try again', actions, className }) {
+export function ErrorState({ title = 'Something went wrong', children, onRetry, retryLabel = 'Try again', actions, ...rest }) {
   return (
-    <StateBlock icon={<ExclamationMarkCircle />} tone="danger" role="alert" title={title} className={className}
+    <StateBlock icon={<ExclamationMarkCircle />} tone="danger" role="alert" title={title} {...rest}
       actions={onRetry || actions ? <>{onRetry ? <button type="button" className="m-btn" onClick={onRetry}>{retryLabel}</button> : null}{actions}</> : null}>
       {children}
     </StateBlock>
   )
 }
 
-export function LoadingState({ label = 'Loading…', className }) {
+export function LoadingState({ label = 'Loading…', className, ...rest }) {
   return (
-    <div className={cx('m-state', className)} role="status" aria-live="polite">
+    <div className={cx('m-state', className)} role="status" aria-live="polite" {...rest}>
       <Spinner size={24} label="" />
       <p className="m-state__body">{label}</p>
     </div>
