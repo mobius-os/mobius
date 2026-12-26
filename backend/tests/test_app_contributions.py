@@ -206,12 +206,15 @@ def test_an_agent_is_asked_once_and_applying_again_settles_it(client, auth, db, 
   chat_id = asyncio.run(app_part_checks.ask_agent(db))
   assert [turn["chat_id"] for turn in started] == [chat_id] * 2, "tried again in the same chat"
   assert db.get(models.Chat, chat_id) and "gone" in started[0]["content"]
+  before = app_page_code.original_at_apply(app, "composer").with_suffix(".before.jsx")
+  assert str(before) in started[0]["content"]
   assert asyncio.run(app_part_checks.ask_agent(db)) is None
 
   again = client.post("/api/apps/apply", headers=auth, json={"source_dir": app.source_dir})
   assert again.json()["mode"] == "unchanged"
   db.expire_all()
   assert app_part_checks.outdated(app) == []
+  assert "gone" in before.read_text(), "the agent can still compare after its Apply"
 
 
 def test_neither_a_note_nor_a_check_that_fails_stops_anything(client, auth, db, monkeypatch):

@@ -17,7 +17,7 @@ test('composer edits cannot recreate the active assistant payload', () => {
   assert.match(activeSurface, /export default part\('reply', memo\(AssistantReply\)\)/)
   assert.match(activeSurface, /const msg = useMemo\(/)
   assert.match(activeSurface, /streamItemsToAssistantPayload\(streamItems/)
-  assert.match(chatView, /<AssistantReply/)
+  assert.match(chatView, /const Reply = footerPart === 'only' \? ReplyFooter : AssistantReply\n/)
   assert.match(
     chatView,
     /useMemo\(\(\) => deriveActiveAssistantSelection\(/,

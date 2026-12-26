@@ -71,6 +71,11 @@ def outdated(app: Any) -> list[dict[str, Any]]:
   return found
 
 
+def _before(item: dict[str, Any]) -> Path:
+  """The version to compare with, apart from the one the next Apply replaces."""
+  return item["kept"].with_suffix(".before.jsx")
+
+
 def _asked(item: dict[str, Any]) -> Path:
   return item["kept"].with_suffix(".asked")
 
@@ -85,7 +90,7 @@ def _line(app: models.App, item: dict[str, Any]) -> str:
          else f"it wraps that part, which no longer takes: {', '.join(item['gone'])}")
   return (
     f"- {app.name} ({app.source_dir}), `{item['part']}` drawn by `{item['file']}`: {why}.\n"
-    f"  Möbius's version the app was written against: {item['kept']}\n"
+    f"  Möbius's version the app was written against: {_before(item)}\n"
     f"  Möbius's version now: {item['now'] or 'none, the part no longer exists'}"
   )
 
@@ -114,6 +119,8 @@ async def ask_agent(db: Session) -> str | None:
   found = [(app, item) for app in apps for item in outdated(app) if _not_asked(item)]
   if not found:
     return None
+  for _, item in found:
+    _before(item).write_text(item["kept"].read_text(encoding="utf-8"), encoding="utf-8")
   choice = update_chat.resolve_update_chat_choice(db, None)
   title = "Check apps that change Möbius’s screens"
   # One chat per set of changes, so a turn that could not start is tried again

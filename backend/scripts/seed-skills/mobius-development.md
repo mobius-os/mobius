@@ -101,7 +101,8 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   changes loaded.
 - **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
   itself" (Settings › Customization) covers the working tree of
-  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  `/data/platform`, not its `.git` folder, and giving an app a part of Möbius
+  to draw. `app/platform_edit_mode.py` owns
   it: no `/data/.platform-edit-mode.json` means on (an instance that existed
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an

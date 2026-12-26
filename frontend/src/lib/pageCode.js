@@ -97,6 +97,10 @@ function runScript(source) {
   document.head.append(script)
   script.remove()
   if (!parts) throw new Error('The app’s page code did not start.')
+  for (const [name, Drawn] of Object.entries(parts)) {
+    // Anything else would break the screen around the part when drawn.
+    if (typeof Drawn !== 'function' && !Drawn?.$$typeof) throw new Error(`The file for “${name}” does not export a component.`)
+  }
   return parts
 }
 
@@ -106,8 +110,9 @@ async function load(app) {
   let response
   try {
     response = await apiFetch(`/apps/${app.id}/page-code?v=${encodeURIComponent(app.contributes.page_version)}`)
-  } catch {
-    asked.delete(app.id) // No connection: the next part drawn asks again.
+  } catch { /* no connection */ }
+  if (!response || [502, 503, 504].includes(response.status)) {
+    asked.delete(app.id) // Out of reach or restarting: the next part drawn asks again.
     return null
   }
   if (!response.ok) throw new Error(`The app’s page code could not be read (${response.status}).`)

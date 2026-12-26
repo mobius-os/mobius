@@ -137,7 +137,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
-import AssistantReply from './AssistantReply.jsx'
+import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
 import QueuedMessages from './QueuedMessages.jsx'
 import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
@@ -7072,7 +7072,8 @@ export default function ChatView({
     // The running reply carries the turn's live state until its next segment
     // has content (runningReplyPending).
     const liveTail = runningReplyPending && !active && last
-    return <AssistantReply
+    const Reply = footerPart === 'only' ? ReplyFooter : AssistantReply
+    return <Reply
       key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
       footerPart={footerPart}
       replyGroup={group}

@@ -258,4 +258,8 @@ function AssistantReply({
   </li></PeerTimelineContext.Provider>
 }
 
+/** The footer drawn apart (`footerPart="only"`): Möbius's own, since an app's
+ *  `reply` part draws the answer and this is a second piece of the same one. */
+export const ReplyFooter = memo(AssistantReply)
+
 export default part('reply', memo(AssistantReply))

@@ -1005,7 +1005,7 @@ export default function Composer({ Original, app, ...props }) {
 |---|---|---|
 | `composer` | the message box | `ChatView/ChatInputBar.jsx` |
 | `drawer` | the sidebar | `Drawer/Drawer.jsx` |
-| `reply` | one whole answer | `ChatView/AssistantReply.jsx` |
+| `reply` | one whole answer; with `footerPart` `'apart'`, Möbius draws its time and buttons further down, so leave them out | `ChatView/AssistantReply.jsx` |
 | `code-block` | one code block, as `token` (`lang`, `text`) | `ChatView/markdown/blocks.jsx` |
 | `new-chat` | a new chat's greeting | `ChatView/ChatLandingGreeting.jsx` |
 
@@ -1024,6 +1024,9 @@ export default function Composer({ Original, app, ...props }) {
 - It runs in Möbius's page with the owner's full access, so only an app made on
   this Möbius can do it; a Store app's parts are left out. Never put code you
   have not read in one.
+- It counts as changing Möbius itself. While your turn says that is off, ask
+  with an `edit_mode` request before adding a part, or cite the owner's message
+  when they asked for this change.
 - Import `react` as usual, and `Button`, `Spinner` and `apiFetch(path, options)`
   (a signed-in `fetch` for `/api`) from `mobius/page`. There is no
   `window.mobius`; read the app's data with `apiFetch('/storage/apps/<id>/…')`.
@@ -1031,8 +1034,9 @@ export default function Composer({ Original, app, ...props }) {
   `pointerEvents: 'auto'`, as here.
 - If it crashes, Möbius's own part shows instead. Code that stopped the page
   from loading stays off until the app changes, and `/shell/?safe=1` opens
-  Möbius without anything from apps, in that tab. Tell the owner that address;
-  from a phone's installed app, open it in the browser.
+  Möbius without anything from apps, in that tab, until the owner presses
+  **Turn back on** in the note it shows. Tell the owner that address; from a
+  phone's installed app, open it in the browser.
 - Apply remembers the version of the part the app was written for. When a
   Möbius update takes away a prop a wrap may use, or changes a part it
   replaces, an agent is asked in a new chat to compare the versions and fix the

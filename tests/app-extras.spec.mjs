@@ -28,15 +28,15 @@ let token
 const install = (request, manifest) => applyApp(request, token, {
   slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
   capabilities: { 'chat.blocks.passive': { version: 1 } },
-  manifest: { source_files: ['ui/composer.jsx', 'ui/start.jsx'], ...manifest },
-  files: { 'ui/composer.jsx': read('ui/composer.jsx'), 'ui/start.jsx': read('ui/start.jsx') },
+  manifest: { source_files: ['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'], ...manifest },
+  files: Object.fromEntries(['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'].map(name => [name, read(name)])),
 })
 
-async function setUp(page, request) {
+async function setUp(page, request, contributes = JSON.parse(read('contributes.json'))) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await install(request, { contributes: JSON.parse(read('contributes.json')) })
-  expect(app.contributes.parts.map(entry => entry.part)).toEqual(['composer', 'new-chat'])
+  const { app } = await install(request, { contributes })
+  expect(app.contributes.parts.map(entry => entry.part)).toEqual(contributes.parts.map(entry => entry.part))
   return `${app.id}:${app.contributes.page_version}`
 }
 
@@ -46,7 +46,7 @@ test.afterEach(async ({ request }) => {
   expect(app.contributes).toBeNull()
 })
 
-async function openChat(page, assistant, query = '') {
+async function openChat(page, assistant, query = '', state = {}) {
   await page.route(/\/api\/chats(?:\?.*)?$/, route => route.request().method() !== 'GET' ? route.fallback()
     : route.fulfill({ json: [{
       id: CHAT_ID, title: 'Extras', created_at: '2026-10-23T00:00:00Z', updated_at: '2026-10-23T00:00:00Z',
@@ -58,12 +58,12 @@ async function openChat(page, assistant, query = '') {
         { id: `u${index}`, role: 'user', content: `Question ${index}`, ts: 1700000000000 + index * 2, blocks: [] },
         { id: `a${index}`, role: 'assistant', content, ts: 1700000000001 + index * 2, blocks: [] },
       ]),
-      total: assistant.length * 2, offset: 0, ...runtimeSnapshot(),
+      total: assistant.length * 2, offset: 0, ...runtimeSnapshot(), ...state,
     } }))
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => route.fulfill({ status: 204, body: '' }))
   await page.goto(`${BASE}/shell/?chat=${CHAT_ID}${query}`, { waitUntil: 'domcontentloaded' })
   const chat = page.locator('[data-chat-surface="painted"]')
-  await expect(chat.locator('.chat__reply')).toHaveCount(assistant.length)
+  await expect(chat.locator('.chat__reply:not(.chat__reply--foot)')).toHaveCount(assistant.length)
   return chat
 }
 
@@ -195,6 +195,16 @@ test('a window opened from the sidebar closes when its component opens something
   await expect(page.frameLocator('iframe').getByText('Open', { exact: true })).toBeVisible()
 })
 
+test('an app’s reply is drawn once when open questions sit between the answer and its footer', async ({ page, request }) => {
+  await setUp(page, request, { parts: [{ part: 'reply', file: 'ui/reply.jsx' }] })
+  const chat = await openChat(page, ['Here.'], '', { owner_block_run_id: 'a0', owner_requests_version: 1, owner_requests: [
+    { id: 'r1', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] },
+  ] })
+  await expect(chat.getByText('How formal?')).toBeVisible()
+  await expect(chat.locator('.chat__reply--foot'), 'the footer is below the question').toHaveCount(1)
+  await expect(chat.locator('.fixture-reply')).toHaveCount(1)
+})
+
 test('opening a component moves the chat only as far as showing it takes, and scrolling away keeps it', async ({ page, request }) => {
   await setUp(page, request)
   const chat = await openChat(page, ['First.', 'Second.', lines(80)])
@@ -261,7 +271,13 @@ test('an app wraps the message box and replaces the start screen, and Möbius’
 
   chat = await openChat(page, ['Here.\n\n' + block('One')], '&safe=1')
   await expect(chat.locator('.md-app-block')).toContainText('View One')
-  await expect(page.locator('.fixture-row, .app-extras-reply, .app-extra-frame, .app-extras-menu')).toHaveCount(0)
+  await expect(page.locator('.fixture-row, .fixture-reply, .app-extras-reply, .app-extra-frame, .app-extras-menu')).toHaveCount(0)
+  await page.goto(`${BASE}/shell/?chat=${CHAT_ID}`, { waitUntil: 'domcontentloaded' })
+  await expect(page.getByText('Opened without app additions'), 'the tab stays in it, and says so').toBeVisible()
+  await expect(page.locator('.fixture-row')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Turn back on' }).click()
+  await expect(page.locator('.fixture-row')).toBeVisible()
+  await expect(page.getByText('Opened without app additions')).toHaveCount(0)
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {

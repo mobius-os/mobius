@@ -52,12 +52,20 @@ export const SAFE_MODE_HREF = '/shell/?safe=1'
 
 /** Safe mode: Möbius with nothing from apps on its screens, for this tab.
  *  `/shell/?safe=1` starts it, so a page an app has broken still has a way in;
- *  a new tab is out of it. */
+ *  the note the shell shows meanwhile (AppExtras/SafeModeNote.jsx) ends it. */
 export function safeMode() {
   try {
     if (new URLSearchParams(window.location.search).get('safe') === '1') sessionStorage.setItem(SAFE_MODE_KEY, '1')
     return sessionStorage.getItem(SAFE_MODE_KEY) === '1'
   } catch { return false }
+}
+
+export function leaveSafeMode() {
+  try { sessionStorage.removeItem(SAFE_MODE_KEY) } catch { /* Then only the address keeps it on. */ }
+  const here = new URL(window.location.href)
+  here.searchParams.delete('safe')
+  window.history.replaceState(window.history.state, '', here)
+  window.location.reload()
 }
 
 /** Whether app code has run in this page, so a crash may be its doing. */
