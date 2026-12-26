@@ -1,7 +1,7 @@
 # @mobius/ui — the Möbius UI Kit for mini-apps
 
 ```jsx
-import { AppShell, AppHeader, Button } from '@mobius/ui'
+import { AppShell, AppHeader, Button, Card, ListRow, EmptyState } from '@mobius/ui'
 ```
 
 ## How it reaches an app
@@ -39,7 +39,7 @@ Every part takes `className` and passes other props to its element.
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
-| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as` |
+| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as`. A column stretches its children, buttons too; `align="start"` keeps their own width. |
 | `Grid` | `min` column width (160), `gap` |
 
 ### Controls
@@ -48,10 +48,23 @@ Every part takes `className` and passes other props to its element.
 | `Button` | `variant` `filled`/`outline`/`ghost`/`strong`, `color` (`danger`), `size` `sm`/`md`/`lg`, `block`, `loading`, `icon`, `iconEnd`, `href` |
 | `IconButton` | `label` (required, also the tooltip), `icon`, `variant` (`ghost`), `size` |
 
+### Content
+| Part | Props |
+|---|---|
+| `Card` | `title`, `onClick` (whole card is one button), `selected`, `disabled`, `variant`. Words with values or bold parts in them stay one text block. |
+| `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row) |
+| `AppIcon` | `name`, `src`, `size` (40) |
+| `Badge` | `tone` `count`/`success`/`warning`/`danger` |
+| `StatusIndicator` | `state` `idle`/`running`/`waiting`/`success`/`error`, `label`. Always a word with the dot. |
+
 ### Feedback
 | Part | Props |
 |---|---|
+| `Alert` | `tone` `info`/`success`/`warning`/`danger`, `title`, `actions` |
 | `Spinner` | `size`, `label` |
+| `EmptyState` | `title`, `icon`, `actions`, children (one line of help) |
+| `ErrorState` | `title`, `onRetry`, `retryLabel`, `actions` |
+| `LoadingState` | `label` |
 
 States drawn by every interactive part: hover (pointer devices only),
 pressed, selected, `:focus-visible` ring, disabled, loading, error. Reduced
