@@ -247,7 +247,8 @@
 /* A reply is one conversation item; source rows keep their anchors and
    compact block spacing without cancelling the surrounding conversation gap. */
 .chat__reply-rows { list-style: none; padding: 0; margin: 0; }
-.chat__reply-rows > .chat__msg + .chat__msg:not(:has(> .chat__markdown-copy-surface:empty)) {
+/* A row that draws nothing, or only the empty slots of folded work, adds no gap. */
+.chat__reply-rows > .chat__msg + .chat__msg:is(:not(:has(> .chat__markdown-copy-surface)), :has(> .chat__markdown-copy-surface > :not(:empty))) {
   margin-top: 8px;
 }
 
@@ -2494,52 +2495,39 @@
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
-/* A reply's one line (activityGrouping.foldFinishedReply), at the top of the
-   reply. Closed, each folded step keeps its slot at zero height, so the
-   reader's place holds; opened, the steps sit on the timeline rail where they
-   happened, and what stayed on screen (Memory, pictures, agent messages, the
-   running step) keeps its place. */
-.chat__reply-fold-part {
-  display: flex;
-  flex-direction: column;
-  align-self: stretch;
-  min-width: 0;
-}
-.chat__reply-fold-part:has(> .chat__tools):not(:first-child),
-.chat__reply-fold-part > .chat__tools ~ .chat__tools,
-.chat__reply-fold-part + .chat__tools {
-  margin-top: var(--activity-row-gap, 4px);
-}
-.chat__text + .chat__reply-fold-part:has(> .chat__tools),
-.chat__text + .chat__reply-fold-part:not(:has(> :not([hidden]))) + .chat__tools,
-.chat__reply-fold-part + .chat__text--assistant {
+/* A finished reply's one block (activityGrouping.foldFinishedReply), at the
+   top of the reply: closed, a quiet line; opened, all its work under it on the
+   timeline rail. What folded leaves an empty slot where it was, so the
+   reader's place holds; a step that stays (a failed service call) shows there. */
+.chat__reply-lead { align-self: stretch; min-width: 0; margin-bottom: var(--activity-block-gap, 8px); }
+.chat__reply-lead:empty { display: none; }
+.chat__reply-fold-part { align-self: stretch; min-width: 0; }
+.chat__text ~ .chat__reply-fold-part:not(:empty),
+.chat__reply-fold-part:not(:empty) + .chat__text--assistant {
   margin-top: var(--activity-block-gap, 8px);
 }
+:is(.chat__text, .chat__reply-fold-part:not(:empty)) ~ .chat__reply-fold-part:empty + .chat__text--assistant { margin-top: 0.75rem; }
+.chat__reply-fold-part:not(:empty) ~ .chat__reply-fold-part:not(:empty) { margin-top: var(--activity-row-gap, 4px); }
 .chat__reply-fold-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--activity-row-gap, 4px);
+  list-style: none;
+  margin: 0;
   margin-inline-start: 26px;
   padding: 2px 0 2px 11px;
   border-inline-start: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 .chat__reply-fold-body[hidden] { display: none; }
-.chat__reply-fold-body > .chat__tools { padding-left: 0; }
+.chat__reply-fold-body > li + li { margin-top: var(--activity-row-gap, 4px); }
+.chat__reply-fold-body .chat__tools { padding-left: 0; }
 /* What the agent said on the way reads as a quiet note, not as the answer:
    the size of the step rows around it. */
-.chat .chat__reply-fold-body > .chat__text.chat__text--assistant {
+.chat .chat__reply-fold-body .chat__text.chat__text--assistant {
   padding: var(--activity-row-gap, 4px) 0;
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
 }
 @media (min-width: 1024px) {
-  .chat .chat__reply-fold-body > .chat__text.chat__text--assistant { font-size: 14px; }
-}
-.chat__activity-timeline--flat {
-  margin: 0;
-  padding: 0;
-  border: 0;
+  .chat .chat__reply-fold-body .chat__text.chat__text--assistant { font-size: 14px; }
 }
 @media (pointer: coarse) {
   .chat__reply-fold .chat__activity-header { min-height: 44px; }
@@ -2753,7 +2741,7 @@
    as Goal history. Markers opening an answer, standalone rows and compaction
    cards (nested in .chat__tools) keep their existing spacing; the answer cause
    already owns the gap below it. */
-.chat__markdown-copy-surface > :not(.chat__answer-cause) + .chat__marker { margin-top: 10px; }
+.chat__markdown-copy-surface > :not(.chat__answer-cause, .chat__reply-lead:empty) + .chat__marker { margin-top: 10px; }
 .chat__recovery-events { list-style: none; margin: 0; padding: 0; }
 .chat__recovery-events li {
   display: flex;

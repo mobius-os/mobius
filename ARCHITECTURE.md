@@ -1943,13 +1943,13 @@ Settled transcript reads have a separate bounded presentation contract.
 `GET /api/chats/{id}?compact=1` keeps prose, cards, distinctive image-view
 beats, and small collapsed activity metadata, but replaces each multi-step
 thinking/tool run with an `activity` reference into the immutable stored
-message. A run ends at every call the shell draws beside a reply's one
-"Working for" line (messages, Memory, notifications, failed service and app
-calls), and carries its tool and thought counts, so a saved reply keeps the
-line, count and rows it had live; `backend/tests/fixtures/reply_moments.json`
-holds the cases both sides are tested against. Repeated steps are bounded by
-activity variety rather than raw call count. Only an explicit disclosure
-resolves that exact range through
+message. While a reply runs the shell shows all its work; once it ends the
+work folds into one block above the answer, except a failed service or app
+call. A run ends at each such call and carries its tool and thought counts, so
+the block holds and counts the same steps before and after the reply is saved;
+`backend/tests/fixtures/reply_moments.json` holds the cases both sides are
+tested against. Repeated steps are bounded by activity variety rather than raw
+call count. Only an explicit disclosure resolves that exact range through
 `GET /api/chats/{id}/activity-detail`; the live assistant stays self-contained.
 Mounted runtime reconciliation uses `GET /api/chats/{id}/runtime`, whose ORM
 projection raiseloads every unrequested field. Both projections carry `updated_at` as the

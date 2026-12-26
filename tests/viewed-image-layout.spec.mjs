@@ -104,8 +104,12 @@ async function verifyColdImageLayout(page, viewport) {
     waitUntil: 'domcontentloaded',
   })
   const painted = page.locator('[data-chat-surface="painted"]')
-  // The picture sits in a strip under its activity line and loads without a
-  // tap (#2569); opening the line adds only its path.
+  // A finished reply keeps what it looked at in its one block of work.
+  const fold = painted.locator('.chat__reply-fold .chat__activity-header')
+  await fold.click()
+  await expect(fold).toHaveAttribute('aria-expanded', 'true')
+  // There the picture sits in a strip under its activity line and loads
+  // without another tap (#2569); opening that line adds only its path.
   const line = painted.getByRole('button', { name: 'Viewed an image', exact: true })
   await expect(line).toBeVisible({ timeout: 10_000 })
   const strip = painted.locator('.chat__viewed-strip')
@@ -126,11 +130,7 @@ async function verifyColdImageLayout(page, viewport) {
   await line.click()
   await expect(painted.getByText(`/data/chats/${CHAT_ID}/media/cold.png`, { exact: true })).toBeVisible()
 
-  // A screenshot step has no tile, so it opens onto its picture. A finished
-  // reply keeps it behind its one line.
-  const fold = painted.locator('.chat__reply-fold .chat__activity-header')
-  await fold.click()
-  await expect(fold).toHaveAttribute('aria-expanded', 'true')
+  // A screenshot step has no tile, so it opens onto its picture.
   const step = painted.locator('.chat__reply-fold-body .chat__tool--image')
   const toggle = step.locator('.chat__tool-header')
   await expect(toggle).toBeVisible()

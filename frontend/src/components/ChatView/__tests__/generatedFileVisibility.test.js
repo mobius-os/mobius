@@ -290,9 +290,9 @@ for (const isStreaming of [true, false]) {
       }],
       chatId: 'chat-generated-file', isStreaming,
     }))
-    // The reply's one line counts the marker-less peer step (it has no card)
-    // with the finished command, live and finished alike.
-    assert.match(html, isStreaming ? /Working · 2 steps/ : /Worked · 2 steps/)
+    // Live, the peer step names the stretch; finished, the reply's block counts
+    // it with the command.
+    assert.match(html, isStreaming ? /Exchang(?:ing|ed) messages/i : /Worked · 2 steps/)
     assert.equal(html.includes('chat__attach-file'), !isStreaming)
   })
 }

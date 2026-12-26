@@ -48,8 +48,8 @@ const STEPS = [
   { tool: tool('t6', 'Bash', 'grep -rn darkMode src', '', { output_exit_code: 1 }) },
   { tool: tool('t7', 'Bash', 'npm run build', 'built in 2.1s') },
   { thinking: 'Build passed. Check the header at phone width in both themes.', ms: 4000 },
-  // `?check=1`: one more ordinary step after that thought.
-  ...(params.get('check') ? [{ tool: tool('t9', 'Bash', 'npm test', 'ok') }] : []),
+  // `?middle=1`: an answer fuller than the last one, which stays on screen between the steps.
+  ...(params.get('middle') ? [{ text: para + para }] : []),
   { tool: tool('t8', 'Read', SHOT, 'Viewed image') },
   // `?long=1`: a reply taller than the screen, more checks before the answer.
   ...(params.get('long') ? Array.from({ length: 8 }, (_, i) => [
@@ -105,8 +105,7 @@ let sentEvents = 0
 const ASK = { type: 'question', question_id: 'q-header', questions: [{ question: 'Keep the switch in the header, or move it to Settings?', options: [{ label: 'Header' }, { label: 'Settings' }] }] }
 
 const RUN = 'run-quiet'
-// `?started=<ms>`: how long ago the reply started (default two minutes).
-const replyStart = now - (Number(params.get('started')) || 120000)
+const replyStart = now - 120000
 let phase = params.get('state') === 'live' ? 'live' : 'done'
 let endedAt = now
 let live = null

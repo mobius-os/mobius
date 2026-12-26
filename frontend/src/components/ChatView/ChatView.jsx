@@ -6331,8 +6331,19 @@ export default function ChatView({
         highlight = highlightSearchTerms(row, searchReveal.terms)
       }
     }
-    // Words only in a folded note: its reply opens the line, and this runs
-    // again on that render to reveal them, so the reader moves once.
+    // Words folded into the reply's block of work: they show at the top of its
+    // first row. A closed block opens, and this runs again on that render to
+    // reveal them, so the reader moves once.
+    if (!highlight.firstRange) {
+      const work = row.closest('.chat__reply')?.querySelector('.chat__reply-fold-body')
+      const inWork = work && highlightSearchTerms(work, searchReveal.terms)
+      if (inWork?.firstRange) {
+        highlight.clear()
+        row = work.closest('.chat__msg')
+        canonicalKey = row.dataset.key
+        highlight = inWork
+      }
+    }
     if (!highlight.firstRange && foldRevealedRef.current !== searchReveal.id) {
       const ask = new CustomEvent(REVEAL_FOLDED_EVENT, { bubbles: true, detail: { terms: searchReveal.terms, opened: false } })
       row.dispatchEvent(ask)

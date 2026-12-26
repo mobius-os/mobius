@@ -241,7 +241,7 @@ _REPLY_MOMENTS = json.loads(
 
 
 @pytest.mark.parametrize("call", _REPLY_MOMENTS["stand_alone"])
-def test_a_call_drawn_beside_the_reply_line_ends_the_compact_run(call):
+def test_a_call_that_stays_beside_folded_work_ends_the_compact_run(call):
   step = {"type": "tool", "tool": "Bash", "input": "ls", "status": "done"}
   moment = {"type": "tool", "status": "done", **call}
   [message] = compact_messages_for_detail(
@@ -255,7 +255,7 @@ def test_a_call_drawn_beside_the_reply_line_ends_the_compact_run(call):
 
 
 @pytest.mark.parametrize("call", _REPLY_MOMENTS["fold"])
-def test_a_call_that_folds_into_the_reply_line_stays_in_the_compact_run(call):
+def test_a_call_that_folds_with_the_reply_stays_in_the_compact_run(call):
   step = {"type": "tool", "tool": "Bash", "input": "ls", "status": "done"}
   [message] = compact_messages_for_detail(
     [{"role": "assistant", "blocks": [step, {"type": "tool", "status": "done", **call}, step]}],
