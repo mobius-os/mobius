@@ -243,20 +243,18 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
-/** Whether a link shows only its own web address and Markdown would link that
- * bare address again, to the same place. Unsure cases stay a full link: only
- * plain text, a line break or nothing may stand next to it, no emphasis marker
- * may touch it, and parentheses can end a bare address early. */
+/** Whether a link shows only its own web address and stands alone, so that the
+ * bare address links to the same place again. Anything but a space or a line
+ * break beside it could become part of a bare address, a wrapping emphasis
+ * marker too, and parentheses can end one early: those stay a full link. */
 function isBareAddress(node, href) {
   if (node.textContent !== href || !/^https?:\/\/[^\s<()]*[\p{L}\p{N}/#=-]$/u.test(href)) return false
   if (INLINE_FORMAT_TAGS.has(tagOf(node.parentNode))) return false
   const siblings = childrenOf(node.parentNode)
   const at = siblings.indexOf(node)
-  const [before, after] = [siblings[at - 1], siblings[at + 1]].map(sibling => (
-    !sibling || tagOf(sibling) === 'br' ? '' : sibling.nodeType === TEXT_NODE ? sibling.textContent : null
-  ))
-  return before !== null && after !== null
-    && !/[\p{L}\p{N}]$/u.test(before) && /^[.,;:!?)]*(?:\s|$)/.test(after)
+  const isClear = (sibling, space) => !sibling || tagOf(sibling) === 'br'
+    || (sibling.nodeType === TEXT_NODE && space.test(sibling.textContent))
+  return isClear(siblings[at - 1], /\s$/) && isClear(siblings[at + 1], /^\s/)
 }
 
 function markdownNode(node, linePrefix = '') {
