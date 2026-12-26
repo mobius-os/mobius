@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -26,6 +26,8 @@ function readConfinement(config) {
   const real = (p) => realpathSync(path.resolve(p))
   const roots = [real(config.sourceRoot), real(config.nodeModules)]
   const files = new Set([real(config.runtimeInject), real(config.mobiusRuntime)])
+  // The UI Kit (`@mobius/ui`) is one platform file like the runtime.
+  if (config.mobiusUi && existsSync(config.mobiusUi)) files.add(real(config.mobiusUi))
   return (id) => {
     // Rolldown's own virtual modules (`\0…`, `rolldown:…`) are not files.
     if (!path.isAbsolute(id)) return true

@@ -10,6 +10,7 @@ import { expect, test } from '@playwright/test'
 import { applyApp } from './app-source.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { attachCleanup } from './_chatTracker.mjs'
+import { disconnectDelivery } from './_connectivity.mjs'
 import { mountReplyFooter } from './_replyFooterFixture.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
@@ -25,17 +26,21 @@ test.use({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } })
 attachCleanup()
 
 let token
-const install = (request, manifest) => applyApp(request, token, {
+const install = (request, manifest, capabilities = {}) => applyApp(request, token, {
   slug: SLUG, name: 'Extras fixture', jsxSource: read('index.jsx'),
-  capabilities: { 'chat.blocks.passive': { version: 1 } },
+  capabilities: { 'chat.blocks.passive': { version: 1 }, ...capabilities },
   manifest: { source_files: ['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'], ...manifest },
   files: Object.fromEntries(['ui/composer.jsx', 'ui/start.jsx', 'ui/reply.jsx'].map(name => [name, read(name)])),
 })
 
-async function setUp(page, request, contributes = JSON.parse(read('contributes.json'))) {
+const everything = JSON.parse(read('contributes.json'))
+// A drawing goes over Möbius's own start screen here, not the app's.
+const drawing = { ...everything, parts: [] }
+
+async function setUp(page, request, { capabilities, contributes = everything } = {}) {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   token = await page.evaluate(() => localStorage.getItem('token'))
-  const { app } = await install(request, { contributes })
+  const { app } = await install(request, { contributes }, capabilities)
   expect(app.contributes.parts.map(entry => entry.part)).toEqual(contributes.parts.map(entry => entry.part))
   return `${app.id}:${app.contributes.page_version}`
 }
@@ -196,7 +201,7 @@ test('a window opened from the sidebar closes when its component opens something
 })
 
 test('an app’s reply is drawn once when open questions sit between the answer and its footer', async ({ page, request }) => {
-  await setUp(page, request, { parts: [{ part: 'reply', file: 'ui/reply.jsx' }] })
+  await setUp(page, request, { contributes: { parts: [{ part: 'reply', file: 'ui/reply.jsx' }] } })
   const chat = await openChat(page, ['Here.'], '', { owner_block_run_id: 'a0', owner_requests_version: 1, owner_requests: [
     { id: 'r1', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] },
   ] })
@@ -278,6 +283,78 @@ test('an app wraps the message box and replaces the start screen, and Möbius’
   await page.getByRole('button', { name: 'Turn back on' }).click()
   await expect(page.locator('.fixture-row')).toBeVisible()
   await expect(page.getByText('Opened without app additions')).toHaveCount(0)
+})
+
+test('an app draws over a new chat while it is written, out of reach and without the words', async ({ page, request }) => {
+  await setUp(page, request, { contributes: drawing })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const layer = page.locator('.new-chat-layer')
+  const greeting = page.locator('.chat__empty-title')
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await expect(greeting).toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('hello')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).edits).toBeGreaterThan(0)
+  const { composer, height, ...rest } = await scene()
+  expect(composer.top).toBeLessThan(height)
+  expect(rest.empty).toBe(false)
+  expect(rest).not.toHaveProperty('text')
+  expect(rest).not.toHaveProperty('caret')
+  await expect(box, 'it never takes the keyboard').toBeFocused()
+  await greeting.click() // refused by Playwright if the drawing were in the way
+})
+
+test('an app that may read a new chat is given its words and the caret', async ({ page, request }) => {
+  await setUp(page, request, { contributes: drawing, capabilities: { 'chat.draft.read': { version: 1 } } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('textbox', { name: /message/i }).last().click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const scene = async () => JSON.parse(await layer.frameLocator('iframe').locator('#scene').textContent())
+  await expect.poll(async () => (await scene()).text).toBe('hello')
+  expect((await scene()).caret).toEqual({ x: expect.any(Number), y: expect.any(Number) })
+})
+
+test('a refused first message brings the drawing back with the draft', async ({ page, request }) => {
+  await setUp(page, request, { contributes: drawing })
+  await page.route(/\/api\/chats\/[^/]+\/messages$/, route => route.request().method() !== 'POST' ? route.fallback()
+    : route.fulfill({ status: 422, json: { detail: 'Refused' } }))
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  const first = await layer.elementHandle()
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect.poll(() => first.evaluate(node => node.isConnected)).toBe(false)
+  await expect(box).toHaveText('hello')
+  await box.click()
+  await page.keyboard.type('!')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+})
+
+test('a first message that waits to be sent ends the drawing', async ({ page, request }) => {
+  await setUp(page, request, { contributes: drawing, capabilities: { 'chat.draft.read': { version: 1 } } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  await disconnectDelivery(page, { alsoAbort: sent => sent.method() === 'POST' && /\/messages$/.test(sent.url()) })
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect(page.locator('.queued__row').filter({ hasText: 'hello' })).toBeVisible()
+  await expect(page.locator('.chat__empty-title'), 'the chat still looks new').toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('second one')
+  await page.waitForTimeout(500)
+  await expect(layer, 'the next message is not the first').toHaveCount(0)
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {

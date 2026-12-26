@@ -29,7 +29,7 @@ from collections.abc import Mapping
 from typing import Any
 
 ACTION_PLACES = frozenset({"message", "composer", "chat", "app", "project"})
-COMPONENT_PLACES = frozenset({"reply"})
+COMPONENT_PLACES = frozenset({"reply", "new-chat"})
 # part -> the file under frontend/src that draws it and exports
 # ``part('<name>', …)``. What an app may count on is that file's props.
 PARTS = {
