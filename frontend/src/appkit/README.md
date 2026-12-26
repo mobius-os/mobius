@@ -39,7 +39,7 @@ Every part takes `className` and passes other props to its element.
 | `PageHeader` | `title`, `description`, `actions`, `as` (h2). `large`: the 28px h1 of a screen under `AppHeader`'s `back`, with an optional `icon` beside it. |
 | `ContentContainer` | The column of `AppShell`'s `width`. Edge 16, 24 from 521px. |
 | `Section` | `title`, `description`, `actions` |
-| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as` |
+| `Stack` | `direction` (`column`), `gap` 0–8 (× 4px), `align`, `justify`, `as`. A column stretches its children, buttons too; `align="start"` keeps their own width. |
 | `Grid` | `min` column width (160), `gap` |
 
 ### Controls
@@ -52,16 +52,16 @@ Every part takes `className` and passes other props to its element.
 | `Select` | `options` `[{ value, label }]` or `<option>` children |
 | `SearchField` | `value` + `onChange(text)` or `defaultValue`, `onClear`, `clearLabel`, `placeholder`, `label`. Escape clears. |
 | `Checkbox` | `label`, `description` |
-| `RadioGroup` / `Radio` | group: `label`, `name`, `value`/`defaultValue`, `onChange`; radio: `value`, `label`, `description` |
+| `RadioGroup` / `Radio` | group: `label`, `name`, `value`/`defaultValue`, `onChange`, `disabled`; radio: `value`, `label`, `description` |
 | `Switch` | `checked`/`defaultChecked`, `onChange(bool)`, `label`, `description` |
 | `Slider` | `min`, `max`, `step`, `value`/`defaultValue`, `onChange(number)` |
-| `SegmentedControl` | `options` `[{ value, label, title }]`, `value`, `onChange`, `label`, `block` |
-| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs |
+| `SegmentedControl` | `options` `[{ value, label, title, disabled }]`, `value`, `onChange`, `label`, `block`, `disabled` |
+| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs. `TabPanel` stands inside `Tabs`. With tabs in `AppHeader`, give `idPrefix` and mark the content yourself: `role="tabpanel"`, `id` = `prefix-panel-value`, `aria-labelledby` = `prefix-tab-value`. |
 
 ### Content
 | Part | Props |
 |---|---|
-| `Card` | `title`, `onClick` (whole card is one button), `selected`, `variant` |
+| `Card` | `title`, `onClick` (whole card is one button), `selected`, `disabled`, `variant`. Words with values or bold parts in them stay one text block. |
 | `List` / `ListRow` | list: `inset`, `label`; row: `title`, `subtitle`, `lead`, `trail`, `chevron`, `onClick`/`href`, `selected`, `current`, `disabled`, `wrap`, `action` (a control of its own beside the row, e.g. `Switch`) |
 | `AppIcon` | `name`, `src`, `size` (40) |
 | `Badge` | `tone` `count`/`success`/`warning`/`danger` |
