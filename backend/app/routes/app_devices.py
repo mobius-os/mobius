@@ -7,7 +7,8 @@ withdrawing needs no confirmation. Only the app's reviewed service may then run
 commands, and only its own (``routes/connect.get_command_sender``).
 
 The answer lives on the device's record, under the app's installation id, so
-unpairing the device or reinstalling the app ends it.
+unpairing the device ends it, and so does deleting the app
+(``connect.forget_app``), even if it is later restored.
 """
 
 from __future__ import annotations
@@ -70,27 +71,23 @@ def status(app: models.App) -> dict[str, Any]:
   ]}
 
 
-def set_allowed(app: models.App, device: str, allowed: bool) -> None:
-  """Record the owner's answer. Withdrawing also stops what the app still runs there."""
-  _paired_device(device)
+def _allow(app: models.App, device: str) -> None:
+  def add(host: dict) -> None:
+    host["allowed_apps"] = sorted({*(host.get("allowed_apps") or []), app.install_id})
 
-  def change(host: dict) -> None:
-    kept = [entry for entry in host.get("allowed_apps") or [] if entry != app.install_id]
-    host["allowed_apps"] = [*kept, app.install_id] if allowed else kept
-
-  if connect._update_host(device, change) is None:
+  if connect._update_host(device, add) is None:
     raise HTTPException(status_code=404, detail="That device is not paired.")
-  if not allowed:
-    connect.cancel_app_commands(device, app.install_id)
 
 
 def confirm_sheet(db: Session, app_id: int, choice: DeviceChoice) -> tuple[str | None, dict]:
   """(app token nonce, sheet words) for the owner's confirm sheet."""
   app = declared_app(db, app_id)
-  name = _paired_device(choice.device).get("name") or "Machine"
+  host = _paired_device(choice.device)
+  name = host.get("name") or "Machine"
   return app.token_nonce, {
     "headline": f"Let {app.name} use {name}",
-    "facts": [{
+    # Two devices can share a name, so the sheet says what each one runs.
+    "facts": [{"label": "Device", "value": f"{name} ({host.get('platform') or 'unknown system'})"}, {
       "label": "What it allows",
       "value": (f"{app.name} can run commands on {name} with your account there: read and "
                 "change files, and control programs. Allow it only if you trust this app. "
@@ -111,9 +108,8 @@ def read_devices(
   return status(declared_app(db, app_id))
 
 
-# The two changes run on the event loop, which owns Connect's live commands.
 @router.post("/{app_id}/devices", dependencies=[Depends(reject_cross_site)])
-async def allow_device(
+def allow_device(
   app_id: int,
   body: DeviceChoice,
   principal: Principal = Depends(get_principal),
@@ -121,15 +117,16 @@ async def allow_device(
 ):
   """Let the app's service run commands on one device. The app spends the
   owner's tap on the confirm sheet; the owner's own session needs none."""
+  _own_app_or_owner(principal, app_id)
   app = declared_app(db, app_id)
-  _paired_device(body.device)
   owner_grants.consume_owner_grant(db, principal, app_id, "device", body)
-  set_allowed(app, body.device, True)
+  _allow(app, body.device)
   activity.log_event("app_device", app_id=app.id, slug=app.slug,
                      action="allowed", device=body.device)
   return status(app)
 
 
+# On the event loop, which owns Connect's live commands.
 @router.delete("/{app_id}/devices", dependencies=[Depends(reject_cross_site)])
 async def withdraw_device(
   app_id: int,
@@ -141,7 +138,8 @@ async def withdraw_device(
   command is refused, and what the app still runs there is asked to stop."""
   _own_app_or_owner(principal, app_id)
   app = app_connections.live_app(db, app_id)
-  set_allowed(app, body.device, False)
+  _paired_device(body.device)
+  connect.end_app_access(body.device, app.install_id)
   activity.log_event("app_device", app_id=app.id, slug=app.slug,
                      action="withdrawn", device=body.device)
   return status(app)

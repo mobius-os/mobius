@@ -3799,6 +3799,11 @@ async def delete_app(
         settings=get_settings(), app_id=app_id, app_gen=app.token_nonce,
       )
 
+      # Before the tombstone, so a restored app never regains a device and no
+      # command of its service outlives it on the owner's machine.
+      from app.routes import connect
+      connect.forget_app(app.install_id)
+
       # Naive UTC to match SQLite's naive storage + the naive TTL comparison in
       # list_apps / recover_app (same contract chats.py documents). Avoids a
       # platform-dependent aware/naive round-trip mismatch.

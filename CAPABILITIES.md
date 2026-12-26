@@ -894,19 +894,24 @@ without managing Connect. `permissions.use_devices: true` lets it list the
 devices' names and whether they are online, nothing more. The owner then
 allows one device for one app on the shell's confirm sheet (owner grant
 `device`); the answer is stored on the device's own record under the app's
-installation id, so unpairing the device, reinstalling the app or a withdrawal
-ends it. Source: `backend/app/routes/app_devices.py`.
+installation id. A withdrawal, unpairing the device or deleting the app ends
+it, and an app restored from the trash must be allowed again. Source:
+`backend/app/routes/app_devices.py`.
 
 - **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
   and that command's `output` and `cancel` routes accept the app's private
   service token on an allowed device. The app's frame, its jobs, a public
   request, a delegated helper and a shared-browser guest are refused, so page
-  code can only ask for what the service's own routes offer.
+  code can only ask for what the service's own routes offer. The owner's agents
+  and the app's own agent may call the service like the page, with the same
+  limit.
 - **Only its own commands.** Each command records the installation that started
   it; the service cannot read, stop or list anyone else's. Pairing, renaming,
   unpairing and every other Connect route stay with `connect_manage`.
-- **Withdrawing takes effect at once.** The next command is refused and the
-  running ones are asked to stop.
+- **Ending access takes effect at once.** After a withdrawal or deleting the
+  app, the next command is refused and the running ones are asked to stop. An
+  update that drops the permission refuses the next command; one already
+  running ends by itself or at its timeout.
 
 ## First-open consent for Store apps
 

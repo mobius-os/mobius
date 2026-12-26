@@ -5,9 +5,11 @@ import pytest
 
 from app import auth as auth_mod, models
 from app.app_capabilities import contract_from_manifest
+from app.browser_access import BrowserLineage
 from app.chat_writer import create_chat
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
 from app.routes import connect
+from tests.browser_access_fixtures import link_grant
 
 RID = "a" * 16
 
@@ -52,6 +54,10 @@ def remote(client, db, owner_token):
   plain = _app(db, "plain", _contract())
   other = _app(db, "other-remote", _contract(use_devices=True))
 
+  manager = _app(db, "manager", _contract(use_devices=True))
+  manager.connect_manage = True
+  grant, _ = link_grant(db, owner, "laptop")
+
   db.add(create_chat(id="device-agent-chat", title="chat", messages=[]))
   db.commit()
 
@@ -66,6 +72,9 @@ def remote(client, db, owner_token):
     "owner": bearer(owner_token), "frame": app_token(app),
     "service": app_token(app, service="private"),
     "helper": app_token(app, service="private", delegation_id="d1", delegation_chat="c1"),
+    "guest": app_token(app, service="private", browser=BrowserLineage(grant.id)),
+    "public": app_token(app, service="public"),
+    "manager": app_token(manager),
     "plain": app_token(plain, service="private"),
     "other": app_token(other, service="private"),
     "agent": bearer(auth_mod.create_agent_token(
@@ -105,6 +114,9 @@ def remote(client, db, owner_token):
     def cancel(self, who, request_id=RID, device=mac):
       return client.post(f"/api/connect/hosts/{device}/commands/{request_id}/cancel", headers=heads[who])
 
+    def delete_app(self):
+      return client.delete(f"/api/apps/{app.id}", headers=heads["owner"])
+
     def get(self, target, who="service"):
       return client.get(target, headers=heads[who])
 
@@ -136,12 +148,14 @@ def test_the_app_sees_names_and_state_only(remote):
 
 
 def test_allowing_needs_the_owners_tap_for_that_exact_device(remote):
+  assert remote.allow("other", "h_" + "0" * 16).status_code == 403
   refused = remote.allow("frame")
   assert refused.status_code == 403 and refused.json()["detail"]["code"] == "owner_grant_required"
   assert remote.confirm(who="agent").status_code in (401, 403)
   assert remote.allow("agent").status_code in (401, 403)
   sheet = remote.confirm().json()
   assert sheet["headline"] == "Let Remote use Mac"
+  assert sheet["facts"][0] == {"label": "Device", "value": "Mac (Darwin)"}
   assert remote.allow("frame", remote.server).status_code == 403
   assert remote.allow("frame").status_code == 200
   assert {d["name"]: d["allowed"] for d in remote.devices().json()["devices"]} == {
@@ -154,9 +168,14 @@ def test_only_the_service_of_the_allowed_app_runs_commands_there(remote):
   assert remote.allow("owner").status_code == 200
   # Admitted: the refusal is now about the device being offline.
   assert remote.run("service").status_code == 409
-  for who in ("frame", "helper", "plain", "other"):
+  # An app's job holds the same plain app token as its frame.
+  for who in ("frame", "helper", "guest", "public", "plain", "other"):
     assert remote.run(who).status_code == 403, who
   assert remote.run("service", remote.server).status_code == 403
+
+
+def test_managing_connect_still_covers_every_device(remote):
+  assert remote.run("manager").status_code == 409  # offline, not refused
 
 
 def test_the_permission_opens_nothing_else_in_connect(remote):
@@ -180,7 +199,8 @@ def test_a_service_reaches_only_the_commands_it_started(remote):
     connect._finish_command(remote.mac, request_id, {"stdout": "x", "exit_code": 0})
   assert remote.output("service").status_code == 200
   assert remote.output("service", "b" * 16).status_code == 404
-  assert remote.output("owner", RID).status_code == 200
+  result = remote.output("owner").json()["result"]
+  assert result["stdout"] == "x" and "app" not in result
 
 
 def test_ownership_survives_a_server_restart(remote):
@@ -194,9 +214,12 @@ def test_withdrawing_refuses_the_next_command_and_stops_the_running_one(remote):
   remote.allow("owner")
   mine = _running(remote.mac, remote.install_id)
   owners = _running(remote.mac, None, "b" * 16)
+  waiting = connect._ActiveCommand("c" * 16, 60, cmd="true", app=remote.install_id)
+  connect._host_commands(remote.mac)["c" * 16] = waiting
   withdrawn = remote.withdraw("frame")
   assert withdrawn.status_code == 200, withdrawn.text
   assert mine.state == "canceling" and owners.state == "running"
+  assert waiting.result["outcome"] == "canceled"
   assert remote.run("service").status_code == 403
 
 
@@ -219,9 +242,11 @@ def test_an_update_that_drops_the_permission_ends_the_access(remote, db):
   assert remote.devices().status_code == 422
 
 
-def test_a_reinstalled_app_starts_without_the_device(remote, db):
+def test_deleting_the_app_stops_its_commands_and_forgets_the_device(remote):
   remote.allow("owner")
-  app = db.get(models.App, remote.app_id)
-  app.install_id = "f" * 32
-  db.commit()
-  assert remote.run("service").json()["detail"]["code"] == "device_not_allowed"
+  mine = _running(remote.mac, remote.install_id)
+  owners = _running(remote.mac, None, "b" * 16)
+  assert remote.delete_app().status_code in (200, 204)
+  assert mine.state == "canceling" and owners.state == "running"
+  # Restoring the app keeps its installation id, so the record itself must be clear.
+  assert not connect.host_allows_app(connect._load_host(remote.mac), remote.install_id)

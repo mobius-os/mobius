@@ -498,13 +498,13 @@ def _finish_command(host_id: str, request_id: str, result: dict) -> bool:
   if command is None:
     return False
   public_result = _format_result(request_id, result)
-  if command.app is not None:
-    public_result["app"] = command.app
+  # The ledger also keeps whose command it was; readers take that back out.
+  kept = public_result if command.app is None else {**public_result, "app": command.app}
   finished_at = _now()
   output_seq = result.get("output_seq")
   # The terminal record commits before the registry changes or waiters resolve.
   connect_output.finish(host_id, request_id, command.fingerprint,
-                        finished_at, output_seq, public_result)
+                        finished_at, output_seq, kept)
   _host_commands(host_id).pop(request_id, None)
   _persist_commands(host_id)
   command.finish(public_result)
@@ -524,11 +524,25 @@ def _finish_command_as_lost(
   })
 
 
-def cancel_app_commands(host_id: str, install_id: str) -> None:
-  """Ask the machine to stop what one app's service still runs there."""
+def end_app_access(host_id: str, install_id: str) -> None:
+  """Stop allowing one app on one machine, and ask the machine to stop what
+  the app's service still runs there. Call it on the event loop, which owns
+  live commands."""
+  def forget(host: dict) -> None:
+    host["allowed_apps"] = [entry for entry in host.get("allowed_apps") or []
+                            if entry != install_id]
+
+  _update_host(host_id, forget)
   for command in list(_host_commands(host_id).values()):
     if command.app == install_id:
       _cancel_command(host_id, command)
+
+
+def forget_app(install_id: str) -> None:
+  """End one app's access to every machine, before the app is deleted."""
+  for host in _list_hosts():
+    if install_id in (host.get("allowed_apps") or []):
+      end_app_access(host["id"], install_id)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:
@@ -1217,9 +1231,11 @@ def get_command_sender(
 
   The last is the reviewed service only, never the app's frame, and never when
   a shared-browser guest or a delegated helper invoked it: the owner allowed
-  the app for their own use. The app row and the machine's record are read on
-  every request, so an update that drops the permission, or a withdrawal,
-  takes effect at once. The session is closed first: the routes wait on
+  the app for their own use. The owner's agents and the app's own agent may
+  invoke it, and get only what the service's routes offer. The app row and the
+  machine's record are read on every request, so an update that drops the
+  permission, or a withdrawal, takes effect at once. The session is closed
+  first: the routes wait on
   another machine and hold no database connection meanwhile."""
   app = db.get(models.App, principal.app_id) if principal.app_id is not None else None
   if app is None or app.connect_manage or not app_declares_devices(app):
@@ -1283,7 +1299,7 @@ async def exec_on_host(
   )
   finished = _ledger_read(connect_output.finished, host_id, request_id)
   if finished is not None:
-    if finished["fingerprint"] != fingerprint or not sender.owns(finished["result"].get("app")):
+    if finished["fingerprint"] != fingerprint or not sender.owns(finished["result"].pop("app", None)):
       raise HTTPException(
         status_code=409,
         detail="That request id already belongs to a different command.",
@@ -1410,7 +1426,9 @@ async def read_command_output(
     entry, page, complete = _ledger_read(
       connect_output.view, host_id, request_id, after,
     )
-    owner_app = command.app if command is not None else ((entry or {}).get("result") or {}).get("app")
+    owner_app = entry["result"].pop("app", None) if entry is not None else None
+    if command is not None:
+      owner_app = command.app
     if (command is None and entry is None) or not sender.owns(owner_app):
       raise HTTPException(status_code=404, detail="Connect has no command with that id.")
     if command is None or page["chunks"] or _now() >= deadline:
