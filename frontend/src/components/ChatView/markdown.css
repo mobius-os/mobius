@@ -686,7 +686,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 .chat__generated-image { display: block; width: 100%; padding-left: 8px; }
 .chat__attach-images:has(.chat__generated-image) { flex-direction: column; width: 100%; }
 .chat__tools + .chat__attachments:has(.chat__generated-image),
-.chat__reply-fold-part + .chat__attachments:has(.chat__generated-image) {
+.chat__text ~ .chat__reply-fold-part + .chat__attachments:has(.chat__generated-image) {
   margin-top: var(--activity-row-gap, 4px);
 }
 .chat__attachments:has(.chat__generated-image) + * { margin-top: 0.75rem; }

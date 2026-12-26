@@ -1,7 +1,8 @@
 /* A reply owns continuous prose and saved/live sources. The reply ending a
    complete answer stretch holds its time, Copy, Branch and References. */
-import { Fragment, memo, useCallback, useContext, useMemo, useRef } from 'react'
+import { Fragment, memo, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react'
 import MsgContent from './MsgContent.jsx'
+import ReplyFoldLine from './ReplyFoldLine.jsx'
 import MessageSources from './MessageSources.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import { carryDurableBlockState, streamItemsToAssistantPayload } from './streamPromotion.js'
@@ -10,13 +11,18 @@ import { mergeProjectedActivity } from './peerTimeline.js'
 import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
-import { foldFinishedReply } from './activityGrouping.js'
-import { REVEAL_FOLDED_EVENT, ReplyFoldContext, ReplyFoldLineContext } from './replyFoldContext.js'
+import { foldFinishedReply, foldsIntoReplyLine } from './activityGrouping.js'
+import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
 import { useDisclosureState } from './disclosureState.js'
-import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { searchTextMatches } from '../../lib/searchTermHighlight.js'
 import ReplyExtras, { ReplyMenu } from '../AppExtras/ReplyExtras.jsx'
 import { replySlot } from '../../lib/openedExtras.js'
+
+const EMPTY_LEAD = <div className="chat__reply-lead" />
+
+// Whether a row of a finished reply puts anything in its block of work.
+const holdsFoldedWork = (message, positions) => !message.hidden && (!!positions.get(message.id)?.length
+  || !!message.blocks?.some(block => block.reply_folded || foldsIntoReplyLine(block)))
 
 // Both the component and payload stay memoized: a composer edit must not
 // recreate the expensive answer tree or its live-to-saved disclosure identities.
@@ -31,6 +37,9 @@ function AssistantReply({
   sealedSteerAssistant,
   chatId,
   isStreaming = false,
+  // The run writing this reply still works, though a message the owner sent
+  // meanwhile may have closed this section of it (then not `isStreaming`).
+  running = isStreaming,
   isLastMsg = true,
   liveTail = false,
   footer = null,
@@ -85,35 +94,26 @@ function AssistantReply({
   const activity = useMemo(() => presentAssistantActivity(proseRows, {
     activeIndex: liveActivityIndex, positions,
   }), [proseRows, liveActivityIndex, positions])
-  // The reply's work folds into one line (see foldFinishedReply): while it
-  // runs, each finished step; once it ends, the progress messages too.
-  // While history loads mid-run nothing marks the current step yet, so the
-  // last one is held out of the line rather than folding and coming back.
-  const holdTail = isStreaming && isLastMsg && liveActivityIndex < 0
-  // Until its first text a working reply's rows are already one line
-  // (replyOpening), so nothing folds: a second line there would push the
-  // message or answer card above it.
-  const openingRows = useMemo(() => replyOpening(activity.rows.map(row => row.message)), [activity.rows])
-  const plan = useMemo(() => (isStreaming && openingRows ? null
-    : foldFinishedReply(activity.rows, { live: isStreaming, holdTail })),
-  [activity.rows, isStreaming, openingRows, holdTail])
+  // Everything shows while the agent works; once its run ends, the work folds
+  // into one block above the answer (see foldFinishedReply).
+  const plan = useMemo(() => (running ? null : foldFinishedReply(activity.rows)),
+    [activity.rows, running])
   const rows = plan ? plan.rows : activity.rows
+  const openingRows = useMemo(() => replyOpening(activity.rows.map(row => row.message)), [activity.rows])
   // Copy names this answer to ChatView's one handler, which builds the text
   // only when pressed.
   const answerKey = presentationRows[0].key
   const [foldOpen, setFoldOpen] = useDisclosureState(chatId, `${answerKey}:reply-fold`)
   const setFoldOpenRef = useRef(setFoldOpen)
   setFoldOpenRef.current = setFoldOpen
-  const toggleFold = useCallback(header => {
-    // The header stays where it is; its first body's `hidden` marks the commit.
-    preserveTogglePosition(header, header?.closest('.chat__reply')?.querySelector('.chat__reply-fold-body'))
-    setFoldOpenRef.current(open => !open)
-  }, [])
-  // A search result whose words are only in a folded note opens the line
+  const toggleFold = useCallback(() => setFoldOpenRef.current(open => !open), [])
+  // A search result whose words are only in a folded note opens the block
   // (ChatView's search reveal asks with this event, then highlights them).
   const planRef = useRef(plan)
   planRef.current = plan
+  const replyRef = useRef(null)
   const revealFolded = useCallback(node => {
+    replyRef.current = node
     if (!node) return undefined
     const reveal = event => {
       const terms = event.detail?.terms || []
@@ -126,10 +126,6 @@ function AssistantReply({
     node.addEventListener(REVEAL_FOLDED_EVENT, reveal)
     return () => node.removeEventListener(REVEAL_FOLDED_EVENT, reveal)
   }, [])
-  const headKey = plan?.headKey ?? null
-  const planLive = !!plan?.live
-  const fold = useMemo(() => ({ open: foldOpen, live: planLive, headKey }), [foldOpen, planLive, headKey])
-  const foldLine = useMemo(() => ({ open: foldOpen, toggle: toggleFold, plan }), [foldOpen, toggleFold, plan])
   const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
   // What an app is given of this reply: its own text, not what is drawn on screen.
   const messageId = presentationRows.at(-1).message.id
@@ -138,8 +134,43 @@ function AssistantReply({
     return { kind: 'message', chatId, messageId: String(messageId ?? ''), text: plainText, markdown }
   }, [copy, answerKey, chatId, messageId])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
+  // The block leads the reply's first row. Its slot is there while the agent
+  // works too, so the rest of that row keeps the positions a reader's place is
+  // saved by.
+  const { onInternalNav } = messageProps
+  const sourceBlocksAt = useCallback(index => (
+    index === activeRowIndex ? activitySourceBlocks : presentationRows[index].message.blocks
+  ), [activeRowIndex, activitySourceBlocks, presentationRows])
+  const { positions: drawnPositions } = activity
+  const lead = useMemo(() => plan ? <div className="chat__reply-lead">
+    <ReplyFoldLine plan={plan} open={foldOpen} onToggle={toggleFold}>
+      {plan.rows.map((row, index) => <Fragment key={row.key}>
+        <PeerTimelineRows notes={row.notes} chatId={chatId} onInternalNav={onInternalNav} folded />
+        {holdsFoldedWork(row.message, drawnPositions) && <li className="chat__reply-fold-row">
+          <MsgContent
+            foldPart="work"
+            msg={row.message}
+            chatId={chatId}
+            messageKey={row.key}
+            activityMessageId={row.message.id}
+            activitySourceBlocks={sourceBlocksAt(index)}
+            onInternalNav={onInternalNav}
+          />
+        </li>}
+      </Fragment>)}
+    </ReplyFoldLine>
+  </div> : EMPTY_LEAD, [plan, foldOpen, toggleFold, chatId, onInternalNav, drawnPositions, sourceBlocksAt])
+  // A step the reader had focused folds away with the rest: the block's line
+  // takes the focus, so the keyboard keeps its place.
+  const focusedRef = useRef(null)
+  const folded = !!plan
+  useLayoutEffect(() => {
+    if (!folded || !focusedRef.current || focusedRef.current.isConnected || document.activeElement !== document.body) return
+    replyRef.current?.querySelector('.chat__reply-fold .chat__activity-header')?.focus({ preventScroll: true })
+  }, [folded])
   if (!msg) return null
 
+  const firstVisibleRow = rows.findIndex(row => !row.message.hidden)
   const lastVisibleRow = rows.findLastIndex(row => !row.message.hidden)
   // A working answer that has shown only its opening rows: below the block it
   // takes the slot its footer held, its own footer line folded until its
@@ -202,17 +233,21 @@ function AssistantReply({
     onClick={reveal}
     // Pointing at or focusing the footer's reply readies what it copies.
     onPointerEnter={settled ? onFooterIntent : undefined}
-    onFocus={settled ? onFooterIntent : undefined}
+    onFocus={event => {
+      focusedRef.current = event.target
+      if (settled) onFooterIntent?.(event)
+    }}
+    onBlur={() => { focusedRef.current = null }}
     // The whole active reply is the current response: activity presentation may
     // move its live tools into an earlier row than the streaming one.
     data-current-response={activeRowIndex >= 0 ? 'true' : undefined}
   >
-    <ReplyFoldLineContext.Provider value={foldLine}><ReplyFoldContext.Provider value={fold}><ul className="chat__reply-rows" role="presentation">
+    <ul className="chat__reply-rows" role="presentation">
       {rows.map((row, index) => {
         const active = index === activeRowIndex
         const tail = index === lastVisibleRow
         return <Fragment key={row.key}>
-          <PeerTimelineRows notes={row.notes} chatId={chatId} onInternalNav={messageProps.onInternalNav} />
+          {!plan && <PeerTimelineRows notes={row.notes} chatId={chatId} onInternalNav={onInternalNav} />}
           {!row.message.hidden && <li
             className="chat__msg chat__msg--assistant"
             data-key={row.key}
@@ -224,11 +259,13 @@ function AssistantReply({
           >
             <MsgContent
               {...messageProps}
+              foldPart={plan ? 'rest' : undefined}
+              lead={index === firstVisibleRow ? lead : undefined}
               msg={row.message}
               chatId={chatId}
               messageKey={row.key}
               activityMessageId={row.message.id}
-              activitySourceBlocks={active ? activitySourceBlocks : presentationRows[index].message.blocks}
+              activitySourceBlocks={sourceBlocksAt(index)}
               isStreaming={active && isStreaming}
               isActiveAnswer={active}
               isLastMsg={tail && isLastMsg}
@@ -251,7 +288,7 @@ function AssistantReply({
           </li>}
         </Fragment>
       })}
-    </ul></ReplyFoldContext.Provider></ReplyFoldLineContext.Provider>
+    </ul>
     {footerPart === 'inside' && metaRow}
     {footerPart === 'inside' && extras}
   </li></PeerTimelineContext.Provider>

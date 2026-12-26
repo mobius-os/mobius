@@ -287,7 +287,9 @@ test('both attention nudges observe a node published by the card, not a lookup',
     'all live and saved replies must publish the resume card through the shared ref')
   // One reply boundary forwards both publishers straight to the block renderer.
   const reply = readFileSync(new URL('../AssistantReply.jsx', import.meta.url), 'utf8')
-  const replyBody = sliceElement(reply, '<MsgContent')
+  // (Its rows, not the copy inside a finished reply's block of work, which
+  // never holds a card.)
+  const replyBody = sliceElement(reply.slice(reply.indexOf('data-active-assistant')), '<MsgContent')
   for (const prop of ['pendingQuestionRef', 'resumeCardRef']) {
     assert.match(replyBody, new RegExp(`${prop}=\\{${prop}\\}`),
       `the reply renderer must forward ${prop} directly to the block renderer`)

@@ -424,33 +424,25 @@ def _quiet_routine_call(block: dict) -> bool:
   )
 
 
-# Messages to other agents, Memory lookups and notifications: the shell's
-# MESSAGE_CONTROLS and NotifyControl (ChatView/activityGrouping.js).
-_MOMENT_CONTROLS = frozenset({
-  "send_agent_message", "message_agent", "read_agent_message",
-  "memory_search", "memory_read", "notify_owner",
-})
-
-
 def _stands_alone(block: dict) -> bool:
-  """Whether the shell draws this call beside a reply's one line, not in it.
+  """Whether the shell draws this call beside a reply's folded work, not in it.
 
-  Mirrors the tool half of ``staysOutsideReplyFold`` in the shell. A compact
-  run holding such a call cannot fold, so its ordinary steps would leave the
-  line, and its count, once the reply is saved. A failed call to a connected
-  service or an app stands alone too; Möbius's own controls are the agent's to
-  retry. Breaking a run too often is harmless, since the shell joins
-  neighbouring runs again; missing a break is not.
+  Mirrors the tool half of ``staysOutsideReplyFold`` in the shell: a failed
+  call to a connected service or an app; Möbius's own controls are the agent's
+  to retry. A compact run holding such a call cannot fold, so the reply's other
+  steps would stay on screen once it is saved. Breaking a run too often is
+  harmless, since the shell joins neighbouring runs again; missing a break is
+  not.
   """
   tool = block.get("tool")
   if not isinstance(tool, str):
     return False
   control = control_tool_name(tool)
   if control is None:
-    return tool.startswith(("mcp__", "mobius_connector_")) and request_failed(block)
-  return control in _MOMENT_CONTROLS or (
-    control not in CONTROL_TOOL_NAMES and request_failed(block)
-  )
+    external = tool.startswith(("mcp__", "mobius_connector_"))
+  else:
+    external = control not in CONTROL_TOOL_NAMES
+  return external and request_failed(block)
 
 
 def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
