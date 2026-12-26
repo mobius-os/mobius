@@ -7372,7 +7372,9 @@ export default function ChatView({
         </div>
       )}
       {!embedded && !readOnly && (
-        <NewChatLayers text={input} active={showEmpty} hidden={hidden} />
+        // Accepted or waiting to be sent, a first message may have no row yet.
+        <NewChatLayers text={input} hidden={hidden}
+          active={showEmpty && !hadMessagesRef.current && pendingQueue.pendingMessages.length === 0} />
       )}
       {showLoadError && (
         <div className="chat__empty-wrap">

@@ -10,6 +10,7 @@ import { expect, test } from '@playwright/test'
 import { applyApp } from './app-source.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { attachCleanup } from './_chatTracker.mjs'
+import { disconnectDelivery } from './_connectivity.mjs'
 import { mountReplyFooter } from './_replyFooterFixture.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
@@ -268,6 +269,25 @@ test('a refused first message brings the drawing back with the draft', async ({ 
   await box.click()
   await page.keyboard.type('!')
   await expect(layer).toHaveCSS('visibility', 'visible')
+})
+
+test('a first message that waits to be sent ends the drawing', async ({ page, request }) => {
+  await setUp(page, request, { 'chat.draft.read': { version: 1 } })
+  await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
+  const box = page.getByRole('textbox', { name: /message/i }).last()
+  await box.click()
+  await page.keyboard.type('hello')
+  const layer = page.locator('.new-chat-layer')
+  await expect(layer).toHaveCSS('visibility', 'visible')
+  await disconnectDelivery(page, { alsoAbort: sent => sent.method() === 'POST' && /\/messages$/.test(sent.url()) })
+  await page.getByRole('button', { name: /^send/i }).last().click()
+  await expect(page.locator('.queued__row').filter({ hasText: 'hello' })).toBeVisible()
+  await expect(page.locator('.chat__empty-title'), 'the chat still looks new').toBeVisible()
+  await expect(layer).toHaveCount(0)
+  await box.click()
+  await page.keyboard.type('second one')
+  await page.waitForTimeout(500)
+  await expect(layer, 'the next message is not the first').toHaveCount(0)
 })
 
 test('a component in a reply sizes itself, keeps running while in use, and falls back when it breaks', async ({ page, request }) => {
