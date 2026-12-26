@@ -1017,14 +1017,46 @@ def _index_lock_path(repo: Path) -> Path:
   return repo / _git("rev-parse", "--git-path", "index.lock", repo=repo).stdout.strip()
 
 
+# What Git locks by creating "<name>.lock" beside it, besides every ref under
+# refs/. Named one by one because tools of our own keep lock files here too.
+_GIT_LOCKED_FILES = ("index", "HEAD", "ORIG_HEAD", "packed-refs", "config", "shallow")
+
+
+def _set_aside_dead_git_locks(repo: Path) -> list[str]:
+  """Boot only: move aside the locks a cut-off Git command left behind.
+
+  A Git command killed while it moves the checkout cannot remove its lock, and
+  every later Git write refuses while the lock is there: the boot's own
+  recovery failed on it at each start, until someone removed it by hand. No Git
+  command can be running yet: this runs before the server, cron and agents
+  start, after a restart ended every process of the boot before it. The running
+  server cannot know that, so there a lock is only reported
+  (``require_swappable_source``).
+
+  Moved, not deleted: an index lock can hold what the command was staging.
+  """
+  git_dir = _index_lock_path(repo).parent
+  locks = [git_dir / f"{name}.lock" for name in _GIT_LOCKED_FILES]
+  found = [lock for lock in locks if lock.exists()]
+  # Git refuses a ref name that ends in ".lock", so these are always locks.
+  found += sorted((git_dir / "refs").rglob("*.lock"))
+  kept = git_dir / "mobius-dead-locks"
+  for lock in found:
+    target = kept / lock.relative_to(git_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(lock, target)
+  return [str(lock.relative_to(git_dir)) for lock in found]
+
+
 def require_swappable_source(repo: Path = PLATFORM_REPO) -> None:
   """Refuse now, without waiting, a swap that could not run on the live checkout.
 
   The swap needs ``LOCAL_BRANCH`` (``require_update_branch``) and Git's index
   lock, which it takes to carry working edits. For an image update it runs in
-  the new container's boot, so a lock left by a Git command that was cut off
-  fails every boot of that image until the host rolls the container back.
-  Nothing here can prove such a lock dead, so it is reported, never removed.
+  the new container's boot, where an image older than
+  ``_set_aside_dead_git_locks`` fails on a lock that a cut-off Git command left
+  behind, until the host rolls the container back. Nothing here can prove such
+  a lock dead, so it is reported, never removed.
 
   A Git command in progress refuses too: ``wait_for_swappable_source`` first
   gives it time to finish, wherever sleeping is allowed.
@@ -4907,6 +4939,9 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
   """
   image = frozen_image_sha()
   with _reconcile_flock():
+    dead_locks = _set_aside_dead_git_locks(repo)
+    if dead_locks:
+      log.warning("platform boot: moved aside Git locks left behind: %s", ", ".join(dead_locks))
     recovery = boot_guard_clean_served_tree(repo)
     _release_work_branch_hold()
     outcome = _settle_update_record(repo, image)
