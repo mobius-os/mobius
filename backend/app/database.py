@@ -246,7 +246,7 @@ def _make_engine():
 engine = _make_engine()
 
 
-def _main_database_file() -> str | None:
+def main_database_file() -> str | None:
   """The active engine's SQLite filename when it is an ordinary absolute path.
 
   Opening a connection to ask SQLite for its filename could checkpoint WAL when
@@ -277,7 +277,7 @@ def reclaim_database_file_cache() -> dict | None:
   again are worth keeping. Only the main file qualifies: WAL/SHM files,
   attached databases and SQLite's own page-cache settings stay untouched.
   """
-  filename = _main_database_file()
+  filename = main_database_file()
   if filename is None:
     return None
   from app.file_cache import reclaim_file_cache
@@ -287,7 +287,7 @@ def reclaim_database_file_cache() -> dict | None:
 
 def database_file_cache_bytes() -> int | None:
   """How much of the main SQLite file the page cache holds, or ``None``."""
-  filename = _main_database_file()
+  filename = main_database_file()
   if filename is None:
     return None
   from app.file_cache import resident_bytes

@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 
 import {
   upsertQuestionItem,
+  applyCompactionEvent,
   attachViewedImage,
   attachToolOutput,
   closeToolLifecycle,
@@ -1184,6 +1185,12 @@ test('reconcile preserves object identity for an unchanged tool item (the core a
   assert.equal(result, prev, 'a fully-unchanged replay returns the prev array itself (React bails out entirely)')
 })
 
+test('a compaction that ended while the page was away is settled on return', () => {
+  const settled = { type: 'context_compaction', provider: 'claude', trigger: 'auto' }
+  const prev = [{ type: 'text', content: 'hi' }, { ...settled, status: 'running' }]
+  assert.deepEqual(reconcileStreamItems(prev, [{ type: 'text', content: 'hi' }, settled])[1], settled)
+})
+
 test('reconcile merges a tool that changed state, keeping its key so the DOM node survives', () => {
   const running = { type: 'tool', tool: 'Bash', input: 'ls', output: '', status: 'running', tool_use_id: 'toolu_1' }
   const prev = [running]
@@ -1409,4 +1416,18 @@ test('accumulated command output keeps the same bounded tail as the server', () 
   }
   assert.ok(items[0].output.length <= 4096)
   assert.ok(items[0].output.endsWith('line 1999\n'))
+})
+
+test('a compaction runs until its end settles the same marker', () => {
+  const read = { type: 'tool', tool: 'Read', status: 'done' }
+  const running = applyCompactionEvent([read], {
+    type: 'context_compacting', provider: 'claude', trigger: 'auto',
+  })
+  const marker = { type: 'context_compaction', provider: 'claude', trigger: 'auto' }
+  assert.deepEqual(running, [read, { ...marker, status: 'running' }])
+  const settled = applyCompactionEvent(running, { type: 'context_compacted', provider: 'claude' })
+  assert.deepEqual(settled, [read, marker])
+  // A provider that reports only the end still leaves one settled marker.
+  assert.deepEqual(applyCompactionEvent([read], { type: 'context_compacted', provider: 'codex' }),
+    [read, { type: 'context_compaction', provider: 'codex' }])
 })

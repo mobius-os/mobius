@@ -5195,7 +5195,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // the same shell services (keep its props in step with the pane's
   // PaneChatView below). The project keeps the tab mounted while hidden, so
   // `active` pauses its runtime instead of unmounting it.
-  function renderProjectChat(chatId, { active, newChat, paneId }) {
+  function renderProjectChat(chatId, { projectId, active, newChat, paneId }) {
     // As in a pane: a settings overlay or a modal drawer owns focus, so the
     // composer request waits until the chat is interactive again.
     const interactive = active && !settingsOverlay && !modalDrawerOpen
@@ -5207,6 +5207,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           newChatSession={newChat}
           onNewChatSubmit={newChat?.onSubmit}
           onNewChatRetry={newChat?.onRetry}
+          projectId={projectId}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
           artifactsAppId={artifactsAppId}
@@ -5431,6 +5432,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
         onWidthChange={setDesktopSidebarWidth}
@@ -6035,6 +6037,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     chatActions={projectChatActions(project)}
                     allowOpenInNewTab={!sharedBrowserAccess}
                     renderChat={(chatId, { active, newChat }) => renderProjectChat(chatId, {
+                      projectId: project.id,
                       active: active && visible,
                       newChat,
                       paneId: paned?.paneId ?? null,

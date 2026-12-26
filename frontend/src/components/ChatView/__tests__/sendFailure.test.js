@@ -25,14 +25,6 @@ test('settled question errors trigger authoritative card reconciliation', () => 
   assert.equal(isQuestionStateChangedError({ code: 'question_state_changed' }), true)
   assert.equal(isQuestionStateChangedError({
     status: 409,
-    detail: 'This Restart card is stale or no longer authorized.',
-  }), true)
-  assert.equal(isQuestionStateChangedError({
-    status: 409,
-    detail: 'This Restart card is stale or no longer accepting a response.',
-  }), true)
-  assert.equal(isQuestionStateChangedError({
-    status: 409,
     detail: 'This Restart card is stale or no longer ready; please retry.',
   }), false)
   assert.equal(isQuestionStateChangedError({

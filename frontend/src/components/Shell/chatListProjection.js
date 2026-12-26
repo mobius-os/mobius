@@ -7,7 +7,8 @@
  */
 export function chatWaitsOnOwner(chat) {
   return chat?.owner_input_kind != null
-    // Compatibility with the prior list shape during live activation.
+    // A secure input that settles clears the kind alone; a question still open
+    // on the same chat keeps it waiting.
     || chat?.pending_question_id != null
 }
 
@@ -146,9 +147,7 @@ export function ownerInputChangeFromEvent(event) {
   const hasQuestionId = Object.hasOwn(safeEvent, 'questionId')
   const inputKind = ['question', 'secure_input'].includes(safeEvent.inputKind)
     ? safeEvent.inputKind
-    // Compatibility while a new frontend and the prior backend generation can
-    // briefly overlap during a live platform update.
-    : hasQuestionId && safeEvent.questionId ? 'question' : null
+    : null
   return {
     kind: inputKind,
     ...(hasQuestionId ? { questionId: safeEvent.questionId || null } : {}),

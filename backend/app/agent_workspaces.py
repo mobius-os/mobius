@@ -70,15 +70,16 @@ import logging
 import os
 import shutil
 import subprocess
+import weakref
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from app import (
   agent_folders, line_merge, member_agent_storage, project_autobuild, project_member_storage, project_scan,
-  project_versions, project_writes, settled, storage_io,
+  project_versions, project_writes, settled, storage_io, workspace_files,
 )
 from app.config import get_settings
 
@@ -94,9 +95,9 @@ BACKGROUND_PUBLISH_SECS = 3.0
 # 3 shares those files too.
 SHARING_RULE = 3
 # What a new copy adds besides the project's own files, at most: its two outer
-# folders, the five files in ``meta``, and what Git writes in a fresh clone
-# (for a member's, also where its history begins).
-_RECORD_FILES = 14
+# folders, the eight files in ``meta`` before its agent starts, and what Git
+# writes in a fresh clone (for a member's, also where its history begins).
+_RECORD_FILES = 17
 
 
 def workspaces_root() -> Path:
@@ -106,6 +107,11 @@ def workspaces_root() -> Path:
 def folder_for(chat_id: str) -> Path:
   """Where a chat's agent works in a shared project (see the module docstring)."""
   return workspaces_root() / chat_id / "project"
+
+
+# One lock per chat, not per run: a stopped run still publishing and the next
+# one work in the same copy.
+_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 @dataclass
@@ -120,7 +126,7 @@ class Workspace:
   # (``project_guest_chats.member_of``); otherwise the agent's.
   author_key: str | None = None
   joined_at: datetime | None = None  # when that member joined
-  lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+  lock: asyncio.Lock = field(init=False)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   kept_newer: list = field(default_factory=list)  # set by the last publish
@@ -136,10 +142,17 @@ class Workspace:
   # The old names of the renames that last publish held back with its batch:
   # taking in keeps them as they are, so each is still a rename (``publish``).
   reused_moves: list = field(default_factory=list)
+  unheld: list = field(default_factory=list)  # files the last publish left out: their base is not kept
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
+  left_out: dict = field(default_factory=dict)  # files made here that are never shared: path -> why (last publish)
+  # What the run's first step found, until the agent has read it in its first message (``opening_note``).
+  opening: StepReport | None = None
+
+  def __post_init__(self) -> None:
+    self.lock = _locks.setdefault(self.chat_id, asyncio.Lock())
 
   @property
   def actor_key(self) -> str:
@@ -174,6 +187,10 @@ class StepReport:
   # a renamed or edited file was moved onto a name this copy also writes
   # (``project_mutations.PathReused``). It waits for the agent to free that name.
   reused: list[str] = field(default_factory=list)
+  # Changed on both sides, but the version this copy's change was made from is
+  # no longer kept (``project_mutations.BaseMissing``): left out until the
+  # agent saves its text as a new file.
+  unheld: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
   # has a file of its own.
@@ -185,6 +202,18 @@ class StepReport:
   # A member's agent has used the room it is given: what they are told.
   over_room: str | None = None
   out_of_time: bool = False  # taking in stopped at its time limit, maybe before every file
+  # Files made in this copy that the project never holds, with why (``project_scan.left_out``).
+  left_out: dict[str, str] = field(default_factory=dict)
+  # Of ``incoming`` and ``waiting``, for the note (``_details``): who made each
+  # change, as the note says it; which files are gone; and the newer edits that
+  # replaced lines written by the person this agent works for (clash id ->
+  # file, who).
+  by: dict[str, str] = field(default_factory=dict)
+  removed: frozenset[str] = frozenset()
+  replaced: dict[str, tuple[str, str]] = field(default_factory=dict)
+  # The copy's own combined publishes known when this was put together (``_combined_with``).
+  own_txns: frozenset[str] = frozenset()
+  fresh_copy: bool = False  # a chat that already had a turn starts this one in a new copy (``_begin_telling``)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -195,6 +224,16 @@ class StepReport:
     refused = [o.path for o in self.published if o.result == pm.REFUSED]
     in_the_way = [o.path for o in self.published if o.result == pm.BLOCKED]
     no_room = [o.path for o in self.published if o.result == pm.NO_ROOM]
+    followed = [f"{_quoted(o.path)} (was {_quoted(o.moved_from)})" for o in self.published
+                if o.moved_from and o.result in (pm.APPLIED, pm.MERGED, pm.CLASH)]
+    if self.fresh_copy:
+      parts.append(
+        "Your copy was made anew from the project's files as they are now. They may have changed since your last "
+        "turn here: read them again before relying on what you read earlier. Anything that was never in the "
+        "project, such as installed packages, is not in it."
+      )
+    if followed:
+      parts.append(f"Renamed by others meanwhile, and your changes are in the renamed file: {_listed(followed)}.")
     if merged:
       parts.append(f"Combined with others' edits: {_names(merged)} (your workspace now has the combined text).")
     if clashed:
@@ -219,9 +258,11 @@ class StepReport:
         "change replaces or removes it needs more free space than there is. Your change stays in your copy "
         "and publishes on a later step once there is room."
       )
-    if self.kept_newer:
+    # A clash is already told above, and there yours did replace theirs.
+    kept_newer = [path for path in self.kept_newer if path not in clashed]
+    if kept_newer:
       parts.append(
-        f"You wrote {_names(self.kept_newer)} from a version older than the one in your workspace; others' newer "
+        f"You wrote {_names(kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
       )
     if self.held_deletions:
@@ -259,6 +300,13 @@ class StepReport:
         f"Rename your own {_names(self.reused)} to a name the project does not use; then everything "
         "publishes together, and the project's file follows your change."
       )
+    if self.unheld:
+      parts.append(
+        f"Not published: others changed {_names(self.unheld)} too, and the version you started from is no "
+        "longer kept, so the two cannot be combined. Save your text under a new name and remove the old file: "
+        "yours then publishes as a new file, and the project's version comes back into your copy. "
+        "Everything else you changed is not held up by this."
+      )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
       parts.append(
@@ -292,18 +340,58 @@ class StepReport:
         f"Not updated in your copy, because a link stands where the file or one of its folders should be: "
         f"{_names(self.blocked)}. Others' version stays in the project."
       )
-    if self.incoming:
-      parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
+    if self.left_out:
+      why = {}
+      for path, reason in self.left_out.items():
+        why.setdefault(reason, []).append(path)
+      parts.append(
+        "Only in your copy, never in the project: "
+        + "; ".join(f"{_names(paths)} ({reason})" for reason, paths in why.items())
+        + ". Nobody else can see or open these there. Give one the others need, and that holds no secret, "
+        "another name; and say in your reply what did not reach the project."
+      )
+    here = [self._named(path) for path in self.incoming if path not in self.removed]
+    if here:
+      parts.append(f"Others changed, now updated in your workspace: {_listed(here)}. Read them again before editing.")
+    if self.removed:
+      parts.append(f"Others removed, so also gone from your workspace: {_listed([self._named(path) for path in sorted(self.removed)])}.")
+    if self.replaced:
+      lost = list(dict.fromkeys(f"{_quoted(path)} (by {_quoted(who)})" for path, who in self.replaced.values()))
+      parts.append(
+        f"A newer edit replaced lines you or the person you work for wrote: {_listed(lost)}. Both versions are kept, "
+        "and that person is asked whether to bring theirs back. Do not write yours over it again: check whether "
+        "the file still does what you were asked, and say so if it does not."
+      )
     if self.waiting:
-      parts.append(f"Changed both by you and by others: {_names(self.waiting)}; they are combined when your changes publish.")
+      parts.append(
+        f"Changed both by you and by others: {_listed([self._named(path) for path in self.waiting])}; "
+        "they are combined when your changes publish."
+      )
     if self.out_of_time:
       parts.append("Your copy may not have everything others changed yet. This is tried again after your next command.")
     return " ".join(parts) or None
 
+  def _named(self, path: str) -> str:
+    return f"{_quoted(path)} (by {self.by[path]})" if path in self.by else _quoted(path)
 
-def _names(paths: list[str], limit: int = 10) -> str:
-  shown = paths[:limit]
-  return ", ".join(shown) + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
+
+NAMES_SHOWN = 10
+
+
+def _quoted(name: str) -> str:
+  """A file's or person's name in a note. Other people choose those, so it
+  stands in quotes it cannot end. One that is not text (a file's raw bytes)
+  could not be sent to a model as it is."""
+  return json.dumps(name.encode("utf-8", "replace").decode(), ensure_ascii=False)
+
+
+def _names(paths: list[str]) -> str:
+  return _listed([_quoted(path) for path in paths])
+
+
+def _listed(items: list[str]) -> str:
+  more = len(items) - NAMES_SHOWN
+  return ", ".join(items[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
 
 
 _active: dict[str, Workspace] = {}
@@ -813,6 +901,22 @@ def _needs_seeding(ws: Workspace) -> bool:
   return not ws.folder.exists() or _recorded_project(ws) != ws.project_id
 
 
+def _make_copy(ws: Workspace) -> None:
+  """A new copy, and what its agent is told of that: in one go, since the run
+  that asked for the copy may be stopped before it is made."""
+  _start_afresh(ws)
+  _begin_telling(ws, fresh=True)
+
+
+def _to_make_ready(ws: Workspace) -> Callable[[Workspace], None] | None:
+  """What the copy still needs before an agent may work in it, if anything."""
+  if _needs_seeding(ws):
+    return _make_copy
+  if ws.joined_at is not None and not _recorded(ws).get("since_joined"):
+    return _forget_older_history
+  return None
+
+
 @functools.lru_cache(maxsize=8)
 def _counted(project_id: str) -> project_scan.RevisionCache:
   """What ``bytes_to_copy`` last read of a project: a run that waits for room
@@ -847,16 +951,34 @@ def bytes_to_copy(chat_id: str) -> int:
   )
 
 
+# Copies being made, or put right (``_to_make_ready``), now, by chat. Stop
+# frees a chat at once but its copy runs on, so the next message waits for that
+# copy instead of starting a second one in the same folder.
+_copying: dict[str, asyncio.Task[None]] = {}
+
+
+async def copying_ended(chat_id: str) -> None:
+  """Wait until no run of the chat is making its copy, whether that worked or
+  not. A run asks before ``bytes_to_copy``, so a copy already being made is
+  not counted, and paid for, a second time."""
+  while (copy := _copying.get(chat_id)) is not None:
+    await asyncio.wait([copy])
+
+
 async def prepare(chat_id: str) -> Workspace | None:
   """The chat's workspace (``_workspace_for``), created on first use. The
   caller has admitted the room its copy takes (``bytes_to_copy``)."""
   ws = await asyncio.to_thread(_workspace_for, chat_id)
   if ws is None:
     return None
-  if _needs_seeding(ws):
-    await asyncio.to_thread(_start_afresh, ws)
-  elif ws.joined_at is not None and not _recorded(ws).get("since_joined"):
-    await asyncio.to_thread(_forget_older_history, ws)
+  while (make_ready := _to_make_ready(ws)) is not None:
+    if chat_id in _copying:
+      await copying_ended(chat_id)  # if that one failed, this run makes its own
+      continue
+    copy = _copying[chat_id] = asyncio.create_task(asyncio.to_thread(make_ready, ws))
+    copy.add_done_callback(lambda _done: _copying.pop(chat_id, None))
+    await asyncio.shield(copy)
+  await asyncio.to_thread(_begin_telling, ws, fresh=False)
   return ws
 
 
@@ -1028,9 +1150,13 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   ws.large_unsent = [path for path in unsent if os.path.lexists(ws.root / path)]
   ws.never_published = [path for path in unsent if path not in ws.large_unsent]
   ws.no_room = None
-  ws.reused, ws.reused_moves = [], []
+  ws.reused, ws.reused_moves, ws.unheld = [], [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
+  ws.left_out = {
+    **{path: project_scan.A_LINK for path in sorted(seen.links) if _publishes(path, rules)},
+    **{path: why for path, why in sorted(seen.left_out.items()) if not path.endswith(_TEMP_SUFFIX)},
+  }
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
   # became ignored, not deleted (project_scan never deletes on exclusion):
@@ -1061,6 +1187,11 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
       # there). Every other rename stays one move.
       fewer = {source: dest for source, dest in renames.items() if dest != taken.path}
       renames = fewer if len(fewer) < len(renames) else {}
+    except pm.BaseMissing as missing:
+      # Only that file waits for the agent (``StepReport.unheld``).
+      if missing.path in ws.unheld:
+        raise
+      ws.unheld.append(missing.path)
 
 
 async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
@@ -1078,6 +1209,8 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       continue
     dest = renames.get(path)
     source, path = (path, dest) if dest else (None, path)
+    if path in ws.unheld:
+      continue
     if dest:
       mine = local[dest]
     if mine is None:
@@ -1099,7 +1232,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     _record_removals(ws, [], approved, [])
     return []
   try:
-    _txn, outcomes = await pm.apply_changeset(
+    txn, outcomes = await pm.apply_changeset(
       project_id=ws.project_id, root=ws.root, changes=changes,
       actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds, agents_turn=True,
     )
@@ -1110,6 +1243,11 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   except project_member_storage.StorageRefused as exc:
     ws.no_room = exc.message
     return []
+  merged = [outcome.path for outcome in outcomes if outcome.result == pm.MERGED]
+  if merged:
+    # Until the agent hears of the combined text: which rows of its files are its own (``_combined_with``).
+    combined = _meta_json(ws, "combined.json")
+    _write_meta_json(ws, "combined.json", {**combined, **{path: [*combined.get(path, []), txn] for path in merged}})
   sources = {dest: source for source, dest in renames.items()}
   for change, outcome in zip(changes, outcomes):
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
@@ -1142,7 +1280,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       else:
         bases.pop(outcome.path, None)
     elif outcome.result == pm.KEPT:
-      bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
+      # Their edit stands; taking in brings it back. A removal that followed a
+      # rename forgets the name it removed, never the renamed file's base.
+      bases.pop(outcome.moved_from or outcome.path, None)
   await asyncio.to_thread(_write_bases, ws, bases)
   await asyncio.to_thread(_write_executable, ws, agreed_executable, bases)
   _record_removals(
@@ -1459,14 +1599,26 @@ async def step(
     published = await publish(ws, builds=builds)
     if began_hold and not published:
       project_autobuild.settle(ws.project_id, turn)
-    kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
-    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws, until)) if take_in else ([], [], [])
-  return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked,
-                    unread=list(ws.unread),
-                    kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
-                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    over_room=ws.over_room, reused=list(ws.reused), out_of_time=take_in and _out_of_time(until))
+    return await settled.run_settled(_finish_step, ws, published, take_in, until)
+
+
+def _finish_step(ws: Workspace, published: list, take_in: bool, until: float | None) -> StepReport:
+  """Take in, and save the news for the next note (``_keep_untold``) before
+  anyone sees the report. All in one worker call: a turn stopped meanwhile
+  would otherwise have files that changed under its agent and no word of it."""
+  incoming, waiting, blocked = _take_in(ws, until) if take_in else ([], [], [])
+  waiting = [path for path in waiting if path not in ws.unheld]
+  held = list(ws.held_deletions)
+  report = StepReport(
+    published, incoming, waiting, list(ws.kept_newer), held, removed_earlier(ws) if held else 0,
+    list(ws.too_large), list(ws.never_published), list(ws.large_unsent), ws.partial, blocked, unread=list(ws.unread),
+    kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
+    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room, over_room=ws.over_room,
+    reused=list(ws.reused), unheld=list(ws.unheld), out_of_time=take_in and _out_of_time(until),
+    left_out=dict(ws.left_out),
+  )
+  _keep_untold(ws, _with_untold(ws, report, "untold.json"), "untold.json")
+  return report
 
 
 async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
@@ -1476,6 +1628,7 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
   if ws is None:
     return None
   try:
+    await opening_read(chat_id)  # it ran a command, so it has read its first message
     report = await step(ws, until=until)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
@@ -1483,22 +1636,211 @@ async def step_note(chat_id: str, *, until: float | None = None) -> str | None:
       "Your latest changes may not be published yet, and your copy may not have what others changed. "
       "This is tried again after your next command."
     )
+  async with ws.lock:
+    return await settled.run_settled(_note, ws, report, until)
+
+
+# -- what the agent is told ----------------------------------------------------------
+#
+# A step finds its news once: what it takes in is agreed from then on. So the
+# step itself saves it, in ``untold.json``, and it counts as told only when the
+# agent read it: not when nobody asked the step for a note (a background
+# publish), a hook stopped waiting for it or the turn ended first.
+# ``opening.json`` holds the opening note the same way, apart from what came
+# after it: reading one is not reading the other. ``told.json`` holds what
+# would come up again at every step but is said once per chat. All are written
+# under ``ws.lock``, in work that a stopped turn waits for (``settled``).
+
+def _note(ws: Workspace, report: StepReport, until: float | None) -> str | None:
+  news = _news(ws, report)
+  if not _out_of_time(until):  # else the hook may have stopped waiting for it
+    _mark_told(ws, news, "opening.json", "untold.json")
+  return news.note()
+
+
+def _news(ws: Workspace, report: StepReport) -> StepReport:
+  """A step's report with the news the agent has not read, and without what it
+  was told before. What steps save comes from there alone: another command's
+  note may have said this step's by now."""
+  told = _meta_json(ws, "told.json")
+  report = dataclasses.replace(
+    report, published=[o for o in report.published if not _said_by_no_later_step(o)],
+    incoming=[], kept_newer=[],
+  )
+  report = _with_untold(ws, _with_untold(ws, report, "untold.json"), "opening.json")
   return dataclasses.replace(
-    report, kept_private=_untold(ws, "kept_private", report.kept_private),
-    shadowing=_untold(ws, "shadowing", report.shadowing),
-    large_behind=_untold(ws, "large_behind", report.large_behind),
-    never_published=_untold(ws, "never_published", report.never_published),
-    large_unsent=_untold(ws, "large_unsent", report.large_unsent),
-    partial=bool(report.partial and _untold(ws, "partial", [""])),
-  ).note()
+    report, partial=report.partial and _PARTIAL not in ws.told,
+    **{kind: [path for path in getattr(report, kind) if (kind, path) not in ws.told] for kind in _TOLD_PER_RUN},
+    left_out={path: why for path, why in report.left_out.items() if path not in told.get("left_out", [])},
+    **_details(ws, report, set(told.get("clashes", []))),
+  )
 
 
-def _untold(ws: Workspace, kind: str, paths: list[str]) -> list[str]:
-  """What lasts from step to step is said once per run, in the first note
-  the agent reads that holds it."""
-  fresh = [path for path in paths if (kind, path) not in ws.told]
-  ws.told.update((kind, path) for path in fresh)
-  return fresh
+def _with_untold(ws: Workspace, report: StepReport, kept: str) -> StepReport:
+  """``report`` after the news that ``kept`` holds."""
+  from app import project_mutations as pm
+  untold = _meta_json(ws, kept)
+  earlier = [
+    pm.Outcome(path, result, None, moved_from=moved_from)
+    for path, result, moved_from in untold.get("published", [])
+  ]
+  return dataclasses.replace(
+    report,
+    published=list({(o.path, o.result, o.moved_from): o for o in [*earlier, *report.published]}.values()),
+    incoming=sorted({*untold.get("incoming", []), *report.incoming}),
+    kept_newer=sorted({*untold.get("kept_newer", []), *report.kept_newer}),
+    fresh_copy=report.fresh_copy or untold.get("fresh_copy", False),
+  )
+
+
+# What lasts from step to step and is said once per run (``Workspace.told``).
+_TOLD_PER_RUN = ("kept_private", "shadowing", "large_behind", "never_published", "large_unsent")
+_PARTIAL = ("partial", "")
+
+
+def _said_by_no_later_step(outcome) -> bool:
+  from app import project_mutations as pm
+  return (outcome.result in (pm.MERGED, pm.CLASH, pm.KEPT)
+          or (outcome.result == pm.APPLIED and bool(outcome.moved_from)))
+
+
+def _keep_untold(ws: Workspace, news: StepReport, kept: str) -> None:
+  """Save what no later step would find again in ``kept``."""
+  untold = {
+    "published": [[o.path, o.result, o.moved_from] for o in news.published if _said_by_no_later_step(o)],
+    "incoming": news.incoming, "kept_newer": news.kept_newer,
+    "fresh_copy": news.fresh_copy,
+  }
+  untold = {kind: value for kind, value in untold.items() if value}
+  if untold != _meta_json(ws, kept):
+    _write_meta_json(ws, kept, untold)
+
+
+def _mark_told(ws: Workspace, news: StepReport, *kept: str) -> None:
+  """The agent read ``news``, which ``kept`` held: none of it is said again."""
+  ws.told.update((kind, path) for kind in _TOLD_PER_RUN for path in getattr(news, kind))
+  if news.partial:
+    ws.told.add(_PARTIAL)
+  told = _meta_json(ws, "told.json")
+  now = {
+    # A file that is gone is news again when it comes back.
+    "left_out": sorted(path for path in {*told.get("left_out", []), *news.left_out} if path in ws.left_out),
+    "clashes": sorted({*told.get("clashes", []), *news.replaced}),
+  }
+  if now != told:
+    _write_meta_json(ws, "told.json", now)
+  for name in kept:
+    if _meta_json(ws, name):
+      _write_meta_json(ws, name, {})
+  combined = _meta_json(ws, "combined.json")
+  # One published since ``news`` was put together is still to be told.
+  later = {
+    path: [txn for txn in txns if path not in news.incoming or txn not in news.own_txns]
+    for path, txns in combined.items()
+  }
+  if later != combined:
+    _write_meta_json(ws, "combined.json", {path: txns for path, txns in later.items() if txns})
+
+
+def _begin_telling(ws: Workspace, *, fresh: bool) -> None:
+  """For a copy whose agent was told nothing yet: lines replaced before it was
+  made are no news to it. That the copy is new is, when the chat already had a
+  turn: its agent may go on from files it read before (``reclaim_idle``)."""
+  from app import edit_clashes, transcript_rows
+  from app.database import SessionLocal
+  if (ws.meta / "told.json").exists():
+    return
+  with SessionLocal() as db:
+    if fresh and transcript_rows.last_assistant(db, ws.chat_id) is not None:
+      _write_meta_json(ws, "untold.json", {"fresh_copy": True})
+    before = edit_clashes.unanswered(db, ws.project_id, edit_clashes.person_actor(ws.actor_key))
+    _write_meta_json(ws, "told.json", {"clashes": [clash.id for clash in before]})
+
+
+def _details(ws: Workspace, report: StepReport, told_clashes: set[str]) -> dict:
+  """Who made the changes a note names, which of those files are gone, and
+  whose edit replaced lines of the person this agent works for."""
+  changed = [*report.incoming, *report.waiting]
+  if not changed:
+    return {}
+  from app import edit_clashes, models
+  from app.database import SessionLocal
+  by, replaced = {}, {}
+  ours = {txn for txns in _meta_json(ws, "combined.json").values() for txn in txns}
+  with SessionLocal() as db:
+    log = models.ProjectChange
+    for path in changed[:2 * NAMES_SHOWN]:
+      try:
+        path.encode()
+      except UnicodeEncodeError:
+        continue  # a name that is not text: no change row holds it, and SQLite refuses to look for it
+      row = db.query(log).filter(
+        log.project_id == ws.project_id, (log.path == path) | (log.prior_path == path),
+      ).order_by(log.id.desc()).first()
+      if row is None:
+        continue
+      # Only the change that made the file what it is now, or took it away:
+      # moving a folder logs no row for the files in it.
+      try:
+        now = workspace_files.file_revision(ws.root / path)
+      except OSError:
+        continue
+      if now is not None:
+        others = _combined_with(db, row, ours) if row.path == path and row.revision == now else None
+        if others is not None:
+          by[path] = _quoted(edit_clashes.author_name(db, others))
+      elif row.kind == "path_deleted":
+        by[path] = _quoted(edit_clashes.author_name(db, row))
+      elif row.kind == "path_moved" and row.prior_path == path:
+        by[path] = f"{_quoted(edit_clashes.author_name(db, row))}, now {_quoted(row.path)}"
+    for clash in edit_clashes.unanswered(db, ws.project_id, edit_clashes.person_actor(ws.actor_key)):
+      if clash.path in changed and clash.id not in told_clashes:
+        replaced[clash.id] = (clash.path, edit_clashes.kept_by_name(db, clash))
+  return {
+    "by": by, "replaced": replaced, "own_txns": frozenset(ours),
+    "removed": frozenset(path for path in report.incoming if not os.path.lexists(ws.folder / path)),
+  }
+
+
+def _combined_with(db, row, ours: set[str]):
+  """The change of someone else's that ``row`` holds. A publish combined with
+  their edit is logged as this agent's own, on top of theirs, so its
+  transactions (``ours``) are stepped over; who made a row cannot tell, since
+  a member and their own chat's agent are logged as one person."""
+  log = type(row)
+  while row is not None and row.txn_id in ours:
+    path, revision = (row.prior_path, row.revision) if row.kind == "path_moved" else (row.path, row.base_revision)
+    row = db.query(log).filter(
+      log.project_id == row.project_id, log.id < row.id, log.path == path, log.revision == revision,
+    ).order_by(log.id.desc()).first()
+  return row
+
+
+def _open_with(ws: Workspace, report: StepReport) -> StepReport:
+  """What the run's first step found, kept until its agent has read it."""
+  news = _news(ws, report)
+  _keep_untold(ws, news, "opening.json")
+  if _meta_json(ws, "untold.json"):
+    _write_meta_json(ws, "untold.json", {})
+  return news
+
+
+def opening_note(chat_id: str) -> str | None:
+  """What changed in the project since this chat's last run, for the agent's
+  first message: before it reads or changes anything."""
+  ws = active(chat_id)
+  return ws.opening.note() if ws is not None and ws.opening is not None else None
+
+
+async def opening_read(chat_id: str) -> None:
+  """The agent got its first message, so also the opening note in it."""
+  ws = active(chat_id)
+  if ws is None or ws.opening is None:
+    return
+  async with ws.lock:
+    opening, ws.opening = ws.opening, None
+    if opening is not None:
+      await settled.run_settled(_mark_told, ws, opening, "opening.json")
 
 
 # -- a run's session ----------------------------------------------------------------
@@ -1530,15 +1872,19 @@ def session_open(chat_id: str) -> bool:
 
 
 @contextlib.asynccontextmanager
-async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
+async def session(chat_id: str, copied: Callable[[], None] = lambda: None) -> AsyncIterator[Workspace | None]:
   """Around one agent run: prepare the workspace (or nothing for a project
   only the owner works on), take in what changed since the last run, follow
   background writes, and publish what is left at the end. A shared project
   whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder."""
+  agent work in the project folder. ``copied`` is told once its copy takes no
+  more room: it is made, was there already, or failed and was removed."""
   _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
-    ws = await prepare(chat_id)
+    try:
+      ws = await prepare(chat_id)
+    finally:
+      copied()  # with no await first: a run that waited for the copy measures next (``copying_ended``)
     if ws is None:
       async with member_agent_storage.kept_within_room(chat_id, None):
         yield None
@@ -1549,7 +1895,9 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
     watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
       async with member_agent_storage.kept_within_room(chat_id, ws):
-        await step(ws)
+        report = await step(ws)
+        async with ws.lock:
+          ws.opening = await settled.run_settled(_open_with, ws, report)
         yield ws
     finally:
       watcher.cancel()
@@ -1559,12 +1907,14 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
         # nothing, the turn's ``agent_run_completed`` row still does. Only
         # after it lands does the turn release the builds it held.
         await step(ws, take_in=False, builds=True)
-        if not await asyncio.to_thread(_holds_unpublished, ws):
-          await asyncio.to_thread(_clean_marker(ws).write_text, str(SHARING_RULE))
+        if not await asyncio.to_thread(_holds_unpublished, ws) and _in_use[chat_id] == 1:
+          _clean_marker(ws).write_text(str(SHARING_RULE))  # on this loop: a run starting now removes it
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
-      project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
-      _active.pop(chat_id, None)
+      if _in_use[chat_id] == 1:  # else the run that began meanwhile settles the builds they both hold
+        project_autobuild.settle(ws.project_id, f"agent:{chat_id}")
+      if _active.get(chat_id) is ws:  # not a run that began after this one was stopped
+        _active.pop(chat_id)
       with contextlib.suppress(OSError):
         os.utime(_identity_path(ws))  # last used: reclaim_idle measures idleness from here
   finally:

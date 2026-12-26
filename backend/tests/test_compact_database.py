@@ -64,6 +64,14 @@ def test_the_report_warns_when_the_volume_cannot_hold_the_rewrite(database, monk
   assert "--vacuum" not in output
 
 
+def test_vacuum_turns_on_the_small_steps_that_follow_it(database, monkeypatch):
+  small_thresholds(monkeypatch)
+  assert run(database, "--vacuum") == 0
+  connection = sqlite3.connect(database)
+  assert connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # incremental
+  connection.close()
+
+
 def test_vacuum_shrinks_the_file_and_keeps_every_row(database, monkeypatch):
   small_thresholds(monkeypatch)
   before = os.path.getsize(database)

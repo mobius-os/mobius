@@ -15,6 +15,8 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import Button from '../ui/Button.jsx'
+import '../ui/StatusDot.css'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
 import './ProjectCollaborationPanel.css'
@@ -80,10 +82,10 @@ function LinkToCopy({ url, label }) {
   }
   return <>
     <div className="share-link">
-      <input readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
-      <button type="button" className={`share-button${copied ? ' is-done' : ''}`} onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button>
+      <input className="m-input" readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
+      <Button variant="outline" size="lg" onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</Button>
     </div>
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
   </>
 }
 
@@ -186,22 +188,22 @@ function PeopleSection({ project, collaboration }) {
 
   return <>
     <form className="share-invite" onSubmit={sendInvite}>
-      <label className="share-invite__field">
+      <label className="m-input-box share-invite__field">
         <AtSign size={15} aria-hidden="true" />
         <input value={handle} maxLength={40} placeholder="Invite by @handle" aria-label="Their Möbius @handle" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => setHandle(event.target.value)} />
       </label>
-      <button type="submit" className="share-button share-button--primary" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</button>
+      <Button type="submit" size="lg" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</Button>
     </form>
     <InviteResult sentInvite={sentInvite} />
     {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
-      <button type="button" className="share-button" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button>
+      <Button variant="outline" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</Button>
     </div>}
     {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
 
-    {collaboration.isError ? <button type="button" className="share-button" onClick={() => collaboration.refetch()}>Retry</button>
+    {collaboration.isError ? <Button variant="outline" onClick={() => collaboration.refetch()}>Retry</Button>
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
       : <ul className="share-people share-card" aria-label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}
@@ -255,7 +257,7 @@ function InviteLink({ project, collaboration }) {
     {live && <div className="share-way__body share-link-box">
       <LinkToCopy key={live.id} url={live.join_url} label="Invitation link" />
     </div>}
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
   </div>
 }
 
@@ -284,7 +286,7 @@ function MoreWays({ project, collaboration, onOpenVersionControl }) {
     <div className="share-card">
       <InviteLink project={project} collaboration={collaboration} />
       <ShareWay id="share-way-copy" Icon={Files} title="Send a copy" copy="They get their own copy, not this project."
-        status={activeCopies > 0 && <span className="share-way__status"><i className="is-on" aria-hidden="true" />{activeCopies} copy link{activeCopies === 1 ? '' : 's'} active</span>}>
+        status={activeCopies > 0 && <span className="share-way__status"><span className="status-dot__mark" aria-hidden="true" />{activeCopies} copy link{activeCopies === 1 ? '' : 's'} active</span>}>
         <ProjectCopyPanel project={project} />
       </ShareWay>
       <ShareWay id="share-way-github" Icon={GitFork} title="Work together with GitHub" copy="They fork it on GitHub and send changes for you to review.">

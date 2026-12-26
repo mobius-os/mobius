@@ -102,6 +102,25 @@ def test_mapi_disables_curl_url_globbing_after_validating_one_api_target(
   assert result.curl_arguments[-1] == b"https://mobius.example/api/{../outside,ready}"
 
 
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_mapi_percent_encodes_only_non_ascii_target_characters(
+  tmp_path: Path, monkeypatch, locale: str,
+):
+  monkeypatch.setenv("LC_ALL", locale)
+  result = _run_mapi(
+    tmp_path,
+    "/api/chats/search?q=Möbius+čaša+漢+😀+100%25&x={a,b}*'\"\\$HOME",
+    "-H", "X-Note: č",
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert result.curl_arguments[-3:] == [
+    b"https://mobius.example/api/chats/search?q=M%C3%B6bius+%C4%8Da%C5%A1a"
+    b"+%E6%BC%A2+%F0%9F%98%80+100%25&x={a,b}*'\"\\$HOME",
+    b"-H", "X-Note: č".encode(),
+  ]
+
+
 def test_mapi_preserves_an_explicit_content_type(tmp_path: Path):
   result = _run_mapi(
     tmp_path,

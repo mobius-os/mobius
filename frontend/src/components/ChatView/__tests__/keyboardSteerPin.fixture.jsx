@@ -70,7 +70,7 @@ function queue(body) {
 function steer(rows) {
   if (window.turn.holdCut) heldCut = () => cut(rows)
   else setTimeout(() => cut(rows), 60)
-  return json({ status: 'steered', cut_deferred: true, pending_messages: pending, pending_revision: queueRevision }, 202)
+  return json({ status: 'steered', pending_messages: pending, pending_revision: queueRevision }, 202)
 }
 
 function cut(rows) {

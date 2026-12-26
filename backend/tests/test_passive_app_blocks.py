@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from app import models
 from app.app_capabilities import (
-  RUNTIME_CAPABILITY_DEFINITIONS, _applied_passive_admission, contract_and_digest, diff_contracts,
+  RUNTIME_CAPABILITY_DEFINITIONS, _applied_block_admission, contract_and_digest, diff_contracts,
   passive_block_ask, passive_block_module_digest,
 )
 from app.applied_app_runtime import runtime_parent
@@ -82,7 +82,7 @@ def test_new_local_acceptance_cannot_admit_a_legacy_served_revision(client, auth
 def test_serialization_reads_the_applied_manifest_once_per_immutable_revision(client, auth, db):
   created = create_local_app(client, auth, name="Cached passive", capabilities={CAPABILITY: {"version": 1}})
   app = db.get(models.App, created["id"])
-  _applied_passive_admission.cache_clear()
+  _applied_block_admission.cache_clear()
   real_open = Path.open
   opened = []
 
@@ -101,7 +101,7 @@ def test_missing_runtime_cache_is_unadmitted_without_rebuilding_or_caching(clien
   created = create_local_app(client, auth, name="Evicted passive", capabilities={CAPABILITY: {"version": 1}})
   app = db.get(models.App, created["id"])
   digest = created["passive_block_module_digest"]
-  _applied_passive_admission.cache_clear()
+  _applied_block_admission.cache_clear()
   root = runtime_parent(app.id) / app.runtime_revision
   moved = root.with_name(root.name + ".moved")
   root.rename(moved)

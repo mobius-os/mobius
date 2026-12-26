@@ -5,6 +5,7 @@ import { projectQueries } from '../../hooks/queries.js'
 import { guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
 import { followProject } from '../../lib/projectLive.js'
 import { projectCollaborationKey, roleAllows } from '../../lib/projectMembership.js'
+import Button from '../ui/Button.jsx'
 import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import ChatGreeting from './ChatGreeting.jsx'
 import { GuestChatPane } from './GuestChats.jsx'
@@ -116,9 +117,9 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
-        <button type="button" onClick={retry}>Try again</button>
-        {workspace.onBack && <button type="button" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</button>}
-        {workspace.onLeave && <button type="button" onClick={workspace.onLeave}>Leave project</button>}
+        <Button onClick={retry}>Try again</Button>
+        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</Button>}
+        {workspace.onLeave && <Button variant="outline" onClick={workspace.onLeave}>Leave project</Button>}
       </div>
     )
   }
@@ -135,7 +136,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
         <span>{accessEnded
           ? `You no longer have access to ${name}. Copy anything you still need: it can’t be saved here.`
           : `Couldn’t reach ${name}: ${refreshError?.message || 'the project is unavailable right now.'} Your open work is kept.`}</span>
-        <button type="button" onClick={retry}>Try again</button>
+        <Button size="sm" variant="outline" onClick={retry}>Try again</Button>
       </div>
     )}
     <ProjectWorkspace
@@ -192,12 +193,12 @@ export function MemberProjectChat({ projectId, chatId, newChat = null, focus = f
         : chats.isError ? (
           <div className="projects-empty" role="alert">
             <p>{chats.error?.message || 'Chats are unavailable.'}</p>
-            <button type="button" onClick={() => chats.refetch()}>Try again</button>
+            <Button onClick={() => chats.refetch()}>Try again</Button>
           </div>
         ) : !chat ? (
           <div className="projects-empty" role="alert">
             <p>This chat is no longer shared with you.</p>
-            {onOpenProject && <button type="button" onClick={onOpenProject}>Back to the project</button>}
+            {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to the project</Button>}
           </div>
         ) : (
           <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />

@@ -239,9 +239,8 @@ def test_target_that_drops_a_distribution_the_source_release_declares_needs_the_
 ):
   """History proves the source's release is older than the target, not that
   the target still installs its packages. A dropped one may be unused by
-  then, or provided another way (the image's python-jose shim), which the
-  lock cannot show: refused by default, naming it, and the owner may accept
-  it (official 6c6a8e599 to 12ee0eb4 drops test-only httpx2)."""
+  then, which the lock cannot show: refused by default, naming it, and the
+  owner may accept it (official 6c6a8e599 to 12ee0eb4 drops test-only httpx2)."""
   platform = install["platform"]
   release = _commit(platform, "release-with-needed", lock="pkg==1\nneeded==1\n")
   target = _commit(platform, "release-drops-needed", lock="pkg==2\n", bridge=True)
