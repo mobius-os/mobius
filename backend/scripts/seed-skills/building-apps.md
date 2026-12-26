@@ -279,8 +279,7 @@ not line count** — when a file is doing two unrelated jobs (you'd describe it
 with an "and": "it holds the storage layer AND the globe AND the modal"), lift
 each job into a sibling module. (~200 lines is only a smell that prompts the
 look, never the trigger itself.) A clean hierarchy keeps each file small enough
-to reason about and edit reliably, and it keeps the shared chrome quarantined
-so a future library extraction is mechanical.
+to reason about and edit reliably.
 
 Canonical layout for a complex app (a one-way dependency graph — nothing
 imports `index.jsx`):
@@ -293,21 +292,19 @@ imports `index.jsx`):
   theme.js         # export const CSS = `...`  (split the stylesheet here once it's large)
   chat.js          # the window.mobius.chat integration, if the app has one
   ui/
-    Chrome.jsx     # the shared `mobius-ui:` chrome (Header, Sheet, EmptyState, …) — all fenced
-    <Feature>.jsx  # one file per view / feature
+    <Feature>.jsx  # one file per view / feature; headers, sheets and states come from `@mobius/ui`
   static/          # installer-owned assets; import logical x as ./static/x
 ```
 
 - **Keep the literal `export default` in `index.jsx`** — the compiler entry
-  point. Siblings import relatively (`./storage.js`, `./ui/Chrome.jsx`) and the
+  point. Siblings import relatively (`./storage.js`, `./ui/Editor.jsx`) and the
   explicit apply recompiles when any accepted source sibling changes.
 - **Split the stylesheet as a `.js` exporting a CSS string** (`export const
   CSS = \`...\``), NOT a sibling `.css` import — the single-module compiler
   rejects CSS side outputs. A `.js` CSS string is just JS and serves fine.
-- **You MAY gather chrome blocks into one `ui/Chrome.jsx`** once chrome is clearly
-  its own concept in the app — until then colocate each fenced block where it's
-  used (see the next bullet). Either way, `grep -rl 'mobius-ui:'` finds every copy
-  when it's time to harvest a real library.
+- **Headers, sheets, menus, fields and states come from `@mobius/ui`** — import
+  them where they are used, don't copy them into the app. `ui/` holds the app's
+  own views.
 - Don't pre-abstract. Colocate first; split when a real second concept appears.
   An over-split trivial app is as hard to read as an over-grown one.
 

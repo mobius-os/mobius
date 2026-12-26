@@ -108,6 +108,21 @@ def test_short_digit_colours_are_seen_where_a_colour_is_written():
     assert "raw colour `#333`" in "".join(_messages(_kit(body))), body
 
 
+def test_a_colour_is_told_from_an_id_that_spells_one():
+  for code in ("const C = { grid: '#e5e5e5' }", "const C = { solid: '#ff0000', }", "const C = { invalid: '#ff0000' }"):
+    assert "raw colour" in "".join(_messages(_kit(f"{{() => {{ {code} }}}}"))), code
+  assert "raw colour `#cccccc`" in "".join(_messages(_kit('<Chart grid="#cccccc" />')))
+  for css in (".x { color:#fab; }", ".x { background: linear-gradient(#fab 0%, #add) }"):
+    assert "raw colour" in "".join(_messages(_kit("<p />", css))), css
+  css = "#fab { position: fixed; } #feed .row { gap: 8px; } #fab:hover { opacity: 1; } .x { mask: url(#fade); }"
+  assert _messages(_kit("<p />", css)) == []
+  for body in (
+    "<a href=\"#add\">Add</a><Link to='#feed' />",
+    "<p>{location.hash === '#add' ? 1 : 2}{document.querySelector('#fab')?.id}{el.closest('#feed')?.id}</p>",
+  ):
+    assert _messages(_kit(body)) == [], body
+
+
 def test_an_app_without_the_kit_is_named_by_its_entry_and_not_told_to_convert():
   finding = check_ui({"api.js": "export const a = 1", "index.jsx": "export default () => null"}, "index.jsx")[0]
   assert finding.path == "index.jsx"

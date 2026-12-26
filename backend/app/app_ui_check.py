@@ -25,8 +25,13 @@ _RAW_COLOUR = re.compile(
   r"(?<![\w-])#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b"
   r"|\b(?:rgb|rgba|hsl|hsla)\(\s*\d"
 )
-# Not colours: an HTML entity (&#039;), a link to a place on the page (#add).
-_NOT_COLOUR_BEFORE = re.compile(r"&$|(?:href|url|to|id)\s*[=:(]\s*\{?[\"'`]?$")
+# Not colours: an HTML entity (&#039;), a link to a place on the page (#add), and
+# an element's id in a selector (`#fab {`, `#feed .row`, `querySelector('#fab')`).
+_NOT_COLOUR_BEFORE = re.compile(
+  r"&$|(?:\b(?:href|url|to|id)\s*[=:(]\s*\{?|\bhash\s*[!=]==?\s*"
+  r"|\b(?:querySelector(?:All)?|closest|matches)\(\s*)[\"'`]?$"
+)
+_NOT_COLOUR_AFTER = re.compile(r"\s*(?:\{|[:.>\[][\w\s-])")
 # "Order #123" and "Merged (#123)" are text. Three or four digits are a colour
 # only in the value of a colour property (or a name that says so), or after a
 # border or shadow keyword: `color: #333`, `stroke="#333"`, `1px solid #333`.
@@ -94,7 +99,7 @@ def _is_colour(text: str, match: re.Match[str]) -> bool:
   if not value.startswith("#"):
     return not _SHADE.match(text, match.start())
   before = text[max(0, match.start() - 80):match.start()]
-  if _NOT_COLOUR_BEFORE.search(before):
+  if _NOT_COLOUR_BEFORE.search(before) or _NOT_COLOUR_AFTER.match(text, match.end()):
     return False
   return not value[1:].isdigit() or len(value) > 5 or bool(_COLOUR_BEFORE.search(before))
 
