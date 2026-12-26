@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
+import FootRise from './FootRise.jsx'
 import { RowDismissButton } from './RowDismissButton.jsx'
 
 function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onAction }) {
@@ -100,10 +101,18 @@ export default function ProgressRail({
   const [detailsKey, setDetailsKey] = useState(null)
   useEffect(() => setDetailsKey(null), [resetKey])
   if (!items.length) return null
-  const detailItem = items.find(item => item.key === detailsKey && item.details)
+  const detailItem = items.find(item => item.details)
   const errorItem = items.find(item => item.clearError || item.actionError)
   return (
     <div className="chat__progress-rail" role="group" aria-label={ariaLabel}>
+      {/* Above the step that opens it (FootRise). */}
+      {detailItem && <FootRise key={`${resetKey}:${detailItem.key}`} open={detailsKey === detailItem.key}
+        className="chat__progress-details">{detailItem.details}</FootRise>}
+      {errorItem && (
+        <div className="chat__progress-error" role="alert">
+          {errorItem.clearError || errorItem.actionError}
+        </div>
+      )}
       {items.map(item => (
         <ProgressStep
           key={item.key}
@@ -116,12 +125,6 @@ export default function ProgressRail({
           onAction={item.actionLabel ? onActionItem : undefined}
         />
       ))}
-      {detailItem && detailItem.details}
-      {errorItem && (
-        <div className="chat__progress-error" role="alert">
-          {errorItem.clearError || errorItem.actionError}
-        </div>
-      )}
     </div>
   )
 }

@@ -1,6 +1,8 @@
 /* Waiting cards reuse the established bordered status panel; an action that needs the owner stays visible.
+   The details open above the line, so it stays where it was tapped (FootRise).
    An optional × at the end of the line ends the wait, only on a second tap (the Goal rail's ×). */
 import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
+import FootRise from './FootRise.jsx'
 import { RowDismissButton } from './RowDismissButton.jsx'
 
 export default function WaitingCard({
@@ -10,6 +12,16 @@ export default function WaitingCard({
   const label = stateLabel ? `${stateLabel}${text ? ` · ${text}` : ''}` : text
   return (
     <section className={`chat__wait-card${expanded ? ' chat__wait-card--expanded' : ''}`} aria-label={ariaLabel}>
+      <FootRise open={expanded}>
+        <div className="chat__wait-details">
+          <dl className="chat__wait-detail-list">
+            {rows.map(row => <div key={row.label} className={`chat__wait-detail-row${row.primary ? ' chat__wait-detail-row--primary' : ''}`}>
+              <dt>{row.label}</dt><dd>{row.value}</dd>
+            </div>)}
+          </dl>
+        </div>
+      </FootRise>
+      {dismiss?.error && <p className="chat__wait-error chat__wait-dismiss-error" role="alert">{dismiss.error}</p>}
       <div className="chat__wait-line">
         <button type="button" className="chat__wait-summary" title={title}
           aria-expanded={expanded} aria-label={`${expanded ? 'Collapse' : 'Expand'} ${ariaLabel}: ${label}${meta ? ` — ${meta}` : ''}`}
@@ -35,14 +47,6 @@ export default function WaitingCard({
           {action.label}
         </button>
         {action.error && <p className="chat__wait-error" role="alert">{action.error}</p>}
-      </div>}
-      {dismiss?.error && <p className="chat__wait-error chat__wait-dismiss-error" role="alert">{dismiss.error}</p>}
-      {expanded && <div className="chat__wait-details">
-        <dl className="chat__wait-detail-list">
-          {rows.map(row => <div key={row.label} className={`chat__wait-detail-row${row.primary ? ' chat__wait-detail-row--primary' : ''}`}>
-            <dt>{row.label}</dt><dd>{row.value}</dd>
-          </div>)}
-        </dl>
       </div>}
     </section>
   )

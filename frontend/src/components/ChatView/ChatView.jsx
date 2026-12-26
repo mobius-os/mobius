@@ -111,6 +111,7 @@ import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
 import useVisibleQuestionSubmit from './hooks/useVisibleQuestionSubmit.js'
+import useStillOpening from './hooks/useStillOpening.js'
 import { composerAdjacentActionProps } from './composerAdjacentAction.js'
 import ChatInputBar from './ChatInputBar.jsx'
 import CompactionProgress from './CompactionProgress.jsx'
@@ -6261,6 +6262,7 @@ export default function ChatView({
     cachedFrame: (initialEntryPhase === 'cached' || initialEntryPhase === 'stream-catchup')
       && revealed,
   })
+  useStillOpening(footRef, displayReady && transcriptPaintable)
 
   // Transcript geometry reads force a synchronous layout of the whole
   // transcript, so they follow its size (content, spacer, and viewport) rather
@@ -7715,6 +7717,7 @@ export default function ChatView({
         )}
         <QueuedMessages
             items={pendingQueue.visiblePendingMessages}
+            chatId={chatId}
             onCancel={cid => {
               // The row leaves the tray at once, so the chat box returns to
               // the draft now; the unsaved edit stays with the message, so a

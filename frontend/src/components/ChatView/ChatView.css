@@ -4663,6 +4663,28 @@
   to   { opacity: 1; transform: translateY(0); }
 }
 
+/* What a foot row opens sits above that row (FootRise.jsx). It clips there, so
+   the content rises from behind the row and sinks back into it. The row gap of
+   its container is part of the content, so nothing jumps when it goes. */
+.chat__foot-rise {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin-bottom: calc(0px - var(--foot-rise-gap, 0px));
+  overflow: clip;
+}
+.chat__foot-rise > div { padding-bottom: var(--foot-rise-gap, 0px); }
+.chat__progress-rail,
+.chat__wait-rows { --foot-rise-gap: 6px; }
+.chat__wait-card { --foot-rise-gap: 0px; }
+
+/* An open row's chevron points at what it opened, above it. */
+.chat__foot :is(.chat__progress-step--toggle, .chat__wait-summary, .queued__hdr, .queued__toggle) > .chat__panel-chevron {
+  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+.chat__foot :is(.chat__progress-step--toggle, .chat__wait-summary, .queued__hdr, .queued__toggle)[aria-expanded="true"] > .chat__panel-chevron {
+  transform: rotate(-90deg);
+}
+
 /* ── Goal/build progress rail ──────────────────────── */
 /* A slim progress rail in the foot, directly above the composer:
    the active goal (when present) followed by each build milestone emitted this
@@ -4745,6 +4767,12 @@
 .chat__progress-step--expanded {
   flex-basis: 100%;
 }
+/* The label grows upward too: its controls stay on the last line. */
+.chat__foot .chat__progress-step--expanded,
+.chat__foot .chat__progress-step--expanded .chat__progress-step--button {
+  align-items: flex-end;
+}
+.chat__foot .chat__progress-step--expanded .chat__panel-chevron { margin-bottom: 2px; }
 
 .chat__progress-step--expanded .chat__progress-step-label {
   overflow: visible;
@@ -4948,6 +4976,9 @@
 .chat__waits {
   max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
+}
+
+.chat__wait-rows {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -4965,7 +4996,6 @@
 
 .chat__wait-card--expanded {
   border-color: var(--border);
-  background: var(--surface);
 }
 
 .chat__wait-summary {
@@ -5029,7 +5059,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__wait-action { padding: 0 12px 10px; }
 .chat__wait-cancel:disabled { opacity: .55; cursor: default; }
 .chat__wait-error { color: var(--danger); font-size: 12px; margin: 8px 0 0; }
-.chat__wait-dismiss-error { margin: 0; padding: 0 12px 10px; }
+.chat__wait-dismiss-error { margin: 0; padding: 10px 12px 0; }
 
 /* The summary and its optional × share one line. */
 .chat__wait-line {
@@ -5052,8 +5082,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   align-items: stretch;
   gap: 12px;
   padding: 10px 12px 12px;
-  border-top: 1px solid var(--border-light);
-  animation: progress-rail-in 0.16s ease both;
+  border-bottom: 1px solid var(--border-light);
 }
 
 .chat__wait-detail-list {
@@ -5097,6 +5126,10 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   max-height: min(40dvh, calc(var(--composer-room, 100dvh) * 0.4));
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Reversed, the stack rests at its lower end: what opens upward goes over
+     its top edge and the tapped row stays put. */
+  display: flex;
+  flex-direction: column-reverse;
 }
 
 /* Cards keep their own height; the stack scrolls rather than squashing them. */
@@ -5105,20 +5138,20 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 /* An open wait taller than the stack keeps its own line (what it waits for, the
-   chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
+   chevron, Cancel) pinned below while its details scroll above it. clip, not
    hidden, so the card does not become the scroller the line sticks to. Only in
-   the ungrouped stack (cards are its direct children): in the grouped list the
-   Handoffs summary is the line pinned on top, and a wait line pinned beside it
-   would paint over its collapse control. */
-.chat__foot .chat__waits > .chat__wait-card--expanded {
+   the ungrouped stack (cards are its rows' direct children): in the grouped
+   list the Handoffs summary is the line pinned below, and a wait line pinned
+   beside it would paint over its collapse control. */
+.chat__foot .chat__wait-rows > .chat__wait-card--expanded {
   overflow: clip;
 }
 
-.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line {
+.chat__foot .chat__wait-rows > .chat__wait-card--expanded > .chat__wait-line {
   position: sticky;
-  top: 0;
+  bottom: 0;
   z-index: 1;
-  background: var(--surface);
+  background: inherit;
 }
 
 /* The handoff stack sits over the scrolling transcript beside the composer,
@@ -5148,20 +5181,21 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   white-space: nowrap;
 }
 
-/* Many handoffs: one summary line that stays on top while its list scrolls
-   beneath it. The open list is backed by the page colour so nothing in the
+/* Many handoffs: one summary line that stays below while its list scrolls
+   above it. The open list is backed by the page colour so nothing in the
    transcript reads through the gaps between its cards. */
-.chat__handoffs--open {
+.chat__handoffs:has(.chat__handoff-list) {
   background: var(--bg); /* CONTRACT: opaque page fill behind the open list */
   border-radius: 12px;
 }
 
 .chat__handoff-summary {
   position: sticky;
-  top: 0;
+  bottom: 0;
   z-index: 1;
 }
 
+.chat__handoff-list > div,
 .chat__handoff-group {
   display: flex;
   flex-direction: column;
@@ -5201,7 +5235,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 .chat__wait-command-text {
-  margin: 6px 0 0;
+  margin: 2px 0 6px;
   max-height: 9em;
   overflow: auto;
   padding: 7px 9px;
@@ -5237,7 +5271,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 .chat__helper-list .chat__subagent-open { transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1); }
 .chat__helper-list .chat__subagent[aria-expanded="true"] .chat__subagent-open {
-  transform: rotate(90deg);
+  transform: rotate(-90deg);
 }
 
 .chat__helper-list-note {
@@ -5389,10 +5423,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overflow-y: auto;
   /* Long saved helper questions scroll here without moving the transcript. */
   overscroll-behavior: contain;
-  margin-top: 2px;
-  padding: 7px 0 1px;
-  border-top: 1px solid var(--border-light);
+  padding: 1px 0 7px;
+  border-bottom: 1px solid var(--border-light);
   scrollbar-width: thin;
+}
+
+/* The plan spans the rail, whose own padding insets its row. */
+.chat__progress-details {
+  flex: 1 0 100%;
 }
 
 .chat__goal-plan-tasks {
@@ -5618,13 +5656,17 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 /* ── Queued messages tray ──────────────────────────── */
 
-/* A slim card: one row height, start inset and icon column for the header and
-   every message, and bare trailing controls. */
+/* A slim card: one start inset and icon column for the header and every
+   message, and bare trailing controls. A list of messages gets taller rows and
+   no rules between them: the numbers and the space keep them apart. */
 .queued {
   --foot-row-h: 32px;
   --foot-row-pad-start: 12px;
   --foot-row-pad-end: 2px;
   --foot-row-gap: 8px;
+  --foot-row-icon: 14px;
+  /* Rows of a list; a lone message keeps --foot-row-h. */
+  --queued-row-h: 40px;
   /* Hit area of every trailing control (the glyphs themselves are smaller). */
   --foot-row-control: 32px;
   /* Same column as the composer/rail/CTA (720px) — the tray previously sat
@@ -5645,10 +5687,15 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   animation: chat-foot-rise 0.22s var(--ease-out-soft, ease-out);
 }
 
+.queued--single { --queued-row-h: var(--foot-row-h); }
+
 .queued__bar {
   display: flex;
   align-items: center;
   padding-inline-end: var(--foot-row-pad-end);
+}
+.chat__foot-rise + .queued__bar {
+  border-block-start: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .queued__hdr {
@@ -5659,6 +5706,11 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   align-items: center;
   gap: var(--foot-row-gap);
   padding: 0 calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)) 0 var(--foot-row-pad-start);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
   border-radius: 11px;
   transition: background 0.15s;
@@ -5679,18 +5731,28 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 .queued__chevron {
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
-  transition: transform 0.15s;
 }
-.queued [aria-expanded="true"] > .queued__chevron { transform: rotate(90deg); }
 
-/* Many queued messages scroll inside the tray, so the composer keeps its room. */
+/* Many queued messages scroll inside the tray, so the composer keeps its room.
+   Reversed, the list rests at its lower end: a message opened upward goes over
+   its top edge and the tapped line stays put. */
 .queued__items {
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   max-height: calc(var(--composer-room, 100dvh) * 0.4);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+
+/* Room for an open message above the rows below it. */
+.queued__items:has(.queued__row--expanded) {
+  max-height: calc(var(--composer-room, 100dvh) * 0.55);
+}
+
+.queued__rows {
+  flex-shrink: 0;
+}
+.queued:not(.queued--single) .queued__rows { padding-block: 4px; }
 
 .queued__count {
   flex-shrink: 0;
@@ -5708,29 +5770,30 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 .queued__row {
-  flex-shrink: 0;
-  display: flex;
-  align-items: flex-start;
-  gap: 0;
-  padding-inline-end: var(--foot-row-pad-end);
   transition: background 0.15s;
 }
+.queued__row--expanded {
+  background: color-mix(in srgb, var(--text) 4%, transparent); /* CONTRACT: one quiet tint holds an open message and its line together */
+}
 
-.queued__bar + .queued__items > .queued__row,
-.queued__row + .queued__row {
-  border-block-start: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+.queued__line {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding-inline-end: var(--foot-row-pad-end);
 }
 
 .queued__toggle {
   flex: 1;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--foot-row-gap);
   margin-right: 4px;
-  min-height: var(--foot-row-h);
-  padding: 6px 0 6px var(--foot-row-pad-start);
+  min-height: var(--queued-row-h);
+  padding: 0 0 0 var(--foot-row-pad-start);
   background: none;
   border: none;
+  border-radius: 8px;
   text-align: left;
   font: inherit;
   font-size: 13px;
@@ -5738,15 +5801,15 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   cursor: pointer;
   min-width: 0;
-  /* Queued text is user-authored transcript content even though a long row is
-     also a disclosure control. Override the global button selection lock. */
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* A message shown whole in its line is ordinary text to select. */
+.queued__toggle--static {
+  cursor: default;
   user-select: text;
   -webkit-user-select: text;
   -webkit-touch-callout: default;
-}
-
-.queued__toggle--static {
-  cursor: default;
 }
 
 .queued__toggle:focus-visible {
@@ -5754,29 +5817,53 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   outline-offset: -2px;
 }
 
-/* Icons stay on the first line of an expanded message. */
-.queued__toggle > .queued__icon,
-.queued--sending .queued__toggle > svg { flex-shrink: 0; margin-top: 3px; }
-.queued__toggle > .queued__chevron { margin-top: 4px; }
+/* The order they send in, in the column every foot row's icon uses. */
+.queued__number {
+  flex: 0 0 var(--foot-row-icon);
+  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.queued__summary {
+  flex: 1;
+  min-width: 0;
+}
+/* A steered message's row has the text alone (SteerSending). */
+.queued--sending .queued__text { flex: 1; min-width: 0; }
 
 .queued__text {
-  white-space: pre-wrap;
-  word-break: break-word;
-  min-width: 0;
-  flex: 1;
-}
-
-.queued__row:not(.queued__row--expanded) .queued__text {
-  white-space: nowrap;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
+/* Its full text is right above. */
+.queued__text--repeated { color: var(--muted); }
 
-/* An opened message shows about eight lines and scrolls inside itself. */
-.queued__row--expanded .queued__text {
-  max-height: 160px;
+/* The whole message, across the full width. */
+.queued__full {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(240px, calc(var(--composer-room, 100dvh) * 0.3));
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 10px var(--foot-row-pad-start) 4px calc(var(--foot-row-pad-start) + var(--foot-row-icon) + var(--foot-row-gap));
+  --attach-card: 72px;
+}
+.queued__full-text {
+  margin: 0;
+  color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
 }
 
 /* Files attached to a queued message. A message that is only a picture has no
@@ -5843,7 +5930,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    above the chat box, without actions, until the agent has it. It replaces the
    queued row in place, so it does not rise again. */
 .queued--in-place { animation: none; }
-.queued--sending .queued__toggle { margin-right: calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)); }
+.queued--sending .queued__toggle { min-height: var(--foot-row-h); margin-right: calc(var(--foot-row-pad-start) - var(--foot-row-pad-end)); }
 .queued__sending {
   flex-shrink: 0;
   color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
@@ -5887,8 +5974,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 /* A mouse needs less: the same slimmer row whether one message waits or
    several, with tighter corners to match. Touch keeps the 32px target. */
 @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
-  .queued { --foot-row-h: 28px; --foot-row-control: 28px; border-radius: 10px; }
-  .queued__toggle { padding-block: 4px; }
+  .queued { --foot-row-h: 28px; --foot-row-control: 28px; --queued-row-h: 34px; border-radius: 10px; }
 }
 
 /* Hover fills belong to fine pointers only. A touch tap leaves :hover on the

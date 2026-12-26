@@ -1,0 +1,83 @@
+/* What a row above the composer opens, always rendered before (above) that row.
+   The foot is anchored to the bottom, so opening upward leaves the row, and
+   everything under it, exactly where it was tapped: the same tap closes it.
+   The content rises from behind its row and sinks back into it. */
+import { useLayoutEffect, useRef, useState } from 'react'
+
+// Lists that scroll inside the foot; they keep their lower end in place, so
+// what does not fit goes above the top edge.
+const SCROLLER = '.chat__handoffs, .queued__items'
+// Every surface that grows with what opens inside it.
+const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
+const RISE_MS = 280
+const SINK_MS = 200
+const TIMING = { easing: 'cubic-bezier(0.32, 0.72, 0, 1)', fill: 'both' }
+
+/** What moves when `region` appears: its content and everything above it in
+ *  the foot travel its height, and the card itself is uncovered from the old
+ *  top edge. Inside a full scroller nothing outside it moves. */
+export function riseSteps(region) {
+  const foot = region.closest('.chat__foot')
+  if (!foot) return []
+  let distance = region.offsetHeight
+  const steps = [{ node: region.firstElementChild, distance }]
+  for (let node = region; node && node !== foot; node = node.parentElement) {
+    if (node.matches(SCROLLER)) {
+      distance = Math.max(0, distance - (node.scrollHeight - node.clientHeight))
+    }
+    if (node.matches(CARD)) {
+      steps.push({ node, distance, radius: getComputedStyle(node).borderTopLeftRadius })
+    }
+    for (let above = node.previousElementSibling; above; above = above.previousElementSibling) {
+      steps.push({ node: above, distance })
+    }
+  }
+  return steps.filter(step => step.node && step.distance > 0)
+}
+
+function play(region, open, onEnd) {
+  const animations = riseSteps(region).map(({ node, distance, radius }) => node.animate(
+    radius === undefined
+      ? { translate: [`0 ${distance}px`, '0 0'] }
+      : { clipPath: [`inset(${distance}px 0 0 round ${radius})`, `inset(0 round ${radius})`] },
+    { ...TIMING, duration: open ? RISE_MS : SINK_MS, direction: open ? 'normal' : 'reverse' },
+  ))
+  if (animations[0]) animations[0].onfinish = onEnd
+  return animations
+}
+
+const still = region => !region?.animate || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+export default function FootRise({ open, className = '', children }) {
+  // Kept mounted while it sinks away.
+  const [shown, setShown] = useState(open)
+  if (open && !shown) setShown(true)
+  const regionRef = useRef(null)
+  const wasOpen = useRef(open)
+  const running = useRef([])
+  const stop = () => {
+    for (const animation of running.current) animation.cancel()
+    running.current = []
+  }
+  useLayoutEffect(() => {
+    if (wasOpen.current === open) return
+    wasOpen.current = open
+    const region = regionRef.current
+    const settle = () => (open ? stop() : setShown(false))
+    // Tapped again on its way: turn back from where it is.
+    if (running.current.length) {
+      running.current[0].onfinish = settle
+      for (const animation of running.current) animation.reverse()
+      return
+    }
+    running.current = still(region) ? [] : play(region, open, settle)
+    if (!running.current.length) settle()
+  }, [open])
+  // The closed end state holds until the content is gone, so nothing flashes.
+  useLayoutEffect(() => { if (!shown) stop() }, [shown])
+  useLayoutEffect(() => stop, [])
+  if (!shown) return null
+  return <div ref={regionRef} className={`chat__foot-rise${className ? ` ${className}` : ''}`}>
+    <div>{children}</div>
+  </div>
+}

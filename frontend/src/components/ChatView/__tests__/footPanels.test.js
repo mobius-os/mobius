@@ -1,0 +1,245 @@
+// The rows above the composer (Goal, helpers, waits, queued messages) in
+// Chromium with the real components and CSS (footPanels.fixture.jsx). Each one
+// opens upward: the row that was pressed stays under the pointer, so the same
+// press closes it again. A list too tall for the foot scrolls above its row,
+// which stays pinned and reachable. At phone and desktop widths, both themes.
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createViteServer } from 'vite'
+import { mkdtemp, rm, access, constants } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+const root = resolve(import.meta.dirname, '../../../..')
+const FIXTURE = '/src/components/ChatView/__tests__/footPanels.fixture.jsx'
+let vite, http, browser, viteCache, origin
+
+async function findChromium() {
+  let chromium
+  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
+  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
+  try { await access(executablePath, constants.X_OK) } catch {
+    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
+    return null
+  }
+  return { chromium, executablePath }
+}
+const found = await findChromium()
+if (!found && process.env.CI) throw Error('Mounted ChatView tests require Playwright Chromium in CI.')
+const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted foot panels test.'
+
+before(async () => {
+  if (skip) return
+  viteCache = await mkdtemp(join(tmpdir(), 'foot-panels-vite-'))
+  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
+    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
+  http = createHttpServer(async (req, res) => {
+    if (req.url.startsWith('/shell/')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
+    } else vite.middlewares(req, res)
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  origin = `http://127.0.0.1:${http.address().port}`
+  browser = await found.chromium.launch({
+    executablePath: found.executablePath,
+    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+  })
+})
+
+after(async () => {
+  await browser?.close()
+  http?.closeAllConnections?.()
+  if (http) await new Promise(resolve => http.close(resolve))
+  if (vite) await vite.close()
+  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+})
+
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, queue = [], opening = false, ready = '.chat__waits' }) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
+  const page = await context.newPage()
+  page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
+  await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
+  await page.waitForSelector(ready, { timeout: 60000 })
+  return { context, page }
+}
+
+// Every movement in the foot has finished (a working helper's own never ends).
+const settled = page => page.evaluate(() => Promise.all(document.getAnimations()
+  .filter(a => Number.isFinite(a.effect.getComputedTiming().endTime)).map(a => a.finished.catch(() => {}))))
+
+// Scroll the stack up so the open card's bottom has passed the stack's bottom
+// by `past` px (its details then run under where its line would sit), and say
+// what a press at the centre of `selector` reaches.
+async function scrollAndProbe(page, selector, past = 40) {
+  return page.evaluate(({ selector, past }) => {
+    const stack = document.querySelector('.chat__foot .chat__waits')
+    const card = document.querySelector('.chat__wait-card--expanded')
+    stack.scrollTop += card.getBoundingClientRect().bottom - stack.getBoundingClientRect().bottom - past
+    const target = document.querySelector(selector)
+    const box = target.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    return {
+      scrolled: stack.scrollTop,
+      overflow: stack.scrollHeight - stack.clientHeight,
+      stackBottom: stack.getBoundingClientRect().bottom,
+      targetBottom: box.bottom,
+      reaches: !!hit && target.contains(hit),
+      hit: hit ? `${hit.tagName.toLowerCase()}.${String(hit.className)}` : null,
+    }
+  }, { selector, past })
+}
+
+const SIZES = [360, 390, 1280]
+const THEMES = ['dark', 'light']
+
+test('ungrouped stack: an open wait keeps its line pinned and reachable while its details scroll', { skip }, async () => {
+  for (const width of SIZES) for (const theme of THEMES) {
+    const { context, page } = await open({ width, theme, waits: 3 })
+    try {
+      assert.equal(await page.locator('.chat__handoff-summary').count(), 0, 'three waits stay ungrouped')
+      await page.locator('.chat__wait-rows > .chat__wait-card .chat__wait-summary').last().click()
+      await page.waitForSelector('.chat__wait-rows > .chat__wait-card--expanded')
+      await settled(page)
+      const probe = await scrollAndProbe(page, '.chat__wait-card--expanded > .chat__wait-line')
+      const at = `${width}px ${theme}`
+      assert.ok(probe.overflow > 0, `${at}: the stack scrolls`)
+      assert.ok(Math.abs(probe.targetBottom - probe.stackBottom) <= 1, `${at}: the open line is pinned at the stack's bottom (${probe.targetBottom} vs ${probe.stackBottom})`)
+      assert.ok(probe.reaches, `${at}: a press on the pinned line reaches it, not ${probe.hit}`)
+    } finally { await context.close() }
+  }
+})
+
+test('grouped list: the Handoffs summary stays pinned and its collapse control stays reachable', { skip }, async () => {
+  for (const width of SIZES) for (const theme of THEMES) {
+    const { context, page } = await open({ width, theme, waits: 4 })
+    try {
+      const summary = page.locator('.chat__handoff-summary .chat__wait-summary')
+      if (await summary.getAttribute('aria-expanded') !== 'true') await summary.click()
+      await page.waitForSelector('.chat__handoff-group .chat__wait-card')
+      await page.locator('.chat__handoff-group .chat__wait-card .chat__wait-summary').first().click()
+      await page.waitForSelector('.chat__handoff-group .chat__wait-card--expanded')
+      await settled(page)
+      const probe = await scrollAndProbe(page, '.chat__handoff-summary .chat__wait-summary')
+      const at = `${width}px ${theme}`
+      assert.ok(probe.overflow > 0, `${at}: the stack scrolls`)
+      assert.ok(Math.abs(probe.targetBottom - probe.stackBottom) <= 1, `${at}: the summary is pinned at the stack's bottom`)
+      assert.ok(probe.reaches, `${at}: a press on the summary reaches it, not ${probe.hit}`)
+      await summary.click()
+      assert.equal(await summary.getAttribute('aria-expanded'), 'false', `${at}: the summary collapses the list`)
+    } finally { await context.close() }
+  }
+})
+
+const LONG = 'Also update the changelog, and say that the rows above the message box open upward now.\n\nThen tell me what is left.'
+
+test('every row opens upward and stays under the pointer, so the same press closes it', { skip }, async () => {
+  const queue = [
+    { cid: 'a', content: 'Check the dark theme too' }, { cid: 'b', content: LONG }, { cid: 'c', content: 'And the light one' },
+  ]
+  const WAIT = ['wait', '.chat__wait-rows > .chat__wait-card .chat__wait-summary']
+  const SETUPS = [
+    { stack: { waits: 2 }, rows: [WAIT] },
+    { stack: { waits: 1, helpers: 12 }, rows: [
+      ['Goal', '.chat__progress-rail .chat__progress-step--button'],
+      ['helpers', '.chat__handoff-summary button'],
+      ['queued message', 'button.queued__toggle'],
+    ] },
+  ]
+  for (const width of [390, 1280]) for (const { stack, rows } of SETUPS) {
+    const { context, page } = await open({ width, height: 780, ...stack, queue })
+    try {
+      await settled(page)
+      const top = () => page.locator('.chat__foot-handoffs').evaluate(el => el.getBoundingClientRect().top)
+      for (const [name, selector] of rows) {
+        const row = page.locator(selector).first()
+        const box = await row.boundingBox()
+        const closedTop = await top()
+        const press = () => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+        await press()
+        assert.equal((await row.boundingBox()).y, box.y, `${name} at ${width}px stays put as it opens`)
+        await settled(page)
+        assert.equal(await row.getAttribute('aria-expanded'), 'true', `${name} opens`)
+        assert.equal((await row.boundingBox()).y, box.y, `${name} at ${width}px stays put once open`)
+        assert.ok(await top() < closedTop - 20, `${name} opens upward`)
+        await press()
+        await page.waitForFunction(from => document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top === from, closedTop)
+        assert.equal(await row.getAttribute('aria-expanded'), 'false', `the same press closes ${name}`)
+      }
+      const list = page.locator('.queued__hdr')
+      const { y } = await list.boundingBox()
+      await list.click()
+      await page.waitForFunction(() => !document.querySelector('.queued__row'))
+      assert.equal((await list.boundingBox()).y, y, 'closing the queue leaves its line in place')
+    } finally { await context.close() }
+  }
+})
+
+test('a row pressed again before it finished opening ends closed', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 780, waits: 1 })
+  try {
+    await settled(page)
+    const row = page.locator('.chat__progress-rail .chat__progress-step--button')
+    await row.evaluate(async node => {
+      node.click()
+      await new Promise(resolve => setTimeout(resolve, 80))
+      node.click()
+    })
+    await page.waitForFunction(() => !document.querySelector('.chat__goal-plan'))
+    assert.equal(await row.getAttribute('aria-expanded'), 'false')
+    assert.equal(await page.evaluate(() => document.getAnimations()
+      .filter(a => a.constructor === Animation).length), 0, 'and leaves no animation behind')
+  } finally { await context.close() }
+})
+
+test('any queued message its line cannot show whole opens to its full text and files', { skip }, async () => {
+  const queue = [
+    { cid: 'fits', content: 'Short one' },
+    { cid: 'cut', content: 'Then check the dark theme on the phone too, please' },
+    { cid: 'lines', content: LONG },
+    { cid: 'files', content: 'Use this', attachments: [{ name: 'notes.pdf', size: 4000, mime_type: 'application/pdf' }] },
+  ]
+  const { context, page } = await open({ width: 390, height: 780, queue, ready: '.queued' })
+  try {
+    const row = index => page.locator('.queued__row').nth(index)
+    assert.equal(await row(0).locator('button.queued__toggle').count(), 0, 'nothing more to show')
+    for (const [index, text] of [[1, queue[1].content], [2, LONG]]) {
+      await row(index).locator('button.queued__toggle').click()
+      await settled(page)
+      assert.equal(await row(index).locator('.queued__full-text').textContent(), text)
+    }
+    await row(3).locator('button.queued__toggle').click()
+    assert.match(await row(3).locator('.queued__full').innerText(), /notes\.pdf/)
+    assert.equal(await row(3).locator('.queued__full-text').count(), 0, 'text its line already shows is not repeated')
+    // The same message fits a wide screen.
+    await page.setViewportSize({ width: 1280, height: 780 })
+    await page.waitForFunction(() => !document.querySelectorAll('.queued__row')[1].querySelector('button.queued__toggle'))
+  } finally { await context.close() }
+})
+
+test('what a chat holds when it opens is already still; what arrives later eases in', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 780, waits: 1, helpers: 1, opening: true,
+    queue: [{ cid: 'saved', content: 'Queued before this chat opened' }], ready: '[data-fixture="waiting"]' })
+  try {
+    // One evaluate, so no frame is drawn between mounting and showing.
+    const result = await page.evaluate(() => {
+      const moving = () => document.querySelector('.chat__foot').getAnimations({ subtree: true })
+        .filter(a => a.playState === 'running').map(a => a.effect.target.classList[0])
+      const { openChat } = window
+      openChat.mount()
+      const mounting = moving()
+      openChat.show()
+      const shown = moving()
+      const goal = getComputedStyle(document.querySelector('.chat__progress-rail'))
+      const rest = [goal.opacity, new DOMMatrix(goal.transform).isIdentity]
+      openChat.queue([])
+      openChat.queue([{ cid: 'new', content: 'Queued in the open chat' }])
+      return { mounting, shown, rest, later: moving() }
+    })
+    for (const row of ['chat__progress-rail', 'queued']) assert.ok(result.mounting.includes(row), `${row} has an entrance`)
+    for (const row of ['chat__progress-rail', 'queued']) assert.ok(!result.shown.includes(row), `${row} is at rest once the text shows`)
+    assert.deepEqual(result.rest, ['1', true])
+    assert.ok(result.later.includes('queued'), 'a message queued later still eases in')
+  } finally { await context.close() }
+})
