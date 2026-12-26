@@ -81,7 +81,9 @@ import {
   appCodeStoreAction,
   supersededVersionKeys,
 } from './sw-cache-policy.js'
-import { RETAINED_RUNTIME_ASSETS, retainedAssetPrecacheUrl } from './sw-precache-assets.js'
+import {
+  RETAINED_RUNTIME_ASSETS, retainedAssetPrecacheUrl, revisionedPrecacheLookup,
+} from './sw-precache-assets.js'
 import { isShellNavigationDenied } from './lib/swNavigationPolicy.js'
 import { serveShellNavigation, usableNavigationPreload } from './lib/swShellNavigation.js'
 import {
@@ -204,12 +206,14 @@ self.addEventListener('message', (event) => {
 // content-versioned cache name; `cleanupOutdatedCaches()` purges
 // older precaches when this SW activates.
 addPlugins([opaqueFramePublicAssetCorsPlugin])
+const shellManifest = self.__WB_MANIFEST
+const revisionedPrecacheUrl = revisionedPrecacheLookup(shellManifest)
 precacheAndRoute([
-  ...self.__WB_MANIFEST,
+  ...shellManifest,
   ...RETAINED_RUNTIME_ASSETS,
 ], {
   urlManipulation: ({ url }) => {
-    const precached = retainedAssetPrecacheUrl(url.pathname)
+    const precached = retainedAssetPrecacheUrl(url.pathname) ?? revisionedPrecacheUrl(url)
     return precached ? [new URL(precached, url.origin)] : []
   },
 })
