@@ -1,4 +1,4 @@
-import { Fragment, memo, useContext, useMemo } from 'react'
+import { Fragment, memo, useMemo } from 'react'
 import { useGeneratedFiles } from './hooks/useGeneratedFiles.js'
 import { usePositionedPeerNotes } from './peerTimelineContext.js'
 import {
@@ -6,21 +6,18 @@ import {
   mergeAdjacentCompactActivityEntries,
   mergeAdjacentPeerActivityEntries,
   mergePositionedActivityEntries,
-  standMomentsBesideRuns,
 } from './activityPosition.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { TailMessageContext } from './markdown/appBlockChat.js'
 import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
-import ActivityStretch, { stepsLeftOpen } from './ActivityStretch.jsx'
+import ActivityStretch from './ActivityStretch.jsx'
 import {
   activitySummaryTools,
   groupActivityRuns,
   coalesceThinkingEntries,
 } from './groupBlocks.js'
-import { foldAppActivityOperations, foldsIntoReplyLine, isActivityRunEntry, isLiveStep, joinRoutineToActivity, staysOutsideReplyFold } from './activityGrouping.js'
-import { ReplyFoldContext } from './replyFoldContext.js'
-import ReplyFoldLine from './ReplyFoldLine.jsx'
+import { foldAppActivityOperations, foldsIntoReplyLine, joinRoutineToActivity } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
 import LazyKeyQuestionCard from './LazyKeyQuestionCard.jsx'
 import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
@@ -294,9 +291,13 @@ function MsgContentInner({
   suppressedQuestionKeys,
   activityMessageId,
   activitySourceBlocks,
+  // A finished reply draws each row twice: 'work' is what folded, inside its
+  // block; 'rest' is everything else, in place. Undefined draws the whole row.
+  foldPart,
+  // The slot at the top of a reply's first row that holds that block.
+  lead,
 }) {
   const positionedNotes = usePositionedPeerNotes(activityMessageId || msg.id)
-  const fold = useContext(ReplyFoldContext)
   // One identity per message while its files are unchanged: open image
   // previews and document cards derive from this list. It holds every
   // published file; the layout below decides where each one shows.
@@ -405,10 +406,10 @@ function MsgContentInner({
     const operationEntries = foldAppActivityOperations(
       isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
     )
-    // A reply's folded work (AssistantReply's ReplyFoldContext).
-    const folding = fold?.headKey != null && msg.role === 'assistant'
+    const folds = item => item.reply_folded || foldsIntoReplyLine(item)
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      folding ? standMomentsBesideRuns(operationEntries) : operationEntries, { folding },
+      foldPart === 'work' ? operationEntries.filter(({ item }) => folds(item)) : operationEntries,
+      { folding: !!foldPart },
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
     // checks below. msg.blocks.length would be wrong here: a skipped twin means
@@ -423,16 +424,20 @@ function MsgContentInner({
     const questionOwnsTurn = finalEntries.some(({ item }) => (
       isQuestionAnswerable(item)
     ))
+    // A finished reply's block of work sits inside its first row's surface, so
+    // folded text has names of its own there: that row must not copy its own
+    // text for them.
+    const markdownBlockId = idx => (foldPart === 'work' ? `work-${idx}` : String(idx))
     const markdownByIndex = new Map(
       finalEntries.flatMap(({ item, idx }) => {
         if (item.type !== 'text' || !item.content) return []
-        if (msg.role === 'user') return [[String(idx), stripAugmentation(item.content)]]
+        if (msg.role === 'user') return [[markdownBlockId(idx), stripAugmentation(item.content)]]
         if (msg.role !== 'assistant') return []
         const coldFraction = Number(item._coldRenderFraction)
         const fullyRendered = !(
           Number.isFinite(coldFraction) && coldFraction > 0 && coldFraction < 1
         )
-        return fullyRendered ? [[String(idx), withoutViews(item.markdown_range
+        return fullyRendered ? [[markdownBlockId(idx), withoutViews(item.markdown_range
           ? markdownRangeSource(item.markdown_range) : item.content)]] : []
       }),
     )
@@ -440,7 +445,7 @@ function MsgContentInner({
     // Render a stretch-breaking block by type. Activity entries (tool/thinking)
     // are folded into an ActivityStretch below; this renders only the `single`
     // nodes — text, question, error, and provider context compaction.
-    const renderBlock = (block, i, surfaceKey = messageKey) => {
+    const renderBlock = (block, i) => {
       if (block.type === 'goal_history') {
         return <GoalHistoryCard key={`goal-${block.summary.id}`} summary={block.summary} onInternalNav={onInternalNav} />
       }
@@ -487,7 +492,7 @@ function MsgContentInner({
               generatedFiles={generatedFiles}
               generatedCapturePending={isStreaming}
               live={Boolean(block.reply_activity_live)}
-              surfaceKey={surfaceKey}
+              surfaceKey={messageKey}
               detailRef={block.detail_segments ? null : {
                 message_index: block.message_index,
                 start: block.start,
@@ -526,7 +531,7 @@ function MsgContentInner({
           <div
             key={assistantBlockKey(block, i)}
             className={`chat__text chat__text--${msg.role}`}
-            data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? i : undefined}
+            data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? markdownBlockId(i) : undefined}
           >
             {msg.role === 'assistant'
               ? <StandardMarkdown
@@ -818,88 +823,53 @@ function MsgContentInner({
     const fileAttachments = afterAnswerFiles.length
       ? <Attachments key="generated-files" attachments={afterAnswerFiles} chatId={chatId} mediaDimensions={msg.media_dimensions} />
       : null
-    // Each node of folded work keeps one slot and key from its first running
-    // step to the finished reply, so nothing on screen is drawn anew or moves:
-    // its folded steps are empty there while the line is closed and show there,
-    // in order, once it is opened. Moments, the running step and a row the
-    // reader left open stay drawn.
-    const canFold = item => folding && (item.reply_folded || foldsIntoReplyLine(item, fold.live))
-    const entriesOf = node => node.group || [node.single]
-    const foldedNodes = nodes.map(node => entriesOf(node).some(entry => canFold(entry.item)))
-    // Messages beside a saved run each keep a row, as beside its steps live.
-    const besideRun = nodeIdx => [nodes[nodeIdx - 1], nodes[nodeIdx + 1]]
-      .some(node => node?.single?.item.type === 'activity')
-    const holdsWork = nodes.map((node, nodeIdx) => foldedNodes[nodeIdx]
-      || (!!fold && (node.group
-        ? node.group.some(entry => !staysOutsideReplyFold(entry.item))
-          || (folding && besideRun(nodeIdx) && node.group.every(isActivityRunEntry))
-        : node.single.item.type === 'activity')))
-    // The line goes just before the first folded block. It is a keyed sibling,
-    // so when the run ends and an earlier note folds, React moves the same
-    // element up rather than drawing a new one.
-    const headRow = folding && messageKey === fold.headKey
-    const headAt = headRow ? foldedNodes.findIndex(Boolean) : -1
-    const foldBody = (key, content) => (
-      <div key={key} className="chat__reply-fold-body" hidden={!fold.open}>{fold.open && content}</div>
+    const renderGroup = (group, live) => (
+      <div key={assistantBlockKey(group[0].item, group[0].idx)} className="chat__tools">
+        <ActivityStretch
+          entries={group}
+          chatId={chatId}
+          generatedFiles={generatedFiles}
+          generatedCapturePending={isStreaming}
+          live={live}
+          surfaceKey={messageKey}
+          onInternalNav={onInternalNav}
+        />
+      </div>
     )
-    const renderFolded = (node, nodeIdx) => {
-      const first = node.group ? node.group[0] : node.single
-      const parts = []
-      const leftOpen = stepsLeftOpen(entriesOf(node), chatId, messageKey)
-      if (node.single) {
-        const { item, idx } = node.single
-        // Opened inside the line, a saved run is not a row left open outside it.
-        parts.push(leftOpen.size || !canFold(item) ? renderBlock(item, idx)
-          : foldBody('body', renderBlock(item, idx, `${messageKey}:line`)))
-      } else {
-        let run = []
-        let liveRun = []
-        const flush = () => {
-          if (run.length) {
-            parts.push(foldBody(`body-${parts.length}`, (
-              <ActivityStretch entries={run} chatId={chatId} generatedFiles={generatedFiles}
-                surfaceKey={messageKey} onInternalNav={onInternalNav} flat />
-            )))
-          }
-          if (liveRun.length) {
-            parts.push(
-              <div key={assistantBlockKey(liveRun[0].item, liveRun[0].idx)} className="chat__tools">
-                <ActivityStretch entries={liveRun} chatId={chatId} generatedFiles={generatedFiles}
-                  generatedCapturePending={isStreaming} surfaceKey={messageKey} onInternalNav={onInternalNav}
-                  live={(!folding && isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
-                    || liveRun.some(entry => isLiveStep(entry.item))} />
-              </div>,
-            )
-          }
-          run = []
-          liveRun = []
-        }
-        // Until the reply's first text its steps share one row.
-        if (!folding) liveRun = node.group
-        else for (const entry of node.group) {
-          if (canFold(entry.item) && !leftOpen.has(entry)) {
-            if (liveRun.length) flush()
-            run.push(entry)
-          } else if (!staysOutsideReplyFold(entry.item)) {
-            // The step the running reply is on streams below the line; a row
-            // left open keeps its own steps and takes no others.
-            if (run.length || (liveRun.length && leftOpen.get(liveRun[0]) !== leftOpen.get(entry))) flush()
-            liveRun.push(entry)
-          } else {
-            flush()
-            parts.push(
-              <div key={assistantBlockKey(entry.item, entry.idx)} className="chat__tools">
-                <ActivityStretch entries={[entry]} chatId={chatId} generatedFiles={generatedFiles}
-                  surfaceKey={messageKey} onInternalNav={onInternalNav} />
-              </div>,
-            )
-          }
-        }
-        flush()
-      }
+    const renderNode = (node, nodeIdx) => {
+      if (!node.group) return renderBlock(node.single.item, node.single.idx)
+      // A stretch is LIVE only when it's the trailing node of the active answer
+      // while the TURN is running — the agent is working in it right now (label
+      // shimmer). isStreaming here carries turn liveness, not payload-source
+      // choice: a DB partial shown through the reconnect catch-up window is
+      // still live (see ChatView's isStreaming prop). A settled stretch above
+      // the tail never re-renders on its own.
+      // Its key is its FIRST entry's (assistantBlockKey): a thinking-first
+      // stretch keeps its thinking idx, a tool-first stretch its
+      // `tool_use_id`/`t-<idx>`, so a single→group / live↔DB / mid-run-growth
+      // transition updates this slot in place rather than swapping keys and
+      // forcing a delete+insert. Each entry inside the stretch keeps its own
+      // key so a catch-up commit reconciles by identity.
+      return renderGroup(node.group, (isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
+        || node.group.some(entry => entry.item.reply_activity_live))
+    }
+    if (foldPart === 'work') {
       return (
-        <div key={assistantBlockKey(first.item, first.idx)} className="chat__reply-fold-part">
-          {parts}
+        <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex}>
+          {nodes.map(renderNode)}
+        </MarkdownCopySurface>
+      )
+    }
+    // A folded node leaves an empty slot, so a reader's place in the row, saved
+    // by position, still names the same thing after the work folds. What stays
+    // of a run (failed service calls) shows there, each in its own words: a
+    // summary of several would not say they failed.
+    const renderRest = (node, nodeIdx) => {
+      if (!node.group && !folds(node.single.item)) return renderNode(node, nodeIdx)
+      const entries = node.group || [node.single]
+      return (
+        <div key={assistantBlockKey(entries[0].item, entries[0].idx)} className="chat__reply-fold-part">
+          {entries.filter(entry => !folds(entry.item)).map(entry => renderGroup([entry], false))}
         </div>
       )
     }
@@ -907,51 +877,13 @@ function MsgContentInner({
     return (
       <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
         <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+        {lead}
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
-        {nodes.flatMap((node, nodeIdx) => {
-          const before = nodeIdx === beforeQuestionNode ? [fileAttachments] : []
-          if (holdsWork[nodeIdx]) {
-            const line = nodeIdx === headAt ? [<ReplyFoldLine key="reply-fold" />] : []
-            return [...before, ...line, renderFolded(node, nodeIdx), ...stepAttachments(node)]
-          }
-          if (node.group) {
-            // A stretch is LIVE only when it's the trailing node of the
-            // active answer while the TURN is running — the agent is working
-            // in it right now (label shimmer). isStreaming here carries turn
-            // liveness, not payload-source choice: a DB partial shown through
-            // the reconnect catch-up window is still live (see ChatView's
-            // isStreaming prop). A settled stretch above the tail never
-            // re-renders on its own.
-            const live = (isActiveAnswer && isStreaming && nodeIdx === nodes.length - 1)
-              || node.group.some(entry => entry.item.reply_activity_live)
-            // Key the stretch by its FIRST entry (assistantBlockKey): a
-            // thinking-first stretch keeps its thinking idx, a tool-first stretch
-            // its `tool_use_id`/`t-<idx>`, so a single→group / live↔DB /
-            // mid-run-growth transition updates this slot in place rather than
-            // swapping keys and forcing a delete+insert. Each entry inside the
-            // stretch keeps its own key so a catch-up commit reconciles by
-            // identity.
-            return [...before, (
-              <div
-                key={assistantBlockKey(node.group[0].item, node.group[0].idx)}
-                className="chat__tools"
-              >
-                <ActivityStretch
-                  entries={node.group}
-                  chatId={chatId}
-                  generatedFiles={generatedFiles}
-                  generatedCapturePending={isStreaming}
-                  live={live}
-                  surfaceKey={messageKey}
-                  onInternalNav={onInternalNav}
-                />
-              </div>
-            ), ...stepAttachments(node)]
-          }
-          return [...before, renderBlock(node.single.item, node.single.idx)]
-        })}
-        {/* Folded work always has its line, even if this row draws none of it. */}
-        {headRow && headAt < 0 && <ReplyFoldLine key="reply-fold" />}
+        {nodes.flatMap((node, nodeIdx) => [
+          ...(nodeIdx === beforeQuestionNode ? [fileAttachments] : []),
+          foldPart ? renderRest(node, nodeIdx) : renderNode(node, nodeIdx),
+          ...stepAttachments(node),
+        ])}
         {/* The final attachment owns each deliverable, before any terminal question. */}
         {beforeQuestionNode < 0 && fileAttachments}
         {!isStreaming && <GoalHistory msg={msg} onInternalNav={onInternalNav} />}
@@ -966,6 +898,7 @@ function MsgContentInner({
   return (
     <MarkdownCopySurface msg={msg} tail={isLastMsg}>
       <AnswerCause msg={msg} onInternalNav={onInternalNav} />
+      {lead}
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={msg.cid} />}
       {text ? (
         <div
@@ -1015,6 +948,8 @@ export default memo(MsgContentInner, (prev, next) => {
     prev.msg === next.msg
     && prev.activityMessageId === next.activityMessageId
     && prev.activitySourceBlocks === next.activitySourceBlocks
+    && prev.foldPart === next.foldPart
+    && prev.lead === next.lead
     && prev.chatId === next.chatId
     && prev.messageKey === next.messageKey
     && prev.onQuestionAnswer === next.onQuestionAnswer

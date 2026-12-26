@@ -12,6 +12,7 @@ import path from 'node:path'
 import {
   DOCUMENT_REVISION_MARK, isPrecacheExcluded, UNPRECACHED_WORKERS,
 } from './precache-policy.mjs'
+import { publicFileRevisions } from './public-file-revisions.mjs'
 
 const buildDir = path.resolve(process.argv[2] || 'dist')
 const sw = readFileSync(path.join(buildDir, 'sw.js'), 'utf8')
@@ -21,6 +22,23 @@ for (const f of required) {
     throw new Error(`missing ${path.join(buildDir, f)}`)
   }
   if (!sw.includes(f)) throw new Error(`${f} not precached in dist/sw.js`)
+}
+
+// The shell asks for these by content revision, and the worker answers offline
+// only when its manifest records the same one. The bare name in a bundle would
+// be answered from the previous worker's older copy after an ordinary refresh.
+const shellSources = ['index.html', ...readdirSync(path.join(buildDir, 'assets'))
+  .filter(f => /\.(js|css)$/.test(f)).map(f => `assets/${f}`)]
+  .map(f => [f, readFileSync(path.join(buildDir, f), 'utf8')])
+for (const [name, revision] of Object.entries(publicFileRevisions(buildDir))) {
+  if (!sw.includes(`"revision":"${revision}","url":"${name}"`)) {
+    throw new Error(`${name} is not precached under its content revision ${revision}`)
+  }
+  const bareName = new RegExp(`["'\`(]/${name.replaceAll('.', '\\.')}["'\`)]`)
+  const [offender] = shellSources.find(([, source]) => bareName.test(source)) ?? []
+  if (offender) {
+    throw new Error(`${offender} asks for /${name} without its revision; use src/lib/publicFile.js`)
+  }
 }
 
 // Workers run under the CSP of their own response and a precached response
