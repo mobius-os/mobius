@@ -67,7 +67,7 @@ const KIT_CSS = css`
   @container m-app (max-width: 359px) {
     .m-app-header__actions { flex-basis: 100%; justify-content: flex-end; }
   }
-  .m-app { container: m-app / inline-size; }
+  .m-app { container: m-app / size; }
 
   .m-page-header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--m-space-3, 12px); margin: 0 0 var(--m-space-4, 16px); }
   .m-page-header__titles { flex: 1 1 220px; min-width: 0; }
@@ -93,6 +93,8 @@ const KIT_CSS = css`
   .m-section + .m-section { margin-top: var(--m-space-6, 24px); }
   .m-stack > .m-section { margin-top: 0; }
   .m-section__head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--m-space-3, 12px); }
+  .m-section__titles { flex: 1; min-width: 0; }
+  .m-section__actions { display: flex; align-items: center; gap: var(--m-space-2, 8px); flex: none; }
   .m-section__title { margin: 0; font-size: var(--m-text-read, 15px); line-height: var(--m-leading-read, 24px); font-weight: var(--m-weight-semibold, 600); }
   .m-section__description { margin: 0; color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
 
@@ -193,10 +195,8 @@ const KIT_CSS = css`
   .m-textarea { min-height: 88px; resize: vertical; }
   .m-input::placeholder, .m-textarea::placeholder { color: var(--muted); opacity: 1; }
   .m-input:focus-visible, .m-textarea:focus-visible, .m-select:focus-visible { outline: none; border-color: var(--focus-edge, var(--accent)); box-shadow: 0 0 0 1px var(--focus-edge, var(--accent)); }
-  .m-input[aria-invalid="true"], .m-textarea[aria-invalid="true"] { border-color: var(--danger); }
+  .m-input[aria-invalid="true"], .m-textarea[aria-invalid="true"], .m-select[aria-invalid="true"] { border-color: var(--danger); }
   .m-input:disabled, .m-textarea:disabled, .m-select:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
-  /* A phone keeps 16px in fields so iOS does not zoom the frame. */
-  @media (pointer: coarse) { .m-input, .m-textarea, .m-select, .m-search__input { font-size: var(--m-text-input-touch, 16px); } }
   .m-select { appearance: none; padding-right: 36px; cursor: pointer;
     background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
     background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
@@ -205,6 +205,9 @@ const KIT_CSS = css`
   .m-search { position: relative; display: flex; align-items: center; width: 100%; min-width: 0;
     min-height: var(--m-control-h, 44px); border: 1px solid var(--border); border-radius: var(--m-radius-pill, 999px); background: var(--surface); }
   .m-search:focus-within { border-color: var(--focus-edge, var(--accent)); box-shadow: 0 0 0 1px var(--focus-edge, var(--accent)); }
+  .m-search:has([aria-invalid="true"]), .m-seg[aria-invalid="true"] { border-color: var(--danger); }
+  .m-search:has(.m-search__input:disabled) { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-search__input:disabled { cursor: not-allowed; }
   .m-search__icon { flex: none; width: var(--m-icon-sm, 16px); height: var(--m-icon-sm, 16px); margin-left: 14px; color: var(--muted); pointer-events: none; }
   .m-search__input { flex: 1; min-width: 0; height: 100%; min-height: 42px; padding: 0 8px 0 10px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--m-text-body, 14px); }
   .m-search__input:focus, .m-search__input:focus-visible { outline: none; }
@@ -214,6 +217,10 @@ const KIT_CSS = css`
   .m-search__clear svg { width: 16px; height: 16px; }
   @media (pointer: coarse) { .m-search__clear { width: 44px; height: 42px; margin-right: 0; } }
   @media (hover: hover) { .m-search__clear:hover { background: var(--hover-wash, var(--surface-2)); color: var(--text); } }
+
+  /* A phone keeps 16px in fields so iOS does not zoom the frame. After every
+     field rule above, which it has to beat at the same weight. */
+  @media (pointer: coarse) { .m-input, .m-textarea, .m-select, .m-search__input { font-size: var(--m-text-input-touch, 16px); } }
 
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
@@ -232,6 +239,8 @@ const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
+  .m-switch-row[data-disabled] { cursor: not-allowed; }
+  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
@@ -252,15 +261,19 @@ const KIT_CSS = css`
   .m-tabs__tab[aria-selected="true"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; border-radius: 2px; background: var(--text); }
   .m-tabs__tab:focus-visible { outline-offset: -2px; }
   .m-tabs__list.m-seg { box-shadow: none; }
+  .m-tabs__list.m-seg:not([data-block]) { width: fit-content; }
+  .m-seg__item:disabled, .m-tabs__tab:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-tabs__panel { padding-top: var(--m-space-4, 16px); }
-  @media (hover: hover) { .m-tabs__tab:hover { color: var(--text); } }
+  @media (hover: hover) { .m-tabs__tab:hover:not(:disabled) { color: var(--text); } }
 
   /* ---------- Content ---------- */
   .m-card { display: flex; flex-direction: column; gap: var(--m-space-2, 8px); padding: var(--m-space-4, 16px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); color: inherit; text-align: left; min-width: 0; }
   .m-card[data-variant="plain"] { border-color: transparent; background: transparent; padding: 0; }
   .m-card[data-interactive] { cursor: pointer; font: inherit; width: 100%; transition: background-color var(--m-dur-micro, 160ms) ease; }
   .m-card[data-selected] { background: var(--sel-fill, var(--surface-2)); border-color: var(--focus-edge, var(--border)); }
-  @media (hover: hover) { .m-card[data-interactive]:hover:not([data-selected]) { background: color-mix(in srgb, var(--surface) 92%, var(--text)); } }
+  @media (hover: hover) { .m-card[data-interactive]:hover:not(:disabled, [data-selected], [aria-disabled="true"]) { background: color-mix(in srgb, var(--surface) 92%, var(--text)); } }
+  .m-card[data-interactive]:active:not(:disabled, [aria-disabled="true"]) { background: color-mix(in srgb, var(--surface) 86%, var(--text)); }
+  .m-card:disabled, .m-card[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-card__title { margin: 0; font-size: var(--m-text-read, 15px); line-height: var(--m-leading-read, 24px); font-weight: var(--m-weight-semibold, 600); }
   .m-card__body { margin: 0; color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
 
@@ -278,37 +291,39 @@ const KIT_CSS = css`
   .m-row[aria-current="true"], .m-row[aria-selected="true"], .m-row[data-selected] { background: var(--sel-fill, var(--surface-2)); }
   .m-row:disabled, .m-row[aria-disabled="true"] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   @media (hover: hover) { .m-row[data-interactive]:hover:not(:disabled, [data-selected], [aria-current="true"], [aria-selected="true"]) { background: var(--hover-wash, var(--surface-2)); } }
+  .m-row[data-interactive]:active:not(:disabled) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-row:focus-visible { outline-offset: -2px; }
   .m-row__lead { flex: none; display: grid; place-items: center; }
   .m-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .m-row__title { font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); font-weight: var(--m-weight-medium, 500); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]) .m-row__title { font-weight: var(--m-weight-semibold, 600); }
   .m-row__subtitle { color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* A state inside the subtitle is part of that line of text. */
   .m-row__subtitle .m-status { gap: 7px; font: inherit; }
   .m-row[data-wrap] .m-row__title, .m-row[data-wrap] .m-row__subtitle { white-space: normal; }
-  .m-row__trail { flex: none; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+  .m-row__trail { flex: 0 1 auto; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
   .m-row__chevron { width: 16px; height: 16px; color: var(--muted); }
 
   .m-avatar { flex: none; display: inline-grid; place-items: center; width: var(--m-avatar, 32px); height: var(--m-avatar, 32px); border-radius: 50%; overflow: hidden;
     background: var(--surface-2); color: var(--text); font-size: calc(var(--m-avatar, 32px) * 0.4); font-weight: var(--m-weight-semibold, 600); }
   .m-avatar img { width: 100%; height: 100%; object-fit: cover; }
-  .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); }
+  .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); line-height: 1; font-size: calc(var(--m-app-icon, 40px) * 0.35); font-weight: var(--m-weight-semibold, 600); }
   .m-app-icon:has(img) { background: none; }
   .m-app-icon img { width: 100%; height: 100%; object-fit: cover; }
 
-  .m-badge { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
+  .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
-  .m-badge[data-tone="warning"] { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning-text, var(--warning)); }
+  .m-badge[data-tone="warning"] { background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent); color: var(--warning-text, var(--warning)); }
 
   .m-status { display: inline-flex; align-items: center; gap: 8px; padding-left: var(--m-dot-ring, 3px); color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
   .m-status__dot { flex: none; width: 8px; height: 8px; border-radius: 50%; color: var(--muted); background: currentColor;
     box-shadow: 0 0 0 var(--m-dot-ring, 3px) color-mix(in srgb, currentColor var(--m-dot-ring-mix, 22%), transparent); }
   .m-status[data-state="running"] .m-status__dot { color: var(--m-dot-accent, var(--accent)); }
   .m-status[data-state="success"] .m-status__dot { color: var(--m-dot-green, var(--green)); }
-  .m-status[data-state="waiting"] .m-status__dot { color: var(--m-dot-warning, var(--warning)); }
+  .m-status[data-state="waiting"] .m-status__dot { color: var(--m-dot-warning, var(--warning-fill, var(--warning))); }
   .m-status[data-state="error"] .m-status__dot { color: var(--m-dot-danger, var(--danger)); }
   .m-status[data-state="running"] .m-status__dot { animation: m-pulse 1.4s ease-in-out infinite; }
 
@@ -400,7 +415,7 @@ const KIT_CSS = css`
   .m-alert__mark { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--accent); }
   .m-alert[data-tone="danger"] .m-alert__mark, .m-banner[data-tone="danger"] .m-alert__mark { background: var(--danger); }
   .m-alert[data-tone="success"] .m-alert__mark, .m-banner[data-tone="success"] .m-alert__mark { background: var(--green); }
-  .m-alert[data-tone="warning"] .m-alert__mark, .m-banner[data-tone="warning"] .m-alert__mark { background: var(--warning); }
+  .m-alert[data-tone="warning"] .m-alert__mark, .m-banner[data-tone="warning"] .m-alert__mark { background: var(--warning-fill, var(--warning)); }
   .m-alert[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .m-alert__text { flex: 1; min-width: 0; }
   .m-alert__title { margin: 0; font-weight: var(--m-weight-semibold, 600); font-size: var(--m-text-body, 14px); }
@@ -445,6 +460,7 @@ const KIT_CSS = css`
     .m-switch[aria-checked="true"]::before { background: HighlightText; }
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
+    .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   }
 `;
 
@@ -492,6 +508,7 @@ function focusables(root) {
 	return [...root.querySelectorAll(FOCUSABLE)].filter((el) => !el.closest("[inert]") && el.getClientRects().length > 0);
 }
 function rovingKeyDown(event, items, { orientation = "horizontal", loop = true, onMove } = {}) {
+	if (event.altKey || event.ctrlKey || event.metaKey) return false;
 	const next = [];
 	const prev = [];
 	if (orientation !== "horizontal") {
@@ -555,11 +572,12 @@ function ProgressBar({ value, label = "Progress", className }) {
 		})
 	});
 }
-function Alert({ tone = "info", title, children, actions, className }) {
+function Alert({ tone = "info", title, children, actions, className, ...rest }) {
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-alert", className),
 		"data-tone": tone,
 		role: tone === "danger" ? "alert" : "status",
+		...rest,
 		children: [/* @__PURE__ */ jsx("span", {
 			className: "m-alert__mark",
 			"aria-hidden": "true"
@@ -610,11 +628,11 @@ function Banner({ tone = "info", children, action, onDismiss, dismissLabel = "Di
 		]
 	});
 }
-function StateBlock({ icon, title, children, actions, tone, className, role }) {
+function StateBlock({ icon, title, children, actions, tone, className, ...rest }) {
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-state", className),
 		"data-tone": tone,
-		role,
+		...rest,
 		children: [
 			icon !== null ? /* @__PURE__ */ jsx("span", {
 				className: "m-state__mark",
@@ -636,22 +654,22 @@ function StateBlock({ icon, title, children, actions, tone, className, role }) {
 		]
 	});
 }
-function EmptyState({ icon = /* @__PURE__ */ jsx(Archive, {}), title = "Nothing here yet", children, actions, className }) {
+function EmptyState({ icon = /* @__PURE__ */ jsx(Archive, {}), title = "Nothing here yet", children, actions, ...rest }) {
 	return /* @__PURE__ */ jsx(StateBlock, {
 		icon,
 		title,
 		actions,
-		className,
+		...rest,
 		children
 	});
 }
-function ErrorState({ title = "Something went wrong", children, onRetry, retryLabel = "Try again", actions, className }) {
+function ErrorState({ title = "Something went wrong", children, onRetry, retryLabel = "Try again", actions, ...rest }) {
 	return /* @__PURE__ */ jsx(StateBlock, {
 		icon: /* @__PURE__ */ jsx(ExclamationMarkCircle, {}),
 		tone: "danger",
 		role: "alert",
 		title,
-		className,
+		...rest,
 		actions: onRetry || actions ? /* @__PURE__ */ jsxs(Fragment, { children: [onRetry ? /* @__PURE__ */ jsx("button", {
 			type: "button",
 			className: "m-btn",
@@ -661,11 +679,12 @@ function ErrorState({ title = "Something went wrong", children, onRetry, retryLa
 		children
 	});
 }
-function LoadingState({ label = "Loading…", className }) {
+function LoadingState({ label = "Loading…", className, ...rest }) {
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-state", className),
 		role: "status",
 		"aria-live": "polite",
+		...rest,
 		children: [/* @__PURE__ */ jsx(Spinner, {
 			size: 24,
 			label: ""
@@ -919,13 +938,19 @@ function Section({ title, description, actions, children, className, ...rest }) 
 		...rest,
 		children: [title || description || actions ? /* @__PURE__ */ jsxs("div", {
 			className: "m-section__head",
-			children: [/* @__PURE__ */ jsxs("div", { children: [title ? /* @__PURE__ */ jsx("h3", {
-				className: "m-section__title",
-				children: title
-			}) : null, description ? /* @__PURE__ */ jsx("p", {
-				className: "m-section__description",
-				children: description
-			}) : null] }), actions]
+			children: [/* @__PURE__ */ jsxs("div", {
+				className: "m-section__titles",
+				children: [title ? /* @__PURE__ */ jsx("h3", {
+					className: "m-section__title",
+					children: title
+				}) : null, description ? /* @__PURE__ */ jsx("p", {
+					className: "m-section__description",
+					children: description
+				}) : null]
+			}), actions ? /* @__PURE__ */ jsx("div", {
+				className: "m-section__actions",
+				children: actions
+			}) : null]
 		}) : null, children]
 	});
 }
@@ -1111,10 +1136,17 @@ function useFieldProps(rest) {
 	const field = useContext(FieldContext);
 	if (!field) return rest;
 	return {
+		...rest,
 		id: rest.id ?? field.id,
 		"aria-describedby": rest["aria-describedby"] ?? field.describedBy,
-		"aria-invalid": rest["aria-invalid"] ?? (field.invalid || void 0),
-		...rest
+		"aria-invalid": rest["aria-invalid"] ?? (field.invalid || void 0)
+	};
+}
+function useGroupProps(rest, ownLabelId) {
+	const labels = [useContext(FieldContext)?.labelId, ownLabelId].filter(Boolean).join(" ");
+	return {
+		...useFieldProps(rest),
+		"aria-labelledby": rest["aria-labelledby"] ?? (labels || void 0)
 	};
 }
 const Input = forwardRef(function Input({ className, ...rest }, ref) {
@@ -1149,6 +1181,7 @@ const SearchField = forwardRef(function SearchField({ value, defaultValue = "", 
 	const [own, setOwn] = useState(defaultValue);
 	const controlled = value !== void 0;
 	const current = controlled ? value : own;
+	const clearable = !!current && !rest.disabled && !rest.readOnly;
 	const set = (next) => {
 		if (!controlled) setOwn(next);
 		onChange?.(next);
@@ -1175,7 +1208,7 @@ const SearchField = forwardRef(function SearchField({ value, defaultValue = "", 
 				onChange: (e) => set(e.target.value),
 				onKeyDown: (e) => {
 					onKeyDown?.(e);
-					if (e.key === "Escape" && current && !e.defaultPrevented) {
+					if (e.key === "Escape" && clearable && !e.defaultPrevented) {
 						e.preventDefault();
 						set("");
 						onClear?.();
@@ -1183,7 +1216,7 @@ const SearchField = forwardRef(function SearchField({ value, defaultValue = "", 
 				},
 				...useFieldProps(rest)
 			}),
-			current ? /* @__PURE__ */ jsx("button", {
+			clearable ? /* @__PURE__ */ jsx("button", {
 				type: "button",
 				className: "m-search__clear",
 				"aria-label": clearLabel,
@@ -1205,7 +1238,7 @@ const Checkbox = forwardRef(function Checkbox({ label, description, className, d
 			ref,
 			type: "checkbox",
 			disabled,
-			...rest
+			...useFieldProps(rest)
 		}), /* @__PURE__ */ jsxs("span", { children: [label, description ? /* @__PURE__ */ jsx("span", {
 			className: "m-field__hint",
 			style: { display: "block" },
@@ -1214,8 +1247,10 @@ const Checkbox = forwardRef(function Checkbox({ label, description, className, d
 	});
 });
 const RadioContext = createContext(null);
-function RadioGroup({ label, name, value, defaultValue, onChange, children, className }) {
+function RadioGroup({ label, name, value, defaultValue, onChange, disabled, children, className, ...rest }) {
 	const groupName = useStableId(name, "radio");
+	const legendId = useStableId(void 0, "legend");
+	const props = useGroupProps(rest, label ? legendId : void 0);
 	const [own, setOwn] = useState(defaultValue);
 	const current = value !== void 0 ? value : own;
 	const set = (next) => {
@@ -1223,29 +1258,41 @@ function RadioGroup({ label, name, value, defaultValue, onChange, children, clas
 		onChange?.(next);
 	};
 	return /* @__PURE__ */ jsxs("fieldset", {
+		role: "radiogroup",
 		className: cx("m-radio-group", className),
-		children: [label ? /* @__PURE__ */ jsx("legend", { children: label }) : null, /* @__PURE__ */ jsx(RadioContext.Provider, {
+		disabled,
+		...props,
+		children: [label ? /* @__PURE__ */ jsx("legend", {
+			id: legendId,
+			children: label
+		}) : null, /* @__PURE__ */ jsx(RadioContext.Provider, {
 			value: {
 				name: groupName,
 				current,
-				set
+				set,
+				disabled
 			},
 			children
 		})]
 	});
 }
-function Radio({ value, label, description, disabled, className }) {
+function Radio({ value, label, description, disabled, className, ...rest }) {
 	const group = useContext(RadioContext);
+	const off = disabled || group?.disabled;
 	return /* @__PURE__ */ jsxs("label", {
 		className: cx("m-check", className),
-		"data-disabled": disabled ? "" : void 0,
+		"data-disabled": off ? "" : void 0,
 		children: [/* @__PURE__ */ jsx("input", {
 			type: "radio",
 			name: group?.name,
 			value,
-			disabled,
-			checked: group ? group.current === value : void 0,
-			onChange: () => group?.set(value)
+			disabled: off,
+			...rest,
+			checked: group ? group.current === value : rest.checked,
+			onChange: (e) => {
+				rest.onChange?.(e);
+				group?.set(value);
+			}
 		}), /* @__PURE__ */ jsxs("span", { children: [label, description ? /* @__PURE__ */ jsx("span", {
 			className: "m-field__hint",
 			style: { display: "block" },
@@ -1253,11 +1300,12 @@ function Radio({ value, label, description, disabled, className }) {
 		}) : null] })]
 	});
 }
-const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onChange, label, description, disabled, className, onClick, "aria-describedby": describedBy, ...rest }, ref) {
+const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onChange, label, description, disabled, className, onClick, "aria-describedby": describedBy, "aria-invalid": invalid, ...rest }, ref) {
 	const [own, setOwn] = useState(defaultChecked);
+	const field = useContext(FieldContext);
 	const inField = useFieldProps({
-		...rest,
-		...describedBy ? { "aria-describedby": describedBy } : {}
+		"aria-describedby": describedBy,
+		"aria-invalid": invalid
 	});
 	const labelId = useStableId(void 0, "switch");
 	const on = checked !== void 0 ? checked : own;
@@ -1275,6 +1323,7 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 		disabled,
 		className: cx("m-switch", className),
 		...inField,
+		...rest,
 		onClick: (e) => {
 			e.stopPropagation();
 			onClick?.(e);
@@ -1283,6 +1332,7 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 	});
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-switch-row", className),
+		"data-disabled": disabled ? "" : void 0,
 		...rest,
 		onClick: (e) => {
 			onClick?.(e);
@@ -1305,8 +1355,8 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 			"aria-checked": on,
 			disabled,
 			className: "m-switch",
-			"aria-labelledby": labelId,
-			"aria-describedby": describedBy
+			...inField,
+			"aria-labelledby": [field?.labelId, labelId].filter(Boolean).join(" ")
 		})]
 	});
 });
@@ -1328,22 +1378,48 @@ function tabStop(items, value) {
 	const chosen = items.findIndex((item) => item.value === value && !item.disabled);
 	return chosen >= 0 ? chosen : items.findIndex((item) => !item.disabled);
 }
-function SegmentedControl({ options, value, onChange, label, block, className }) {
+function useChosenInView(list, items, index) {
+	useIsoLayoutEffect(() => {
+		const strip = list.current;
+		const item = items.current[index];
+		if (!strip || !item || strip.scrollWidth <= strip.clientWidth) return;
+		const outer = strip.getBoundingClientRect();
+		const inner = item.getBoundingClientRect();
+		if (inner.left < outer.left) strip.scrollLeft += inner.left - outer.left - 12;
+		else if (inner.right > outer.right) strip.scrollLeft += inner.right - outer.right + 12;
+	}, [
+		list,
+		items,
+		index
+	]);
+}
+function SegmentedControl({ options, value, onChange, label, block, disabled, className, ...rest }) {
 	const refs = useRef([]);
-	const field = useContext(FieldContext);
-	const stop = tabStop(options, value);
+	const props = useGroupProps(rest);
+	const items = disabled ? options.map((o) => ({
+		...o,
+		disabled: true
+	})) : options;
+	const stop = tabStop(items, value);
+	const strip = useRef(null);
+	useChosenInView(strip, refs, items.findIndex((o) => o.value === value));
 	return /* @__PURE__ */ jsx("div", {
+		ref: strip,
 		role: "radiogroup",
 		"aria-label": label,
-		"aria-labelledby": label ? void 0 : field?.labelId,
-		"aria-describedby": field?.describedBy,
+		"aria-disabled": disabled ? "true" : void 0,
 		className: cx("m-seg", className),
 		"data-block": block ? "" : void 0,
-		onKeyDown: (e) => rovingKeyDown(e, refs.current, {
-			orientation: "both",
-			onMove: (el) => onChange?.(options[refs.current.indexOf(el)].value)
-		}),
-		children: options.map((o, i) => {
+		...props,
+		"aria-labelledby": label ? rest["aria-labelledby"] : props["aria-labelledby"],
+		onKeyDown: (e) => {
+			rest.onKeyDown?.(e);
+			rovingKeyDown(e, refs.current, {
+				orientation: "both",
+				onMove: (el) => onChange?.(options[refs.current.indexOf(el)].value)
+			});
+		},
+		children: items.map((o, i) => {
 			const on = o.value === value;
 			return /* @__PURE__ */ jsx("button", {
 				ref: (el) => {
@@ -1364,12 +1440,15 @@ function SegmentedControl({ options, value, onChange, label, block, className })
 	});
 }
 const TabsContext = createContext(null);
-function Tabs({ value, onChange, label, children, className, idPrefix, variant, block }) {
+const tabId = (base, part, value) => `${base}-${part}-${encodeURIComponent(value)}`;
+function Tabs({ value, onChange, label, children, className, idPrefix, variant, block, ...rest }) {
 	const seg = variant === "segmented";
 	const base = useStableId(idPrefix, "tabs");
 	const refs = useRef([]);
 	const tabs = Children.toArray(children).filter((c) => isValidElement(c) && c.type === Tab);
 	const stop = tabStop(tabs.map((tab) => tab.props), value);
+	const strip = useRef(null);
+	useChosenInView(strip, refs, tabs.findIndex((tab) => tab.props.value === value));
 	const panels = Children.toArray(children).filter((c) => !(isValidElement(c) && c.type === Tab));
 	return /* @__PURE__ */ jsx(TabsContext.Provider, {
 		value: {
@@ -1378,7 +1457,9 @@ function Tabs({ value, onChange, label, children, className, idPrefix, variant, 
 		},
 		children: /* @__PURE__ */ jsxs("div", {
 			className: cx("m-tabs", className),
+			...rest,
 			children: [/* @__PURE__ */ jsx("div", {
+				ref: strip,
 				role: "tablist",
 				"aria-label": label,
 				className: cx("m-tabs__list", seg && "m-seg"),
@@ -1392,8 +1473,8 @@ function Tabs({ value, onChange, label, children, className, idPrefix, variant, 
 						},
 						type: "button",
 						role: "tab",
-						id: `${base}-tab-${tab.props.value}`,
-						"aria-controls": `${base}-panel-${tab.props.value}`,
+						id: tabId(base, "tab", tab.props.value),
+						"aria-controls": tabId(base, "panel", tab.props.value),
 						"aria-selected": on,
 						tabIndex: i === stop ? 0 : -1,
 						"data-value": tab.props.value,
@@ -1412,26 +1493,32 @@ function Tabs({ value, onChange, label, children, className, idPrefix, variant, 
 function Tab() {
 	return null;
 }
-function TabPanel({ value, children, className }) {
+function TabPanel({ value, children, className, ...rest }) {
 	const ctx = useContext(TabsContext);
 	if (!ctx || ctx.value !== value) return null;
 	return /* @__PURE__ */ jsx("div", {
 		role: "tabpanel",
-		id: `${ctx.base}-panel-${value}`,
-		"aria-labelledby": `${ctx.base}-tab-${value}`,
+		id: tabId(ctx.base, "panel", value),
+		"aria-labelledby": tabId(ctx.base, "tab", value),
 		tabIndex: 0,
 		className: cx("m-tabs__panel", className),
+		...rest,
 		children
 	});
 }
 
 // src/appkit/content.jsx
-const Card = forwardRef(function Card({ title, children, onClick, selected, variant, className, as, ...rest }, ref) {
+const Card = forwardRef(function Card({ title, children, onClick, selected, disabled, variant, className, as, ...rest }, ref) {
 	const Tag = as || (onClick ? "button" : "div");
+	const parts = Children.toArray(children);
+	const words = parts.filter((part) => typeof part !== "object");
+	const Body = words.length === parts.length ? "p" : "div";
 	return /* @__PURE__ */ jsxs(Tag, {
 		ref,
 		type: Tag === "button" ? "button" : void 0,
-		onClick,
+		onClick: disabled ? void 0 : onClick,
+		disabled: Tag === "button" ? disabled : void 0,
+		"aria-disabled": Tag !== "button" && disabled ? "true" : void 0,
 		className: cx("m-card", className),
 		"data-interactive": onClick ? "" : void 0,
 		"data-selected": selected ? "" : void 0,
@@ -1441,7 +1528,7 @@ const Card = forwardRef(function Card({ title, children, onClick, selected, vari
 		children: [title ? /* @__PURE__ */ jsx("h3", {
 			className: "m-card__title",
 			children: title
-		}) : null, typeof children === "string" ? /* @__PURE__ */ jsx("p", {
+		}) : null, words.length ? /* @__PURE__ */ jsx(Body, {
 			className: "m-card__body",
 			children
 		}) : children]
@@ -1459,6 +1546,7 @@ function List({ children, inset, label, className, ...rest }) {
 const ListRow = forwardRef(function ListRow({ title, subtitle, lead, trail, chevron, action, onClick, href, selected, current, disabled, wrap, className, ...rest }, ref) {
 	const Tag = href ? "a" : onClick ? "button" : "div";
 	const inactiveLink = Tag === "a" && !!disabled;
+	const interactive = Tag !== "div" && !inactiveLink;
 	return /* @__PURE__ */ jsxs("li", {
 		"data-action": action ? "" : void 0,
 		children: [/* @__PURE__ */ jsxs(Tag, {
@@ -1470,8 +1558,9 @@ const ListRow = forwardRef(function ListRow({ title, subtitle, lead, trail, chev
 			disabled: Tag === "button" ? disabled : void 0,
 			"aria-disabled": Tag !== "button" && disabled ? "true" : void 0,
 			"aria-current": current ? "true" : void 0,
+			"aria-pressed": Tag === "button" && !rest.role && selected !== void 0 ? !!selected : void 0,
 			"data-selected": selected ? "" : void 0,
-			"data-interactive": Tag !== "div" && !inactiveLink ? "" : void 0,
+			"data-interactive": interactive ? "" : void 0,
 			"data-wrap": wrap ? "" : void 0,
 			className: cx("m-row", className),
 			...rest,
@@ -1504,8 +1593,12 @@ const ListRow = forwardRef(function ListRow({ title, subtitle, lead, trail, chev
 		}) : null]
 	});
 });
+const letters = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter() : null;
+function firstLetter(word) {
+	return (letters ? letters.segment(word)[Symbol.iterator]().next().value?.segment : [...word][0]) || "";
+}
 function initials(name) {
-	return String(name ?? "").trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase() || "").join("");
+	return String(name ?? "").trim().split(/\s+/).slice(0, 2).map((w) => firstLetter(w).toUpperCase()).join("");
 }
 function Avatar({ name, src, size = 32, className }) {
 	return /* @__PURE__ */ jsx("span", {
@@ -1519,14 +1612,18 @@ function Avatar({ name, src, size = 32, className }) {
 		}) : initials(name)
 	});
 }
-function AppIcon({ src, name, size = 40, className }) {
+function AppIcon({ src, name, size = 40, className, style, ...rest }) {
 	const [broken, setBroken] = useState(null);
 	return /* @__PURE__ */ jsx("span", {
 		className: cx("m-app-icon", className),
-		style: { "--m-app-icon": `${size}px` },
+		style: {
+			"--m-app-icon": `${size}px`,
+			...style
+		},
 		"aria-hidden": !name,
 		role: name ? "img" : void 0,
 		"aria-label": name,
+		...rest,
 		children: src && broken !== src ? /* @__PURE__ */ jsx("img", {
 			src,
 			alt: "",
@@ -1549,10 +1646,11 @@ const STATE_LABEL = {
 	success: "Done",
 	error: "Failed"
 };
-function StatusIndicator({ state = "idle", label, className }) {
+function StatusIndicator({ state = "idle", label, className, ...rest }) {
 	return /* @__PURE__ */ jsxs("span", {
 		className: cx("m-status", className),
 		"data-state": state,
+		...rest,
 		children: [/* @__PURE__ */ jsx("span", {
 			className: "m-status__dot",
 			"aria-hidden": "true"
@@ -1682,7 +1780,7 @@ function withProps(element, extra) {
 	const own = element.props;
 	const props = {};
 	for (const [key, value] of Object.entries(extra)) {
-		if (value === void 0) continue;
+		if (value === void 0 || key === "ref") continue;
 		props[key] = /^on[A-Z]/.test(key) && own[key] ? (e) => {
 			own[key](e);
 			value(e);
@@ -1694,7 +1792,28 @@ function withProps(element, extra) {
 	} : extra.ref;
 	return cloneElement(element, props);
 }
-function Modal({ open, onClose, title, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {
+function focusIsFree(box) {
+	const now = document.activeElement;
+	return !now || now === document.body || !!box?.contains(now);
+}
+function useShellBack(open, onBack) {
+	const latest = useLatest(onBack);
+	const [turn, setTurn] = useState(0);
+	useEffect(() => {
+		if (!open) return void 0;
+		let target = window.mobius?.nav?.open?.("dialog", () => {
+			target = null;
+			latest.current();
+			setTurn((n) => n + 1);
+		});
+		return () => target?.close();
+	}, [
+		open,
+		turn,
+		latest
+	]);
+}
+function Modal({ open, onClose, title, label, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {
 	const ref = useRef(null);
 	const opener = useRef(null);
 	const pressed = useRef(false);
@@ -1706,6 +1825,9 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
 	}, []);
+	useShellBack(open, () => {
+		if (dismissible) onClose?.();
+	});
 	const show = useCallback((dialog) => {
 		dialog.showModal();
 		(firstFocus.current?.current || dialog.querySelector("[autofocus]") || focusables(dialog.querySelector(".m-dialog__body"))[0] || focusables(dialog)[0])?.focus({ preventScroll: true });
@@ -1720,7 +1842,7 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 	}, [open, show]);
 	useEffect(() => () => {
 		const back = opener.current;
-		if (back && back.isConnected) back.focus({ preventScroll: true });
+		if (back && back.isConnected && focusIsFree()) back.focus({ preventScroll: true });
 	}, []);
 	const handleClose = (e) => {
 		if (e.target !== e.currentTarget) return;
@@ -1731,12 +1853,16 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 		}
 		const back = opener.current;
 		opener.current = null;
-		if (back && back.isConnected) requestAnimationFrame(() => back.focus({ preventScroll: true }));
+		const dialog = e.currentTarget;
+		if (back && back.isConnected) requestAnimationFrame(() => {
+			if (focusIsFree(dialog)) back.focus({ preventScroll: true });
+		});
 	};
 	return /* @__PURE__ */ jsx("dialog", {
 		ref,
 		className: "m-dialog-root",
 		"aria-labelledby": title ? titleId : void 0,
+		"aria-label": title ? void 0 : label,
 		"aria-describedby": describedBy,
 		"data-placement": placement,
 		"data-narrow": narrow ? "" : void 0,
@@ -1791,13 +1917,15 @@ function BottomSheet(props) {
 		...props
 	});
 }
-function ConfirmDialog({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", tone, onConfirm, onCancel, busy }) {
+function ConfirmDialog({ open, title, label, message, confirmLabel = "Confirm", cancelLabel = "Cancel", tone, onConfirm, onCancel, busy, className }) {
 	const cancelRef = useRef(null);
 	const messageId = useStableId(void 0, "message");
 	return /* @__PURE__ */ jsx(Modal, {
 		open,
 		onClose: onCancel,
 		title,
+		label,
+		className,
 		width: 400,
 		initialFocus: cancelRef,
 		describedBy: message ? messageId : void 0,
@@ -1834,12 +1962,14 @@ function place(anchorRect, panel, align) {
 	if (top + h > vh - 8 && anchorRect.top - gap - h >= 8) top = anchorRect.top - gap - h;
 	top = Math.max(8, Math.min(top, vh - h - 8));
 	let left = align === "end" ? anchorRect.right - w : anchorRect.left;
+	if (align === "center") left = (anchorRect.left + anchorRect.right - w) / 2;
 	left = Math.max(8, Math.min(left, vw - w - 8));
 	return {
 		top,
 		left
 	};
 }
+const PanelsContext = createContext(null);
 function Popover({ open, onClose, anchorRef, point, align = "start", children, label, role = "dialog", className, plain, onKeyDown, restoreFocus = true }) {
 	const panel = useRef(null);
 	const [pos, setPos] = useState(null);
@@ -1847,6 +1977,22 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 		onClose,
 		restoreFocus,
 		atPoint: !!point
+	});
+	const outer = useContext(PanelsContext);
+	const [inner] = useState(() => {
+		const panels = /* @__PURE__ */ new Set();
+		const add = (box) => {
+			panels.add(box);
+			const leave = outer?.add(box);
+			return () => {
+				panels.delete(box);
+				leave?.();
+			};
+		};
+		return {
+			add,
+			has: (el) => [...panels].some((box) => box.contains(el))
+		};
 	});
 	const x = point?.x;
 	const y = point?.y;
@@ -1860,12 +2006,17 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 				left: x,
 				right: x
 			} : anchorRef?.current?.getBoundingClientRect();
-			if (rect) setPos(place(rect, panel.current, align));
+			if (!rect) return;
+			const next = place(rect, panel.current, align);
+			setPos((now) => now && now.top === next.top && now.left === next.left ? now : next);
 		};
 		move();
+		const size = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => move());
+		size?.observe(panel.current);
 		window.addEventListener("resize", move);
 		document.addEventListener("scroll", move, true);
 		return () => {
+			size?.disconnect();
 			window.removeEventListener("resize", move);
 			document.removeEventListener("scroll", move, true);
 		};
@@ -1882,22 +2033,24 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 		const anchor = anchorRef?.current;
 		const back = anchor || document.activeElement;
 		const onDown = (e) => {
-			if (box?.contains(e.target) || !latest.current.atPoint && anchor?.contains(e.target)) return;
+			if (box?.contains(e.target) || inner.has(e.target) || !latest.current.atPoint && anchor?.contains(e.target)) return;
 			latest.current.onClose?.("outside");
 		};
 		if (role === "dialog" && !box?.contains(document.activeElement)) (focusables(box)[0] || box)?.focus({ preventScroll: true });
 		document.addEventListener("pointerdown", onDown, true);
+		const leave = outer?.add(box);
 		return () => {
+			leave?.();
 			document.removeEventListener("pointerdown", onDown, true);
-			const now = document.activeElement;
-			const free = !now || now === document.body || box?.contains(now);
-			if (latest.current.restoreFocus && free && back?.isConnected) back.focus({ preventScroll: true });
+			if (latest.current.restoreFocus && focusIsFree(box) && back?.isConnected) back.focus({ preventScroll: true });
 		};
 	}, [
 		open,
 		anchorRef,
 		latest,
-		role
+		role,
+		inner,
+		outer
 	]);
 	if (!open || typeof document === "undefined") return null;
 	return createPortal(/* @__PURE__ */ jsx("div", {
@@ -1931,7 +2084,10 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 			}
 			onKeyDown?.(e);
 		},
-		children
+		children: /* @__PURE__ */ jsx(PanelsContext.Provider, {
+			value: inner,
+			children
+		})
 	}), layerFor(anchorRef?.current));
 }
 function MenuItems({ items, close, anchorRef }) {
@@ -2052,31 +2208,32 @@ function ContextMenu({ children, items, label = "Actions" }) {
 	})] });
 }
 const Tooltip = forwardRef(function Tooltip({ content, children, delay = 400, ...rest }, ref) {
+	const [at, setAt] = useState(null);
 	const [pos, setPos] = useState(null);
-	const [layer, setLayer] = useState(null);
+	const box = useRef(null);
 	const timer = useRef(null);
 	const id = useStableId(void 0, "tip");
 	const show = (el) => {
 		clearTimeout(timer.current);
-		timer.current = setTimeout(() => {
-			const r = el.getBoundingClientRect();
-			setLayer(layerFor(el));
-			setPos({
-				left: Math.max(8, Math.min(r.left + r.width / 2 - 60, window.innerWidth - 248)),
-				top: r.bottom + 6
-			});
-		}, delay);
+		timer.current = setTimeout(() => setAt({
+			el,
+			layer: layerFor(el)
+		}), delay);
 	};
 	const hide = () => {
 		clearTimeout(timer.current);
-		setPos(null);
+		setAt(null);
 	};
+	useLayoutEffect(() => {
+		setPos(at && box.current ? place(at.el.getBoundingClientRect(), box.current, "center") : null);
+	}, [at, content]);
 	useEffect(() => () => clearTimeout(timer.current), []);
 	const child = withProps(withProps(children, {
 		...rest,
 		ref
 	}), {
-		"aria-describedby": pos ? id : void 0,
+		"aria-describedby": at ? id : void 0,
+		title: children.props.label || children.props["aria-label"] ? "" : void 0,
 		onPointerEnter: (e) => {
 			if (e.pointerType === "mouse") show(e.currentTarget);
 		},
@@ -2089,13 +2246,17 @@ const Tooltip = forwardRef(function Tooltip({ content, children, delay = 400, ..
 			if (e.key === "Escape") hide();
 		}
 	});
-	return /* @__PURE__ */ jsxs(Fragment, { children: [child, pos && layer ? createPortal(/* @__PURE__ */ jsx("div", {
+	return /* @__PURE__ */ jsxs(Fragment, { children: [child, at ? createPortal(/* @__PURE__ */ jsx("div", {
+		ref: box,
 		id,
 		role: "tooltip",
 		className: "m-tooltip",
-		style: pos,
+		style: pos || {
+			top: -9999,
+			left: 0
+		},
 		children: content
-	}), layer) : null] });
+	}), at.layer) : null] });
 });
 
 // src/appkit/index.js

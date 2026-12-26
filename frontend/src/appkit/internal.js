@@ -56,6 +56,8 @@ export function focusables(root) {
    segmented controls, menus and bottom navigation. orientation "both" is for
    radio groups, where all four arrows count. */
 export function rovingKeyDown(event, items, { orientation = 'horizontal', loop = true, onMove } = {}) {
+  // Alt, Ctrl and Cmd with an arrow belong to the browser (Back, line start).
+  if (event.altKey || event.ctrlKey || event.metaKey) return false
   const next = []
   const prev = []
   if (orientation !== 'horizontal') { next.push('ArrowDown'); prev.push('ArrowUp') }

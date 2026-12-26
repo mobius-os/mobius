@@ -1,20 +1,26 @@
 /* @mobius/ui content: Card, List, ListRow, Avatar, AppIcon, Badge,
    StatusIndicator, Divider, Table, CodeBlock, FilePreview. */
-import { forwardRef, useState } from 'react'
+import { Children, forwardRef, useState } from 'react'
 import { Check, ChevronRight, Copy } from '@openai/apps-sdk-ui/components/Icon'
 import { cx } from './internal.js'
 
 /* A card is a quiet surface. With onClick it is one button (whole card is
-   the target); `selected` marks the chosen one with fill plus edge. */
-export const Card = forwardRef(function Card({ title, children, onClick, selected, variant, className, as, ...rest }, ref) {
+   the target); `selected` marks the chosen one with fill plus edge. Content
+   with words of its own is one text block, so a value or a bold word in it
+   stays in the sentence. */
+export const Card = forwardRef(function Card({ title, children, onClick, selected, disabled, variant, className, as, ...rest }, ref) {
   const Tag = as || (onClick ? 'button' : 'div')
+  const parts = Children.toArray(children)
+  const words = parts.filter((part) => typeof part !== 'object')
+  const Body = words.length === parts.length ? 'p' : 'div'
   return (
-    <Tag ref={ref} type={Tag === 'button' ? 'button' : undefined} onClick={onClick}
+    <Tag ref={ref} type={Tag === 'button' ? 'button' : undefined} onClick={disabled ? undefined : onClick}
+      disabled={Tag === 'button' ? disabled : undefined} aria-disabled={Tag !== 'button' && disabled ? 'true' : undefined}
       className={cx('m-card', className)} data-interactive={onClick ? '' : undefined}
       data-selected={selected ? '' : undefined} aria-pressed={onClick && selected !== undefined ? !!selected : undefined}
       data-variant={variant} {...rest}>
       {title ? <h3 className="m-card__title">{title}</h3> : null}
-      {typeof children === 'string' ? <p className="m-card__body">{children}</p> : children}
+      {words.length ? <Body className="m-card__body">{children}</Body> : children}
     </Tag>
   )
 })
@@ -41,7 +47,7 @@ export const ListRow = forwardRef(function ListRow(
       <Tag ref={ref} href={inactiveLink ? undefined : href} role={inactiveLink ? 'link' : undefined}
         type={Tag === 'button' ? 'button' : undefined} onClick={inactiveLink ? undefined : onClick}
         disabled={Tag === 'button' ? disabled : undefined} aria-disabled={Tag !== 'button' && disabled ? 'true' : undefined}
-        aria-current={current ? 'true' : undefined} data-selected={selected ? '' : undefined}
+        aria-current={current ? 'true' : undefined} aria-pressed={Tag === 'button' && !rest.role && selected !== undefined ? !!selected : undefined} data-selected={selected ? '' : undefined}
         data-interactive={interactive ? '' : undefined} data-wrap={wrap ? '' : undefined}
         className={cx('m-row', className)} {...rest}>
         {lead ? <span className="m-row__lead">{lead}</span> : null}
@@ -58,8 +64,13 @@ export const ListRow = forwardRef(function ListRow(
   )
 })
 
+/* By whole characters as people see them, so an emoji is not cut in half. */
+const letters = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter() : null
+function firstLetter(word) {
+  return (letters ? letters.segment(word)[Symbol.iterator]().next().value?.segment : [...word][0]) || ''
+}
 function initials(name) {
-  return String(name ?? '').trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase() || '').join('')
+  return String(name ?? '').trim().split(/\s+/).slice(0, 2).map((w) => firstLetter(w).toUpperCase()).join('')
 }
 
 export function Avatar({ name, src, size = 32, className }) {
@@ -71,10 +82,10 @@ export function Avatar({ name, src, size = 32, className }) {
 }
 
 /* An icon that does not load falls back to the app's initials. */
-export function AppIcon({ src, name, size = 40, className }) {
+export function AppIcon({ src, name, size = 40, className, style, ...rest }) {
   const [broken, setBroken] = useState(null)
   return (
-    <span className={cx('m-app-icon', className)} style={{ '--m-app-icon': `${size}px` }} aria-hidden={!name} role={name ? 'img' : undefined} aria-label={name}>
+    <span className={cx('m-app-icon', className)} style={{ '--m-app-icon': `${size}px`, ...style }} aria-hidden={!name} role={name ? 'img' : undefined} aria-label={name} {...rest}>
       {src && broken !== src ? <img src={src} alt="" onError={() => setBroken(src)} /> : initials(name)}
     </span>
   )
@@ -88,9 +99,9 @@ export function Badge({ tone, children, className, ...rest }) {
 /* state: idle | running | waiting | success | error. Always a word with the
    dot, so the state never rests on colour alone. Waiting is a plain dot. */
 const STATE_LABEL = { idle: 'Idle', running: 'Running', waiting: 'Waiting', success: 'Done', error: 'Failed' }
-export function StatusIndicator({ state = 'idle', label, className }) {
+export function StatusIndicator({ state = 'idle', label, className, ...rest }) {
   return (
-    <span className={cx('m-status', className)} data-state={state}>
+    <span className={cx('m-status', className)} data-state={state} {...rest}>
       <span className="m-status__dot" aria-hidden="true" />
       <span>{label ?? STATE_LABEL[state] ?? state}</span>
     </span>
