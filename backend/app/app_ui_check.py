@@ -27,21 +27,43 @@ _RAW_COLOUR = re.compile(
 )
 # Not colours: an HTML entity (&#039;), a link to a place on the page (#add).
 _NOT_COLOUR_BEFORE = re.compile(r"&$|(?:href|url|to|id)\s*[=:(]\s*\{?[\"'`]?$")
-# "Order #123" is text; "1px solid #333" and `color: #333` are colours.
-_COLOUR_BEFORE = re.compile(r"(?:[\"'`:,(=]|\b(?:solid|dashed|dotted|double|inset)|\d(?:px|%|em|rem)?)\s*$")
-_SMALL_TEXT = re.compile(r"font-?[sS]ize\s*:\s*['\"]?(\d+(?:\.\d+)?)px")
+# "Order #123" and "Merged (#123)" are text. Three or four digits are a colour
+# only in the value of a colour property (or a name that says so), or after a
+# border or shadow keyword: `color: #333`, `stroke="#333"`, `1px solid #333`.
+_COLOUR_BEFORE = re.compile(
+  r"(?:(?:colou?r|background|border|outline|fill|stroke|shadow|gradient|\bbg|--[\w-]+)[\w-]*[\"']?\s*[:=(][^;:=<>\n]*"
+  r"|\b(?:solid|dashed|dotted|double|inset)\s+)$",
+  re.IGNORECASE,
+)
+# See-through black is a shadow or the backdrop of a sheet in every theme.
+_SHADE = re.compile(r"rgba?\(\s*0\s*[,\s]\s*0\s*[,\s]\s*0\s*[,/]")
+# `font-size: 10px`, `fontSize: '10px'`, and React's plain number `fontSize: 10`.
+_SMALL_TEXT = re.compile(r"font-?[sS]ize\s*:\s*['\"]?(\d+(?:\.\d+)?)px|fontSize\s*:\s*(\d+(?:\.\d+)?)(?=\s*[,}])")
 _SPARKLE = re.compile(r"\bSparkle\b")
 _KIT_IMPORT = re.compile(r"from\s+['\"]@mobius/ui['\"]")
 _EXEMPT = re.compile(r"mobius-ui:\s*allow\b")
 
+# Comments, and the quoted strings that may hold `/*` or `//` without being one
+# (accept="image/*"). An apostrophe inside a word opens no string.
+_COMMENT_OR_STRING = re.compile(
+  r"(?P<string>\"(?:\\.|[^\"\\\n])*\"|(?<!\w)'(?:\\.|[^'\\\n])*')"
+  r"|/\*.*?\*/|(?<![:'\"])//[^\n]*",
+  re.S,
+)
+
+# The start of an HTML tag, up to the attribute looked for. Lowercase only: a
+# component such as `<Popover role="menu">` is the kit's own. An arrow function
+# in a handler does not end the tag.
+_TAG = r"<[a-z][\w-]*\b(?:=>|[^<>])*?"
+
 # A hand-built part the kit already has: (pattern, what it is, kit part).
 _HAND_BUILT = (
-  (re.compile(r"<input\b[^>]*(?:type=[\"']search[\"']|placeholder=[\"']Search\b)"), "a search field", "SearchField"),
-  (re.compile(r"role=[\"']tablist[\"']"), "a tab bar", "Tabs"),
-  (re.compile(r"<dialog\b|role=[\"'](?:alert)?dialog[\"']"), "a dialog or sheet", "Modal / BottomSheet / ConfirmDialog"),
-  (re.compile(r"role=[\"']switch[\"']"), "a switch", "Switch"),
-  (re.compile(r"role=[\"']menu[\"']"), "a menu", "DropdownMenu"),
-  (re.compile(r"className=[\"'{`][^\"'`}]*\btoast\b", re.IGNORECASE), "a toast", "useToast"),
+  (re.compile(r"<input\b(?:=>|[^<>])*?(?:type=[\"']search[\"']|placeholder=[\"']Search\b)"), "a search field", "SearchField"),
+  (re.compile(_TAG + r"role=[\"']tablist[\"']"), "a tab bar", "Tabs"),
+  (re.compile(r"<dialog\b|" + _TAG + r"role=[\"'](?:alert)?dialog[\"']"), "a dialog or sheet", "Modal / BottomSheet / ConfirmDialog"),
+  (re.compile(_TAG + r"role=[\"']switch[\"']"), "a switch", "Switch"),
+  (re.compile(_TAG + r"role=[\"']menu[\"']"), "a menu", "DropdownMenu"),
+  (re.compile(_TAG + r"className=(?:\{[^{}\"'`]*)?[\"'`][^\"'`]*\b[tT]oast\b"), "a toast", "useToast"),
 )
 
 
@@ -60,9 +82,7 @@ def _line_of(text: str, index: int) -> int:
 
 
 def _comment_spans(text: str) -> list[tuple[int, int]]:
-  spans = [m.span() for m in re.finditer(r"/\*.*?\*/", text, re.S)]
-  spans += [m.span() for m in re.finditer(r"(?m)(?<![:'\"])//[^\n]*", text)]
-  return spans
+  return [m.span() for m in _COMMENT_OR_STRING.finditer(text) if m.group("string") is None]
 
 
 def _in_spans(index: int, spans: list[tuple[int, int]]) -> bool:
@@ -72,15 +92,18 @@ def _in_spans(index: int, spans: list[tuple[int, int]]) -> bool:
 def _is_colour(text: str, match: re.Match[str]) -> bool:
   value = match.group(0)
   if not value.startswith("#"):
-    return True
-  before = text[max(0, match.start() - 24):match.start()]
+    return not _SHADE.match(text, match.start())
+  before = text[max(0, match.start() - 80):match.start()]
   if _NOT_COLOUR_BEFORE.search(before):
     return False
   return not value[1:].isdigit() or len(value) > 5 or bool(_COLOUR_BEFORE.search(before))
 
 
-def check_ui(tree: dict[str, str]) -> list[UiFinding]:
-  """Return UI warnings for the app's source files (path -> text)."""
+def check_ui(tree: dict[str, str], entry: str | None = None) -> list[UiFinding]:
+  """Return UI warnings for the app's source files (path -> text).
+
+  `entry` is the manifest's entry file, named when the whole app is meant.
+  """
   sources = {
     path: text for path, text in sorted(tree.items())
     if path.endswith(_SOURCE_EXTS) and text and not _SKIPPED.search(path)
@@ -98,9 +121,9 @@ def check_ui(tree: dict[str, str]) -> list[UiFinding]:
     comments = _comment_spans(text)
     lines = text.splitlines()
 
-    def exempt(index: int) -> bool:
-      line = _line_of(text, index)
-      return bool(_EXEMPT.search(lines[line - 1])) if line <= len(lines) else False
+    def exempt(start: int, end: int | None = None) -> bool:
+      first, last = _line_of(text, start), _line_of(text, end or start)
+      return any(_EXEMPT.search(line) for line in lines[first - 1:last])
 
     stripped = _VAR_CALL.sub(lambda m: " " * len(m.group(0)), text)
     for match in _RAW_COLOUR.finditer(stripped):
@@ -113,9 +136,10 @@ def check_ui(tree: dict[str, str]) -> list[UiFinding]:
           "line `mobius-ui: allow`")
 
     for match in _SMALL_TEXT.finditer(text):
-      if float(match.group(1)) < 12 and not _in_spans(match.start(), comments) and not exempt(match.start()):
+      size = match.group(1) or match.group(2)
+      if 0 < float(size) < 12 and not _in_spans(match.start(), comments) and not exempt(match.start()):
         add("small", path, _line_of(text, match.start()),
-            f"{match.group(1)}px text: labels, status and controls are at least 12px "
+            f"{size}px text: labels, status and controls are at least 12px "
             "(a chart tick or map label may be smaller; mark it `mobius-ui: allow`)")
 
     for match in _SPARKLE.finditer(text):
@@ -127,18 +151,21 @@ def check_ui(tree: dict[str, str]) -> list[UiFinding]:
       break
 
     for pattern, what, part in _HAND_BUILT:
-      match = pattern.search(text)
-      if match and not _in_spans(match.start(), comments) and not exempt(match.start()):
+      for match in pattern.finditer(text):
+        if _in_spans(match.start(), comments) or exempt(match.start(), match.end()):
+          continue
         add(f"hand:{part}", path, _line_of(text, match.start()),
             f"{what} drawn by hand: `{part}` from {KIT_SPECIFIER} already has the "
             "Möbius look, keyboard and screen-reader behaviour")
+        break
 
   opted_out = any(_EXEMPT.search(text.split("\n", 1)[0]) for text in sources.values())
   if sources and not uses_kit and not opted_out:
-    first = next(iter(sources))
+    first = entry if entry in sources else next(iter(sources))
     findings.insert(0, UiFinding(first, 1,
-      f"the app does not use {KIT_SPECIFIER}: build headers, buttons, fields, lists, "
-      "sheets and states from it so the app looks like Möbius and gets later fixes "
+      f"the app does not use {KIT_SPECIFIER}: in a new app build headers, buttons, fields, lists, "
+      "sheets and states from it so the app looks like Möbius and gets later fixes; "
+      "leave an existing app's look alone unless its owner asked for a redesign "
       "(a full-canvas app such as a game says `mobius-ui: allow` on its first line)"))
 
   for rule, total in counts.items():

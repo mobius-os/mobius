@@ -309,7 +309,7 @@ def main() -> int:
 
   # The UI check only warns: it points at drift from the Möbius look
   # (hand-built kit parts, raw colours, tiny text) and never fails an app.
-  ui_findings = check_ui(tree)
+  ui_findings = check_ui(tree, manifest.get("entry"))
   for finding in ui_findings:
     print(finding.format())
 

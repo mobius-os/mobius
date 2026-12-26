@@ -7,8 +7,8 @@ load it for an ordinary root, header, card, or form.
 
 Start from `@mobius/ui` (see `building-apps-quickstart.md`): its `AppShell`,
 `BottomSheet`/`Modal`, `Tabs`, `SplitPane` and `ListRow` cover the common
-shells, sheets, tabs and split panes, and follow the Möbius look and every
-later fix. Use the blocks below only for a shape the kit does not have, or a
+shells, sheets, tabs and split panes, and follow the Möbius look, with later
+kit fixes at the app's next apply. Its sheets close on Back by themselves. Use the blocks below only for a shape the kit does not have, or a
 part the app deliberately draws its own way.
 
 Copy the selected markup + scoped CSS block into the app's `const CSS`, apply a
