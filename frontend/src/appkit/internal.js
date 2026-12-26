@@ -2,7 +2,7 @@
    stylesheet injection. Not part of the public API. */
 import { KIT_CSS } from './styles.js'
 
-export const VERSION = '1.0.0'
+export const VERSION = '1.1.0'
 
 export function cx(...parts) {
   return parts.filter(Boolean).join(' ')
