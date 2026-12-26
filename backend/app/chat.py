@@ -7136,8 +7136,11 @@ async def _run_chat_impl_with_db(
   # one logical root cannot admit or consume a sibling root's result. A
   # delegated helper that started its own helpers is their parent too: its
   # turns receive and latch those results exactly like a top-level chat's.
+  # A shared project's room gets none of it, nor the waits and Goal
+  # dependencies below: agents with the owner's whole reach started them, so
+  # their results stay owed to one (project_agent_access).
   activity_results: tuple[tuple[str, str], ...] = ()
-  if chat_id:
+  if chat_id and room_project is None:
     from app.delegations import (
       activity_continuation_delivery_source_work_id,
       build_delegation_result_context,
@@ -7195,7 +7198,7 @@ async def _run_chat_impl_with_db(
   # ordinary parent turn so a resumed agent waits on the existing child rather
   # than launching a duplicate. Delegated children attach to their own
   # descendants through their delegated assignment instead of inheriting this block.
-  if turn_reads.helper_context:
+  if turn_reads.helper_context and room_project is None:
     user_message = f"{turn_reads.helper_context}\n\n{user_message}"
 
   # Every agent but a confined app or project agent keeps its chat's note by
@@ -7214,9 +7217,10 @@ async def _run_chat_impl_with_db(
   result_context_marker = None
   selected_result_context = ""
   if run_policy is None and chat_id:
-    selected_result_context, wait_results, dependency_results = _selected_result_context(
-      db, chat_id, run_token, raw_user_message,
-    )
+    if room_project is None:
+      selected_result_context, wait_results, dependency_results = _selected_result_context(
+        db, chat_id, run_token, raw_user_message,
+      )
     result_context_marker = f"<result-context-{uuid.uuid4().hex}>"
     user_message = f"{result_context_marker}{user_message}"
 

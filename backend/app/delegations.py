@@ -2929,6 +2929,9 @@ def parent_wake_blocker(
     # Not "helper_stopped": followup_refusal passes this through, and that
     # names the helper's own cancellation, not its parent helper's hold.
     return "parent_helper_stopped", None
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, parent_chat_id):
+    return "project_shared", None
 
   latest_status = db.query(models.ChatRun.status).filter(
     models.ChatRun.chat_id == parent_chat_id,
@@ -3619,7 +3622,11 @@ def _wake_eligible_rows_for_parent(
   reached a real terminal and has no queued receipt — the set a single wake
   coalesces. Pending ownership deliberately keeps the delivery latch open, but
   it must exclude that row before the bounded batch limit so newer siblings
-  cannot either duplicate behind it or starve beyond it."""
+  cannot either duplicate behind it or starve beyond it. None while the parent
+  runs in a shared project's room, which must not get them."""
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, parent_chat_id):
+    return []
   query = (
     db.query(models.Delegation)
     .join(models.ChatRun, models.ChatRun.id == _latest_child_run_id())
@@ -3941,6 +3948,9 @@ def _committed_parent_wake(
   """
   recorded_ids = _wake_message_delegation_ids(message)
   if not recorded_ids or not isinstance(message, dict):
+    return None
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, chat.id):
     return None
   source_work_id = message.get("source_work_id")
   if not isinstance(source_work_id, str) or not source_work_id:

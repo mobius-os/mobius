@@ -174,6 +174,9 @@ def wait_delivery_blocker(db: Session, row: models.ChatWait) -> str | None:
     return "goal_closed"
   if _held_wait_goal(db, row):
     return "goal_held"
+  from app.project_agent_access import holds_background_results
+  if holds_background_results(db, row.chat_id):
+    return "project_shared"
   return None
 
 
@@ -578,6 +581,9 @@ def wait_resume_blocker(db: Session, row: models.ChatWait) -> str | None:
   Check deadlines bound polling, not an owner action or provider recovery.
   """
   from app.chat import is_chat_running, programmatic_start_blocker
+  from app.project_agent_access import holds_background_results
+  if row.kind != "platform_activation" and holds_background_results(db, row.chat_id):
+    return "project_shared"
   blocker = programmatic_start_blocker(
     db, row.chat_id,
     activation_wait_id=row.id if row.kind == "platform_activation" else None,
@@ -1200,7 +1206,7 @@ async def _deliver_resume(row_id: str) -> bool:
                 models.ChatWait.result_disposed_at: now_naive_utc()}, synchronize_session=False)
       db.commit()
       return False
-    if blocker == "goal_held":
+    if blocker in ("goal_held", "project_shared"):
       return False
     if activation:
       from app.platform_restart import activation_notice

@@ -302,6 +302,7 @@ def dependency_source_blocker(db: Session, row: models.GoalDependency, *,
       if dependency.resolved_at is not None:
         if dependency_resume_blocker(db, dependency) not in {
           'manual_resume', 'goal_closed', 'goal_held', 'chat_deleted', 'disposed', 'restart',
+          'project_shared',
         }:
           return None
       elif dependency_source_blocker(db, dependency, _seen=seen) is None:

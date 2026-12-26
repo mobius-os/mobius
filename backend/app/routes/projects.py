@@ -2789,7 +2789,9 @@ def _file_chat_in_project(project_id: str, chat_id: str) -> tuple[dict, str | No
     if was_shared and previous:
       from app import project_feed
       project_feed.touch(str(previous), "chats")
-    return _project_chat_response(chat), previous, True
+    view = _project_chat_response(chat)
+  project_agent_access.cancel_waits(project_id, chat_id)
+  return view, previous, True
 
 
 @router.delete(

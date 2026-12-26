@@ -5840,10 +5840,16 @@ class ChatWriterActor:
     pending = examined
     rejected = [row for row in pending if row.get("delivery_status") == "rejected"]
     from app.chat_waits import wait_result_message_blocker
+    from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
     from app.goal_dependencies import dependency_result_message_blocker
+    from app.project_agent_access import holds_background_results
+    # Like a Wait's, a helper's queued result leaves the queue of a chat that
+    # now runs in a shared project's room; it stays owed on its own row.
+    held_results = holds_background_results(db, cmd.chat_id)
     runnable = [
       row for row in pending
       if row.get("delivery_status") != "rejected"
+      if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
       if not goal_clear_requested(str(row.get("content") or ""))

@@ -119,6 +119,54 @@ def _room_access(db: Any, chat: Any) -> str | None:
   return None if since is None else f"{chat.project_id}@{since.isoformat()}"
 
 
+def holds_background_results(db: Any, chat_id: str) -> bool:
+  """Whether results of the chat's helpers, waits and Goal dependencies are
+  kept from its agent for now, because it runs in a shared project's room.
+
+  A room can start none of them, so whatever is owed there was asked for by an
+  agent with the owner's whole reach, before the project was shared or the chat
+  was added to it, and may hold what only that agent could read. Each result
+  stays owed on its own row and reaches the chat once the owner trusts the
+  project again (``trust``)."""
+  from app import models
+  # Asked for every wait and helper: never load the chat itself, only the
+  # project whose room it runs in (``_room_access``).
+  project = db.query(models.Project).join(
+    models.Chat, models.Chat.project_id == models.Project.id,
+  ).filter(models.Chat.id == chat_id, models.Chat.created_by_app_id.is_(None)).first()
+  return project is not None and is_confined(db, project)
+
+
+def cancel_waits(project_id: str, chat_id: str | None = None) -> None:
+  """Cancel the waits still running in a confined project's chats, or in one of
+  them: each keeps running a check, with the owner's whole reach, for a result
+  ``holds_background_results`` keeps from the chat. A Restart card's own wait
+  stays with its card. For a synchronous caller off the event loop; one that
+  cannot be cancelled is logged, and its result is still held."""
+  from app import models
+  from app.chat_waits import cancel_wait
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    project = db.get(models.Project, project_id)
+    if project is None or not is_confined(db, project):
+      return
+    query = db.query(models.ChatWait).join(
+      models.Chat, models.Chat.id == models.ChatWait.chat_id,
+    ).filter(
+      models.Chat.project_id == project_id,
+      models.Chat.created_by_app_id.is_(None),
+      models.ChatWait.status == "armed",
+      models.ChatWait.kind != "platform_activation",
+    )
+    if chat_id is not None:
+      query = query.filter(models.Chat.id == chat_id)
+    for wait in query.all():
+      try:
+        cancel_wait(db, wait)
+      except Exception:
+        log.exception("a wait of shared project %s could not be cancelled", project_id)
+
+
 def unseen_messages(db: Any, chat: Any, total: int) -> int:
   """How many of a chat's first messages its agent in the project's room never
   got, of ``total`` transcript rows: 0 unless its project is confined.
@@ -234,10 +282,10 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
 
 def sharing_changed(project_id: str) -> None:
   """For a synchronous route that just changed who shares a project, or
-  trusted it again: stop its turns running under the other access. A turn
-  that cannot be stopped is still held to the new access by its key from its
-  next request (a locked-down one), or ends with its turn (a full-access
-  one)."""
+  trusted it again: stop its turns running under the other access, and
+  cancel a shared project's waits (``cancel_waits``). A turn that cannot be
+  stopped is still held to the new access by its key from its next request (a
+  locked-down one), or ends with its turn (a full-access one)."""
   from anyio import from_thread
   from app.database import SessionLocal
 
@@ -250,6 +298,11 @@ def sharing_changed(project_id: str) -> None:
       log.warning("a running chat of project %s could not be stopped", project_id)
   except Exception:
     log.exception("stopping project %s's chats after a sharing change failed", project_id)
+  # Once no turn with full access is left to start another.
+  try:
+    cancel_waits(project_id)
+  except Exception:
+    log.exception("cancelling project %s's waits after a sharing change failed", project_id)
 
 
 def system_prompt(
