@@ -148,7 +148,7 @@ test('.spacer-dynamic has no CSS transition (instant height change)', () => {
 
 test('the handoff stack respects measured keyboard room and owns the only helper scroller', () => {
   const stack = ruleBody('.chat__foot .chat__waits')
-  assert.match(stack, /max-height: min\(40dvh, calc\(var\(--composer-room, 100dvh\) \* 0\.4\)\)/)
+  assert.match(stack, /--foot-list-rest: min\(40dvh, calc\(var\(--composer-room, 100dvh\) \* 0\.4\)\)/)
   assert.match(stack, /overflow-y: auto/)
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
@@ -298,10 +298,10 @@ test('jump to latest keeps its coarse-pointer target after the desktop-sized bas
 })
 
 // Above the composer, an open long Goal or an open wait must never cover the
-// transcript: the Goal label scrolls inside itself, and an open wait keeps its
+// transcript: the Goal's text scrolls inside itself, and an open wait keeps its
 // line (chevron, Stop) pinned while its details scroll (Armin, 17 Dec 2026).
-test('an open Goal label in the foot has a height limit and scrolls inside itself', () => {
-  const body = ruleBody('.chat__foot .chat__progress-step--expanded .chat__progress-step-label')
+test('the open text of a Goal has a height limit and scrolls inside itself', () => {
+  const body = ruleBody('.chat__progress-text')
   assert.match(body, /max-height:\s*min\(/)
   assert.match(body, /overflow-y:\s*auto/)
 })

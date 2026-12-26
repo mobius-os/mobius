@@ -1,6 +1,7 @@
 // The foot above the composer (Goal, helpers, waits, queued messages) with the
 // real components and CSS, for footPanels.test.js. `?waits=N`, `?helpers=N`
-// and `?queue=` (a JSON list of messages) choose what it holds. `?opening=1`
+// and `?queue=` (a JSON list of messages) choose what it holds, `?objective=` a
+// Goal without a plan. `?opening=1`
 // waits for the test: `openChat.mount()`, `.show()` once the text is ready,
 // `.queue(messages)` for messages queued later, `.edit(cid)` for the one in the
 // chat box.
@@ -44,8 +45,10 @@ const plan = { summary: { completed: 2, total: 5 }, tasks: [
   { id: 'd', title: 'Check it on a phone', status: 'pending' },
   { id: 'e', title: 'Publish it', status: 'pending' },
 ] }
-const goal = progressRailViewModel({ id: 'release', objective: 'Prepare the release', status: 'active', plan }, [])
-  .map(item => ({ ...item, icon: <Flag width={14} height={14} />, clearable: true, details: <GoalPlanDetails plan={plan} /> }))
+const objective = params.get('objective')
+const goal = progressRailViewModel({ id: 'release', objective: objective || 'Prepare the release', status: 'active', plan: objective ? undefined : plan }, [])
+  .map(item => ({ ...item, icon: <Flag width={14} height={14} />, clearable: true,
+    ...(objective ? {} : { details: <GoalPlanDetails plan={plan} /> }) }))
 const opening = params.get('opening') === '1'
 const openChat = window.openChat = {}
 

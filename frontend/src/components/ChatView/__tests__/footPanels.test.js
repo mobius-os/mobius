@@ -56,11 +56,11 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, queue = [], opening = false, ready = '.chat__waits' }) {
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits' }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
+  await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
   await page.waitForSelector(ready, { timeout: 60000 })
   return { context, page }
 }
@@ -204,6 +204,69 @@ test('the chat keeps the same room whatever is open, and gives the queue its own
       assert.ok(await resting() < reserved - 60, 'a closed queue gives its room back to the chat')
     } finally { await context.close() }
   }
+})
+
+// Chrome's scroll anchoring would hold the top of a scrolled list instead.
+test('in a full list, scrolled or not, an opened row stays put and shows what it opened', { skip }, async () => {
+  const queue = Array.from({ length: 14 }, (_, i) => ({ cid: `q${i}`, content: `${i + 1}. ${LONG}` }))
+  const LISTS = [
+    [{ waits: 9 }, '.chat__waits', '.chat__wait-summary'],
+    [{ queue, ready: '.queued' }, '.queued__items', '.queued__toggle'],
+  ]
+  for (const width of [390, 1280]) for (const [holds, list, rows] of LISTS) for (const past of [0, 80]) {
+    const { context, page } = await open({ width, height: 780, ...holds })
+    try {
+      if (holds.waits) {
+        const summary = page.locator('.chat__handoff-summary button')
+        if (await summary.count() && await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+      }
+      await settled(page)
+      const resting = () => page.evaluate(() => window.openChat.restingHeight())
+      const listTop = () => page.locator(list).evaluate(el => el.getBoundingClientRect().top)
+      await page.locator(list).evaluate((el, by) => { el.scrollTop = -by }, past)
+      const [closedTop, reserved] = [await listTop(), await resting()]
+      // The topmost row that is whole: what it opens has the least room.
+      const row = page.locator(rows).nth(await page.evaluate(([l, r]) => {
+        const top = document.querySelector(l).getBoundingClientRect().top
+        return [...document.querySelectorAll(r)].findIndex(node => node.getBoundingClientRect().top >= top)
+      }, [list, rows]))
+      const box = await row.boundingBox()
+      const at = `${list} at ${width}px, scrolled ${past}px`
+      const press = () => page.mouse.click(box.x + box.width / 3, box.y + box.height / 2)
+      await press()
+      await settled(page)
+      assert.equal(await row.getAttribute('aria-expanded'), 'true', at)
+      assert.ok(Math.abs((await row.boundingBox()).y - box.y) < 1, `${at}: the row stays put`)
+      const seen = await row.evaluate((node, l) => {
+        const opened = node.closest('.queued__row, .chat__wait-card').querySelector('.chat__foot-rise').getBoundingClientRect()
+        const { top } = document.querySelector(l).getBoundingClientRect()
+        return Math.min(opened.height, opened.bottom - top)
+      }, list)
+      assert.ok(seen > 50, `${at}: shows what it opened (${seen}px)`)
+      assert.equal(await resting(), reserved, `${at}: over the chat`)
+      await press()
+      await page.waitForFunction(([l, top]) => Math.abs(document.querySelector(l).getBoundingClientRect().top - top) < 1, [list, closedTop])
+      assert.equal(await row.getAttribute('aria-expanded'), 'false', `${at}: the same press closes it`)
+    } finally { await context.close() }
+  }
+})
+
+test('a Goal without a plan opens to its whole text over the chat', { skip }, async () => {
+  const objective = 'Prepare the release, check every screen on a phone and on a desktop, and write down what changed for the people who use it. '.repeat(2).trim()
+  const { context, page } = await open({ width: 390, height: 780, objective, ready: '.chat__progress-rail' })
+  try {
+    await settled(page)
+    const row = page.locator('.chat__progress-rail button[aria-expanded]')
+    const { y } = await row.boundingBox()
+    const reserved = await page.evaluate(() => window.openChat.restingHeight())
+    await row.click()
+    await settled(page)
+    assert.equal(await page.locator('.chat__progress-text').innerText(), objective)
+    assert.equal((await row.boundingBox()).y, y)
+    assert.equal(await page.evaluate(() => window.openChat.restingHeight()), reserved)
+    await row.click()
+    await page.waitForFunction(() => !document.querySelector('.chat__progress-text'))
+  } finally { await context.close() }
 })
 
 test('a closed queue lists only the message being edited, also while it closes', { skip }, async () => {

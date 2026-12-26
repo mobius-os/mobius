@@ -5,7 +5,7 @@
    the chat, which does not move (restingFootHeight); `reserved` content is part
    of the foot at rest, so the chat keeps room for it. */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { FOOT_SCROLLER } from './footHeight.js'
+import { FOOT_SCROLLER, growList, listHeightWithout } from './footHeight.js'
 
 // Every surface that grows with what opens inside it.
 const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
@@ -15,7 +15,7 @@ const TIMING = { easing: 'cubic-bezier(0.32, 0.72, 0, 1)', fill: 'both' }
 
 /** What moves when `region` appears: its content and everything above it in
  *  the foot travel its height, and the card itself is uncovered from the old
- *  top edge. Inside a full scroller nothing outside it moves. */
+ *  top edge. A list that is full passes on only what it grew by. */
 export function riseSteps(region) {
   const foot = region.closest('.chat__foot')
   if (!foot) return []
@@ -23,7 +23,7 @@ export function riseSteps(region) {
   const steps = [{ node: region.firstElementChild, distance }]
   for (let node = region; node && node !== foot; node = node.parentElement) {
     if (node.matches(FOOT_SCROLLER)) {
-      distance = Math.max(0, distance - (node.scrollHeight - node.clientHeight))
+      distance = Math.max(0, node.offsetHeight - listHeightWithout(node, [region]))
     }
     if (node.matches(CARD)) {
       steps.push({ node, distance, radius: getComputedStyle(node).borderTopLeftRadius })
@@ -55,6 +55,18 @@ export default function FootRise({ open, reserved = false, className = '', child
   const regionRef = useRef(null)
   const wasOpen = useRef(open)
   const running = useRef([])
+  useLayoutEffect(() => {
+    const region = regionRef.current
+    const list = region?.closest?.(FOOT_SCROLLER)
+    if (!list) return undefined
+    growList(list)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => growList(list))
+    observer?.observe(region)
+    return () => {
+      observer?.disconnect()
+      growList(list, region)
+    }
+  }, [shown])
   const stop = () => {
     for (const animation of running.current) animation.cancel()
     running.current = []

@@ -1,23 +1,18 @@
 /* ProgressRail renders the shared compact status sequence above the composer. */
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import FootRise from './FootRise.jsx'
 import { RowDismissButton } from './RowDismissButton.jsx'
 
-function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onAction }) {
-  const [labelExpanded, setLabelExpanded] = useState(false)
-  useEffect(() => setLabelExpanded(false), [item.label])
-
-  const hasDetails = !!item.details
-  const expanded = hasDetails ? detailsExpanded : labelExpanded
+function ProgressStep({ item, expanded, onToggle, onClear, onAction }) {
   const accessibleLabel = item.ariaLabel || item.label
   const title = item.title || item.label
   const clearable = !!(item.clearable && onClear)
   const actionable = !!(item.actionLabel && onAction)
   const stepModifiers = `${item.current ? ' chat__progress-step--current' : ''}${
     item.expandable ? ' chat__progress-step--toggle' : ''
-  }${labelExpanded ? ' chat__progress-step--expanded' : ''}${
+  }${
     item.tone ? ` chat__progress-step--${item.tone}` : ''
   }`
   const label = (
@@ -53,10 +48,7 @@ function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onActio
       title={expanded ? 'Collapse' : title}
       // Keep composer focus (and the soft keyboard) put when expanding.
       onPointerDown={(event) => event.preventDefault()}
-      onClick={() => {
-        if (hasDetails) onDetailsToggle?.()
-        else setLabelExpanded(value => !value)
-      }}
+      onClick={onToggle}
     >
       {label}
       <ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" />
@@ -105,13 +97,16 @@ export default function ProgressRail({
     setDetailsKey(null)
   }
   if (!items.length) return null
-  const detailItem = items.find(item => item.details)
+  const detailItem = items.find(item => item.expandable)
   const errorItem = items.find(item => item.clearError || item.actionError)
   return (
     <div className="chat__progress-rail" role="group" aria-label={ariaLabel}>
       {/* Above the step that opens it (FootRise). */}
       {detailItem && <FootRise key={`${resetKey}:${detailItem.key}`} open={detailsKey === detailItem.key}
-        className="chat__progress-details">{detailItem.details}</FootRise>}
+        className="chat__progress-details">
+        {detailItem.text && <p className="chat__progress-text">{detailItem.text}</p>}
+        {detailItem.details}
+      </FootRise>}
       {errorItem && (
         <div className="chat__progress-error" role="alert">
           {errorItem.clearError || errorItem.actionError}
@@ -121,8 +116,8 @@ export default function ProgressRail({
         <ProgressStep
           key={item.key}
           item={item}
-          detailsExpanded={detailsKey === item.key}
-          onDetailsToggle={() => setDetailsKey(current => (
+          expanded={detailsKey === item.key}
+          onToggle={() => setDetailsKey(current => (
             current === item.key ? null : item.key
           ))}
           onClear={item.clearable ? onClearItem : undefined}
