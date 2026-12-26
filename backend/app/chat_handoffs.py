@@ -8,6 +8,73 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
   from sqlalchemy.orm import Session
   from app import models
+  from app.chat import ChatLifecycleFacts
+
+
+@dataclass(frozen=True)
+class PageHandoffFacts:
+  """The Wait, park and helper facts of a page of chats, read once for the
+  whole page (``read_page_handoff_facts``) so a chat row and the Goal it
+  presents classify from the same reads instead of reading them again per
+  Goal. The classification is the per-chat one; only its reads are shared.
+
+  Presentation only: no wake, sweep or admission ever takes these.
+  """
+
+  # Chats with an owed Wait, a park or a Goal: their lifecycle rows.
+  lifecycle: dict[str, ChatLifecycleFacts]
+  # Every outstanding Wait of the page, oldest first. A page chat without an
+  # entry has none (``outstanding_wait_chat_ids`` named every chat that has).
+  waits: dict[str, list[models.ChatWait]]
+  # ``wait_handoff_facts`` of each of those Waits, by Wait id.
+  wait_facts: dict[str, dict]
+  # ``continuation_handoff_for_chat`` of each page chat that has a park.
+  parks: dict[str, dict]
+  # ``_self_resuming_helper_rows`` of each chat that may present a Goal.
+  helpers: dict[str, list[models.Delegation]]
+
+  def covers(self, chat_id: str) -> bool:
+    """Whether a Goal of this chat can classify from these facts alone."""
+    return chat_id in self.lifecycle and chat_id in self.helpers
+
+
+def read_page_handoff_facts(
+  db: Session, chat_ids: list[str], *, wait_chat_ids: set[str],
+  park_chat_ids: set[str], goal_chat_ids: set[str],
+) -> PageHandoffFacts:
+  """``PageHandoffFacts`` for a page, in a fixed number of reads. The id sets
+  are the drawer's whole-table snapshots of chats with an outstanding Wait, a
+  parked run, or a Goal that could present a handoff."""
+  from app.chat import continuation_handoff_for_chat, read_chat_lifecycle_facts
+  from app.chat_waits import (
+    outstanding_waits_by_chat, wait_delivery_pending, wait_handoff_facts, wait_resume_carriers,
+  )
+  from app.delegations import _self_resuming_helper_rows
+  waits = outstanding_waits_by_chat(db, [chat_id for chat_id in chat_ids if chat_id in wait_chat_ids])
+  owed = [row for rows in waits.values() for row in rows if wait_delivery_pending(row)]
+  goal_chats = [chat_id for chat_id in chat_ids if chat_id in goal_chat_ids]
+  lifecycle = read_chat_lifecycle_facts(db, [
+    *(row.chat_id for row in owed),
+    *(chat_id for chat_id in chat_ids if chat_id in park_chat_ids),
+    *goal_chats,
+  ])
+  carriers = wait_resume_carriers(db, owed)
+  helpers: dict[str, list[models.Delegation]] = {chat_id: [] for chat_id in goal_chats}
+  for row, _status in _self_resuming_helper_rows(db, set(goal_chats)):
+    helpers[row.parent_chat_id].append(row)
+  return PageHandoffFacts(
+    lifecycle=lifecycle,
+    waits=waits,
+    wait_facts={
+      row.id: wait_handoff_facts(db, row, facts=lifecycle.get(row.chat_id), carriers=carriers)
+      for rows in waits.values() for row in rows
+    },
+    parks={
+      chat_id: continuation_handoff_for_chat(db, chat_id, facts=lifecycle[chat_id])
+      for chat_id in chat_ids if chat_id in park_chat_ids
+    },
+    helpers=helpers,
+  )
 
 
 @dataclass(frozen=True)
@@ -196,18 +263,25 @@ class GoalHandoffs:
     return NextStepOwner("none")
 
 
-def native_goal_handoffs(db: Session, goal: models.ChatGoal) -> GoalHandoffs:
+def native_goal_handoffs(
+  db: Session, goal: models.ChatGoal, *, page: PageHandoffFacts | None = None,
+) -> GoalHandoffs:
   """Read the native handoffs of one Goal, never another Goal in its chat.
 
   A NULL-owned historical helper is included only when its immutable root is
   the Goal id; a mutable physical run link is not evidence of ownership.
   """
-  return native_handoffs(db, goal.chat_id, goal_id=goal.id)
+  return native_handoffs(db, goal.chat_id, goal_id=goal.id, page=page)
 
 
 def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
-                    root_run_id: str | None = None) -> GoalHandoffs:
-  """Native progress owned by an exact Goal or a Goal-less causal root."""
+                    root_run_id: str | None = None,
+                    page: PageHandoffFacts | None = None) -> GoalHandoffs:
+  """Native progress owned by an exact Goal or a Goal-less causal root.
+
+  ``page`` (a read-side page projection only) supplies this chat's Wait,
+  park, helper and latest-run facts when it covers an exact Goal's chat.
+  """
   if goal_id is None and root_run_id is None:
     raise ValueError("Goal-less handoffs require an exact causal root")
   from app import models, questions
@@ -215,15 +289,22 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
   from app.delegations import _self_resuming_helper_rows
   from app.chat import continuation_handoff_for_chat
 
-  latest = db.query(models.ChatRun.id, models.ChatRun.root_run_id, models.ChatRun.goal_id, models.ChatRun.status).filter(
-    models.ChatRun.chat_id == chat_id,
-  ).order_by(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()).first()
+  if page is None or goal_id is None or not page.covers(chat_id):
+    page = None
+  facts = page.lifecycle[chat_id] if page is not None else None
+  if facts is not None:
+    latest = facts.latest_run
+    pending_id = facts.chat.pending_question_id if facts.chat is not None else None
+  else:
+    latest = db.query(models.ChatRun.id, models.ChatRun.root_run_id, models.ChatRun.goal_id, models.ChatRun.status).filter(
+      models.ChatRun.chat_id == chat_id,
+    ).order_by(models.ChatRun.started_at.desc(), models.ChatRun.id.desc()).first()
+    pending_id = db.query(models.Chat.pending_question_id).filter(
+      models.Chat.id == chat_id,
+    ).scalar()
   owns_chat_attempt = (latest is not None and latest.goal_id == goal_id
     and (goal_id is not None or (latest.root_run_id or latest.id) == root_run_id))
   pending = questions.get(chat_id)
-  pending_id = db.query(models.Chat.pending_question_id).filter(
-    models.Chat.id == chat_id,
-  ).scalar()
   # Saved-card admission prevents a successor until this marker is answered
   # or cancelled; native in-turn questions carry their explicit run identity.
   card = None
@@ -238,20 +319,29 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
     from app.owner_input_requests import goal_waits_on_owner_requests
     if goal_waits_on_owner_requests(db, chat_id, goal_id):
       card = GoalCardHandoff(question_id="", kind="owner_requests")
-  wait_query = _goal_waits(db, chat_id, goal_id).filter(
-    (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
-  )
-  if goal_id is None:
-    wait_query = wait_query.filter(models.ChatWait.root_run_id == root_run_id)
-  wait_rows = wait_query.all()
-  waits = tuple(GoalWaitHandoff(
-    wait_id=saved["id"], kind=saved["kind"],
-    delivery_pending=saved["delivery_pending"],
-    resume_blocker=saved["resume_blocker"],
-  ) for saved in (serialize_wait(row, db=db) for row in wait_rows))
+  if page is not None:
+    # The same outstanding-Wait predicate as ``_goal_waits`` below.
+    waits = tuple(GoalWaitHandoff(
+      wait_id=row.id, kind=row.kind,
+      delivery_pending=page.wait_facts[row.id]["delivery_pending"],
+      resume_blocker=page.wait_facts[row.id]["resume_blocker"],
+    ) for row in page.waits.get(chat_id, ()) if row.goal_id == goal_id)
+    helper_rows = page.helpers[chat_id]
+  else:
+    wait_query = _goal_waits(db, chat_id, goal_id).filter(
+      (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
+    )
+    if goal_id is None:
+      wait_query = wait_query.filter(models.ChatWait.root_run_id == root_run_id)
+    waits = tuple(GoalWaitHandoff(
+      wait_id=saved["id"], kind=saved["kind"],
+      delivery_pending=saved["delivery_pending"],
+      resume_blocker=saved["resume_blocker"],
+    ) for saved in (serialize_wait(row, db=db) for row in wait_query.all()))
+    helper_rows = [row for row, _status in _self_resuming_helper_rows(db, {chat_id})]
   helpers = tuple(
     GoalHelperHandoff(delegation_id=row.id, kind="self_resuming")
-    for row, _status in _self_resuming_helper_rows(db, {chat_id})
+    for row in helper_rows
     if (goal_id is not None and (row.goal_id == goal_id or (
       row.goal_id is None and row.parent_root_run_id == goal_id
     ))) or (goal_id is None and row.goal_id is None
@@ -259,7 +349,9 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
   )
   park = None
   if owns_chat_attempt and latest.status in models.CONTINUATION_RUN_STATUSES:
-    projected = continuation_handoff_for_chat(db, chat_id)
+    projected = (continuation_handoff_for_chat(db, chat_id) if page is None
+      else page.parks.get(chat_id)
+      or continuation_handoff_for_chat(db, chat_id, facts=facts))
     if projected["kind"] != "none":
       park = GoalParkHandoff(
         run_id=latest.id, kind=projected["kind"], reason=projected.get("reason"),
@@ -275,18 +367,26 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
     failed_attempt=bool(owns_chat_attempt and latest.status in {"failed", "interrupted"}),
   )
 
-def goal_handoffs(db: Session, goal: models.ChatGoal, *, include_foreign_context=True) -> GoalHandoffs:
-  return replace(native_goal_handoffs(db, goal), dependencies=dependency_handoffs(
-    db, goal, include_foreign_context=include_foreign_context,
+def goal_handoffs(db: Session, goal: models.ChatGoal, *, include_foreign_context=True,
+                  page: PageHandoffFacts | None = None) -> GoalHandoffs:
+  """``page`` is as for ``native_handoffs``."""
+  facts = page.lifecycle.get(goal.chat_id) if page is not None else None
+  return replace(native_goal_handoffs(db, goal, page=page), dependencies=dependency_handoffs(
+    db, goal, include_foreign_context=include_foreign_context, facts=facts,
   ))
 
 
-def dependency_handoffs(db: Session, goal: models.ChatGoal, *,
-                        include_foreign_context=True) -> tuple[GoalDependencyHandoff, ...]:
-  """Only the cross-chat dependency handoffs of one Goal, without native reads."""
+def dependency_handoffs(db: Session, goal: models.ChatGoal, *, include_foreign_context=True,
+                        facts: ChatLifecycleFacts | None = None) -> tuple[GoalDependencyHandoff, ...]:
+  """Only the cross-chat dependency handoffs of one Goal, without native reads.
+
+  ``facts`` is as for ``goal_dependency_handoffs``.
+  """
   from app.goal_dependencies import goal_dependency_handoffs
   return tuple(
-    GoalDependencyHandoff(**item) for item in goal_dependency_handoffs(db, goal, include_foreign_context=include_foreign_context)
+    GoalDependencyHandoff(**item) for item in goal_dependency_handoffs(
+      db, goal, include_foreign_context=include_foreign_context, facts=facts,
+    )
   )
 
 

@@ -1779,6 +1779,50 @@ def requests_need_owner(requests: list[dict[str, Any]]) -> bool:
   return any(not entry.get("muted") for entry in requests)
 
 
+# How a barring card of an earlier release is named among a chat's open
+# request identities: its id is the chat's ``pending_question_id``.
+LEGACY_CARD_KIND = "question_card"
+
+
+def open_request_identities(db: Session, chats: list[models.Chat]) -> dict[str, list[dict[str, Any]]]:
+  """What `owner_requests` offers each of these chats, as identities only.
+
+  One read for every chat, oldest first per chat: each entry is ``{id, kind,
+  revision}`` (plus ``muted`` when the owner muted it), never a prompt,
+  context, option, answer or secret label. A chat whose barring card of an
+  earlier release is pending offers that card alone, as ``{id, kind:
+  "question_card", revision: None}``. ``chats`` carry ``id`` and
+  ``pending_question_id``; every chat gets a list.
+  """
+  out: dict[str, list[dict[str, Any]]] = {chat.id: [] for chat in chats}
+  unbarred = []
+  for chat in chats:
+    if chat.pending_question_id is not None:
+      out[chat.id].append({"id": chat.pending_question_id, "kind": LEGACY_CARD_KIND,
+                           "revision": None})
+    else:
+      unbarred.append(chat.id)
+  if not unbarred:
+    return out
+  rows = (
+    _shown_open(db)
+    .filter(models.OwnerInputRequest.chat_id.in_(unbarred))
+    .with_entities(models.OwnerInputRequest.id, models.OwnerInputRequest.chat_id,
+                   models.OwnerInputRequest.revision,
+                   models.OwnerInputRequest.shown_revision,
+                   models.OwnerInputRequest.muted_revision,
+                   models.OwnerInputRequest.spec_json)
+    .order_by(models.OwnerInputRequest.created_at.asc(), models.OwnerInputRequest.id.asc())
+    .all()
+  )
+  for row in rows:
+    out[row.chat_id].append({
+      "id": row.id, "kind": request_kind(row.spec_json),
+      "revision": row.revision, **({"muted": True} if is_muted(row) else {}),
+    })
+  return out
+
+
 def _entry(row: models.OwnerInputRequest, receipt: str | None,
            wait: models.ChatWait | None) -> dict[str, Any]:
   from app.owner_input_cards import restart_prompt
