@@ -55,6 +55,7 @@ export default function FootRise({ open, reserved = false, className = '', child
   const regionRef = useRef(null)
   const wasOpen = useRef(open)
   const running = useRef([])
+  const held = useRef(null)
   useLayoutEffect(() => {
     const region = regionRef.current
     const list = region?.closest?.(FOOT_SCROLLER)
@@ -75,7 +76,12 @@ export default function FootRise({ open, reserved = false, className = '', child
     if (wasOpen.current === open) return
     wasOpen.current = open
     const region = regionRef.current
-    const settle = () => (open ? stop() : setShown(false))
+    const settle = () => {
+      if (open) return stop()
+      const line = region?.nextElementSibling
+      if (line && region.closest(FOOT_SCROLLER)) held.current = { line, top: line.getBoundingClientRect().top }
+      setShown(false)
+    }
     // Tapped again on its way: turn back from where it is.
     if (running.current.length) {
       running.current[0].onfinish = settle
@@ -86,7 +92,16 @@ export default function FootRise({ open, reserved = false, className = '', child
     if (!running.current.length) settle()
   }, [open])
   // The closed end state holds until the content is gone, so nothing flashes.
-  useLayoutEffect(() => { if (!shown) stop() }, [shown])
+  useLayoutEffect(() => {
+    if (shown) return
+    stop()
+    // In a scrolled list the line may have been pinned, or the list may now be
+    // shorter: scroll it back to where it was tapped, as far as the list can.
+    const { line, top } = held.current || {}
+    held.current = null
+    const list = line?.closest(FOOT_SCROLLER)
+    if (list) list.scrollTop += line.getBoundingClientRect().top - top
+  }, [shown])
   useLayoutEffect(() => stop, [])
   if (!shown) return null
   return <div ref={regionRef} data-reserved={reserved || undefined}

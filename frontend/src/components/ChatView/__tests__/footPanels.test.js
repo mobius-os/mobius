@@ -293,6 +293,24 @@ test('opening a wait above an open one moves neither, and a closing line stays p
   } finally { await context.close() }
 })
 
+test('closing the lower of two open rows in a full, scrolled list keeps its line under the pointer', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 560, waits: 3 })
+  try {
+    const lines = page.locator('.chat__wait-card .chat__wait-summary')
+    for (const [lower, upper] of [[2, 1], [2, 0], [1, 0]]) for (const share of [0.25, 0.75]) {
+      for (const index of [lower, upper]) if (await lines.nth(index).getAttribute('aria-expanded') === 'false') await lines.nth(index).dispatchEvent('click')
+      await settled(page)
+      await page.locator('.chat__waits').evaluate((list, by) => { list.scrollTop = -(list.scrollHeight - list.clientHeight) * by }, share)
+      const { y } = await lines.nth(lower).boundingBox()
+      await lines.nth(lower).dispatchEvent('click')
+      await page.waitForFunction(() => document.querySelectorAll('.chat__wait-card > .chat__foot-rise').length === 1)
+      assert.ok(Math.abs((await lines.nth(lower).boundingBox()).y - y) <= 1, `rows ${lower} and ${upper} open, scrolled ${share}`)
+      await lines.nth(upper).dispatchEvent('click')
+      await page.waitForFunction(() => !document.querySelector('.chat__wait-card > .chat__foot-rise'))
+    }
+  } finally { await context.close() }
+})
+
 test('a Goal without a plan opens to its whole text over the chat', { skip }, async () => {
   const objective = 'Prepare the release, check every screen on a phone and on a desktop, and write down what changed for the people who use it. '.repeat(2).trim()
   const { context, page } = await open({ width: 390, height: 780, objective, ready: '.chat__progress-rail' })
