@@ -177,8 +177,8 @@ test('cold historical activity reveals once at its final height', async ({ page 
   })
   const painted = page.locator('[data-chat-surface="painted"]')
   await expect(painted.getByText('Saved answer after the activity.')).toBeVisible()
-  // A finished reply's work sits behind its one line (#2829). Opening the
-  // line shows the saved compact stretch; only opening that stretch reads its
+  // A finished reply's work sits in its one block (#2829). Opening the
+  // block shows the saved compact stretch; only opening that stretch reads its
   // detail, and that is the reveal under test.
   const line = painted.locator('.chat__reply-fold .chat__activity-header')
   await line.click()
@@ -282,7 +282,7 @@ test('a lone activity is direct and sources render as safe compact pills', async
   await expect(page.locator('[data-chat-surface="painted"]').getByText('One command should not create two disclosures.')).toBeVisible()
 
   // A finished reply's work folds into one closed line (#2829). Opened, the
-  // lone command shows directly on the line's rail: no second summary row
+  // lone command shows directly on the block's rail: no second summary row
   // wraps it, so one command still has exactly one disclosure of its own.
   const line = page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
   await expect(line).toHaveAttribute('aria-expanded', 'false')
@@ -475,15 +475,19 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   })
   await expect(page.locator('[data-chat-surface="painted"]').getByText('The answer stays visually primary.')).toBeVisible()
 
-  // A finished reply's thought and command fold into its one line (#2829).
-  // That line is the outer disclosure now, and its body is the rail the steps
-  // sit on, unheaded. The line carries no aria-controls: its steps sit in
-  // place among the reply's rows, not in one element it could name.
-  const activity = page.locator('[data-chat-surface="painted"] .chat__reply')
-  const activityHeader = activity.locator('.chat__reply-fold .chat__activity-header')
+  // A finished reply's work folds into its one block (#2829). Opened, the
+  // thought and command are the one stretch they were while it ran.
+  const line = page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
+  await expect(line).toHaveAttribute('aria-expanded', 'false')
+  const body = page.locator(`[id="${await line.getAttribute('aria-controls')}"]`)
+  await expect(body).toBeHidden()
+  await line.click()
+  // The reply's line is a full touch target on a coarse pointer (hasTouch).
+  expect((await line.boundingBox()).height).toBe(44)
+  const activity = body.locator('.chat__activity')
+  const activityHeader = activity.locator('.chat__activity-header')
   await expect(activityHeader).toHaveAttribute('aria-expanded', 'false')
-  const timeline = activity.locator('.chat__reply-fold-body')
-  await expect(timeline).toHaveCount(1)
+  const timeline = activity.locator('.chat__activity-timeline')
   await expect(timeline).toBeHidden()
   await page.waitForTimeout(250)
   expect(thinkingRequests).toBe(0)
@@ -510,8 +514,7 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   // The rail and leading type icons communicate hierarchy; activity rows carry
   // no trailing disclosure chevrons.
   await expect(activity.locator('.chat__chevron')).toHaveCount(0)
-  expect(await activity.locator('.chat__reply-fold svg').count()
-    + await timeline.locator('svg').count()).toBeGreaterThanOrEqual(3)
+  expect(await activity.locator('svg').count()).toBeGreaterThanOrEqual(3)
   const [activityBox, timelineBox, toolBox] = await Promise.all([
     activityHeader.boundingBox(),
     timeline.boundingBox(),
@@ -522,8 +525,7 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   expect(toolBox.x).toBeGreaterThan(timelineBox.x + 8)
   const thoughtToggleBox = await thoughtToggle.boundingBox()
   const toolToggleBox = await toolToggle.boundingBox()
-  // The reply's line is a full touch target on a coarse pointer (hasTouch).
-  expect(activityBox.height).toBe(44)
+  expect(activityBox.height).toBe(32)
   for (const box of [thoughtToggleBox, toolToggleBox]) {
     expect(box.height).toBeGreaterThanOrEqual(27)
     expect(box.height).toBeLessThan(33)
@@ -596,7 +598,7 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   expect(thinkingRequests).toBe(4)
   await thoughtToggle.click()
 
-  // Closing the reply's line unmounts every nested payload. Reopening restores
+  // Closing the stretch unmounts every nested payload. Reopening restores
   // each deliberate disclosure state: the thought was closed, while the tool
   // was open. The restored visible tool starts one fresh bounded preview fetch;
   // its previously loaded payload was released rather than retained offscreen.

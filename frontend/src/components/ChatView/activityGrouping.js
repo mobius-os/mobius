@@ -1,5 +1,5 @@
 import {
-  bareControlName, effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
+  effectiveToolName, isDistinctiveActivityTool, isRoutineTool, isViewedImageTool,
   serviceCallFailed,
 } from './toolActivityLabel.js'
 import { suppressedQuestionToolIndices } from './streamReducers.js'
@@ -120,34 +120,21 @@ export function foldAppActivityOperations(entries) {
   return folded
 }
 
-// A reply folds everything the agent did into one quiet line above its answer
-// (owner choice, 2026-12-23): progress messages, thinking, reads, edits and
-// commands, failed commands included. What the owner must see still stands on
-// its own: Memory lookups, pictures, messages to and from other agents,
-// notifications, helper results and a failed call to a connected service or
-// app, plus every card, error and file (those are never agent work). While
-// the reply runs, the line collects only finished steps: the current one and
-// the progress messages stay on screen until the run ends.
-const MESSAGE_CONTROLS = new Set(['send_agent_message', 'message_agent', 'read_agent_message', 'memory_search', 'memory_read'])
-
+// While the agent works, a reply shows everything as it arrives. Once the run
+// ends, its work folds into one block above the answer (owner choice,
+// 2026-12-25): progress messages, thinking and every step, including pictures
+// it looked at, Memory lookups, messages to and from other agents and helper
+// results. The answer, files, cards and errors are never agent work, so they
+// stay; so does a failed call to a connected service or app, which the owner
+// may need to act on.
 export function staysOutsideReplyFold(item) {
-  if (item?.type === 'helper_result') return true
-  if (item?.type !== 'tool' || isRoutineTool(item)) return false
-  const name = effectiveToolName(item)
-  return isDistinctiveActivityTool(item) || (name === 'PeerMessage' && !!item.peer_message) || name === 'NotifyControl'
-    || MESSAGE_CONTROLS.has(bareControlName(item.tool)) || serviceCallFailed(item)
+  return item?.type === 'tool' && !isRoutineTool(item) && serviceCallFailed(item)
 }
 
-// The step a running reply is on: the tail the stream is still writing
-// (presentAssistantActivity marks it), a tool that has not returned, or the
-// reply's last step while the stream has yet to attach (`reply_tail_held`).
-export const isLiveStep = item => !!item?.reply_activity_live || !!item?.reply_tail_held || item?.status === 'running'
-
-export function foldsIntoReplyLine(item, live = false) {
+export function foldsIntoReplyLine(item) {
   if (!isAgentWorkBlock(item) || staysOutsideReplyFold(item)) return false
-  if (live && (isLiveStep(item) || item.reply_step_held)) return false
-  // The server ends a compact run at each of those moments
-  // (chat_transcript._stands_alone). A run cached before it did stays as it is.
+  // The server ends a compact run at such a call (chat_transcript._stands_alone).
+  // A run cached before it did stays as it is.
   return item.type !== 'activity' || !(item.entries || []).some(entry => staysOutsideReplyFold(entry?.item))
 }
 
@@ -164,10 +151,18 @@ const BOOKKEEPING = new Set([
   'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'MemoryControl', 'NoteControl', 'TodoWrite',
 ])
 
+/** Another agent's message as the chat's activity shows it, not a tool call. */
+export const isTimelineMail = item => item?.type === 'tool' && item.tool === 'PeerMessage'
+  && typeof item.tool_use_id === 'string' && item.tool_use_id.startsWith('peer-')
+
+// What reached the agent while it worked. It folds with the work but is not a
+// step of it, so the block reads the same before the activity read places it.
+const isArrival = item => item.type === 'helper_result' || isTimelineMail(item)
+
 function isBookkeeping(item) {
   if (item.type === 'activity') {
+    // A saved run lists every kind of step it holds, though not every step.
     return !item.positioned_entries?.length && !!item.entries?.length
-      && (!Number.isInteger(item.tool_count) || item.tool_count === item.entries.length)
       && item.entries.every(entry => isBookkeeping(entry?.item || {}))
   }
   return item.type === 'thinking' || isRoutineTool(item) || BOOKKEEPING.has(effectiveToolName(item))
@@ -180,6 +175,7 @@ const FULL_PARAGRAPH = 160
 const isFuller = (text, last) => text.length > last.length && (text.length >= FULL_PARAGRAPH || text.includes('\n'))
 
 function foldSteps(item) {
+  if (isArrival(item)) return 0
   if (item.type !== 'activity') return 1
   const entries = item.entries || []
   const tools = Number.isInteger(item.tool_count) ? item.tool_count
@@ -193,38 +189,13 @@ function foldSteps(item) {
 const rowBlocks = message => Array.isArray(message.blocks) && message.blocks.length ? message.blocks
   : message.content ? [{ type: 'text', content: message.content, markdown_range: message.markdown_range }] : []
 
-// A running reply that is waiting for the owner's answer. An `owner_input`
-// call only records a request and returns; the agent works on.
-const asksOwner = block => (block?.type === 'question' && !block.answers)
-  || (block?.type === 'secure_input' && block.status === 'pending')
-  || (block?.type === 'tool' && block.status === 'running'
-    && ['AskUserQuestion', 'request_user_input'].includes(block.tool))
-
-// Steps started together share one row and finish in any order. A finished one
-// stays in that row until every step before it is done too; folding it from the
-// middle would split the row in two, then join it again.
-function holdBehindRunningSteps(seq) {
-  let running = false
-  for (const entry of seq) {
-    const { block } = entry
-    if (block?.type === 'text' && !block.content?.trim()) continue // an invisible separator
-    if (!isAgentWorkBlock(block) || staysOutsideReplyFold(block)) running = false
-    else if (block.status === 'running') running = true
-    else if (running && !isLiveStep(block)) entry.block = { ...block, reply_step_held: true }
-  }
-}
-
-/** The one line a reply's rows fold into, or null when nothing folds. Prose
- *  folds only once the run is over, and only when real work and then more
- *  prose follow it: the last prose (the answer), a fuller answer before a
- *  short sign-off, and prose leading into a card, an error or a
- *  Goal/Wait/continuation card stay. `live` keeps the current step out
- *  (foldsIntoReplyLine) and all prose on screen, and a step finished behind
- *  one still running in its row (`reply_step_held`); `holdTail` counts the last
- *  step as current when nothing has marked one yet. Folded prose is marked
- *  `reply_folded`; work is classified where it is drawn. `headKey` is the
- *  row that draws the line, at its first folded block. Pure. */
-export function foldFinishedReply(rows, { live = false, holdTail = false } = {}) {
+/** The one block a finished reply's rows fold into, or null when nothing folds.
+ *  Prose folds only when real work and then more prose follow it: the last
+ *  prose (the answer), a fuller answer before a short sign-off, and prose
+ *  leading into a card, an error or a Goal/Wait/continuation card stay (a note
+ *  whose work a Goal card then closed does not lead into it). Folded
+ *  prose is marked `reply_folded`; work is classified where it is drawn. Pure. */
+export function foldFinishedReply(rows) {
   const seq = []
   rows.forEach((row, at) => {
     const message = row.message
@@ -236,24 +207,16 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
     blocks.forEach((block, index) => { if (!asCard.has(index)) seq.push({ at, index, block }) })
     if (message.goal_summaries?.length || message.wait_summaries?.length) seq.push({ boundary: true })
   })
-  const held = live && holdTail && isAgentWorkBlock(seq.at(-1)?.block) ? seq.at(-1) : null
-  if (held) held.block = { ...held.block, reply_tail_held: true }
-  if (live) holdBehindRunningSteps(seq)
   // What the agent wrote between two pieces of real work is one message.
   const notes = []
   let last = ''
   let message = null
   let steps = 0
-  let head = -1
   seq.forEach(({ block, boundary }, i) => {
     if (boundary) message = null
-    else if (foldsIntoReplyLine(block, live)) {
+    else if (foldsIntoReplyLine(block)) {
       steps += foldSteps(block)
-      if (head < 0) head = i
-      if (message && !isBookkeeping(block)) message.workAfter = true
-    } else if (block?.reply_step_held) {
-      // Finished: counted now, though it waits in its row.
-      steps += foldSteps(block)
+      if (message && !isArrival(block) && !isBookkeeping(block)) message.workAfter = true
     } else if (proseOf(block).trim()) {
       if (message?.workAfter) {
         notes.push(message)
@@ -265,32 +228,28 @@ export function foldFinishedReply(rows, { live = false, holdTail = false } = {})
       message.shows ||= prose !== block.content
       message.text = `${message.text}\n${prose}`.trim()
       last = message.text
+    } else if (block?.type === 'context_compaction' || (block?.type === 'goal_history' && message?.workAfter)) {
+      // Nothing leads into a compaction marker; a note already followed by work
+      // led to that work, not to the Goal card that closed it.
     } else if (!isAgentWorkBlock(block) && block?.type !== 'text') message = null
   })
-  const folded = live ? []
-    : notes.filter(({ text, shows }) => !shows && !SHOWS_SOMETHING.test(text) && !isFuller(text, last)).flatMap(({ at }) => at)
-  if (folded.length && (head < 0 || folded[0] < head)) head = folded[0]
-  if (head < 0) return null
+  if (!steps) return null
   const marked = new Map()
-  const mark = ({ at, index }, block) => {
-    const blocks = marked.get(at) || [...rowBlocks(rows[at].message)]
-    blocks[index] = block
-    marked.set(at, blocks)
+  for (const { at, text, shows } of notes) {
+    if (shows || SHOWS_SOMETHING.test(text) || isFuller(text, last)) continue
+    for (const i of at) {
+      const { at: row, index, block } = seq[i]
+      const blocks = marked.get(row) || [...rowBlocks(rows[row].message)]
+      blocks[index] = { ...block, reply_folded: true }
+      marked.set(row, blocks)
+    }
   }
-  for (const i of folded) mark(seq[i], { ...seq[i].block, reply_folded: true })
-  for (const entry of seq) {
-    if (entry === held || entry.block?.reply_step_held) mark(entry, entry.block)
-  }
-  const visible = rows.filter(row => !row.message.hidden)
   return {
     rows: rows.map((row, at) => marked.has(at)
       ? { ...row, message: { ...row.message, blocks: marked.get(at) } } : row),
-    headKey: rows[seq[head].at].key,
     steps,
-    startedAt: visible[0].message.ts,
-    endedAt: live ? undefined : rows.at(-1).message.run_ended_ts,
-    live,
-    waiting: live && seq.some(({ block }) => asksOwner(block)),
+    startedAt: rows.find(row => !row.message.hidden).message.ts,
+    endedAt: rows.at(-1).message.run_ended_ts,
   }
 }
 
@@ -303,23 +262,11 @@ function workedFor(ms) {
   return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ''}`
 }
 
-/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps".
- *  Running, it counts up to `now` ("Working for 40s · 5 steps"); waiting on
- *  the owner it says so instead of claiming work. */
-export function replyFoldLabel({ steps, startedAt, endedAt, live = false, waiting = false }, now = Date.now()) {
+/** "Worked for 2 min · 12 steps"; without both times, "Worked · 12 steps". */
+export function replyFoldLabel({ steps, startedAt, endedAt }) {
   const count = `${steps} ${steps === 1 ? 'step' : 'steps'}`
-  if (waiting) return `Waiting for you · ${count}`
-  const verb = live ? 'Working' : 'Worked'
-  const end = live ? now : endedAt
-  const timed = Number.isFinite(startedAt) && Number.isFinite(end) && end > startedAt
-  return timed ? `${verb} for ${workedFor(end - startedAt)} · ${count}` : `${verb} · ${count}`
-}
-
-/** When a running line's label next changes: each second for the first
- *  minute, then each minute. */
-export function replyFoldTick(startedAt, now = Date.now()) {
-  const elapsed = Math.max(0, now - startedAt)
-  return elapsed < 59_500 ? 1000 - ((elapsed + 500) % 1000) : 60_000 - ((elapsed + 500) % 60_000)
+  const timed = Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt > startedAt
+  return timed ? `Worked for ${workedFor(endedAt - startedAt)} · ${count}` : `Worked · ${count}`
 }
 
 // Fold adjacent thinking/tool entries into the exact activity stretches shared

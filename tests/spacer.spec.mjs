@@ -13,7 +13,7 @@ import { test, expect } from '@playwright/test'
 import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell } from './_chatSession.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
-import { mockDeliveryReady } from './_chatTestPrerequisites.mjs'
+import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -700,25 +700,34 @@ test.describe('SSE streaming (real React path)', () => {
   })
 
   test('16b. Near-foot activity expansion holds its header while descendants churn', async ({ page }) => {
-    const events = [
-      { type: 'catch_up_done' },
-      // Put the final activity disclosure close to the viewport foot once the
-      // reader reaches physical bottom. Multiple steps make its open body tall
-      // enough that a stale FOLLOW_BOTTOM replay produces an obvious jump.
-      { type: 'text', content: 'Lead-in context. '.repeat(90) },
+    // The last reply's block of work sits close to the viewport foot once the
+    // reader reaches physical bottom. Its steps and notes make the opened body
+    // tall enough that a stale FOLLOW_BOTTOM replay produces an obvious jump.
+    const messages = [
+      { role: 'user', content: 'Near-foot disclosure test', ts: 1700000000000 },
+      { role: 'assistant', blocks: [{ type: 'text', content: 'Lead-in context. '.repeat(200) }] },
+      // A resumed run is its own reply under the same question.
+      { role: 'user', hidden: true, kind: 'continuation', content: 'Continue', ts: 1700000001000 },
+      {
+        role: 'assistant',
+        blocks: Array.from({ length: 8 }, (_, i) => [
+          { type: 'text', content: `Reading file ${i}.` },
+          { type: 'tool', tool: 'Read', tool_use_id: `step-${i}`, input: `/tmp/step-${i}.txt`, output: `step ${i} output`, status: 'done' },
+        ]).flat().concat({ type: 'text', content: 'All read.' }),
+      },
     ]
-    for (let i = 0; i < 8; i++) {
-      events.push(
-        { type: 'tool_start', tool: 'Read', input: `/tmp/step-${i}.txt` },
-        { type: 'tool_output', content: `step ${i} output` },
-        { type: 'tool_end' },
-      )
-    }
-    events.push({ type: 'done' })
 
-    await setupWithSSE(page, events)
+    await setup(page)
     await createChat(page)
-    await sendMessage(page, 'Near-foot disclosure test')
+    const chatId = await page.evaluate(() => localStorage.getItem('moebius_active_chat'))
+    await page.route(new RegExp(`/api/chats/${chatId}\\?limit=`), route => (
+      route.request().method() === 'GET'
+        ? route.fulfill({ json: { messages, total: messages.length, offset: 0, ...runtimeSnapshot() } })
+        : route.continue()
+    ))
+    await page.goto(`${BASE}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
+    const header = page.locator('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
+    await expect(header).toBeVisible({ timeout: 10000 })
     await waitForSettledAssistant(page)
 
     // Enter FOLLOW_BOTTOM through the same input→scroll sequence as a reader,
@@ -733,11 +742,9 @@ test.describe('SSE streaming (real React path)', () => {
       await new Promise(r => setTimeout(r, 300))
     })
 
-    const header = page.locator('[data-chat-surface="painted"] .chat__activity-header').last()
-    await expect(header).toBeVisible()
     const before = await page.evaluate(() => {
       const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      const b = [...document.querySelectorAll('[data-chat-surface="painted"] .chat__activity-header')].at(-1)
+      const b = document.querySelector('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
       const sr = s.getBoundingClientRect()
       return {
         top: b.getBoundingClientRect().top,
@@ -750,18 +757,18 @@ test.describe('SSE streaming (real React path)', () => {
     expect(before.relativeTop).toBeGreaterThan(before.viewport * 0.55)
     expect(before.relativeTop).toBeLessThan(before.viewport - 20)
 
-    // Simulate status/output churn inside an open live activity timeline.
+    // Simulate status/output churn inside the opened block.
     // Expansion deliberately leaves FOLLOW_BOTTOM and freezes the chosen
     // header. Repeated opens and closes must keep that same screen coordinate;
     // an open body grows below it instead of dragging the viewport to the new
     // tail, while collapse naturally restores the old physical tail.
     await page.evaluate(() => {
       window.__disclosureChurn = setInterval(() => {
-        const timeline = [...document.querySelectorAll('[data-chat-surface="painted"] .chat__activity-timeline')].at(-1)
-        if (!timeline) return
+        const body = document.querySelector('[data-chat-surface="painted"] .chat__reply-fold-body')
+        if (!body) return
         const marker = document.createElement('i')
         marker.hidden = true
-        timeline.appendChild(marker)
+        body.appendChild(marker)
         marker.remove()
       }, 5)
     })
@@ -773,7 +780,7 @@ test.describe('SSE streaming (real React path)', () => {
           requestAnimationFrame(() => requestAnimationFrame(r))))
         const after = await page.evaluate(() => {
           const s = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          const b = [...document.querySelectorAll('[data-chat-surface="painted"] .chat__activity-header')].at(-1)
+          const b = document.querySelector('[data-chat-surface="painted"] .chat__reply-fold .chat__activity-header')
           return {
             top: b.getBoundingClientRect().top,
             gap: s.scrollHeight - s.scrollTop - s.clientHeight,

@@ -7,6 +7,7 @@
 import { assistantAnchorKey } from '../../lib/chatDetailCache.js'
 import { startsFollowingTurn } from './chatRuntimeState.js'
 import { questionKey } from './questionKey.js'
+import { assistantReplyRoot } from './steerContinuity.js'
 
 
 /** Whether a regenerable stream snapshot is owned by the server's current
@@ -576,6 +577,14 @@ export function promoteAssistantStream(
   if (!Array.isArray(items) || items.length === 0) return messages
   const { content, blocks } = streamItemsToAssistantPayload(items)
   const ended = runEndedTs != null ? { run_ended_ts: runEndedTs } : {}
+  // A message sent mid-run cuts one run into several rows, and the server
+  // stamps its end on all of them. The earlier rows take it here too, or their
+  // work reads as untimed until the chat is read again.
+  const root = runEndedTs != null
+    ? assistantReplyRoot({ role: 'assistant', id: assistantMessageId }) : null
+  const withEnd = rows => root == null ? rows : rows.map(row => (
+    assistantReplyRoot(row) === root ? { ...row, ...ended } : row
+  ))
 
   const bridgeIdx = findAssistantPromotionIndex(messages, {
     assistantMessageId,
@@ -592,13 +601,13 @@ export function promoteAssistantStream(
       ...ended,
     }
     return [
-      ...messages.slice(0, bridgeIdx),
+      ...withEnd(messages.slice(0, bridgeIdx)),
       merged,
       ...messages.slice(bridgeIdx + 1),
     ]
   }
 
-  return [...messages, {
+  return [...withEnd(messages), {
     ...(assistantMessageId ? { id: assistantMessageId } : {}),
     role: 'assistant',
     content,

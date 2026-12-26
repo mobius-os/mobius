@@ -1,4 +1,4 @@
-// The live quiet-reply suites' shared page helpers (quietReplyLive*.test.js):
+// The live quiet-reply suites' shared page helpers (quietReplyLive, quietReplyBlock):
 // each suite mounts its own shell (mountedShellHarness.js) with
 // quietReply.fixture.jsx, so the suites run as separate files, in parallel, each
 // well inside the per-file limit; together they once took over 100 s as one
@@ -17,7 +17,7 @@ export function livePages(shell) {
     const errors = []
     page.on('pageerror', error => { if (!/WebSocket closed without opened/.test(error.message)) errors.push(error.message) })
     await page.goto(`${shell.origin}/shell/?chat=quiet&state=live&${query}`)
-    await page.waitForSelector('.chat__list .chat__reply', { timeout: 60000 })
+    await page.waitForSelector('.chat__list .chat__reply:visible', { timeout: 60000 })
     await settled(page)
     return { page, errors }
   }
@@ -46,14 +46,18 @@ export function snapshot(page) {
     const reply = [...list.querySelectorAll('.chat__reply')].at(-1)
     const blocks = [...reply.querySelectorAll('.chat__tools, .chat__text')]
       .filter(node => node.checkVisibility() && !node.querySelector('.chat__tools') && node.getBoundingClientRect().height > 0)
-      .map(node => ({ top: top(node), text: node.textContent.trim().slice(0, 40), line: !!node.closest('.chat__reply-fold') }))
+      .map(node => ({ top: top(node), text: node.textContent.trim().slice(0, 40) }))
     const owner = [...list.querySelectorAll('.chat__msg--user')].find(node => node.textContent.includes('dark mode switch'))
     const tidy = [...list.querySelectorAll('.chat__msg--user')].find(node => node.textContent.includes('Tidy part 3'))
     return {
       blocks, owner: top(owner), tidy: tidy && top(tidy), mode: scroller.dataset.scrollMode,
-      height: scroller.clientHeight, label: reply.querySelector('.chat__reply-fold:not([hidden]) .chat__activity-label-text')?.textContent ?? null,
+      height: scroller.clientHeight, label: reply.querySelector('.chat__reply-fold .chat__activity-label-text')?.textContent ?? null,
     }
   })
 }
 
 export const near = (a, b) => Math.abs(a - b) <= 1
+
+/** The finished reply's block line; `state` narrows it, as `[aria-expanded="true"]`. */
+export const line = (page, state = '') => page.locator(`${LINE}${state}`).first()
+export const ended = page => line(page).filter({ hasText: /^Worked for/ }).waitFor({ timeout: 30000 })

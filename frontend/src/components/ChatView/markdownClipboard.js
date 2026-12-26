@@ -458,6 +458,7 @@ export function markdownClipboardHtml(markdown, plainText) {
 
 /** React onCopy handler used by the message-level Markdown copy surface. */
 export function copyMarkdownSelection(event, markdownForBlock) {
+  if (event.defaultPrevented) return false // a surface inside this one copied it
   const selection = event.currentTarget?.ownerDocument?.getSelection?.()
   const payload = selectedMarkdownPayload(event.currentTarget, selection, markdownForBlock)
   if (!payload || !event.clipboardData) return false

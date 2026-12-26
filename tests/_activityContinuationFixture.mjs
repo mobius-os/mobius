@@ -85,53 +85,42 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
   expect(detailReads).toBe(readsBeforeAppend)
   await page.evaluate(() => window.__emitActivityFixture({ type: 'text', content: 'Verified, with every step preserved.', text_item_id: 'result' }))
   await expect(surface.getByText('Verified, with every step preserved.', { exact: true })).toBeVisible()
-  // The reply's first text folds its finished steps into one line, counting
-  // each step once on both sides of the hidden cut. The stretch the reader
-  // opened stays the same open row, in place below that line, here and once
-  // the run has ended.
+  // The answer has started and the run has not ended: nothing folds, and the
+  // stretch the reader opened stays the same open row.
   const line = surface.locator('.chat__reply-fold > .chat__activity > .chat__activity-header')
-  const opened = surface.locator('.chat__reply-fold-part > .chat__tools > .chat__activity > .chat__activity-header')
-  const checkOpened = async label => {
-    await expect(line).toHaveCount(1)
-    await expect(line).toHaveAttribute('aria-label', label)
-    await expect(line).toHaveAttribute('aria-expanded', 'false')
-    await expect(opened).toHaveCount(1)
-    await expect(opened).toHaveAttribute('aria-expanded', 'true')
-    await expect(opened).not.toHaveAttribute('aria-label', /in progress/)
-    expect(await opened.evaluate(element => element === window.__activityHeader)).toBe(true)
-    await expect(surface.locator('.chat__tool', { hasText: 'echo verify' })).toHaveCount(1)
-  }
-  await checkOpened(/^Working · 4 steps$/)
+  await expect(line).toHaveCount(0)
+  await expect(headers).toHaveCount(1)
+  await expect(headers).toHaveAttribute('aria-expanded', 'true')
+  await expect(headers).not.toHaveAttribute('aria-label', /in progress/)
+  expect(await headers.evaluate(element => element === window.__activityHeader)).toBe(true)
   expect(detailReads).toBe(readsBeforeAppend)
   messages.at(-1).blocks.push({ type: 'text', content: 'Verified, with every step preserved.' })
   runtime = { ...runtime, running: false, run_status: 'completed', runtime_revision: runtime.runtime_revision + 1 }
   await page.evaluate(() => window.__emitActivityFixture({ type: 'done' }))
-  await checkOpened(/^Worked.* · 4 steps$/)
-  // Closed, the stretch goes behind the line with the rest once the reply is
-  // drawn again.
-  await opened.click()
-  await expect(opened).toHaveAttribute('aria-expanded', 'false')
-  const openLine = async () => {
-    if (await line.getAttribute('aria-expanded') !== 'true') await line.click()
+  // Once the run ends, all its work folds into one closed block, counting each
+  // step once on both sides of the hidden cut.
+  const checkBlock = async () => {
+    await expect(line).toHaveCount(1)
+    await expect(line).toHaveAttribute('aria-label', /^Worked.* · 4 steps$/)
+    if (await line.getAttribute('aria-expanded') !== 'true') {
+      await expect(surface.locator('.chat__tool')).toHaveCount(0)
+      await line.click()
+    }
     await expect(line).toHaveAttribute('aria-expanded', 'true')
-    // A saved compact stretch keeps its own lazy disclosure inside the line,
-    // and the steps after the cut still join that one stretch.
-    const stretch = surface.locator('.chat__reply-fold-body .chat__activity-header[aria-expanded]')
-    await expect(stretch).toHaveCount(compact ? 1 : 0)
-    if (compact && await stretch.getAttribute('aria-expanded') !== 'true') await stretch.click()
-    if (compact) await expect(stretch).toHaveAttribute('aria-expanded', 'true')
-    // Opened, the steps after the cut show once each, in their order.
+    // Inside, the steps before and after the cut are still one stretch.
+    const stretch = surface.locator('.chat__reply-fold-body .chat__tools > .chat__activity > .chat__activity-header[aria-expanded]')
+    await expect(stretch).toHaveCount(1)
+    if (await stretch.getAttribute('aria-expanded') !== 'true') await stretch.click()
+    await expect(stretch).toHaveAttribute('aria-expanded', 'true')
     const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
     await expect(step('continue')).toHaveCount(1)
     await expect(step('verify')).toHaveCount(1)
     const [continued, verified] = await Promise.all([step('continue').boundingBox(), step('verify').boundingBox()])
     expect(verified.y).toBeGreaterThan(continued.y)
   }
+  await checkBlock()
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await expect(line).toHaveCount(1)
-  await expect(opened).toHaveCount(0)
-  await expect(line).toHaveAttribute('aria-label', / · 4 steps$/)
-  await openLine()
+  await checkBlock()
   return { headers, surface, detailReads }
 }
 
@@ -165,25 +154,27 @@ export async function checkActivityBoundaries(page, chat, base, { outcome = fals
   await page.route(`**/api/chats/${chat.id}/messages`, route => route.abort())
   await page.goto(`${base}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
   const surface = page.locator('[data-chat-surface="painted"]')
-  // The finished reply's six steps fold into one line at its first step
-  // (#2829); the wait card stays on screen.
+  // The finished reply's six steps fold into one block that leads the reply
+  // (after what woke it); the wait card stays on screen.
   const headers = surface.locator('.chat__activity-header[aria-expanded]')
   await expect(headers).toHaveCount(1)
   const waitCard = surface.locator('.chat__wait-history')
   await expect(waitCard).toHaveCount(1)
   if (outcome) {
-    // Opened, each step shows where it happened: the outcome trails the third
-    // and fourth steps, whose row it ends, and the fifth and sixth follow it.
+    // Opened, every step is inside the block, above the outcome that ended
+    // their row; the two rows' steps stay two stretches, in order.
     await headers.click()
-    await expect(headers).toHaveAttribute('aria-expanded', 'true')
+    const stretches = surface.locator('.chat__reply-fold-body .chat__activity-header')
+    await expect(stretches).toHaveCount(2)
+    for (const at of [0, 1]) if (await stretches.nth(at).getAttribute('aria-expanded') !== 'true') await stretches.nth(at).click()
     const step = id => surface.locator('.chat__reply-fold-body .chat__tool', { hasText: `echo ${id}` })
     await expect(step('sixth')).toBeVisible()
-    const [lineBox, fourthBox, waitBox, fifthBox] = await Promise.all([
-      headers.boundingBox(), step('fourth').boundingBox(), waitCard.boundingBox(), step('fifth').boundingBox(),
+    const [lineBox, fourthBox, fifthBox, waitBox] = await Promise.all([
+      headers.first().boundingBox(), step('fourth').boundingBox(), step('fifth').boundingBox(), waitCard.boundingBox(),
     ])
     expect(fourthBox.y).toBeGreaterThanOrEqual(lineBox.y + lineBox.height)
-    expect(waitBox.y).toBeGreaterThanOrEqual(fourthBox.y + fourthBox.height)
-    expect(fifthBox.y).toBeGreaterThanOrEqual(waitBox.y + waitBox.height)
+    expect(fifthBox.y).toBeGreaterThanOrEqual(fourthBox.y + fourthBox.height)
+    expect(waitBox.y).toBeGreaterThanOrEqual(fifthBox.y + fifthBox.height)
   } else {
     const firstBox = await headers.first().boundingBox()
     const waitBox = await waitCard.boundingBox()

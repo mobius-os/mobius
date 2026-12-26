@@ -1,6 +1,6 @@
-// When a reply finishes, its progress messages fold into the line above its
-// answer, which already holds its finished steps (foldFinishedReply). That
-// switch must not move the reader away from what they read. The
+// While the agent works, all its work shows; when it finishes, the work folds
+// into one block above the answer (foldFinishedReply). That switch must not
+// move the reader away from what they read. The
 // real App and scroll controller run in Chromium over an in-page fake backend
 // (quietReply.fixture.jsx): the reply streams up to its answer, then the run
 // ends. On a desktop and a phone-sized window:
@@ -78,12 +78,12 @@ for (const viewport of SIZES) {
       await wheel(page, 4000)
       const before = await measure(page, ANSWER)
       assert.equal(before.mode, 'FOLLOW_BOTTOM', 'the reader follows the tail')
-      assert.equal(before.folded, true, 'finished steps are in the line while the reply runs')
-      assert.equal(before.progressShown, true, 'progress messages stay on screen while it runs')
+      assert.equal(before.folded, false, 'nothing folds while the reply runs')
+      assert.equal(before.progressShown, true, 'its work is on screen')
       await finish(page)
       const after = await measure(page, ANSWER)
       const owner = await measure(page, 'dark mode switch')
-      assert.equal(after.progressShown, false, 'the progress messages fold into the line')
+      assert.equal(after.progressShown, false, 'the work folds into the block')
       assert.equal(after.mode, 'FOLLOW_BOTTOM', 'the reader still follows the tail')
       assert.ok(Math.abs(owner.top - 4) <= 2, `the exchange shows from the owner's message (${owner.top})`)
       assert.ok(after.top > owner.top && after.top < viewport.height - 120, `the answer is in full view (${after.top})`)
@@ -98,7 +98,7 @@ for (const viewport of SIZES) {
     try {
       await wheel(page, 4000)
       const before = await measure(page, 'dark mode switch')
-      assert.equal(before.folded, true)
+      assert.equal(before.folded, false)
       await finish(page)
       const after = await measure(page, 'dark mode switch')
       assert.equal(after.folded, true)
@@ -128,8 +128,46 @@ for (const viewport of SIZES) {
   })
 }
 
+// A message sent mid-run leaves two parts of the reply, which fold together
+// when the run ends.
 for (const viewport of SIZES) {
-  test(`opening and closing the line keeps it in place, by keyboard (${viewport.width}px)`, { skip }, async () => {
+  test(`two parts folding at once lose no reader (${viewport.width}px)`, { skip }, async () => {
+    const query = '&long=1&cut=22'
+    const following = await openLive(viewport, query)
+    const back = await openLive(viewport, query)
+    try {
+      await wheel(following.page, 4000)
+      assert.equal((await measure(following.page, ANSWER)).mode, 'FOLLOW_BOTTOM')
+      for (const { page } of [following, back]) {
+        assert.equal(await page.locator('.chat__reply-fold:visible').count(), 0, 'nothing has folded yet')
+      }
+      await finish(following.page)
+      const answer = await measure(following.page, ANSWER)
+      assert.equal(answer.mode, 'FOLLOW_BOTTOM', 'the reader still follows the tail')
+      assert.ok(answer.top > 0 && answer.top < viewport.height - 120, `the answer is in full view (${answer.top})`)
+
+      // Reading the message they sent, with folding work above and below it.
+      const sent = back.page.locator('.chat__msg--user:visible', { hasText: 'Keep the switch small' })
+      await wheel(back.page, 4000)
+      const box = await sent.boundingBox()
+      await wheel(back.page, box.y - viewport.height / 3)
+      const before = await measure(back.page, 'Keep the switch small')
+      assert.notEqual(before.mode, 'FOLLOW_BOTTOM', 'the reader has left the tail')
+      await finish(back.page)
+      const after = await measure(back.page, 'Keep the switch small')
+      // The steps at the top of their view fold away, so what follows moves up.
+      assert.ok(after.top >= 0 && after.top <= before.top + 1,
+        `the message they were reading stays in view, no lower (${before.top} -> ${after.top})`)
+      assert.deepEqual([...following.errors, ...back.errors], [])
+    } finally {
+      await following.page.close()
+      await back.page.close()
+    }
+  })
+}
+
+for (const viewport of SIZES) {
+  test(`opening and closing the block keeps its line in place, by keyboard (${viewport.width}px)`, { skip }, async () => {
     const page = await shell.browser.newPage({ viewport })
     const errors = []
     page.on('pageerror', error => { if (!/WebSocket closed without opened/.test(error.message)) errors.push(error.message) })
@@ -140,8 +178,10 @@ for (const viewport of SIZES) {
       await wheel(page, -viewport.height / 3)
       const line = page.locator('.chat__reply-fold .chat__activity-header')
       const top = async () => (await line.boundingBox()).y
-      const before = await top()
+      // Focusing a line that is off screen brings it into view first.
       await line.focus()
+      await settled(page)
+      const before = await top()
       await page.keyboard.press('Enter')
       await page.waitForFunction(() => document.querySelector('.chat__reply-fold-body:not([hidden])'))
       await settled(page)

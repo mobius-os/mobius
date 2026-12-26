@@ -119,27 +119,12 @@ const namespacedEntries = (entries, namespace) => entries.map(entry => ({
   idx: namespace == null ? entry.idx : `${namespace}:${entry.idx}`,
 }))
 
-/** A saved reply's entries, with the messages and helper results recorded
- *  inside a compact run (its `positioned_entries`) beside it instead: they
- *  stand on their own next to the reply's line, and the run's steps fold into
- *  it, as both do live. The run is a sample of its steps, so a moment from its
- *  middle stands after it. Pure. */
-export function standMomentsBesideRuns(entries) {
-  return entries.flatMap(entry => {
-    const moments = mergePositionedActivityEntries([], entry?.item?.positioned_entries)
-    if (!moments.length) return [entry]
-    const { positioned_entries: _moments, ...item } = entry.item
-    const leads = moment => Number.isInteger(item.start) && moment.positionIndex <= item.start
-    return [...moments.filter(leads), { ...entry, item }, ...moments.filter(moment => !leads(moment))]
-  })
-}
-
 /** Compact activity blocks are storage/render optimization boundaries, not
  * conversation boundaries. When several saved assistant fragments meet with
  * no prose or card between them, represent their adjacent compact/raw runs as
  * one disclosure while retaining every lazy-detail range for expansion.
- * `folding`: the reply draws one line, and what stands outside it (messages,
- * helper results, a failed service call) keeps its own row between runs. */
+ * `folding`: a finished reply's work folds into one block, and what stands
+ * outside it (a failed service call) keeps its own row between runs. */
 export function mergeAdjacentCompactActivityEntries(entries = [], { folding = false } = {}) {
   // Providers can persist empty text separators at stream-cut boundaries.
   // They are already invisible to groupActivityRuns and must not split the
@@ -204,7 +189,6 @@ export function mergeAdjacentCompactActivityEntries(entries = [], { folding = fa
         type: 'activity',
         activity_id: run[0].item.activity_id || assistantBlockKey(run[0].item, run[0].idx),
         reply_activity_live: run.some(entry => entry.item.reply_activity_live),
-        reply_tail_held: run.some(entry => entry.item.reply_tail_held),
         entries: segments.flatMap(segment => segment.entries),
         detail_segments: segments,
         activity_sources: run
