@@ -3,11 +3,14 @@ read with the owner's whole reach. The project's room never gets them or their
 answers; the owner still sees and answers them, and an agent they trust again
 gets them back."""
 
+import re
+
 import pytest
 
 from app import models, owner_input_requests as requests, project_agent_access, transcript_rows
 from app.chat_writer import AppendPending, get_writer
 from app.compaction_context import compaction_context
+from app.routes.chats_stream import _content_with_uploads
 from tests.goal_fixtures import persist_goal_fixture
 from tests.owner_input_fixtures import item
 from tests.test_project_agent_access import (
@@ -35,11 +38,15 @@ def _ask(db, chat, key, run_id, prompt=ASKED, **more):
   return row
 
 
-def _answer(chat, *answers):
+def _answer(chat, *answers, files=()):
+  """The owner's answers, queued as the route does; ``files`` name them by position."""
+  attachments = [{"name": name, "request_id": given["request_id"]}
+                 for given, name in zip(answers, files)]
   get_writer().submit(AppendPending(
     chat_id=chat.id, front=True, owner_answers=list(answers), owner_input=True,
-    user_msg={"role": "user", "hidden": True, "kind": "continuation",
-              "continuation_reason": "question_answer", "content": ""},
+    user_msg={"role": "user", "hidden": True, "kind": "continuation", "attachments": attachments,
+              "continuation_reason": "question_answer",
+              "content": _content_with_uploads(chat, "", attachments)},
   )).result(timeout=5)
 
 
@@ -158,6 +165,106 @@ async def test_an_answer_to_a_turn_ending_card_from_before_sharing_stays_private
   assert "from before this project was shared" in told["user_message"]
 
 
+def _upload(client, auth, chat, name):
+  sent = client.post(f"/api/chats/{chat.id}/uploads", headers=auth,
+                     files=[("files", (name, name.encode(), "text/plain"))])
+  assert sent.status_code == 200, sent.text
+
+
+def _given(call):
+  """The files a room's agent can open; its messages list no others."""
+  folder = call["app_room"].uploads
+  assert str(folder) in call["app_room"].fence_args() and folder.name != "uploads"
+  names = {path.name for path in folder.iterdir()}
+  listed = re.findall(r"^- (\S+) → (\S+) \(text/plain, ", call["user_message"], re.MULTILINE)
+  assert all(path == str(folder / name) and name in names for name, path in listed)
+  assert all((folder / name).read_text() == name for name in names)
+  return names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("together", [False, True])
+async def test_a_file_answering_an_earlier_request_stays_private(
+  client, auth, db, monkeypatch, together,
+):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  _ask(db, chat, "secret-open", _run(db, chat))
+  _share(client, auth, project["id"])
+  await _run_turn(chat.id, monkeypatch)
+  _ask(db, chat, "colour", _room_run(db, chat), prompt="Which colour?")
+  for name in ("SECRET.txt", "blue.txt"):
+    _upload(client, auth, chat, name)
+
+  db.expire_all()
+  chat = db.get(models.Chat, chat.id)
+  secret, colour = item("secret-open", text=TYPED), item("colour", text="Blue")
+  if together:
+    _answer(chat, secret, colour, files=["SECRET.txt", "blue.txt"])
+  else:
+    _answer(chat, secret, files=["SECRET.txt"])
+    told = await _run_turn(chat.id, monkeypatch, queued=True)
+    assert "SECRET" not in _told(told) and _given(told) == set()
+    db.expire_all()
+    _answer(db.get(models.Chat, chat.id), colour, files=["blue.txt"])
+  told = await _run_turn(chat.id, monkeypatch, queued=True)
+  assert "SECRET" not in _told(told) and _given(told) == {"blue.txt"}
+  assert "- blue.txt → " in told["user_message"] and "> Blue" in told["user_message"]
+  later = await _run_turn(chat.id, monkeypatch)
+  assert "SECRET" not in _told(later) and _given(later) == {"blue.txt"}
+
+
+@pytest.mark.asyncio
+async def test_a_file_sent_before_sharing_stays_private(client, auth, db, monkeypatch):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+
+  async def send(name, cid):
+    _upload(client, auth, chat, name)
+    db.expire_all()
+    files = [{"name": name}, {"name": "../../../outside.txt"}]
+    get_writer().submit(AppendPending(chat_id=chat.id, user_msg={
+      "role": "user", "cid": cid, "ts": 5, "attachments": files,
+      "content": _content_with_uploads(db.get(models.Chat, chat.id), "Read it.", files),
+    })).result(timeout=5)
+    return await _run_turn(chat.id, monkeypatch, queued=True)
+
+  assert "SECRET.txt" in (await send("SECRET.txt", "before"))["user_message"]
+  member = _share(client, auth, project["id"])
+  shared = await send("plan.txt", "after")
+  assert "SECRET" not in _told(shared) and _given(shared) == {"plan.txt"}
+  assert "- plan.txt → " in shared["user_message"]
+  _upload(client, auth, chat, "draft.txt")
+  assert _given(await _run_turn(chat.id, monkeypatch)) == {"plan.txt"}
+  _unshare(client, auth, project["id"], member)
+  _trust(client, auth, project["id"])
+  assert "/uploads/SECRET.txt" in (await send("last.txt", "again"))["user_message"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_sent_into_a_running_turn_is_given_to_the_room(client, auth, db, monkeypatch):
+  from app.room_files import steered_into_room
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  _upload(client, auth, chat, "SECRET.txt")
+  _upload(client, auth, chat, "plan.txt")
+  db.expire_all()
+  chat = db.get(models.Chat, chat.id)
+  chat.uploads = [{**entry, "claimed": True} for entry in chat.uploads]
+  db.commit()
+  files = [{"name": "plan.txt"}]
+  row = {"role": "user", "attachments": files, "content": _content_with_uploads(chat, "This one.", files)}
+  assert steered_into_room(db, chat.id, [row], row["content"]) == row["content"]
+
+  _share(client, auth, project["id"])
+  room = (await _run_turn(chat.id, monkeypatch))["app_room"]
+  db.expire_all()
+  steered = steered_into_room(db, chat.id, [row], row["content"])
+  assert "SECRET" not in steered and f"→ {room.uploads / 'plan.txt'} (" in steered
+  assert "attached to this message" in steered
+  assert [path.name for path in room.uploads.iterdir()] == ["plan.txt"]
+
+
 def test_a_rooms_edits_never_reach_an_earlier_request(client, auth, db):
   project = _project(client, auth)
   chat = _bare_chat(db, project["id"])
@@ -195,7 +302,7 @@ def test_an_earlier_request_still_holds_its_task_without_naming_itself(client, a
   chat = _bare_chat(db, project["id"])
   run = db.get(models.ChatRun, _run(db, chat))
   run.goal_id, run.goal_objective = "goal", "Build the site"
-  persist_goal_fixture(db, run)
+  persist_goal_fixture(db, run, plan={"tasks": [{"id": "build", "title": "Build", "status": "pending"}]})
   _ask(db, chat, "secret-open", run.id, goal_id="goal")
   goal = db.get(models.ChatGoal, "goal")
   row = db.query(models.OwnerInputRequest).one()
@@ -208,6 +315,41 @@ def test_an_earlier_request_still_holds_its_task_without_naming_itself(client, a
   with pytest.raises(requests.RequestError, match="from before this project was shared") as held:
     requests.require_tasks_not_waiting_on_owner(db, goal, edits, completing=False)
   assert "secret-open" not in str(held.value)
+  with pytest.raises(requests.RequestError, match="the owner has to answer") as held:
+    requests.require_tasks_not_waiting_on_owner(db, goal, [], completing=True)
+  assert "secret-open" not in str(held.value) and "withdraw" not in str(held.value)
+
+
+def test_too_many_requests_says_which_ones_the_agent_can_withdraw(client, auth, db, monkeypatch):
+  monkeypatch.setattr(requests, "MAX_OPEN_REQUESTS", 2)
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  private = _run(db, chat)
+  _ask(db, chat, "secret-1", private)
+  _ask(db, chat, "secret-2", private, prompt="Other SECRET")
+
+  def refusal():
+    with pytest.raises(requests.RequestError, match="already has 2 open requests") as refused:
+      requests.require_can_add(db, chat.id, {"prompt": "Which colour?"})
+    return str(refused.value)
+
+  assert "withdraw or merge" in refusal()
+  _share(client, auth, project["id"])
+  assert "only the owner can answer" in refusal() and "withdraw" not in refusal()
+
+
+def test_an_earlier_approval_is_not_named_when_its_action_is_completed(client, auth, db):
+  project = _project(client, auth)
+  chat = _bare_chat(db, project["id"])
+  _ask(db, chat, "secret-approval", _run(db, chat), spec={
+    "kind": "approval", "work_key": "site:publish",
+    "options": [{"label": "Publish"}, {"label": "Not now"}]})
+  with pytest.raises(requests.RequestError, match="secret-approval"):
+    requests.require_approval_answered(db, chat.id, "site:publish")
+  _share(client, auth, project["id"])
+  with pytest.raises(requests.RequestError, match="from before this project was shared") as refused:
+    requests.require_approval_answered(db, chat.id, "site:publish")
+  assert "secret-approval" not in str(refused.value)
 
 
 @pytest.mark.asyncio

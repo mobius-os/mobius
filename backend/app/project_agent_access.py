@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -365,13 +366,16 @@ class ProjectRoom(Room):
   guest: bool = False
 
   @classmethod
-  def for_project(cls, role: AgentRole, *, guest: bool = False, **kwargs: Any) -> "ProjectRoom":
+  def for_project(
+    cls, role: AgentRole, *, uploads: Path, guest: bool = False, **kwargs: Any,
+  ) -> "ProjectRoom":
     """``for_run`` plus the download door (starting the exit, so call it
-    off the event loop)."""
+    off the event loop), with the folder of the files its agent was given
+    (``room_files.open_folder``) for the chat's uploads."""
     from app import egress_proxy
     room = cls.for_run(role, **kwargs)
     door = egress_proxy.address() if PACKAGES in role.tools else None
-    room = cls(**{**room.__dict__, "door": door, "guest": guest})
+    room = cls(**{**room.__dict__, "door": door, "guest": guest, "uploads": uploads})
     room._full_mark.unlink(missing_ok=True)  # an earlier turn's
     return room
 

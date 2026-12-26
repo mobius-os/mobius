@@ -3648,18 +3648,19 @@ def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: b
   )
 
 
-def _answers_for_room(db, chat_row, cid: str | None, content: str) -> str:
+def _message_for_room(
+  db, chat_row, cid: str | None, content: str, files: set[str],
+) -> str:
   """This turn's message as a shared project's agent gets it: an answer to a
-  request from before the project was shared leaves out both. Answers given in
-  one batch are saved as separate rows, from the one named ``cid`` on."""
-  from app.owner_input_requests import answer_for_agent
+  request from before the project was shared leaves out both, and only the
+  agent's own ``files`` are listed. Messages sent in one batch are saved as
+  separate rows, from the one named ``cid`` on."""
+  from app.room_files import text_for_room
   first = transcript_rows.client_message_seq(db, chat_row, cid) if cid else None
   if first is None:
     return content
-  for row in transcript_rows.history(chat_row)[first:]:
-    if row.get("continuation_reason") == "question_answer" and row.get("content"):
-      content = content.replace(row["content"], answer_for_agent(db, chat_row.id, row))
-  return content
+  return text_for_room(
+    db, chat_row.id, transcript_rows.history(chat_row)[first:], content, files)
 
 
 def _reseed_context(chat_id: str, resumed_context: str | None,
@@ -6997,12 +6998,15 @@ async def _run_chat_impl_with_db(
     room_project = project if room_role is not None else None
   # How many of the chat's first messages a shared project's agent never got.
   room_unseen, room_place = 0, None
+  room_files: set[str] = set()
   if room_project is not None:
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
     room_place = project_agent_access.place_in_room(
       db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
-    raw_user_message = user_message = _answers_for_room(
-      db, chat_row, messages[-1].cid, raw_user_message)
+    from app.room_files import given_files
+    room_files = given_files(db, chat_row, first=room_unseen)
+    raw_user_message = user_message = _message_for_room(
+      db, chat_row, messages[-1].cid, raw_user_message, room_files)
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -7192,7 +7196,7 @@ async def _run_chat_impl_with_db(
       # get, so it gets its own part of the conversation instead.
       compaction_brief = _conversation_since(
         db, chat_row, first=room_unseen, history_rows=len(messages) - 1,
-        without_runs=project_agent_access.runs_before_room(db, chat_row))
+        without_runs=project_agent_access.runs_before_room(db, chat_row), files=room_files)
     if compaction_brief:
       # A direct handover carries owner and assistant text word for word, so
       # a literal closing tag inside it must not end the block early.
@@ -7474,8 +7478,10 @@ async def _run_chat_impl_with_db(
       # door when its role installs packages (starting the download exit, so
       # off the event loop), and a member's own chat with guest limits.
       from app.project_agent_access import ProjectRoom
+      from app.room_files import open_folder
       app_room = await asyncio.to_thread(
         ProjectRoom.for_project, room_role, guest=room_member is not None,
+        uploads=open_folder(chat_id, room_files),
         storage_dir=Path(app_context_env["PROJECT_ROOT"]), **room_kwargs,
       )
     else:

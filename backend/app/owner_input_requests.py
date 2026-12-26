@@ -538,10 +538,14 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
     raise RequestError(f"this chat already has an open {kind} request")
   _require_distinct_prompt(db, chat_id, spec, except_id=None)
   if len(rows) >= MAX_OPEN_REQUESTS:
-    raise RequestError(
-      f"this chat already has {MAX_OPEN_REQUESTS} open requests; "
-      "withdraw or merge some before adding another"
-    )
+    own = len(open_requests(db, chat_id, for_agent=True))
+    way_out = "withdraw or merge some before adding another"
+    if own < len(rows):
+      way_out = (
+        f"{len(rows) - own} of them are from before this project was shared and only the "
+        "owner can answer those, so ask them to" + (f", or {way_out}" if own else "")
+      )
+    raise RequestError(f"this chat already has {MAX_OPEN_REQUESTS} open requests; {way_out}")
 
 
 # Results an edit names. An identical re-add or update is `unchanged`.
@@ -1104,8 +1108,10 @@ def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
     return
   state = ("is still open" if row.status == "open"
            else f"was {row.status} without the owner choosing an option")
+  known = _agent_requests(db, chat_id).filter(models.OwnerInputRequest.id == row.id).first()
+  asked = f"the approval request {row.key!r}" if known else _BEFORE_ROOM
   raise RequestError(
-    f"the approval request {row.key!r} for this action {state}; complete it "
+    f"{asked} for this action {state}; complete it "
     "only after the owner chooses an option, or release the claim"
   )
 
@@ -1684,8 +1690,12 @@ def require_tasks_not_waiting_on_owner(
   if fencing:
     listed = ", ".join(names[row.id] for row in fencing[:5])
     raise RequestError(
-      f"this Goal's tasks still wait on open owner requests ({listed}); "
-      "withdraw the ones that no longer matter before completing the Goal"
+      f"this Goal's tasks still wait on open owner requests ({listed}); " + (
+        "withdraw the ones that no longer matter before completing the Goal"
+        if all(row.id in known for row in fencing) else
+        "the owner has to answer those from before this project was shared before "
+        "the Goal can be completed, so ask them to"
+      )
     )
 
 
@@ -2505,36 +2515,40 @@ _WITHHELD_ANSWER = (
 )
 
 
-def answer_for_agent(db: Session, chat_id: str, message: dict[str, Any]) -> str:
-  """The text of an answer's continuation as the chat's agent now may read it.
+def answer_for_agent(db: Session, chat_id: str, message: dict[str, Any]) -> dict[str, Any]:
+  """An answer's continuation as the chat's agent now may read it; any other
+  message as it is.
 
-  A shared project's room gets the answers to its own turns' requests; one to
-  a request from before it (`_agent_requests`) only as that it was given. The
-  stored message stays whole for the owner and an agent they trust again.
+  A shared project's room gets the answers to its own turns' requests, with
+  their files; one to a request from before it (`_agent_requests`) only as
+  that it was given. The stored message stays whole for the owner and an agent
+  they trust again.
   """
-  content = message.get("content") or ""
   if message.get("continuation_reason") != "question_answer":
-    return content
+    return message
   from app.project_agent_access import room_runs
   runs = room_runs(db, chat_id)
   if runs is None:
-    return content
+    return message
   answers = message.get("owner_answers")
   if not answers:  # a turn-ending card, whose answer names the turn that asked
     own = db.query(models.ChatRun.id).filter(
       models.ChatRun.id == message.get("source_work_id"), models.ChatRun.id.in_(runs)).first()
-    return content if own else _WITHHELD_ANSWER
+    return message if own else {**message, "content": _WITHHELD_ANSWER, "attachments": []}
   asked = [(answer.get("asked") or {}).get("id") for answer in answers]
   known = {request_id for (request_id,) in _agent_requests(db, chat_id).filter(
     models.OwnerInputRequest.id.in_(asked)).with_entities(models.OwnerInputRequest.id)}
   given = [answer for answer, request_id in zip(answers, asked) if request_id in known]
   if len(given) == len(answers):
-    return content
-  _own_text, files, listing = content.rpartition("\n\n[Files in this session:")
-  return "\n\n".join(filter(None, (
+    return message
+  _own_text, files, listing = (message.get("content") or "").rpartition(
+    "\n\n[Files in this session:")
+  return {**message, "content": "\n\n".join(filter(None, (
     answers_message(given, owner=not any(answer.get("by") for answer in given)) if given else "",
     _WITHHELD_ANSWER,
-  ))) + files + (listing if files else "")
+  ))) + files + (listing if files else ""), "attachments": [
+    file for file in message.get("attachments") or [] if file.get("request_id") in known
+  ]}
 
 
 # ---- Following a request from another chat ----------------------------------

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -889,6 +890,7 @@ def _project_room(tmp_path, role, *tools, guest=False):
   return ProjectRoom.for_project(
     AgentRole(role, tools, ""), guest=guest, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
     storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+    uploads=tmp_path / "chat" / "uploads",
   )
 
 
@@ -1454,7 +1456,8 @@ def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeyp
   from tests.test_codex_goal_brief_hook import _run_turn
   monkeypatch.setattr(codex_sdk_runner.shutil, "which", lambda _name: "/usr/bin/codex")
   kind, role = room.split()
-  build = ProjectRoom.for_project if kind == "project" else Room.for_run
+  build = (partial(ProjectRoom.for_project, uploads=tmp_path / "chat" / "uploads")
+           if kind == "project" else Room.for_run)
   trusted = []
 
   async def discovery(codex, sdk, cwd, config, hook_overrides, *, optional=()):
@@ -1560,7 +1563,7 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
         outbox.mkdir()
         room = ProjectRoom.for_project(
           SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
-          storage_dir=workspace.folder, outbox=outbox,
+          storage_dir=workspace.folder, outbox=outbox, uploads=tmp_path / "chat" / "uploads",
         )
         return await codex_sdk_runner.run_codex_sdk_turn(
           user_message="Add to the plan.", session_id=None, system_prompt="Work.",
@@ -1809,7 +1812,7 @@ def test_a_codex_agent_in_a_room_hears_the_projects_rules_again_after_it_compact
         outbox.mkdir()
         room = ProjectRoom.for_project(
           SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
-          storage_dir=workspace.folder, outbox=outbox,
+          storage_dir=workspace.folder, outbox=outbox, uploads=tmp_path / "chat" / "uploads",
         )
         bus = _FakeBroadcast()
         bus.run_token = run.id
