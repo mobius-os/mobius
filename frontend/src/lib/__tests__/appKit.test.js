@@ -28,6 +28,13 @@ test('a section shows its description without a title', () => {
   assert.match(renderToStaticMarkup(h(Section, { description: 'Only this' })), /Only this/)
 })
 
+test('a section keeps its actions together, beside a text block that gives way', () => {
+  const html = renderToStaticMarkup(h(Section, { title: 'Lists', actions: [h('i', { key: 1 }), h('b', { key: 2 })] }))
+  assert.match(html, /<div class="m-section__titles">.*<\/div><div class="m-section__actions"><i><\/i><b><\/b><\/div>/)
+  assert.match(KIT_CSS, /\.m-section__actions \{[^}]*flex: none/)
+  assert.doesNotMatch(renderToStaticMarkup(h(Section, { title: 'Lists' })), /m-section__actions/)
+})
+
 test('the back link sits in the header\'s lead, so its tap area does not stretch', () => {
   const html = renderToStaticMarkup(h(AppHeader, { back: { label: 'Tasks', onClick() {} } }))
   assert.match(html, /<div class="m-app-header__lead"><button type="button" class="m-back" aria-label="Back to Tasks">/)

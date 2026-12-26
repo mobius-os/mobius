@@ -90,6 +90,8 @@ const KIT_CSS = css`
   .m-section + .m-section { margin-top: var(--m-space-6, 24px); }
   .m-stack > .m-section { margin-top: 0; }
   .m-section__head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--m-space-3, 12px); }
+  .m-section__titles { flex: 1; min-width: 0; }
+  .m-section__actions { display: flex; align-items: center; gap: var(--m-space-2, 8px); flex: none; }
   .m-section__title { margin: 0; font-size: var(--m-text-read, 15px); line-height: var(--m-leading-read, 24px); font-weight: var(--m-weight-semibold, 600); }
   .m-section__description { margin: 0; color: var(--muted); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
 
@@ -281,13 +283,19 @@ function Section({ title, description, actions, children, className, ...rest }) 
 		...rest,
 		children: [title || description || actions ? /* @__PURE__ */ jsxs("div", {
 			className: "m-section__head",
-			children: [/* @__PURE__ */ jsxs("div", { children: [title ? /* @__PURE__ */ jsx("h3", {
-				className: "m-section__title",
-				children: title
-			}) : null, description ? /* @__PURE__ */ jsx("p", {
-				className: "m-section__description",
-				children: description
-			}) : null] }), actions]
+			children: [/* @__PURE__ */ jsxs("div", {
+				className: "m-section__titles",
+				children: [title ? /* @__PURE__ */ jsx("h3", {
+					className: "m-section__title",
+					children: title
+				}) : null, description ? /* @__PURE__ */ jsx("p", {
+					className: "m-section__description",
+					children: description
+				}) : null]
+			}), actions ? /* @__PURE__ */ jsx("div", {
+				className: "m-section__actions",
+				children: actions
+			}) : null]
 		}) : null, children]
 	});
 }

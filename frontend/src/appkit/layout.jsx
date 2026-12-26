@@ -71,11 +71,11 @@ export function Section({ title, description, actions, children, className, ...r
     <section className={cx('m-section', className)} {...rest}>
       {title || description || actions ? (
         <div className="m-section__head">
-          <div>
+          <div className="m-section__titles">
             {title ? <h3 className="m-section__title">{title}</h3> : null}
             {description ? <p className="m-section__description">{description}</p> : null}
           </div>
-          {actions}
+          {actions ? <div className="m-section__actions">{actions}</div> : null}
         </div>
       ) : null}
       {children}
