@@ -954,28 +954,19 @@ def _steered_response(
   chat_id: str,
   pending_messages: list[dict],
   pending_revision: int,
-  *,
-  cut_deferred: bool = False,
 ) -> JSONResponse:
   """202 for a message steered into the live turn.
 
-  The live handle has admitted the durable row via `steer()`. Where the message
-  lives right now depends on whether its transcript cut has settled, and
-  `cut_deferred` states which:
-
-  Both providers now return ``cut_deferred=True``: admission is complete, but
-  the row remains in ``pending_messages`` until the live handle receives its
-  provider acknowledgement and publishes the authoritative
-  ``steered_into_turn`` cut. This keeps provider I/O outside the route's queue
-  lock while preserving an exactly-once durable reserve.
+  The live handle has admitted the durable row via `steer()`. The row remains
+  in ``pending_messages`` until the handle receives its provider acknowledgement
+  and publishes the authoritative ``steered_into_turn`` cut. This keeps provider
+  I/O outside the route's queue lock while preserving an exactly-once durable
+  reserve.
   """
-  payload = {
+  return JSONResponse(status_code=202, content={
     "status": "steered", "chat_id": chat_id,
     "pending_messages": pending_messages, "pending_revision": pending_revision,
-  }
-  if cut_deferred:
-    payload["cut_deferred"] = True
-  return JSONResponse(status_code=202, content=payload)
+  })
 
 
 def _not_steered_response(chat_id: str) -> JSONResponse:
@@ -1785,7 +1776,6 @@ async def _send_message_locked(
         # through this deferred window.
         return _steered_response(
           chat_id, list(chat.pending_messages or []), chat.pending_revision,
-          cut_deferred=True,
         )
       if body.force_steer:
         return _not_steered_response(chat_id)

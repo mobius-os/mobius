@@ -6,6 +6,7 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { appSourceQueries } from '../../hooks/queries.js'
 import { publishAppSourceChanges } from '../../lib/projectTextSave.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
+import Button from '../ui/Button.jsx'
 import ApplyAppSourceButton from './ApplyAppSourceButton.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import './Projects.css'
@@ -65,10 +66,10 @@ export default function AppSourceWorkspace({ app, onOpenApp, requiresApply = fal
           <AppIcon item={app} label={app.name} className="app-source-workspace__icon" />
           <span><strong>{app.name}</strong><small>Source</small></span>
         </div>
-        {unpublished && <ApplyAppSourceButton app={app} onError={setError} className="app-source-workspace__open" />}
-        <button type="button" className="app-source-workspace__open" onClick={onOpenApp}>
+        {unpublished && <ApplyAppSourceButton app={app} onError={setError} />}
+        <Button size="sm" variant="outline" onClick={onOpenApp}>
           Open app <ArrowUpRight size={14} aria-hidden="true" />
-        </button>
+        </Button>
       </header>
       {unpublished && <p className="project-source-notice">Saved changes require Build & update app.</p>}
       {error && <p className="projects-error" role="alert">{error}</p>}

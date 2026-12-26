@@ -44,17 +44,19 @@ export const IconButton = forwardRef(function IconButton({ label, icon, variant 
   )
 })
 
-/* Label, hint and error around any control. The control gets the ids. */
+/* Label, hint and error around one control. The control gets the ids; one
+   with an id of its own reports it, so the label still names it. */
 const FieldContext = createContext(null)
 export function Field({ label, hint, error, children, id, className }) {
   const controlId = useStableId(id, 'field')
+  const [ownId, setOwnId] = useState(null)
   const hintId = hint ? `${controlId}-hint` : undefined
   const errorId = error ? `${controlId}-error` : undefined
   const describedBy = [hintId, errorId].filter(Boolean).join(' ') || undefined
   return (
-    <FieldContext.Provider value={{ id: controlId, labelId: label ? `${controlId}-label` : undefined, describedBy, invalid: !!error }}>
+    <FieldContext.Provider value={{ id: controlId, labelId: label ? `${controlId}-label` : undefined, describedBy, invalid: !!error, setOwnId }}>
       <div className={cx('m-field', className)}>
-        {label ? <label className="m-field__label" id={`${controlId}-label`} htmlFor={controlId}>{label}</label> : null}
+        {label ? <label className="m-field__label" id={`${controlId}-label`} htmlFor={ownId ?? controlId}>{label}</label> : null}
         {children}
         {hint ? <p className="m-field__hint" id={hintId}>{hint}</p> : null}
         {error ? <p className="m-field__error" id={errorId} role="alert">{error}</p> : null}
@@ -64,6 +66,12 @@ export function Field({ label, hint, error, children, id, className }) {
 }
 function useFieldProps(rest) {
   const field = useContext(FieldContext)
+  const setOwnId = field?.setOwnId
+  useIsoLayoutEffect(() => {
+    if (!setOwnId || rest.id === undefined) return undefined
+    setOwnId(rest.id)
+    return () => setOwnId(null)
+  }, [setOwnId, rest.id])
   if (!field) return rest
   return {
     ...rest,
@@ -137,7 +145,7 @@ export const SearchField = forwardRef(function SearchField(
 
 export const Checkbox = forwardRef(function Checkbox({ label, description, className, disabled, ...rest }, ref) {
   return (
-    <label className={cx('m-check', className)} data-disabled={disabled ? '' : undefined}>
+    <label className={cx('m-check', className)}>
       <input ref={ref} type="checkbox" disabled={disabled} {...useFieldProps(rest)} />
       <span>{label}{description ? <span className="m-field__hint" style={{ display: 'block' }}>{description}</span> : null}</span>
     </label>
@@ -163,7 +171,7 @@ export function Radio({ value, label, description, disabled, className, ...rest 
   const group = useContext(RadioContext)
   const off = disabled || group?.disabled
   return (
-    <label className={cx('m-check', className)} data-disabled={off ? '' : undefined}>
+    <label className={cx('m-check', className)}>
       <input type="radio" name={group?.name} value={value} disabled={off} {...rest}
         checked={group ? group.current === value : rest.checked}
         onChange={(e) => { rest.onChange?.(e); group?.set(value) }} />
@@ -177,7 +185,7 @@ export function Radio({ value, label, description, disabled, className, ...rest 
 export const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onChange, label, description, disabled, className, onClick, 'aria-describedby': describedBy, 'aria-invalid': invalid, ...rest }, ref) {
   const [own, setOwn] = useState(defaultChecked)
   const field = useContext(FieldContext)
-  const inField = useFieldProps({ 'aria-describedby': describedBy, 'aria-invalid': invalid })
+  const inField = useFieldProps({ id: label ? undefined : rest.id, 'aria-describedby': describedBy, 'aria-invalid': invalid })
   const labelId = useStableId(undefined, 'switch')
   const on = checked !== undefined ? checked : own
   const toggle = () => { if (disabled) return; const next = !on; if (checked === undefined) setOwn(next); onChange?.(next) }
@@ -187,9 +195,11 @@ export const Switch = forwardRef(function Switch({ checked, defaultChecked = fal
         {...inField} {...rest} onClick={(e) => { e.stopPropagation(); onClick?.(e); toggle() }} />
     )
   }
-  // One handler on the row: a press on the switch itself bubbles up to it.
+  // One handler on the row: a press on the switch itself bubbles up to it. A
+  // disabled fieldset turns only the button off, so the row asks the button.
   return (
-    <div className={cx('m-switch-row', className)} data-disabled={disabled ? '' : undefined} {...rest} onClick={(e) => { onClick?.(e); toggle() }}>
+    <div className={cx('m-switch-row', className)} {...rest}
+      onClick={(e) => { onClick?.(e); if (!e.currentTarget.querySelector('.m-switch').matches(':disabled')) toggle() }}>
       <span className="m-switch-row__text" id={labelId}>
         <span style={{ display: 'block' }}>{label}</span>
         {description ? <span className="m-field__hint">{description}</span> : null}
@@ -257,7 +267,8 @@ export function SegmentedControl({ options, value, onChange, label, block, disab
    <Tabs value onChange label><Tab value="a">A</Tab>… <TabPanel value="a">…</TabPanel></Tabs>
    The panels stand inside <Tabs>. When the content is elsewhere (tabs in
    AppHeader), give `idPrefix` and the content's element role="tabpanel",
-   id `${idPrefix}-panel-${value}` and aria-labelledby `${idPrefix}-tab-${value}`.
+   id `${idPrefix}-panel-${encodeURIComponent(value)}` and aria-labelledby
+   `${idPrefix}-tab-${encodeURIComponent(value)}`.
    variant="segmented" draws the same tabs as a segmented bar (grey thumb),
    block stretches it to the full width. */
 const TabsContext = createContext(null)

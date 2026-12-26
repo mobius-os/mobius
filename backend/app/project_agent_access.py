@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app import transcript_rows
 from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
 
 log = logging.getLogger(__name__)
@@ -126,23 +127,54 @@ def unseen_messages(db: Any, chat: Any, total: int) -> int:
   an agent read with the owner's whole reach (``chat.py``): what was said
   before the project was shared or the chat was added to it, or what a branch
   copied. The chat's first turn in the room saves where that ended
-  (``start_in_room``); until then the agent has been given none of it."""
+  (``start_in_room``); until then the agent has been given none of it. A
+  reply stopped by the sharing can be saved late, above that turn's own
+  message, so the place is that message rather than the number saved."""
   access = _room_access(db, chat)
   if access is None:
     return 0
   start = chat.room_start or {}
-  return min(start["rows"], total) if start.get("access") == access else total
+  if start.get("access") != access:
+    return total
+  cid = start.get("cid")
+  asked = transcript_rows.client_message_seq(db, chat, cid) if cid else None
+  return min(start["rows"] if asked is None else asked, total)
 
 
-def start_in_room(db: Any, chat_id: str, earlier: int) -> None:
-  """An agent is about to start in the project's room, with ``earlier``
-  transcript rows before its turn's own messages. The first one since the
-  project was shared, or since the chat was added to it, saves that number."""
+def runs_before_room(db: Any, chat: Any) -> set[str]:
+  """The chat's runs from before its first one in the room. A reply of theirs
+  saved late can also land below that place."""
+  from app import models
+  first = db.get(models.ChatRun, (chat.room_start or {}).get("run") or "")
+  if first is None:
+    return set()
+  return {run_id for (run_id,) in db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == chat.id, models.ChatRun.id != first.id,
+    models.ChatRun.started_at <= first.started_at,
+  )}
+
+
+def place_in_room(
+  db: Any, chat: Any, run_id: str, earlier: int, cid: str | None,
+) -> dict[str, Any] | None:
+  """Where run ``run_id`` enters the project's room: at its own message
+  ``cid``, with ``earlier`` transcript rows before it when the turn was
+  saved; None once the chat has a place there. ``cid`` comes from the writer
+  because a late reply can move those rows at any time after that."""
+  access = _room_access(db, chat)
+  if access is None or (chat.room_start or {}).get("access") == access:
+    return None
+  return {"access": access, "rows": earlier, "run": run_id, "cid": cid}
+
+
+def start_in_room(db: Any, chat_id: str, place: dict[str, Any]) -> None:
+  """An agent is about to start in the project's room, at ``place``
+  (``place_in_room``): the chat's first since the project was shared, or
+  since the chat was added to it."""
   from app import models
   chat = db.get(models.Chat, chat_id)
-  access = _room_access(db, chat) if chat is not None else None
-  if access is not None and (chat.room_start or {}).get("access") != access:
-    chat.room_start = {"access": access, "rows": earlier}
+  if chat is not None and _room_access(db, chat) == place["access"]:
+    chat.room_start = place
     db.commit()
 
 

@@ -190,13 +190,6 @@ _RULES = (
     exact=("backend/sqlite_runtime/build.sh", "backend/sqlite_runtime/verify.py"),
     dependency_fingerprint=True,
   ),
-  _Rule(
-    "legacy_python_runtime",
-    ActivationLevel.IMAGE_REBUILD,
-    "The image-installed compatibility runtime changed.",
-    prefixes=("backend/legacy_runtime/",),
-    dependency_fingerprint=True,
-  ),
   # A protected-runtime module the frozen launcher starts from the served
   # checkout is ordinary source: the served bytes are what run, so an ordinary
   # restart reloads them. Every other file under ``backend/runtime`` stays

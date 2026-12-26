@@ -1,0 +1,28 @@
+{
+  "about": "Calls drawn beside a reply's one line, not inside it. The shell (activityGrouping.staysOutsideReplyFold) and the saved-reply projection (chat_transcript._distinctive_activity) must agree, or steps leave the line once a reply is saved. Read by tests on both sides.",
+  "stand_alone": [
+    {"tool": "mcp__mobius_control__send_agent_message", "input": "body=Ready"},
+    {"tool": "mobius_control:send_agent_message", "input": "{\"body\":\"Ready\"}"},
+    {"tool": "mcp__mobius_control__message_agent", "input": "review"},
+    {"tool": "mcp__mobius_control__read_agent_message", "input": "message_id=m1"},
+    {"tool": "mcp__mobius_control__memory_search", "input": "query=tea"},
+    {"tool": "mcp__mobius_control__memory_read", "input": "lookup_id=l1"},
+    {"tool": "mobius_control:notify_owner", "input": "{\"title\":\"Done\"}"},
+    {"tool": "mcp__mobius_connector_4_gmail__send_message", "input": "{}", "status": "failed"},
+    {"tool": "mcp__mobius_connector_4_gmail__send_message", "input": "{}", "output": "{\"isError\":true}"},
+    {"tool": "mobius_connector_4_gmail:send_message", "input": "{}", "output_exit_code": 1},
+    {"tool": "mcp__mobius_control__recipes_save_recipe", "input": "{}", "status": "failed"},
+    {"tool": "mcp__mobius_control__app_tool", "input": "{\"tool\":\"recipes_save_recipe\"}", "status": "failed"},
+    {"tool": "mcp__mobius_control__ask_parent", "input": "{}", "status": "failed"},
+    {"tool": "Read", "input": "/tmp/shot.png"}
+  ],
+  "fold": [
+    {"tool": "Bash", "input": "grep x", "output_exit_code": 1},
+    {"tool": "Edit", "input": "a.js"},
+    {"tool": "mcp__mobius_connector_4_gmail__send_message", "input": "{}", "output": "{\"id\":\"m1\"}"},
+    {"tool": "mcp__mobius_control__update_goal", "input": "{}", "status": "failed"},
+    {"tool": "mcp__mobius_control__owner_input", "input": "{\"op\":\"add\"}"},
+    {"tool": "mcp__mobius_control__recipes_save_recipe", "input": "{}"},
+    {"tool": "mcp__mobius_control__search_search", "input": "{}", "routine": true}
+  ]
+}

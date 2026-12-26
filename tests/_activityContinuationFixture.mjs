@@ -58,7 +58,7 @@ export async function checkActivityContinuation(page, chat, base, { compact = fa
   runtime = { ...runtime, active_assistant_message_id: nextId, runtime_revision: runtime.runtime_revision + 1 }
   if (!compact) await page.evaluate(({ firstId, nextId, originals, carrier }) => window.__emitActivityFixture({
     type: 'steered_into_turn', assistant_message_id: firstId, next_assistant_message_id: nextId,
-    sealed_items: originals, items: [], messages: [carrier], ts: carrier.ts,
+    sealed_items: originals, items: [], messages: [carrier],
   }), { firstId, nextId, originals, carrier })
   const current = [tool('continue', 'running')]
   await page.evaluate(current => {

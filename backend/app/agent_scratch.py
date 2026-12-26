@@ -22,12 +22,12 @@ blocks a new turn, admission sweeps once with the short start-race grace.
 import asyncio
 import logging
 import re
-import shutil
 import time
 import uuid
 from pathlib import Path
 from typing import Callable
 
+from app import agent_folders
 from app.browser_profiles import browser_session_targets_for_chat
 from app.config import agent_scratch_root
 from app.database import SessionLocal
@@ -96,15 +96,7 @@ def _detach_if_idle(chat_id: str, *, on_error: Callable[[], None] | None = None)
 
 
 def _reclaim_detached(path: Path) -> int:
-  size = 0
-  for candidate in path.rglob("*"):
-    try:
-      if candidate.is_file() and not candidate.is_symlink():
-        size += candidate.stat().st_size
-    except OSError:
-      pass
-  shutil.rmtree(path)
-  return size
+  return agent_folders.remove(path)
 
 
 async def release_if_idle(

@@ -5,9 +5,9 @@ owner-request list and for a project's chat the project's rules; the
 session's first message carried the installed skills. Provider-native
 compaction inside a running turn can summarize them all away, so each
 provider's post-compaction boundary takes them again, read fresh at that
-moment. Skills and the project's instructions and memory come back as file
-names only: providers clip long hook context, and the agent can read the
-files (`/api/skills` has the skills' descriptions).
+moment. Skills, and the project's own instructions, memory and skills, come
+back as file or folder names only: providers clip long hook context, and the
+agent can read the files (`/api/skills` has the skills' descriptions).
 
 - Claude: a ``SessionStart`` callback (source ``compact``) adds them to the
   very request that continues the compacted turn; ``PreCompact`` marks the
@@ -79,8 +79,8 @@ class CompactionContextRefresh:
 
 
 def compaction_context(db, chat_id, run_id, *, delegated, skills=False):
-  """The skills, the project's rules, the Goal brief and a top-level turn's
-  open requests, now.
+  """The skills, the project's rules, how the turn names its version of the
+  project, the Goal brief and a top-level turn's open requests, now.
 
   The lead line names where each part is read whole, so a provider that
   clips hook context still points the agent at the full reads.
@@ -89,7 +89,12 @@ def compaction_context(db, chat_id, run_id, *, delegated, skills=False):
   from app.config import get_settings
   from app.goals import turn_goal_brief
 
-  parts, reads = [], project_reminder(db, chat_id, get_settings().data_dir)
+  parts = []
+  reads, naming = project_reminder(db, chat_id, get_settings().data_dir)
+  if naming:
+    # First: nothing the agent can read again says it.
+    parts.append(naming)
+    reads.append("how this turn names its version of the project follows")
   brief = turn_goal_brief(db, chat_id, run_id, delegated=delegated)
   if brief:
     parts.append(brief)

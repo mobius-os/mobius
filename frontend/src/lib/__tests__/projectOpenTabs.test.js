@@ -25,6 +25,7 @@ test('a reload returns to the open file, the other open items, the Files level a
     activeTab: 'file:src/app.js',
     files: 'changes',
     drawer: true,
+    newChats: [],
   })
 })
 
@@ -34,7 +35,7 @@ test('a project with nothing open forgets its entry rather than keeping an empty
   rememberProjectOpenTabs(key, { tabs: ['results'], activeTab: 'results', files: null }, storage)
   rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null }, storage)
   assert.equal(storage.values.size, 0)
-  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false })
+  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false, newChats: [] })
 })
 
 test('a phone’s drawer left in front with nothing open is kept, so a reload shows the drawer again', () => {
@@ -43,7 +44,7 @@ test('a phone’s drawer left in front with nothing open is kept, so a reload sh
   rememberProjectOpenTabs(key, { tabs: ['chat:7'], activeTab: 'chat:7', files: null, drawer: true }, storage)
   rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: true }, storage)
   const restored = readProjectOpenTabs(key, storage)
-  assert.deepEqual(restored, { tabs: [], activeTab: '', files: null, drawer: true })
+  assert.deepEqual(restored, { tabs: [], activeTab: '', files: null, drawer: true, newChats: [] })
   assert.equal(hasProjectPlace(restored), true, 'a place came back, so the project does not start over')
   assert.equal(hasProjectPlace(readProjectOpenTabs(projectOpenTabsKey('never-opened'), storage)), false)
 })
@@ -79,15 +80,16 @@ test('a damaged saved value restores only well-formed open items', () => {
     activeTab: 'chat:1',
     files: null,
     drawer: false,
+    newChats: [],
   })
   storage.setItem(key, '{not json')
-  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false })
+  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false, newChats: [] })
 })
 
 test('storage that refuses writes leaves the project working, only unremembered', () => {
   const refusing = { getItem: () => null, setItem() { throw new Error('quota') }, removeItem() {} }
   assert.doesNotThrow(() => rememberProjectOpenTabs('k', { tabs: ['results'], activeTab: 'results', files: null }, refusing))
-  assert.deepEqual(readProjectOpenTabs('k', null), { tabs: [], activeTab: '', files: null, drawer: false })
+  assert.deepEqual(readProjectOpenTabs('k', null), { tabs: [], activeTab: '', files: null, drawer: false, newChats: [] })
 })
 
 test('signing out forgets every project’s open items and nothing else', () => {
@@ -119,4 +121,14 @@ test('a phone runs an artifact only in front, and keeps one chat waiting; a comp
   assert.deepEqual(loadedTabs(['artifact:a', 'artifact:b', 'chat:1'], 'chat:1', true), ['chat:1'])
   assert.deepEqual(loadedTabs(open, '', true), ['chat:1', 'file:x.md'], 'also with nothing in front')
   assert.deepEqual(loadedTabs(['chat:1', 'shared:2'], 'artifact:a', true), ['shared:2', 'artifact:a'])
+})
+
+test('new chats that are not finished come back with their tabs, and with what waits to be sent in them', () => {
+  const storage = memoryStorage()
+  const key = projectOpenTabsKey('project-1')
+  const waiting = { chatId: 'a', options: { title: 'Plan' }, text: 'Plan the beds', materialized: true }
+  const failed = { chatId: 'b', options: {}, text: null, materialized: false }
+  const closed = { chatId: 'c', options: {}, text: null, materialized: false }
+  rememberProjectOpenTabs(key, { tabs: ['chat:a', 'chat:b'], activeTab: 'chat:b', files: null, newChats: [{ ...waiting, onRetry() {} }, { ...failed, failure: 'offline' }, closed] }, storage)
+  assert.deepEqual(readProjectOpenTabs(key, storage).newChats, [waiting, failed])
 })

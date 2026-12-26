@@ -9,7 +9,9 @@ import { cx } from './internal.js'
    stays in the sentence. */
 export const Card = forwardRef(function Card({ title, children, onClick, selected, disabled, variant, className, as, ...rest }, ref) {
   const Tag = as || (onClick ? 'button' : 'div')
-  const parts = Children.toArray(children)
+  // As with a Button link: a disabled one has no address to open.
+  const inactiveLink = Tag === 'a' && !!disabled
+  const parts = Children.toArray(children).filter((part) => part !== '')
   const words = parts.filter((part) => typeof part !== 'object')
   const Body = words.length === parts.length ? 'p' : 'div'
   return (
@@ -17,7 +19,7 @@ export const Card = forwardRef(function Card({ title, children, onClick, selecte
       disabled={Tag === 'button' ? disabled : undefined} aria-disabled={Tag !== 'button' && disabled ? 'true' : undefined}
       className={cx('m-card', className)} data-interactive={onClick ? '' : undefined}
       data-selected={selected ? '' : undefined} aria-pressed={onClick && selected !== undefined ? !!selected : undefined}
-      data-variant={variant} {...rest}>
+      data-variant={variant} {...rest} {...(inactiveLink ? { href: undefined, role: 'link' } : null)}>
       {title ? <h3 className="m-card__title">{title}</h3> : null}
       {words.length ? <Body className="m-card__body">{children}</Body> : children}
     </Tag>

@@ -15,7 +15,8 @@ const EMPTY_PREVIEW = {
   expired: false,
 }
 
-async function sourceForReference(reference, signal) {
+/** The address a picture loads from, with a current media token. */
+export async function sourceForReference(reference, signal) {
   if (reference.kind === 'inline') return reference.src
   if (reference.kind === 'stored') {
     const { text } = await fetchLazyText(
@@ -40,7 +41,7 @@ async function sourceForReference(reference, signal) {
   return `${apiUrl(path)}${tokenParam}${generatedPreview}`
 }
 
-async function decodeImage(src, assignImage) {
+export async function decodeImage(src, assignImage) {
   if (!src) throw new Error('Image source unavailable')
   const image = new window.Image()
   assignImage(image)

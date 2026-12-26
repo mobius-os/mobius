@@ -46,6 +46,7 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
 import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
@@ -83,6 +84,8 @@ export default function ComposerPopover({
   chatReady = true,
   onAttachClick,
   onSlashCommandsClick,
+  // Opens an app's message-box component with the draft (lib/appExtras.js).
+  onOpenExtra,
   onChangeChatInfo,
   // Takes a model or effort pick for a New Chat whose row does not exist yet.
   onNewChatChoice = null,
@@ -120,6 +123,7 @@ export default function ComposerPopover({
   providerUsage = null,
   triggerAriaLabel = 'Chat options',
 }) {
+  const extras = useAppExtras().actions('composer')
   const wrapRef = useRef(null)
   const triggerRef = useRef(null)
   const panelRef = useRef(null)
@@ -449,6 +453,17 @@ export default function ComposerPopover({
               </div>
             )}
           </div>
+          {onOpenExtra && extras.length > 0 && (
+            <div className="composer-popover__section">
+              {extras.map(extra => (
+                <button key={extra.key} type="button" className="composer-popover__row"
+                  onClick={() => { setOpen(false); onOpenExtra(extra) }}>
+                  <span className="composer-popover__row-icon"><AppIcon item={extra.app} label={extra.app.name} className="app-extra__icon" /></span>
+                  <span className="composer-popover__row-title">{extra.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
           {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
             <div className="composer-popover__section composer-popover__section--artifacts">
               <button

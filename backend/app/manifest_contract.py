@@ -919,6 +919,12 @@ def validate_manifest_contract(manifest) -> None:
     except ValueError as exc:
       _fail(str(exc))
 
+  from app import app_contributions
+  try:
+    app_contributions.normalize(manifest)
+  except app_contributions.ContributionError as exc:
+    _fail(str(exc))
+
   permissions = manifest.get("permissions", {})
   if not isinstance(permissions, Mapping):
     _fail("Manifest `permissions` must be an object.")

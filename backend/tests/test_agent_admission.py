@@ -374,6 +374,26 @@ async def test_start_hold_ends_when_its_turn_ends_or_has_had_time_to_start():
   await admit()
 
 
+def test_a_slow_copy_stays_counted_until_it_is_made():
+  """A copy can outlast the time an agent takes to start, and its agent only
+  starts after it."""
+  now = [0.0]
+  holds = TurnStartHolds(clock=lambda: now[0])
+  slow = holds.hold(copy_bytes=500)
+  now[0] = START_HOLD_SECONDS * 4
+  assert [hold.copy_bytes for hold in holds.starting()] == [500]
+  slow.copied()
+  now[0] += START_HOLD_SECONDS - 1
+  assert [hold.copy_bytes for hold in holds.starting()] == [0]
+  now[0] += 1
+  assert holds.starting() == []
+
+  stopped = holds.hold(copy_bytes=500)
+  stopped.release()
+  stopped.copied()
+  assert holds.starting() == []
+
+
 @pytest.mark.asyncio
 async def test_resume_check_counts_starting_turns_without_taking_a_hold():
   """The continuation sweep asks before resuming; asking must not reserve."""
