@@ -47,7 +47,7 @@ Every part takes `className` and passes other props to its element.
 |---|---|
 | `Button` | `variant` `filled`/`outline`/`ghost`/`strong`, `color` (`danger`), `size` `sm`/`md`/`lg`, `block`, `loading`, `icon`, `iconEnd`, `href` |
 | `IconButton` | `label` (required, also the tooltip), `icon`, `variant` (`ghost`), `size` |
-| `Field` | `label`, `hint`, `error`; wires id, `aria-describedby`, `aria-invalid` to its child |
+| `Field` | `label`, `hint`, `error`; wires id, `aria-describedby`, `aria-invalid` to its child. Holds one control. |
 | `Input`, `Textarea` | native props; 16px on touch so phones do not zoom |
 | `Select` | `options` `[{ value, label }]` or `<option>` children |
 | `SearchField` | `value` + `onChange(text)` or `defaultValue`, `onClear`, `clearLabel`, `placeholder`, `label`. Escape clears. |
@@ -56,7 +56,7 @@ Every part takes `className` and passes other props to its element.
 | `Switch` | `checked`/`defaultChecked`, `onChange(bool)`, `label`, `description` |
 | `Slider` | `min`, `max`, `step`, `value`/`defaultValue`, `onChange(number)` |
 | `SegmentedControl` | `options` `[{ value, label, title, disabled }]`, `value`, `onChange`, `label`, `block`, `disabled` |
-| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs. `TabPanel` stands inside `Tabs`. With tabs in `AppHeader`, give `idPrefix` and mark the content yourself: `role="tabpanel"`, `id` = `prefix-panel-value`, `aria-labelledby` = `prefix-tab-value`. |
+| `Tabs` / `Tab` / `TabPanel` | `value`, `onChange`, `label`; a tab takes `title` and `aria-label`; arrows, Home and End move between tabs. `TabPanel` stands inside `Tabs`. With tabs in `AppHeader`, give `idPrefix` and mark the content yourself: `role="tabpanel"`, `id` = `prefix-panel-value`, `aria-labelledby` = `prefix-tab-value`, with `encodeURIComponent(value)` for the value. |
 
 ### Content
 | Part | Props |

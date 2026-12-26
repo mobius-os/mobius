@@ -202,7 +202,7 @@ export const KIT_CSS = css`
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
   .m-check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent-fill, var(--accent)); cursor: inherit; }
-  .m-check[data-disabled] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
+  .m-check:has(:disabled) { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-radio-group { display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; min-width: 0; }
   .m-radio-group > legend { padding: 0; margin-bottom: 4px; font-size: var(--m-text-row, 13px); font-weight: var(--m-weight-medium, 500); }
 
@@ -216,8 +216,8 @@ export const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
-  .m-switch-row[data-disabled] { cursor: not-allowed; }
-  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-switch-row:has(.m-switch:disabled) { cursor: not-allowed; }
+  .m-switch-row:has(.m-switch:disabled) .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }

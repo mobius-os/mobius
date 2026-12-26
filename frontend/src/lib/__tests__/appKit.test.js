@@ -148,7 +148,7 @@ test('disabled controls are off, and a locked search field cannot be cleared', a
   assert.doesNotMatch(html(SearchField, { value: 'x', disabled: true }), /Clear search/)
   assert.doesNotMatch(html(SearchField, { value: 'x', readOnly: true }), /Clear search/)
   assert.match(html(SegmentedControl, { disabled: true, value: 1, options: [{ value: 1, label: 'One' }] }), /aria-disabled="true".*<button[^>]*disabled=""/)
-  assert.match(html(RadioGroup, { disabled: true, 'data-a': 'b' }, h(Radio, { value: 1, label: 'One' })), /<fieldset[^>]*disabled=""[^>]*data-a="b".*<label[^>]*data-disabled/)
+  assert.match(html(RadioGroup, { disabled: true, 'data-a': 'b' }, h(Radio, { value: 1, label: 'One' })), /<fieldset[^>]*disabled=""[^>]*data-a="b".*<input[^>]*disabled=""/)
 })
 
 test('a tab and its panel find each other when the value has a space', async () => {
@@ -168,4 +168,11 @@ test('an arrow with Alt, Ctrl or Cmd stays the browser\'s', async () => {
 
 test('the 16px touch size comes after every field rule it has to beat', () => {
   assert.ok(KIT_CSS.indexOf('--m-text-input-touch') > KIT_CSS.indexOf('.m-search__input {'))
+})
+
+test('a control inside a disabled fieldset looks disabled too, and keeps an id of its own', async () => {
+  const { Field, Input } = await vite.ssrLoadModule('/src/appkit/index.js')
+  assert.match(KIT_CSS, /\.m-check:has\(:disabled\) \{ opacity/)
+  assert.match(KIT_CSS, /\.m-switch-row:has\(\.m-switch:disabled\) \.m-switch-row__text \{ opacity/)
+  assert.match(renderToStaticMarkup(h(Field, { label: 'Email', hint: 'Work' }, h(Input, { id: 'email' }))), /<input[^>]*id="email"[^>]*aria-describedby="[^"]+-hint"/)
 })

@@ -195,7 +195,7 @@ const KIT_CSS = css`
   /* Check, radio, switch, slider */
   .m-check { display: inline-flex; align-items: flex-start; gap: 10px; min-height: var(--m-touch-min, 44px); padding: 12px 0; cursor: pointer; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); }
   .m-check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent-fill, var(--accent)); cursor: inherit; }
-  .m-check[data-disabled] { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
+  .m-check:has(:disabled) { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
   .m-radio-group { display: flex; flex-direction: column; border: 0; margin: 0; padding: 0; min-width: 0; }
   .m-radio-group > legend { padding: 0; margin-bottom: 4px; font-size: var(--m-text-row, 13px); font-weight: var(--m-weight-medium, 500); }
 
@@ -209,8 +209,8 @@ const KIT_CSS = css`
   .m-switch::after { content: ""; position: absolute; inset: -11px -4px; }
   .m-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); min-height: var(--m-touch-min, 44px); cursor: pointer; }
   .m-switch-row__text { min-width: 0; }
-  .m-switch-row[data-disabled] { cursor: not-allowed; }
-  .m-switch-row[data-disabled] .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
+  .m-switch-row:has(.m-switch:disabled) { cursor: not-allowed; }
+  .m-switch-row:has(.m-switch:disabled) .m-switch-row__text { opacity: var(--m-disabled-opacity, 0.6); }
 
   .m-slider { width: 100%; min-height: var(--m-touch-min, 44px); accent-color: var(--accent-fill, var(--accent)); background: transparent; cursor: pointer; }
   .m-slider:disabled { opacity: var(--m-disabled-opacity, 0.6); cursor: not-allowed; }
@@ -703,6 +703,7 @@ const IconButton = forwardRef(function IconButton({ label, icon, variant = "ghos
 const FieldContext = createContext(null);
 function Field({ label, hint, error, children, id, className }) {
 	const controlId = useStableId(id, "field");
+	const [ownId, setOwnId] = useState(null);
 	const hintId = hint ? `${controlId}-hint` : void 0;
 	const errorId = error ? `${controlId}-error` : void 0;
 	const describedBy = [hintId, errorId].filter(Boolean).join(" ") || void 0;
@@ -711,7 +712,8 @@ function Field({ label, hint, error, children, id, className }) {
 			id: controlId,
 			labelId: label ? `${controlId}-label` : void 0,
 			describedBy,
-			invalid: !!error
+			invalid: !!error,
+			setOwnId
 		},
 		children: /* @__PURE__ */ jsxs("div", {
 			className: cx("m-field", className),
@@ -719,7 +721,7 @@ function Field({ label, hint, error, children, id, className }) {
 				label ? /* @__PURE__ */ jsx("label", {
 					className: "m-field__label",
 					id: `${controlId}-label`,
-					htmlFor: controlId,
+					htmlFor: ownId ?? controlId,
 					children: label
 				}) : null,
 				children,
@@ -740,6 +742,12 @@ function Field({ label, hint, error, children, id, className }) {
 }
 function useFieldProps(rest) {
 	const field = useContext(FieldContext);
+	const setOwnId = field?.setOwnId;
+	useIsoLayoutEffect(() => {
+		if (!setOwnId || rest.id === void 0) return void 0;
+		setOwnId(rest.id);
+		return () => setOwnId(null);
+	}, [setOwnId, rest.id]);
 	if (!field) return rest;
 	return {
 		...rest,
@@ -839,7 +847,6 @@ const SearchField = forwardRef(function SearchField({ value, defaultValue = "", 
 const Checkbox = forwardRef(function Checkbox({ label, description, className, disabled, ...rest }, ref) {
 	return /* @__PURE__ */ jsxs("label", {
 		className: cx("m-check", className),
-		"data-disabled": disabled ? "" : void 0,
 		children: [/* @__PURE__ */ jsx("input", {
 			ref,
 			type: "checkbox",
@@ -887,7 +894,6 @@ function Radio({ value, label, description, disabled, className, ...rest }) {
 	const off = disabled || group?.disabled;
 	return /* @__PURE__ */ jsxs("label", {
 		className: cx("m-check", className),
-		"data-disabled": off ? "" : void 0,
 		children: [/* @__PURE__ */ jsx("input", {
 			type: "radio",
 			name: group?.name,
@@ -910,6 +916,7 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 	const [own, setOwn] = useState(defaultChecked);
 	const field = useContext(FieldContext);
 	const inField = useFieldProps({
+		id: label ? void 0 : rest.id,
 		"aria-describedby": describedBy,
 		"aria-invalid": invalid
 	});
@@ -938,11 +945,10 @@ const Switch = forwardRef(function Switch({ checked, defaultChecked = false, onC
 	});
 	return /* @__PURE__ */ jsxs("div", {
 		className: cx("m-switch-row", className),
-		"data-disabled": disabled ? "" : void 0,
 		...rest,
 		onClick: (e) => {
 			onClick?.(e);
-			toggle();
+			if (!e.currentTarget.querySelector(".m-switch").matches(":disabled")) toggle();
 		},
 		children: [/* @__PURE__ */ jsxs("span", {
 			className: "m-switch-row__text",
