@@ -8,6 +8,7 @@ import {
   readErrorRecoveryAttempt,
   writeRefreshedRecoveryAttempt,
 } from '../../lib/errorRecovery.js'
+import { pageCodeRan, SAFE_MODE_HREF } from '../../lib/appExtras.js'
 import { reloadIfGenerationStale, safeServiceWorker } from '../../lib/shellUpdate.js'
 import RecoveryPanel from './RecoveryPanel.jsx'
 import './ErrorBoundary.css'
@@ -62,6 +63,7 @@ function CrashRecovery({ context, canAskAgent, diagnostic, headingRef, onRefresh
       refreshLabel="Refresh screen"
       onRefresh={() => { if (!repairActive) onRefresh() }}
       onAgentRepair={repair}
+      secondaryAction={pageCodeRan() ? { label: 'Open without app additions', href: SAFE_MODE_HREF } : null}
     />
   )
 }
