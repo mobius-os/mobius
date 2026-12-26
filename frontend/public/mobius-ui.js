@@ -382,6 +382,7 @@ const KIT_CSS = css`
     .m-switch[aria-checked="true"]::before { background: HighlightText; }
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
+    .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   }
 `;
 
@@ -1329,7 +1330,7 @@ function withProps(element, extra) {
 	const own = element.props;
 	const props = {};
 	for (const [key, value] of Object.entries(extra)) {
-		if (value === void 0) continue;
+		if (value === void 0 || key === "ref") continue;
 		props[key] = /^on[A-Z]/.test(key) && own[key] ? (e) => {
 			own[key](e);
 			value(e);
@@ -1341,7 +1342,28 @@ function withProps(element, extra) {
 	} : extra.ref;
 	return cloneElement(element, props);
 }
-function Modal({ open, onClose, title, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {
+function focusIsFree(box) {
+	const now = document.activeElement;
+	return !now || now === document.body || !!box?.contains(now);
+}
+function useShellBack(open, onBack) {
+	const latest = useLatest(onBack);
+	const [turn, setTurn] = useState(0);
+	useEffect(() => {
+		if (!open) return void 0;
+		let target = window.mobius?.nav?.open?.("dialog", () => {
+			target = null;
+			latest.current();
+			setTurn((n) => n + 1);
+		});
+		return () => target?.close();
+	}, [
+		open,
+		turn,
+		latest
+	]);
+}
+function Modal({ open, onClose, title, label, children, footer, placement = "auto", width = 440, initialFocus, closeLabel = "Close", className, dismissible = true, describedBy }) {
 	const ref = useRef(null);
 	const opener = useRef(null);
 	const pressed = useRef(false);
@@ -1353,6 +1375,9 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
 	}, []);
+	useShellBack(open, () => {
+		if (dismissible) onClose?.();
+	});
 	const show = useCallback((dialog) => {
 		dialog.showModal();
 		(firstFocus.current?.current || dialog.querySelector("[autofocus]") || focusables(dialog.querySelector(".m-dialog__body"))[0] || focusables(dialog)[0])?.focus({ preventScroll: true });
@@ -1367,7 +1392,7 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 	}, [open, show]);
 	useEffect(() => () => {
 		const back = opener.current;
-		if (back && back.isConnected) back.focus({ preventScroll: true });
+		if (back && back.isConnected && focusIsFree()) back.focus({ preventScroll: true });
 	}, []);
 	const handleClose = (e) => {
 		if (e.target !== e.currentTarget) return;
@@ -1378,12 +1403,16 @@ function Modal({ open, onClose, title, children, footer, placement = "auto", wid
 		}
 		const back = opener.current;
 		opener.current = null;
-		if (back && back.isConnected) requestAnimationFrame(() => back.focus({ preventScroll: true }));
+		const dialog = e.currentTarget;
+		if (back && back.isConnected) requestAnimationFrame(() => {
+			if (focusIsFree(dialog)) back.focus({ preventScroll: true });
+		});
 	};
 	return /* @__PURE__ */ jsx("dialog", {
 		ref,
 		className: "m-dialog-root",
 		"aria-labelledby": title ? titleId : void 0,
+		"aria-label": title ? void 0 : label,
 		"aria-describedby": describedBy,
 		"data-placement": placement,
 		"data-narrow": narrow ? "" : void 0,
@@ -1438,13 +1467,15 @@ function BottomSheet(props) {
 		...props
 	});
 }
-function ConfirmDialog({ open, title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", tone, onConfirm, onCancel, busy }) {
+function ConfirmDialog({ open, title, label, message, confirmLabel = "Confirm", cancelLabel = "Cancel", tone, onConfirm, onCancel, busy, className }) {
 	const cancelRef = useRef(null);
 	const messageId = useStableId(void 0, "message");
 	return /* @__PURE__ */ jsx(Modal, {
 		open,
 		onClose: onCancel,
 		title,
+		label,
+		className,
 		width: 400,
 		initialFocus: cancelRef,
 		describedBy: message ? messageId : void 0,
@@ -1481,12 +1512,14 @@ function place(anchorRect, panel, align) {
 	if (top + h > vh - 8 && anchorRect.top - gap - h >= 8) top = anchorRect.top - gap - h;
 	top = Math.max(8, Math.min(top, vh - h - 8));
 	let left = align === "end" ? anchorRect.right - w : anchorRect.left;
+	if (align === "center") left = (anchorRect.left + anchorRect.right - w) / 2;
 	left = Math.max(8, Math.min(left, vw - w - 8));
 	return {
 		top,
 		left
 	};
 }
+const PanelsContext = createContext(null);
 function Popover({ open, onClose, anchorRef, point, align = "start", children, label, role = "dialog", className, plain, onKeyDown, restoreFocus = true }) {
 	const panel = useRef(null);
 	const [pos, setPos] = useState(null);
@@ -1494,6 +1527,22 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 		onClose,
 		restoreFocus,
 		atPoint: !!point
+	});
+	const outer = useContext(PanelsContext);
+	const [inner] = useState(() => {
+		const panels = /* @__PURE__ */ new Set();
+		const add = (box) => {
+			panels.add(box);
+			const leave = outer?.add(box);
+			return () => {
+				panels.delete(box);
+				leave?.();
+			};
+		};
+		return {
+			add,
+			has: (el) => [...panels].some((box) => box.contains(el))
+		};
 	});
 	const x = point?.x;
 	const y = point?.y;
@@ -1507,12 +1556,17 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 				left: x,
 				right: x
 			} : anchorRef?.current?.getBoundingClientRect();
-			if (rect) setPos(place(rect, panel.current, align));
+			if (!rect) return;
+			const next = place(rect, panel.current, align);
+			setPos((now) => now && now.top === next.top && now.left === next.left ? now : next);
 		};
 		move();
+		const size = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => move());
+		size?.observe(panel.current);
 		window.addEventListener("resize", move);
 		document.addEventListener("scroll", move, true);
 		return () => {
+			size?.disconnect();
 			window.removeEventListener("resize", move);
 			document.removeEventListener("scroll", move, true);
 		};
@@ -1529,22 +1583,24 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 		const anchor = anchorRef?.current;
 		const back = anchor || document.activeElement;
 		const onDown = (e) => {
-			if (box?.contains(e.target) || !latest.current.atPoint && anchor?.contains(e.target)) return;
+			if (box?.contains(e.target) || inner.has(e.target) || !latest.current.atPoint && anchor?.contains(e.target)) return;
 			latest.current.onClose?.("outside");
 		};
 		if (role === "dialog" && !box?.contains(document.activeElement)) (focusables(box)[0] || box)?.focus({ preventScroll: true });
 		document.addEventListener("pointerdown", onDown, true);
+		const leave = outer?.add(box);
 		return () => {
+			leave?.();
 			document.removeEventListener("pointerdown", onDown, true);
-			const now = document.activeElement;
-			const free = !now || now === document.body || box?.contains(now);
-			if (latest.current.restoreFocus && free && back?.isConnected) back.focus({ preventScroll: true });
+			if (latest.current.restoreFocus && focusIsFree(box) && back?.isConnected) back.focus({ preventScroll: true });
 		};
 	}, [
 		open,
 		anchorRef,
 		latest,
-		role
+		role,
+		inner,
+		outer
 	]);
 	if (!open || typeof document === "undefined") return null;
 	return createPortal(/* @__PURE__ */ jsx("div", {
@@ -1578,7 +1634,10 @@ function Popover({ open, onClose, anchorRef, point, align = "start", children, l
 			}
 			onKeyDown?.(e);
 		},
-		children
+		children: /* @__PURE__ */ jsx(PanelsContext.Provider, {
+			value: inner,
+			children
+		})
 	}), layerFor(anchorRef?.current));
 }
 function MenuItems({ items, close, anchorRef }) {
@@ -1699,31 +1758,32 @@ function ContextMenu({ children, items, label = "Actions" }) {
 	})] });
 }
 const Tooltip = forwardRef(function Tooltip({ content, children, delay = 400, ...rest }, ref) {
+	const [at, setAt] = useState(null);
 	const [pos, setPos] = useState(null);
-	const [layer, setLayer] = useState(null);
+	const box = useRef(null);
 	const timer = useRef(null);
 	const id = useStableId(void 0, "tip");
 	const show = (el) => {
 		clearTimeout(timer.current);
-		timer.current = setTimeout(() => {
-			const r = el.getBoundingClientRect();
-			setLayer(layerFor(el));
-			setPos({
-				left: Math.max(8, Math.min(r.left + r.width / 2 - 60, window.innerWidth - 248)),
-				top: r.bottom + 6
-			});
-		}, delay);
+		timer.current = setTimeout(() => setAt({
+			el,
+			layer: layerFor(el)
+		}), delay);
 	};
 	const hide = () => {
 		clearTimeout(timer.current);
-		setPos(null);
+		setAt(null);
 	};
+	useLayoutEffect(() => {
+		setPos(at && box.current ? place(at.el.getBoundingClientRect(), box.current, "center") : null);
+	}, [at, content]);
 	useEffect(() => () => clearTimeout(timer.current), []);
 	const child = withProps(withProps(children, {
 		...rest,
 		ref
 	}), {
-		"aria-describedby": pos ? id : void 0,
+		"aria-describedby": at ? id : void 0,
+		title: children.props.label || children.props["aria-label"] ? "" : void 0,
 		onPointerEnter: (e) => {
 			if (e.pointerType === "mouse") show(e.currentTarget);
 		},
@@ -1736,13 +1796,17 @@ const Tooltip = forwardRef(function Tooltip({ content, children, delay = 400, ..
 			if (e.key === "Escape") hide();
 		}
 	});
-	return /* @__PURE__ */ jsxs(Fragment, { children: [child, pos && layer ? createPortal(/* @__PURE__ */ jsx("div", {
+	return /* @__PURE__ */ jsxs(Fragment, { children: [child, at ? createPortal(/* @__PURE__ */ jsx("div", {
+		ref: box,
 		id,
 		role: "tooltip",
 		className: "m-tooltip",
-		style: pos,
+		style: pos || {
+			top: -9999,
+			left: 0
+		},
 		children: content
-	}), layer) : null] });
+	}), at.layer) : null] });
 });
 
 // src/appkit/index.js

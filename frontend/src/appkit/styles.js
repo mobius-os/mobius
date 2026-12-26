@@ -388,5 +388,6 @@ export const KIT_CSS = css`
     .m-switch[aria-checked="true"]::before { background: HighlightText; }
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
+    .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   }
 `

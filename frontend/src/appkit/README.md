@@ -29,7 +29,7 @@ import { AppShell, AppHeader, Button, Card, SearchField, ListRow, EmptyState } f
 
 ## Parts
 
-Every part takes `className` and passes other props to its element.
+Every part takes `className`; the ones built on one element pass other props to it.
 
 ### Layout
 | Part | Props |
@@ -70,13 +70,13 @@ Every part takes `className` and passes other props to its element.
 ### Overlays
 | Part | Props |
 |---|---|
-| `Modal` | `open`, `onClose`, `title`, `footer`, `placement` `auto` (sheet under 520px)/`center`/`bottom`, `width`, `initialFocus`, `dismissible`. Native `<dialog>`: focus stays inside, Escape closes, focus returns. Without `onClose` (work in progress) it stays open and its × is disabled. |
+| `Modal` | `open`, `onClose`, `title`, `footer`, `placement` `auto` (sheet under 520px)/`center`/`bottom`, `width`, `initialFocus`, `dismissible`, `label` (a name when there is no `title`). Native `<dialog>`: focus stays inside, Escape and the shell's Back close, focus returns unless the app moved it. Do not add a `nav.open` of your own for it. Without `onClose` (work in progress) it stays open and its × is disabled. |
 | `BottomSheet` | `Modal` from the bottom |
-| `ConfirmDialog` | `open`, `title`, `message`, `confirmLabel`, `cancelLabel`, `tone` (`danger`), `onConfirm`, `onCancel`, `busy`. Cancel has focus first. |
+| `ConfirmDialog` | `open`, `title`, `message`, `confirmLabel`, `cancelLabel`, `tone` (`danger`), `onConfirm`, `onCancel`, `busy`, `label`. Cancel has focus first. |
 | `Popover` | `open`, `onClose`, `anchorRef` or `point`, `align`, `label`, `role`. Takes focus when it opens; opens above a dialog when its anchor is in one. |
 | `DropdownMenu` | `trigger` (an element), `items` `[{ id, label, icon, onSelect, danger, disabled } \| { separator: true }]`, `label`, `align` |
 | `ContextMenu` | `items`, `label`; right click, long press, Shift+F10 |
-| `Tooltip` | `content`; on hover and keyboard focus only |
+| `Tooltip` | `content`; on hover and keyboard focus only. Centred under its button, above it at the bottom of the frame. |
 
 ### Feedback
 | Part | Props |
