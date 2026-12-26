@@ -705,6 +705,16 @@ def completable_claim_keys(db: Session, *, chat_id: str, goal_id: str) -> set[st
   return {key for (key,) in query.all()}
 
 
+def keys_agent_may_see(db: Session, chat_id: str, keys: set[str]) -> set[str]:
+  """All of ``keys``, but in a shared project's chat only the project's own:
+  an agent with the owner's whole reach took the others before."""
+  from app.project_agent_access import room_access
+  if room_access(db, chat_id) is None:
+    return keys
+  project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
+  return {key for key in keys if key.startswith(f"project:{project_id}:")}
+
+
 _HELD_KEYS_SHOWN = 10
 
 
