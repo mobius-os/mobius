@@ -72,11 +72,14 @@ function stampFrameRev() {
 // for (src/lib/publicFile.js), and put the logo's into the document's own icon
 // link. Build only: the dev server has no service worker keeping old copies.
 function revisionPublicFiles() {
-  const revisions = publicFileRevisions(pathResolve(__dirname, 'public'))
+  let revisions
   return {
     name: 'mobius-revision-public-files',
     apply: 'build',
-    config: () => ({ define: { __PUBLIC_FILE_REVISIONS__: JSON.stringify(revisions) } }),
+    config() {
+      revisions = publicFileRevisions(pathResolve(__dirname, 'public'))
+      return { define: { __PUBLIC_FILE_REVISIONS__: JSON.stringify(revisions) } }
+    },
     transformIndexHtml: {
       order: 'pre',
       handler: html => html.replace(
