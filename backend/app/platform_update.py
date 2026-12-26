@@ -1911,14 +1911,22 @@ def _latest_main_release(repo: Path) -> str | None:
 
 def followed_channel() -> str | None:
   """The channel whose releases this instance follows; None when the saved
-  choice cannot be read.
-
-  A hosted instance takes its release from the account service, which serves
-  main, whatever a record it carries says.
-  """
-  if platform_activation.deployment_kind() == "railway":
-    return platform_channel.MAIN
+  choice cannot be read."""
   return platform_channel.read_channel()
+
+
+def account_service_names_release() -> bool:
+  """Whether the account service names the release this instance follows.
+
+  It serves the newest published image of main, so it does for a hosted
+  instance on Main. On Stable the published release file names the release and
+  its image, as it does for every other install; the account service then only
+  replaces the container with exactly that image.
+  """
+  return (
+    platform_activation.deployment_kind() == "railway"
+    and followed_channel() == platform_channel.MAIN
+  )
 
 
 class FollowedRelease(NamedTuple):
@@ -6261,8 +6269,14 @@ def _pass_would_deepen(repo: Path, served: str, target: str) -> bool:
   return carries or not _is_ancestor(repo, served, target)
 
 
-def _deepen_before_stable_review(repo: Path, served: str) -> None:
-  """Complete a shallow clone's history before a Stable review binds to it.
+def _deepen_before_review(repo: Path, served: str, target: str) -> None:
+  """Complete a shallow clone's history before a review that needs it.
+
+  On either channel a review merges the release with what is served, so it
+  needs their common history. An install made from a Stable release starts at a
+  merge commit that main does not contain, and shares no visible history with
+  main when its owner switches to Latest. Otherwise a Main review reads the
+  clone as it is.
 
   A Stable check fetches ``stable``, so on this channel the clone's shallow
   boundary is part of every plan's evidence, and image-seeded clones are
@@ -6273,10 +6287,13 @@ def _deepen_before_stable_review(repo: Path, served: str) -> None:
   fast-forward is still not deepened. A fetch that fails changes nothing; the
   review then shows the history it has, and Apply tries again.
   """
-  if followed_channel() != platform_channel.STABLE:
+  if not served or not target or not _is_shallow(repo):
     return
-  target = _followed_release(repo).sha
-  if target and _pass_would_deepen(repo, served, target):
+  if followed_channel() == platform_channel.STABLE:
+    needed = _pass_would_deepen(repo, served, target)
+  else:
+    needed = _git("merge-base", served, target, repo=repo, check=False).returncode != 0
+  if needed:
     _fetch_unshallow(repo)
 
 
@@ -6538,11 +6555,6 @@ def set_release_channel(channel: str, repo: Path = PLATFORM_REPO) -> None:
   updater is at work (a check, a review or an Apply holds its lock). A plan that was only
   reviewed becomes stale instead (``_plan_evidence``).
   """
-  # A hosted instance takes its release from the account service, which
-  # serves main only; recording Stable there would promise what it cannot do.
-  if (channel == platform_channel.STABLE
-      and platform_activation.deployment_kind() == "railway"):
-    raise PlatformUpdateError("stable_channel_not_hosted")
   with contextlib.ExitStack() as held:
     try:
       # Held across the write, so no Apply can start between the two.
@@ -6935,10 +6947,10 @@ def platform_status(
   """Compute update availability on demand (no daemon, no polling, no fetch).
 
   Availability is an EXACT ancestry check against the selected release. Generic
-  self-hosted callers use the release their channel follows
-  (``_followed_release``; ``origin/main`` on Main); managed deployments pass the exact
-  GHCR release SHA so Settings never advertises a Git commit that has no
-  deployable image. Conflict and rolled-back states take precedence over a bare
+  callers use the release their channel follows (``_followed_release``;
+  ``origin/main`` on Main); where the account service names the release
+  (``account_service_names_release``) its exact GHCR SHA is passed, so Settings
+  never advertises a Git commit that has no deployable image. Conflict and rolled-back states take precedence over a bare
   "available". Nothing here is remembered between reads except facts fixed by
   exact commit ids (``_is_ancestor``, ``_commit_timestamp``); refs, flags and
   the working tree are read afresh each time, so a restart or conflict is
@@ -7432,9 +7444,9 @@ def platform_update_preview(
   image_digest: str | None = None,
 ) -> PlatformUpdatePreview:
   """Read-only preview of the incoming platform update, for the Settings review
-  step before Apply. Generic previews remain fetch-free, except that on the
-  Stable channel a shallow clone is deepened first when Apply would deepen it
-  (``_deepen_before_stable_review``). When a managed
+  step before Apply. Generic previews remain fetch-free, except that a shallow
+  clone is deepened first when the review needs it
+  (``_deepen_before_review``). When a managed
   deployment supplies an exact GHCR target, this function may refresh the
   canonical remote ref solely to obtain and verify that immutable source tree;
   it never mutates the served branch or working tree.
@@ -7482,12 +7494,6 @@ def _platform_update_preview_unlocked(
 ) -> PlatformUpdatePreview:
   """Build one preview while the reconcile lock holds its source snapshot."""
   local_sha = _update_source_tip(repo)
-  if not target_sha:
-    _deepen_before_stable_review(repo, local_sha)
-  # Read before the merge is planned: evidence written meanwhile then leaves
-  # this preview's id behind the plan it shows, which Apply refuses, instead
-  # of approving a plan the owner never saw.
-  evidence = _plan_evidence(repo)
   if target_sha:
     if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
       raise PlatformUpdateError("image_release_invalid")
@@ -7502,6 +7508,11 @@ def _platform_update_preview_unlocked(
   ) or None
   if not target:
     raise PlatformUpdateError("platform_target_unavailable")
+  _deepen_before_review(repo, local_sha, target)
+  # Read after every fetch and before the merge is planned: evidence written
+  # meanwhile then leaves this preview's id behind the plan it shows, which
+  # Apply refuses, instead of approving a plan the owner never saw.
+  evidence = _plan_evidence(repo)
   if image_digest is None:
     # A Stable release is reviewed, finished and retried as the image it
     # proved, whoever names the target (Review, Finish, the scheduled run).

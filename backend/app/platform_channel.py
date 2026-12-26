@@ -9,7 +9,7 @@ This module owns the saved choice and the read of that release file.
 ``platform_update`` decides which release the choice means for this clone
 (``_followed_release``) and writes the owner's choice
 (``set_release_channel``): choosing a channel records it and nothing else.
-A new official self-hosted install starts on Stable (``start_new_install``).
+A new official install starts on Stable (``start_new_install``).
 
 The image's boot transaction reads the choice too, so this is one of its
 baked modules (``platform_activation.IMAGE_PLATFORM_BOOT_MODULES``): keep its
@@ -28,7 +28,6 @@ from typing import NamedTuple
 import urllib.error
 import urllib.request
 
-from app import platform_activation
 from app.app_git import PLATFORM_RELEASE_REPO, origin_url, same_origin
 
 log = logging.getLogger("mobius.platform.channel")
@@ -103,12 +102,12 @@ def write_channel(channel: str, path: Path | None = None) -> None:
 
 
 def start_new_install(platform_repo: Path) -> None:
-  """A new self-hosted install of official Möbius follows Stable. Called once
-  its first owner exists. A choice already saved is kept. Railway has no
-  Stable to follow yet, and the origin of a fork or mirror may carry none, so
-  those stay on Main. So does an install whose origin cannot be read or whose
-  write fails, rather than failing the owner's creation."""
-  if STATE_PATH.exists() or platform_activation.deployment_kind() == "railway":
+  """A new install of official Möbius follows Stable. Called once its first
+  owner exists, hosted or not. A choice already saved is kept. The origin of a
+  fork or mirror may carry no releases, so those stay on Main. So does an
+  install whose origin cannot be read or whose write fails, rather than
+  failing the owner's creation."""
+  if STATE_PATH.exists():
     return
   try:
     if same_origin(origin_url(platform_repo), f"https://github.com/{PLATFORM_RELEASE_REPO}"):
