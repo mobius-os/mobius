@@ -6,6 +6,8 @@ and the integration tests drive it through the proxy endpoints.
 """
 
 import asyncio
+import contextlib
+import time
 from unittest.mock import patch
 from urllib.parse import urlparse
 
@@ -1460,7 +1462,6 @@ def test_drip_fed_upstream_cannot_hold_a_pool_slot_past_the_deadline(monkeypatch
   """httpx times out each read, not the response, so an upstream sending a
   byte at a time must still lose its slot once the exchange deadline passes."""
   import threading
-  import time
   from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
   from app.pinned_http_clients import PinnedHostClientPool
@@ -1509,6 +1510,74 @@ def test_drip_fed_upstream_cannot_hold_a_pool_slot_past_the_deadline(monkeypatch
     asyncio.run(asyncio.wait_for(exercise(), timeout=60))
   finally:
     server.shutdown()
+
+
+@pytest.mark.parametrize("route", ["capped", "get"])
+def test_exchange_deadline_survives_expiring_as_a_connection_opens(
+  monkeypatch, route,
+):
+  """A deadline that passes just as a connection opens still ends the
+  exchange, however quickly the upstream then answers.
+
+  Before 4.16.0, anyio cancelled its own connection attempts at that moment
+  and took the deadline's cancellation for one of them (anyio #1214), so the
+  request ran on. A CPU-starved machine hits this by chance; holding the event
+  loop right after the connect hits it every time.
+  """
+  from app.pinned_http_clients import PinnedHostClientPool
+  from app.routes.proxy import proxy_get
+
+  deadline = 0.5
+  monkeypatch.setattr("app.routes.proxy._EXCHANGE_DEADLINE", deadline)
+
+  async def answer(reader, writer):
+    # Answers at once, so a request that outlives its deadline completes and
+    # the test fails instead of hanging.
+    with contextlib.suppress(Exception):
+      await reader.readuntil(b"\r\n\r\n")
+      writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+      await writer.drain()
+    writer.close()
+
+  async def exercise():
+    loop = asyncio.get_running_loop()
+    connect = loop.create_connection
+
+    async def connect_then_hold(*args, **kwargs):
+      connection = await connect(*args, **kwargs)
+      # The deadline started before the connect, so it has passed after this.
+      time.sleep(deadline)
+      return connection
+
+    monkeypatch.setattr(loop, "create_connection", connect_then_hold)
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    pool = PinnedHostClientPool()
+    monkeypatch.setattr("app.routes.proxy._proxy_clients", pool)
+    monkeypatch.setattr(
+      "app.routes.proxy.validate_url_safe",
+      lambda url: (f"http://127.0.0.1:{port}/", "site.example", "site.example"),
+    )
+    try:
+      with pytest.raises(HTTPException) as exc:
+        if route == "get":
+          await proxy_get(
+            "http://site.example/", Request({"type": "http", "headers": []}),
+          )
+        else:
+          async with pool.lease("site.example", "site.example") as client:
+            request = client.build_request("GET", f"http://127.0.0.1:{port}/")
+            await _capped_response(client, request, "http://site.example/")
+      assert exc.value.status_code == 504
+      assert pool.metrics()["active_requests"] == 0
+      assert asyncio.current_task().cancelling() == 0
+    finally:
+      await pool.close()
+      server.close()
+      # Returns only once the connection is closed too: a leaked one hangs.
+      await server.wait_closed()
+
+  asyncio.run(asyncio.wait_for(exercise(), timeout=30))
 
 
 @pytest.mark.parametrize("consumer", ["get", "post", "public_transport"])

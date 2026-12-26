@@ -7,6 +7,7 @@ persistence remain in :mod:`app.chat`.
 
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -14,9 +15,10 @@ from sqlalchemy.orm import Session
 from app import transcript_rows
 from app import models, schemas
 from app.chat_continuity import read_note
+from app.chat_message_identity import assistant_message_run_id
 from app.compaction import CompactionError
 from app.config import get_settings
-from app.continuations import not_owner_speech_label
+from app.continuations import SIDE_QUESTION_MESSAGE_KIND, not_owner_speech_label
 from app.direct_handover import build_direct_handover
 from app.prompt_blocks import as_block_data, json_block_data
 from app.goal_commands import (
@@ -272,31 +274,41 @@ def _project_root(project: models.Project, data_root: Path) -> Path:
   return (stored if stored.is_absolute() else data_root / stored).resolve()
 
 
-def project_reminder(db: Session, chat_id: str, data_dir: str) -> list[str]:
+def project_reminder(db: Session, chat_id: str, data_dir: str) -> tuple[list[str], str]:
   """What of ``_build_app_context``'s project block a turn must not lose when
-  its provider compacts it away, as short clauses: which files hold the
-  project's rules, and where a shared project's agent works. The block itself
-  is too long to repeat there and comes whole with the next message."""
+  its provider compacts it away: short clauses (which files hold the
+  project's rules, and where a shared project's agent works), and how the turn
+  names its version of the project. The block itself is too long to repeat
+  there and comes whole with the next message."""
   chat = db.get(models.Chat, chat_id)
   project = _project_of(db, chat) if chat is not None else None
   if project is None:
-    return []
-  from app import project_agent_access, project_knowledge
+    return [], ""
+  from app import project_agent_access, project_history, project_knowledge, project_scan
+  from app.silent_chat_note import PROJECT_CHANGE_RULE, SHARED_PROJECT_CHANGE_RULE
   root = _project_root(project, Path(data_dir))
   knowledge = project_knowledge.read(Path(data_dir), project, root)
   room = project_agent_access.role_for(db, project)
   own_copy = room is not None and room.spec.data == "write"
   if own_copy:
     from app import agent_workspaces
+    # What the project's .gitignore leaves out never reaches the copy.
+    rules = project_scan.IgnoreRules.for_root(root)
     root = agent_workspaces.folder_for(chat_id)
-  reminder = project_knowledge.reread_clause(knowledge, root)
+    reminder = project_knowledge.reread_clause(
+      knowledge, root, holds=lambda rel: project_scan.included(rel, rules))
+  else:
+    reminder = project_knowledge.reread_clause(knowledge, root)
+  naming = ""
+  if project_history.keeps(project) and (own_copy or room is None):
+    naming = SHARED_PROJECT_CHANGE_RULE if own_copy else PROJECT_CHANGE_RULE
   return [
     *([reminder] if reminder else []),
     *([
       f"you work in your own copy of this shared project at {root}: change files only there, "
       "and every tool call publishes your changes and brings in others'"
     ] if own_copy else []),
-  ]
+  ], naming
 
 
 def _build_app_context(
@@ -368,7 +380,7 @@ def _build_app_context(
         "everything there (it is your working directory, with its own Git). After "
         "every tool call your changes there are published to the project, combined "
         "with others' edits when needed, and their changes are brought into files "
-        "you have not changed; a note after the tool call says what moved. "
+        "you have not changed; a note after the tool call, or at the start of your turn, says what moved. "
         "Your copy starts with only the files the project shares: install "
         "dependencies and build what you need there. Dependencies, .env, files the "
         "project's .gitignore leaves out and other files the project does not "
@@ -720,13 +732,17 @@ def _latest_compaction_brief(chat_row) -> str | None:
   return None
 
 
-def _conversation_since(chat_row, *, first: int, history_rows: int) -> str | None:
+def _conversation_since(
+  chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+) -> str | None:
   """The newest messages word for word, from transcript row ``first`` up to
   this turn's own (``history_rows``, as for ``_build_resumed_context``), with
-  nothing drawn from before them: neither the chat's note nor an earlier
-  briefing. None when there are none."""
+  nothing drawn from before them: neither the chat's note, an earlier
+  briefing, a side answer nor a reply of ``without_runs``. None when there
+  are none."""
   own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
-         if row.get("kind") != "compaction"]
+         if row.get("kind") not in ("compaction", SIDE_QUESTION_MESSAGE_KIND)
+         and assistant_message_run_id(row.get("id")) not in without_runs]
   try:
     return build_direct_handover("", own)
   except CompactionError:

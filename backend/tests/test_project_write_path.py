@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
+from app import models, project_history, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
 from tests.memory_peaks import settled_traced_peak
 
 
@@ -1831,6 +1831,8 @@ def test_a_member_change_whose_planned_backup_link_fails_is_refused_whole_and_co
   monkeypatch.setattr(os, "link", too_many_links)
   copies: list[int] = []
   monkeypatch.setattr(project_versions, "_room_to_copy", lambda size: (copies.append(size), True)[1])
+  # The project's history asks for its own room, before the change is planned.
+  monkeypatch.setattr(project_history, "before_delete", lambda *_args, **_options: None)
   recorded = len(_rows(db, project_id))
   with pytest.raises(project_member_storage.StorageRefused) as refused:
     _apply(db, project_id,
@@ -3113,11 +3115,11 @@ def test_an_edit_comes_back_whole_where_its_lines_alone_would_break_the_file(cli
 
 
 @pytest.mark.parametrize("theirs", [b"\x00\x01", None, b"line\n" * 3000])
-def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, theirs):
+def test_a_note_quotes_nothing_from_a_version_it_cannot_compare(client, auth, db, theirs):
   """Not text, no longer kept, or too long to compare: the note still shows."""
   from app import edit_clashes
   project_id = _project(client, auth)
   mine = project_versions.keep(project_id, b"mine\n")
   kept = project_versions.keep(project_id, theirs) if theirs is not None else _rev("gone")
   row = models.ProjectEditClash(id="note", project_id=project_id, path="a.txt", replaced_revision=mine, kept_revision=kept, kept_by="Mo")
-  assert edit_clashes.note_view(row)["text"] is None
+  assert edit_clashes.note_view(db, row)["text"] is None

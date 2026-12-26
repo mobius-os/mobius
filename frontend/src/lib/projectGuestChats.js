@@ -37,7 +37,11 @@ async function ownChoice(projectId) {
   return selected?.provider && selected?.model ? { provider: selected.provider, model: selected.model } : undefined
 }
 
-// A new chat, or the member's newest blank one (the host never stacks two).
-export async function startGuestChat(projectId) {
-  return jsonOrThrow(await api.projects.startGuestChat(projectId, await ownChoice(projectId)), 'New chat failed:')
+// The chat named `chatId`, created unless it is already the member's; without
+// one, their newest blank chat, or a new one. A host from before New chat named
+// its chats answers every call with that newest blank, whose id then wins.
+export async function startGuestChat(projectId, chatId) {
+  const choice = await ownChoice(projectId)
+  const body = choice || chatId ? { ...choice, ...(chatId ? { id: chatId } : {}) } : undefined
+  return jsonOrThrow(await api.projects.startGuestChat(projectId, body), 'New chat failed:')
 }

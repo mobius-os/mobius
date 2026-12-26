@@ -4,6 +4,9 @@ from sqlalchemy.orm import object_session
 
 import asyncio
 import json
+from pathlib import Path
+
+import pytest
 
 from app import models, questions
 from app.chat_transcript import (
@@ -190,6 +193,7 @@ def test_compacts_multi_step_activity_and_preserves_render_metadata():
     "start": 1,
     "end": 4,
     "tool_count": 2,
+    "thinking_count": 1,
     "entries": [
       {
         "item": {
@@ -231,6 +235,35 @@ def test_compacts_multi_step_activity_and_preserves_render_metadata():
   assert messages[0]["blocks"][2]["sources"] == [source]
 
 
+_REPLY_MOMENTS = json.loads(
+  (Path(__file__).parent / "fixtures" / "reply_moments.json").read_text()
+)
+
+
+@pytest.mark.parametrize("call", _REPLY_MOMENTS["stand_alone"])
+def test_a_call_drawn_beside_the_reply_line_ends_the_compact_run(call):
+  step = {"type": "tool", "tool": "Bash", "input": "ls", "status": "done"}
+  moment = {"type": "tool", "status": "done", **call}
+  [message] = compact_messages_for_detail(
+    [{"role": "assistant", "blocks": [step, step, moment, step, step]}],
+    message_offset=0, binding=EMPTY_RECALL_BINDING,
+  )
+  before, shown, after = message["blocks"]
+  assert (before["tool_count"], after["tool_count"]) == (2, 2)
+  # The whole call: the shell reads its outcome to decide what it says.
+  assert shown == {**moment, "raw_index": 2}
+
+
+@pytest.mark.parametrize("call", _REPLY_MOMENTS["fold"])
+def test_a_call_that_folds_into_the_reply_line_stays_in_the_compact_run(call):
+  step = {"type": "tool", "tool": "Bash", "input": "ls", "status": "done"}
+  [message] = compact_messages_for_detail(
+    [{"role": "assistant", "blocks": [step, {"type": "tool", "status": "done", **call}, step]}],
+    message_offset=0, binding=EMPTY_RECALL_BINDING,
+  )
+  assert [block["tool_count"] for block in message["blocks"]] == [3]
+
+
 def test_repeated_activity_metadata_is_bounded_by_variety():
   blocks = [
     {"type": "thinking", "duration_ms": 100},
@@ -255,6 +288,7 @@ def test_repeated_activity_metadata_is_bounded_by_variety():
   summary = compact[0]["blocks"][0]
 
   assert summary["tool_count"] == 101
+  assert summary["thinking_count"] == 2, "every thought is a step, though one stands for all"
   assert len(summary["entries"]) == 4
   assert summary["entries"][0]["item"]["duration_ms"] == 300
   assert [
@@ -409,6 +443,7 @@ def test_compact_route_folds_settled_activity_while_live_turn_waits_for_answer(
         },
       ],
       "tool_count": 1,
+      "thinking_count": 1,
     },
     {
       "type": "question", "question_id": "question-1", "questions": [],

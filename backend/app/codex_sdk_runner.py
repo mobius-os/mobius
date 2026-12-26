@@ -43,7 +43,7 @@ import uuid
 from collections.abc import Awaitable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from PIL import Image
 
@@ -1679,12 +1679,16 @@ def _install_delegated_approval_handler(codex: Any, *, chat_id: str) -> None:
     )
 
 
-def _publish_codex_context_compaction(bc: Any, chat_id: str) -> None:
+def _publish_codex_context_compaction(
+  bc: Any,
+  chat_id: str,
+  event_type: Literal["context_compacting", "context_compacted"],
+) -> None:
   """Make provider-native compaction visible without affecting the turn."""
-  log.info("Codex context compacted for chat %s", chat_id)
+  log.info("Codex %s for chat %s", event_type, chat_id)
   try:
     bc.publish({
-      "type": "context_compacted",
+      "type": event_type,
       "provider": "codex",
     })
   except Exception:
@@ -2455,6 +2459,9 @@ async def _run_codex_sdk_turn(
           # earlier text a deliberate separate block, even if the provider
           # omitted its completion notification.
           open_agent_message_item_id = None
+          if isinstance(item, sdk["ContextCompactionThreadItem"]):
+            _publish_codex_context_compaction(bc, chat_id, "context_compacting")
+            continue
           if isinstance(item, sdk["CollabAgentToolCallThreadItem"]):
             # One provider-neutral Task block hosts every helper activation in
             # this turn. Codex may announce ThreadStarted before or after its
@@ -2545,7 +2552,7 @@ async def _run_codex_sdk_turn(
               if delivery is not ImageDelivery.SHOWN:
                 image_delivery_output = _IMAGE_DELIVERY_OUTPUT[delivery]
           if isinstance(item, sdk["ContextCompactionThreadItem"]):
-            _publish_codex_context_compaction(bc, chat_id)
+            _publish_codex_context_compaction(bc, chat_id, "context_compacted")
             continue
           if isinstance(item, sdk["AgentMessageThreadItem"]):
             item_id = str(getattr(item, "id", None) or "")
@@ -2628,7 +2635,7 @@ async def _run_codex_sdk_turn(
         if isinstance(payload, sdk["ContextCompactedNotification"]):
           # Compatibility for older app-server releases. Current v2 servers
           # expose compaction as a ContextCompactionThreadItem instead.
-          _publish_codex_context_compaction(bc, chat_id)
+          _publish_codex_context_compaction(bc, chat_id, "context_compacted")
           continue
 
         if isinstance(payload, sdk["AccountRateLimitsUpdatedNotification"]):

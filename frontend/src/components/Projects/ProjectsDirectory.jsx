@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { Check, PinFilled, Search, X } from '@openai/apps-sdk-ui/components/Icon'
 import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
+import Button from '../ui/Button.jsx'
 import ProjectCreateMenu from './ProjectCreateMenu.jsx'
 import ProjectActions from './ProjectActions.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
@@ -108,7 +109,7 @@ export default function ProjectsDirectory({
             </div>
             <div className="projects-directory__actions">
               {projects.length > 0 && (
-                <label className="projects-directory__search">
+                <label className="m-input-box projects-directory__search">
                   <Search width={17} height={17} aria-hidden="true" />
                   <input
                     type="search"
@@ -135,20 +136,20 @@ export default function ProjectsDirectory({
           ) : status === 'error' ? (
             <div className="projects-empty" role="alert">
               <p>Projects are unavailable.</p>
-              <button type="button" onClick={onRetry}>Try again</button>
+              <Button onClick={onRetry}>Try again</Button>
             </div>
           ) : projects.length === 0 ? (
             <div className="projects-empty">
               <ProjectTypeIcon value="blank" size={42} strokeWidth={1.4} aria-hidden="true" />
               <h2>A place to make something.</h2><p>Start with a template, then use project chats to shape it. Files and artifacts stay together.</p>
-              <button type="button" onClick={() => onCreate?.(templates[0] || { key: 'blank', name: 'Blank project' })}>Create a project</button>
+              <Button onClick={() => onCreate?.(templates[0] || { key: 'blank', name: 'Blank project' })}>Create a project</Button>
             </div>
           ) : visible.length === 0 ? (
-            <div className="projects-empty"><p>No projects match “{query}”.</p><button type="button" onClick={() => setQuery('')}>Clear search</button></div>
+            <div className="projects-empty"><p>No projects match “{query}”.</p><Button variant="outline" onClick={() => setQuery('')}>Clear search</Button></div>
           ) : (
             directorySections(visible, sort).map(section => (
               <section key={section.id} className="projects-directory__section" aria-label={section.title || 'Projects'}>
-                {section.title && <h2 className="projects-directory__label">{section.title}</h2>}
+                {section.title && <h2 className="drawer__label drawer__label--section projects-directory__label">{section.title}</h2>}
                 <div className="projects-collection projects-collection--rows">
                   {section.projects.map(project => (
                     <ProjectDirectoryRow
@@ -255,21 +256,21 @@ function ProjectDirectoryRow({ project, sort, live = null, chatCount = 0, onOpen
   }
 
   return (
-    <div ref={rowRef} className={`projects-collection__row${renaming ? ' projects-collection__row--editing' : ''}`}>
+    <div ref={rowRef} className="projects-collection__row">
       {renaming ? (
         <form className="projects-collection__rename" onSubmit={save}>
           <ProjectIdentityIcon project={project} size={36} />
           <label>
             <span className="sr-only">Project name</span>
-            <input ref={inputRef} value={value} maxLength={256} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
+            <input ref={inputRef} className="m-input" value={value} maxLength={256} disabled={busy} onChange={event => setValue(event.target.value)} onKeyDown={event => {
               if (event.key !== 'Escape' || busy) return
               setValue(project.name)
               setRenaming(false)
             }} />
             {error && <small role="alert">{error}</small>}
           </label>
-          <button type="submit" disabled={busy || !value.trim()}>Save</button>
-          <button type="button" disabled={busy} onClick={() => { setValue(project.name); setRenaming(false) }}>Cancel</button>
+          <Button type="submit" size="sm" disabled={busy || !value.trim()}>Save</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => { setValue(project.name); setRenaming(false) }}>Cancel</Button>
         </form>
       ) : (
         <button type="button" className="projects-collection__main" onClick={() => onOpen(project)}>

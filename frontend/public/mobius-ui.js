@@ -271,14 +271,17 @@ const KIT_CSS = css`
   /* A state inside the subtitle is part of that line of text. */
   .m-row__subtitle .m-status { gap: 7px; font: inherit; }
   .m-row[data-wrap] .m-row__title, .m-row[data-wrap] .m-row__subtitle { white-space: normal; }
-  .m-row__trail { flex: 0 1 auto; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
-  .m-row__chevron { width: 16px; height: 16px; color: var(--muted); }
+  .m-row__trail { flex: 0 1 auto; min-width: min-content; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+  .m-row__trail .m-status { overflow-wrap: break-word; }
+  .m-row__chevron { flex: none; width: 16px; height: 16px; color: var(--muted); }
   .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); line-height: 1; font-size: calc(var(--m-app-icon, 40px) * 0.35); font-weight: var(--m-weight-semibold, 600); }
   .m-app-icon:has(img) { background: none; }
   .m-app-icon img { width: 100%; height: 100%; object-fit: cover; }
 
   .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
+  /* A chosen row or card may have the same fill as these, so they step off it. */
+  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(.m-app-icon:not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
@@ -1113,7 +1116,8 @@ function TabPanel({ value, children, className, ...rest }) {
 // src/appkit/content.jsx
 const Card = forwardRef(function Card({ title, children, onClick, selected, disabled, variant, className, as, ...rest }, ref) {
 	const Tag = as || (onClick ? "button" : "div");
-	const parts = Children.toArray(children);
+	const inactiveLink = Tag === "a" && !!disabled;
+	const parts = Children.toArray(children).filter((part) => part !== "");
 	const words = parts.filter((part) => typeof part !== "object");
 	const Body = words.length === parts.length ? "p" : "div";
 	return /* @__PURE__ */ jsxs(Tag, {
@@ -1128,6 +1132,10 @@ const Card = forwardRef(function Card({ title, children, onClick, selected, disa
 		"aria-pressed": onClick && selected !== void 0 ? !!selected : void 0,
 		"data-variant": variant,
 		...rest,
+		...inactiveLink ? {
+			href: void 0,
+			role: "link"
+		} : null,
 		children: [title ? /* @__PURE__ */ jsx("h3", {
 			className: "m-card__title",
 			children: title

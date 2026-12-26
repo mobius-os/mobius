@@ -98,6 +98,14 @@ test('/new asks for a chat in the same project and model, once per Enter', async
   assert.equal(newChats.length, 2, 'the latch is released after the chat is made')
 })
 
+test('/new and /clear stay in the project of a chat that does not exist yet', t => {
+  for (const command of ['/new', '/clear']) {
+    const { newChats, dispatch } = setup(t, { chatInfo: null, provisionalNewChat: true, projectId: 7 })
+    dispatch(`${command} plan the beds`)
+    assert.deepEqual(newChats[0].request, { projectId: 7, settings: null, firstMessage: 'plan the beds' }, command)
+  }
+})
+
 test('/new without a model sends no settings, and a failed start keeps the box', async t => {
   const { props, calls, newChats, dispatch } = setup(t, { chatInfo: { project: null } })
   props.inputValueRef.current = '/clear'
