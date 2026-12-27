@@ -7000,6 +7000,7 @@ async def _run_chat_impl_with_db(
   room_unseen, room_place = 0, None
   room_files: set[str] = set()
   if room_project is not None:
+    room_project_id = str(room_project.id)
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
     room_place = project_agent_access.place_in_room(
       db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
@@ -7155,7 +7156,10 @@ async def _run_chat_impl_with_db(
   coordination_context = ""
   coordination_message_through = None
   coordination_delivery = turn_reads.coordination
-  if coordination_delivery is not None:
+  if coordination_delivery is not None and (
+    # Read just before the project became shared: the next turn reads it again.
+    room_project is None or coordination_delivery.room_project_id is not None
+  ):
     coordination_context = coordination_delivery.text
     coordination_message_through = coordination_delivery.delivered_through
     if coordination_context:
@@ -7906,8 +7910,9 @@ async def _run_chat_impl_with_db(
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
 
-  if room_place is not None:
-    project_agent_access.start_in_room(db, chat_id, room_place)
+  if room_project is not None:
+    project_agent_access.start_in_room(
+      db, chat_id, run_token or "", room_project_id, room_place)
     db.close()
 
   # SDK dispatch: route both Claude and Codex through their official

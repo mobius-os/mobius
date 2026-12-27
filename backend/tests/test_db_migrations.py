@@ -2013,6 +2013,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0143_project_change_authors",
     "0144_chat_room_start",
     "0145_goal_room_texts",
+    "0146_chat_run_room",
   ]
   assert second == first
 

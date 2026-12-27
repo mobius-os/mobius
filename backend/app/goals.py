@@ -422,7 +422,7 @@ def turn_goal_brief(db, chat_id, run_id, *, delegated):
   return helper_goal_brief(db, chat_id) if delegated else resume_context(db, run_id)
 
 
-async def settle_after_goal_completion(chat_id: str) -> None:
+async def settle_after_goal_completion(chat_id: str, goal_id: str) -> None:
   """Finish what a committed terminal Goal outcome leaves for other owners.
 
   Retired Wait/dependency notices are withdrawn, so they cannot start a turn
@@ -431,9 +431,11 @@ async def settle_after_goal_completion(chat_id: str) -> None:
   from app.agent_coordination import settle_claims_with_owner
   from app.chat_waits import withdraw_delivered_resume_notices
 
+  from app.delegations import stop_unanswered_goal_helpers
   from app.goal_dependencies import withdraw_disposed_dependency_notices
   await withdraw_delivered_resume_notices(chat_id)
   await withdraw_disposed_dependency_notices(chat_id)
+  await stop_unanswered_goal_helpers(chat_id, goal_id)
   await settle_claims_with_owner(chat_id)
 
 
@@ -455,7 +457,8 @@ def _helper_blockers(db, run, goal) -> list[str]:
   helpers report to their app and never hold a chat Goal open. A result
   owed to a helper that itself failed or stopped is not counted: that helper
   is never woken again, only it may read the result, and its own outcome is
-  what reaches the coordinator, so blocking would be uncleared forever.
+  what reaches the coordinator, so blocking would be uncleared forever. Nor
+  is a helper whose question a shared project keeps from this chat.
   """
   from app.delegations import _self_resuming_helper_rows
   from app.goal_plans import EARLIER_HELPER, active_goal_helpers, goal_helper_tree

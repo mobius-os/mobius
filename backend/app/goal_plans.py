@@ -627,6 +627,12 @@ def _delegation_tree(
     ).filter(ranked.c.position == 1).all()}
     waiting_runs = [(row, latest.get(row.child_chat_id)) for row in waiting]
   questions = open_questions(db, waiting_runs)
+  # A shared project keeps the question of the chat's own helper from the chat,
+  # whose agent could neither answer it nor stop the helper.
+  from app.project_agent_access import holds_background_results
+  unanswerable = {
+    row.id for row in waiting if row.parent_chat_id == physical.chat_id
+  } if waiting and holds_background_results(db, physical.chat_id) else set()
   helper_names = helper_titles(db, helpers)
   raw_plan = root.plan_json if isinstance(root.plan_json, dict) else {}
   titles = {task.get("id"): task.get("title") for task in
@@ -651,6 +657,7 @@ def _delegation_tree(
       "question": ({"id": questions[row.id].id, "text": questions[row.id].question,
                     "options": list(questions[row.id].options_json or [])}
                    if row.id in questions else None),
+      **({"unanswerable": True} if row.id in unanswerable else {}),
       "children": [project(child, seen | {row.id}) for child in children],
     }
 
@@ -689,13 +696,14 @@ def publish_goal_changed(chat_id: str) -> None:
 
 
 def _active_helper_nodes(nodes: list[dict[str, Any]], inherited_task: str | None = None) -> list[dict[str, Any]]:
-  """Delegation-tree nodes, at any depth, whose execution has not settled."""
+  """Delegation-tree nodes, at any depth, whose execution has not settled.
+  One waiting for an answer it cannot get here keeps no Goal open."""
   from app.delegations import TERMINAL_DELEGATION_STATUSES
 
   active: list[dict[str, Any]] = []
   for node in nodes:
     task = node.get("plan_task") or inherited_task
-    if node.get("status") not in TERMINAL_DELEGATION_STATUSES:
+    if node.get("status") not in TERMINAL_DELEGATION_STATUSES and not node.get("unanswerable"):
       active.append({**node, "plan_task": task})
     active.extend(_active_helper_nodes(node.get("children") or [], task))
   return active
