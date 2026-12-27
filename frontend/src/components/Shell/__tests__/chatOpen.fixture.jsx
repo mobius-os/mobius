@@ -4,6 +4,7 @@
 // `?live=<id>,<id>` marks chats running: each stream attachment stays open and
 // paints a snapshot naming its ordinal, and window.chatOpen.streams counts them.
 // `?app-installed` lists one app, id 7. `?long` makes every reply scroll.
+// `?pictures` puts two pictures in the last reply.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
@@ -17,6 +18,7 @@ const live = new Set((new URLSearchParams(location.search).get('live') || '').sp
 const delayedStop = new URLSearchParams(location.search).has('delayedStop')
 const withApp = new URLSearchParams(location.search).has('app-installed')
 const longReplies = new URLSearchParams(location.search).has('long')
+const pictures = new URLSearchParams(location.search).has('pictures')
 const lateStreamId = new URLSearchParams(location.search).has('lateStreamId')
 let releaseStream
 const streamRelease = lateStreamId ? new Promise(resolve => { releaseStream = resolve }) : null
@@ -30,7 +32,7 @@ const chatRow = (id, offset) => ({
 })
 const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000)]
 const message = (chatId, i) => i % 2
-  ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: longReplies ? Array.from({ length: 30 }, (_, p) => `Reply ${i}, paragraph ${p}`).join('\n\n') : `Reply ${i}` }] }
+  ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: longReplies ? Array.from({ length: 30 }, (_, p) => `Reply ${i}, paragraph ${p}`).join('\n\n') : pictures && i === 5 ? '![One](/icons/icon-192.png)\n\n![Two](/icons/icon-512.png)' : `Reply ${i}` }] }
   : { role: 'user', id: `${chatId}-u${i}`, ts: now / 1000 - 100 + i, content: `Question ${i}` }
 const detail = chatId => {
   const messages = Array.from({ length: 6 }, (_, i) => message(chatId, i))

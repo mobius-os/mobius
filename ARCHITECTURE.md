@@ -2021,7 +2021,9 @@ the last chat it painted mounted behind it, hidden and without a stream
 rebuilding it. There is at most one per surface; it goes when another chat is
 painted there, its Builder tab closes, or the chat is deleted. A `ChatView`
 returning from hidden opens its saved window before that first paint, and the
-activation read reconciles beneath it as for any reopened chat.
+activation read reconciles beneath it as for any reopened chat. A chat that
+goes off screen closes its panels, options menu, helper preview and picture: a
+modal panel left open there would keep the header and the drawer inert.
 
 ### Placement and interaction
 

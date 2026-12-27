@@ -9,6 +9,7 @@ import PanePortal from '../ui/PanePortal.jsx'
 import { usePaneViewerTurn } from '../ui/PaneHost.jsx'
 import { chatPictures, uniquePictures } from './chatPictures.js'
 import { OpenChatPictureContext } from './chatPicturesContext.js'
+import { useCloseWhenHidden } from './chatSurfaceHiddenContext.js'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
 import { refreshedImageSrc, resolveStaticImageSrc } from './markdown/InlineContent.jsx'
 import { decodeImage, sourceForReference } from './useToolImagePreview.js'
@@ -86,6 +87,8 @@ function ChatPictureViewer({ chatId, opened, readUnloaded, onClose }) {
   currentKeyRef.current = current.key
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  // Here as well as in the viewer, which is not there while the picture loads.
+  useCloseWhenHidden(onClose)
 
   // Reading the messages parses their Markdown, so it happens once per opening
   // and not each time a picture loads or the reader steps.

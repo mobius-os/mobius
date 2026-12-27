@@ -953,7 +953,7 @@ export default function ChatView({
   // observer hook (useOffscreenNudge, below); their booleans are computed near
   // hasPendingQuestion / hasPendingResume, alongside the callback refs the
   // cards themselves use to publish the node being observed.
-  const panels = useChatPanels()
+  const panels = useChatPanels(hidden)
   const { show: showPanel } = panels
   // What this chat may do here. Outside an embed: everything its owner may.
   // An embedded session reads its own usage only with `chat:usage`, and
@@ -7460,7 +7460,6 @@ export default function ChatView({
       >
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
-        <ChatSurfaceHiddenContext.Provider value={hidden}>
         <DraftContext.Provider value={readOnly ? null : appendToComposer}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <RevealInChatContext.Provider value={revealOpenedPart}>
@@ -7623,7 +7622,6 @@ export default function ChatView({
         </RevealInChatContext.Provider>
         </PeerTimelineContext.Provider>
         </DraftContext.Provider>
-        </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
 
@@ -7907,6 +7905,7 @@ export default function ChatView({
                 showPicker={showPicker}
                 canHandoff={canCondense}
                 chatId={chatId}
+                hidden={hidden}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
                 onSlashCommandsClick={embedded ? undefined : () => slashTriggerRef.current?.()}
@@ -7966,12 +7965,12 @@ export default function ChatView({
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one. Other previews opened inside
   // this chat (PaneHost.jsx) mount in it too.
-  return <PaneHostProvider hostRef={chatRef}>
-    <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+  return <ChatSurfaceHiddenContext.Provider value={hidden}><PaneHostProvider hostRef={chatRef}>
+    <HelperPanelHost chatId={chatId} hidden={hidden} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
       onInternalNav={internalNav}>
       <SentAttachmentPreviews.Provider value={sentAttachmentPreviews}>
         <ChatPictures chatId={chatId} readTranscript={readLoadedPictures}>{pane}</ChatPictures>
       </SentAttachmentPreviews.Provider>
     </HelperPanelHost>
-  </PaneHostProvider>
+  </PaneHostProvider></ChatSurfaceHiddenContext.Provider>
 }

@@ -260,6 +260,53 @@ test('Back from an app shows the chat in its first frame in Builder too', { skip
   assert.deepEqual(await goBackFromApp('target'), { frames: ['app', 'chat'], kept: true })
 })
 
+// A chat kept behind the app is out of sight, so nothing it had open may hold
+// the shell: a panel makes the header and the drawer inert while it is up.
+for (const opened of ['Chat summary', 'What the agent knows', 'Chat options']) {
+  test(`Back to an app with ${opened} open closes it, and the drawer still opens`, { skip }, async () => {
+    await freshVisit('/shell/?chat=target&app-installed')
+    await openSettled('target')
+    const app = `!${painted('target')} && !!document.querySelector('.shell__app-view.shell__view--active')`
+    await button('Toggle navigation').click()
+    await button('Reader').first().click()
+    await until(app)
+    await button('Toggle navigation').click()
+    await button('Chat target').click()
+    await until(painted('target'))
+    await settle({ quietMs: 500 })
+
+    await page.locator('[data-chat-surface="painted"] .chat__brain-usage').click()
+    const menu = page.locator('.composer-popover')
+    await menu.waitFor()
+    const panel = page.locator('.chat [aria-modal="true"]')
+    if (opened !== 'Chat options') {
+      await menu.getByText(opened, { exact: true }).click()
+      await panel.waitFor()
+    }
+    await page.goBack()
+    await until(app)
+    assert.equal(await menu.count() + await panel.count(), 0)
+    assert.equal(await page.locator('[data-chat-world="standard"][data-chat-id="target"]').count(), 1, 'the chat is kept')
+    await button('Toggle navigation').click({ timeout: 5000 })
+    await button('Chat target').waitFor({ timeout: 5000 })
+  })
+}
+
+test('a picture left open when an app replaces its chat closes, and Back shows the chat', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&pictures', { desktop: true })
+  await openSettled('target')
+  await page.locator('[data-chat-surface="painted"] .chat__msg img').first().click()
+  const viewer = page.locator('.lightbox-overlay')
+  await viewer.waitFor()
+  await button('Reader').first().click()
+  await until(`!${painted('target')}`)
+  await viewer.waitFor({ state: 'detached', timeout: 5000 })
+  await page.goBack()
+  await until(painted('target'))
+  await sleep(300)
+  assert.equal(await viewer.count(), 0)
+})
+
 // Two Builder panes, both chats running. Focusing the sibling's pane keeps the
 // other pane's ChatView mounted but hidden: that retained owner must hold no
 // stream, even through a network wake, while the painted sibling keeps one.
