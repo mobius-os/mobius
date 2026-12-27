@@ -6,7 +6,7 @@ import { DraftContext } from './draftContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlementIds, ownerRequestsOf, recordPlaces, replyHostAt,
+  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlements, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withOwnerBlock, withRecordsInPlace,
 } from './ownerRequests.js'
 import {
@@ -7163,9 +7163,9 @@ export default function ChatView({
   const agentUnseenCount = chatInfo?.agent_unseen_count || null
   const agentStartsRow = agentUnseenCount ? <AgentStartsHere key="agent-starts-here" /> : null
   const agentStartsAtEnd = agentUnseenCount === offset + displayedMessages.length
-  // Restart presses and secure inputs the answer records drawn here show;
+  // Answers, Restart presses and secure inputs the records drawn here show;
   // they leave the block.
-  const ownerRecordedSettlements = recordedSettlementIds(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
+  const ownerRecordedSettlements = recordedSettlements(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
   // The chat's open requests: one block, never part of the saved transcript,
   // after row `ownerBlockAt` or at the end.
   const ownerBlock = (
