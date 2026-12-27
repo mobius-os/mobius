@@ -97,6 +97,20 @@ export async function mockDeliveryReady(page, { bootId = 'test-boot', until = nu
 }
 
 /**
+ * Show this page none of the buttons and screens installed apps add. The test
+ * server is shared by specs running at the same time, and an app one of them
+ * installs adds rows to every chat menu until that spec ends. A spec that
+ * checks Möbius's own menu installs this before navigating.
+ */
+export async function hideAppExtras(page) {
+  await page.route(/\/api\/apps\/(?:\?.*)?$/, async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const apps = await (await route.fetch()).json()
+    return route.fulfill({ json: apps.map(app => ({ ...app, contributes: null })) })
+  })
+}
+
+/**
  * A chat runtime snapshot carrying every field the app requires. The app
  * rejects a snapshot without a safe-integer revision, and the backend always
  * sends these; a new required field is added here once.
