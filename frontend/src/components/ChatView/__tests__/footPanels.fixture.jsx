@@ -13,6 +13,7 @@ import '../../../index.css'
 import '../ChatView.css'
 import { Flag } from '@openai/apps-sdk-ui/components/Icon'
 import GoalPlanDetails from '../GoalPlanDetails.jsx'
+import HelperPanelHost from '../HelperPanelHost.jsx'
 import ProgressRail from '../ProgressRail.jsx'
 import QueuedMessages from '../QueuedMessages.jsx'
 import WaitingChip from '../WaitingChip.jsx'
@@ -54,6 +55,8 @@ const openChat = window.openChat = {}
 
 function Foot() {
   const footRef = useRef(null)
+  const chatRef = useRef(null)
+  const composerRef = useRef(null)
   const [ready, setReady] = useState(!opening)
   const [queue, setQueue] = useState(() => JSON.parse(params.get('queue') || '[]'))
   openChat.show = () => flushSync(() => setReady(true))
@@ -63,7 +66,8 @@ function Foot() {
   openChat.queue = messages => flushSync(() => setQueue(messages))
   useStillOpening(footRef, ready)
   return (
-    <div className="chat" style={{ position: 'fixed', inset: 0 }}>
+    <HelperPanelHost chatId="foot-fixture" hostRef={chatRef} composerRef={composerRef}>
+    <div ref={chatRef} className="chat" style={{ position: 'fixed', inset: 0 }}>
       <div ref={footRef} className="chat__foot">
         <div className="chat__foot-handoffs">
           {params.get('goal') !== '0' && <ProgressRail items={goal} resetKey="release" onClearItem={() => {}} />}
@@ -76,6 +80,7 @@ function Foot() {
         </div>
       </div>
     </div>
+    </HelperPanelHost>
   )
 }
 

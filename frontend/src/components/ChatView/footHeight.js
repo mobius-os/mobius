@@ -22,6 +22,10 @@ const SPARE = 96
 // The least a list, and what the top row opens, keep in a very short chat.
 const LIST_LEAST = 96
 const TOP_LEAST = 48
+// Set on the foot while a helper's conversation stands on it (useRiseFromFoot).
+const PREVIEWING = 'data-previewing'
+// The share of the pane that conversation keeps, with the margin above it.
+const PREVIEW_SHARE = 0.45
 
 /** The foot's opened regions (not those inside another), and its lists from the
  *  bottom up with their height at rest: everything closed. */
@@ -54,20 +58,29 @@ function shareRoom(foot, closing = []) {
   const resting = measured.lists.filter(within)
     .reduce((sum, { now, resting }) => sum + now - resting, measured.resting - total(shut))
   const pane = foot.offsetParent?.clientHeight || 0
-  let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting - TOP_GAP
+  const previewing = foot.hasAttribute(PREVIEWING)
+  let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting
+    - (previewing ? pane * PREVIEW_SHARE : TOP_GAP)
+  for (const entry of lists) {
+    const gone = closing.filter(region => entry.list.contains(region))
+    entry.rows = total([...entry.list.querySelectorAll(ROW_OPENED)].filter(row => !gone.some(region => region.contains(row))))
+    // Only what a row opens makes the list grow; its rows alone keep its limit.
+    entry.plain = Math.min(entry.content - total(gone) - entry.rows, entry.limit)
+    // Under a conversation every list keeps its rows, and what they opened
+    // shares the rest.
+    if (previewing) room -= entry.plain - entry.resting
+  }
   let opened = false
   let above = lists.length - (foot.querySelector('.chat__progress-rail') ? 0 : 1)
   for (const entry of lists) {
-    const gone = closing.filter(region => entry.list.contains(region))
-    const rows = total([...entry.list.querySelectorAll(ROW_OPENED)].filter(row => !gone.some(region => region.contains(row))))
-    // Only what a row opens makes the list grow; its rows alone keep its limit.
-    const whole = Math.min(entry.content - total(gone) - rows, entry.limit) + rows
-    opened ||= rows > 0
+    const from = previewing ? entry.plain : entry.resting
+    opened ||= entry.rows > 0
     // Short of room, a list also gives up some of its own rows to scrolling, but
     // only for what is open in it or below: nothing above may move it.
-    const share = room < 0 ? (opened ? room : 0) : Math.max(room - SPARE * above, room / (above + 1))
-    entry.height = Math.min(whole, Math.max(LIST_LEAST, entry.resting + share))
-    room -= entry.height - entry.resting
+    const share = previewing ? Math.max(0, room)
+      : room < 0 ? (opened ? room : 0) : Math.max(room - SPARE * above, room / (above + 1))
+    entry.height = Math.min(entry.plain + entry.rows, Math.max(LIST_LEAST, from + share))
+    room -= entry.height - from
     above -= 1
   }
   return { lists, top, room: Math.max(TOP_LEAST, room) }
@@ -93,6 +106,20 @@ export function fitFoot(foot, closing) {
     else setLength(list, '--foot-list-grown', height - limit)
   }
   for (const region of top) setLength(region, '--foot-rise-room', room)
+}
+
+/** A helper's conversation rises from the top of the foot's card, so what the
+ *  rows opened leaves it room. `row`, which closes it again, stays in view. */
+export function makeRoomForPreview(foot, row) {
+  foot.setAttribute(PREVIEWING, '')
+  fitFoot(foot)
+  const list = row?.closest?.(FOOT_SCROLLER)
+  const hidden = list ? list.getBoundingClientRect().top - row.getBoundingClientRect().top : 0
+  if (hidden > 0) list.scrollTop -= hidden
+  return () => {
+    foot.removeAttribute(PREVIEWING)
+    fitFoot(foot)
+  }
 }
 
 /** How tall a list would be without `regions`, which are open in it. */

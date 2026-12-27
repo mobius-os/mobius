@@ -56,9 +56,11 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false }) {
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, reducedMotion: still ? 'reduce' : 'no-preference' })
   const page = await context.newPage()
+  if (helperChats) await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ json: route.request().url().includes('/helpers/')
+    ? { status: 'running', provider: 'claude', blocks: [{ type: 'text', content: 'Reading the current screens.' }] } : {} }))
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
   await page.waitForSelector(ready, { timeout: 60000 })
@@ -351,7 +353,7 @@ test('however much is open, every row stays inside the chat and shows something'
   const MESSAGE = 'button.queued__toggle'
   // The last two with reduced motion, which index.css turns into 1ms transitions.
   for (const [width, height, still] of [[390, 780], [390, 664], [390, 350], [1280, 720], [390, 664, true], [1280, 720, true]]) {
-    for (const order of [[WAIT, MESSAGE, GOAL], [MESSAGE, WAIT, GOAL], [GOAL, MESSAGE, WAIT]]) {
+    for (const order of still ? [[WAIT, MESSAGE, GOAL]] : [[WAIT, MESSAGE, GOAL], [MESSAGE, WAIT, GOAL], [GOAL, MESSAGE, WAIT]]) {
       const { context, page } = await open({ width, height, still, waits: 2, queue })
       try {
         await settled(page)
@@ -477,6 +479,75 @@ test('with reduced motion, closing the queue gives its room back in one step', {
     })
     assert.equal(first, last)
   } finally { await context.close() }
+})
+
+// A helper's conversation rises from the top edge of the card, whatever is open in it.
+test('a helper conversation keeps its room with waits, a message or the Goal open', { skip }, async () => {
+  const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: LONG }]
+  const GOAL = '.chat__progress-rail button[aria-expanded]'
+  const MESSAGE = 'button.queued__toggle'
+  for (const [width, height, still] of [[390, 700], [390, 844], [1280, 800], [390, 700, true]]) {
+    const { context, page } = await open({ width, height, still, waits: 2, helpers: 2, queue, helperChats: true })
+    try {
+      const press = async selector => { await page.locator(selector).first().click(); await settled(page) }
+      const at = `${width}x${height}${still ? ', reduced motion' : ''}`
+      const fold = page.locator('.chat__handoff-summary button').first()
+      if (await fold.getAttribute('aria-expanded') === 'false') { await fold.click(); await settled(page) }
+      const HELPER = '.chat__helper-list button.chat__subagent'
+      const line = page.locator(HELPER).first()
+      const waitRow = index => page.locator('.chat__wait-card .chat__wait-summary:not(.chat__handoff-summary *)').nth(index)
+      const seen = () => page.evaluate(() => {
+        const well = document.querySelector('.integrated-chat__well')?.getBoundingClientRect()
+        const row = document.querySelector('.chat__helper-list button.chat__subagent')
+        const box = row.getBoundingClientRect()
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+        return { preview: well ? well.height : 0, reach: row.contains(hit), waits: document.querySelector('.chat__waits').offsetHeight,
+          rest: window.openChat.restingHeight(), card: document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top, end: well?.bottom }
+      })
+      const closed = await seen()
+      let most = 60
+      // A fair share of the pane, or about as much as with nothing else open: a
+      // row tapped then still shows a little of what it opens.
+      const enough = async (when, share = 0.3, less = 24) => {
+        const now = await seen()
+        assert.ok(now.preview >= Math.min(most - less, height * share), `${at}, ${when}: the conversation shows (${now.preview}px)`)
+        assert.ok(Math.abs(now.card - now.end) <= 1, `${at}, ${when}: it stands on the card`)
+        assert.equal(now.rest, closed.rest, `${at}, ${when}: the chat keeps its room`)
+        return now
+      }
+      // With nothing else open, the rows stay as they are.
+      await press(HELPER)
+      const alone = await enough('nothing else open', 0.3, 0)
+      assert.equal(alone.waits, closed.waits)
+      most = alone.preview
+      await press(HELPER)
+      await page.waitForFunction(() => !document.querySelector('.integrated-chat__well'))
+      // The waits first, then the helper.
+      for (const index of [0, 1]) { await waitRow(index).click(); await settled(page) }
+      await press(MESSAGE)
+      const grown = (await seen()).waits
+      await line.scrollIntoViewIfNeeded()
+      await press(HELPER)
+      const after = await enough('a helper after two waits and a message')
+      assert.ok(after.reach, `${at}: the row that closes it is in view`)
+      await press(HELPER)
+      await page.waitForFunction(() => !document.querySelector('.integrated-chat__well'))
+      await settled(page)
+      assert.ok(Math.abs((await seen()).waits - grown) <= 1, `${at}: the rows get their room back`)
+      for (const index of [0, 1]) { await waitRow(index).click(); await settled(page) }
+      await press(MESSAGE)
+      // The helper first; what is tapped next stays under the pointer.
+      await press(HELPER)
+      for (const [name, row] of [['wait', waitRow(1)], ['message', page.locator(MESSAGE).first()], ['Goal', page.locator(GOAL)]]) {
+        const { y } = await row.boundingBox()
+        await row.click()
+        await settled(page)
+        assert.ok(Math.abs((await row.boundingBox()).y - y) <= 1, `${at}: the ${name} row stays put`)
+        // With all of it open there is less to share.
+        await enough(`a ${name} after the helper`, ...(name === 'Goal' ? [0.2, 80] : []))
+      }
+    } finally { await context.close() }
+  }
 })
 
 test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {

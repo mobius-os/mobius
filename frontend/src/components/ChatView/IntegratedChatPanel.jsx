@@ -159,7 +159,7 @@ export default function IntegratedChatPanel({
   const titleId = useId()
   const onScroll = useTailFollow(scrollRef, contentKey, contentStart)
 
-  useRiseFromFoot(host, wellRef, rise)
+  useRiseFromFoot(host, wellRef, rise, opener)
 
   // A sheet or a risen preview slides away before it unmounts; a docked column simply closes.
   const slideAway = useCallback(() => {

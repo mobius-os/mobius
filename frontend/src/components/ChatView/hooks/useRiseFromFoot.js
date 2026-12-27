@@ -1,6 +1,7 @@
 /* Places a preview that rises from the card above the composer: the well it
    grows in ends at that card's top edge and is exactly as wide. */
 import { useLayoutEffect } from 'react'
+import { makeRoomForPreview } from '../footHeight.js'
 
 const visible = node => (node?.offsetHeight ? node : null)
 
@@ -10,7 +11,7 @@ function riseBox({ hostHeight, footTop, footLeft, cardTop, cardLeft, cardWidth }
   return { left: footLeft + cardLeft, width: cardWidth, bottom: hostHeight - footTop - cardTop }
 }
 
-export default function useRiseFromFoot(host, wellRef, active) {
+export default function useRiseFromFoot(host, wellRef, active, opener) {
   useLayoutEffect(() => {
     const foot = active ? host?.querySelector('.chat__foot') : null
     if (!foot) return undefined
@@ -24,11 +25,15 @@ export default function useRiseFromFoot(host, wellRef, active) {
         cardTop: card.offsetTop, cardLeft: card.offsetLeft, cardWidth: card.offsetWidth })
       for (const [side, value] of Object.entries(box)) well.style.setProperty(`--rise-${side}`, `${value}px`)
     }
+    const release = makeRoomForPreview(foot, opener?.current)
     place()
-    if (typeof ResizeObserver === 'undefined') return undefined
+    if (typeof ResizeObserver === 'undefined') return release
     const observer = new ResizeObserver(place)
     observer.observe(host)
     observer.observe(foot)
-    return () => observer.disconnect()
-  }, [host, wellRef, active])
+    return () => {
+      observer.disconnect()
+      release()
+    }
+  }, [host, wellRef, active, opener])
 }
