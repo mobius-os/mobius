@@ -7,6 +7,7 @@ from urllib.parse import unquote, urlparse
 import posixpath
 import re
 import shlex
+from typing import Any, Literal
 
 # One Store listing image (icon, banner or screenshot). Small enough that a
 # full listing upload (icon, banner and every screenshot, base64-encoded)
@@ -129,6 +130,36 @@ _AGENT_TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 class ManifestContractError(ValueError):
   pass
+
+
+class MobiusMismatchError(ManifestContractError):
+  """A sound manifest this Möbius cannot honour, because one side is behind.
+
+  ``code`` says which side has to act, for a surface to offer the right step:
+  ``needs_newer_mobius`` (the owner updates Möbius) or ``app_outdated`` (the
+  app's maker updates it). The App Store reads these codes; a Möbius without
+  them sent only the messages, whose openings it still recognizes.
+  """
+
+  def __init__(
+    self, code: Literal["needs_newer_mobius", "app_outdated"], message: str,
+  ):
+    super().__init__(message)
+    self.code = code
+
+
+def mobius_mismatch(manifest: Mapping[str, Any]) -> MobiusMismatchError | None:
+  """The mismatch install would refuse ``manifest`` for, or None.
+
+  Another fault in the manifest is not a mismatch; install reports it itself.
+  """
+  try:
+    validate_manifest_contract(manifest)
+  except MobiusMismatchError as exc:
+    return exc
+  except (ManifestContractError, RecursionError):
+    pass
+  return None
 
 
 def is_folder_skill_member(name: str) -> bool:
@@ -946,15 +977,17 @@ def validate_manifest_contract(manifest) -> None:
     names = ", ".join(
       f"`permissions.{name}`" for name in sorted(removed_job_permissions)
     )
-    _fail(
+    raise MobiusMismatchError(
+      "app_outdated",
       f"Manifest permission {names} has been removed; server-side app jobs "
-      "run as ordinary Möbius processes."
+      "run as ordinary Möbius processes.",
     )
   if "job_secret_read" in permissions:
-    _fail(
+    raise MobiusMismatchError(
+      "app_outdated",
       "Manifest permission `permissions.job_secret_read` has been removed; apps "
       "never read key values. Ask for a key with POST /api/keys/requests and "
-      "use it through /api/keys/use (see 'Keys' in the building-apps guide)."
+      "use it through /api/keys/use (see 'Keys' in the building-apps guide).",
     )
   targets = permissions.get("spend_credits", [])
   if (
@@ -1148,10 +1181,11 @@ def validate_manifest_contract(manifest) -> None:
     _fail("Manifest `requires` must be a list of capability names.")
   unmet = [name for name in requires if name not in RECOGNIZED_CAPABILITIES]
   if unmet:
-    _fail(
+    raise MobiusMismatchError(
+      "needs_newer_mobius",
       "This app requires capabilities this Möbius build does not provide: "
       + ", ".join(sorted(set(unmet)))
-      + ". Update Möbius, then install."
+      + ". Update Möbius, then install.",
     )
 
   # Runtime capabilities are normalized by the same canonical registry used
@@ -1162,7 +1196,19 @@ def validate_manifest_contract(manifest) -> None:
     normalize_public_access(dict(manifest))
   except ValueError as exc:
     _fail(str(exc))
-  from app.app_capabilities import normalize_runtime_capabilities
+  from app.app_capabilities import (
+    RUNTIME_CAPABILITY_DEFINITIONS, normalize_runtime_capabilities,
+  )
+  declared = manifest.get("capabilities")
+  unknown = sorted(
+    name for name in declared if name not in RUNTIME_CAPABILITY_DEFINITIONS
+  ) if isinstance(declared, Mapping) else []
+  if unknown:
+    raise MobiusMismatchError(
+      "needs_newer_mobius",
+      f"Unknown capability `{unknown[0]}`. An app that uses it needs a newer "
+      "Möbius.",
+    )
   try:
     normalize_runtime_capabilities(dict(manifest))
   except ValueError as exc:

@@ -1348,7 +1348,8 @@ export default function SettingsView({
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
-          inertBoundaryRef={settingsBoundaryRef} />
+          inertBoundaryRef={settingsBoundaryRef} sectionRef={(node) => setSetupFocusRef('updates', node)}
+          attention={attentionSection === 'updates'} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">
