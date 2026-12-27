@@ -5,7 +5,7 @@
    the chat, which does not move (restingFootHeight); `reserved` content is part
    of the foot at rest, so the chat keeps room for it. */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { FOOT_SCROLLER, growList, listHeightWithout } from './footHeight.js'
+import { FOOT_SCROLLER, fitFoot, listHeightWithout } from './footHeight.js'
 
 // Every surface that grows with what opens inside it.
 const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
@@ -58,16 +58,19 @@ export default function FootRise({ open, reserved = false, className = '', child
   const held = useRef(null)
   useLayoutEffect(() => {
     const region = regionRef.current
-    const list = region?.closest?.(FOOT_SCROLLER)
-    if (!list) return undefined
-    growList(list)
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => growList(list))
-    observer?.observe(region)
+    const foot = region?.closest?.('.chat__foot')
+    if (!foot || reserved) return undefined
+    fitFoot(foot)
+    // The room also changes with the pane, the composer and the other rows.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => fitFoot(foot))
+    for (const node of [region, foot, foot.offsetParent, ...[...foot.querySelectorAll(FOOT_SCROLLER)].map(list => list.firstElementChild)]) {
+      if (node) observer?.observe(node)
+    }
     return () => {
       observer?.disconnect()
-      growList(list, region)
+      fitFoot(foot, [region])
     }
-  }, [shown])
+  }, [shown, reserved])
   const stop = () => {
     for (const animation of running.current) animation.cancel()
     running.current = []

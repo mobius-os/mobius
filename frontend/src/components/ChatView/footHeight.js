@@ -13,42 +13,83 @@ const ROW_OPENED = '.chat__wait-card > .chat__foot-rise, .queued__row > .chat__f
 const heightOf = node => Number.parseFloat(getComputedStyle(node).height)
 const total = nodes => nodes.reduce((sum, node) => sum + heightOf(node), 0)
 
-const openRows = (list, without) => [...list.querySelectorAll(ROW_OPENED)]
-  .filter(row => !without.some(region => region.contains(row)))
+// Open rows share the room above the closed foot, so nothing they open can push
+// a row off the top of the chat, where no scroll reaches it.
+const TOP_GAP = 8
+// Left for each row above, so that one still has something to show when tapped.
+const SPARE = 96
+// The least a list, and what the top row opens, keep in a very short chat.
+const LIST_LEAST = 96
+const TOP_LEAST = 48
 
-/** A full list makes room for what its rows open by growing over the chat, by
- *  no more than that: growing further would leave less to scroll and shift the
- *  tapped row. ChatView.css caps it. */
-export function growList(list, closing) {
-  list.style.setProperty('--foot-list-grown', `${total(openRows(list, closing ? [closing] : []))}px`)
+/** The foot's opened regions (not those inside another), and its lists from the
+ *  bottom up with their height at rest: everything closed. */
+function measureFoot(foot) {
+  const regions = [...foot.querySelectorAll(OPENED)].filter(region => !region.parentElement.closest(OPENED))
+  const lists = [...foot.querySelectorAll(FOOT_SCROLLER)].reverse().map(list => {
+    const px = name => Number.parseFloat(getComputedStyle(list).getPropertyValue(name)) || 0
+    const edges = px('padding-top') + px('padding-bottom') + px('border-top-width') + px('border-bottom-width')
+    // max-height is limit + grown (ChatView.css).
+    const limit = px('max-height') - px('--foot-list-grown')
+    const content = heightOf(list.firstElementChild) + edges
+    const closed = content - total(regions.filter(region => list.contains(region)))
+    return { list, limit, content, resting: Math.min(closed, limit), now: heightOf(list) }
+  })
+  const top = regions.filter(region => !region.closest(FOOT_SCROLLER))
+  const resting = heightOf(foot) - total(top) - lists.reduce((sum, { now, resting }) => sum + now - resting, 0)
+  return { lists, top, resting }
+}
+
+/** How the foot shares out its room, without the `closing` regions. The lowest
+ *  list is served first and never looks at what is open above it: opening a row
+ *  must not move that row, or anything below it. */
+function shareRoom(foot, closing = []) {
+  const { lists, top, resting } = measureFoot(foot)
+  const pane = foot.offsetParent?.clientHeight || 0
+  let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting - TOP_GAP
+  let opened = false
+  let above = lists.length - (foot.querySelector('.chat__progress-rail') ? 0 : 1)
+  for (const entry of lists) {
+    const gone = closing.filter(region => entry.list.contains(region))
+    const rows = total([...entry.list.querySelectorAll(ROW_OPENED)].filter(row => !gone.some(region => region.contains(row))))
+    // Only what a row opens makes the list grow; its rows alone keep its limit.
+    const whole = Math.min(entry.content - total(gone) - rows, entry.limit) + rows
+    opened ||= rows > 0
+    // Short of room, a list also gives up some of its own rows to scrolling, but
+    // only for what is open in it or below: nothing above may move it.
+    const share = room < 0 ? (opened ? room : 0) : Math.max(room - SPARE * above, room / (above + 1))
+    entry.height = Math.min(whole, Math.max(LIST_LEAST, entry.resting + share))
+    room -= entry.height - entry.resting
+    above -= 1
+  }
+  return { lists, top, room: Math.max(TOP_LEAST, room) }
+}
+
+// Heights are measured in fractions: writing one back for less than half a pixel
+// would resize the foot, and measure it again, on every frame.
+function setLength(node, name, value) {
+  const now = Number.parseFloat(node.style.getPropertyValue(name))
+  if (!(Math.abs(now - value) < 0.5)) node.style.setProperty(name, `${value}px`)
+}
+
+/** Give every list, and what the top row opens, its share (ChatView.css). */
+export function fitFoot(foot, closing) {
+  if (!foot.offsetParent) return
+  const { lists, top, room } = shareRoom(foot, closing)
+  for (const { list, limit, resting, height } of lists) {
+    if (height === resting) list.style.removeProperty('--foot-list-grown')
+    else setLength(list, '--foot-list-grown', height - limit)
+  }
+  for (const region of top) setLength(region, '--foot-rise-room', room)
 }
 
 /** How tall a list would be without `regions`, which are open in it. */
 export function listHeightWithout(list, regions) {
-  const style = getComputedStyle(list)
-  const px = name => Number.parseFloat(style.getPropertyValue(name)) || 0
-  const edges = px('padding-top') + px('padding-bottom') + px('border-top-width') + px('border-bottom-width')
-  const content = heightOf(list.firstElementChild) - total(regions) + edges
-  // max-height is min(rest * lift, rest + grown); so is what it would become.
-  const [lift, max] = [px('--foot-list-lift') || 1, px('max-height') || Infinity]
-  const rest = Math.max(max / lift, max - px('--foot-list-grown'))
-  return Math.min(content, rest * lift, rest + total(openRows(list, regions)))
+  return shareRoom(list.closest('.chat__foot'), regions).lists.find(entry => entry.list === list).height
 }
 
 /** The foot's height with everything its rows opened taken out. */
 export function restingFootHeight(foot) {
-  const opened = [...foot.querySelectorAll(OPENED)].filter(region => !region.parentElement.closest(OPENED))
-  if (!opened.length) return foot.offsetHeight
-  const byList = new Map()
-  for (const region of opened) {
-    const list = region.closest(FOOT_SCROLLER)
-    byList.set(list, [...(byList.get(list) || []), region])
-  }
-  let height = heightOf(foot)
-  for (const [list, regions] of byList) {
-    height -= list
-      ? heightOf(list) - listHeightWithout(list, regions)
-      : total(regions)
-  }
-  return Math.round(height)
+  if (!foot.querySelectorAll(OPENED).length) return foot.offsetHeight
+  return Math.round(measureFoot(foot).resting)
 }

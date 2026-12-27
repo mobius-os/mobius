@@ -2990,6 +2990,7 @@
 .chat__foot .chat__progress-action,
 .chat__foot .chat__row-dismiss,
 .chat__foot .chat__goal-plan,
+.chat__foot .chat__progress-text,
 .chat__foot .chat__waits,
 .chat__foot .chat__archived-restore,
 .chat__foot .slash-menu,
@@ -5395,7 +5396,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: min(42vh, 360px);
+  max-height: min(42vh, 360px, var(--foot-rise-room, 100vh));
   overflow-y: auto;
   /* Long saved helper questions scroll here without moving the transcript. */
   overscroll-behavior: contain;
@@ -5409,7 +5410,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__progress-text {
   margin: 0;
   padding: 1px 0 7px;
-  max-height: min(10.4em, 24dvh);
+  max-height: min(10.4em, 24dvh, var(--foot-rise-room, 100vh));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -5735,13 +5736,12 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overscroll-behavior: contain;
 }
 
-/* With a row open, a full list grows upward over the chat by what opened
-   (growList), up to a limit. The tapped row stays put: without scroll
-   anchoring, a reversed list holds its lower end. */
+/* With a row open, a list grows upward over the chat by what opened, as far as
+   the room above allows (footHeight.js). The tapped row stays put: without
+   scroll anchoring, a reversed list holds its lower end. */
 .chat__foot .chat__waits,
 .queued__items {
-  --foot-list-lift: 1.75;
-  max-height: min(calc(var(--foot-list-rest) * var(--foot-list-lift)), calc(var(--foot-list-rest) + var(--foot-list-grown, 0px)));
+  max-height: calc(var(--foot-list-rest) + var(--foot-list-grown, 0px));
 }
 
 .queued__rows {

@@ -275,7 +275,7 @@ test('opening a wait above an open one moves neither, and a closing line stays p
       assert.equal(await lines.nth(last - 1).getAttribute('aria-expanded'), 'false', 'the same press closes it')
     } finally { await context.close() }
   }
-  const { context, page } = await open({ width: 390, height: 260, waits: 3 })
+  const { context, page } = await open({ width: 390, height: 360, waits: 3 })
   try {
     await page.locator('.chat__wait-card .chat__wait-summary').last().click()
     await settled(page)
@@ -284,12 +284,13 @@ test('opening a wait above an open one moves neither, and a closing line stays p
       const line = [...document.querySelectorAll('.chat__wait-summary')].at(-1)
       list.scrollTop = -list.scrollHeight
       const past = () => line.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom
+      const before = past()
       line.click()
       let most = past()
       for (let i = 0; i < 6; i += 1) { await new Promise(requestAnimationFrame); most = Math.max(most, past()) }
-      return most
+      return { before, most }
     })
-    assert.ok(drop <= 1, `a closing line stays in view (${drop}px below the list)`)
+    assert.ok(drop.before <= 1 && drop.most <= 1, `a closing line stays in view (${JSON.stringify(drop)})`)
   } finally { await context.close() }
 })
 
@@ -326,6 +327,86 @@ test('a Goal without a plan opens to its whole text over the chat', { skip }, as
     assert.equal(await page.evaluate(() => window.openChat.restingHeight()), reserved)
     await row.click()
     await page.waitForFunction(() => !document.querySelector('.chat__progress-text'))
+  } finally { await context.close() }
+})
+
+test('a Goal text taller than its limit scrolls with the wheel', { skip }, async () => {
+  const objective = Array.from({ length: 60 }, (_, i) => `Step ${i + 1} of a pasted brief.`).join('\n')
+  const { context, page } = await open({ width: 390, height: 780, objective, ready: '.chat__progress-rail' })
+  try {
+    await page.locator('.chat__progress-rail button[aria-expanded]').click()
+    await settled(page)
+    const box = await page.locator('.chat__progress-text').boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.wheel(0, 120)
+    await page.waitForFunction(() => document.querySelector('.chat__progress-text').scrollTop > 100, null, { timeout: 5000 })
+  } finally { await context.close() }
+})
+
+test('however much is open, every row stays inside the chat and shows something', { skip }, async () => {
+  const long = Array.from({ length: 15 }, (_, i) => `Line ${i + 1} of a long message.`).join('\n')
+  const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: long }]
+  const GOAL = '.chat__progress-rail button[aria-expanded]'
+  const WAIT = '.chat__wait-card .chat__wait-summary >> nth=-1'
+  const MESSAGE = 'button.queued__toggle'
+  for (const [width, height] of [[390, 780], [390, 664], [390, 350], [1280, 720]]) {
+    for (const order of [[WAIT, MESSAGE, GOAL], [MESSAGE, WAIT, GOAL], [GOAL, MESSAGE, WAIT]]) {
+      const { context, page } = await open({ width, height, waits: 2, queue })
+      try {
+        await settled(page)
+        const reserved = await page.evaluate(() => window.openChat.restingHeight())
+        for (const selector of order) {
+          const row = page.locator(selector)
+          const { y } = await row.boundingBox()
+          await row.click()
+          await settled(page)
+          const at = `${selector} in ${order.indexOf(selector) + 1}. place at ${width}x${height}`
+          assert.ok(Math.abs((await row.boundingBox()).y - y) < 1, `${at}: stays put`)
+          const top = (await page.locator(GOAL).boundingBox()).y
+          assert.ok(top >= 0, `${at}: the top row is on screen (${top})`)
+          assert.equal(await page.evaluate(() => window.openChat.restingHeight()), reserved, `${at}: over the chat`)
+        }
+        const seen = await page.evaluate(() => [...document.querySelectorAll('.chat__foot-rise:not([data-reserved])')].map(region => {
+          const box = region.getBoundingClientRect()
+          const list = region.closest('.chat__waits, .queued__items')?.getBoundingClientRect()
+          return Math.min(box.bottom, list?.bottom ?? Infinity) - Math.max(box.top, list?.top ?? 0)
+        }))
+        assert.equal(seen.length, 3)
+        // With a phone's keyboard up, the closed rows alone nearly fill the chat.
+        assert.ok(seen.every(px => px > (height < 400 ? 10 : 40)), `each shows what it opened at ${width}x${height} (${seen})`)
+        // A shorter pane (a keyboard, a longer draft) takes the room back, and
+        // the sizes settle: nothing keeps measuring and resizing the foot.
+        if (height < 400) continue
+        await page.setViewportSize({ width, height: height - 40 })
+        await page.waitForFunction(goal => document.querySelector(goal).getBoundingClientRect().top >= 0, GOAL, { timeout: 5000 })
+        assert.equal(await page.evaluate(async () => {
+          const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+          await wait(200)
+          let writes = 0
+          new MutationObserver(records => { writes += records.length }).observe(document.querySelector('.chat__foot'),
+            { subtree: true, attributes: true, attributeFilter: ['style'] })
+          await wait(150)
+          return writes
+        }), 0, 'the foot is at rest')
+      } finally { await context.close() }
+    }
+  }
+})
+
+test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 664, waits: 2 })
+  try {
+    await page.locator('.chat__wait-card .chat__wait-summary').last().click()
+    await settled(page)
+    const height = () => page.locator('.chat__waits').evaluate(list => list.offsetHeight)
+    const before = await height()
+    const hidden = await page.evaluate(() => {
+      document.querySelector('.chat').style.display = 'none'
+      return window.openChat.restingHeight()
+    })
+    assert.ok(!Number.isFinite(hidden), 'no height to publish')
+    await page.evaluate(() => { document.querySelector('.chat').style.display = '' })
+    assert.equal(await height(), before)
   } finally { await context.close() }
 })
 
