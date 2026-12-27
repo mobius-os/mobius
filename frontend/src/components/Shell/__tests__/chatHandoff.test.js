@@ -33,7 +33,7 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     /: savedReadingAnchorHasNestedPart\(chatId\)\s*const initialSavedAnchorKey = handoffMode \? handoffAnchorKey : savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedCoordinateHasNestedPart[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
     'mount paints a safe cache or mounts an exact-part cache behind validation')
   assert.match(chatView,
-    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,
+    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*const activationEntryPhase = cacheEntryPhase\(activationCacheEntryState\)/,
     'a retained chat revalidates cache coverage on every visible activation')
   assert.match(scrollMode,
     /initialEntryPhaseRef\.current !== 'cached'[\s\S]*initialEntryPhaseRef\.current !== 'stream-catchup'[\s\S]*initialEntryPhaseRef\.current !== 'ready'[\s\S]*forceRevealRef/,
@@ -538,7 +538,7 @@ test('cold activation keeps one composer visible but refuses sends until runtime
     /chatId: String\(activationIdentity\), attempts: 0, timer: null,\s*\}\s*offlineLatestFallbackRef\.current = null/,
     'another chat never inherits an offline frame')
   assert.match(chatView,
-    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
+    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: returnedFrameShown\s*\|\| offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
     'a retry recognises the offline frame its failed activation opened, but a reveal never inherits it')
   assert.match(chatView,
     /setLoading\(activationShownCacheState === 'missing'\)[\s\S]{0,600}keepsOfflineFrame \|\| \(activationEntryPhase === 'cache-validating' && current === 'cached'\)\s*\? current/,

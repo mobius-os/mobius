@@ -145,6 +145,121 @@ test('a drawer tap reads the chat it opens once', { skip }, async () => {
     'the chat left behind does not refresh')
 })
 
+// Leaves the painted chat for the app, then records every frame of Back: is
+// the transcript what the owner sees, and does it hold its place?
+async function goBackFromApp(chatId, whileAway = async () => {}) {
+  await evaluate(`(() => {
+    const surface = document.querySelector('[data-chat-surface="painted"][data-chat-id="${chatId}"]')
+    window.left = { surface, top: surface.querySelector('.chat__scroll').scrollTop }
+  })()`)
+  await button('Toggle navigation').click()
+  await button('Reader').first().click()
+  await until(`!${painted(chatId)} && !!document.querySelector('.shell__app-view.shell__view--active')`)
+  await settle({ quietMs: 500 })
+  await whileAway()
+  await evaluate(`(() => {
+    const frames = window.left.frames = []
+    const sample = () => {
+      const view = document.querySelector('[data-chat-surface="painted"][data-chat-id="${chatId}"]')
+      const seen = view && document.elementsFromPoint(innerWidth / 2, innerHeight / 2)[0]
+      const message = view?.querySelector('.chat__msg')
+      if (!view) frames.push('app')
+      else if (!message || getComputedStyle(message).visibility !== 'visible' || !view.contains(seen)) frames.push('blank')
+      else if (Math.abs(view.querySelector('.chat__scroll').scrollTop - window.left.top) > 1) frames.push('moved')
+      else frames.push('chat')
+      window.left.raf = requestAnimationFrame(sample)
+    }
+    sample()
+  })()`)
+  await page.goBack()
+  await until(painted(chatId))
+  await sleep(600)
+  return evaluate(`(cancelAnimationFrame(window.left.raf), {
+    frames: [...new Set(window.left.frames)],
+    kept: window.left.surface === document.querySelector('[data-chat-surface="painted"][data-chat-id="${chatId}"]'),
+  })`)
+}
+
+for (const live of ['', '&live=target']) {
+  test(`Back from an app shows the ${live ? 'running' : 'idle'} chat in its first frame`, { skip }, async () => {
+    await freshVisit(`/shell/?chat=target&app-installed${live}`)
+    await openSettled('target')
+    const returned = await goBackFromApp('target', async () => {
+      if (live) assert.equal((await evaluate('window.chatOpen.streams()')).target.open, 0,
+        'the chat behind the app holds no stream')
+    })
+    assert.deepEqual(returned, { frames: ['app', 'chat'], kept: true })
+    if (live) await until('window.chatOpen.streams().target.open === 1')
+  })
+}
+
+test('Back to a reply still being written keeps it in place while the server is unreachable', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&live=target&long')
+  await openSettled('target')
+  const attachment = `document.querySelector('[data-chat-surface="painted"]').textContent.includes('target attachment 1')`
+  assert.equal(await evaluate(attachment), true)
+  assert.deepEqual(
+    await goBackFromApp('target', () => evaluate('window.chatOpen.loseServer()')),
+    { frames: ['app', 'chat'], kept: true })
+  assert.equal(await evaluate(attachment), true, 'the unsaved reply is still there')
+})
+
+test('Back to an unsent New Chat, which is not kept mounted, still opens behind the cover', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed')
+  await openSettled('target')
+  await button('Toggle navigation').click()
+  await button('New chat').first().click()
+  await until(`!!document.querySelector('[data-chat-surface="painted"]:not([data-chat-id="target"])')`)
+  await sleep(500)
+  const draft = await evaluate(`document.querySelector('[data-chat-surface="painted"]').dataset.chatId`)
+  await button('Toggle navigation').click()
+  await button('Reader').first().click()
+  await until(`!document.querySelector('[data-chat-surface="painted"]')`)
+  await sleep(300)
+  assert.equal(await evaluate(`!!document.querySelector('[data-chat-world="standard"][data-chat-id="${draft}"]')`), false)
+  await evaluate(`(() => {
+    window.covered = false
+    new MutationObserver(() => { if (document.querySelector('.shell__app-view--held')) window.covered = true })
+      .observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] })
+  })()`)
+  await page.goBack()
+  await until(painted(draft))
+  await until(`!document.querySelector('.shell__app-view--held')`)
+  assert.equal(await evaluate('window.covered'), true)
+})
+
+test('Back from an app keeps a reader who scrolled up exactly where they were', { skip }, async () => {
+  await freshVisit('/shell/?chat=target&app-installed&long')
+  await openSettled('target')
+  const scrollTop = () => evaluate(
+    `document.querySelector('[data-chat-surface="painted"] .chat__scroll').scrollTop`)
+  const tail = await scrollTop()
+  await page.mouse.move(200, 400)
+  await page.mouse.wheel(0, -730)
+  await until(`document.querySelector('[data-chat-surface="painted"] .chat__scroll').scrollTop < ${tail} - 600`)
+  await sleep(600)
+  assert.deepEqual(await goBackFromApp('target'), { frames: ['app', 'chat'], kept: true })
+
+  // Up in an earlier reply, which the saved copy no longer reaches, with
+  // nothing to read it back from.
+  await page.mouse.wheel(0, -2500)
+  await until(`document.querySelector('[data-chat-surface="painted"] .chat__scroll').scrollTop < ${tail} - 2500`)
+  await sleep(600)
+  assert.deepEqual(await goBackFromApp('target', () => evaluate(
+    `window.chatOpen.keepLatestRows('target', 1); window.chatOpen.loseServer()`)),
+  { frames: ['app', 'chat'], kept: true }, 'the rows still on screen stay')
+})
+
+test('Back from an app shows the chat in its first frame in Builder too', { skip }, async () => {
+  const workspace = paneModel.serializeWorkspace(paneModel.setViewMode(
+    paneModel.seedFromFlatTabs([{ kind: 'chat', id: 'target' }]), 'panes'))
+  await freshVisit('/shell/?app-installed', { init: [
+    ([key, value]) => localStorage.setItem(key, value), [paneModel.STORAGE_KEY, workspace],
+  ] })
+  await openSettled('target')
+  assert.deepEqual(await goBackFromApp('target'), { frames: ['app', 'chat'], kept: true })
+})
+
 // Two Builder panes, both chats running. Focusing the sibling's pane keeps the
 // other pane's ChatView mounted but hidden: that retained owner must hold no
 // stream, even through a network wake, while the painted sibling keeps one.
