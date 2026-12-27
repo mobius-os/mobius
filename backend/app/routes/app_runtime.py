@@ -34,9 +34,10 @@ _DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _SPEECH_MODEL_CAPABILITY = "device.speech-models"
 _DEVICE_ASSET_USER_AGENT = "Mobius/1.0 (device asset relay)"
 # The shell, not the app, picks the speech-model URLs: the public Voice release
-# on GitHub, which answers with a redirect to GitHub's release-asset CDN. These
-# hosts are the redirect policy for those catalog URLs only; they are never
-# merged into an app's own reviewed asset origins.
+# on GitHub, which answers with a redirect to GitHub's release-asset CDN, and
+# Phonon's public Hugging Face repositories (below). These hosts are the
+# redirect policy for those catalog URLs only; they are never merged into an
+# app's own reviewed asset origins.
 _SPEECH_MODEL_ORIGINS = (
   "https://github.com",
   "https://release-assets.githubusercontent.com",
@@ -72,6 +73,34 @@ _SPEECH_MODEL_FILES = (
   "spanish-tokenizer.model",
 )
 _SPEECH_MODEL_URLS = frozenset(f"{_SPEECH_RELEASE_ROOT}/{name}" for name in _SPEECH_MODEL_FILES)
+
+# The same exact list for `phononModelAssets.js`. Every URL names a commit, and
+# the shell checks each chunk's digest. Hugging Face redirects larger files to
+# storage hosts under hf.co that it changes over time, and asks for the suffix
+# to be allowed instead of a pinned list; app-declared origins cannot hold a
+# wildcard.
+_PHONON_ORIGINS = ("https://huggingface.co", "https://*.hf.co")
+_PHONON_MODEL_ROOT = (
+  "https://huggingface.co/gradium/phonon-31m-en/resolve/"
+  "a924866d9e6e2ad91fc3c797d3ef28587f021026"
+)
+_PHONON_VOICE_ROOT = (
+  "https://huggingface.co/gradium/phonon-voices/resolve/"
+  "6eb682034a8b7ddf8b0cc14664975b93f1bcb403/voices"
+)
+_PHONON_URLS = frozenset((
+  f"{_PHONON_MODEL_ROOT}/config.json",
+  f"{_PHONON_MODEL_ROOT}/model.q8.gguf",
+  f"{_PHONON_MODEL_ROOT}/tokenizer.json",
+  f"{_PHONON_VOICE_ROOT}/0zLApsZfVLLNaEGl.safetensors",
+  f"{_PHONON_VOICE_ROOT}/4SZHfMpw-p46Ywgs.safetensors",
+  f"{_PHONON_VOICE_ROOT}/6PWnV0Nq4wu7RVBT.safetensors",
+  f"{_PHONON_VOICE_ROOT}/NIWIOv5vTi5eRMj8.safetensors",
+  f"{_PHONON_VOICE_ROOT}/YyKcxPG7iIgS3jsK.safetensors",
+  f"{_PHONON_VOICE_ROOT}/bXwrkHhURL1VFJdG.safetensors",
+  f"{_PHONON_VOICE_ROOT}/d9XCyhjo4JhkHF1d.safetensors",
+  f"{_PHONON_VOICE_ROOT}/vjFyp2BcCyTlUmYb.safetensors",
+))
 
 
 def _declared_v1(value: object) -> dict | None:
@@ -122,12 +151,14 @@ def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
 def _origins_for_download(url: str, app_origins: list[str], speech_models: bool) -> list[str]:
   """The origins ``url`` and its redirects may use.
 
-  A speech-model manager gets the release-CDN policy only for the exact
+  A speech-model manager gets a speech redirect policy only for the exact
   catalog files the shell downloads; every other request, including one from
   an app that also holds speech access, stays on the app's reviewed origins.
   """
   if speech_models and url in _SPEECH_MODEL_URLS:
     return list(_SPEECH_MODEL_ORIGINS)
+  if speech_models and url in _PHONON_URLS:
+    return list(_PHONON_ORIGINS)
   return app_origins
 
 
@@ -143,7 +174,11 @@ def _origin_of(url: str) -> str:
 
 
 def _origin_allowed(url: str, allowed_origins: list[str]) -> bool:
-  return _origin_of(url) in allowed_origins
+  origin = _origin_of(url)
+  return origin in allowed_origins or any(
+    allowed.startswith("https://*.") and origin.endswith(allowed.removeprefix("https://*"))
+    for allowed in allowed_origins
+  )
 
 
 def _parse_content_range(value: str | None) -> tuple[int, int, int | None] | None:

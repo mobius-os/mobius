@@ -12,7 +12,7 @@
     "runtime:check": "node scripts/build-runtime.mjs --check",
     "speech-worker:build": "node scripts/build-tts-worker.mjs",
     "speech-worker:check": "node scripts/build-tts-worker.mjs --check",
-    "speech-runtime:check": "node scripts/embed-xn-runtime.mjs --check",
+    "speech-runtime:check": "node scripts/embed-xn-runtime.mjs --check && node scripts/embed-phonon-runtime.mjs --check",
     "speech-pitch:check": "node scripts/check-speech-pitch-asset.mjs",
     "lint": "eslint . --max-warnings 47",
     "test:structure": "node scripts/check-structural-test-allowlist.mjs",
