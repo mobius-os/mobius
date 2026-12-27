@@ -144,19 +144,19 @@ async def revoke_consent(
     return app
 
   app = await settled.run_settled(record)
-  # Accepting the app again must ask for each device anew.
-  connect.forget_app(app.install_id)
   from app.agent_roles import stop_runs_outside_grant
-  agents_stopped = await stop_runs_outside_grant(db, app.id)
+  stopped = await stop_runs_outside_grant(db, app.id)
   await stop_jobs_with_revoked_credentials(app.id)
+  # Accepting the app again must ask for each device anew.
+  stopped = connect.forget_app(app.install_id) and stopped
   await deactivate_app_skills(app.id)
   activity.log_event("app_consent", app_id=app.id, slug=app.slug, action="revoked")
   get_system_broadcast().publish({"type": "app_updated", "appId": str(app.id)})
-  if not agents_stopped:
+  if not stopped:
     # Revoking again retries only the Stop: the app is already dormant.
     raise HTTPException(
       status_code=503,
-      detail="Access was taken back, but some of the app's agents did not stop. Try again.",
+      detail="Access was taken back, but some of what the app was running did not stop. Try again.",
     )
   return {"status": app_consent.status(app), "app_id": app.id}
 

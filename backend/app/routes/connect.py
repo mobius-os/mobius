@@ -526,15 +526,35 @@ def _finish_command_as_lost(
   })
 
 
-def stop_app_commands(install_id: str, host_id: str | None = None) -> None:
+def _app_has_commands(host: dict, install_id: str) -> bool:
+  """Whether an app may have unfinished commands on a machine, told without
+  the ledger, so one unreadable ledger does not touch unrelated apps."""
+  live = _commands.get(host["id"])
+  if live is not None:
+    return any(command.app == install_id for command in live.values())
+  return any(isinstance(record, dict) and record.get("app") == install_id
+             for record in host.get("active_commands") or [])
+
+
+def stop_app_commands(install_id: str | None, host_id: str | None = None) -> bool:
   """Ask the owner's machines, or one of them, to stop what an app's service
-  still runs there. The owner's answers stay. Call it on the event loop, which
-  owns live commands."""
-  hosts = [host["id"] for host in _list_hosts()] if host_id is None else [host_id]
-  for target in hosts:
-    for command in list(_host_commands(target).values()):
-      if command.app != install_id:
-        continue
+  still runs there. The owner's answers stay. Returns False when some machine's
+  commands could not be read, so nothing there was asked. Call it on the event
+  loop, which owns live commands."""
+  if not install_id:  # the owner's own commands carry no app
+    return True
+  asked = True
+  for host in _list_hosts():
+    target = host["id"]
+    if (host_id is not None and target != host_id) or not _app_has_commands(host, install_id):
+      continue
+    try:
+      commands = [c for c in _host_commands(target).values() if c.app == install_id]
+    except Exception:
+      log.exception("Connect could not read the commands on host %s", target)
+      asked = False
+      continue
+    for command in commands:
       try:
         _cancel_command(target, command)
       except Exception:
@@ -545,6 +565,7 @@ def stop_app_commands(install_id: str, host_id: str | None = None) -> None:
           command.request_id, target,
         )
         _send_to_runner(target, {"type": "cancel", "request_id": command.request_id})
+  return asked
 
 
 def _disallow_app(host_id: str, install_id: str) -> None:
@@ -555,21 +576,22 @@ def _disallow_app(host_id: str, install_id: str) -> None:
   _update_host(host_id, forget)
 
 
-def end_app_access(host_id: str, install_id: str) -> None:
-  """Stop allowing one app on one machine, and stop what it runs there."""
+def end_app_access(host_id: str, install_id: str) -> bool:
+  """Stop allowing one app on one machine, and stop what it runs there.
+  Returns what ``stop_app_commands`` does."""
   _disallow_app(host_id, install_id)
-  stop_app_commands(install_id, host_id)
+  return stop_app_commands(install_id, host_id)
 
 
-def forget_app(install_id: str) -> None:
+def forget_app(install_id: str | None) -> bool:
   """End one app's access to every machine: it was deleted or restored, or the
-  owner took its access back."""
+  owner took its access back. Returns what ``stop_app_commands`` does."""
   for host in _list_hosts():
     if install_id in (host.get("allowed_apps") or []):
       _disallow_app(host["id"], install_id)
   # Every machine, not only those just changed, so a repeated call finishes a
   # stop that an earlier one could not.
-  stop_app_commands(install_id)
+  return stop_app_commands(install_id)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:

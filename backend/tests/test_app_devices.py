@@ -309,6 +309,42 @@ def test_a_stop_that_cannot_be_recorded_does_not_spare_the_others(remote, monkey
   assert sorted(sent) == [RID, "b" * 16, "c" * 16]
 
 
+@pytest.mark.asyncio
+async def test_an_unreadable_history_affects_only_the_app_whose_commands_are_there(
+    remote, db, monkeypatch):
+  app = _store_app(db, remote)
+  _running(remote.mac, remote.install_id)
+  connect._commands.clear()  # a server restart: commands are restored through the ledger
+
+  def unreadable(*_):
+    raise connect.HTTPException(status_code=503)
+
+  monkeypatch.setattr(connect, "_ledger_read", unreadable)
+  plain = db.query(models.App).filter_by(slug="plain").one()
+  assert await app_consent.enforce_current_grant(db, plain) is True
+  app.capability_contract = _contract(use_devices=True, github_access=True)
+  db.commit()
+  jobs = []
+
+  async def stop_jobs(app_id):
+    jobs.append(app_id)
+
+  monkeypatch.setattr("app.app_jobs.stop_jobs_with_revoked_credentials", stop_jobs)
+  assert await app_consent.enforce_current_grant(db, app) is False
+  assert jobs == [app.id]
+  assert remote.withdraw("owner").status_code == 503
+  assert remote.revoke().status_code == 503 and remote.delete_app().status_code == 503
+  monkeypatch.undo()
+  assert remote.delete_app().status_code in (200, 204)
+  assert connect._host_commands(remote.mac)[RID].state == "canceling"
+
+
+def test_an_app_without_an_installation_id_stops_nobody_elses_commands(remote):
+  owners = _running(remote.mac, None)
+  assert connect.forget_app(None) and connect.stop_app_commands("")
+  assert owners.state == "running"
+
+
 def test_an_update_that_drops_the_permission_ends_the_access(remote, db):
   remote.allow("owner")
   app = db.get(models.App, remote.app_id)

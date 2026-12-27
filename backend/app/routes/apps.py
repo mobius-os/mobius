@@ -2484,7 +2484,7 @@ async def apply_app_source(
   warnings += [describe(row) for row in recorded_for(db, result.app.id)]
   if not await app_consent.enforce_current_grant(db, result.app):
     warnings.append(
-      "Some of this app's running agents did not stop after its agent access changed."
+      "Some of what this app was running did not stop after its access changed."
     )
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
 
@@ -3375,7 +3375,7 @@ def _apply_app_update(
 async def _enforce_current_grant(db: Session, app: models.App) -> None:
   """Enforce a grant change whose response has no warnings to carry."""
   if not await app_consent.enforce_current_grant(db, app):
-    log.warning("Some of app %s's running agents did not stop after its access changed", app.id)
+    log.warning("Some of what app %s was running did not stop after its access changed", app.id)
 
 
 @router.put(
@@ -3802,7 +3802,11 @@ async def delete_app(
       # Before the tombstone, so a restored app never regains a device and no
       # command of its service outlives it on the owner's machine.
       from app.routes import connect
-      connect.forget_app(app.install_id)
+      if not connect.forget_app(app.install_id):
+        raise HTTPException(
+          status_code=503,
+          detail="Some of what the app runs on your devices did not stop. Try again.",
+        )
 
       # Naive UTC to match SQLite's naive storage + the naive TTL comparison in
       # list_apps / recover_app (same contract chats.py documents). Avoids a
