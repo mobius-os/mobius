@@ -458,7 +458,7 @@ def _helper_blockers(db, run, goal) -> list[str]:
   owed to a helper that itself failed or stopped is not counted: that helper
   is never woken again, only it may read the result, and its own outcome is
   what reaches the coordinator, so blocking would be uncleared forever. Nor
-  is a helper whose question a shared project keeps from this chat.
+  is a helper whose question no one in a shared project can answer.
   """
   from app.delegations import _self_resuming_helper_rows
   from app.goal_plans import EARLIER_HELPER, active_goal_helpers, goal_helper_tree

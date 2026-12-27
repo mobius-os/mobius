@@ -16,7 +16,9 @@ from app.goal_plans import EARLIER_HELPER
 from app.runner_registry import registry
 from app.schema_migrations import _add_chat_run_room
 from tests.goal_fixtures import persist_goal_fixture
-from tests.test_delegation_questions import _asked, _bearer, _helper_token, _seed as _asking_helper, schedules  # noqa: F401 (schedules is a fixture)
+from tests.test_delegation_questions import (  # noqa: F401 (schedules is a fixture)
+  _ask, _asked, _bearer, _helper_token, _seed as _asking_helper, _settle, schedules,
+)
 from tests.test_helper_owner_messages import _seed as _seed_helper
 from tests.test_project_guest_chats import _open
 from tests.test_project_agent_access import (
@@ -222,6 +224,30 @@ async def test_notes_read_just_before_sharing_are_left_out(client, auth, db, mon
   assert call["app_room"] is not None and "SECRET" not in call["user_message"]
 
 
+@pytest.mark.asyncio
+async def test_notes_read_just_before_trusting_are_read_again(client, auth, db, monkeypatch):
+  project, chat, helper = _chat_and_helper(client, auth, db)
+  member = _share(client, auth, project["id"])
+  _send(client, helper, SECRET, chat.id)
+  _from_room(client, db, project, "The header is done.", chat.id)
+  _unshare(client, auth, project["id"], member)
+  read = chat_mod._read_turn_context
+
+  def trusted_after(*args):
+    result = read(*args)
+    assert "SECRET" not in result.coordination.text
+    _trust(client, auth, project["id"])
+    return result
+
+  with monkeypatch.context() as patch:
+    patch.setattr(chat_mod, "_read_turn_context", trusted_after)
+    call = await _run_turn(chat.id, monkeypatch)
+  assert call["app_room"] is None
+  assert SECRET in call["user_message"] and "The header is done." in call["user_message"]
+  after = (await _run_turn(chat.id, monkeypatch, ts=2))["user_message"]
+  assert "SECRET" not in after and "header is done" not in after
+
+
 def _goal_with_question(client, auth, owner_token, db):
   """A room working on a Goal whose earlier helper waits for an answer."""
   project = _project(client, auth)
@@ -271,6 +297,67 @@ def test_an_earlier_helpers_question_outlasts_a_goal_on_hold(
   db.expire_all()
   assert db.get(models.ChatGoal, "goal").status == "stopped"
   assert delegations.delegation_statuses(db, [helper]) == {helper.id: "needs_input"}
+
+
+CLOSED = {"cancel": "Not needed"}
+
+
+def _nested_question(client, db, helper):
+  """The helper's own helper, whose question the helper has already read."""
+  nested = _asking_helper(db, "nested", parent_id=helper.child_chat_id, parent_root="ask-earlier")
+  nested.goal_id = "goal"
+  db.commit()
+  assert _ask(client, db, nested, "ask-nested").status_code == 200
+  _settle(db, nested.child_chat_id, "ask-nested")
+  nested.delivered_run_id = "ask-nested"
+  db.commit()
+  return nested
+
+
+@pytest.mark.parametrize("helper_run", ["completed", "failed"])
+@pytest.mark.parametrize("outcome", [
+  {"complete": True}, CLOSED,
+  {"cannot_complete": {"reason": "No key", "efforts": "Tried", "unmet_outcome": "The site"}},
+  {"defer": "Waiting for the logo"},
+])
+def test_a_question_below_an_earlier_helper_does_not_keep_the_goal_open(
+  client, auth, owner_token, db, schedules, outcome, helper_run,  # noqa: F811
+):
+  """Whether that helper waits for an answer itself or failed: no one here
+  can answer either of them."""
+  _project_row, _member, helper, update = _goal_with_question(client, auth, owner_token, db)
+  nested = _nested_question(client, db, helper)
+  db.get(models.ChatRun, "ask-earlier").status = helper_run
+  db.commit()
+  before = delegations.delegation_statuses(db, [helper, nested])
+  assert before[nested.id] == "needs_input"
+  assert update()["plan"]["summary"]["can_complete"]
+  update(**outcome)
+  db.expire_all()
+  after = delegations.delegation_statuses(db, [helper, nested])
+  if "defer" in outcome:
+    assert after == before
+  else:
+    assert after == {helper.id: "cancelled" if helper_run == "completed" else "failed",
+                     nested.id: "cancelled"}
+
+
+def test_a_question_an_earlier_helper_can_still_answer_blocks(
+  client, auth, owner_token, db, schedules,  # noqa: F811
+):
+  _project_row, _member, helper, update = _goal_with_question(client, auth, owner_token, db)
+  nested = _nested_question(client, db, helper)
+  # The helper has not read the question yet, so that will wake it.
+  nested.delivered_run_id = None
+  db.commit()
+  assert EARLIER_HELPER in update(422, **CLOSED)["detail"]["message"]
+  # It is working on the answer, so the nested helper's task is not done either.
+  nested.delivered_run_id = "ask-nested"
+  helper.goal_task_id, nested.goal_task_id = None, "header"
+  db.get(models.ChatRun, "ask-earlier").status = "running"
+  db.commit()
+  assert update()["plan"]["summary"]["completed"] == 0
+  assert EARLIER_HELPER in update(422, **CLOSED)["detail"]["message"]
 
 
 def test_a_private_chat_and_a_working_helper_still_block(
