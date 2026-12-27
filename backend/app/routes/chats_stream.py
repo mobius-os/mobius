@@ -273,12 +273,17 @@ _OWNER_HELPER_REFUSALS = {
   "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
   "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
   "parent_helper_stopped": (
-    "The helper that started this one was stopped. Resume that helper's chat "
-    "first, then message this one."
+    "The helper that started this one was stopped. Open that helper from the "
+    "parent chat and resume it first, then message this one."
   ),
   "helper_awaiting_parent": (
     "This helper is waiting for its parent chat to answer a question. "
     "Message it once that is answered, or stop it."
+  ),
+  "project_shared": (
+    "This helper started before the project was shared, so its result can't "
+    "go to its parent chat. Message it once the project is private and "
+    "trusted again."
   ),
   "followup_owner_unavailable": (
     "This helper's original work has ended, so a new result would have "
