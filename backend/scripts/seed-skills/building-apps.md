@@ -998,6 +998,10 @@ a message of type `moebius:app-block-init` with the new scene in
 
 - Nothing shows until your first `setState({view: {}})`; `{view: {done: true}}`
   ends it, also when the owner switched it off in your app.
+- It may move the greeting's picture a little, say as something flies through
+  it: `{view: {picture: {turn, scale}}}` with each frame that changes it, in
+  degrees and from 0.8 to 1.25. Leave `picture` out and it stays as you last put
+  it; `{turn: 0, scale: 1}` puts it back, and so does the end of your drawing.
 - Ask for `chat.draft.read` only if what you draw answers the words, and still
   work without it. `edits` then grows with about every tenth one: where the
   caret stands and the rhythm of the keys would give the words away.
