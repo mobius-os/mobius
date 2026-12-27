@@ -628,18 +628,18 @@ async def enforce_current_grant(db: Session, app: models.App) -> bool:
   while the app awaits review, so do its jobs, whose credentials are refused
   from then on. Commands on paired devices stop when the app awaits review or
   no longer declares the permission; which devices the owner allowed stays.
-  Returns False when an agent turn or a command could not be stopped.
+  Returns False when an agent turn could not be stopped.
   """
   from app.agent_roles import stop_runs_outside_grant
   from app.app_jobs import stop_jobs_with_revoked_credentials
   from app.routes import connect
 
-  stopped = await stop_runs_outside_grant(db, app.id)
+  agents_stopped = await stop_runs_outside_grant(db, app.id)
   if dormant(app):
     await stop_jobs_with_revoked_credentials(app.id)
   if dormant(app) or not connect.app_declares_devices(app):
-    stopped = connect.stop_app_commands(app.install_id) and stopped
-  return stopped
+    connect.stop_app_commands(app.install_id)
+  return agents_stopped
 
 
 def never_accepted(app: models.App) -> bool:

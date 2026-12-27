@@ -310,10 +310,14 @@ def test_a_stop_that_cannot_be_recorded_does_not_spare_the_others(remote, monkey
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_history_affects_only_the_app_whose_commands_are_there(
+async def test_an_unreadable_history_never_blocks_ending_the_access(
     remote, db, monkeypatch):
   app = _store_app(db, remote)
+  remote.allow("owner")
   _running(remote.mac, remote.install_id)
+  _running(remote.mac, None, "b" * 16)
+  sent = []
+  monkeypatch.setattr(connect, "_send_to_runner", lambda host, event: sent.append(event))
   connect._commands.clear()  # a server restart: commands are restored through the ledger
 
   def unreadable(*_):
@@ -321,7 +325,7 @@ async def test_an_unreadable_history_affects_only_the_app_whose_commands_are_the
 
   monkeypatch.setattr(connect, "_ledger_read", unreadable)
   plain = db.query(models.App).filter_by(slug="plain").one()
-  assert await app_consent.enforce_current_grant(db, plain) is True
+  assert await app_consent.enforce_current_grant(db, plain) is True and not sent
   app.capability_contract = _contract(use_devices=True, github_access=True)
   db.commit()
   jobs = []
@@ -330,18 +334,61 @@ async def test_an_unreadable_history_affects_only_the_app_whose_commands_are_the
     jobs.append(app_id)
 
   monkeypatch.setattr("app.app_jobs.stop_jobs_with_revoked_credentials", stop_jobs)
-  assert await app_consent.enforce_current_grant(db, app) is False
-  assert jobs == [app.id]
-  assert remote.withdraw("owner").status_code == 503
-  assert remote.revoke().status_code == 503 and remote.delete_app().status_code == 503
-  monkeypatch.undo()
+  assert await app_consent.enforce_current_grant(db, app) is True
+  stop = {"type": "cancel", "request_id": RID}
+  assert jobs == [app.id] and sent == [stop]
+  assert remote.revoke().status_code == 200
+  assert not connect.host_allows_app(connect._load_host(remote.mac), remote.install_id)
   assert remote.delete_app().status_code in (200, 204)
-  assert connect._host_commands(remote.mac)[RID].state == "canceling"
+  # Readable again: the stop was saved, so a device that missed it gets it now,
+  # and the owner's own command there runs on.
+  monkeypatch.setattr(connect, "_ledger_read", lambda read, *args: read(*args))
+  sent.clear()
+  connect._reconcile_runner(remote.mac, {"active_request_ids": [RID, "b" * 16]})
+  assert sent == [stop]
+  assert {c.state for c in connect._host_commands(remote.mac).values()} == {"canceling", "running"}
+
+
+def test_a_waiting_command_whose_stop_could_not_be_recorded_is_not_sent_later(
+    remote, monkeypatch):
+  waiting = connect._ActiveCommand(RID, 60, cmd="true", app=remote.install_id,
+                                   not_after=connect._now() + 60)
+  connect._host_commands(remote.mac)[RID] = waiting
+  connect._persist_commands(remote.mac)
+
+  def damaged(*_):
+    raise connect.sqlite3.DatabaseError("malformed")
+
+  with monkeypatch.context() as broken:
+    broken.setattr(connect.connect_output, "finish", damaged)
+    assert remote.delete_app().status_code in (200, 204)
+  saved = connect._load_host(remote.mac)["active_commands"][0]
+  assert saved["state"] == "canceling" and "cmd" not in saved
+  sent = []
+  monkeypatch.setattr(connect, "_send_to_runner", lambda host, event: sent.append(event))
+  connect._reconcile_runner(remote.mac, {})
+  assert not sent and not connect._host_commands(remote.mac)
+
+
+@pytest.mark.parametrize("end", ["withdraw", "revoke"])
+def test_an_answer_that_cannot_be_saved_does_not_skip_the_stop(remote, db, monkeypatch, end):
+  _store_app(db, remote)
+  remote.allow("owner")
+  mine = _running(remote.mac, remote.install_id)
+
+  def full_disk(*_):
+    raise OSError("disk full")
+
+  monkeypatch.setattr(connect, "_disallow_app", full_disk)
+  with pytest.raises(OSError):
+    remote.withdraw("owner") if end == "withdraw" else remote.revoke()
+  assert mine.state == "canceling"
 
 
 def test_an_app_without_an_installation_id_stops_nobody_elses_commands(remote):
   owners = _running(remote.mac, None)
-  assert connect.forget_app(None) and connect.stop_app_commands("")
+  connect.forget_app(None)
+  connect.stop_app_commands("")
   assert owners.state == "running"
 
 

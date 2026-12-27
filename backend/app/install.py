@@ -4518,7 +4518,7 @@ async def install_from_manifest(
   # An update that changes what the app may reach ends what runs under the old grant.
   if not await app_consent.enforce_current_grant(db, result.app):
     result.warnings.append(
-      "Some of what this app was running did not stop after its access changed."
+      "Some of this app's running agents did not stop after its agent access changed."
     )
   return result
 

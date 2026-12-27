@@ -536,14 +536,34 @@ def _app_has_commands(host: dict, install_id: str) -> bool:
              for record in host.get("active_commands") or [])
 
 
-def stop_app_commands(install_id: str | None, host_id: str | None = None) -> bool:
+def _cancel_without_ledger(host_id: str, install_id: str) -> list[str]:
+  """Save the stop of an app's commands on the machine's record alone, for when
+  the ledger that restores them cannot be read. ``_reconcile_runner`` sends it
+  again once it can. Returns the commands' ids."""
+  canceled: list[str] = []
+
+  def mark(host: dict) -> None:
+    for record in host.get("active_commands") or []:
+      if isinstance(record, dict) and record.get("id") and record.get("app") == install_id:
+        record["state"] = "canceling"
+        for text in ("cmd", "script", "shell", "cwd"):  # kept only while dispatching
+          record.pop(text, None)
+        canceled.append(str(record["id"]))
+
+  try:
+    _update_host(host_id, mark)
+  except OSError:
+    log.exception("Connect could not record the stop of an app's commands on host %s", host_id)
+  return canceled
+
+
+def stop_app_commands(install_id: str | None, host_id: str | None = None) -> None:
   """Ask the owner's machines, or one of them, to stop what an app's service
-  still runs there. The owner's answers stay. Returns False when some machine's
-  commands could not be read, so nothing there was asked. Call it on the event
+  still runs there. The owner's answers stay. The access is ending either way,
+  so no failure here raises or spares another command. Call it on the event
   loop, which owns live commands."""
   if not install_id:  # the owner's own commands carry no app
-    return True
-  asked = True
+    return
   for host in _list_hosts():
     target = host["id"]
     if (host_id is not None and target != host_id) or not _app_has_commands(host, install_id):
@@ -552,20 +572,21 @@ def stop_app_commands(install_id: str | None, host_id: str | None = None) -> boo
       commands = [c for c in _host_commands(target).values() if c.app == install_id]
     except Exception:
       log.exception("Connect could not read the commands on host %s", target)
-      asked = False
+      for request_id in _cancel_without_ledger(target, install_id):
+        _send_to_runner(target, {"type": "cancel", "request_id": request_id})
       continue
     for command in commands:
       try:
         _cancel_command(target, command)
       except Exception:
-        # The access has already ended. One failed ledger write must not leave
-        # this command, or the ones after it, running on the owner's machine.
         log.exception(
           "Connect could not record the stop of command %s on host %s",
           command.request_id, target,
         )
+        # An unstarted command could not be finished: never send it again.
+        command.state = "canceling"
+        _cancel_without_ledger(target, install_id)
         _send_to_runner(target, {"type": "cancel", "request_id": command.request_id})
-  return asked
 
 
 def _disallow_app(host_id: str, install_id: str) -> None:
@@ -576,22 +597,23 @@ def _disallow_app(host_id: str, install_id: str) -> None:
   _update_host(host_id, forget)
 
 
-def end_app_access(host_id: str, install_id: str) -> bool:
-  """Stop allowing one app on one machine, and stop what it runs there.
-  Returns what ``stop_app_commands`` does."""
+def end_app_access(host_id: str, install_id: str) -> None:
+  """Stop allowing one app on one machine, and stop what it runs there."""
+  # The stop comes first, so a failed save of the answer cannot skip it. Nothing
+  # waits in between, so no new command is registered there.
+  stop_app_commands(install_id, host_id)
   _disallow_app(host_id, install_id)
-  return stop_app_commands(install_id, host_id)
 
 
-def forget_app(install_id: str | None) -> bool:
+def forget_app(install_id: str | None) -> None:
   """End one app's access to every machine: it was deleted or restored, or the
-  owner took its access back. Returns what ``stop_app_commands`` does."""
+  owner took its access back."""
+  # Every machine, not only those that still allow it, so a repeated call
+  # finishes a stop that an earlier one could not. First, as in end_app_access.
+  stop_app_commands(install_id)
   for host in _list_hosts():
     if install_id in (host.get("allowed_apps") or []):
       _disallow_app(host["id"], install_id)
-  # Every machine, not only those just changed, so a repeated call finishes a
-  # stop that an earlier one could not.
-  return stop_app_commands(install_id)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:
@@ -1342,8 +1364,9 @@ async def exec_on_host(
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
-  # Ending an app's access stops its commands on this event loop too, after the
-  # change is saved, and nothing below waits before the command is registered.
+  # Ending an app's access saves the change and stops its commands with no wait
+  # in between or, if it waits, saves first. That runs on this event loop too, and
+  # nothing below waits before the command is registered.
   # So the change either refuses the command here or stops it.
   if sender.app is not None and not _app_may_command(host, sender.app):
     raise HTTPException(status_code=403, detail={

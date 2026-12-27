@@ -139,12 +139,7 @@ async def withdraw_device(
   _own_app_or_owner(principal, app_id)
   app = app_connections.live_app(db, app_id)
   _paired_device(body.device)
-  stopped = connect.end_app_access(body.device, app.install_id)
+  connect.end_app_access(body.device, app.install_id)
   activity.log_event("app_device", app_id=app.id, slug=app.slug,
                      action="withdrawn", device=body.device)
-  if not stopped:
-    raise HTTPException(
-      status_code=503,
-      detail="The device was withdrawn, but what the app runs there did not stop. Try again.",
-    )
   return status(app)
