@@ -78,7 +78,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from slowapi import Limiter
 from sqlalchemy.orm import Session
 
-from app import browser_access, connect_outbound, connect_runner, connect_output, models
+from app import (
+  app_consent, browser_access, connect_outbound, connect_runner, connect_output, models,
+)
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.deps import (
@@ -524,25 +526,50 @@ def _finish_command_as_lost(
   })
 
 
-def end_app_access(host_id: str, install_id: str) -> None:
-  """Stop allowing one app on one machine, and ask the machine to stop what
-  the app's service still runs there. Call it on the event loop, which owns
-  live commands."""
+def stop_app_commands(install_id: str, host_id: str | None = None) -> None:
+  """Ask the owner's machines, or one of them, to stop what an app's service
+  still runs there. The owner's answers stay. Call it on the event loop, which
+  owns live commands."""
+  hosts = [host["id"] for host in _list_hosts()] if host_id is None else [host_id]
+  for target in hosts:
+    for command in list(_host_commands(target).values()):
+      if command.app != install_id:
+        continue
+      try:
+        _cancel_command(target, command)
+      except Exception:
+        # The access has already ended. One failed ledger write must not leave
+        # this command, or the ones after it, running on the owner's machine.
+        log.exception(
+          "Connect could not record the stop of command %s on host %s",
+          command.request_id, target,
+        )
+        _send_to_runner(target, {"type": "cancel", "request_id": command.request_id})
+
+
+def _disallow_app(host_id: str, install_id: str) -> None:
   def forget(host: dict) -> None:
     host["allowed_apps"] = [entry for entry in host.get("allowed_apps") or []
                             if entry != install_id]
 
   _update_host(host_id, forget)
-  for command in list(_host_commands(host_id).values()):
-    if command.app == install_id:
-      _cancel_command(host_id, command)
+
+
+def end_app_access(host_id: str, install_id: str) -> None:
+  """Stop allowing one app on one machine, and stop what it runs there."""
+  _disallow_app(host_id, install_id)
+  stop_app_commands(install_id, host_id)
 
 
 def forget_app(install_id: str) -> None:
-  """End one app's access to every machine, when the app is deleted or restored."""
+  """End one app's access to every machine: it was deleted or restored, or the
+  owner took its access back."""
   for host in _list_hosts():
     if install_id in (host.get("allowed_apps") or []):
-      end_app_access(host["id"], install_id)
+      _disallow_app(host["id"], install_id)
+  # Every machine, not only those just changed, so a repeated call finishes a
+  # stop that an earlier one could not.
+  stop_app_commands(install_id)
 
 
 def _send_to_runner(host_id: str, event: dict) -> None:
@@ -1273,6 +1300,17 @@ def _command_grant_active(command: _ActiveCommand) -> bool:
     )
 
 
+def _app_may_command(host: dict, install_id: str) -> bool:
+  """Reread, as a command is registered, all that lets an app's service send it."""
+  if not host_allows_app(host, install_id):
+    return False
+  with SessionLocal() as db:
+    app = db.query(models.App).filter(
+      models.App.install_id == install_id, models.App.deleted_at.is_(None),
+    ).first()
+    return app is not None and app_declares_devices(app) and not app_consent.dormant(app)
+
+
 @router.post("/hosts/{host_id}/exec")
 async def exec_on_host(
   host_id: str,
@@ -1282,9 +1320,10 @@ async def exec_on_host(
   host = _load_host(host_id)
   if host is None:
     raise HTTPException(status_code=404, detail="No such host.")
-  # Withdrawing runs on this event loop too, and nothing below waits before the
-  # command is registered, so a withdrawal either refuses it here or stops it.
-  if sender.app is not None and not host_allows_app(host, sender.app):
+  # Ending an app's access stops its commands on this event loop too, after the
+  # change is saved, and nothing below waits before the command is registered.
+  # So the change either refuses the command here or stops it.
+  if sender.app is not None and not _app_may_command(host, sender.app):
     raise HTTPException(status_code=403, detail={
       "code": "device_not_allowed", "message": "This device is no longer allowed.",
     })

@@ -894,8 +894,9 @@ without managing Connect. `permissions.use_devices: true` lets it list the
 devices' names and whether they are online, nothing more. The owner then
 allows one device for one app on the shell's confirm sheet (owner grant
 `device`); the answer is stored on the device's own record under the app's
-installation id. A withdrawal, unpairing the device or deleting the app ends
-it, and an app restored from the trash must be allowed again. Source:
+installation id. A withdrawal, unpairing the device, taking back the app's
+access or deleting the app ends it, and an app restored from the trash must be
+allowed again. Source:
 `backend/app/routes/app_devices.py`.
 
 - **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
@@ -908,11 +909,11 @@ it, and an app restored from the trash must be allowed again. Source:
 - **Only its own commands.** Each command records the installation that started
   it; the service cannot read, stop or list anyone else's. Pairing, renaming,
   unpairing and every other Connect route stay with `connect_manage`.
-- **Ending access takes effect at once.** After a withdrawal or deleting the
-  app, the next command is refused and the running ones are asked to stop. An
-  update that drops the permission refuses the next command, while one already
-  running ends by itself or at its timeout. The owner's answers stay: an update
-  that declares the permission again finds the same devices allowed.
+- **Ending access takes effect at once.** After any of these, the next command
+  is refused and the running ones are asked to stop. The same happens when an
+  update pauses the app for review or drops the permission, but there the
+  owner's answers stay: once the app is accepted, or declares the permission
+  again, it finds the same devices allowed.
 
 ## First-open consent for Store apps
 

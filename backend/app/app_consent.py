@@ -626,11 +626,16 @@ async def enforce_current_grant(db: Session, app: models.App) -> bool:
   Call it after a change to the app's grant commits: an install or apply, or
   an owner edit of its access. Agent turns outside the current grant stop and,
   while the app awaits review, so do its jobs, whose credentials are refused
-  from then on. Returns False when an agent turn could not be stopped.
+  from then on. Commands on paired devices stop when the app awaits review or
+  no longer declares the permission; which devices the owner allowed stays.
+  Returns False when an agent turn could not be stopped.
   """
   from app.agent_roles import stop_runs_outside_grant
   from app.app_jobs import stop_jobs_with_revoked_credentials
+  from app.routes import connect
 
+  if dormant(app) or not connect.app_declares_devices(app):
+    connect.stop_app_commands(app.install_id)
   agents_stopped = await stop_runs_outside_grant(db, app.id)
   if dormant(app):
     await stop_jobs_with_revoked_credentials(app.id)

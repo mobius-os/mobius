@@ -3,7 +3,7 @@ one the owner allowed for that app (``permissions.use_devices``)."""
 
 import pytest
 
-from app import auth as auth_mod, models
+from app import app_consent, auth as auth_mod, models
 from app.app_capabilities import contract_from_manifest
 from app.browser_access import BrowserLineage
 from app.chat_writer import create_chat
@@ -113,6 +113,9 @@ def remote(client, db, owner_token):
 
     def cancel(self, who, request_id=RID, device=mac):
       return client.post(f"/api/connect/hosts/{device}/commands/{request_id}/cancel", headers=heads[who])
+
+    def revoke(self):
+      return client.delete(f"/api/apps/{app.id}/consent", headers=heads["owner"])
 
     def delete_app(self):
       return client.delete(f"/api/apps/{app.id}", headers=heads["owner"])
@@ -231,6 +234,79 @@ async def test_a_command_admitted_just_before_a_withdrawal_never_starts(remote):
   with pytest.raises(connect.HTTPException) as refused:
     await connect.exec_on_host(remote.mac, connect.ExecBody(cmd="true"), sender=sender)
   assert refused.value.status_code == 403 and not connect._host_commands(remote.mac)
+
+
+def _store_app(db, remote):
+  """Make the app a Store app whose owner accepted what it asks for."""
+  app = db.get(models.App, remote.app_id)
+  app.manifest_url = "https://example.test/remote/mobius.json"
+  app.accepted_consent = app_consent.platform_acceptance(app.capability_contract)
+  db.commit()
+  assert app_consent.status(app) == "accepted"
+  return app
+
+
+def test_taking_back_the_apps_access_stops_its_commands_and_forgets_the_device(remote, db):
+  _store_app(db, remote)
+  remote.allow("owner")
+  mine = _running(remote.mac, remote.install_id)
+  owners = _running(remote.mac, None, "b" * 16)
+  assert remote.revoke().status_code == 200
+  assert mine.state == "canceling" and owners.state == "running"
+  # Accepting the app again must not hand it the device back.
+  assert not connect.host_allows_app(connect._load_host(remote.mac), remote.install_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract", [
+  _contract(use_devices=True, github_access=True), _contract(),
+], ids=["paused for review", "permission dropped"])
+async def test_an_update_that_ends_the_access_stops_commands_but_keeps_the_answer(
+    remote, db, contract):
+  app = _store_app(db, remote)
+  remote.allow("owner")
+  mine = _running(remote.mac, remote.install_id)
+  owners = _running(remote.mac, None, "b" * 16)
+  # Admitted before the update, and about to be registered after it.
+  sender = connect.CommandSender(app=remote.install_id)
+  app.capability_contract = contract
+  db.commit()
+  await app_consent.enforce_current_grant(db, app)
+  assert mine.state == "canceling" and owners.state == "running"
+  with pytest.raises(connect.HTTPException) as refused:
+    await connect.exec_on_host(remote.mac, connect.ExecBody(cmd="true"), sender=sender)
+  assert refused.value.status_code == 403
+  assert connect.host_allows_app(connect._load_host(remote.mac), remote.install_id)
+
+
+@pytest.mark.asyncio
+async def test_an_update_within_the_grant_leaves_commands_running(remote, db):
+  app = _store_app(db, remote)
+  mine = _running(remote.mac, remote.install_id)
+  await app_consent.enforce_current_grant(db, app)
+  assert mine.state == "running"
+
+
+def test_a_stop_that_cannot_be_recorded_does_not_spare_the_others(remote, monkeypatch):
+  remote.allow("owner")
+  first = connect._ActiveCommand(RID, 60, cmd="true", app=remote.install_id)
+  connect._host_commands(remote.mac)[RID] = first
+  second = _running(remote.mac, remote.install_id, "b" * 16)
+  # No longer allowed there, as after an earlier delete that failed halfway.
+  third = _running(remote.server, remote.install_id, "c" * 16)
+  sent = []
+  monkeypatch.setattr(connect, "_send_to_runner", lambda host, event: sent.append(event["request_id"]))
+  finish = connect._finish_command
+
+  def full_disk(host_id, request_id, result):
+    if request_id == RID:
+      raise OSError("disk full")
+    return finish(host_id, request_id, result)
+
+  monkeypatch.setattr(connect, "_finish_command", full_disk)
+  assert remote.delete_app().status_code in (200, 204)
+  assert second.state == third.state == "canceling"
+  assert sorted(sent) == [RID, "b" * 16, "c" * 16]
 
 
 def test_an_update_that_drops_the_permission_ends_the_access(remote, db):

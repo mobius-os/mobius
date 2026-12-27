@@ -1518,6 +1518,10 @@ apps may both declare it. Never give a job or a page the owner's token for this.
    $API_BASE_URL/api/connect/hosts/{device}/exec` with `{cmd}` or `{script,
    shell}`, plus `cwd` and `timeout` (seconds). It answers `{stdout, stderr,
    exit_code, outcome}`. `403 device_not_allowed` means step 2 is missing.
+   A service request is ended after 15 seconds while its command carries on, so
+   keep a command you wait for well under that. For anything longer, use
+   `stream: true` with your own `request_id`, as below, so you can follow or
+   cancel it and a retry never runs it twice.
 
 Keep the service's routes narrow ("send this message", "read this chat"): the
 page must never be able to pass a command, a path or a script. Pass its values

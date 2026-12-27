@@ -7,8 +7,8 @@ withdrawing needs no confirmation. Only the app's reviewed service may then run
 commands, and only its own (``routes/connect.get_command_sender``).
 
 The answer lives on the device's record, under the app's installation id, so
-unpairing the device ends it, and so does deleting the app
-(``connect.forget_app``), even if it is later restored.
+unpairing the device ends it, and so does taking back the app's access or
+deleting the app (``connect.forget_app``), even if it is later restored.
 """
 
 from __future__ import annotations

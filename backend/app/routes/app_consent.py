@@ -19,6 +19,7 @@ from app.deps import (
   get_owner_principal, get_principal, is_installation_owner_control,
   reject_cross_site, require_installation_owner_control,
 )
+from app.routes import connect
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/apps", tags=["app-consent"])
@@ -143,6 +144,8 @@ async def revoke_consent(
     return app
 
   app = await settled.run_settled(record)
+  # Accepting the app again must ask for each device anew.
+  connect.forget_app(app.install_id)
   from app.agent_roles import stop_runs_outside_grant
   agents_stopped = await stop_runs_outside_grant(db, app.id)
   await stop_jobs_with_revoked_credentials(app.id)
