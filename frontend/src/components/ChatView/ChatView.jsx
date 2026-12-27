@@ -163,6 +163,7 @@ import {
 } from '../../lib/chatRunSignal.js'
 import {
   isProviderSwitchBlocking,
+  providerSwitchSettled,
 } from './providerSwitch.js'
 import { questionKey, lastQuestionKey } from './questionKey.js'
 import {
@@ -2497,6 +2498,15 @@ export default function ChatView({
       throw new Error('This chat is no longer open.')
     }
   }, [])
+  // An answer can start a turn, which runs on the chat's saved model, so a
+  // pick still on its way lands first. Unlike a composer send, the answer goes
+  // even if this chat is left meanwhile.
+  const modelPickSettled = useCallback(async () => {
+    await settingsSaveTailRef.current
+    if (await providerSwitchSettled(chatId)) return
+    // Nothing was sent, so there is no lost response to look for.
+    throw Object.assign(new Error('The provider switch failed.'), { answersNotRecorded: true })
+  }, [chatId])
   const sendAfterSettingsSaved = useCallback(async (text, attachments, options) => {
     await settingsSaved()
     return streamSend(text, attachments, options)
@@ -4776,6 +4786,7 @@ export default function ChatView({
     // question hold preserves that exact position; an accepted in-process
     // answer may release it back to a FOLLOW_BOTTOM that already existed.
     try {
+      await modelPickSettled()
       // Mint a cid for symmetry so the persisted hidden row carries a stable
       // identity for reload dedup. It is inert here — a hidden answer send
       // renders no visible user bubble and never pins.
@@ -4922,6 +4933,7 @@ export default function ChatView({
     commitMessages,
     fetchMessages,
     freezeQuestionSubmission,
+    modelPickSettled,
     pendingQueue.add,
     patchQuestionAnswers,
   ])
@@ -4975,15 +4987,17 @@ export default function ChatView({
       dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
     }
     dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
+    const answerSiteRunId = ownerBlockClaimRef.current || undefined
     let data
     try {
+      await modelPickSettled()
       data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, {
-        ...body, answer_site_run_id: ownerBlockClaimRef.current || undefined,
+        ...body, answer_site_run_id: answerSiteRunId,
       }), 'Answers failed')
     } catch (error) {
       const status = Number(error?.status)
       if (error?.code === 'request_changed') void readOwnerRequests().catch(() => {})
-      else if (!(status >= 400 && status < 500)) {
+      else if (!error?.answersNotRecorded && !(status >= 400 && status < 500)) {
         // No answer came back (a restart's drain, a dropped connection): the
         // answers may have landed. The chat is read once, while they are
         // still drawn as sent. Only the answers' own record (this Submit's
@@ -5031,7 +5045,7 @@ export default function ChatView({
     onOwnerActivityRef.current?.()
     return data
   }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer, endEntryHoldForSubmit,
-    hasUnloadedNewerRef, installLatestBeforeSend])
+    hasUnloadedNewerRef, installLatestBeforeSend, modelPickSettled])
 
   // What the owner typed or attached for a request closed under them (by
   // another tab or participant, or the agent) joins the message box, after

@@ -388,6 +388,27 @@ test('Every turn-starting path installs the latest message first and says why wh
   }
 })
 
+test('Every answer path waits for a model pick still saving before it is sent', () => {
+  for (const [name, start, send] of [
+    ['owner-request answers', 'const submitOwnerAnswers = useCallback(', 'api.chats.ownerAnswers('],
+    ['question card', 'const doSendSilent = useCallback(', 'await streamSend('],
+  ]) {
+    const body = chatView.slice(chatView.indexOf(start))
+    const wait = body.indexOf('await modelPickSettled()')
+    assert.ok(wait >= 0 && wait < body.indexOf(send), `${name} waits before sending`)
+  }
+})
+
+test('Answers held back by a failed provider switch come back unsent without a read for a lost response', async () => {
+  const wait = chatView.match(/const modelPickSettled = useCallback\((async \(\) => \{[\s\S]*?\n  \})/)[1]
+  const run = settled => new Function('settingsSaveTailRef', 'providerSwitchSettled', 'chatId', `return (${wait})()`)(
+    { current: Promise.resolve() }, async () => settled, 'chat',
+  )
+  await run(true)
+  await assert.rejects(run(false), { answersNotRecorded: true })
+  assert.match(chatView, /else if \(!error\?\.answersNotRecorded && !\(status >= 400 && status < 500\)\) \{[\s\S]*?await readAnswersRecorded\(/)
+})
+
 test('Installing the latest page cancels history pages still loading in either direction', () => {
   const follow = chatView.match(/const followLatestIncludingUnloaded = useCallback\(async[\s\S]*?\n  \]\)/)?.[0] || ''
   const install = follow.indexOf('applyMessagesToView(latest.messages')
