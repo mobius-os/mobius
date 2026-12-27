@@ -284,7 +284,13 @@ def uncounted_goal_helpers(db: Session, chat_id: str) -> list[dict]:
 
 
 def uncounted_goal_helper_notice(db: Session, chat_id: str) -> dict:
-  """Bound owner-facing projection; adoption validation still sees all rows."""
+  """Bound owner-facing projection; adoption validation still sees all rows.
+
+  Empty in a shared project's chat: its agent starts no helpers, so these are
+  ones of the owner's own agent, whose names it must not get."""
+  from app.project_agent_access import room_access
+  if room_access(db, chat_id) is not None:
+    return {"uncounted_helpers": []}
   rows = uncounted_goal_helpers(db, chat_id)
   return {"uncounted_helpers": rows[:5],
           **({"uncounted_helpers_omitted": len(rows) - 5} if len(rows) > 5 else {})}
