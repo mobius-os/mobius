@@ -1396,3 +1396,28 @@ def test_project_folder_delete_is_refused_while_its_link_stays_live(
   assert response.status_code == 500, response.text
   assert (_build_dir(app_id, "tip-stuck") / "site" / "index.html").is_file()
   assert read_publication_record(get_settings(), token).state == "active"
+
+
+def test_project_folder_delete_skips_links_of_an_older_app_generation(
+  client, auth, monkeypatch,
+):
+  """An old generation's link can no longer be served, so a write failure on
+  its stale record must not block deleting the folder."""
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-old", "<h1>old generation</h1>")
+  stale = publication.new_publication_record(
+    "ab" * 16, app_id, "0" * 32, "tip-old", state="active",
+  )
+  publication.create_publication_record(get_settings(), stale)
+
+  def _fail(*_args, **_kwargs):
+    raise OSError("simulated registry write failure")
+
+  monkeypatch.setattr(publication_route, "replace_publication_record", _fail)
+  response = client.delete(
+    f"/api/storage/apps/{app_id}/folder/projects/tip-old", headers=auth,
+  )
+
+  assert response.status_code == 204, response.text
+  assert not _build_dir(app_id, "tip-old").exists()
+  assert read_publication_record(get_settings(), stale.token).state == "active"

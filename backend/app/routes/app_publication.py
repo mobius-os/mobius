@@ -247,9 +247,12 @@ async def _revoke_app_publish_tokens(
 async def revoke_publications_in_folder(
   settings,
   app_id: int,
+  app_gen: str,
   folder: PurePosixPath,
 ) -> bool:
-  """Revoke the project publications whose folder is ``folder`` or inside it.
+  """Revoke the live generation's project publications in ``folder``.
+
+  That is the publication of ``folder`` itself or of any project inside it.
 
   A published page is served from a snapshot outside app storage, so removing
   ``projects/<id>`` alone would leave its public link live with nothing behind
@@ -262,12 +265,16 @@ async def revoke_publications_in_folder(
     return True
   revoked = True
   for record in _registry_records_for_app(settings, app_id):
-    if record.project_id is None or record.state == "revoked":
+    if (
+      record.project_id is None
+      or record.state == "revoked"
+      or record.app_gen != app_gen
+    ):
       continue
     if len(parts) == 2 and record.project_id != parts[1]:
       continue
     if not await _revoke_publish_token(
-      settings, app_id, record.app_gen, record.token, record.project_id,
+      settings, app_id, app_gen, record.token, record.project_id,
     ):
       revoked = False
   return revoked

@@ -297,7 +297,7 @@ def remove_file(data_dir: str, app_id: int, path: str, file_path: Path) -> int:
 
 
 async def _revoke_published_projects_in(
-  app_id: int, base: Path, target: Path,
+  app_id: int, app_gen: str, base: Path, target: Path,
 ) -> None:
   """Take down public links whose project folder is about to leave ``target``.
 
@@ -306,7 +306,7 @@ async def _revoke_published_projects_in(
   """
   folder = target.relative_to(base.resolve())
   if not await revoke_publications_in_folder(
-    get_settings(), app_id, folder,
+    get_settings(), app_id, app_gen, folder,
   ):
     raise HTTPException(
       status_code=500,
@@ -822,7 +822,7 @@ async def move_app_file(
       raise HTTPException(
         status_code=400, detail="Cannot move a folder into itself.",
       )
-    await _revoke_published_projects_in(app_id, base, src)
+    await _revoke_published_projects_in(app_id, expected_nonce, base, src)
     storage_io.make_parent_folders(dst)
     shutil.move(str(src), str(dst))
     # Carry the MIME sidecar(s) to the new path so the moved bytes keep their
@@ -883,7 +883,7 @@ async def delete_app_folder(
       raise HTTPException(
         status_code=400, detail="Path is not a directory."
       )
-    await _revoke_published_projects_in(app_id, base, target)
+    await _revoke_published_projects_in(app_id, expected_nonce, base, target)
     shutil.rmtree(target)
     # Drop the mirrored sidecar subtree so no stale stored MIME survives a
     # folder removal to shadow a future file recreated at the same path.
