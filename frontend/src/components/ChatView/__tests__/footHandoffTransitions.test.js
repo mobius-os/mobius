@@ -30,7 +30,9 @@ const vite = await createSsrRenderServer({
 })
 after(() => vite.close())
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+const { default: HelperPanelHost, loadHelperPreview } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+// As once the chat is idle: a row opens its panel in the tap's own commit.
+await loadHelperPreview()
 
 const client = new QueryClient()
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)

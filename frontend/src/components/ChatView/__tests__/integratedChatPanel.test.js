@@ -30,7 +30,9 @@ const vite = await createSsrRenderServer({ plugins: [{
 }] })
 const { integratedChatLayout, DOCK_MIN_HOST_WIDTH } = await vite.ssrLoadModule('/src/components/ChatView/hooks/useIntegratedChatLayout.js')
 const { subagentBlocksAsMessages } = await vite.ssrLoadModule('/src/components/ChatView/HelperPreview.jsx')
-const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+const { default: HelperPanelHost, loadHelperPreview } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+// As once the chat is idle: a row opens its panel in the tap's own commit.
+await loadHelperPreview()
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
 const { default: HelperResultCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')

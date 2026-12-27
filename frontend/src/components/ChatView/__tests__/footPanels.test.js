@@ -56,11 +56,12 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false, touch = false }) {
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false, touch = false, before = null }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, hasTouch: touch, reducedMotion: still ? 'reduce' : 'no-preference' })
   const page = await context.newPage()
   if (helperChats) await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ json: route.request().url().includes('/helpers/')
     ? { status: 'running', provider: 'claude', blocks: [{ type: 'text', content: 'Reading the current screens.' }] } : {} }))
+  await before?.(page)
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
   await page.waitForSelector(ready, { timeout: 60000 })
@@ -594,6 +595,34 @@ test('a conversation opened from the keyboard over its own row takes the focus, 
     await page.keyboard.press('Escape')
     await page.waitForFunction(() => !document.querySelector('.integrated-chat-layer'))
     assert.ok(await helper.evaluate(node => node === document.activeElement), 'its row has the focus again')
+  } finally { await context.close() }
+})
+
+// The conversation's code downloads after the chat's first paint. Until it is
+// here a tap waits for it, and the tap that closes the row takes that back.
+test('a conversation tapped before its code arrived opens when it does, unless tapped again', { skip }, async () => {
+  let arrive
+  const arrived = new Promise(resolve => { arrive = resolve })
+  const { context, page } = await open({ width: 390, height: 700, helpers: 2, ready: '.chat__handoff-summary button', helperChats: true,
+    before: page => page.route(url => url.pathname.endsWith('/HelperPreview.jsx'), async route => { await arrived; await route.continue() }) })
+  try {
+    await page.locator('.chat__handoff-summary button').click()
+    const rows = page.locator('.chat__helper-list button.chat__subagent')
+    await rows.first().click()
+    await rows.first().click()
+    await rows.nth(1).click()
+    await rows.nth(1).click()
+    await page.evaluate(() => {
+      window.opened = 0
+      new MutationObserver(() => { if (document.querySelector('.integrated-chat')) window.opened += 1 })
+        .observe(document.body, { childList: true, subtree: true })
+    })
+    arrive()
+    await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/IntegratedChatPanel.jsx')), null, { timeout: 20000 })
+    await page.waitForTimeout(300)
+    assert.equal(await page.evaluate(() => window.opened), 0, 'the tap that closed it was the last word')
+    await rows.first().click()
+    await page.waitForSelector('.integrated-chat')
   } finally { await context.close() }
 })
 
