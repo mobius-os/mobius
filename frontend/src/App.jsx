@@ -305,6 +305,14 @@ function AppRoot() {
     }
   }, [status])
 
+  // Another tab signed in while this one was at mobius.you, so there is nothing
+  // to finish here, but this tab still has its own link to open.
+  useEffect(() => {
+    if (!hasToken || !mobiusLoginSignal) return
+    const link = takeSignInReturn()
+    if (link) window.location.replace(link)
+  }, [hasToken, mobiusLoginSignal])
+
   useEffect(() => {
     if (status === 'mobius-login-error') removeSplash()
   }, [status])

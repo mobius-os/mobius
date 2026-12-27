@@ -109,8 +109,9 @@ export function rememberSignInReturn(location, stores = browserStores()) {
   if (!/^\/shell\/?$/.test(location.pathname)) return
   const params = new URLSearchParams(location.search)
   for (const key of [...params.keys()]) if (key.startsWith('mobius_login')) params.delete(key)
-  if (!params.size) return
-  try { stores.session?.setItem(RETURN_KEY, `/shell/?${params}${location.hash}`) } catch { /* opens the shell */ }
+  const query = params.toString()
+  if (!query) return
+  try { stores.session?.setItem(RETURN_KEY, `/shell/?${query}${location.hash}`) } catch { /* opens the shell */ }
 }
 
 /** The link to open now that sign-in finished, once, or null. */
