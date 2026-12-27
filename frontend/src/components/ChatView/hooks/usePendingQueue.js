@@ -80,6 +80,7 @@ import { cidOf } from '../messageIdentity.js'
  *   restoreByCid: (msg: PendingMsg, index: number) => void,
  *   hydrate: (serverList: Array<{ts: number, content: string, cid?: string, role?: string, attachments?: Array, position?: number}>, opts: {revision: number, preserveMissing?: boolean, completedCids?: string[]}) => void,
  *   hydrateFromTranscript: (serverList: object[], authoritativeMessages: object[], revision: number) => void,
+ *   confirmedQueue: (cachedRevision?: number) => {pending_messages: PendingMsg[], pending_revision: number} | null,
  *   completeFromTranscript: (authoritativeMessages: object[]) => void,
  *   releaseHolds: () => void,
  *   markInFlight: (cid: string) => void,
@@ -542,6 +543,16 @@ export default function usePendingQueue(initialServerList = [], {
     })
   }, [hydrate])
 
+  // The server-confirmed queue as this view knows it, in the runtime cache's
+  // shape, for the chat's other mounted view; null when the cache already holds
+  // a newer one. Unsent rows travel by the outbox.
+  const confirmedQueue = useCallback(cachedRevision => (
+    cachedRevision > revisionRef.current ? null : {
+      pending_messages: pendingMessagesRef.current.filter(row => row.serverTs),
+      pending_revision: revisionRef.current,
+    }
+  ), [])
+
   // A refresh that keeps the local live turn skips the queue list (it may
   // predate this tab's own writes), but its transcript still proves which
   // owner rows committed. Retire exactly those, so a steer whose cut was only
@@ -705,6 +716,7 @@ export default function usePendingQueue(initialServerList = [], {
     restoreByCid,
     hydrate,
     hydrateFromTranscript,
+    confirmedQueue,
     completeFromTranscript,
     releaseHolds,
     markInFlight,
