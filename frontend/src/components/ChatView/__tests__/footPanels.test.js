@@ -574,6 +574,29 @@ test('a helper conversation always has room, over the open rows, and moves nothi
   }
 })
 
+test('a conversation opened from the keyboard over its own row takes the focus, and gives it back', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 700, waits: 2, helpers: 2, queue: [{ cid: 'b', content: LONG }], helperChats: true })
+  try {
+    const fold = page.locator('.chat__handoff-summary button').first()
+    if (await fold.getAttribute('aria-expanded') === 'false') await fold.click()
+    for (const row of ['.chat__wait-card .chat__wait-summary:not(.chat__handoff-summary *) >> nth=1', '.chat__wait-card .chat__wait-summary:not(.chat__handoff-summary *) >> nth=0', 'button.queued__toggle', '.chat__progress-rail button[aria-expanded]']) await page.locator(row).click()
+    await settled(page)
+    const helper = page.locator('.chat__helper-list button.chat__subagent').first()
+    await helper.focus()
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => document.activeElement.matches('.integrated-chat__close'), null, { timeout: 5000 })
+    await settled(page)
+    const visible = await page.evaluate(() => {
+      const box = document.activeElement.getBoundingClientRect()
+      return document.activeElement.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+    })
+    assert.ok(visible, 'what has the focus is in view')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('.integrated-chat-layer'))
+    assert.ok(await helper.evaluate(node => node === document.activeElement), 'its row has the focus again')
+  } finally { await context.close() }
+})
+
 test('the jump to the latest message and the nudges stay on screen above open rows', { skip }, async () => {
   const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: LONG.repeat(4) }]
   const { context, page } = await open({ width: 390, height: 664, waits: 2, queue })

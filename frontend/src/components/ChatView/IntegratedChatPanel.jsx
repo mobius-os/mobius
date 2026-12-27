@@ -162,6 +162,14 @@ export default function IntegratedChatPanel({
   // Going away, it stays where it stood.
   const covers = useRiseFromFoot(host, wellRef, rise && !closing, opener)
 
+  // Over the row that opened it, focus moves on to Close, so it is never on
+  // something out of sight; closing returns it (below).
+  useEffect(() => {
+    const row = opener?.current
+    if (covers && row && document.activeElement === row
+      && row.getBoundingClientRect().top < wellRef.current.getBoundingClientRect().bottom) closeRef.current?.focus({ preventScroll: true })
+  }, [covers, opener])
+
   // A sheet or a risen preview slides away before it unmounts; a docked column simply closes.
   const slideAway = useCallback(() => {
     if (!slides || prefersReducedMotion()) { onClose(); return }
@@ -192,7 +200,7 @@ export default function IntegratedChatPanel({
   useDialogFocus({ open: !rise, containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
     onClose: requestClose, modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
 
-  // Risen, focus stays where the reader had it. Escape closes the preview from
+  // Risen, focus stays where the reader had it, unless covered. Escape closes the preview from
   // inside it, its row, the message box, or with nothing focused; closing
   // returns only focus the preview held.
   useEffect(() => {
