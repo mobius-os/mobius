@@ -1499,6 +1499,47 @@ needed to ask. For GitHub review and merge flows the platform advertises
 support as `owner_confirm: true` in the `capabilities` of the review-presets
 response; use the sheet when both that key and the function above are present.
 
+## Using one of the owner's devices — `permissions.use_devices`
+
+An app that shows or controls something on a computer paired through Connect (a
+program running there, its files, a home server) declares
+`"permissions": {"use_devices": true}` and a private `service`. Local and Store
+apps may both declare it. Never give a job or a page the owner's token for this.
+
+1. **Choose.** `GET /api/apps/{appId}/devices` answers `{devices: [{device, name,
+   platform, online, allowed}]}`. Let the owner pick one.
+2. **Allow.** Ask the shell, then repeat the request:
+
+   ```js
+   const body = { device }
+   if (await window.mobius.ownerGrant.request('device', {}, body)) {
+     await fetch(`/api/apps/${appId}/devices`, { method: 'POST', headers, body: JSON.stringify(body) })
+   }
+   ```
+
+   `DELETE` with the same body withdraws it, with no confirmation. Offer that.
+3. **Run, from the service only.** With its `APP_TOKEN`, `POST
+   $API_BASE_URL/api/connect/hosts/{device}/exec` with `{cmd}` or `{script,
+   shell}`, plus `cwd` and `timeout` (seconds). It answers `{stdout, stderr,
+   exit_code, outcome}`. `403 device_not_allowed` means step 2 is missing.
+   A service request is ended after 15 seconds while its command carries on, so
+   keep a command you wait for well under that. For anything longer, use
+   `stream: true` with your own `request_id`, as below, so you can follow or
+   cancel it and a retry never runs it twice.
+
+Keep the service's routes narrow ("send this message", "read this chat"): the
+page must never be able to pass a command, a path or a script. Pass its values
+as data (JSON, base64), never spliced into shell text.
+
+**Live views: start one command and follow it.** Connect keeps every command's
+output, so do not poll by running a command every few seconds. Start one with
+`stream: true`, your own `request_id` (16-64 hex characters) and a `timeout` of
+a few minutes, let the script print one JSON line per change, and have the page
+ask the service for `GET …/commands/{request_id}/output?after={next}`. Stop it
+with `POST …/commands/{request_id}/cancel` when the app is hidden. Private
+service requests run one at a time per app, so keep each short and leave `wait`
+at 0.
+
 ## Phone location tracking
 
 The Möbius phone app can record the device's location, including in the
