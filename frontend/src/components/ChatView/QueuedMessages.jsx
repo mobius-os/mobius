@@ -2,7 +2,6 @@ import { useLayoutEffect, useState } from 'react'
 import {
   ArrowRotateCw,
   ArrowUp,
-  ChevronRight,
   DoubleChevronRight,
   Paperclip,
   Pencil,
@@ -104,9 +103,6 @@ function QueuedRow({
                   <span className="chat__sr-only">{filesLabel}</span>
                 </>}
             </span>
-          )}
-          {canOpen && (
-            <ChevronRight className="chat__panel-chevron queued__chevron" width={12} height={12} aria-hidden="true" />
           )}
         </Line>
         {rejected && (
@@ -281,7 +277,6 @@ export default function QueuedMessages({
           <span className="queued__hint">
             {hint}
           </span>
-          <ChevronRight className="chat__panel-chevron queued__chevron" width={12} height={12} aria-hidden="true" />
         </button>
         {onSendHeld && (
           // A Stop held the queue and nothing runs: send it as one turn. The

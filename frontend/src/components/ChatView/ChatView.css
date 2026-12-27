@@ -4658,7 +4658,8 @@
 
 /* What a foot row opens sits above that row (FootRise.jsx). It clips there, so
    the content rises from behind the row and sinks back into it. The row gap of
-   its container is part of the content, so nothing jumps when it goes. */
+   its container is part of the content, so nothing jumps when it goes.
+   A tap opens and closes a row; it carries no chevron to say so. */
 .chat__foot-rise {
   flex: 0 0 auto;
   min-width: 0;
@@ -4669,14 +4670,6 @@
 .chat__progress-rail,
 .chat__wait-rows { --foot-rise-gap: 6px; }
 .chat__wait-card { --foot-rise-gap: 0px; }
-
-/* An open row's chevron points at what it opened, above it. */
-.chat__foot :is(.chat__progress-step--toggle, .chat__wait-summary, .queued__hdr, .queued__toggle) > .chat__panel-chevron {
-  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
-}
-.chat__foot :is(.chat__progress-step--toggle, .chat__wait-summary, .queued__hdr, .queued__toggle)[aria-expanded="true"] > .chat__panel-chevron {
-  transform: rotate(-90deg);
-}
 
 /* ── Goal/build progress rail ──────────────────────── */
 /* A slim progress rail in the foot, directly above the composer:
@@ -4744,7 +4737,6 @@
   font: inherit;
   font-weight: 600; /* The font shorthand would reset the shared milestone weight. */
   text-align: left;
-  justify-content: space-between;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -5105,7 +5097,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 /* An open wait taller than the stack keeps its own line (what it waits for, the
-   chevron, Cancel) pinned below while its details scroll above it. clip, not
+   toggle, ×) pinned below while its details scroll above it. clip, not
    hidden, so the card does not become the scroller the line sticks to. Only in
    the ungrouped stack (cards are its rows' direct children): in the grouped
    list the Handoffs summary is the line pinned below, and a wait line pinned
@@ -5235,10 +5227,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 /* The row whose conversation is raised above the card, and its way back down. */
 .chat__helper-list .chat__subagent[aria-expanded="true"] {
   background: color-mix(in srgb, var(--text) 8%, transparent);
-}
-.chat__helper-list .chat__subagent-open { transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1); }
-.chat__helper-list .chat__subagent[aria-expanded="true"] .chat__subagent-open {
-  transform: rotate(-90deg);
 }
 
 .chat__helper-list-note {
@@ -5706,10 +5694,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .queued__icon {
   flex-shrink: 0;
   color: var(--text); /* CONTRACT: same ink as the Goal flag and Waiting clock */
-}
-
-.queued__chevron {
-  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
 }
 
 /* Many queued messages scroll inside the tray, so the composer keeps its room.
