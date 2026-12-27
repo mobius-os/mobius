@@ -56,8 +56,8 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits' }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false }) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, reducedMotion: still ? 'reduce' : 'no-preference' })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${origin}/shell/?waits=${waits}&helpers=${helpers}&theme=${theme}&objective=${encodeURIComponent(objective)}${opening ? '&opening=1' : ''}&queue=${encodeURIComponent(JSON.stringify(queue))}`)
@@ -349,9 +349,10 @@ test('however much is open, every row stays inside the chat and shows something'
   const GOAL = '.chat__progress-rail button[aria-expanded]'
   const WAIT = '.chat__wait-card .chat__wait-summary >> nth=-1'
   const MESSAGE = 'button.queued__toggle'
-  for (const [width, height] of [[390, 780], [390, 664], [390, 350], [1280, 720]]) {
+  // The last two with reduced motion, which index.css turns into 1ms transitions.
+  for (const [width, height, still] of [[390, 780], [390, 664], [390, 350], [1280, 720], [390, 664, true], [1280, 720, true]]) {
     for (const order of [[WAIT, MESSAGE, GOAL], [MESSAGE, WAIT, GOAL], [GOAL, MESSAGE, WAIT]]) {
-      const { context, page } = await open({ width, height, waits: 2, queue })
+      const { context, page } = await open({ width, height, still, waits: 2, queue })
       try {
         await settled(page)
         const reserved = await page.evaluate(() => window.openChat.restingHeight())
@@ -360,7 +361,7 @@ test('however much is open, every row stays inside the chat and shows something'
           const { y } = await row.boundingBox()
           await row.click()
           await settled(page)
-          const at = `${selector} in ${order.indexOf(selector) + 1}. place at ${width}x${height}`
+          const at = `${selector} in ${order.indexOf(selector) + 1}. place at ${width}x${height}${still ? ', reduced motion' : ''}`
           assert.ok(Math.abs((await row.boundingBox()).y - y) < 1, `${at}: stays put`)
           const top = (await page.locator(GOAL).boundingBox()).y
           assert.ok(top >= 0, `${at}: the top row is on screen (${top})`)
