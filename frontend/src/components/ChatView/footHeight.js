@@ -6,6 +6,7 @@
 // what does not fit goes above the top edge.
 export const FOOT_SCROLLER = '.chat__handoffs, .queued__items'
 const OPENED = '.chat__foot-rise:not([data-reserved])'
+const RESERVED = '.chat__foot-rise[data-reserved]'
 const ROW_OPENED = '.chat__wait-card > .chat__foot-rise, .queued__row > .chat__foot-rise'
 
 // The laid-out height with its fraction, which offsetHeight rounds away: two
@@ -44,7 +45,14 @@ function measureFoot(foot) {
  *  list is served first and never looks at what is open above it: opening a row
  *  must not move that row, or anything below it. */
 function shareRoom(foot, closing = []) {
-  const { lists, top, resting } = measureFoot(foot)
+  const measured = measureFoot(foot)
+  const { top } = measured
+  // A list that closes as a whole (the queue) also gives back its rest height.
+  const shut = closing.filter(region => region.matches(RESERVED) && foot.contains(region))
+  const within = ({ list }) => shut.some(region => region.contains(list))
+  const lists = measured.lists.filter(entry => !within(entry))
+  const resting = measured.lists.filter(within)
+    .reduce((sum, { now, resting }) => sum + now - resting, measured.resting - total(shut))
   const pane = foot.offsetParent?.clientHeight || 0
   let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting - TOP_GAP
   let opened = false
@@ -74,6 +82,10 @@ function setLength(node, name, value) {
 
 /** Give every list, and what the top row opens, its share (ChatView.css). */
 export function fitFoot(foot, closing) {
+  if (![...foot.querySelectorAll(OPENED)].some(region => !closing?.includes(region))) {
+    for (const list of foot.querySelectorAll(FOOT_SCROLLER)) list.style.removeProperty('--foot-list-grown')
+    return
+  }
   if (!foot.offsetParent) return
   const { lists, top, room } = shareRoom(foot, closing)
   for (const { list, limit, resting, height } of lists) {
@@ -86,6 +98,27 @@ export function fitFoot(foot, closing) {
 /** How tall a list would be without `regions`, which are open in it. */
 export function listHeightWithout(list, regions) {
   return shareRoom(list.closest('.chat__foot'), regions).lists.find(entry => entry.list === list).height
+}
+
+/** What else gets shorter to make room for `region`: from its size without the
+ *  region to the size it has now, as the length that ChatView.css reads. */
+export function makesRoomFor(region) {
+  const foot = region.closest('.chat__foot')
+  const [before, now] = [shareRoom(foot, [region]), shareRoom(foot)]
+  const steps = now.lists.filter(({ list }) => !list.contains(region) && !region.contains(list)).map(({ list, limit, height }) => ({
+    node: list, property: '--foot-list-grown', to: height - limit,
+    from: before.lists.find(entry => entry.list === list).height - limit,
+  }))
+  for (const node of now.top.filter(node => node !== region)) {
+    const heightIn = room => {
+      node.style.setProperty('--foot-rise-room', `${room}px`)
+      return heightOf(node)
+    }
+    // Its content may not have filled the room it had.
+    const taller = heightIn(before.room) - heightIn(now.room)
+    steps.push({ node, property: '--foot-rise-room', from: now.room + taller, to: now.room })
+  }
+  return steps.filter(({ from, to }) => Math.abs(from - to) >= 0.5)
 }
 
 /** The foot's height with everything its rows opened taken out. */

@@ -5,7 +5,7 @@
    the chat, which does not move (restingFootHeight); `reserved` content is part
    of the foot at rest, so the chat keeps room for it. */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { FOOT_SCROLLER, fitFoot, listHeightWithout } from './footHeight.js'
+import { FOOT_SCROLLER, fitFoot, listHeightWithout, makesRoomFor } from './footHeight.js'
 
 // Every surface that grows with what opens inside it.
 const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
@@ -36,12 +36,21 @@ export function riseSteps(region) {
 }
 
 function play(region, open, onEnd) {
-  const animations = riseSteps(region).map(({ node, distance, radius }) => node.animate(
-    radius === undefined
-      ? { translate: [`0 ${distance}px`, '0 0'] }
-      : { clipPath: [`inset(${distance}px 0 0 round ${radius})`, `inset(0 round ${radius})`] },
-    { ...TIMING, duration: open ? RISE_MS : SINK_MS, direction: open ? 'normal' : 'reverse' },
-  ))
+  const timing = { ...TIMING, duration: open ? RISE_MS : SINK_MS, direction: open ? 'normal' : 'reverse' }
+  const steps = riseSteps(region)
+  const animations = [
+    ...steps.map(({ node, distance, radius }) => node.animate(
+      radius === undefined
+        ? { translate: [`0 ${distance}px`, '0 0'] }
+        : { clipPath: [`inset(${distance}px 0 0 round ${radius})`, `inset(0 round ${radius})`] },
+      timing,
+    )),
+    // What gives up room for it shrinks at the same pace, so rows above that
+    // travel only as far as the foot really grows.
+    ...(steps.length ? makesRoomFor(region) : []).map(({ node, property, from, to }) => node.animate(
+      { [property]: [`${from}px`, `${to}px`] }, timing,
+    )),
+  ]
   if (animations[0]) animations[0].onfinish = onEnd
   return animations
 }
@@ -59,8 +68,9 @@ export default function FootRise({ open, reserved = false, className = '', child
   useLayoutEffect(() => {
     const region = regionRef.current
     const foot = region?.closest?.('.chat__foot')
-    if (!foot || reserved) return undefined
+    if (!foot) return undefined
     fitFoot(foot)
+    if (reserved) return () => fitFoot(foot, [region])
     // The room also changes with the pane, the composer and the other rows.
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => fitFoot(foot))
     for (const node of [region, foot, foot.offsetParent, ...[...foot.querySelectorAll(FOOT_SCROLLER)].map(list => list.firstElementChild)]) {

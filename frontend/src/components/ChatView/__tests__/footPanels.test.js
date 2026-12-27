@@ -393,6 +393,47 @@ test('however much is open, every row stays inside the chat and shows something'
   }
 })
 
+test('a row that takes room from an open one above moves it straight to its new place', { skip }, async () => {
+  const long = Array.from({ length: 15 }, (_, i) => `Line ${i + 1} of a long message.`).join('\n')
+  const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: long }]
+  const GOAL = '.chat__progress-rail button[aria-expanded]'
+  const WAIT = '.chat__wait-card .chat__wait-summary >> nth=-1'
+  const MESSAGE = 'button.queued__toggle'
+  const QUEUE = '.queued__hdr'
+  for (const [width, height] of [[390, 664], [1280, 640]]) {
+    for (const [first, last, closed] of [[[GOAL, WAIT], MESSAGE], [[GOAL, MESSAGE], WAIT], [[WAIT], MESSAGE], [[GOAL, WAIT], QUEUE, true]]) {
+      const { context, page } = await open({ width, height, waits: 3, queue })
+      try {
+        await settled(page)
+        const gone = () => page.waitForFunction(() => !document.querySelector('.queued__row'))
+        if (closed) { await page.locator(QUEUE).click(); await gone() }
+        for (const selector of first) { await page.locator(selector).click(); await settled(page) }
+        for (const way of ['opens', 'closes']) {
+          const row = await page.locator(last).elementHandle()
+          const tops = await page.evaluate(async node => {
+            const marks = [document.querySelector('.chat__progress-rail button[aria-expanded]'), ...document.querySelectorAll('.chat__wait-summary')]
+            const now = () => marks.map(mark => mark.getBoundingClientRect().top)
+            const seen = [now()]
+            node.click()
+            for (let i = 0; i < 40; i += 1) {
+              await new Promise(requestAnimationFrame)
+              await new Promise(resolve => setTimeout(resolve))
+              seen.push(now())
+            }
+            return seen
+          }, row)
+          // No mark ever leaves the span between where it was and where it ends.
+          for (const mark of tops[0].keys()) {
+            const path = tops.map(frame => frame[mark])
+            const [low, high] = [Math.min(path[0], path.at(-1)) - 2, Math.max(path[0], path.at(-1)) + 2]
+            assert.ok(path.every(y => y >= low && y <= high), `${last} ${way} at ${width}x${height}, after ${first}: line ${mark} goes ${path.map(Math.round).join(' ')}`)
+          }
+        }
+      } finally { await context.close() }
+    }
+  }
+})
+
 test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {
   const { context, page } = await open({ width: 390, height: 664, waits: 2 })
   try {
