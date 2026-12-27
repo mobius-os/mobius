@@ -12,7 +12,7 @@ export default function WaitingCard({
   const label = stateLabel ? `${stateLabel}${text ? ` · ${text}` : ''}` : text
   return (
     <section className="chat__wait-card" aria-label={ariaLabel}>
-      <FootRise open={expanded}>
+      <FootRise open={expanded} onTapAway={onToggle}>
         <div className="chat__wait-details">
           <dl className="chat__wait-detail-list">
             {rows.map(row => <div key={row.label} className={`chat__wait-detail-row${row.primary ? ' chat__wait-detail-row--primary' : ''}`}>

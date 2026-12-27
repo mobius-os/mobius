@@ -236,6 +236,11 @@ export default function WaitingChip({
     />
   )
   const groups = summarized ? handoffGroups({ helpers, waits }) : []
+  const toggleList = () => {
+    // A conversation raised from this list goes down with it.
+    if (listOpen) panel?.collapse()
+    setListOpen(value => !value)
+  }
   const notes = unlistedHelpers > 0 || (automatic && !foldWaits)
   return (
     <section className="chat__waits chat__handoffs" aria-label="Handoffs">
@@ -251,7 +256,7 @@ export default function WaitingChip({
           />
         )}
         {summarized ? <>
-          <FootRise open={listOpen} className="chat__handoff-list">
+          <FootRise open={listOpen} onTapAway={toggleList} className="chat__handoff-list">
             {groups.map(group => (
               <div key={group.key} className="chat__handoff-group" role="group" aria-label={`${group.label}: ${group.count}`}>
                 {groups.length > 1 && <p className="chat__handoff-group-label" aria-hidden="true">{group.label}</p>}
@@ -272,11 +277,7 @@ export default function WaitingChip({
           <HandoffSummary
             label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
             open={listOpen}
-            onToggle={() => {
-              // A conversation raised from this list goes down with it.
-              if (listOpen) panel?.collapse()
-              setListOpen(value => !value)
-            }}
+            onToggle={toggleList}
           />
         </> : waits.map(waitCard)}
       </div>

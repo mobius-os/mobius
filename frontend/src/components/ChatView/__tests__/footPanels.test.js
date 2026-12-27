@@ -56,8 +56,8 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false }) {
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, reducedMotion: still ? 'reduce' : 'no-preference' })
+async function open({ width, height = 360, theme = 'dark', waits = 0, helpers = 0, objective = '', queue = [], opening = false, ready = '.chat__waits', still = false, helperChats = false, touch = false }) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, hasTouch: touch, reducedMotion: still ? 'reduce' : 'no-preference' })
   const page = await context.newPage()
   if (helperChats) await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ json: route.request().url().includes('/helpers/')
     ? { status: 'running', provider: 'claude', blocks: [{ type: 'text', content: 'Reading the current screens.' }] } : {} }))
@@ -91,6 +91,20 @@ async function scrollAndProbe(page, selector, past = 40) {
       hit: hit ? `${hit.tagName.toLowerCase()}.${String(hit.className)}` : null,
     }
   }, { selector, past })
+}
+
+// A finger pressed at `from`, moved by `dy` and lifted. Input.synthesizeScrollGesture
+// scrolls nothing in headless Chromium.
+async function swipe(page, from, dy) {
+  const session = await page.context().newCDPSession(page)
+  const touch = (type, touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints })
+  await touch('touchStart', [from])
+  for (let step = 1; step <= 10; step += 1) {
+    await touch('touchMove', [{ x: from.x, y: from.y + dy * step / 10 }])
+    await page.waitForTimeout(16)
+  }
+  await touch('touchEnd', [])
+  await page.waitForTimeout(300)
 }
 
 const SIZES = [360, 390, 1280]
@@ -482,69 +496,79 @@ test('with reduced motion, closing the queue gives its room back in one step', {
 })
 
 // A helper's conversation rises from the top edge of the card, whatever is open in it.
-test('a helper conversation keeps its room with waits, a message or the Goal open', { skip }, async () => {
+test('a helper conversation always has room, over the open rows, and moves nothing in the foot', { skip }, async () => {
   const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: LONG }]
+  const HELPER = '.chat__helper-list button.chat__subagent'
   const GOAL = '.chat__progress-rail button[aria-expanded]'
   const MESSAGE = 'button.queued__toggle'
-  for (const [width, height, still] of [[390, 700], [390, 844], [1280, 800], [390, 700, true]]) {
+  for (const [width, height, still] of [[390, 420], [390, 700], [390, 844], [1280, 800], [390, 844, true]]) {
     const { context, page } = await open({ width, height, still, waits: 2, helpers: 2, queue, helperChats: true })
     try {
-      const press = async selector => { await page.locator(selector).first().click(); await settled(page) }
       const at = `${width}x${height}${still ? ', reduced motion' : ''}`
-      const fold = page.locator('.chat__handoff-summary button').first()
-      if (await fold.getAttribute('aria-expanded') === 'false') { await fold.click(); await settled(page) }
-      const HELPER = '.chat__helper-list button.chat__subagent'
-      const line = page.locator(HELPER).first()
+      const press = async row => { await row.click(); await settled(page) }
       const waitRow = index => page.locator('.chat__wait-card .chat__wait-summary:not(.chat__handoff-summary *)').nth(index)
-      const seen = () => page.evaluate(() => {
-        const well = document.querySelector('.integrated-chat__well')?.getBoundingClientRect()
-        const row = document.querySelector('.chat__helper-list button.chat__subagent')
-        const box = row.getBoundingClientRect()
-        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-        return { preview: well ? well.height : 0, reach: row.contains(hit), waits: document.querySelector('.chat__waits').offsetHeight,
-          rest: window.openChat.restingHeight(), card: document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top, end: well?.bottom }
-      })
-      const closed = await seen()
-      let most = 60
-      // A fair share of the pane, or about as much as with nothing else open: a
-      // row tapped then still shows a little of what it opens.
-      const enough = async (when, share = 0.3, less = 24) => {
-        const now = await seen()
-        assert.ok(now.preview >= Math.min(most - less, height * share), `${at}, ${when}: the conversation shows (${now.preview}px)`)
-        assert.ok(Math.abs(now.card - now.end) <= 1, `${at}, ${when}: it stands on the card`)
-        assert.equal(now.rest, closed.rest, `${at}, ${when}: the chat keeps its room`)
-        return now
-      }
-      // With nothing else open, the rows stay as they are.
-      await press(HELPER)
-      const alone = await enough('nothing else open', 0.3, 0)
-      assert.equal(alone.waits, closed.waits)
-      most = alone.preview
-      await press(HELPER)
-      await page.waitForFunction(() => !document.querySelector('.integrated-chat__well'))
-      // The waits first, then the helper.
-      for (const index of [0, 1]) { await waitRow(index).click(); await settled(page) }
-      await press(MESSAGE)
-      const grown = (await seen()).waits
-      await line.scrollIntoViewIfNeeded()
-      await press(HELPER)
-      const after = await enough('a helper after two waits and a message')
-      assert.ok(after.reach, `${at}: the row that closes it is in view`)
-      await press(HELPER)
-      await page.waitForFunction(() => !document.querySelector('.integrated-chat__well'))
-      await settled(page)
-      assert.ok(Math.abs((await seen()).waits - grown) <= 1, `${at}: the rows get their room back`)
-      for (const index of [0, 1]) { await waitRow(index).click(); await settled(page) }
-      await press(MESSAGE)
-      // The helper first; what is tapped next stays under the pointer.
-      await press(HELPER)
-      for (const [name, row] of [['wait', waitRow(1)], ['message', page.locator(MESSAGE).first()], ['Goal', page.locator(GOAL)]]) {
-        const { y } = await row.boundingBox()
-        await row.click()
+      const line = page.locator(HELPER).first()
+      const fold = page.locator('.chat__handoff-summary button').first()
+      if (await fold.getAttribute('aria-expanded') === 'false') await press(fold)
+      const places = () => page.evaluate(() => [...document.querySelectorAll('.chat__foot button, .chat__foot .chat__waits, .chat__foot .queued__items')]
+        .map(node => { const box = node.getBoundingClientRect(); return [box.top, box.height] }))
+      const seen = () => page.evaluate(selector => {
+        const panel = document.querySelector('.integrated-chat').getBoundingClientRect()
+        const reaches = node => {
+          const box = node.getBoundingClientRect()
+          return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+        }
+        const close = document.querySelector('.integrated-chat__close')
+        return { height: panel.height, top: panel.top, row: reaches(document.querySelector(selector)), close: !!close && reaches(close),
+          composer: reaches(document.querySelector('[data-composer]')), rest: window.openChat.restingHeight() }
+      }, HELPER)
+      const gone = () => page.waitForFunction(() => !document.querySelector('.integrated-chat-layer'))
+      const rest = await page.evaluate(() => window.openChat.restingHeight())
+      for (const opened of [[], [waitRow(1)], [waitRow(1), waitRow(0), page.locator(MESSAGE).first(), page.locator(GOAL)]]) {
+        const when = `${at}, ${opened.length} open`
+        for (const row of opened) await press(row)
+        await line.scrollIntoViewIfNeeded()
+        const before = await places()
+        await line.click()
+        // From the first frame on: no row moves for it.
+        for (let frame = 0; frame < 12; frame += 1) {
+          assert.deepEqual(await places(), before, `${when}: nothing in the foot moves`)
+          await page.evaluate(() => new Promise(requestAnimationFrame))
+        }
         await settled(page)
-        assert.ok(Math.abs((await row.boundingBox()).y - y) <= 1, `${at}: the ${name} row stays put`)
-        // With all of it open there is less to share.
-        await enough(`a ${name} after the helper`, ...(name === 'Goal' ? [0.2, 80] : []))
+        const now = await seen()
+        assert.ok(now.top >= 0 && now.height >= height * 0.2, `${when}: the conversation shows (${now.height}px)`)
+        assert.ok(now.row || now.close, `${when}: what closes it is in view`)
+        assert.ok(now.composer, `${when}: the message box stays in use`)
+        assert.equal(now.rest, rest, `${when}: the chat keeps its room`)
+        if (now.close) await page.locator('.integrated-chat__close').click()
+        else await line.click()
+        await gone()
+        await settled(page)
+        assert.deepEqual(await places(), before, `${when}: every row is where it was`)
+      }
+      // In a short pane the rows may reach its top edge.
+      await page.locator('[data-composer]').click()
+      await page.waitForFunction(() => !document.querySelector('.chat__foot-rise:not([data-reserved])'))
+      // Another row opens in place of the conversation, not under it.
+      await press(fold)
+      if (height > 500) for (const row of [waitRow(1), page.locator(MESSAGE).first(), page.locator(GOAL)]) {
+        await press(line)
+        // Clear of the line pinned below the list, or the click would scroll it.
+        await row.evaluate(node => node.scrollIntoView({ block: 'center' }))
+        const { y } = await row.boundingBox()
+        const covered = await page.evaluate(top => top < document.querySelector('.integrated-chat').getBoundingClientRect().bottom, y)
+        if (covered) { // It is under the conversation, which closes first.
+          await page.locator('.integrated-chat__close').click()
+          await gone()
+          continue
+        }
+        await row.click()
+        await gone()
+        await settled(page)
+        assert.ok(Math.abs((await row.boundingBox()).y - y) <= 1, `${at}: the row tapped next stays put`)
+        assert.equal(await row.getAttribute('aria-expanded'), 'true')
+        await press(row)
       }
     } finally { await context.close() }
   }
@@ -564,6 +588,7 @@ test('the jump to the latest message and the nudges stay on screen above open ro
     const before = await top()
     await page.evaluate(() => window.openChat.nudge(true))
     await page.waitForFunction(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top >= 0, null, { timeout: 5000 })
+    assert.ok(await page.evaluate(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top) < 24, 'with no room to spare')
     assert.equal((await row.boundingBox()).y, y)
     await page.evaluate(() => window.openChat.nudge(false))
     await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before, { timeout: 5000 })
@@ -643,6 +668,7 @@ test('any queued message its line cannot show whole opens to its full text and f
     { cid: 'cut', content: 'Then check the dark theme on the phone too, please' },
     { cid: 'lines', content: LONG },
     { cid: 'files', content: 'Use this', attachments: [{ name: 'notes.pdf', size: 4000, mime_type: 'application/pdf' }] },
+    { cid: 'both', content: LONG, attachments: [{ name: 'screen.png', size: 4000, mime_type: 'image/png' }] },
   ]
   const { context, page } = await open({ width: 390, height: 780, queue, ready: '.queued' })
   try {
@@ -656,9 +682,129 @@ test('any queued message its line cannot show whole opens to its full text and f
     await row(3).locator('button.queued__toggle').click()
     assert.match(await row(3).locator('.queued__full').innerText(), /notes\.pdf/)
     assert.equal(await row(3).locator('.queued__full-text').count(), 0, 'text its line already shows is not repeated')
+    await row(4).locator('button.queued__toggle').click()
+    await settled(page)
+    assert.ok(await row(4).locator('.queued__full').evaluate(node => node.querySelector('.chat__attachments').getBoundingClientRect().bottom <= node.querySelector('.queued__full-text').getBoundingClientRect().top),
+      'files show above the text, as in the chat')
     // The same message fits a wide screen.
     await page.setViewportSize({ width: 1280, height: 780 })
     await page.waitForFunction(() => !document.querySelectorAll('.queued__row')[1].querySelector('button.queued__toggle'))
+  } finally { await context.close() }
+})
+
+// About a phone's chat with its keyboard up, where an open message does not fit.
+const SHORT = { width: 412, height: 448 }
+const PARAGRAPH = 'When I tap outside it should close. Then the scroll should not show while it opens, and please none either with what the agent draws in the chat. Finally, can the condition that was met be green, because orange says that it needs my attention.'
+
+test('a swipe over an opened message scrolls the queue to its start', { skip }, async () => {
+  for (const extra of [0, 5]) {
+    const queue = [{ cid: 'long', content: PARAGRAPH }, ...Array.from({ length: extra }, (_, index) => ({ cid: `m${index}`, content: `Message ${index}` }))]
+    const { context, page } = await open({ ...SHORT, waits: 1, queue, touch: true })
+    try {
+      await settled(page)
+      const list = page.locator('.queued__items')
+      // A list that is itself too long is scrolled to the message first.
+      await list.evaluate(node => { node.scrollTop = -node.scrollHeight })
+      await page.locator('button.queued__toggle').first().click()
+      await settled(page)
+      const hidden = () => list.evaluate(node => node.getBoundingClientRect().top - node.querySelector('.queued__full-text').getBoundingClientRect().top)
+      assert.ok(await hidden() > 0, `${extra}: the start of the message is out of view`)
+      const box = await page.locator('.queued__full').evaluate(node => {
+        const [text, items] = [node.getBoundingClientRect(), node.closest('.queued__items').getBoundingClientRect()]
+        return { x: items.left + items.width / 2, y: (Math.max(text.top, items.top) + Math.min(text.bottom, items.bottom)) / 2 }
+      })
+      await swipe(page, box, 100)
+      assert.ok(await hidden() <= 0, `${extra}: a swipe down brings the start into view (${await hidden()}px still hidden)`)
+      assert.equal(await page.locator('button.queued__toggle').first().getAttribute('aria-expanded'), 'true', 'a swipe closes nothing')
+    } finally { await context.close() }
+  }
+})
+
+test('a tap elsewhere in the chat closes what the rows opened, and still does what it does', { skip }, async () => {
+  const queue = [{ cid: 'a', content: PARAGRAPH }, { cid: 'b', content: LONG }]
+  for (const [stack, sets] of [
+    [{ waits: 1 }, [['goal'], ['wait'], ['message'], ['message', 'wait', 'goal']]],
+    [{ helpers: 2 }, [['helpers'], ['message', 'helpers', 'goal']]],
+  ]) {
+    const { context, page } = await open({ width: 390, height: 900, ...stack, touch: true, queue })
+    try {
+      await settled(page)
+      const rows = {
+        goal: page.locator('.chat__progress-rail button[aria-expanded]'),
+        helpers: page.locator('.chat__handoff-summary button'),
+        wait: page.locator('.chat__wait-rows > .chat__wait-card .chat__wait-summary'),
+        message: page.locator('button.queued__toggle').first(),
+      }
+      const isOpen = row => row.getAttribute('aria-expanded').then(value => value === 'true')
+      const opened = () => page.locator('.chat__foot-rise:not([data-reserved])').count()
+      const tops = () => Promise.all([...new Set(sets.flat())].map(async name => (await rows[name].boundingBox()).y))
+      const resting = await tops()
+      for (const names of sets) {
+        for (const name of names) {
+          await rows[name].click()
+          await settled(page)
+        }
+        for (const name of names) assert.ok(await isOpen(rows[name]), `${name} stays open while another opens`)
+        // Pressing inside, selecting text and scrolling the chat leave them open.
+        // The card's own padding too, which lets a press through to the chat.
+        for (const region of await page.locator('.chat__foot-rise:not([data-reserved])').all()) {
+          const { x, y } = await region.boundingBox()
+          await page.mouse.click(x + 2, y + 2)
+        }
+        await page.mouse.move(100, 20)
+        await page.mouse.down()
+        await page.mouse.move(180, 30, { steps: 3 })
+        await page.mouse.up()
+        await swipe(page, { x: 100, y: 60 }, -40)
+        for (const name of names) assert.ok(await isOpen(rows[name]), `${name} stays open`)
+        if (names[0] === 'wait') await page.touchscreen.tap(100, 4)
+        else await page.mouse.click(100, 4)
+        for (const name of names) assert.ok(!await isOpen(rows[name]), `a tap in the chat closes ${name}`)
+        await page.waitForFunction(() => !document.querySelector('.chat__foot-rise:not([data-reserved])'))
+        assert.deepEqual(await tops(), resting, `${names}: every row is back in its place`)
+      }
+      assert.ok(await page.locator('.queued__row').count(), 'the queue itself stays listed')
+      // The message box is elsewhere too, and the tap still reaches it.
+      await rows.goal.click()
+      await settled(page)
+      await page.locator('[data-composer]').evaluate(node => node.addEventListener('click', () => { window.reached = true }))
+      await page.locator('[data-composer]').click()
+      await page.waitForFunction(() => window.reached && !document.querySelector('.chat__foot-rise:not([data-reserved])'))
+      assert.equal(await opened(), 0)
+    } finally { await context.close() }
+  }
+})
+
+test('a tap outside a helper conversation closes only the conversation', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 780, helpers: 2, waits: 1, helperChats: true })
+  try {
+    await settled(page)
+    const list = page.locator('.chat__handoff-summary button')
+    await list.click()
+    await settled(page)
+    await page.locator('.chat__helper-list button').first().click()
+    await page.waitForSelector('.integrated-chat')
+    await settled(page)
+    await page.locator('[data-composer]').click()
+    assert.equal(await page.locator('.integrated-chat').count(), 1, 'writing leaves the conversation open')
+    await page.mouse.click(100, 20)
+    await page.waitForFunction(() => !document.querySelector('.integrated-chat'))
+    assert.equal(await list.getAttribute('aria-expanded'), 'true', 'its list stays open')
+    await page.mouse.click(100, 20)
+    await page.waitForFunction(() => !document.querySelector('.chat__foot-rise'))
+  } finally { await context.close() }
+})
+
+test('what a row opens never draws a scrollbar', { skip }, async () => {
+  const { context, page } = await open({ width: 1280, height: 420, waits: 3, objective: PARAGRAPH.repeat(5), queue: [{ cid: 'a', content: PARAGRAPH.repeat(5) }] })
+  try {
+    for (const row of ['button.queued__toggle', '.chat__wait-summary', '.chat__progress-rail button[aria-expanded]']) await page.locator(row).first().click()
+    await settled(page)
+    const bars = await page.evaluate(() => [...document.querySelectorAll('.chat__foot *')]
+      .filter(node => node.scrollHeight > node.clientHeight + 1 && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))
+      .map(node => [node.className, node.offsetWidth - node.clientWidth, getComputedStyle(node).scrollbarWidth]))
+    assert.ok(bars.length >= 3, `the text, the waits and the message scroll: ${JSON.stringify(bars)}`)
+    for (const [name, width, style] of bars) assert.deepEqual([width, style], [0, 'none'], `${name} shows none`)
   } finally { await context.close() }
 })
 

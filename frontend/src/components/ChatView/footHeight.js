@@ -5,7 +5,7 @@
 // Lists that scroll inside the foot; they keep their lower end in place, so
 // what does not fit goes above the top edge.
 export const FOOT_SCROLLER = '.chat__handoffs, .queued__items'
-const OPENED = '.chat__foot-rise:not([data-reserved])'
+export const FOOT_OPENED = '.chat__foot-rise:not([data-reserved])'
 const RESERVED = '.chat__foot-rise[data-reserved]'
 const ROW_OPENED = '.chat__wait-card > .chat__foot-rise, .queued__row > .chat__foot-rise'
 
@@ -24,15 +24,17 @@ const SPARE = 96
 // The least a list, and what the top row opens, keep in a very short chat.
 const LIST_LEAST = 96
 const TOP_LEAST = 48
-// Set on the foot while a helper's conversation stands on it (useRiseFromFoot).
-const PREVIEWING = 'data-previewing'
-// The share of the pane that conversation keeps, with the margin above it.
-const PREVIEW_SHARE = 0.45
+
+// How far the floating actions stand above the foot, with the gap below them.
+function floatingHeight(foot) {
+  const floating = foot.querySelector(FOOT_FLOATING)
+  return floating?.offsetHeight ? Math.max(0, -floating.offsetTop) : 0
+}
 
 /** The foot's opened regions (not those inside another), and its lists from the
  *  bottom up with their height at rest: everything closed. */
 function measureFoot(foot) {
-  const regions = [...foot.querySelectorAll(OPENED)].filter(region => !region.parentElement.closest(OPENED))
+  const regions = [...foot.querySelectorAll(FOOT_OPENED)].filter(region => !region.parentElement.closest(FOOT_OPENED))
   const lists = [...foot.querySelectorAll(FOOT_SCROLLER)].reverse().map(list => {
     const px = name => Number.parseFloat(getComputedStyle(list).getPropertyValue(name)) || 0
     const edges = px('padding-top') + px('padding-bottom') + px('border-top-width') + px('border-bottom-width')
@@ -60,29 +62,23 @@ function shareRoom(foot, closing = []) {
   const resting = measured.lists.filter(within)
     .reduce((sum, { now, resting }) => sum + now - resting, measured.resting - total(shut))
   const pane = foot.offsetParent?.clientHeight || 0
-  const previewing = foot.hasAttribute(PREVIEWING)
   let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting
-    - (previewing ? pane * PREVIEW_SHARE : TOP_GAP + (foot.querySelector(FOOT_FLOATING)?.offsetHeight || 0))
+    - TOP_GAP - floatingHeight(foot)
   for (const entry of lists) {
     const gone = closing.filter(region => entry.list.contains(region))
     entry.rows = total([...entry.list.querySelectorAll(ROW_OPENED)].filter(row => !gone.some(region => region.contains(row))))
     // Only what a row opens makes the list grow; its rows alone keep its limit.
     entry.plain = Math.min(entry.content - total(gone) - entry.rows, entry.limit)
-    // Under a conversation every list keeps its rows, and what they opened
-    // shares the rest.
-    if (previewing) room -= entry.plain - entry.resting
   }
   let opened = false
   let above = lists.length - (foot.querySelector('.chat__progress-rail') ? 0 : 1)
   for (const entry of lists) {
-    const from = previewing ? entry.plain : entry.resting
     opened ||= entry.rows > 0
     // Short of room, a list also gives up some of its own rows to scrolling, but
     // only for what is open in it or below: nothing above may move it.
-    const share = previewing ? Math.max(0, room)
-      : room < 0 ? (opened ? room : 0) : Math.max(room - SPARE * above, room / (above + 1))
-    entry.height = Math.min(entry.plain + entry.rows, Math.max(LIST_LEAST, from + share))
-    room -= entry.height - from
+    const share = room < 0 ? (opened ? room : 0) : Math.max(room - SPARE * above, room / (above + 1))
+    entry.height = Math.min(entry.plain + entry.rows, Math.max(LIST_LEAST, entry.resting + share))
+    room -= entry.height - entry.resting
     above -= 1
   }
   return { lists, top, room: Math.max(TOP_LEAST, room) }
@@ -97,7 +93,7 @@ function setLength(node, name, value) {
 
 /** Give every list, and what the top row opens, its share (ChatView.css). */
 export function fitFoot(foot, closing) {
-  if (![...foot.querySelectorAll(OPENED)].some(region => !closing?.includes(region))) {
+  if (![...foot.querySelectorAll(FOOT_OPENED)].some(region => !closing?.includes(region))) {
     for (const list of foot.querySelectorAll(FOOT_SCROLLER)) list.style.removeProperty('--foot-list-grown')
     return
   }
@@ -108,20 +104,6 @@ export function fitFoot(foot, closing) {
     else setLength(list, '--foot-list-grown', height - limit)
   }
   for (const region of top) setLength(region, '--foot-rise-room', room)
-}
-
-/** A helper's conversation rises from the top of the foot's card, so what the
- *  rows opened leaves it room. `row`, which closes it again, stays in view. */
-export function makeRoomForPreview(foot, row) {
-  foot.setAttribute(PREVIEWING, '')
-  fitFoot(foot)
-  const list = row?.closest?.(FOOT_SCROLLER)
-  const hidden = list ? list.getBoundingClientRect().top - row.getBoundingClientRect().top : 0
-  if (hidden > 0) list.scrollTop -= hidden
-  return () => {
-    foot.removeAttribute(PREVIEWING)
-    fitFoot(foot)
-  }
 }
 
 /** How tall a list would be without `regions`, which are open in it. */
@@ -152,6 +134,6 @@ export function makesRoomFor(region) {
 
 /** The foot's height with everything its rows opened taken out. */
 export function restingFootHeight(foot) {
-  if (!foot.querySelectorAll(OPENED).length) return foot.offsetHeight
+  if (!foot.querySelectorAll(FOOT_OPENED).length) return foot.offsetHeight
   return Math.round(measureFoot(foot).resting)
 }

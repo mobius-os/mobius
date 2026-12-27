@@ -61,10 +61,11 @@ function QueuedRow({
       className={`queued__row${inComposer ? ' queued__row--in-composer' : ''}`}
       role="listitem"
     >
-      <FootRise open={open}>
+      <FootRise open={open} onTapAway={() => setOpen(false)}>
         <div className="queued__full">
-          {moreText && <p className="queued__full-text">{text}</p>}
+          {/* Files first, as in the chat. */}
           {filesLabel && <Attachments attachments={msg.attachments} chatId={chatId} messageCid={key} pending />}
+          {moreText && <p className="queued__full-text">{text}</p>}
         </div>
       </FootRise>
       <div className="queued__line">

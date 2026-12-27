@@ -5402,7 +5402,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   overscroll-behavior: contain;
   padding: 1px 0 7px;
   border-bottom: 1px solid var(--border-light);
-  scrollbar-width: thin;
 }
 
 /* A Goal without a plan opens to its whole text; a long one (a pasted brief,
@@ -5413,7 +5412,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   max-height: min(10.4em, 24dvh, var(--foot-rise-room, 100vh));
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   border-bottom: 1px solid var(--border-light);
@@ -5864,9 +5862,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex-direction: column;
   gap: 10px;
   max-height: min(240px, calc(var(--composer-room, 100dvh) * 0.3));
+  /* At its end, or with nothing to scroll, a swipe goes on to the list, which
+     keeps it from the chat. */
   overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
   padding: 10px var(--foot-row-pad-start) 4px calc(var(--foot-row-pad-start) + var(--foot-row-icon) + var(--foot-row-gap));
   --attach-card: 72px;
 }

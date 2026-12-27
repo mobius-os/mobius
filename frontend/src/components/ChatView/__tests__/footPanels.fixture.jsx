@@ -83,7 +83,7 @@ function Foot() {
         </div>
         <QueuedMessages items={queue} chatId="foot-fixture" turnActive steerActive inComposerCid={editing}
           onCancel={() => {}} onSteerOne={() => {}} onEditInComposer={() => {}} />
-        <div data-composer style={{ height: 48, borderRadius: 24, border: '1px solid var(--border)', maxWidth: 720, margin: 'auto' }}>
+        <div data-composer className="chat__input-row" style={{ pointerEvents: 'auto', height: 48, borderRadius: 24, border: '1px solid var(--border)', maxWidth: 720, margin: 'auto' }}>
           {opening && <button className="composer-plus__icon-drop" />}
         </div>
       </div>

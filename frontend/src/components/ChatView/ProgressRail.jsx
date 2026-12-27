@@ -103,6 +103,7 @@ export default function ProgressRail({
     <div className="chat__progress-rail" role="group" aria-label={ariaLabel}>
       {/* Above the step that opens it (FootRise). */}
       {detailItem && <FootRise key={`${resetKey}:${detailItem.key}`} open={detailsKey === detailItem.key}
+        onTapAway={() => setDetailsKey(null)}
         className="chat__progress-details">
         {detailItem.text && <p className="chat__progress-text">{detailItem.text}</p>}
         {detailItem.details}

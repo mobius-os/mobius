@@ -6,6 +6,8 @@
    of the foot at rest, so the chat keeps room for it. */
 import { useLayoutEffect, useRef, useState } from 'react'
 import { FOOT_FLOATING, FOOT_SCROLLER, fitFoot, listHeightWithout, makesRoomFor } from './footHeight.js'
+import { useHelperPanel } from './helperPanelContext.js'
+import { closeOnTapAway, closesWithOthers } from './footTapAway.js'
 
 // Every surface that grows with what opens inside it.
 const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
@@ -57,7 +59,8 @@ function play(region, open, onEnd) {
 
 const still = region => !region?.animate || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
-export default function FootRise({ open, reserved = false, className = '', children }) {
+/** `onTapAway` closes it when the reader taps elsewhere in the chat. */
+export default function FootRise({ open, reserved = false, onTapAway, className = '', children }) {
   // Kept mounted while it sinks away.
   const [shown, setShown] = useState(open)
   if (open && !shown) setShown(true)
@@ -65,6 +68,9 @@ export default function FootRise({ open, reserved = false, className = '', child
   const wasOpen = useRef(open)
   const running = useRef([])
   const held = useRef(null)
+  const panel = useHelperPanel()
+  const tapAway = useRef(onTapAway)
+  useLayoutEffect(() => { tapAway.current = onTapAway })
   useLayoutEffect(() => {
     const region = regionRef.current
     const foot = region?.closest?.('.chat__foot')
@@ -89,12 +95,15 @@ export default function FootRise({ open, reserved = false, className = '', child
     if (wasOpen.current === open) return
     wasOpen.current = open
     const region = regionRef.current
+    // A helper's conversation stands on the rows, where this would open under it.
+    if (open && !reserved) panel?.collapse()
     const settle = () => {
       if (open) return stop()
       const line = region?.nextElementSibling
       if (line && region.closest(FOOT_SCROLLER)) held.current = { line, top: line.getBoundingClientRect().top }
       setShown(false)
     }
+    if (region && closesWithOthers(region)) return settle()
     // Tapped again on its way: turn back from where it is.
     if (running.current.length) {
       running.current[0].onfinish = settle
@@ -104,6 +113,8 @@ export default function FootRise({ open, reserved = false, className = '', child
     running.current = still(region) ? [] : play(region, open, settle)
     if (!running.current.length) settle()
   }, [open])
+  useLayoutEffect(() => (open && !reserved && regionRef.current
+    ? closeOnTapAway(regionRef.current, () => tapAway.current?.()) : undefined), [open, reserved])
   // The closed end state holds until the content is gone, so nothing flashes.
   useLayoutEffect(() => {
     if (shown) return
