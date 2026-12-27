@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -295,8 +296,9 @@ def test_the_project_prompt_states_its_reach(tmp_path):
   assert "empty folder" in empty
 
 
-async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1):
-  """One turn: a new message, or what waits in the queue."""
+async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1, start=None):
+  """One turn: a new message, what waits in the queue, or what the writer
+  command ``start`` builds for its run id."""
   from app import chat as chat_module, chat_queue, claude_sdk_runner
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_writer import Barrier, PromotePending, StartTurn, get_writer
@@ -322,7 +324,8 @@ async def _run_turn(chat_id, monkeypatch, *, queued=False, ts=1):
   monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
   monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
   run_id = str(uuid.uuid4())
-  started = get_writer().submit(PromotePending(chat_id=chat_id, run_token=run_id) if queued else StartTurn(
+  started = get_writer().submit(start(run_id) if start else PromotePending(
+    chat_id=chat_id, run_token=run_id) if queued else StartTurn(
     chat_id=chat_id, run_token=run_id,
     user_msg={"role": "user", "content": "Look.", "ts": ts, "cid": f"m-{run_id}"},
     title_source="Look.", default_provider="claude",
@@ -917,6 +920,7 @@ def _project_room(tmp_path, role, *tools, guest=False):
   return ProjectRoom.for_project(
     AgentRole(role, tools, ""), guest=guest, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
     storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+    uploads=tmp_path / "chat" / "uploads",
   )
 
 
@@ -1482,7 +1486,8 @@ def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeyp
   from tests.test_codex_goal_brief_hook import _run_turn
   monkeypatch.setattr(codex_sdk_runner.shutil, "which", lambda _name: "/usr/bin/codex")
   kind, role = room.split()
-  build = ProjectRoom.for_project if kind == "project" else Room.for_run
+  build = (partial(ProjectRoom.for_project, uploads=tmp_path / "chat" / "uploads")
+           if kind == "project" else Room.for_run)
   trusted = []
 
   async def discovery(codex, sdk, cwd, config, hook_overrides, *, optional=()):
@@ -1588,7 +1593,7 @@ def test_a_codex_agents_next_command_finds_what_someone_else_saved(client, auth,
         outbox.mkdir()
         room = ProjectRoom.for_project(
           SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
-          storage_dir=workspace.folder, outbox=outbox,
+          storage_dir=workspace.folder, outbox=outbox, uploads=tmp_path / "chat" / "uploads",
         )
         return await codex_sdk_runner.run_codex_sdk_turn(
           user_message="Add to the plan.", session_id=None, system_prompt="Work.",
@@ -1837,7 +1842,7 @@ def test_a_codex_agent_in_a_room_hears_the_projects_rules_again_after_it_compact
         outbox.mkdir()
         room = ProjectRoom.for_project(
           SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
-          storage_dir=workspace.folder, outbox=outbox,
+          storage_dir=workspace.folder, outbox=outbox, uploads=tmp_path / "chat" / "uploads",
         )
         bus = _FakeBroadcast()
         bus.run_token = run.id

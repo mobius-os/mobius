@@ -1735,6 +1735,8 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      from app.room_files import steered_into_room
+      steer_content = steered_into_room(db, chat_id, user_msgs, steer_content)
       if body._helper_owner_message:
         # The provider's copy puts the owner's words in the owner block.
         steer_content = owner_message_for_helper(steer_content)

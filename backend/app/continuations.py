@@ -277,8 +277,8 @@ def continuation_actor_label(message: Mapping[str, Any] | None) -> str:
   return f"Automatic continuation ({reason})"
 
 
-def undelivered_input(db, chat, superseded_run) -> list[str]:
-  """Owner input a parked turn was carrying when it never reached the provider.
+def undelivered_input(db, chat, superseded_run) -> list[dict]:
+  """The rows of owner input a parked turn was carrying when it never reached the provider.
 
   A turn deferred at admission (low memory or storage) is parked before the
   provider starts, so the provider session never received the owner rows that
@@ -296,11 +296,11 @@ def undelivered_input(db, chat, superseded_run) -> list[str]:
   if superseded_run is None or superseded_run.provider_execution_admitted is not False:
     return []
   root = superseded_run.root_run_id or superseded_run.id
-  carried: list[str] = []
+  carried: list[dict] = []
   for _seq, row in transcript_rows.reverse_iter(db, chat):
     if row.get("role") == "user":
       if row.get("content") and not_owner_speech_label(row) is None:
-        carried.append(row["content"])
+        carried.append(row)
       continue
     run_id = assistant_message_run_id(row.get("id"))
     run = db.get(models.ChatRun, run_id) if run_id else None
@@ -336,7 +336,7 @@ CONTINUE_ANYWAY_NOTICES = {
 def continuation_protocol_source(
   *, reason: str, control_id: str, run_token: str,
   source_work_id: str | None = None, goal_id: str | None = None,
-  undelivered: list[str] | None = None,
+  undelivered: list[dict] | None = None,
 ) -> dict:
   """Build provider-only input for a typed continuation control.
 
@@ -379,7 +379,7 @@ def continuation_protocol_source(
       content,
       "That turn paused before it reached you, so you have not seen the input "
       "it was carrying. Respond to it now as the work to resume:",
-      *undelivered,
+      *(row["content"] for row in undelivered),
     ])
   source = {
     "role": "user",
