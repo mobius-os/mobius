@@ -40,6 +40,8 @@ import {
 } from '../speech/speechModelStore.js'
 import { openSpeechModelsCapability } from '../speech/speechModelsProviderRuntime.js'
 import { SpeechGenerationOwnership } from '../speech/speechGenerationOwnership.js'
+import { phononSpeaker } from '../speech/phononModel.js'
+import { Model as PhononModel } from '../speech/phononRuntime.js'
 import * as xnRuntime from '../speech/pocketTtsXnRuntime.js'
 
 function runtimeWithWorker() {
@@ -1002,4 +1004,59 @@ test('an unwinding generation cannot release the successor that replaced it', ()
   assert.equal(ownership.owns('request-b'), true)
   assert.equal(ownership.release('request-b'), true)
   assert.equal(ownership.owns('request-b'), false)
+})
+
+test('a cancelled passage takes nothing from the one that starts during its pause', async () => {
+  // Like both engines: one generation at a time, and every caller steps it.
+  let generation = []
+  const speaker = {
+    * speak(text) {
+      generation = Array.from({ length: 6 }, (_, index) => `${text}${index}`)
+      while (generation.length) yield generation.shift()
+    },
+  }
+  const ownership = new SpeechGenerationOwnership()
+  const heard = []
+  const read = (requestId) => {
+    ownership.claim(requestId)
+    return ownership.stream(requestId, speaker.speak(requestId), (samples) => heard.push(samples))
+  }
+
+  const first = read('a')
+  // Microtasks only, so the next passage starts while the first one is still
+  // in the pause after its fourth chunk.
+  while (heard.length < 4) await Promise.resolve()
+  ownership.cancel()
+  const second = read('b')
+  await Promise.all([first, second])
+
+  assert.deepEqual(heard, ['a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'b2', 'b3', 'b4', 'b5'])
+})
+
+test('Phonon reads text with nothing to pronounce as silence, and reports any other failure', async (t) => {
+  let failure = 'nothing to synthesize: the text is empty'
+  t.mock.method(PhononModel, 'load', async () => ({
+    add_voice: () => 0,
+    async flush() {},
+    sample_rate: () => 24_000,
+    start_generation() { throw new Error(failure) },
+  }))
+  const speaker = await phononSpeaker({})
+  const read = async (text) => {
+    const chunks = []
+    for await (const samples of speaker.speak(text, 0.3)) chunks.push(samples)
+    return chunks
+  }
+
+  assert.deepEqual(await read('—'), [])
+  failure = 'unknown voice index'
+  await assert.rejects(read('Hello.'), /unknown voice index/)
+})
+
+test('every language, cloning and every voice fit on one device together', () => {
+  const packages = new Map(speechModels().flatMap(speechModelPackages).map((pkg) => [pkg.key, pkg]))
+  const bytes = [...packages.values()].flatMap((pkg) => pkg.assets)
+    .reduce((total, asset) => total + asset.bytes, 0)
+
+  assert.ok(bytes <= SPEECH_MODEL_STORAGE_LIMITS.max_bytes, `${bytes} bytes do not fit`)
 })

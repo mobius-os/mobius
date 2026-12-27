@@ -287,16 +287,10 @@ async function finishLoad() {
 async function generate(text, requestId) {
   if (!speaker) throw new Error('The speech reader is not ready.')
   generation.claim(requestId)
-  let steps = 0
   try {
-    for await (const samples of speaker.speak(text, generationTemperature)) {
-      if (!generation.owns(requestId)) break
+    await generation.stream(requestId, speaker.speak(text, generationTemperature), (samples) => {
       post('audio', { requestId, samples }, [samples.buffer])
-      steps += 1
-      // Yield between small groups of model frames so cancellation and worker
-      // control messages are observed without involving the page thread.
-      if (steps % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0))
-    }
+    })
     if (!generation.owns(requestId)) return
     post('generate-complete', { requestId })
   } catch (error) {

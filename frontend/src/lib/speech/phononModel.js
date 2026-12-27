@@ -9,6 +9,10 @@ const LANGUAGE = 'en'
 // The default of Gradium's own packages. A fixed seed reads the same text the
 // same way every time.
 const SEED = 4242424242424242n
+// What the runtime throws for text it reads out as nothing, such as an emoji
+// or a dash on its own. It does speak symbols like "%" and "&", so only the
+// runtime knows which text that is.
+const NOTHING_TO_SAY = 'nothing to synthesize: the text is empty'
 
 /** Load the runtime binary; `source` is its URL (or, in tests, its bytes). */
 export function preparePhonon(source) {
@@ -28,7 +32,13 @@ export async function phononSpeaker(assets) {
     async* speak(text, temperature) {
       // Phonon splits long text into sentence groups itself; each one is a
       // `next_chunk`, generated to its end by `generation_step`.
-      model.start_generation(voice, text, temperature, SEED)
+      try {
+        model.start_generation(voice, text, temperature, SEED)
+      } catch (error) {
+        // Silence, so the rest of the document is still read.
+        if (String(error?.message ?? error).includes(NOTHING_TO_SAY)) return
+        throw error
+      }
       while (model.next_chunk() !== undefined) {
         for (;;) {
           const samples = await model.generation_step()

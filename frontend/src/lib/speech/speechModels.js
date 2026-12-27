@@ -60,7 +60,9 @@ export const SPEECH_MODEL_PARTITION = 'speech-v2'
 // files (`_SPEECH_MODEL_URLS`, `_PHONON_URLS`) and never reads this list.
 export const SPEECH_MODEL_ORIGINS = Object.freeze(['https://github.com', 'https://huggingface.co'])
 export const SPEECH_MODEL_STORAGE_LIMITS = Object.freeze({
-  max_bytes: 768 * 1024 * 1024,
+  // Room for every engine and voice at once. The Voice app declares the same
+  // amount, which is what a download is checked against.
+  max_bytes: 1024 * 1024 * 1024,
   max_asset_bytes: 256 * 1024 * 1024,
   max_chunk_bytes: 8 * 1024 * 1024,
 })
