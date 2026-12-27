@@ -33,28 +33,10 @@
   flex-direction: column;
   padding: 0 8px 8px;
 }
-/* One level in starts with its name, which steps back; its end holds what that
-   level adds (Add to Files, or what changed in all). */
+/* A phone's Files starts with its name; the row's end holds what that level
+   adds (Add to Files, or what changed in all). */
 .project-nav__subtitle { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; }
 .project-nav__subtitle h2 { min-width: 0; margin: 0; }
-/* Prefixed so these outrank the workspace's `button { font: inherit }`. */
-.project-nav .project-nav__back {
-  max-width: 100%;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 36px;
-  padding: 0 12px 0 11px;
-  border: 0;
-  border-radius: 10px;
-  color: var(--text);
-  background: transparent;
-  font: 600 15px/20px var(--font);
-  cursor: pointer;
-}
-.project-nav__back > svg { flex: none; color: var(--muted); }
-.project-nav__back span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (hover: hover) { .project-nav__back:hover { background: color-mix(in srgb, var(--text) 5%, transparent); } }
 .project-nav__aside { flex: none; display: flex; align-items: center; }
 .project-finder__totals { display: inline-flex; align-items: center; gap: 6px; padding-right: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .project-nav__sub { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
@@ -83,18 +65,22 @@
   margin-bottom: 8px;
   padding: 0 12px 0 9px;
 }
-/* Back and the name line up with the rows' icons and labels below. */
-.project-nav__header .project-nav__home { margin-right: -9px; }
-/* Also a phone's bar (.project-workspace__bar). */
-.project-nav__home { color: var(--text); }
-.project-nav__name { flex: 1; min-width: 0; display: grid; justify-items: start; }
-.project-nav__name > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Prefixed so it outranks the workspace's `button { font: inherit }`. */
-.project-nav__name .project-nav__title { padding: 0; border: 0; color: var(--text); background: transparent; font: 600 17px/21px var(--font); text-align: left; }
-.project-nav__name button.project-nav__title { cursor: text; }
-.project-nav__in-front { color: var(--muted); font: 400 12px/15px var(--font); }
-.project-nav__name .project-workspace__rename { width: 100%; max-width: none; }
-.project-nav__name .project-workspace__rename input { width: 100%; font: 600 17px/22px var(--font); }
+/* The chevron and the names line up with the rows' icons and labels below. */
+.project-nav__header .back-title { --back-title-inset: 37px; }
+.project-nav__header .back-title > .back-link > svg { left: 9px; }
+.project-nav__header .back-title:not(:has(> .back-link)) { padding-left: 10px; }
+.back-title > strong,
+.back-title > .project-nav__title { color: var(--text); font: 600 16px/20px var(--font); }
+.back-title > .project-nav__title { padding: 0; border: 0; background: transparent; text-align: left; cursor: text; }
+.back-title > .project-workspace__rename { width: 100%; max-width: none; }
+/* The name stays exactly where it stood: the box reaches out around it. */
+.back-title > .project-workspace__rename input { width: calc(100% + 5px); margin-left: -5px; padding: 0 4px; font: 600 16px/20px var(--font); }
+/* On a phone the project's bar. */
+.project-workspace__bar .back-title { --back-title-inset: 30px; padding-right: 12px; }
+.project-workspace__bar .back-title > .back-link > svg { left: 6px; }
+.project-workspace__bar .back-title:not(:has(> .back-link)) { padding-left: 16px; }
+/* A phone's Files is a page of its own, titled like Settings'. */
+.project-nav--overlay .project-nav__subtitle h2 { font: 600 28px/1.2 var(--font); letter-spacing: -0.02em; }
 .project-nav__scroll {
   flex: 1;
   min-height: 0;
@@ -139,7 +125,7 @@
 /* The levels' and the bottom row's edges on a phone. */
 .project-nav--overlay .project-nav__level { padding: 10px 10px 8px; }
 .project-nav--overlay .drawer__group--bottom { margin: 0 10px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
-.project-nav--overlay .project-nav__subtitle h2 { padding: 0 12px; font: 600 15px/20px var(--font); }
+.project-nav--overlay .project-nav__subtitle h2 { padding: 0 12px; }
 @media (prefers-reduced-motion: reduce) {
   .project-nav--overlay { transition: none; }
 }

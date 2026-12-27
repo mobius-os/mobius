@@ -6211,6 +6211,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               >
                 <RemoteProjectChat
                   projectId={parsed.projectId}
+                  projectName={remoteProjectById.get(parsed.projectId)?.project_name}
                   chatId={parsed.chatId}
                   onOpenProject={() => navTo('project', { projectId: parsed.projectId })}
                   onClose={() => closeRemoteChat(parsed.projectId, parsed.chatId)}

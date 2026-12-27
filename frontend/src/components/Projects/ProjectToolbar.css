@@ -64,8 +64,10 @@
 
 /* The folder a file is in: two files can share a name. */
 .project-toolbar__path { flex: 0 1000 auto; min-width: 0; padding: 0 6px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
-/* The name, where no tab above says it. */
-.project-toolbar__title { flex: 1 1000 96px; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+/* The name, where no tab above says it. The link back beside it starts as its
+   chevron and grows into the room the rest leaves, so its words give way first. */
+.project-toolbar .back-link.back-link { flex: 1000 0 28px; max-width: max-content; }
+.project-toolbar__title { flex: 1 1000 auto; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 
 .project-toolbar__menu { position: relative; display: none; flex: 0 0 auto; }
 .project-toolbar__check { margin-left: auto; }
