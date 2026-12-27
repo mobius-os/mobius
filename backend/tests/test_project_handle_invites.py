@@ -455,7 +455,7 @@ def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, au
   )
   peers["me"] = "bob"
   peers["redeem_answer"] = {
-    "access_token": "t" * 40, "project": {"id": "proj-1"},
+    "access_token": "t" * 40, "project": {"id": "proj-1"}, "one_place": True,
     "expires_at": (now_naive_utc() + timedelta(days=30)).isoformat() + "Z",
   }
   assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200

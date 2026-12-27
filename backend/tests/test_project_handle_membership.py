@@ -7,6 +7,7 @@ looped back into the app, with the headers it was sent with.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -178,13 +179,32 @@ def test_accepting_again_opens_the_place_they_have_with_its_private_chats(client
   assert titles == ["@bob joined “Garden”"]
 
 
+@contextlib.contextmanager
+def _older_host(monkeypatch, *, answers=True):
+  """Ana's Möbius from before this: an accepted invitation only adds a place,
+  and its answer does not speak of others. Without ``answers``, that answer
+  is lost."""
+  peer = invites.federation_request
+
+  async def older(method, url, **request):
+    response = await peer(method, url, **request)
+    if not url.endswith("/redeem"):
+      return response
+    if not answers:
+      raise httpx.ReadTimeout("lost")
+    return httpx.Response(200, json={key: value for key, value in response.json().items() if key != "one_place"})
+
+  with monkeypatch.context() as before:
+    before.setattr(invites, "live_handle_members", lambda *_: [])
+    before.setattr(invites, "federation_request", older)
+    yield
+
+
 def _join_twice(client, auth, db, peers, project, monkeypatch):
   """Two memberships of one person, and two accepted invitations on their own
   Möbius: what accepting twice left before the second one replaced the place."""
   first = _join(client, auth, peers, project)
-  with monkeypatch.context() as before:
-    before.setattr(invites, "live_handle_members", lambda *_: [])
-    before.setattr(remote_project_access, "stage_leave_earlier", lambda *_: ([], []))
+  with _older_host(monkeypatch):
     second = _join(client, auth, peers, project)
   assert _people(client, auth, project) == (["@bob", "@bob"], [])
   return first, second
@@ -202,6 +222,60 @@ def test_accepting_again_makes_one_place_of_two_with_the_chats_of_both(client, a
   assert [row["id"] for row in _received(client, auth)] == [now]
   assert sorted(_chats(client, auth, now)) == sorted(chats)
   assert not [row.title for row in db.query(models.Notification) if "left" in row.title]
+
+
+@pytest.mark.parametrize("updated_before_the_answer", [False, True])
+def test_accepting_again_at_an_older_mobius_deletes_no_chats(
+  client, auth, db, peers, project, monkeypatch, updated_before_the_answer,
+):
+  """It moved nothing, so leaving the earlier place would delete them. Nor is
+  that place left when the answer comes only once that Möbius is updated."""
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  with _older_host(monkeypatch, answers=not updated_before_the_answer):
+    _send(client, auth, peers, project)
+    second = next(row["id"] for row in _received(client, auth) if row["status"] == "pending")
+    if updated_before_the_answer:
+      peers["me"] = "bob"
+      assert client.post(f"/api/project-invites/{second}/accept", headers=auth).status_code == 502
+    else:
+      _accept(client, auth, peers, second)
+  if updated_before_the_answer:
+    _accept(client, auth, peers, second)
+  _tell_again()
+  assert _people(client, auth, project) == (["@bob", "@bob"], [])
+  assert {row["id"] for row in _received(client, auth)} == {first, second}
+  assert _chats(client, auth, first) == [chat]
+  db.expire_all()
+  assert db.get(models.Chat, chat).deleted_at is None
+  # Both have the update by the next invitation: one place, with the chat.
+  now = _join(client, auth, peers, project)
+  _tell_again()
+  assert _people(client, auth, project) == (["@bob"], [])
+  assert [row["id"] for row in _received(client, auth)] == [now]
+  assert _chats(client, auth, now) == [chat]
+
+
+def test_an_answer_that_was_lost_still_says_the_place_was_moved(client, auth, peers, project, monkeypatch):
+  first = _join(client, auth, peers, project)
+  chat = _chat(client, auth, first)
+  _send(client, auth, peers, project)
+  second = next(row["id"] for row in _received(client, auth) if row["status"] == "pending")
+  peer = invites.federation_request
+
+  async def lost(method, url, **request):
+    response = await peer(method, url, **request)
+    if url.endswith("/redeem"):
+      raise httpx.ReadTimeout("lost")
+    return response
+
+  with monkeypatch.context() as once:
+    once.setattr(invites, "federation_request", lost)
+    peers["me"] = "bob"
+    assert client.post(f"/api/project-invites/{second}/accept", headers=auth).status_code == 502
+  _accept(client, auth, peers, second)
+  assert [row["id"] for row in _received(client, auth)] == [second]
+  assert _chats(client, auth, second) == [chat]
 
 
 def _two_people(client, auth, db, peers, project, monkeypatch):

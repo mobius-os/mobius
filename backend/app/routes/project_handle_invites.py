@@ -180,6 +180,9 @@ class RedeemedAccess(PeerAnswer):
   access_token: str = Field(min_length=20, max_length=4096)
   project: RedeemedProject
   expires_at: datetime | None = None
+  # Whether the sender settled the places this owner already had there. An
+  # older sender omits it: it only adds a place, next to the earlier one.
+  one_place: bool = False
 
 
 # -- sealing ---------------------------------------------------------------
@@ -498,7 +501,9 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   Accepting always makes a new membership. One is never opened again: what
   was given or is still under way for an earlier one names a membership that
   has ended, whoever holds it. Someone who already has a place in the project
-  finds its chats in the new one.
+  finds its chats in the new one. ``one_place`` in the answer says so: only
+  then does the invitee's Möbius leave the earlier place, which would delete
+  chats that did not move.
   """
   joined = False
   ended: set[str] = set()
@@ -563,7 +568,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
         invite_id=invite.id, key_hash=key_hash, member_id=member.id,
         owner_epoch=owner.token_epoch, redeemed_at=now,
       ))
-      redeemed_at = now
+      redeemed_at, one_place = now, True
     else:
       redemption = db.get(models.ProjectInviteRedemption, invite.id)
       member = db.get(models.ProjectMember, redemption.member_id) if redemption else None
@@ -576,7 +581,9 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
         or now >= redemption.redeemed_at + _INVITE_TTL
       ):
         raise HTTPException(410, "This project invitation has already been used.")
+      # Spent before this Möbius was updated, it may have left an earlier place.
       redeemed_at = redemption.redeemed_at
+      one_place = live_handle_members(db, project.id, member.handle).count() == 1
     expires_at = redeemed_at + auth.PROJECT_COLLABORATOR_TTL
     if expires_at <= now:
       raise HTTPException(410, GONE)
@@ -593,6 +600,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
       "role": member.role,
       "member_id": member.id,
       "expires_at": expires_at.replace(tzinfo=UTC),
+      "one_place": one_place,
     }
     db.commit()
   except BaseException:
@@ -841,10 +849,11 @@ async def accept_received_invite(
   row.redeem_key_sealed = None
   # Joined anew: nothing the host's relay was allowed before carries over, and
   # any earlier time there ends. Its host hears so: under another @handle it
-  # was a place of its own, which only that pass can end. Where the host
-  # opened the same place again, the pass is void and ends nothing.
+  # was a place of its own, which only that pass can end. Where the host moved
+  # the place, the pass is void and ends nothing. An older host moved nothing,
+  # so leaving there would delete the earlier place's private chats: both stay.
   agent_relay.drop_grant(db, row.from_host, str(access.project.id))
-  replaced, owed = remote_project_access.stage_leave_earlier(db, row)
+  replaced, owed = remote_project_access.stage_leave_earlier(db, row) if access.one_place else ([], [])
   db.commit()
   _close_tabs(replaced)
   remote_project_access.tell_left(owed)
