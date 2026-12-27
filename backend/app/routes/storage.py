@@ -75,6 +75,7 @@ from app.deps import (
   reject_cross_site,
 )
 from app.path_utils import has_overlong_segment, validate_path_within_base
+from app.routes.app_publication import revoke_publications_in_folder
 
 router = APIRouter(prefix="/api/storage", tags=["storage"])
 
@@ -293,6 +294,27 @@ def remove_file(data_dir: str, app_id: int, path: str, file_path: Path) -> int:
   # type isn't shadowed by the stale stored MIME.
   delete_content_type(data_dir, Path("apps") / str(app_id), path)
   return deleted_size
+
+
+async def _revoke_published_projects_in(
+  app_id: int, base: Path, target: Path,
+) -> None:
+  """Take down public links whose project folder is about to leave ``target``.
+
+  Call under ``app_storage_lock(app_id)``. Refuses the operation while a link
+  is still live, so no published page outlives its project folder.
+  """
+  folder = target.relative_to(base.resolve())
+  if not await revoke_publications_in_folder(
+    get_settings(), app_id, folder,
+  ):
+    raise HTTPException(
+      status_code=500,
+      detail=(
+        "Could not take down the public link of a published project in "
+        "this folder, so nothing was changed. Try again."
+      ),
+    )
 
 
 def _resolve(base: Path, rel: str) -> Path:
@@ -800,6 +822,7 @@ async def move_app_file(
       raise HTTPException(
         status_code=400, detail="Cannot move a folder into itself.",
       )
+    await _revoke_published_projects_in(app_id, base, src)
     storage_io.make_parent_folders(dst)
     shutil.move(str(src), str(dst))
     # Carry the MIME sidecar(s) to the new path so the moved bytes keep their
@@ -860,6 +883,7 @@ async def delete_app_folder(
       raise HTTPException(
         status_code=400, detail="Path is not a directory."
       )
+    await _revoke_published_projects_in(app_id, base, target)
     shutil.rmtree(target)
     # Drop the mirrored sidecar subtree so no stale stored MIME survives a
     # folder removal to shadow a future file recreated at the same path.

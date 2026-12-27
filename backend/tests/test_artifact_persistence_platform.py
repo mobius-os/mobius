@@ -1298,3 +1298,101 @@ def test_usage_and_listing_still_agree_after_the_shared_scan(client, auth):
     assert "non-file" in str(exc)
   # listing stays LENIENT: the same directory just omits it.
   assert list_artifact_keys(root) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("folder", ["projects/tip-gone", "projects"])
+def test_deleting_a_published_project_folder_revokes_its_link(
+  client, auth, folder,
+):
+  """The public snapshot lives outside app storage, so removing the project
+  folder must take its link down too, not leave it serving a deleted page."""
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-gone", "<h1>about to go</h1>")
+  token = _publish(client, auth, app_id, "tip-gone")
+
+  response = client.delete(
+    f"/api/storage/apps/{app_id}/folder/{folder}", headers=auth,
+  )
+
+  assert response.status_code == 204, response.text
+  assert not _build_dir(app_id, "tip-gone").exists()
+  assert read_publication_record(get_settings(), token).state == "revoked"
+  assert client.get(f"/sites/{token}/").status_code == 404
+
+
+def test_moving_a_published_project_folder_away_revokes_its_link(client, auth):
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-moved", "<h1>moved</h1>")
+  token = _publish(client, auth, app_id, "tip-moved")
+
+  response = client.post(
+    f"/api/storage/apps/{app_id}/move", headers=auth,
+    json={"from": "projects/tip-moved", "to": "archive/tip-moved"},
+  )
+
+  assert response.status_code == 204, response.text
+  assert read_publication_record(get_settings(), token).state == "revoked"
+  assert client.get(f"/sites/{token}/").status_code == 404
+
+
+@pytest.mark.parametrize(
+  "folder", ["projects/tip-other", "projects/tip-kept/build/site", "notes"],
+)
+def test_deleting_an_unrelated_folder_leaves_published_links_alone(
+  client, auth, folder,
+):
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-kept", "<h1>still public</h1>")
+  _seed_site(app_id, "tip-other", "<h1>never shared</h1>")
+  notes = Path(get_settings().data_dir) / "apps" / str(app_id) / "notes"
+  notes.mkdir(parents=True)
+  (notes / "a.txt").write_text("a", encoding="utf-8")
+  token = _publish(client, auth, app_id, "tip-kept")
+
+  response = client.delete(
+    f"/api/storage/apps/{app_id}/folder/{folder}", headers=auth,
+  )
+
+  assert response.status_code == 204, response.text
+  assert read_publication_record(get_settings(), token).state == "active"
+  assert client.get(f"/sites/{token}/").status_code == 200
+
+
+def test_deleting_an_unpublished_project_folder_is_unaffected(client, auth):
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-private", "<h1>never shared</h1>")
+  _seed_site(app_id, "tip-stopped", "<h1>shared once</h1>")
+  stopped = _publish(client, auth, app_id, "tip-stopped")
+  assert client.delete(
+    f"/api/apps/{app_id}/publish?project_id=tip-stopped", headers=auth,
+  ).status_code == 200
+
+  for project_id in ("tip-private", "tip-stopped"):
+    response = client.delete(
+      f"/api/storage/apps/{app_id}/folder/projects/{project_id}", headers=auth,
+    )
+    assert response.status_code == 204, response.text
+    assert not _build_dir(app_id, project_id).exists()
+  assert read_publication_record(get_settings(), stopped).state == "revoked"
+
+
+def test_project_folder_delete_is_refused_while_its_link_stays_live(
+  client, auth, monkeypatch,
+):
+  """A failed revocation keeps the folder, so the owner can retry rather than
+  be left with a public link to content that is gone."""
+  app_id = _create_app(client, auth)
+  _seed_site(app_id, "tip-stuck", "<h1>public</h1>")
+  token = _publish(client, auth, app_id, "tip-stuck")
+
+  def _fail(*_args, **_kwargs):
+    raise OSError("simulated registry write failure")
+
+  monkeypatch.setattr(publication_route, "replace_publication_record", _fail)
+  response = client.delete(
+    f"/api/storage/apps/{app_id}/folder/projects/tip-stuck", headers=auth,
+  )
+
+  assert response.status_code == 500, response.text
+  assert (_build_dir(app_id, "tip-stuck") / "site" / "index.html").is_file()
+  assert read_publication_record(get_settings(), token).state == "active"
