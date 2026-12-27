@@ -11,6 +11,7 @@ import {
   deriveChatSurfaceOwners,
   oneChatModeHandoff,
   oneChatSurfaceKey,
+  parkedChatOwners,
   standardContentSurface,
 } from '../chatSurfaceModel.js'
 import {
@@ -241,6 +242,51 @@ test('a Builder full-bleed item never enters the Standard app-to-chat handoff', 
     standardContentSurface({ single: false, fullBleedKey: 'chat:audit' }),
     null,
   )
+})
+
+test('going back to the chat kept behind the app is not covered', () => {
+  const app = standardContentSurface({ single: true, fullBleedKey: 'app:39' })
+  const chat = standardContentSurface({ single: true, fullBleedKey: 'chat:a' })
+  assert.equal(deriveAppToChatCover(app, chat, null, 'a'), null)
+  assert.equal(deriveAppToChatCover(app, chat, { appId: '39', chatId: 'b' }, 'a'), null,
+    'a cover raised for another chat drops when the kept one returns')
+  assert.deepEqual(deriveAppToChatCover(app, chat, null, 'b'), { appId: '39', chatId: 'a' },
+    'any other chat is still opened behind the cover')
+})
+
+test('a surface keeps its last painted chat mounted behind an app, in its own world', () => {
+  const ws = workspace({ slot: null, left: 'a', right: 'b' })
+  ws.singleScreen = { kind: 'app', id: 39 }
+  ws.panes.left.tabs.push({ kind: 'app', id: 39 })
+  ws.panes.left.activeTabKey = 'app:39'
+  const presentedChatBySurface = new Map([[SINGLE_SLOT_PANE, 'a'], ['left', 'a'], ['right', 'b']])
+  const parkedOf = (over = {}) => {
+    const input = { workspace: ws, baseProjection: projection, projection, presentedChatBySurface, ...over }
+    return parkedChatOwners({ ...input, owners: deriveChatSurfaceOwners(input) })
+  }
+  const parked = parkedOf()
+  assert.deepEqual(parked.map(owner => owner.surfaceKey), [
+    chatSurfaceKey(BUILDER_CHAT_WORLD, 'a'), chatSurfaceKey(STANDARD_CHAT_WORLD, 'a'),
+  ])
+  const layers = deriveChatSurfaceLayers([], presentedChatBySurface, { parkedOwners: parked })
+  assert.ok(layers.every(layer => layer.role === 'parked'))
+
+  assert.deepEqual(parkedOf({ unparkableChatId: 'a' }), [], 'an unfinished New Chat keeps its own session')
+  const closed = { ...ws, singleScreen: null, panes: { ...ws.panes, left: { ...ws.panes.left, tabs: [{ kind: 'app', id: 39 }] } } }
+  assert.deepEqual(parkedOf({ workspace: closed }), [],
+    'an empty Standard screen keeps none, and closing the tab lets the Builder copy go')
+  const moved = { ...ws, singleScreen: null, panes: { ...ws.panes, right: { activeTabKey: 'chat:a', tabs: [{ kind: 'chat', id: 'a' }] } } }
+  assert.deepEqual(parkedOf({ workspace: moved }), [], 'a chat shown in another pane is never mounted twice')
+})
+
+test('opening a different chat from the app covers the kept one like any chat switch', () => {
+  const ws = workspace({ slot: 'b', left: 'x', right: 'y' })
+  const input = { workspace: ws, baseProjection: { visibleLeaves: [] }, projection: { visibleLeaves: [] } }
+  const owners = deriveChatSurfaceOwners(input)
+  const presentedChatBySurface = new Map([[SINGLE_SLOT_PANE, 'a']])
+  const parkedOwners = parkedChatOwners({ ...input, owners, presentedChatBySurface })
+  assert.deepEqual(deriveChatSurfaceLayers(owners, presentedChatBySurface, { parkedOwners })
+    .map(({ chatId, role }) => [chatId, role]), [['a', 'held'], ['b', 'staging']])
 })
 
 test('only a same-chat mode flip transfers the position between chat worlds', () => {
