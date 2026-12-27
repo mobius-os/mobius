@@ -987,7 +987,13 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return next;
 	}
 	const subscribers = /* @__PURE__ */ new Map();
+	let siblings = !bridgeSubscribe && typeof BroadcastChannel === "function" ? new BroadcastChannel(`mobius:app-storage:${appId}:${instanceKey}`) : null;
+	siblings?.unref?.();
+	siblings?.addEventListener("message", ({ data: path }) => {
+		for (const cb of subscribers.get(path) || []) cb.reload();
+	});
 	function notify(path, data, info = CHANGE_DELIVERY) {
+		if (info === CHANGE_DELIVERY) siblings?.postMessage(path);
 		const set = subscribers.get(path);
 		if (!set) return;
 		for (const cb of [...set]) try {
@@ -1116,15 +1122,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function effectiveValue(path, fallback) {
 		return overlayPending(await listOps(), path, fallback);
 	}
-	function get(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "json") : getDirect(path, "json"));
+	function read(path, kind, options) {
+		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, kind, options) : getDirect(path, kind));
 	}
-	function getText(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "text") : getDirect(path, "text"));
-	}
-	function getBlob(path) {
-		return withPathLock(path, async () => await hasIndexedDb() ? getInner(path, "blob") : getDirect(path, "blob"));
-	}
+	const get = (path) => read(path, "json");
+	const getText = (path) => read(path, "text");
+	const getBlob = (path) => read(path, "blob");
 	async function plainWrite(method, path, write) {
 		let op;
 		try {
@@ -1492,12 +1495,12 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
-	async function getInner(path, kind = "json") {
+	async function getInner(path, kind = "json", { revalidate = true } = {}) {
 		const cached = await cacheGet(path);
 		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow() && !await hasPendingWrite(path);
 		if (cached && !staleBlobTombstone) {
 			if (cached.present !== false) assertReadKind(path, cached.kind, kind);
-			if (kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
+			if (revalidate && kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
@@ -1783,7 +1786,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
-	function subscribeWith(path, cb, getter, kind = "json") {
+	function subscribeWith(path, cb, kind) {
 		if (bridgeSubscribe) {
 			const detachBridge = bridgeSubscribe(kind, path, cb);
 			let active = true;
@@ -1808,8 +1811,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			delivered = true;
 			cb(v, info);
 		};
+		wrapped.reload = () => read(path, kind, { revalidate: false }).then((v) => {
+			if (set.has(wrapped)) wrapped(v, CHANGE_DELIVERY);
+		}).catch(() => {});
 		set.add(wrapped);
-		getter(path).then((v) => {
+		read(path, kind).then((v) => {
 			if (set.has(wrapped) && !delivered) {
 				delivered = true;
 				cb(v, READ_DELIVERY);
@@ -1869,13 +1875,13 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		list,
 		listWithStatus,
 		subscribe(path, cb) {
-			return subscribeWith(path, cb, get, "json");
+			return subscribeWith(path, cb, "json");
 		},
 		subscribeText(path, cb) {
-			return subscribeWith(path, cb, getText, "text");
+			return subscribeWith(path, cb, "text");
 		},
 		subscribeBlob(path, cb) {
-			return subscribeWith(path, cb, getBlob, "blob");
+			return subscribeWith(path, cb, "blob");
 		},
 		async pendingCount() {
 			if (await hasIndexedDb()) return (await listOps()).length;
@@ -1902,6 +1908,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				clearTimeout(_signalRetryTimer);
 				_signalRetryTimer = null;
 			}
+			siblings?.close();
+			siblings = null;
 			subscribers.clear();
 			deadLetterListeners.clear();
 			conflictListeners.clear();

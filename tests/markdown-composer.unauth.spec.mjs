@@ -292,13 +292,20 @@ test.describe('Android Chrome', () => {
 
 test('composition confirmation cannot send a desktop draft', async ({ page }) => {
   const editor = await open(page)
+  const submissions = () => page.evaluate(() => window.composerFixture.submissions)
   await page.keyboard.insertText('draft')
-  await editor.dispatchEvent('compositionstart', { data: '' })
-  await page.keyboard.insertText('漢')
-  await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true })
-  expect(await page.evaluate(() => window.composerFixture.submissions)).toEqual([])
-  await editor.dispatchEvent('compositionend', { data: '漢' })
+  // A real composition: hand-dispatched events contradict each other about
+  // whether one is running, and the editor believes them.
+  const ime = await page.context().newCDPSession(page)
+  await ime.send('Input.imeSetComposition', { text: '漢', selectionStart: 1, selectionEnd: 1 })
+  await ime.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+  expect(await submissions()).toEqual([])
+  await ime.send('Input.insertText', { text: '漢' })
   await expect.poll(() => text(page)).toBe('draft漢')
+  // Safari can report the confirming key after the composition has ended. Only
+  // sending is checked: the editor drops this key's new line in Safari alone.
+  await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229 })
+  expect(await submissions()).toEqual([])
 })
 
 test('touch Enter and composition do not submit; mobile spellcheck remains disabled', async ({ page }) => {

@@ -381,7 +381,7 @@ export function anchorModeForElement(scrollEl, target) {
  * overlay, so its native caret reveal can stop underneath it. This derives the
  * required scrollTop without writing it; the controller still commits through
  * its ordinary mode funnel. If the editor is taller than the usable region,
- * its caret-bearing bottom edge wins. */
+ * its caret-bearing bottom edge wins; with `fromTop`, its first line stays. */
 export function modeForInlineEditorReveal({
   scrollEl,
   editor,
@@ -389,6 +389,7 @@ export function modeForInlineEditorReveal({
   visibleBottom,
   gap = 8,
   beforeTypingScrollTop = null,
+  fromTop = false,
 }) {
   if (!scrollEl || !editor
       || !Number.isFinite(visibleTop)
@@ -419,6 +420,7 @@ export function modeForInlineEditorReveal({
   let clientDelta = 0
   if (rect.bottom > bottomLimit) {
     clientDelta = rect.bottom - bottomLimit
+    if (fromTop) clientDelta = Math.max(0, Math.min(clientDelta, rect.top - topLimit))
   } else if (editorHeight <= usableHeight && rect.top < topLimit) {
     clientDelta = rect.top - topLimit
   }

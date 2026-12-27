@@ -67,15 +67,20 @@ function allowListAfter(source, marker) {
   const at = source.indexOf(marker)
   assert.ok(at >= 0, `missing frame marker ${marker}`)
   // Whitespace-led so a quoted `allow="feature"` in a comment is skipped.
-  const allow = source.slice(at).match(/\sallow="([^"]*)"/)
+  const allow = source.slice(at).match(/\sallow=(?:"([^"]*)"|\{`([^`$]*)[^`]*`\})/)
   assert.ok(allow, `no allow list after ${marker}`)
-  return allow[1].split(';').map(entry => entry.trim()).filter(Boolean)
+  return (allow[1] ?? allow[2]).split(';').map(entry => entry.trim()).filter(Boolean)
 }
 
 const appFrameAllow = allowListAfter(canvas, 'data-frame-version={v}')
 
 test('ordinary app frames may open the device share sheet from a tap', () => {
   assert.ok(appFrameAllow.includes('web-share *'), appFrameAllow.join('; '))
+})
+
+test('only a component the owner opened may start sound without a tap inside it', () => {
+  assert.match(canvas, /\$\{ownerOpened \? '; autoplay \*' : ''\}`\}/)
+  assert.ok(!appFrameAllow.some(entry => entry.startsWith('autoplay')))
 })
 
 test('web-service app frames may open the device share sheet from a tap', () => {

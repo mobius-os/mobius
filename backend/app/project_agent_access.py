@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,54 @@ def _room_access(db: Any, chat: Any) -> str | None:
   return None if since is None else f"{chat.project_id}@{since.isoformat()}"
 
 
+def holds_background_results(db: Any, chat_id: str) -> bool:
+  """Whether results of the chat's helpers, waits and Goal dependencies are
+  kept from its agent for now, because it runs in a shared project's room.
+
+  A room can start none of them, so whatever is owed there was asked for by an
+  agent with the owner's whole reach, before the project was shared or the chat
+  was added to it, and may hold what only that agent could read. Each result
+  stays owed on its own row and reaches the chat once the owner trusts the
+  project again (``trust``)."""
+  from app import models
+  # Asked for every wait and helper: never load the chat itself, only the
+  # project whose room it runs in (``_room_access``).
+  project = db.query(models.Project).join(
+    models.Chat, models.Chat.project_id == models.Project.id,
+  ).filter(models.Chat.id == chat_id, models.Chat.created_by_app_id.is_(None)).first()
+  return project is not None and is_confined(db, project)
+
+
+def cancel_waits(project_id: str, chat_id: str | None = None) -> None:
+  """Cancel the waits still running in a confined project's chats, or in one of
+  them: each keeps running a check, with the owner's whole reach, for a result
+  ``holds_background_results`` keeps from the chat. A Restart card's own wait
+  stays with its card. For a synchronous caller off the event loop; one that
+  cannot be cancelled is logged, and its result is still held."""
+  from app import models
+  from app.chat_waits import cancel_wait
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    project = db.get(models.Project, project_id)
+    if project is None or not is_confined(db, project):
+      return
+    query = db.query(models.ChatWait).join(
+      models.Chat, models.Chat.id == models.ChatWait.chat_id,
+    ).filter(
+      models.Chat.project_id == project_id,
+      models.Chat.created_by_app_id.is_(None),
+      models.ChatWait.status == "armed",
+      models.ChatWait.kind != "platform_activation",
+    )
+    if chat_id is not None:
+      query = query.filter(models.Chat.id == chat_id)
+    for wait in query.all():
+      try:
+        cancel_wait(db, wait)
+      except Exception:
+        log.exception("a wait of shared project %s could not be cancelled", project_id)
+
+
 def unseen_messages(db: Any, chat: Any, total: int) -> int:
   """How many of a chat's first messages its agent in the project's room never
   got, of ``total`` transcript rows: 0 unless its project is confined.
@@ -152,6 +201,43 @@ def runs_before_room(db: Any, chat: Any) -> set[str]:
     models.ChatRun.chat_id == chat.id, models.ChatRun.id != first.id,
     models.ChatRun.started_at <= first.started_at,
   )}
+
+
+def room_runs(db: Any, chat_id: str) -> Any | None:
+  """Selects a chat's runs in the project's room; None while its agent has
+  the owner's whole reach. The room's agent may know only what these asked:
+  before its first turn there is saved it asked nothing."""
+  from sqlalchemy import false, or_, select
+  from app import models
+  chat = db.query(
+    models.Chat.id, models.Chat.project_id, models.Chat.created_by_app_id, models.Chat.room_start,
+  ).filter(models.Chat.id == chat_id).first()
+  access = None if chat is None else _room_access(db, chat)
+  if access is None:
+    return None
+  first = _first_room_run(db, chat) if (chat.room_start or {}).get("access") == access else None
+  runs = select(models.ChatRun.id).where(models.ChatRun.chat_id == chat.id)
+  if first is None:
+    return runs.where(false())
+  return runs.where(or_(
+    models.ChatRun.id == first.id, models.ChatRun.started_at > first.started_at,
+  ))
+
+
+def _first_room_run(db: Any, chat: Any) -> Any | None:
+  """The run that entered the room. A place saved by the 0144 migration does
+  not name it, but starts at its message or its reply."""
+  from app import models
+  from app.chat_message_identity import assistant_message_run_id
+  start = chat.room_start
+  if start.get("run"):
+    return db.get(models.ChatRun, start["run"])
+  for seq in (start["rows"], start["rows"] + 1):
+    row = transcript_rows.at(db, chat.id, seq) or {}
+    if row.get("role") == "assistant":
+      run_id = assistant_message_run_id(row.get("id"))
+      return db.get(models.ChatRun, run_id) if run_id else None
+  return None
 
 
 def place_in_room(
@@ -189,6 +275,15 @@ def trust(db: Any, project: Any) -> None:
   project.trusted_at = now_naive_utc()
   db.commit()
   sharing_changed(str(project.id))
+
+
+def room_access(db: Any, chat_id: str) -> str | None:
+  """``_room_access`` of the chat with this id, without loading its messages."""
+  from app import models
+  chat = db.query(models.Chat.project_id, models.Chat.created_by_app_id).filter(
+    models.Chat.id == chat_id,
+  ).first()
+  return None if chat is None else _room_access(db, chat)
 
 
 def role_for(db: Any, project: Any) -> AgentRole | None:
@@ -234,10 +329,10 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
 
 def sharing_changed(project_id: str) -> None:
   """For a synchronous route that just changed who shares a project, or
-  trusted it again: stop its turns running under the other access. A turn
-  that cannot be stopped is still held to the new access by its key from its
-  next request (a locked-down one), or ends with its turn (a full-access
-  one)."""
+  trusted it again: stop its turns running under the other access, and
+  cancel a shared project's waits (``cancel_waits``). A turn that cannot be
+  stopped is still held to the new access by its key from its next request (a
+  locked-down one), or ends with its turn (a full-access one)."""
   from anyio import from_thread
   from app.database import SessionLocal
 
@@ -250,6 +345,11 @@ def sharing_changed(project_id: str) -> None:
       log.warning("a running chat of project %s could not be stopped", project_id)
   except Exception:
     log.exception("stopping project %s's chats after a sharing change failed", project_id)
+  # Once no turn with full access is left to start another.
+  try:
+    cancel_waits(project_id)
+  except Exception:
+    log.exception("cancelling project %s's waits after a sharing change failed", project_id)
 
 
 def system_prompt(
@@ -328,13 +428,16 @@ class ProjectRoom(Room):
   guest: bool = False
 
   @classmethod
-  def for_project(cls, role: AgentRole, *, guest: bool = False, **kwargs: Any) -> "ProjectRoom":
+  def for_project(
+    cls, role: AgentRole, *, uploads: Path, guest: bool = False, **kwargs: Any,
+  ) -> "ProjectRoom":
     """``for_run`` plus the download door (starting the exit, so call it
-    off the event loop)."""
+    off the event loop), with the folder of the files its agent was given
+    (``room_files.open_folder``) for the chat's uploads."""
     from app import egress_proxy
     room = cls.for_run(role, **kwargs)
     door = egress_proxy.address() if PACKAGES in role.tools else None
-    room = cls(**{**room.__dict__, "door": door, "guest": guest})
+    room = cls(**{**room.__dict__, "door": door, "guest": guest, "uploads": uploads})
     room._full_mark.unlink(missing_ok=True)  # an earlier turn's
     return room
 

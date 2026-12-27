@@ -65,7 +65,7 @@ KNOWN_CACHES: tuple[KnownCache, ...] = (
   KnownCache("update_restart_blockers", "app.platform_update:_RESTART_BLOCKER_CACHE"),
   # functools caches: ``cache_info`` carries the entries and the hit rate.
   KnownCache("settings", "app.config:get_settings"),
-  KnownCache("app_passive_admission", "app.app_capabilities:_applied_passive_admission"),
+  KnownCache("app_block_admission", "app.app_capabilities:_applied_block_admission"),
   KnownCache("app_env_declared_keys", "app.app_python_env:declared_key"),
   KnownCache("vault_secret_echoes", "app.key_vault:_secret_echoes_of"),
   KnownCache("vault_rules", "app.key_vault:_vault_rules"),

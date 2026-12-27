@@ -539,7 +539,7 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, bui
     )
   clash_id = None
   if write.clash is not None:
-    edits = _clash_edits(write, before, at)
+    edits = _clash_edits(db, write, before, at)
     if edits is not None and edits[0].actor != edits[1].actor:
       row = edit_clashes.clash_row(
         project_id=write.project_id, path=write.path, base_revision=write.clash.base_revision,
@@ -577,7 +577,7 @@ def _settle(write: Write, before: str | None, at: datetime, landed: Landed) -> L
   return landed
 
 
-def _clash_edits(write: Write, before: str | None, at: datetime):
+def _clash_edits(db, write: Write, before: str | None, at: datetime):
   """(older, newer) ``edit_clashes.Edit`` for a write's clash, from the kept
   versions; None when the replaced version is not held."""
   from app import edit_clashes
@@ -588,5 +588,8 @@ def _clash_edits(write: Write, before: str | None, at: datetime):
   actor, by, older_at = write.clash.older
   return (
     edit_clashes.Edit(actor, by, older_at, older_content),
-    edit_clashes.Edit(edit_clashes.person_actor(write.actor_key), write.display_name, at, newer_content),
+    edit_clashes.Edit(
+      edit_clashes.person_actor(write.actor_key),
+      edit_clashes.shown_name(db, write.actor_key, write.display_name), at, newer_content,
+    ),
   )

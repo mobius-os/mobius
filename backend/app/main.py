@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import shlex
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -97,6 +98,7 @@ from app import activity, launcher_side, models, request_body_limits, stall_reco
 from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
+  app_devices_router,
   agent_gateway_router,
   agent_relay_router,
   app_agent_router,
@@ -287,10 +289,18 @@ def _init_db():
   mutates existing tables, so column upgrades remain owned by
   ``run_migrations``.
   """
+  from app.database import main_database_file
+  from app.database_compaction import prepare_new_database
   from app.startup import DatabaseBootResult
 
   for attempt in range(10):
     try:
+      if (path := main_database_file()) is not None:
+        try:
+          prepare_new_database(path)
+        except sqlite3.Error as exc:
+          # It only decides how free space is returned later.
+          print(f"WARNING: could not prepare a new database: {exc}")
       Base.metadata.create_all(bind=engine)
       run_migrations(engine)
       # Search entries and deleted-chat cleanup depend on these triggers.
@@ -1310,6 +1320,7 @@ app.include_router(auth_router)
 app.include_router(apps_router)
 app.include_router(app_services_router)
 app.include_router(app_consent_router)
+app.include_router(app_devices_router)
 app.include_router(storage_router)
 app.include_router(fs_router)
 app.include_router(projects_router)

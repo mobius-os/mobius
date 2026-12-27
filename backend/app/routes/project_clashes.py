@@ -37,7 +37,7 @@ def list_replaced_notes(
   """The caller's own notes about edits of theirs that were replaced."""
   project = _project_for(db, project_id, principal, "editor")
   rows = edit_clashes.open_notes(db, project.id, _presence_actor(principal))
-  return {"notes": [edit_clashes.note_view(row) for row in rows]}
+  return {"notes": [edit_clashes.note_view(db, row) for row in rows]}
 
 
 @router.post("/{project_id}/clashes/{clash_id}", dependencies=[Depends(reject_cross_site)])

@@ -97,7 +97,7 @@ test('Möbius exposes the provider mark through its rendered metadata', () => {
   )
   assert.equal(
     markup,
-    '<span class="csp__mobius-logo" aria-hidden="true"></span>',
+    '<span class="csp__mobius-logo" style="background-image:url(/moebius.png)" aria-hidden="true"></span>',
   )
 })
 
@@ -219,7 +219,7 @@ test('the Möbius mark is its colour logo wherever provider marks appear', async
   const { readFileSync } = await import('node:fs')
   const css = readFileSync(new URL('../providerRegistry.css', import.meta.url), 'utf8')
   const mark = css.match(/\n\.csp__mobius-logo \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(mark, /background: url\('\/moebius\.png'\)/)
+  assert.match(mark, /background: center \/ contain no-repeat/, 'paints the image the component names')
   assert.doesNotMatch(mark, /mask|currentColor/, 'not the one-colour silhouette')
   // The mark's stylesheet travels with the component that renders it, so a
   // surface that shows it (Settings) never waits for the deferred chat picker.
