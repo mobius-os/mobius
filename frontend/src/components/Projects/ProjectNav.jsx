@@ -38,6 +38,8 @@ export default function ProjectNav({
   // The row at the top: Back, the project's name and its search. A phone's stands in
   // the bar above the drawer instead.
   header = null,
+  // A message above every level: on a phone the drawer covers the page's own.
+  notice = null,
   // The bottom row, where the Möbius sidebar keeps Settings.
   footer = null,
   // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
@@ -73,6 +75,7 @@ export default function ProjectNav({
       )}
       <div className="project-nav__viewport">
       {header && <div className="project-nav__header">{header}</div>}
+      {notice}
       <div className="project-nav__track">
         <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
           <div className="project-nav__scroll">

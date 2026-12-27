@@ -513,7 +513,7 @@ export default function ProjectWorkspace({
     try {
       const id = await buildProjectFileArtifact(api.projects, jsonOrThrow, project.id, path, builder)
       queryClient.invalidateQueries({ queryKey: projectQueries.keys.artifacts(project.id) })
-      openTab(`artifact:${id}`)
+      showTab(`artifact:${id}`)
     } catch (cause) {
       setError(cause?.message || 'Could not build that file.')
     }
@@ -739,10 +739,16 @@ export default function ProjectWorkspace({
     </>
   )
 
+  // A phone's list covers the page, so what went wrong is said in whichever of
+  // the two is in front.
+  const listInFront = compact && drawerOpen
+  const errorNote = error && <p className="projects-error" role="alert">{error}</p>
+
   const projectNav = (
     <ProjectNav
       project={project}
       header={compact ? null : header}
+      notice={listInFront ? errorNote : null}
       // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
         <button type="button" className={`drawer__item drawer__item--settings project-nav__settings${activeTab === 'settings' ? ' drawer__item--active' : ''}`} aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
@@ -807,7 +813,7 @@ export default function ProjectWorkspace({
 
       <div className="project-workspace__frame">
         {!compact && projectNav}
-        <div className="project-workspace__page" inert={(compact && drawerOpen) || undefined}>
+        <div className="project-workspace__page" inert={listInFront || undefined}>
           {!compact && tabs.length > 0 && (
             <div className="shell__tabstrip project-tabs__strip" role="tablist" aria-label="Project tabs" onKeyDown={event => stripKeyDown(event, tabs, closeTab)} onWheel={scrollStripWheel}>
               {tabs.map(id => (
@@ -827,7 +833,7 @@ export default function ProjectWorkspace({
             </div>
           )}
           {isAppProject && !linkedApp && !member && <p className="project-source-notice">The linked app is unavailable. Source files are preserved; updating is unavailable.</p>}
-          {error && <p className="projects-error" role="alert">{error}</p>}
+          {!listInFront && errorNote}
           {canEdit && <ProjectClashes projectId={project.id} />}
 
           <ChatLandingContext.Provider value={landing}>
@@ -941,7 +947,7 @@ export default function ProjectWorkspace({
             ))}
             {tabs.filter(id => id.startsWith('artifact:') && wasShown(id)).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
-                {visible && !(compact && drawerOpen) && (
+                {visible && !listInFront && (
                   <ArtifactWorkspace
                     projectId={project.id}
                     project={project}
