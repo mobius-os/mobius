@@ -156,3 +156,108 @@ def test_app_notification_accepts_same_origin_icon_and_readable_text(client, aut
   assert res.status_code == 200, res.text
   row = client.get("/api/notifications", headers=auth).json()[0]
   assert row["icon"] == "/icons/icon-192.png"
+
+
+def _history(db):
+  db.expire_all()
+  return db.query(models.Notification).all()
+
+
+def test_a_repeated_idempotency_key_returns_the_first_send(
+  client, db, sent_pushes,
+):
+  """A sender that timed out and retried adds no second row or push."""
+  headers = _app_auth(db, _app(db, "retrying-app"))
+  send = {"title": "Card due", "idempotency_key": "card-7-due"}
+  first = client.post("/api/notifications/send", headers=headers, json=send)
+  retry = client.post("/api/notifications/send", headers=headers, json=send)
+
+  assert first.status_code == retry.status_code == 200
+  assert retry.json() == first.json()
+  assert [row.id for row in _history(db)] == [first.json()["id"]]
+  assert len(sent_pushes) == 1
+
+
+def test_different_idempotency_keys_are_separate_notifications(
+  client, db, sent_pushes,
+):
+  headers = _app_auth(db, _app(db, "two-key-app"))
+  ids = {
+    client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Card due", "idempotency_key": key},
+    ).json()["id"]
+    for key in ("card-7-due", "card-8-due")
+  }
+  assert len(ids) == len(_history(db)) == len(sent_pushes) == 2
+
+
+def test_sends_without_a_key_stay_separate_notifications(
+  client, auth, db, sent_pushes,
+):
+  for _ in range(2):
+    assert client.post(
+      "/api/notifications/send", headers=auth, json={"title": "Same text"},
+    ).status_code == 200
+  assert len(_history(db)) == len(sent_pushes) == 2
+
+
+def test_idempotency_keys_are_scoped_to_the_sender(
+  client, auth, db, sent_pushes,
+):
+  """One app cannot suppress another's notification by guessing its key."""
+  senders = [
+    _app_auth(db, _app(db, "key-app-a")),
+    _app_auth(db, _app(db, "key-app-b")),
+    auth,
+  ]
+  ids = {
+    client.post(
+      "/api/notifications/send", headers=headers,
+      json={"title": "Ping", "idempotency_key": "shared-key"},
+    ).json()["id"]
+    for headers in senders
+  }
+  assert len(ids) == len(_history(db)) == len(sent_pushes) == 3
+
+
+def test_a_concurrent_duplicate_loses_to_the_saved_row(
+  client, db, sent_pushes, monkeypatch,
+):
+  """The primary key, not a prior lookup, decides: a duplicate committed after
+  this send checked for one makes this send attach to it without a push."""
+  from app.app_activity import mark_from_notification
+  from app.database import SessionLocal
+
+  headers = _app_auth(db, _app(db, "racing-app"))
+  send = {"title": "Card due", "idempotency_key": "card-9-due"}
+
+  def commit_competing_row_first(session, **kwargs):
+    pending = next(
+      row for row in session.new if isinstance(row, models.Notification)
+    )
+    with SessionLocal() as other:
+      other.add(models.Notification(
+        id=pending.id, owner_id=pending.owner_id, source_type="app",
+        source_id=pending.source_id, title="Card due",
+      ))
+      other.commit()
+    return mark_from_notification(session, **kwargs)
+
+  monkeypatch.setattr(
+    "app.app_activity.mark_from_notification", commit_competing_row_first,
+  )
+  response = client.post("/api/notifications/send", headers=headers, json=send)
+
+  assert response.status_code == 200, response.text
+  assert [row.id for row in _history(db)] == [response.json()["id"]]
+  assert sent_pushes == []
+
+
+@pytest.mark.parametrize("key", ["", "has space", "k" * 129, "a/b"])
+def test_idempotency_key_outside_the_tag_shape_is_rejected(client, auth, key):
+  response = client.post(
+    "/api/notifications/send", headers=auth,
+    json={"title": "t", "idempotency_key": key},
+  )
+  assert response.status_code == 422

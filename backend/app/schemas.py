@@ -1273,6 +1273,12 @@ class NotificationSendRequest(BaseModel):
   tag: str | None = Field(
     default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
   )
+  # A sender that may retry (its own timeout is shorter than delivery) names
+  # the send: repeating a key, per sender, returns the first send's id without
+  # a second history row or push.
+  idempotency_key: str | None = Field(
+    default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
+  )
 
   @field_validator("icon")
   @classmethod

@@ -1,6 +1,8 @@
 """Notification send and history endpoints."""
 
+import json
 import logging
+import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -39,12 +41,15 @@ def _record_sender_bucket(
   the request, and runs after dependencies resolve, so the resolved principal
   hands its identity over through request.state.
   """
+  request.state.notification_sender = _sender(principal)
+
+
+def _sender(principal: Principal) -> str:
   if principal.app_id is not None:
-    request.state.notification_sender = f"app:{principal.app_id}"
-  elif principal.chat_id is not None:
-    request.state.notification_sender = f"agent:{principal.chat_id}"
-  else:
-    request.state.notification_sender = "owner"
+    return f"app:{principal.app_id}"
+  if principal.chat_id is not None:
+    return f"agent:{principal.chat_id}"
+  return "owner"
 
 
 def _sender_bucket(request: Request) -> str:
@@ -119,6 +124,15 @@ def send_notification(
     source_type, source_id = "app", str(principal.app_id)
   else:
     source_type, source_id = body.source_type, body.source_id
+  notification_id = None
+  if body.idempotency_key:
+    # A retry with the same key names the same row, so the primary key admits
+    # one insert and one delivery even while the first request is running.
+    # The sender is part of the name: two apps choosing one key never collide.
+    notification_id = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
+      "mobius:notification", principal.owner.id, _sender(principal),
+      body.idempotency_key,
+    ])))
   notification_id = notify_owner(
     db,
     principal.owner.id,
@@ -130,6 +144,7 @@ def send_notification(
     target=body.target,
     actions=actions_list,
     tag=body.tag,
+    notification_id=notification_id,
   )
   return {"id": notification_id}
 

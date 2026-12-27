@@ -263,20 +263,22 @@ def _prepare_owner_notification(
     sent_at=datetime.now(UTC),
   )
   db.add(notif)
-  # App background jobs already attribute their success/failure notification
-  # to the app. Make that canonical completion edge own the drawer dot too,
-  # rather than requiring every cron script to remember a parallel signal.
   from app.app_activity import mark_from_notification
-  activity = mark_from_notification(
-    db, source_type=source_type, source_id=source_id,
-  )
   try:
+    # App background jobs already attribute their success/failure notification
+    # to the app. Make that canonical completion edge own the drawer dot too,
+    # rather than requiring every cron script to remember a parallel signal.
+    # Its first query flushes the insert, so it sits inside the race handling.
+    activity = mark_from_notification(
+      db, source_type=source_type, source_id=source_id,
+    )
     db.commit()
   except IntegrityError:
     # A deterministic producer may be repaired concurrently (for example by
-    # startup and a status read). The primary key is the authority: losing
-    # that insert race is ordinary idempotent attach, not a failed push. The
-    # winning transaction owns the live bus nudge and remote delivery.
+    # startup and a status read), or a sender may retry with its idempotency
+    # key. The primary key is the authority: losing that insert race is
+    # ordinary idempotent attach, not a failed push. The winning transaction
+    # owns the live bus nudge and remote delivery.
     db.rollback()
     if db.query(models.Notification.id).filter(
       models.Notification.id == notification_id,
