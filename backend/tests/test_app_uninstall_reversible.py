@@ -191,6 +191,25 @@ def test_reinstall_reattaches_same_id_and_data(
   assert app_id in [a["id"] for a in client.get("/api/apps/", headers=auth).json()]
 
 
+@pytest.mark.parametrize("restore", ["reinstall", "recover"])
+def test_a_restored_app_must_be_allowed_on_a_device_again(
+  client, auth, db, bypass_url_validation, restore,
+):
+  from app.routes import connect
+  app_id = _install(client, auth)["id"]
+  install_id = db.query(models.App.install_id).filter(models.App.id == app_id).scalar()
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  # An allowance that was being saved while the app was deleted.
+  host = {"id": connect._new_id(), "name": "Mac", "allowed_apps": [install_id, "another"]}
+  connect._save_host(host)
+  if restore == "reinstall":
+    assert _install(client, auth)["id"] == app_id
+  else:
+    assert client.post(f"/api/apps/{app_id}/recover", headers=auth).status_code == 200
+  assert db.query(models.App.install_id).filter(models.App.id == app_id).scalar() == install_id
+  assert connect._load_host(host["id"])["allowed_apps"] == ["another"]
+
+
 def test_recover_endpoint_restores_app(client, auth, db, bypass_url_validation):
   app = _install(client, auth)
   app_id = app["id"]

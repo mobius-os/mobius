@@ -340,6 +340,13 @@ def test_a_helper_below_a_stopped_helper_refuses_the_owner(client, owner_token, 
   assert _parent_notes(db, inner) == []
 
 
+def test_every_refusal_names_the_parent_chat():
+  # The composer links these words, and shows its own text for a refusal
+  # without them (sendFailure.js, HELPER_CHAT_SEND_LINK_TEXT).
+  assert [reason for reason, text in chats_stream._OWNER_HELPER_REFUSALS.items()
+          if "parent chat" not in text] == []
+
+
 def test_a_helper_below_a_held_helper_says_to_resume_that_helper_first(
   client, owner_token, db, child_turns,
 ):

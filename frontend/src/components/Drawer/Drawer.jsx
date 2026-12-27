@@ -47,6 +47,9 @@ import {
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
+import ExtraSheet from '../AppExtras/ExtraSheet.jsx'
+import { useAppExtras } from '../AppExtras/appExtrasContext.js'
+import { part } from '../AppExtras/part.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import {
@@ -112,8 +115,9 @@ function scrollBelowViewport(root) {
   return root.scrollHeight - root.scrollTop - root.clientHeight
 }
 
-export default function Drawer({
+function Drawer({
   open,
+  onInternalNav,
   persistent = false,
   width = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
   onWidthChange,
@@ -1416,6 +1420,7 @@ export default function Drawer({
         projects={projects}
         actions={rowActions}
         restoreFocusRef={menuRestoreFocusRef}
+        onInternalNav={onInternalNav}
       />
       {installingApp && (
         <LazySurface label="install-sheet" onDismiss={() => setInstallingApp(null)}>
@@ -1440,6 +1445,8 @@ export default function Drawer({
     </>
   )
 }
+
+export default part('drawer', Drawer)
 
 function NowPlaying({ session, app, onOpen, onControl }) {
   const appName = app?.name || 'App'
@@ -1930,6 +1937,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   projects,
   actions,
   restoreFocusRef,
+  onInternalNav,
 }) {
   const importSources = projectQueries.importSources.useQuery(Boolean(menu && item && menu.kind === 'app'))
   const projectAction = projectSourceAction(projects, importSources.data, menu?.kind, menu?.id)
@@ -1940,9 +1948,15 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const archived = kind === 'chat' && !!item?.archived_at
   const name = item ? (kind === 'chat' ? item.title : item.name) : ''
   const label = item ? itemDisplayName(kind, name) : ''
+  const extras = useAppExtras().actions(kind)
+  const [opened, setOpened] = useState(null)
+  // Its window covers whatever it opens, so opening something closes it.
+  const leaveExtra = useCallback((...target) => { setOpened(null); onInternalNav(...target) }, [onInternalNav])
 
   return (
-    <DrawerItemActionMenu
+    <><DrawerItemActionMenu
+      extras={extras}
+      onOpenExtra={extra => setOpened({ extra, item: { kind, id: String(id), name: label } })}
       open={Boolean(menu && item)}
       itemKind={kind}
       itemName={label}
@@ -1967,5 +1981,6 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       onDelete={() => actions.remove(kind, id)}
       onDeleteData={() => actions.removeData(id)}
     />
+    {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={leaveExtra} onClose={() => setOpened(null)} />}</>
   )
 })

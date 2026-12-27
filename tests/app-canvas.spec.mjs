@@ -105,6 +105,15 @@ async function setupShellBasics(page) {
       }),
     })
   })
+  // Every chat reads its activity as it opens, and `{}` is not an answer to that.
+  await page.route(/\/api\/chats\/[^/?]+\/activity(?:\?.*)?$/, route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events: [], next_before: null }),
+    })
+  })
   // Without it the chat bootstrap renders the offline New Chat fallback instead of the canvas.
   await mockDeliveryReady(page)
   await page.route(/\/api\/theme$/, route =>
@@ -180,14 +189,6 @@ async function setupAppRoutes(page, appId, frameHTML) {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
       body: '[]',
-    })
-  })
-  await page.route(/\/api\/chats\/[^/?]+\/activity(?:\?.*)?$/, route => {
-    if (route.request().method() !== 'GET') return route.fallback()
-    return route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ events: [], next_before: null }),
     })
   })
   await page.route(/\/api\/chats\/[^/?]+(?:\?.*)?$/, route => {

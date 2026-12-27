@@ -7,7 +7,7 @@
    `copy(button)` returns the clipboard payload (see MessageCopyButton), or
    `copyText` copies that plain text, and `copyPending` shows Copy disabled
    until the full text is loaded; `branch()` opens a new chat continuing
-   through this reply.
+   through this reply; `more` is the menu of what apps add to it.
    The row is memoised: the transcript re-renders on every streamed frame, and
    an owner row's props (time, text, visibility) do not change with it, so a
    caller passes `copyText` rather than a fresh reader each render. */
@@ -24,6 +24,7 @@ function MessageMetaRow({
   copyText,
   copyPending = false,
   branch,
+  more,
   side = 'end',
   visible,
   children,
@@ -54,6 +55,7 @@ function MessageMetaRow({
       {time}
       {(copy || copyPending) && <MessageCopyButton read={copy} pending={copyPending} />}
       {branch && <MessageBranchButton branch={branch} />}
+      {more}
       {children}
     </div>
   )

@@ -1,0 +1,112 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createElement as h } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+
+const vite = await createSsrRenderServer()
+after(() => vite.close())
+const { Button, IconButton, AppHeader, Section, ListRow } = await vite.ssrLoadModule('/src/appkit/index.js')
+const { KIT_CSS } = await vite.ssrLoadModule('/src/appkit/styles.js')
+
+test('a disabled or loading link has no address and no click handler (Review Bot, #2932)', () => {
+  const onClick = () => {}
+  for (const state of [{ disabled: true }, { loading: true }]) {
+    const link = Button.render({ href: '/x', onClick, children: 'Open', ...state }, null)
+    assert.equal(link.type, 'a')
+    assert.equal(link.props.href, undefined)
+    assert.equal(link.props.onClick, undefined)
+    assert.equal(link.props['aria-disabled'], 'true')
+    assert.equal(link.props.role, 'link')
+  }
+  const link = Button.render({ href: '/x', onClick, children: 'Open' }, null)
+  assert.equal(link.props.href, '/x')
+  assert.equal(link.props.onClick, onClick)
+})
+
+test('a disabled link row has no address and no click handler', () => {
+  const row = props => ListRow.render({ title: 'Row', href: '/x', onClick() {}, ...props }, null).props.children[0]
+  assert.equal(row({}).props.href, '/x')
+  const off = row({ disabled: true })
+  assert.equal(off.type, 'a')
+  assert.equal(off.props.href, undefined)
+  assert.equal(off.props.onClick, undefined)
+  assert.equal(off.props['aria-disabled'], 'true')
+  assert.equal(off.props['data-interactive'], undefined)
+})
+
+test('a section shows its description without a title', () => {
+  assert.match(renderToStaticMarkup(h(Section, { description: 'Only this' })), /Only this/)
+})
+
+test('a section keeps its actions together, beside a text block that gives way', () => {
+  const html = renderToStaticMarkup(h(Section, { title: 'Lists', actions: [h('i', { key: 1 }), h('b', { key: 2 })] }))
+  assert.match(html, /<div class="m-section__titles">.*<\/div><div class="m-section__actions"><i><\/i><b><\/b><\/div>/)
+  assert.match(KIT_CSS, /\.m-section__actions \{[^}]*flex: none/)
+  assert.doesNotMatch(renderToStaticMarkup(h(Section, { title: 'Lists' })), /m-section__actions/)
+})
+
+test('the back link sits in the header\'s lead, so its tap area does not stretch', () => {
+  const html = renderToStaticMarkup(h(AppHeader, { back: { label: 'Tasks', onClick() {} } }))
+  assert.match(html, /<div class="m-app-header__lead"><button type="button" class="m-back" aria-label="Back to Tasks">/)
+})
+
+test('an icon button keeps its name', () => {
+  assert.match(renderToStaticMarkup(h(IconButton, { label: 'Delete', color: 'danger' })), /aria-label="Delete"/)
+})
+
+// Order decides between button rules only while each weighs one class.
+test('button variant, size, tone and state rules sit in :where()', () => {
+  assert.deepEqual(KIT_CSS.match(/^\s*\.m-btn\[data-[^\]]+\][^{]*\{/gm), null)
+  const at = rule => {
+    const index = KIT_CSS.indexOf(rule)
+    assert.ok(index > 0, rule)
+    return index
+  }
+  assert.ok(at('.m-btn:where([data-variant="ghost"][data-icon-only]) {') < at('.m-btn:where([data-color="danger"]) {'))
+  assert.ok(at('.m-btn:where([data-color="danger"]) {') < at('.m-btn:where([data-loading]) {'))
+  assert.match(KIT_CSS, /:where\(\[data-icon-only\]\)::after \{ inset: min\(0px,/)
+})
+
+test('an app without a name still draws its icon, and hover keeps a selected row\'s fill', async () => {
+  const { AppIcon } = await vite.ssrLoadModule('/src/appkit/index.js')
+  assert.doesNotThrow(() => renderToStaticMarkup(h(AppIcon, { name: null })))
+  assert.match(KIT_CSS, /\.m-row\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
+  assert.match(KIT_CSS, /\.m-card\[data-interactive\]:hover:not\([^)]*\[data-selected\]/)
+})
+
+test('a card keeps words, values and bold parts in one text block', async () => {
+  const { Card } = await vite.ssrLoadModule('/src/appkit/index.js')
+  const html = (...children) => renderToStaticMarkup(h(Card, null, ...children))
+  assert.equal(html('3 links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
+  assert.equal(html(3, ' links saved'), '<div class="m-card"><p class="m-card__body">3 links saved</p></div>')
+  assert.equal(html('Saved ', h('b', null, 3), ' today'), '<div class="m-card"><div class="m-card__body">Saved <b>3</b> today</div></div>')
+  assert.equal(html('', h('button', null, 'Open')), '<div class="m-card"><button>Open</button></div>')
+  assert.equal(html(h('p', null, 'Own')), '<div class="m-card"><p>Own</p></div>')
+})
+
+test('a disabled card is off, and a chosen row says so', async () => {
+  const { Card } = await vite.ssrLoadModule('/src/appkit/index.js')
+  assert.match(renderToStaticMarkup(h(Card, { onClick() {}, disabled: true }, 'x')), /^<button type="button" disabled=""/)
+  assert.equal(Card.render({ as: 'a', onClick() {}, disabled: true }, null).props.onClick, undefined)
+  assert.equal(renderToStaticMarkup(h(Card, { as: 'a', href: '/x', disabled: true }, h('b', null, 'x'))), '<a aria-disabled="true" class="m-card" role="link"><b>x</b></a>')
+  const row = props => renderToStaticMarkup(h(ListRow, { title: 'Row', onClick() {}, ...props }))
+  assert.match(row({ selected: true }), /aria-pressed="true"/)
+  assert.match(row({ selected: false }), /aria-pressed="false"/)
+  assert.doesNotMatch(row({}), /aria-pressed/)
+  assert.doesNotMatch(row({ selected: true, role: 'option' }), /aria-pressed/)
+})
+
+test('content and state parts pass other props on, and initials keep an emoji whole', async () => {
+  const { AppIcon, StatusIndicator, Alert, EmptyState, ErrorState, LoadingState } = await vite.ssrLoadModule('/src/appkit/index.js')
+  for (const Part of [AppIcon, StatusIndicator, Alert, EmptyState, ErrorState, LoadingState]) {
+    assert.match(renderToStaticMarkup(h(Part, { id: 'x', 'data-a': 'b' })), /^<(div|span)[^>]*id="x"[^>]*data-a="b"/)
+  }
+  assert.match(renderToStaticMarkup(h(AppIcon, { name: '🎵 music' })), />🎵M</)
+})
+
+test('a row\'s right side never squeezes its badges or chevron', () => {
+  assert.match(KIT_CSS, /\.m-row__trail \{[^}]*min-width: min-content/)
+  assert.match(KIT_CSS, /\.m-row__chevron \{ flex: none/)
+  assert.match(KIT_CSS, /\.m-row__trail \.m-status \{ overflow-wrap: break-word/)
+})

@@ -378,6 +378,23 @@ class AppOut(BaseModel):
 
   @computed_field
   @property
+  def contributes(self) -> dict | None:
+    """What this app adds to Möbius's screens and changes in them now, with the
+    compiled code that draws each."""
+    from app import app_contributions, app_page_code
+    from app.app_capabilities import frame_component_digest
+
+    active = app_contributions.active(self)
+    if not (active["components"] or active["parts"]):
+      return None
+    return {
+      **active,
+      "frame_digest": frame_component_digest(self),
+      "page_version": app_page_code.page_version(self),
+    }
+
+  @computed_field
+  @property
   def frame_version(self) -> str:
     """The app frame's reload key; see app_compile_contract.app_frame_version."""
     from app.app_compile_contract import app_frame_version
@@ -724,6 +741,22 @@ class UpdateCandidateRejection(BaseModel):
   message: str
 
 
+class UpdateResolverOut(BaseModel):
+  """The chat fitting a pending update around the owner's changes, live now.
+
+  ``handoff`` is the chat list's word for what moves the chat next: "working",
+  "automatic" (it goes on by itself, after a helper, a wait or a limit),
+  "owner_input", "recovery" (the owner has to press Resume there), "blocked",
+  "on_hold", or "none" when nothing will. The flags read as in an app's chat
+  list: ``running`` is a live turn, ``awaiting_owner`` a question the owner
+  has not answered, and ``needs_owner`` one they have not set aside either."""
+  chat_id: str
+  handoff: str
+  running: bool
+  awaiting_owner: bool
+  needs_owner: bool
+
+
 class UpdateCheckOut(BaseModel):
   """Git-native update detection: fetched upstream source vs recorded upstream.
 
@@ -748,6 +781,9 @@ class UpdateCheckOut(BaseModel):
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
   needs_resolution: bool = False
+  # The chat bound to this pending update; null when none was opened for it.
+  # Only the owner and an app manager are told.
+  resolver: UpdateResolverOut | None = None
   upstream_version: str | None = None
   local_version: str | None = None
   # The recorded pristine source base. This is a real upstream Git commit for
@@ -812,7 +848,8 @@ class ChatMessage(BaseModel):
   role: str
   content: str
   # Set by the chat writer on the message a run starts with: the cid of its
-  # first stored row, since the row's position can change while the turn loads.
+  # first stored row (of a resumed turn, the first row it carries again), since
+  # the row's position can change while the turn loads.
   cid: str | None = None
 
 

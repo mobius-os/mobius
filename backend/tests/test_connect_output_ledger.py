@@ -32,7 +32,7 @@ async def test_full_output_survives_memory_reset_and_pages(client, auth):
   rid = 'a' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='echo yes', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -63,7 +63,7 @@ async def test_late_upload_and_archived_retry(client, auth):
   rid = 'b' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -80,11 +80,11 @@ async def test_late_upload_and_archived_retry(client, auth):
   connect._channels.clear()
   retry = await connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object())
+    sender=connect.CommandSender())
   assert retry['state'] == 'finished'
   with pytest.raises(connect.HTTPException) as conflict:
     await connect.exec_on_host(host_id, connect.ExecBody(
-      cmd='false', request_id=rid, stream=True), _owner=object())
+      cmd='false', request_id=rid, stream=True), sender=connect.CommandSender())
   assert conflict.value.status_code == 409
 
 
@@ -93,7 +93,7 @@ async def test_expired_unseen_admission_never_enqueues(client, auth):
   host_id, _token, ch = host(client, auth)
   err = await connect.exec_on_host(host_id, connect.ExecBody(
     cmd='true', request_id='c' * 16, stream=True,
-    admission_deadline=time.time() - 1), _owner=object())
+    admission_deadline=time.time() - 1), sender=connect.CommandSender())
   assert err.status_code == 504
   assert b'command_expired' in err.body
   assert ch.queue.empty()
@@ -139,7 +139,7 @@ async def test_recent_history_survives_without_storing_command_text(client, auth
   rid = 'f' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='echo private-token', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task
@@ -176,7 +176,7 @@ async def test_ledger_read_failure_is_explicit_503(client, auth, monkeypatch):
   rid = '1' * 16
   task = asyncio.create_task(connect.exec_on_host(
     host_id, connect.ExecBody(cmd='true', request_id=rid, stream=True),
-    _owner=object()))
+    sender=connect.CommandSender()))
   await ch.queue.get()
   connect._mark_command_started(host_id, rid)
   await task

@@ -1,3 +1,5 @@
+import { MOBIUS_LOGO_URL } from '../../lib/publicFile.js'
+
 /**
  * Passive home for a genuinely empty Standard slot.
  *
@@ -11,7 +13,7 @@ export default function NewChatLanding({ failure = null, onRetry }) {
     <div className="chat chat--empty">
       <div className="chat__empty-wrap">
         <div className="chat__empty">
-          <img className="chat__empty-glyph" src="/moebius.png" alt="" width="76" height="76" />
+          <img className="chat__empty-glyph" src={MOBIUS_LOGO_URL} alt="" width="76" height="76" />
           <p className="chat__empty-title">What&apos;s on your mind?</p>
           {failure && (
             <>

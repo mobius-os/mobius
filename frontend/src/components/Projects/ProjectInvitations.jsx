@@ -1,14 +1,14 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
+import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
-import { isSharedWithYou, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
+import { isSharedWithYou, leaveReceivedProject, receivedInvitesQuery, removeReceivedInvite } from '../../lib/receivedProjectInvites.js'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import Button from '../ui/Button.jsx'
 import '../SettingsView/SettingsPage.css'
 import './ProjectInvitations.css'
-import { confirmDialog } from '../../lib/confirmDialog.js'
 
 // Members are one kind (routes/projects MEMBER_ROLE, sent as maintainer); a
 // Möbius from before still may invite someone as a viewer or editor.
@@ -81,10 +81,8 @@ export default function ProjectInvitations({ onOpenRemote }) {
   const decline = row => act(row, 'decline', async () => {
     await jsonOrThrow(await api.projects.declineReceivedInvite(row.id), 'Decline failed:')
   })
-  const remove = row => act(row, 'remove', async () => {
-    const response = await api.projects.removeReceivedInvite(row.id)
-    if (!response.ok) await jsonOrThrow(response, 'Remove failed:')
-  })
+  const remove = row => act(row, 'remove', () => removeReceivedInvite(row))
+  const leave = row => act(row, 'leave', () => leaveReceivedProject(row))
 
   return (
     <div className="project-invitations projects-collection">
@@ -120,20 +118,18 @@ export default function ProjectInvitations({ onOpenRemote }) {
                 <ProjectIdentityIcon project={{ kind: row.project_type }} size={36} />
                 <span className="projects-collection__copy">
                   <strong className="settings-item__title">{row.project_name}</strong>
-                  <small className="settings-item__sub">{row.access_expired ? `Access expired · ask @${row.from_handle} to invite you again` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
+                  <small className="settings-item__sub">{row.access_expired ? `@${row.from_handle}’s project · access ended` : `@${row.from_handle}’s project · ${roleLabel(row.role)}`}</small>
                 </span>
                 {!row.access_expired && !row.remote_project && <ExternalLink className="project-invitations__external" size={15} aria-label="Opens in a new tab" />}
               </button>
               <button
                 type="button"
                 className="project-invitations__remove"
-                aria-label={`Remove ${row.project_name} from your list`}
-                title="Remove from your list"
+                aria-label={row.access_expired ? `Remove ${row.project_name} from your list` : `Leave ${row.project_name}`}
+                title={row.access_expired ? 'Remove from your list' : 'Leave project'}
                 disabled={!!busy}
-                onClick={() => {
-                  void confirmDialog({ title: `Remove “${row.project_name}” from your Projects?`, message: `@${row.from_handle} still controls your access to it.`, confirmLabel: 'Remove' }).then(ok => { if (ok) void remove(row) })
-                }}
-              ><X size={15} /></button>
+                onClick={() => void leave(row)}
+              >{row.access_expired ? <X size={15} /> : <LogOut size={15} />}</button>
             </div>
           ))}
         </div>

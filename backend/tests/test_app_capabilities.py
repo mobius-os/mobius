@@ -64,6 +64,7 @@ def test_legacy_closed_defaults_do_not_manufacture_capability_changes():
     "railway_manage",
     "store_review",
     "helper_activity_read",
+    "use_devices",
   ):
     legacy["data"].pop(field)
 
@@ -113,6 +114,7 @@ def test_legacy_public_storage_closed_shapes_equal_current_default(legacy_public
     (("data", "railway_manage"), True),
     (("data", "store_review"), True),
     (("data", "helper_activity_read"), True),
+    (("data", "use_devices"), True),
     (("data", "spend_credits"), ["ana/prompts"]),
     (("data", "check_credits_charges"), ["prompts"]),
     (("public", "storage", "read"), True),
@@ -125,7 +127,7 @@ def test_legacy_receipt_still_reports_real_new_grants(path, value):
   installed.pop("public")
   for field in (
     "connect_manage", "identity_manage", "credits_manage", "railway_manage",
-    "store_review", "helper_activity_read",
+    "store_review", "helper_activity_read", "use_devices",
   ):
     installed["data"].pop(field)
   candidate = json.loads(json.dumps(installed))
@@ -1788,6 +1790,7 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
   [
     ("store_review", True),
     ("helper_activity_read", True),
+    ("use_devices", True),
     ("location_history_read", True),
     ("identity_manage", True),
     ("credits_manage", True),

@@ -905,15 +905,14 @@ def recover_start_continuation(
     if not expected_control:
       return None
     from app.continuations import continuation_protocol_source, undelivered_input
+    carried = undelivered_input(db, chat, db.get(models.ChatRun, supersedes_run_token))
     source = continuation_protocol_source(
       reason=reason,
       control_id=continuation_id,
       run_token=physical.id,
       source_work_id=control.get("source_work_id"),
       goal_id=control.get("goal_id"),
-      undelivered=undelivered_input(
-        db, chat, db.get(models.ChatRun, supersedes_run_token),
-      ),
+      undelivered=carried,
     )
     messages = transcript_rows.read_all(db, chat)
     for key in ("viewport", "timezone"):
@@ -931,6 +930,7 @@ def recover_start_continuation(
       ]
       history.append(schemas.ChatMessage(
         role="user", content=source["content"],
+        cid=cid_of(carried[0]) if carried else None,
       ))
     except Exception:
       return None
@@ -3966,20 +3966,23 @@ class ChatWriterActor:
       for m in existing
     ]
     provider_source = cmd.user_msg
+    carried: list[dict] = []
     if resuming:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, prior)
       provider_source = continuation_protocol_source(
         reason="manual",
         control_id=incoming_cid or cmd.run_token,
         run_token=cmd.run_token,
         goal_id=prior.goal_id if prior is not None else None,
-        undelivered=undelivered_input(db, chat, prior),
+        undelivered=carried,
       )
       # Explicit null keeps an unrelated reply's recovery goal-less.
       provider_source["goal_id"] = prior.goal_id if prior is not None else None
     history.append(schemas.ChatMessage(
       role=provider_source.get("role", "user"),
       content=provider_source.get("content", "") or "",
+      cid=cid_of(carried[0]) if carried else None,
     ))
     # Same monotonic-display-ts guarantee as every other append path: the
     # client's batch insert/dedup still key ORDERING on ts, so a same-ms
@@ -4323,15 +4326,17 @@ class ChatWriterActor:
             "StartContinuation: continuation cid exists without its ChatRun"
           )
 
+    carried: list[dict] = []
     if control_only:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, superseded)
       source = continuation_protocol_source(
         reason=cmd.reason,
         control_id=cmd.cid,
         run_token=cmd.run_token,
         source_work_id=cmd.source_work_id,
         goal_id=superseded.goal_id if superseded is not None else None,
-        undelivered=undelivered_input(db, chat, superseded),
+        undelivered=carried,
       )
       source["goal_id"] = superseded.goal_id if superseded is not None else None
       source["ts"] = next_message_ts(existing + pending)
@@ -4429,7 +4434,7 @@ class ChatWriterActor:
       ]
       history.append(schemas.ChatMessage(
         role="user", content=agent_message.get("content", "") or "",
-        cid=cid_of(stored_rows[0]) if stored_rows else None,
+        cid=next((cid_of(row) for row in stored_rows or carried), None),
       ))
     except Exception as exc:
       raise _PersistFailed(
@@ -5840,10 +5845,16 @@ class ChatWriterActor:
     pending = examined
     rejected = [row for row in pending if row.get("delivery_status") == "rejected"]
     from app.chat_waits import wait_result_message_blocker
+    from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
     from app.goal_dependencies import dependency_result_message_blocker
+    from app.project_agent_access import holds_background_results
+    # Like a Wait's, a helper's queued result leaves the queue of a chat that
+    # now runs in a shared project's room; it stays owed on its own row.
+    held_results = holds_background_results(db, cmd.chat_id)
     runnable = [
       row for row in pending
       if row.get("delivery_status") != "rejected"
+      if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
       if not goal_clear_requested(str(row.get("content") or ""))

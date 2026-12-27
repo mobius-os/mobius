@@ -8630,6 +8630,19 @@ def _add_chat_room_start(eng) -> None:
       })
 
 
+def _add_goal_room_texts(eng) -> None:
+  """Record which texts of a Goal a shared project's own agent wrote. Those of
+  existing Goals stay unmarked, so that agent is given none of them."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_goals" not in inspector.get_table_names():
+    return
+  if "room_texts" not in {c["name"] for c in inspector.get_columns("chat_goals")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chat_goals ADD COLUMN room_texts JSON"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8801,6 +8814,7 @@ _SCHEMA_MIGRATIONS = (
   ("0142_project_invite_kind", _add_project_invite_kind),
   ("0143_project_change_authors", _add_project_change_authors),
   ("0144_chat_room_start", _add_chat_room_start),
+  ("0145_goal_room_texts", _add_goal_room_texts),
 )
 
 

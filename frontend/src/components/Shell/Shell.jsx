@@ -20,6 +20,7 @@ import {
   ProjectsNavIcon,
   SettingsNavIcon,
 } from '../navigationIcons.js'
+import SafeModeNote from '../AppExtras/SafeModeNote.jsx'
 import Drawer from '../Drawer/Drawer.jsx'
 import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
@@ -5432,6 +5433,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
         onWidthChange={setDesktopSidebarWidth}
@@ -5946,6 +5948,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onPin={pinProject}
                     onDelete={deleteProject}
                     onOpenRemote={invite => openProject({ id: remoteProjectId(invite.id) })}
+                    onOpenAccount={() => openSettingsSection('mobius-account')}
                   />
                 </LazySurface>
               )}
@@ -6323,6 +6326,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           />
         )}
       </main>
+      {/* Someone else's browser shows nothing from apps in any case. */}
+      {!sharedBrowserAccess && <SafeModeNote />}
       {/* Full-bleed apps need the shell exit. Bar-collapse apps retain their own
           header/logo, whose hold gesture is the way back. */}
       {immersiveActive && immersiveMode === 'full' && (
