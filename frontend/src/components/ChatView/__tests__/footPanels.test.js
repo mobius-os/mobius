@@ -463,6 +463,22 @@ test('a browser without @property gives the rows the same sizes', { skip }, asyn
   assert.deepEqual(sizes[1], sizes[0])
 })
 
+test('with reduced motion, closing the queue gives its room back in one step', { skip }, async () => {
+  const { context, page } = await open({ width: 390, height: 780, still: true, ready: '.queued',
+    queue: [{ cid: 'a', content: 'Check the dark theme too' }, { cid: 'b', content: LONG }] })
+  try {
+    await settled(page)
+    const [first, last] = await page.evaluate(async () => {
+      document.querySelector('.queued__hdr').click()
+      while (document.querySelector('.queued__row')) await null
+      const first = window.openChat.restingHeight()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      return [first, window.openChat.restingHeight()]
+    })
+    assert.equal(first, last)
+  } finally { await context.close() }
+})
+
 test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {
   const { context, page } = await open({ width: 390, height: 664, waits: 2 })
   try {

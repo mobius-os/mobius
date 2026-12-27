@@ -5750,10 +5750,10 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   initial-value: 9999px;
 }
 
-/* What the script sizes takes its size at once: under reduced motion index.css
+/* What the script sizes or measures takes its size at once: under reduced motion index.css
    gives everything a 1ms transition, and measuring a size on its way there
    would write a wrong one back, on every frame. */
-.chat__foot :is(.chat__waits, .queued__items, .chat__foot-rise, .chat__goal-plan, .chat__progress-text) {
+.chat__foot :is(.chat__waits, .queued__items, .queued__bar, .chat__foot-rise, .chat__goal-plan, .chat__progress-text) {
   transition-property: none;
 }
 
