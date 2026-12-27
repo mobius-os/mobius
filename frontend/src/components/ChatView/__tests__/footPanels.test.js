@@ -434,6 +434,34 @@ test('a row that takes room from an open one above moves it straight to its new 
   }
 })
 
+test('a browser without @property gives the rows the same sizes', { skip }, async () => {
+  const queue = Array.from({ length: 14 }, (_, i) => ({ cid: `q${i}`, content: `${i + 1}. ${LONG}` }))
+  const sizes = []
+  for (const registered of [true, false]) {
+    const { context, page } = await open({ width: 390, height: 780, waits: 3, queue })
+    try {
+      if (!registered) assert.equal(await page.evaluate(() => {
+        let removed = 0
+        for (const sheet of document.styleSheets) for (let i = sheet.cssRules.length - 1; i >= 0; i -= 1) {
+          if (sheet.cssRules[i].name?.startsWith('--foot-')) { sheet.deleteRule(i); removed += 1 }
+        }
+        return removed
+      }), 2)
+      const measure = () => page.evaluate(() => [window.openChat.restingHeight(),
+        ...[...document.querySelectorAll('.chat__foot, .chat__waits, .queued__items, .chat__goal-plan')].map(node => node.offsetHeight)])
+      await settled(page)
+      const seen = [await measure()]
+      for (const selector of ['.chat__progress-rail button[aria-expanded]', '.chat__wait-card .chat__wait-summary >> nth=-1', 'button.queued__toggle >> nth=-1']) {
+        await page.locator(selector).click()
+        await settled(page)
+        seen.push(await measure())
+      }
+      sizes.push(seen)
+    } finally { await context.close() }
+  }
+  assert.deepEqual(sizes[1], sizes[0])
+})
+
 test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {
   const { context, page } = await open({ width: 390, height: 664, waits: 2 })
   try {

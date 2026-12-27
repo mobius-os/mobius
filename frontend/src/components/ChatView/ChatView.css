@@ -5396,7 +5396,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: min(42vh, 360px, var(--foot-rise-room));
+  max-height: min(42vh, 360px, var(--foot-rise-room, 100vh));
   overflow-y: auto;
   /* Long saved helper questions scroll here without moving the transcript. */
   overscroll-behavior: contain;
@@ -5410,7 +5410,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__progress-text {
   margin: 0;
   padding: 1px 0 7px;
-  max-height: min(10.4em, 24dvh, var(--foot-rise-room));
+  max-height: min(10.4em, 24dvh, var(--foot-rise-room, 100vh));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -5737,7 +5737,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 }
 
 /* Lengths, so that what makes room for a newly opened row can shrink at that
-   row's pace (FootRise.jsx). */
+   row's pace (FootRise.jsx). Browsers without @property use the fallbacks where
+   they are read, and change size at once. */
 @property --foot-list-grown {
   syntax: "<length>";
   inherits: false;
@@ -5754,7 +5755,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    scroll anchoring, a reversed list holds its lower end. */
 .chat__foot .chat__waits,
 .queued__items {
-  max-height: calc(var(--foot-list-rest) + var(--foot-list-grown));
+  max-height: calc(var(--foot-list-rest) + var(--foot-list-grown, 0px));
 }
 
 .queued__rows {
