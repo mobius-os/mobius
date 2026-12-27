@@ -8643,6 +8643,42 @@ def _add_goal_room_texts(eng) -> None:
       conn.execute(text("ALTER TABLE chat_goals ADD COLUMN room_texts JSON"))
 
 
+def _add_chat_run_room(eng) -> None:
+  """Record which turns ran in a shared project's room: of earlier ones, all in
+  a member's own chat, and those since a chat's saved place in the room its
+  project still is. Others stay unmarked: no room reads the notes they wrote."""
+  from sqlalchemy import DateTime, inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chat_runs" not in tables:
+    return
+  with eng.begin() as conn:
+    if "room_project_id" not in {c["name"] for c in inspector.get_columns("chat_runs")}:
+      conn.execute(text("ALTER TABLE chat_runs ADD COLUMN room_project_id VARCHAR(64)"))
+    if not {"chats", "projects", "project_members", "project_guest_chats"} <= tables:
+      return
+    conn.execute(text(
+      "UPDATE chat_runs SET room_project_id = "
+      "(SELECT project_id FROM chats WHERE chats.id = chat_runs.chat_id) "
+      "WHERE chat_id IN (SELECT chat_id FROM project_guest_chats)"
+    ))
+    chats = conn.execute(text(
+      "SELECT c.id, c.project_id, c.room_start, MIN(m.joined_at) AS since FROM chats c "
+      "JOIN projects p ON p.id = c.project_id JOIN project_members m ON m.project_id = p.id "
+      "WHERE c.room_start IS NOT NULL AND c.created_by_app_id IS NULL "
+      "AND (p.trusted_at IS NULL OR m.revoked_at IS NULL OR m.revoked_at >= p.trusted_at) "
+      "GROUP BY c.id, c.project_id, c.room_start"
+    ).columns(since=DateTime)).all()
+    for chat_id, project_id, saved, since in chats:
+      start = json.loads(saved) or {}
+      if start.get("run") and start.get("access") == f"{project_id}@{since.isoformat()}":
+        conn.execute(text(
+          "UPDATE chat_runs SET room_project_id = :project WHERE chat_id = :chat "
+          "AND started_at >= (SELECT started_at FROM chat_runs WHERE id = :run)"
+        ), {"project": project_id, "chat": chat_id, "run": start["run"]})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8815,6 +8851,7 @@ _SCHEMA_MIGRATIONS = (
   ("0143_project_change_authors", _add_project_change_authors),
   ("0144_chat_room_start", _add_chat_room_start),
   ("0145_goal_room_texts", _add_goal_room_texts),
+  ("0146_chat_run_room", _add_chat_run_room),
 )
 
 

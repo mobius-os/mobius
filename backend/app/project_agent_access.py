@@ -120,6 +120,18 @@ def _room_access(db: Any, chat: Any) -> str | None:
   return None if since is None else f"{chat.project_id}@{since.isoformat()}"
 
 
+def room_project_id(db: Any, chat_id: str) -> str | None:
+  """The project in whose room the chat's agent runs now, or None while it has
+  the owner's whole reach. A helper's own chat belongs to no project."""
+  from app import models
+  # Asked for every wait, helper and note: never load the chat itself, only the
+  # project whose room it runs in (``_room_access``).
+  project = db.query(models.Project).join(
+    models.Chat, models.Chat.project_id == models.Project.id,
+  ).filter(models.Chat.id == chat_id, models.Chat.created_by_app_id.is_(None)).first()
+  return str(project.id) if project is not None and is_confined(db, project) else None
+
+
 def holds_background_results(db: Any, chat_id: str) -> bool:
   """Whether results of the chat's helpers, waits and Goal dependencies are
   kept from its agent for now, because it runs in a shared project's room.
@@ -129,13 +141,7 @@ def holds_background_results(db: Any, chat_id: str) -> bool:
   was added to it, and may hold what only that agent could read. Each result
   stays owed on its own row and reaches the chat once the owner trusts the
   project again (``trust``)."""
-  from app import models
-  # Asked for every wait and helper: never load the chat itself, only the
-  # project whose room it runs in (``_room_access``).
-  project = db.query(models.Project).join(
-    models.Chat, models.Chat.project_id == models.Project.id,
-  ).filter(models.Chat.id == chat_id, models.Chat.created_by_app_id.is_(None)).first()
-  return project is not None and is_confined(db, project)
+  return room_project_id(db, chat_id) is not None
 
 
 def cancel_waits(project_id: str, chat_id: str | None = None) -> None:
@@ -253,15 +259,19 @@ def place_in_room(
   return {"access": access, "rows": earlier, "run": run_id, "cid": cid}
 
 
-def start_in_room(db: Any, chat_id: str, place: dict[str, Any]) -> None:
-  """An agent is about to start in the project's room, at ``place``
-  (``place_in_room``): the chat's first since the project was shared, or
-  since the chat was added to it."""
+def start_in_room(
+  db: Any, chat_id: str, run_id: str, project_id: str, place: dict[str, Any] | None,
+) -> None:
+  """Run ``run_id``'s agent is about to start in the project's room: at
+  ``place`` (``place_in_room``) when it is the chat's first since the project
+  was shared, or since the chat was added to it."""
   from app import models
-  chat = db.get(models.Chat, chat_id)
+  db.query(models.ChatRun).filter(models.ChatRun.id == run_id).update(
+    {models.ChatRun.room_project_id: project_id}, synchronize_session=False)
+  chat = db.get(models.Chat, chat_id) if place is not None else None
   if chat is not None and _room_access(db, chat) == place["access"]:
     chat.room_start = place
-    db.commit()
+  db.commit()
 
 
 def trust(db: Any, project: Any) -> None:

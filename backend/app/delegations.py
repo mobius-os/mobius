@@ -2510,6 +2510,24 @@ async def cancel_delegation_execution(
   ) != _BRANCH_BUSY
 
 
+async def stop_unanswered_goal_helpers(chat_id: str, goal_id: str) -> None:
+  """Stop the closed Goal's helpers whose question no one in a shared project
+  can answer: the Goal closed without them (``goal_plans._delegation_tree``),
+  and no one answers for a closed Goal."""
+  from app.database import SessionLocal
+  from app.goal_plans import goal_helper_tree, unanswerable_goal_helpers
+  from app.project_agent_access import holds_background_results
+
+  with SessionLocal() as db:
+    if not holds_background_results(db, chat_id):
+      return
+    goal = db.get(models.ChatGoal, goal_id)
+    run = db.get(models.ChatRun, goal.completion_run_id)
+    unanswered = unanswerable_goal_helpers(goal_helper_tree(db, run, goal))
+  for delegation_id in unanswered:
+    await cancel_delegation_execution(delegation_id)
+
+
 async def _cancel_branch(
   delegation_id: str, *, _seen: frozenset[str] = frozenset(),
   held_chat_locks: frozenset[str] = frozenset(),
