@@ -9,18 +9,18 @@ var __esmMin = (fn, res, err) => () => {
 		throw err = [e], e;
 	}
 };
-var __exportAll = (all, flags) => {
-	let target = Object.setPrototypeOf({}, null);
+var __exportAll = (all, no_symbols) => {
+	let target = {};
 	for (var name in all) {
 		__defProp(target, name, {
 			get: all[name],
 			enumerable: true
 		});
 	}
-	if (!(flags & 1)) {
+	if (!no_symbols) {
 		__defProp(target, Symbol.toStringTag, { value: "Module" });
 	}
-	return flags & 2 ? target : Object.preventExtensions(target);
+	return target;
 };
 
 // src/runtime/network.js
@@ -2129,7 +2129,8 @@ function createUseDocument(storage, reactProvider = null) {
 			if (!enabled) return Promise.reject(/* @__PURE__ */ new Error("useDocument is idle; provide a document path before updating"));
 			const run = async () => {
 				let attempt = 0;
-				const mine = fn(controller.value);
+				const previous = controller.value;
+				const mine = fn(previous);
 				setValue(controller, mine, "saving", null);
 				for (;;) {
 					const base = controller.base;
@@ -4837,7 +4838,7 @@ function execCopy(value) {
 		ta.value = value;
 		ta.setAttribute("aria-hidden", "true");
 		ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;font-size:16px;";
-		document.body.appendChild(ta);
+		(previousActive?.closest?.("dialog[open]") || document.querySelector?.("dialog[open]") || document.body).appendChild(ta);
 		let copied = false;
 		try {
 			ta.focus();
@@ -5047,7 +5048,7 @@ function makeKeys() {
 		const viewportWidth = root.clientWidth || window.innerWidth;
 		let bottom = viewportHeight;
 		let right = viewportWidth;
-		let room = 1e400;
+		let room = Infinity;
 		const rootStyle = getComputedStyle(root);
 		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
 		let inViewport = true;
@@ -5170,7 +5171,7 @@ function makeKeys() {
 		}
 		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
 	}
-	function pixels(value, maximum = 1e400) {
+	function pixels(value, maximum = Infinity) {
 		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
 	}
 	function reveal(element, height, from, to) {

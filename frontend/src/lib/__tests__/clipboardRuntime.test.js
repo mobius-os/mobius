@@ -61,6 +61,33 @@ test('clipboard copies synchronously before an async denial can consume activati
   }
 })
 
+test('clipboard selects inside an open dialog, where the page behind it is inert', async () => {
+  const hosts = []
+  const host = (name) => ({ appendChild() { hosts.push(name) } })
+  const textarea = { style: {}, setAttribute() {}, focus() {}, select() {}, remove() {} }
+  const base = { createElement: () => textarea, body: host('body'), execCommand: () => true }
+  const restoreNavigator = replaceGlobal('navigator', {})
+  try {
+    for (const document of [
+      // The button that was tapped sits in the dialog on top.
+      { ...base, activeElement: { focus() {}, closest: () => host('focused dialog') }, querySelector: () => host('first dialog') },
+      // Safari does not focus a tapped button.
+      { ...base, activeElement: { focus() {}, closest: () => null }, querySelector: () => host('first dialog') },
+      { ...base, activeElement: { focus() {}, closest: () => null }, querySelector: () => null },
+    ]) {
+      const restoreDocument = replaceGlobal('document', document)
+      try {
+        assert.equal(await makeClipboard().writeText('copy me'), true)
+      } finally {
+        restoreDocument()
+      }
+    }
+    assert.deepEqual(hosts, ['focused dialog', 'first dialog', 'body'])
+  } finally {
+    restoreNavigator()
+  }
+})
+
 test('clipboard reports failure and still removes its synchronous control', async () => {
   let removed = false
   const restoreNavigator = replaceGlobal('navigator', {})

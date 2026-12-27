@@ -11,7 +11,12 @@ function execCopy(value) {
     // 16px avoids the focus-zoom, opacity:0 keeps it invisible, 1px hides it.
     ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;'
       + 'padding:0;border:0;margin:0;opacity:0;font-size:16px;'
-    document.body.appendChild(ta)
+    // An open modal dialog makes everything outside it inert: a field in the
+    // body could not be selected, yet execCommand would still report success.
+    // The dialog that holds the focus is the one on top.
+    const host = previousActive?.closest?.('dialog[open]')
+      || document.querySelector?.('dialog[open]') || document.body
+    host.appendChild(ta)
     let copied = false
     try {
       ta.focus()
