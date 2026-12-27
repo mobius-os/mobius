@@ -128,12 +128,16 @@ export function resourcePausePresentation(block, handoff = null) {
   }
 }
 
+/** A shared project's agent gets no result the owner's own agent asked for. */
+export const KEPT_WHILE_SHARED = 'kept until the project is private and trusted again'
+
 const RESUME_BLOCKERS = {
   owner_input: ['waiting for your answer', 'Answer the saved card in this chat; the result remains saved until then'],
   restart: ['waiting for restart', 'Use the pending Restart card; a ready restart releases this follow-up'],
   provider_park: ['waiting for agent availability', 'The existing agent recovery hold must clear before this chat can resume'],
   manual_resume: ['waiting for Resume', 'Resume this chat to release its manual recovery hold'],
   live_turn: ['waiting for current turn', 'The result is saved while this chat finishes its current turn'],
+  project_shared: ['held while the project is shared', `The result is ${KEPT_WHILE_SHARED}`],
   resume_failed: ['follow-up needs attention', 'The follow-up could not start successfully; resume this chat to inspect the saved result'],
 }
 

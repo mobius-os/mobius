@@ -40,8 +40,8 @@ RETENTION = timedelta(days=1)
 # Actions spent by the agent run of the chat the grant names, not by an app's route.
 AGENT_SPENDS = frozenset({"respond_post"})
 # Actions an app token can never take without the owner's tap, whatever its
-# manifest declares: allowing one of the owner's connections.
-ALWAYS_CONFIRMED = frozenset({"connection"})
+# manifest declares: allowing one of the owner's connections or devices.
+ALWAYS_CONFIRMED = frozenset({"connection", "device"})
 
 OWNER_GRANT_REQUIRED = {
   "code": "owner_grant_required",

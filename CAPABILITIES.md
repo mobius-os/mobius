@@ -887,6 +887,34 @@ tile and the shell's prompt and indicator, and closes the call's audio
 context. A call cancelled while a device prompt is open asks for no further
 device.
 
+### Paired devices are allowed one at a time
+
+An app may use a device the owner paired through Connect (a laptop, a server)
+without managing Connect. `permissions.use_devices: true` lets it list the
+devices' names and whether they are online, nothing more. The owner then
+allows one device for one app on the shell's confirm sheet (owner grant
+`device`); the answer is stored on the device's own record under the app's
+installation id. A withdrawal, unpairing the device, taking back the app's
+access or deleting the app ends it, and an app restored from the trash must be
+allowed again. Source:
+`backend/app/routes/app_devices.py`.
+
+- **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
+  and that command's `output` and `cancel` routes accept the app's private
+  service token on an allowed device. The app's frame, its jobs, a public
+  request, a delegated helper and a shared-browser guest are refused, so page
+  code can only ask for what the service's own routes offer. The owner's agents
+  and the app's own agent may call the service like the page, with the same
+  limit.
+- **Only its own commands.** Each command records the installation that started
+  it; the service cannot read, stop or list anyone else's. Pairing, renaming,
+  unpairing and every other Connect route stay with `connect_manage`.
+- **Ending access takes effect at once.** After any of these, the next command
+  is refused and the running ones are asked to stop. The same happens when an
+  update pauses the app for review or drops the permission, but there the
+  owner's answers stay: once the app is accepted, or declares the permission
+  again, it finds the same devices allowed.
+
 ## First-open consent for Store apps
 
 A Store-installed app is dormant until the owner accepts what it asks for, once,

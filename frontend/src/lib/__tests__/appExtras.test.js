@@ -45,8 +45,11 @@ test('an app draws over a new chat, and reads the words only with the owner’s 
   assert.equal(buildExtras([grant(2)]).layers[0].readsDraft, false)
   assert.deepEqual(buildExtras([notes, app('snow', { components: [sky], frame_digest: null })]).layers, [])
   const report = (view, sessionId = 's') => layerReport({ type: 'moebius:app-block-state', sessionId, view }, 's')
-  assert.deepEqual([report({}), report({ done: true }), report({ declined: true })], [{ done: false }, { done: true }, { done: true }])
+  assert.deepEqual([report({}), report({ done: true }), report({ declined: true })].map(said => said.done), [false, true, true])
   assert.deepEqual([report(null), report({}, 'other')], [null, null])
+  assert.equal(report({}).picture, null, 'one that leaves the picture alone does not put it back for another')
+  assert.deepEqual(report({ picture: { turn: 12.5, scale: 9 } }).picture, { turn: 12.5, scale: 1.25 })
+  assert.deepEqual(report({ picture: { turn: 'x', scale: null } }).picture, { turn: 0, scale: 1 })
 })
 
 test('two drawings run, one per app, and the next app takes a place given up while writing', () => {

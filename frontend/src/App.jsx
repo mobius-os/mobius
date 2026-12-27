@@ -12,7 +12,13 @@ import { beginEmbedBootstrap } from './lib/chatEmbedBootstrap.js'
 import { startInstallPromptCapture } from './lib/installPrompt.js'
 import { readInstallPass, withoutInstallPass } from './lib/installPassUrl.js'
 import { safeReturnPath } from './lib/safeReturnPath.js'
-import { clearSignInMarks, recordSignInRedirect, shouldRedirectToMobiusSignIn } from './lib/mobiusSignIn.js'
+import {
+  clearSignInMarks,
+  recordSignInRedirect,
+  rememberSignInReturn,
+  shouldRedirectToMobiusSignIn,
+  takeSignInReturn,
+} from './lib/mobiusSignIn.js'
 import { rememberProjectCopyRequest } from './lib/projectCopies.js'
 import { readStandaloneBoot } from './lib/standaloneBoot.js'
 import { isNativeSignOutAvailable } from './lib/nativeSession.js'
@@ -270,6 +276,12 @@ function AppRoot() {
         if (!data?.access_token) throw new Error('MOBIUS_LOGIN_HANDOFF_FAILED')
         setToken(data.access_token)
         clearSignInMarks()
+        // Navigation reads its link when the page loads, so load the link itself.
+        const link = takeSignInReturn()
+        if (link) {
+          window.location.replace(link)
+          return
+        }
         removeSplash()
         try {
           const current = new URL(window.location.href)
@@ -292,6 +304,14 @@ function AppRoot() {
       cancelled = true
     }
   }, [status])
+
+  // Another tab signed in while this one was at mobius.you, so there is nothing
+  // to finish here, but this tab still has its own link to open.
+  useEffect(() => {
+    if (!hasToken || !mobiusLoginSignal) return
+    const link = takeSignInReturn()
+    if (link) window.location.replace(link)
+  }, [hasToken, mobiusLoginSignal])
 
   useEffect(() => {
     if (status === 'mobius-login-error') removeSplash()
@@ -353,6 +373,7 @@ function AppRoot() {
         // Navigate only once the mark that prevents a repeat is stored.
         if (recordSignInRedirect()) {
           mobiusRedirectStarted.current = true
+          rememberSignInReturn(window.location)
           setStatus('mobius-redirect')
           window.location.replace(api.auth.mobius.startUrl())
           return

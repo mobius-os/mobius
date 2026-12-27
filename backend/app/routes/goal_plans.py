@@ -279,7 +279,7 @@ class GoalUpdateRequest(BaseModel):
 
 
 def _goal_summary(db: Session, goal) -> dict[str, Any]:
-  from app.agent_work_claims import completable_claim_keys, open_claim_keys
+  from app.agent_work_claims import completable_claim_keys, keys_agent_may_see, open_claim_keys
   from app.goals import goal_hold
   from app.delegations import uncounted_goal_helper_notice
   notice = uncounted_goal_helper_notice(db, goal.chat_id)
@@ -289,11 +289,24 @@ def _goal_summary(db: Session, goal) -> dict[str, Any]:
     "objective": goal.objective, "next_action": goal.next_action,
     **(notice if notice["uncounted_helpers"] else {}),
     "result": goal.result,
-    "held_work_keys": sorted(open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id)),
-    "completable_work_keys": sorted(completable_claim_keys(
-      db, chat_id=goal.chat_id, goal_id=goal.id,
+    "held_work_keys": sorted(keys_agent_may_see(
+      db, goal.chat_id, open_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id),
+    )),
+    "completable_work_keys": sorted(keys_agent_may_see(
+      db, goal.chat_id, completable_claim_keys(db, chat_id=goal.chat_id, goal_id=goal.id),
     )),
   }
+
+
+def _agent_answer(db: Session, run, goal, plan) -> dict[str, Any]:
+  """update_goal's answer to the chat's own agent, ``plan`` being the whole
+  one. In a shared project it leaves out what the owner's agent wrote or
+  started before (``as_agent_reads``)."""
+  from app.goals import as_agent_reads
+  seen = as_agent_reads(db, goal)
+  if seen is not goal:
+    plan = serialize_plan(db, run, seen, name_helpers=False)
+  return {"goal": _goal_summary(db, seen), "plan": plan}
 
 
 async def _attach_run_to_goal(db: Session, chat_id: str, principal: Principal,
@@ -447,7 +460,7 @@ async def update_goal(
     rows = presented_goal_rows(db, chat_id)
     if rows is None:
       return {"goal": None, "plan": None}
-    return {"goal": _goal_summary(db, rows[1]), "plan": serialize_plan(db, *rows)}
+    return _agent_answer(db, *rows, serialize_plan(db, *rows))
   from app import chat_queue
   from app.goals import update_goal_record
   record = None
@@ -468,6 +481,7 @@ async def update_goal(
           cancel=body.cancel, defer=body.defer,
           finished_claims=body.finished_claims,
           claim_reports={key: report.model_dump(exclude_none=True) for key, report in body.claim_reports.items()},
+          by_room=principal.app_agent is not None,
         )
         db.refresh(goal)
     except (GoalPlanError, GoalPlanConflict) as exc:
@@ -487,7 +501,7 @@ async def update_goal(
   elif record is not None and record.get("status") == "stopped":
     from app.agent_coordination import settle_claims_with_owner
     await settle_claims_with_owner(chat_id)
-  return {"goal": _goal_summary(db, goal), "plan": plan}
+  return _agent_answer(db, run, goal, plan)
 
 
 class HelperTaskUpdateRequest(BaseModel):
