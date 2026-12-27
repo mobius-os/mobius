@@ -17,6 +17,8 @@ const total = nodes => nodes.reduce((sum, node) => sum + heightOf(node), 0)
 // Open rows share the room above the closed foot, so nothing they open can push
 // a row off the top of the chat, where no scroll reaches it.
 const TOP_GAP = 8
+// The jump to the latest message and the nudges float above the foot's top edge.
+export const FOOT_FLOATING = '.chat__floating-actions'
 // Left for each row above, so that one still has something to show when tapped.
 const SPARE = 96
 // The least a list, and what the top row opens, keep in a very short chat.
@@ -60,7 +62,7 @@ function shareRoom(foot, closing = []) {
   const pane = foot.offsetParent?.clientHeight || 0
   const previewing = foot.hasAttribute(PREVIEWING)
   let room = pane - Number.parseFloat(getComputedStyle(foot).bottom) - resting
-    - (previewing ? pane * PREVIEW_SHARE : TOP_GAP)
+    - (previewing ? pane * PREVIEW_SHARE : TOP_GAP + (foot.querySelector(FOOT_FLOATING)?.offsetHeight || 0))
   for (const entry of lists) {
     const gone = closing.filter(region => entry.list.contains(region))
     entry.rows = total([...entry.list.querySelectorAll(ROW_OPENED)].filter(row => !gone.some(region => region.contains(row))))

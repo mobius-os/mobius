@@ -550,6 +550,26 @@ test('a helper conversation keeps its room with waits, a message or the Goal ope
   }
 })
 
+test('the jump to the latest message and the nudges stay on screen above open rows', { skip }, async () => {
+  const queue = [{ cid: 'a', content: 'Short one' }, { cid: 'b', content: LONG.repeat(4) }]
+  const { context, page } = await open({ width: 390, height: 664, waits: 2, queue })
+  try {
+    for (const selector of ['.chat__wait-card .chat__wait-summary >> nth=-1', 'button.queued__toggle', '.chat__progress-rail button[aria-expanded]']) {
+      await page.locator(selector).click()
+      await settled(page)
+    }
+    const row = page.locator('button.queued__toggle')
+    const { y } = await row.boundingBox()
+    const top = () => page.locator('.chat__foot-handoffs').evaluate(el => el.getBoundingClientRect().top)
+    const before = await top()
+    await page.evaluate(() => window.openChat.nudge(true))
+    await page.waitForFunction(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top >= 0, null, { timeout: 5000 })
+    assert.equal((await row.boundingBox()).y, y)
+    await page.evaluate(() => window.openChat.nudge(false))
+    await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before, { timeout: 5000 })
+  } finally { await context.close() }
+})
+
 test('a chat out of sight with rows open is measured without an error, and fits when it is back', { skip }, async () => {
   const { context, page } = await open({ width: 390, height: 664, waits: 2 })
   try {

@@ -5,7 +5,7 @@
    the chat, which does not move (restingFootHeight); `reserved` content is part
    of the foot at rest, so the chat keeps room for it. */
 import { useLayoutEffect, useRef, useState } from 'react'
-import { FOOT_SCROLLER, fitFoot, listHeightWithout, makesRoomFor } from './footHeight.js'
+import { FOOT_FLOATING, FOOT_SCROLLER, fitFoot, listHeightWithout, makesRoomFor } from './footHeight.js'
 
 // Every surface that grows with what opens inside it.
 const CARD = '.chat__progress-rail, .chat__wait-card, .chat__handoffs, .queued'
@@ -73,7 +73,7 @@ export default function FootRise({ open, reserved = false, className = '', child
     if (reserved) return () => fitFoot(foot, [region])
     // The room also changes with the pane, the composer and the other rows.
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => fitFoot(foot))
-    for (const node of [region, foot, foot.offsetParent, ...[...foot.querySelectorAll(FOOT_SCROLLER)].map(list => list.firstElementChild)]) {
+    for (const node of [region, foot, foot.offsetParent, foot.querySelector(FOOT_FLOATING), ...[...foot.querySelectorAll(FOOT_SCROLLER)].map(list => list.firstElementChild)]) {
       if (node) observer?.observe(node)
     }
     return () => {

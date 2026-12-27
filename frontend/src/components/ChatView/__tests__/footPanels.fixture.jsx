@@ -3,7 +3,7 @@
 // and `?queue=` (a JSON list of messages) choose what it holds, `?objective=` a
 // Goal without a plan. `?opening=1`
 // waits for the test: `openChat.mount()`, `.show()` once the text is ready,
-// `.queue(messages)` for messages queued later, `.edit(cid)` for the one in the
+// `.nudge(on)` for the jump-to-latest arrow, `.queue(messages)` for messages queued later, `.edit(cid)` for the one in the
 // chat box.
 import { useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -62,6 +62,8 @@ function Foot() {
   openChat.show = () => flushSync(() => setReady(true))
   openChat.restingHeight = () => restingFootHeight(footRef.current)
   const [editing, setEditing] = useState(null)
+  const [nudge, setNudge] = useState(false)
+  openChat.nudge = on => flushSync(() => setNudge(on))
   openChat.edit = cid => flushSync(() => setEditing(cid))
   openChat.queue = messages => flushSync(() => setQueue(messages))
   useStillOpening(footRef, ready)
@@ -69,6 +71,12 @@ function Foot() {
     <HelperPanelHost chatId="foot-fixture" hostRef={chatRef} composerRef={composerRef}>
     <div ref={chatRef} className="chat" style={{ position: 'fixed', inset: 0 }}>
       <div ref={footRef} className="chat__foot">
+        <div className="chat__floating-actions">
+          {nudge && <div className="chat__floating-transients"><div className="chat__offscreen-nudges">
+            <button type="button" className="chat__jump-latest" />
+            <button type="button" className="chat__question-nudge">Question waiting in chat — tap to view</button>
+          </div></div>}
+        </div>
         <div className="chat__foot-handoffs">
           {params.get('goal') !== '0' && <ProgressRail items={goal} resetKey="release" onClearItem={() => {}} />}
           <WaitingChip waits={waits} helpers={helpers} chatId="foot-fixture" onCancel={() => {}} />
