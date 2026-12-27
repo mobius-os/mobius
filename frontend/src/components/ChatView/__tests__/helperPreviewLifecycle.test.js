@@ -19,7 +19,9 @@ const vite = await createSsrRenderServer({ plugins: [{
 }] })
 after(() => vite.close())
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+const { default: HelperPanelHost, loadHelperPreview } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+// As once the chat is idle: a row opens its panel in the tap's own commit.
+await loadHelperPreview()
 const { notifyChatRun } = await vite.ssrLoadModule('/src/lib/chatRunEvents.js')
 // No garbage-collection timers: one made under a test's mocked clock would
 // be cleared under the next test's.
