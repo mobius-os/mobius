@@ -6,6 +6,7 @@ import {
   chatListPagingAfter,
   EMPTY_CHAT_LIST_SEGMENT,
   mergeChatListPage,
+  readFirstPages,
 } from '../chatListPages.js'
 
 const chat = (id, minute, extra = {}) => ({
@@ -143,4 +144,19 @@ test('paging advances from the deepest loaded page, and a first read never rewin
     first: true, nextCursor: 'c1',
   })
   assert.equal(during.loading, true, 'a first read leaves an in-flight page load alone')
+})
+
+test('a list read that never settles ends at its deadline and stops holding row refreshes', async (t) => {
+  const { api } = await import('../../api/client.js')
+  const { chatListReads } = await import('../../hooks/chatListQuery.js')
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  t.mock.method(api.chats, 'list', ({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason))
+  }))
+  const read = readFirstPages({})
+  assert.equal(chatListReads.listReadInFlight(), true)
+  deadline.abort(new Error('deadline'))
+  await assert.rejects(read, /deadline/)
+  assert.equal(chatListReads.listReadInFlight(), false)
 })

@@ -33,6 +33,9 @@ const CHAT_LIST_NEXT_CURSOR_HEADER = 'X-Chat-List-Next-Cursor'
 const PAGE_RETRY_MS = 10_000
 // The server's `ids=` bound (`_MAX_CHAT_SUMMARY_IDS`).
 const MAX_ROW_IDS_PER_READ = 200
+// Row refreshes wait for a list read in flight, so one that never settles (a
+// request that died while the phone slept) must not hold them forever.
+const LIST_READ_TIMEOUT_MS = 30_000
 
 /** A segment's paging before any page of it loaded. */
 export const EMPTY_CHAT_LIST_SEGMENT = Object.freeze({
@@ -194,8 +197,11 @@ function writePaging(client, segment, update) {
   })
 }
 
-// Number a list read as it starts; `landed(ids)` records the rows it answered.
-async function asListRead(run) {
+// Number a list read as it starts; `landed(ids)` records the rows it answered,
+// and `signal` (the caller's too, if any) ends a read that never settles.
+async function asListRead(run, callerSignal) {
+  const deadline = AbortSignal.timeout(LIST_READ_TIMEOUT_MS)
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline
   const read = ++listReads.started
   listReads.inFlight += 1
   try {
@@ -203,7 +209,7 @@ async function asListRead(run) {
       for (const id of ids) {
         if ((listReads.coveredBy.get(id) ?? 0) < read) listReads.coveredBy.set(id, read)
       }
-    })
+    }, signal)
   } finally {
     listReads.inFlight -= 1
   }
@@ -247,7 +253,9 @@ function firstPage(segment, { rows, nextCursor }) {
 
 /** `fetchChatList`: the first pages, merged into `client`'s cached rows. */
 export function readFirstPages(context) {
-  return asListRead(landed => readFirstPagesOnce(context, landed))
+  return asListRead(
+    (landed, signal) => readFirstPagesOnce({ ...context, signal }, landed), context?.signal,
+  )
 }
 
 async function readFirstPagesOnce({ client, signal, timeoutMs, cache } = {}, landed) {
@@ -318,7 +326,9 @@ export async function readNextPage(client, segment, { reconcile = rows => rows }
   if (segment === 'recents' && state.depth === 0) return
   writePaging(client, segment, current => ({ ...current, loading: true, error: false }))
   try {
-    await asListRead(landed => readNextPageOnce(client, segment, state, reconcile, landed))
+    await asListRead((landed, signal) => (
+      readNextPageOnce(client, segment, state, reconcile, landed, signal)
+    ))
   } catch {
     writePaging(client, segment, current => ({ ...current, loading: false, error: true }))
     setTimeout(() => writePaging(client, segment, current => (
@@ -327,9 +337,9 @@ export async function readNextPage(client, segment, { reconcile = rows => rows }
   }
 }
 
-async function readNextPageOnce(client, segment, state, reconcile, landed) {
+async function readNextPageOnce(client, segment, state, reconcile, landed, signal) {
   const cursor = state.depth > 0 ? state.next : null
-  const page = await fetchChatListPage({ cursor, archived: segment === 'archived' })
+  const page = await fetchChatListPage({ cursor, archived: segment === 'archived' }, { signal })
   let covered = new Set()
   client.setQueryData(chatListKey, current => {
     const merged = mergeChatListPage(current, {
