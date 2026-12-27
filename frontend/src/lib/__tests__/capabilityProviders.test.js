@@ -136,6 +136,57 @@ test('microphone provider clamps app input to the reviewed manifest ceiling', as
   assert.equal(messages.at(-1)[0], 'result')
 })
 
+test('microphone provider sends live sound only when the app asks for it', async () => {
+  for (const [input, live] of [[{}, false], [{ stream: true }, true]]) {
+    const events = []
+    let received
+    const provider = createMicrophoneProvider({
+      startCapture: async (options) => {
+        received = options
+        return { sampleRate: 48000, ready: new Promise(() => {}), stop() {}, cancel() {} }
+      },
+    })
+    await provider.open({
+      input, declaration: {}, channel: { event: (...args) => events.push(args) },
+    })
+    assert.equal(typeof received.onSamples === 'function', live)
+    if (!live) continue
+    const samples = new Float32Array([0.5])
+    received.onSamples(samples)
+    assert.deepEqual(events, [['samples', samples, [samples.buffer]]])
+  }
+})
+
+test('live sound ends when the page itself is hidden, a kept recording does not', async () => {
+  for (const [input, ends] of [[{}, false], [{ stream: true }, true]]) {
+    const page = Object.assign(new EventTarget(), { hidden: false })
+    let listening = 0
+    for (const [name, step] of [['addEventListener', 1], ['removeEventListener', -1]]) {
+      const native = page[name].bind(page)
+      page[name] = (...args) => { listening += step; native(...args) }
+    }
+    let stops = 0
+    let resolveDone
+    const done = new Promise((resolve) => { resolveDone = resolve })
+    const provider = createMicrophoneProvider({
+      page,
+      startCapture: async () => ({
+        sampleRate: 48000, ready: Promise.resolve(), done, cancel() {},
+        stop() { stops += 1; resolveDone({ samples: new Float32Array(0), sampleRate: 48000 }) },
+      }),
+    })
+    await provider.open({ input, declaration: {}, channel: { ready() {}, event() {}, result() {} } })
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(stops, 0, 'still visible')
+    page.hidden = true
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(stops, ends ? 1 : 0)
+    if (!ends) continue
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listening, 0, 'the finished session stops watching the page')
+  }
+})
+
 test('microphone capture can be cancelled while waiting for its first audio frame', async () => {
   let rejectReady
   let rejectDone

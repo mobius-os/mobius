@@ -305,6 +305,9 @@
            gives the drawer the whole device and silences the app before the
            owner picks a destination.
 
+           A screen wake lock is released, and a new one refused, while the
+           shell hides the app, as the browser does for a hidden page.
+
            Child frames are separate documents, so this same script installs
            itself first in every srcdoc the app sets, and each verdict is
            forwarded to every child frame. A child loaded from a URL has no
@@ -325,6 +328,7 @@
   var trackedMedia = new Set();
   var knownMedia = new WeakSet();
   function ignore() {}
+  var wakeLocks = new Set();
 
   // Page Visibility composes the shell's verdict with the browser's own.
   var stateGetter = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState').get;
@@ -337,6 +341,22 @@
     configurable: true,
     get: function () { return shellHidden || hiddenGetter.call(document); }
   });
+
+  // Screen wake lock: the browser ends one only when the whole page is hidden.
+  var wakeLockProto = window.WakeLock && window.WakeLock.prototype;
+  if (wakeLockProto) {
+    var nativeWakeLock = wakeLockProto.request;
+    wakeLockProto.request = function () {
+      if (shellHidden) return Promise.reject(new DOMException('The page is not visible.', 'NotAllowedError'));
+      return nativeWakeLock.apply(this, arguments).then(function (lock) {
+        wakeLocks.add(lock);
+        lock.addEventListener('release', function () { wakeLocks.delete(lock); });
+        // Granted only after the app was hidden.
+        if (shellHidden) lock.release().catch(ignore);
+        return lock;
+      });
+    };
+  }
 
   // Web Audio: every context made in this document is tracked from birth.
   var trackedContexts = new Set();
@@ -615,6 +635,7 @@
     var wasShellHidden = shellHidden;
     shellHidden = msg.visible === false;
     if (wasShellHidden && !shellHidden) refreshOwnScrollingWhenShown();
+    if (shellHidden) wakeLocks.forEach(function (lock) { lock.release().catch(ignore); });
     var shouldHold = (shellHidden || msg.covered === true) && msg.backgroundPlayback !== true;
     if (shouldHold && !holding) { holding = true; hold(); }
     else if (!shouldHold && holding) { holding = false; release(); }

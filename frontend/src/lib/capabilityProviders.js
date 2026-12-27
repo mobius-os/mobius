@@ -61,7 +61,10 @@ export function createSpeechModelsProvider({
   }
 }
 
-export function createMicrophoneProvider({ startCapture = startMicrophoneCapture } = {}) {
+export function createMicrophoneProvider({
+  startCapture = startMicrophoneCapture,
+  page = globalThis.document,
+} = {}) {
   return {
     version: 1,
     exclusive: true,
@@ -76,10 +79,22 @@ export function createMicrophoneProvider({ startCapture = startMicrophoneCapture
         declaredMax,
         Number.isFinite(requestedMax) ? requestedMax : declaredMax,
       ))
+      const live = input?.stream === true
       const capture = await startCapture({
         maxSeconds: maxDurationMs / 1000,
         onLevel(level) { channel.event('level', level) },
+        onSamples: live
+          ? (samples) => channel.event('samples', samples, [samples.buffer])
+          : undefined,
+        keepEcho: input?.keepEcho === true,
       })
+      // Live sound can last hours, so it also ends when the page itself is
+      // hidden (another phone app, a locked screen), not only this app's pane.
+      const endWhenHidden = () => { if (page?.hidden) capture.stop() }
+      if (live) {
+        page?.addEventListener('visibilitychange', endWhenHidden)
+        endWhenHidden()
+      }
       // Return the control surface before waiting for the first PCM frame, so
       // the app or lifecycle host can still cancel a stalled startup. The
       // capability itself is not ready until the recorder has received audio.
@@ -93,6 +108,7 @@ export function createMicrophoneProvider({ startCapture = startMicrophoneCapture
           samples?.buffer ? [samples.buffer] : [],
         )
       }).catch((error) => channel.error(error))
+        .finally(() => page?.removeEventListener('visibilitychange', endWhenHidden))
       return {
         control(action) {
           if (action === 'finish') capture.stop()

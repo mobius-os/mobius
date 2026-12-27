@@ -2,12 +2,13 @@ import { acquireAudioSession } from './audioSession.js'
 
 const DEFAULT_MAX_SECONDS = 30
 const MAX_SECONDS = 60
+const MAX_LIVE_SECONDS = 4 * 60 * 60
 const START_TIMEOUT_MS = 5_000
 
-export function normalizeMicrophoneSeconds(value) {
+export function normalizeMicrophoneSeconds(value, live = false) {
   const seconds = Number(value)
   if (!Number.isFinite(seconds)) return DEFAULT_MAX_SECONDS
-  return Math.max(0.1, Math.min(MAX_SECONDS, seconds))
+  return Math.max(0.1, Math.min(live ? MAX_LIVE_SECONDS : MAX_SECONDS, seconds))
 }
 
 function cleanupNode(node) {
@@ -21,6 +22,12 @@ function cleanupNode(node) {
  * reject getUserMedia() inside them even when the iframe has a microphone
  * Permissions-Policy delegation. AppCanvas uses this helper and transfers only
  * the resulting Float32Array back to the exact frame that requested it.
+ *
+ * With `onSamples` the sound is handed over live, as it arrives, for spoken
+ * conversation: nothing is kept for the result, chunks are shorter, and the
+ * browser removes the device's own playback (echo) and steady noise. Android
+ * enters call mode to remove echo, which can move playback off a Bluetooth
+ * speaker; `keepEcho` leaves the echo in, for the caller to recognise.
  */
 export async function startMicrophoneCapture({
   mediaDevices = globalThis.navigator?.mediaDevices,
@@ -28,6 +35,8 @@ export async function startMicrophoneCapture({
   navigator = globalThis.navigator,
   maxSeconds,
   onLevel,
+  onSamples,
+  keepEcho = false,
 } = {}) {
   if (!mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is unavailable in this browser.')
@@ -36,6 +45,7 @@ export async function startMicrophoneCapture({
     throw new Error('Audio recording is unavailable in this browser.')
   }
 
+  const live = typeof onSamples === 'function'
   const releaseAudioSession = acquireAudioSession('play-and-record', navigator)
   let stream
   let context
@@ -107,7 +117,7 @@ export async function startMicrophoneCapture({
       return done
     }
 
-    const samples = new Float32Array(sampleCount)
+    const samples = new Float32Array(live ? 0 : sampleCount)
     let offset = 0
     for (const chunk of chunks) {
       samples.set(chunk, offset)
@@ -126,17 +136,17 @@ export async function startMicrophoneCapture({
     if (context.state === 'suspended') Promise.resolve(context.resume?.()).catch(() => {})
     stream = await mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
+        echoCancellation: live && !keepEcho,
+        noiseSuppression: live,
+        autoGainControl: live,
       },
     })
     source = context.createMediaStreamSource(stream)
-    processor = context.createScriptProcessor(4096, 1, 1)
+    processor = context.createScriptProcessor(live ? 2048 : 4096, 1, 1)
     silent = context.createGain()
     silent.gain.value = 0
 
-    const seconds = normalizeMicrophoneSeconds(maxSeconds)
+    const seconds = normalizeMicrophoneSeconds(maxSeconds, live)
     const maxFrames = Math.max(1, Math.round(context.sampleRate * seconds))
     processor.onaudioprocess = (event) => {
       if (settled) return
@@ -151,13 +161,17 @@ export async function startMicrophoneCapture({
         return
       }
       const chunk = new Float32Array(input.subarray(0, Math.min(input.length, remaining)))
-      chunks.push(chunk)
       sampleCount += chunk.length
+      if (!live) chunks.push(chunk)
 
       if (typeof onLevel === 'function') {
         let peak = 0
         for (let i = 0; i < chunk.length; i += 1) peak = Math.max(peak, Math.abs(chunk[i]))
         try { onLevel(Math.min(1, peak)) } catch {}
+      }
+      // Last: the receiver may transfer the chunk's memory away.
+      if (live) {
+        try { onSamples(chunk) } catch {}
       }
       if (sampleCount >= maxFrames) finish(false)
     }

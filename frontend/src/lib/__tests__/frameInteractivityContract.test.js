@@ -78,6 +78,10 @@ test('ordinary app frames may open the device share sheet from a tap', () => {
   assert.ok(appFrameAllow.includes('web-share *'), appFrameAllow.join('; '))
 })
 
+test('ordinary app frames may keep the screen on', () => {
+  assert.ok(appFrameAllow.includes('screen-wake-lock *'), appFrameAllow.join('; '))
+})
+
 test('only a component the owner opened may start sound without a tap inside it', () => {
   assert.match(canvas, /\$\{ownerOpened \? '; autoplay \*' : ''\}`\}/)
   assert.ok(!appFrameAllow.some(entry => entry.startsWith('autoplay')))
@@ -373,6 +377,19 @@ function bootFrame({ locationOrigin = SHELL_ORIGIN, origin = 'null' } = {}) {
     set srcdoc(html) { this.attributes.srcdoc = html }
   }
 
+  const wakeLocks = []
+  class FakeWakeLock {
+    async request(type) {
+      const lock = Object.assign(new EventTarget(), {
+        type,
+        released: false,
+        async release() { lock.released = true; lock.dispatchEvent(new Event('release')) },
+      })
+      wakeLocks.push(lock)
+      return lock
+    }
+  }
+
   const messageListeners = []
   const messageListener = (event) => messageListeners.forEach((listener) => listener(event))
   const nativeFrames = new Map()
@@ -385,13 +402,14 @@ function bootFrame({ locationOrigin = SHELL_ORIGIN, origin = 'null' } = {}) {
     AudioContext: FakeAudioContext,
     webkitAudioContext: FakeAudioContext,
     HTMLMediaElement: FakeMediaElement,
+    WakeLock: FakeWakeLock,
     requestAnimationFrame(callback) { nativeFrames.set(++lastNativeFrame, callback); return lastNativeFrame },
     cancelAnimationFrame(id) { nativeFrames.delete(id) },
     addEventListener(type, callback) { if (type === 'message') messageListeners.push(callback) },
   }
   const context = createContext({
     window, document, Document: FakeDocument, HTMLMediaElement: FakeMediaElement, Event,
-    Element: FakeElement, HTMLIFrameElement: FakeIframe,
+    Element: FakeElement, HTMLIFrameElement: FakeIframe, DOMException,
   })
   runInContext(source, context)
 
@@ -403,6 +421,8 @@ function bootFrame({ locationOrigin = SHELL_ORIGIN, origin = 'null' } = {}) {
     rootStyle,
     rootWrites,
     visibilityEvents,
+    wakeLocks,
+    wakeLock: new FakeWakeLock(),
     Media: FakeMediaElement,
     Iframe: FakeIframe,
     Element: FakeElement,
@@ -461,6 +481,23 @@ test('a hidden app reads as a hidden page and hears visibilitychange both ways',
   // The browser's own tab-hide still counts while the shell shows the app.
   app.setNativeVisibility('hidden')
   assert.equal(app.document.hidden, true)
+})
+
+test('a hidden app cannot keep the screen on', async () => {
+  const app = bootFrame()
+  const held = await app.wakeLock.request('screen')
+  app.shell({ visible: true, covered: true })
+  assert.equal(held.released, false, 'an app behind the drawer is still on screen')
+
+  const late = app.wakeLock.request('screen')
+  app.shell({ visible: false })
+  assert.equal(held.released, true)
+  assert.equal((await late).released, true, 'a lock granted after the app was hidden is let go')
+  await assert.rejects(app.wakeLock.request('screen'), { name: 'NotAllowedError' })
+  assert.equal(app.wakeLocks.length, 2)
+
+  app.shell({ visible: true })
+  assert.equal((await app.wakeLock.request('screen')).released, false)
 })
 
 test('running audio stops while hidden and resumes on return; app-paused audio stays paused', async () => {

@@ -698,6 +698,19 @@ const result = await session.finish()
 session.cancel()
 ```
 
+For spoken conversation, open it with `stream: true`. Mono sound then arrives
+live as `samples` events (`Float32Array`, at the rate `ready` reports), with
+the device's own playback and steady noise removed, and the result's `samples`
+is empty. Removing playback puts Android in call mode, which can move the
+device's sound off a Bluetooth speaker; `keepEcho: true` avoids that, and the
+app then hears its own playback. Live sound may be declared for up to four
+hours and ends early when the app or Möbius itself is hidden; a finished
+recording always ends within 60 seconds. The app can keep the live sound it
+receives, so the declared duration, shown to the owner at review, is what
+limits how much it hears per session. A visible app can hold a screen wake
+lock meanwhile (`navigator.wakeLock.request('screen')`); hiding the app
+releases it, and the app asks again when it is shown.
+
 Camera recording uses the same session API:
 
 ```js
