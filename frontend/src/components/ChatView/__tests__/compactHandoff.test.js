@@ -232,7 +232,7 @@ test('dozens of helpers fold into one summary line that opens into groups', asyn
   const { persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
   persistDisclosureOpen('summary-chat', 'foot-handoffs', true)
   const open = renderWithModels(h(WaitingChip, props))
-  assert.match(open, /chat__handoffs--open/)
+  assert.match(open, /chat__handoff-list[\s\S]*chat__handoff-summary/, 'the list opens above its line')
   assert.match(open, /aria-expanded="true"/)
   assert.equal((open.match(/chat__helper-row/g) || []).length, 13)
   const order = ['>Working</p>', '>Waiting</p>'].map(label => open.indexOf(label))
@@ -247,7 +247,7 @@ test('Waiting panel preserves expanded evidence, action and Stop errors and disa
     ariaLabel: 'handoff details', onToggle: () => {}, rows: [{ label: 'Handled by', value: 'Deployment service' }],
     action: { label: 'View recovery', onClick: () => {}, disabled: true, error: 'Please try again.' },
   }))
-  assert.match(html, /chat__wait-card--expanded/)
+  assert.match(html, /chat__wait-details/)
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /Deployment service/)
   assert.match(html, /class="chat__wait-cancel" disabled=""/)
@@ -259,8 +259,7 @@ test('Waiting panel preserves expanded evidence, action and Stop errors and disa
     dismiss: { label: 'Stop follow-up', confirmLabel: 'Confirm stop follow-up', onConfirm: () => {}, disabled: true, error: 'Could not stop this follow-up.' },
   }))
   assert.match(stop, /class="chat__row-dismiss"[^>]*disabled=""/)
-  // The Stop error sits under the row, visible whether or not the details are open.
-  assert.match(stop, /aria-label="Stop follow-up"[\s\S]*View recovery[\s\S]*role="alert">Could not stop this follow-up\.[\s\S]*chat__wait-details/)
+  assert.match(stop, /role="alert">Could not stop this follow-up\.[\s\S]*aria-label="Stop follow-up"/)
 })
 
 test('settled waits remain read-only transcript records after the active Waiting block is gone', async () => {

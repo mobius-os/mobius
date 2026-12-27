@@ -2015,6 +2015,16 @@ global stable-id cache, so moving focus or resizing a pane does not reparent or
 reload an iframe. The global cache cap still applies across visible and retained
 apps.
 
+A surface that shows something else (an app opened from a chat, a project) keeps
+the last chat it painted mounted behind it, hidden and without a stream
+(`parkedChatOwners`), so Back shows that chat in its first frame instead of
+rebuilding it. There is at most one per surface; it goes when another chat is
+painted there, its Builder tab closes, or the chat is deleted. A `ChatView`
+returning from hidden opens its saved window before that first paint, and the
+activation read reconciles beneath it as for any reopened chat. A chat that
+goes off screen closes its panels, options menu, helper preview and picture: a
+modal panel left open there would keep the header and the drawer inert.
+
 A chat open in both Standard and Builder has a `ChatView` mounted in each, and
 the hidden one is not updated. On a switch the copy leaving hands over what only
 it knows (its live frame, running state and queue) in layout cleanups, and the

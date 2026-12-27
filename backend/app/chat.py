@@ -6997,9 +6997,10 @@ async def _run_chat_impl_with_db(
     room_role = project_agent_access.role_for(db, project) if run_grant else None
     room_project = project if room_role is not None else None
   # How many of the chat's first messages a shared project's agent never got.
-  room_unseen, room_place = 0, None
+  room_unseen, room_place, room_project_id = 0, None, None
   room_files: set[str] = set()
   if room_project is not None:
+    room_project_id = str(room_project.id)
     room_unseen = project_agent_access.unseen_messages(db, chat_row, len(messages) - 1)
     room_place = project_agent_access.place_in_room(
       db, chat_row, run_token or "", len(messages) - 1, messages[-1].cid)
@@ -7155,7 +7156,18 @@ async def _run_chat_impl_with_db(
   coordination_context = ""
   coordination_message_through = None
   coordination_delivery = turn_reads.coordination
-  if coordination_delivery is not None:
+  if coordination_delivery is not None and coordination_delivery.room_project_id != room_project_id:
+    # The project was shared or trusted since the notes were read: which ones
+    # this agent may get, and how far it has read, changed with that. Read on
+    # the loop because this span must stay await-free (see above); it is rare.
+    from app.agent_coordination import build_coordination_context_delivery
+    coordination_delivery = build_coordination_context_delivery(
+      db, chat_id, run_token, alive_chat_ids=frozenset(registry.all_alive_chat_ids()),
+    )
+  if coordination_delivery is not None and (
+    # Shared yet again since: that stops this run, so give it nothing.
+    room_project is None or coordination_delivery.room_project_id == room_project_id
+  ):
     coordination_context = coordination_delivery.text
     coordination_message_through = coordination_delivery.delivered_through
     if coordination_context:
@@ -7906,8 +7918,9 @@ async def _run_chat_impl_with_db(
       provider_id=provider_id, agent_activity_binding=agent_activity_binding,
     )
 
-  if room_place is not None:
-    project_agent_access.start_in_room(db, chat_id, room_place)
+  if room_project is not None:
+    project_agent_access.start_in_room(
+      db, chat_id, run_token or "", room_project_id, room_place)
     db.close()
 
   # SDK dispatch: route both Claude and Codex through their official

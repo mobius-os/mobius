@@ -530,6 +530,10 @@ class ChatRun(Base):
   initiated_by_app_id = Column(
     Integer, ForeignKey("apps.id"), nullable=True, default=None
   )
+  # The shared project in whose room this turn's agent ran, or NULL when it had
+  # the owner's whole reach. It decides which peer notes a room may read: only
+  # those its own project's rooms wrote (``agent_coordination``).
+  room_project_id = Column(String(64), nullable=True, default=None)
   # Per-run provider cost. Rows created before usage telemetry remain NULL.
   cost_usd = Column(Float, nullable=True, default=None)
   # Provider session/thread id active for this run. This lets diagnostics

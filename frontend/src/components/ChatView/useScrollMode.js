@@ -153,6 +153,7 @@ import {
   readingPositionFor,
   writeReadingPosition,
 } from './scroll/readingPositions.js'
+import { restingFootHeight } from './footHeight.js'
 
 
 // Mount/gesture timing belongs to the browser coordinator, not scroll policy.
@@ -1498,7 +1499,7 @@ export default function useScrollMode({
         deferLayoutUntilReaderYields(authorityVersion)
         return
       }
-      const composerHeight = footRef.current?.offsetHeight
+      const composerHeight = footRef.current ? restingFootHeight(footRef.current) : undefined
       if (chatRef.current && Number.isFinite(composerHeight)) {
         chatRef.current.style.setProperty('--composer-h', `${composerHeight}px`)
       }

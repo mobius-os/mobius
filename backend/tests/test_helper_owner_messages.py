@@ -589,7 +589,7 @@ def test_only_the_owners_words_sit_inside_the_owner_block(db, monkeypatch, turn)
   real_reads = chat_mod._read_turn_context
   monkeypatch.setattr(chat_mod, "_read_turn_context", lambda *args: replace(
     real_reads(*args),
-    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None),
+    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None, room_project_id=None),
   ))
   monkeypatch.setattr(
     delegations, "build_delegation_result_context",

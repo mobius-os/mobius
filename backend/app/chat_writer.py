@@ -5851,8 +5851,9 @@ class ChatWriterActor:
     # Like a Wait's, a helper's queued result leaves the queue of a chat that
     # now runs in a shared project's room; it stays owed on its own row.
     held_results = holds_background_results(db, cmd.chat_id)
+    from app.agent_coordination import without_carriers_kept_from_room
     runnable = [
-      row for row in pending
+      row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
       if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)

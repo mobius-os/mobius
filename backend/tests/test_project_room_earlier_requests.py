@@ -337,7 +337,7 @@ def test_a_rooms_edits_never_reach_an_earlier_request(client, auth, db):
   _share(client, auth, project["id"])
   key, _chat, run = _room_key(db, project["id"], "edit", "ask", PACKAGES, "web", chat=chat)
   project_agent_access.start_in_room(
-    db, chat.id, project_agent_access.place_in_room(db, chat, run.id, 0, None))
+    db, chat.id, run.id, project["id"], project_agent_access.place_in_room(db, chat, run.id, 0, None))
 
   def edit(**body):
     return client.post(f"/api/chats/{chat.id}/input-requests",

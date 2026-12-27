@@ -106,6 +106,12 @@ export function chatCacheEntryState(
   return cached.running && !cached.pending_question_id ? 'stream-catchup' : 'paintable'
 }
 
+/** The transcript entry phase a cache classification opens with. */
+export function cacheEntryPhase(entryState) {
+  if (entryState === 'paintable') return 'cached'
+  return entryState === 'validating' ? 'cache-validating' : entryState
+}
+
 function settledToolBlocks(message) {
   const blocks = Array.isArray(message?.blocks) ? message.blocks : null
   if (!blocks?.some(block => block?.type === 'tool' && block.status === 'running')) {

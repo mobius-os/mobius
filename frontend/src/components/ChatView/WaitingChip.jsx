@@ -1,7 +1,8 @@
 /* WaitingChip renders what this chat is still owed, above the composer: helpers, waits, and resource holds. */
 
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
+import FootRise from './FootRise.jsx'
 import WaitingCard from './WaitingCard.jsx'
 import { HelperRowLine } from './HelperResultCard.jsx'
 import { useHelperPanel } from './helperPanelContext.js'
@@ -23,28 +24,12 @@ const HANDOFF_LIST_DISCLOSURE = 'foot-handoffs'
 
 // The exact check, hidden until asked for: commands are long and technical.
 function WaitCommand({ command, shown, onToggle }) {
-  const textRef = useRef(null)
-  // Above the composer the handoff stack scrolls inside itself; bring the
-  // revealed command and the rest of its card into view, never past the
-  // command's first line. Only the stack moves, never the transcript.
-  useEffect(() => {
-    const text = textRef.current
-    const stack = text?.closest('.chat__waits')
-    const card = text?.closest('.chat__wait-card')
-    if (!shown || !stack || !card) return
-    const view = stack.getBoundingClientRect()
-    const overflow = Math.min(
-      card.getBoundingClientRect().bottom - view.bottom,
-      text.getBoundingClientRect().top - view.top,
-    )
-    if (overflow > 0) stack.scrollTop += overflow
-  }, [shown])
   return <div className="chat__wait-command">
+    {shown && <pre className="chat__wait-command-text"><code>{command}</code></pre>}
     <button type="button" className="chat__wait-command-toggle" aria-expanded={shown}
       onClick={onToggle}>
       {shown ? 'Hide' : 'Show'}
     </button>
-    {shown && <pre ref={textRef} className="chat__wait-command-text"><code>{command}</code></pre>}
   </div>
 }
 
@@ -140,7 +125,7 @@ function HandoffNotes({ unlistedHelpers, automatic }) {
 }
 
 // Many handoffs fold into one line of calm counts; opening it lists every row
-// grouped by who acts next, inside the foot's own scroll.
+// above it, grouped by who acts next, inside the foot's own scroll.
 function HandoffSummary({ label, open, onToggle }) {
   return (
     <section className="chat__wait-card chat__handoff-summary" aria-label="In progress">
@@ -217,11 +202,12 @@ export default function WaitingChip({
 }) {
   // Rows move to a new parent when the stack folds into its summary or a row
   // changes group, and React remounts a row whose parent changed. So what the
-  // reader opened lives here, keyed by each row's own id: the expanded card
+  // reader opened lives here, keyed by each row's own id: each open card
   // (with its revealed command, which collapsing hides) and each wait's Stop
   // request. The open helper preview lives above the stack, with the chat
   // (HelperPanelHost), so it also outlives its row leaving the stack.
-  const [expanded, setExpanded] = useState({ key: null, command: false })
+  // Each card opens on its own: closing another one below would move the tapped line.
+  const [opened, setOpened] = useState({})
   const [stops, stopWait] = useWaitStops(onCancel)
   const panel = useHelperPanel()
   const [listOpen, setListOpen] = useDisclosureState(chatId, HANDOFF_LIST_DISCLOSURE)
@@ -234,60 +220,67 @@ export default function WaitingChip({
   }, [summarized, listOpen, setListOpen])
   if (hidden || (!waits.length && !hasHelpers && !resourcePause)) return null
 
-  const toggle = key => setExpanded(current => ({ key: current.key === key ? null : key, command: false }))
+  const toggle = key => setOpened(({ [key]: open, ...others }) => (open ? others : { ...others, [key]: { command: false } }))
   const automatic = handoff?.kind === 'automatic'
   const waitCard = wait => (
     <WaitCard
       key={wait.id}
       wait={wait}
-      expanded={expanded.key === wait.id}
+      expanded={!!opened[wait.id]}
       onToggle={() => toggle(wait.id)}
-      commandShown={expanded.key === wait.id && expanded.command}
-      onToggleCommand={() => setExpanded(current => ({ ...current, command: !current.command }))}
+      commandShown={!!opened[wait.id]?.command}
+      onToggleCommand={() => setOpened(current => ({ ...current, [wait.id]: { command: !current[wait.id]?.command } }))}
       stop={stops[wait.id]}
       onCancel={onCancel && (() => stopWait(wait.id))}
       onRevealRecovery={onRevealRecovery}
     />
   )
   const groups = summarized ? handoffGroups({ helpers, waits }) : []
-  return <>
-    <section className={`chat__waits chat__handoffs${summarized && listOpen ? ' chat__handoffs--open' : ''}`} aria-label="Handoffs">
-      {resourcePause && (
-        <ResourceCard
-          resourcePause={resourcePause}
-          handoff={handoff}
-          onRevealRecovery={onRevealRecovery}
-          expanded={expanded.key === 'resource'}
-          onToggle={() => toggle('resource')}
-        />
-      )}
-      {summarized ? <>
-        <HandoffSummary
-          label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
-          open={listOpen}
-          onToggle={() => {
-            // A conversation raised from this list goes down with it.
-            if (listOpen) panel?.collapse()
-            setListOpen(value => !value)
-          }}
-        />
-        {listOpen && groups.map(group => (
-          <div key={group.key} className="chat__handoff-group" role="group" aria-label={`${group.label}: ${group.count}`}>
-            {groups.length > 1 && <p className="chat__handoff-group-label" aria-hidden="true">{group.label}</p>}
-            {group.helpers.length > 0 && (
-              <HelperList helpers={group.helpers} chatId={chatId} label={`${group.label} helpers`} />
-            )}
-            {group.waits.map(waitCard)}
-          </div>
-        ))}
-        {/* Under a provider-limit card the chat resumes at its retry, not when
-            these finish, so that note would mislead there. */}
-        {listOpen && (unlistedHelpers > 0 || (automatic && !foldWaits)) && (
-          <section className="chat__wait-card chat__handoff-notes">
-            <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic && !foldWaits} />
-          </section>
+  const toggleList = () => {
+    // A conversation raised from this list goes down with it.
+    if (listOpen) panel?.collapse()
+    setListOpen(value => !value)
+  }
+  const notes = unlistedHelpers > 0 || (automatic && !foldWaits)
+  return (
+    <section className="chat__waits chat__handoffs" aria-label="Handoffs">
+      {/* One child: the scroller is reversed, which keeps its lower end put. */}
+      <div className="chat__wait-rows">
+        {resourcePause && (
+          <ResourceCard
+            resourcePause={resourcePause}
+            handoff={handoff}
+            onRevealRecovery={onRevealRecovery}
+            expanded={!!opened.resource}
+            onToggle={() => toggle('resource')}
+          />
         )}
-      </> : waits.map(waitCard)}
+        {summarized ? <>
+          <FootRise open={listOpen} onTapAway={toggleList} className="chat__handoff-list">
+            {groups.map(group => (
+              <div key={group.key} className="chat__handoff-group" role="group" aria-label={`${group.label}: ${group.count}`}>
+                {groups.length > 1 && <p className="chat__handoff-group-label" aria-hidden="true">{group.label}</p>}
+                {group.helpers.length > 0 && (
+                  <HelperList helpers={group.helpers} chatId={chatId} label={`${group.label} helpers`} />
+                )}
+                {group.waits.map(waitCard)}
+              </div>
+            ))}
+            {/* Under a provider-limit card the chat resumes at its retry, not when
+                these finish, so that note would mislead there. */}
+            {notes && (
+              <section className="chat__wait-card chat__handoff-notes">
+                <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic && !foldWaits} />
+              </section>
+            )}
+          </FootRise>
+          <HandoffSummary
+            label={`${foldWaits ? 'Activity · ' : ''}${handoffSummaryLabel({ helpers, waits, unlistedHelpers })}`}
+            open={listOpen}
+            onToggle={toggleList}
+          />
+        </> : waits.map(waitCard)}
+      </div>
     </section>
-  </>
+  )
 }

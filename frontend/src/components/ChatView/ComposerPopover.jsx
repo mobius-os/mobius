@@ -82,6 +82,8 @@ export default function ComposerPopover({
   showPicker = true,
   chatId,
   chatReady = true,
+  // The chat is off screen; its menu closes.
+  hidden = false,
   onAttachClick,
   onSlashCommandsClick,
   // Opens an app's message-box component with the draft (lib/appExtras.js).
@@ -143,6 +145,7 @@ export default function ComposerPopover({
   const { open, selectingModel, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
     modelSelectionRequest,
     composerInputRef,
+    hidden,
   )
   const ChatSettingsPanel = useChatSettingsPanel(open)
   // After a reply, changing providers requires a handoff, not just a settings save.

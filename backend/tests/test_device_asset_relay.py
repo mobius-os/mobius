@@ -529,6 +529,54 @@ def test_speech_catalog_list_matches_the_shell_catalog():
   assert app_runtime._SPEECH_MODEL_URLS == {f"{root}/{name}" for name in names}
 
 
+def test_phonon_list_matches_the_shell_catalog():
+  source = (
+    Path(app_runtime.__file__).resolve().parents[3]
+    / "frontend/src/lib/speech/phononModelAssets.js"
+  ).read_text()
+  roots = dict(re.findall(r"const (\w+_ROOT) = '([^']+)'", source))
+  urls = re.findall(r"^    url: `\$\{(\w+)\}/([^`]+)`", source, re.M)
+
+  assert len(urls) == len(re.findall(r"^    url: ", source, re.M))
+  assert {f"{roots[root]}/{name}" for root, name in urls} == app_runtime._PHONON_URLS
+
+
+def test_phonon_downloads_only_its_catalog_files():
+  origins = app_runtime._origins_for_download
+  for url in app_runtime._PHONON_URLS:
+    assert origins(url, [], True) == list(app_runtime._PHONON_ORIGINS)
+    assert origins(url, [], False) == []
+    assert origins(f"{url}?x=1", [], True) == []
+  assert origins(f"{app_runtime._PHONON_MODEL_ROOT}/model.safetensors", [], True) == []
+  moving = app_runtime._PHONON_MODEL_ROOT.rsplit("/", 1)[0] + "/main/model.q8.gguf"
+  assert origins(moving, [], True) == []
+
+
+@pytest.mark.parametrize(("location", "status"), [
+  ("https://us.aws.cdn.hf.co/blob/1", 200),
+  ("https://cdn-lfs-eu-1.hf.co/blob/1", 200),
+  ("https://nothf.co/blob/1", 403),
+  ("https://hf.co.attacker.example.net/blob/1", 403),
+  ("https://us.aws.cdn.hf.co:8443/blob/1", 403),
+  ("https://release-assets.githubusercontent.com/blob/1", 403),
+])
+def test_phonon_redirects_stay_with_hugging_face(client, auth, monkeypatch, location, status):
+  app = _create_speech_model_app(client, auth)
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    if request.headers["host"] == "huggingface.co":
+      return httpx.Response(302, headers={"location": location})
+    return httpx.Response(
+      206, stream=httpx.ByteStream(b"hello"),
+      headers={"content-range": "bytes 0-4/100", "content-length": "5"},
+    )
+
+  _use_mock_upstream(monkeypatch, handler)
+  response = _relay(client, auth, app, f"{app_runtime._PHONON_MODEL_ROOT}/model.q8.gguf")
+
+  assert response.status_code == status, response.text
+
+
 def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):
   app = _create_asset_and_speech_app(client, auth)
   reached = []
