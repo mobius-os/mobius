@@ -22,6 +22,31 @@ export function frameReport(message, sessionId) {
   }
 }
 
+/** The part of a scene an app may know. Where the caret stands after each key
+ *  gives the words away (letters differ in width), and so does the rhythm of
+ *  the keys, so an app that may not read them gets no caret and hears of every
+ *  tenth edit. */
+export function layerScene(scene, readsDraft) {
+  if (readsDraft) return scene
+  const { text, caret, ...known } = scene
+  return { ...known, edits: Math.ceil(known.edits / 10) }
+}
+
+const within = (value, low, high, otherwise) => (Number.isFinite(value) ? Math.min(high, Math.max(low, value)) : otherwise)
+
+/** What a drawing over a new chat reports: that it is drawing, or done, and, if
+ *  it moves the greeting's picture, how far round (degrees) and how big. */
+export function layerReport(message, sessionId) {
+  const raw = message?.view
+  if (message?.type !== 'moebius:app-block-state' || message.sessionId !== sessionId
+    || !raw || typeof raw !== 'object') return null
+  const { turn, scale } = raw.picture || {}
+  return {
+    done: raw.done === true || raw.declined === true,
+    picture: raw.picture ? { turn: within(turn, -360, 360, 0), scale: within(scale, 0.8, 1.25, 1) } : null,
+  }
+}
+
 /** An app has at most one component in use at a time. The newest claim wins
  *  and the one it replaces starts over, or closes if a button opened it, so
  *  two never act (or sound) at once. */

@@ -1,5 +1,5 @@
 /* Project retained peer mail onto transcript boundaries without changing delivery or stored messages. */
-import { isAgentWorkBlock } from './activityGrouping.js'
+import { isAgentWorkBlock, isTimelineMail } from './activityGrouping.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 /** Stored coordinates of one projected block. Recorded positions name a
  * boundary in the stored message's blocks; projections that renumber those
@@ -186,9 +186,7 @@ export function foldPeerActivity(messages, projection, chatId) {
 
 const projectedActivityId = block => {
   if (block?.type === 'helper_result') return block.activityId || block.id
-  return block?.type === 'tool' && block.tool === 'PeerMessage'
-    && typeof block.tool_use_id === 'string' && block.tool_use_id.startsWith('peer-')
-    ? block.tool_use_id : null
+  return isTimelineMail(block) ? block.tool_use_id : null
 }
 
 const blockIdentity = block => block?.tool_use_id

@@ -17,6 +17,10 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   memory, storage, network, and agent usage. Pursue material, evidenced
   efficiency gains as user-facing improvements, but never at the cost of
   behavior, correctness, maintainability, or future flexibility.
+- A change one owner wants to the message box, the sidebar, replies, code
+  blocks or the new-chat screen belongs in an app that wraps that part
+  (`building-apps.md`, "Changing a part of Möbius"), not in platform source:
+  updates then never conflict with it. Edit the source for what no part covers.
 - Fix forward inside the platform. Preserve compatibility for owner data and the
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.
@@ -97,7 +101,8 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   changes loaded.
 - **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
   itself" (Settings › Customization) covers the working tree of
-  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  `/data/platform`, not its `.git` folder, and giving an app a part of Möbius
+  to draw. `app/platform_edit_mode.py` owns
   it: no `/data/.platform-edit-mode.json` means on (an instance that existed
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an

@@ -42,6 +42,7 @@ from app.deps import Principal, get_agent_run_principal, get_principal, reject_c
 from app.github_contributions import _validate_submit_app
 from app.manifest_identity import parse_root_manifest, requested_manifest_source
 from app.resource_access import get_active_chat_or_404
+from app.routes import app_devices
 from app.routes import contribution_reviews as routes
 from app.routes import github as publication
 
@@ -483,6 +484,14 @@ def _connection_bound(ask: Ask) -> BaseModel:
   return app_connections.bound_choice(app_connections.live_app(ask.db, ask.app_id), ask.body)
 
 
+async def _describe_device(ask: Ask) -> dict:
+  return app_devices.confirm_sheet(ask.db, ask.app_id, ask.body)[1]
+
+
+def _device_app(ask: Ask) -> str | None:
+  return app_devices.confirm_sheet(ask.db, ask.app_id, ask.body)[0]
+
+
 # The one list of actions a grant can cover: the owner-tap routes of
 # contribution_reviews.py (Merge, the six status changes, a verdict decision,
 # a repair decision and a repair-scope amendment), Post, and Follow (a first follow-up grant for a sent
@@ -521,6 +530,7 @@ GUARDED = {
   "follow": Guarded(publication.AutopilotToggleBody, _describe_follow, ("record_id",)),
   "connection": Guarded(app_connections.ConnectionChoice, _describe_connection,
                         app_nonce=_connection_app, bound=_connection_bound),
+  "device": Guarded(app_devices.DeviceChoice, _describe_device, app_nonce=_device_app),
 }
 
 

@@ -74,6 +74,7 @@ import {
 } from '../../lib/previewSwapState.js'
 import { GlobeOffRealTimeSearch } from '@openai/apps-sdk-ui/components/Icon'
 import Spinner from '../ui/Spinner.jsx'
+import { MOBIUS_RUNTIME_URL } from '../../lib/publicFile.js'
 import './AppCanvas.css'
 
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
@@ -785,8 +786,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     },
     tokenIdentity: appTokenIdentity,
     async createStorage(options) {
-      const runtimeUrl = `${import.meta.env.BASE_URL || '/'}mobius-runtime.js`
-      const runtime = await import(/* @vite-ignore */ runtimeUrl)
+      const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
       return runtime.makeStorage({ ...options, isOnline: getOnlineSnapshot })
     },
     send(source, message) {

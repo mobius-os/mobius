@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
+import useProjectPresence from '../../hooks/useProjectPresence.js'
 import { guestChatsKey, guestChatsQuery, startGuestChat } from '../../lib/projectGuestChats.js'
 import { followProject } from '../../lib/projectLive.js'
 import { projectCollaborationKey, roleAllows } from '../../lib/projectMembership.js'
@@ -87,21 +88,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
     queryFn: async () => jsonOrThrow(await api.projects.detail(projectId), 'Project failed:'),
   })
   const membership = useMembership(projectId, { live: true })
-  const refetchMembership = membership.query.refetch
-
-  // Presence: the owner and the other members see this member online.
-  useEffect(() => {
-    let active = true
-    const beat = async () => {
-      try {
-        await api.projects.heartbeat(projectId)
-        if (active) refetchMembership()
-      } catch { /* the next real request owns auth/error feedback */ }
-    }
-    void beat()
-    const timer = window.setInterval(beat, 25_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [projectId, refetchMembership])
+  useProjectPresence(projectId)
 
   const name = detail.data?.name || projectName || 'the project'
   if (detail.isLoading || membership.query.isLoading) {
@@ -111,14 +98,14 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   // Only a project that never opened shows the error instead of itself. A
   // failed background check (the owner's Möbius briefly unreachable) keeps
   // the open project, its settings and any unsaved text, and says so. The
-  // way out stays offered: a link member can still leave a project that is
+  // way out stays offered: a member can still leave a project that is
   // deleted (and so never opens), so recovering it does not bring them back.
   if (!detail.data || !membership.query.data) {
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
         <Button onClick={retry}>Try again</Button>
-        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</Button>}
+        {workspace.onBack && <Button variant="outline" onClick={workspace.onBack}>All projects</Button>}
         {workspace.onLeave && <Button variant="outline" onClick={workspace.onLeave}>Leave project</Button>}
       </div>
     )
@@ -127,7 +114,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   // Removed from the project (or the project is gone), as opposed to the
   // owner's Möbius being briefly out of reach: the screen still stays, so
   // unsaved text can be copied, but it says plainly that nothing saves now.
-  const accessEnded = [detail.error, membership.query.error].some(error => [401, 403, 404].includes(error?.status))
+  const accessEnded = [detail.error, membership.query.error].some(error => [401, 403, 404, 410].includes(error?.status))
   const owner = membership.members.find(member => member.role === 'owner')
   return (
     <>
@@ -171,7 +158,7 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
 // before chats opened there) a shell tab of its own, with `onOpenProject`. The chat lives on the owner's Möbius and opens in the embedded
 // chat frame (GuestChats). `newChat` is its session while it is being created
 // (useProjectNewChats): the greeting stands in, and says why if it can't be.
-export function MemberProjectChat({ projectId, chatId, newChat = null, focus = false, onOpenProject = null }) {
+export function MemberProjectChat({ projectId, projectName = '', chatId, newChat = null, focus = false, onOpenProject = null }) {
   const [error, setError] = useState('')
   const chats = useQuery(guestChatsQuery(projectId))
   // The frame is opened once the role is known: whether it offers the model
@@ -201,7 +188,7 @@ export function MemberProjectChat({ projectId, chatId, newChat = null, focus = f
             {onOpenProject && <Button variant="outline" onClick={onOpenProject}>Back to the project</Button>}
           </div>
         ) : (
-          <GuestChatPane projectId={projectId} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />
+          <GuestChatPane projectId={projectId} projectName={projectName} chat={chat} canWrite={membership.canEdit} focus={focus} onBack={onOpenProject} onError={setError} />
         )}
       {error && <p className="projects-error" role="alert">{error}</p>}
     </div>

@@ -130,7 +130,7 @@ def test_migration_preserves_intent_and_is_idempotent(
   _add_goal_hold(engine)
   with engine.connect() as c:
     rows=c.execute(select(*(column for column in models.ChatGoal.__table__.columns
-                        if column.name != "completion_run_id"))).mappings().all()
+                        if column.name not in ("completion_run_id", "room_texts")))).mappings().all()
     assert len(rows)==1
     assert rows[0]["status"]==expected
     assert rows[0]["objective"]=="Entire audit"

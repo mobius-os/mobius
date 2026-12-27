@@ -24,12 +24,12 @@ async function open({ width = 390, height = 800 } = {}) {
 test('each import screen takes focus, and Back returns to Import', { skip }, async () => {
   const { page, focused } = await open()
   assert.equal(await focused(), 'Name')
-  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'New project']]) {
+  for (const [choice, first] of [['From GitHub', 'Repository'], ['From your computer', 'Choose a folder'], ['Existing work', 'Back to New project']]) {
     await page.getByRole('button', { name: 'Import' }).press('Enter')
     assert.equal(await focused(), 'From GitHub')
     await page.getByRole('menuitem', { name: choice }).press('Enter')
     assert.equal(await focused(), first)
-    await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+    await page.getByRole('button', { name: 'Back to New project' }).press('Enter')
     assert.equal(await focused(), 'Import')
   }
   await page.keyboard.press('Escape')
@@ -74,7 +74,7 @@ test('Back brings what it focuses into view', { skip }, async () => {
   await page.getByRole('switch', { name: /Invite people/ }).click()
   await page.getByRole('button', { name: 'Import' }).click()
   await page.getByRole('menuitem', { name: 'From GitHub' }).click()
-  await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Back to New project' }).press('Enter')
   assert.equal(await focused(), 'Import')
   assert.ok(await page.evaluate(() => {
     const box = document.activeElement.getBoundingClientRect(), body = document.querySelector('.project-new__body').getBoundingClientRect()
@@ -88,7 +88,7 @@ test('an import under way keeps its own screen until it is answered', { skip }, 
   await page.getByRole('menuitem', { name: 'From GitHub' }).click()
   await page.getByLabel('Repository').fill('garden/beds')
   await page.getByRole('button', { name: 'Import repository' }).click()
-  const back = page.getByRole('button', { name: 'New project', exact: true })
+  const back = page.getByRole('button', { name: 'Back to New project' })
   assert.ok(await back.isDisabled())
   await page.evaluate(() => window.refuseImport())
   await page.getByText('GitHub refused.').waitFor()

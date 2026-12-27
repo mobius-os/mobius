@@ -1,4 +1,5 @@
 import { trayHelpers } from './goalHelpers.js'
+import NewChatLayers from '../AppExtras/NewChatLayers.jsx'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
@@ -138,7 +139,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
-import AssistantReply from './AssistantReply.jsx'
+import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
 import QueuedMessages from './QueuedMessages.jsx'
 import { SteerSendingNote, SteerSendingRow } from './SteerSending.jsx'
@@ -6333,8 +6334,19 @@ export default function ChatView({
         highlight = highlightSearchTerms(row, searchReveal.terms)
       }
     }
-    // Words only in a folded note: its reply opens the line, and this runs
-    // again on that render to reveal them, so the reader moves once.
+    // Words folded into the reply's block of work: they show at the top of its
+    // first row. A closed block opens, and this runs again on that render to
+    // reveal them, so the reader moves once.
+    if (!highlight.firstRange) {
+      const work = row.closest('.chat__reply')?.querySelector('.chat__reply-fold-body')
+      const inWork = work && highlightSearchTerms(work, searchReveal.terms)
+      if (inWork?.firstRange) {
+        highlight.clear()
+        row = work.closest('.chat__msg')
+        canonicalKey = row.dataset.key
+        highlight = inWork
+      }
+    }
     if (!highlight.firstRange && foldRevealedRef.current !== searchReveal.id) {
       const ask = new CustomEvent(REVEAL_FOLDED_EVENT, { bubbles: true, detail: { terms: searchReveal.terms, opened: false } })
       row.dispatchEvent(ask)
@@ -6877,7 +6889,9 @@ export default function ChatView({
   const projectedTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
-    !hidden && transcriptPaintable,
+    // Read beside the transcript, not after it shows: these rows then appear
+    // with it instead of moving it.
+    !hidden && !provisionalNewChat,
     streamItems,
   )
   // Settled pause history joins its resume notice only where the projected
@@ -7067,6 +7081,7 @@ export default function ChatView({
     const replyRoot = assistantReplyRoot(group.rows[0].message)
     // The running run is still writing this reply (see runningRoot).
     const continuingRun = !!runningRoot && replyRoot === runningRoot
+    const running = continuingRun || (active && activeAssistantIsStreaming)
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
     const last = active || (lastVisibleMessageIndex >= 0
@@ -7074,7 +7089,8 @@ export default function ChatView({
     // The running reply carries the turn's live state until its next segment
     // has content (runningReplyPending).
     const liveTail = runningReplyPending && !active && last
-    return <AssistantReply
+    const Reply = footerPart === 'only' ? ReplyFooter : AssistantReply
+    return <Reply
       key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
       footerPart={footerPart}
       replyGroup={group}
@@ -7108,7 +7124,8 @@ export default function ChatView({
       liveQuestionId={answerableQuestionId}
       pendingQuestionRef={pendingQuestionRef}
       resumeCardRef={resumeCardRef}
-      isStreaming={groupFooter?.state !== 'settled' && (continuingRun || (active && activeAssistantIsStreaming))}
+      isStreaming={running && groupFooter?.state !== 'settled'}
+      running={running}
       isLastMsg={last}
       liveTail={liveTail}
       previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
@@ -7371,6 +7388,11 @@ export default function ChatView({
             </div>
           )}
         </div>
+      )}
+      {!embedded && !readOnly && (
+        // Accepted or waiting to be sent, a first message may have no row yet.
+        <NewChatLayers text={input} hidden={hidden}
+          active={showEmpty && !hadMessagesRef.current && pendingQueue.pendingMessages.length === 0} />
       )}
       {showLoadError && (
         <div className="chat__empty-wrap">
