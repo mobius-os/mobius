@@ -2228,13 +2228,13 @@ def _hand_back(db, row, action: str, body, watch: WriteWatch, authorize) -> bool
     authorize()
   except HTTPException:
     return False
-  db.query(models.OwnerInputRequest).filter(
+  updated = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "answered",
     models.OwnerInputRequest.outcome_json.is_not(None)).update(
       # SQL NULL, which the spend's `is_(None)` matches; a bare None would store JSON null.
       {models.OwnerInputRequest.outcome_json: null()}, synchronize_session=False)
   db.commit()
-  return True
+  return updated == 1
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
@@ -3050,6 +3050,11 @@ def _repair_resume_note(target, attempt) -> str:
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "
                   "it. Ask them what they want instead, or end here."),
+    # Refused before anything was sent, with the proposal kept: pushing it again is the way on.
+    reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub, and "
+                              "the proposal still stands: do not propose it again. Read why in `blocked`. Once "
+                              "that clears, apply the same approval again if this answer says it is unspent; "
+                              "otherwise the owner pushes it again."),
   }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
                               "GitHub. Read the item's summary, then propose again only if it still applies.")
 

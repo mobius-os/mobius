@@ -451,3 +451,6 @@ def test_a_push_held_by_other_work_hands_the_card_back_only_while_it_still_holds
   assert result["blocked"] and pushes == []
   assert ("approval" in result) is not released
   assert db.get(models.OwnerInputRequest, approval_id).outcome_json == ({"status_effect": "spent"} if released else None)
+  # The proposal still stands, so the note never asks to propose it again.
+  assert result["repair"]["state"] == "proposed"
+  assert "do not propose it again" in result["next"] and "apply the same approval again" in result["next"]

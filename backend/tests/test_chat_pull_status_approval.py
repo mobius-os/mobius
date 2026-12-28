@@ -457,7 +457,7 @@ def test_a_failed_github_read_leaves_the_merge_card_usable(client, chat, db, mon
 
   monkeypatch.setattr(routes, "_gh", down)
   failed = apply(client, auth, approval_id, body)
-  assert failed.status_code >= 400 and routes.APPROVAL_STANDS in failed.text
+  assert failed.status_code == 404 and routes.APPROVAL_STANDS in failed.text
   assert _outcome(db, approval_id) is None
   monkeypatch.setattr(routes, "_gh", github)
   assert apply(client, auth, approval_id, body).status_code == 200
@@ -473,7 +473,7 @@ def test_a_request_github_received_and_refused_spends_the_card(client, chat, db,
   approval_id = ask(client, auth, body)
   owner_answer(db, approval_id)
   refused = apply(client, auth, approval_id, body)
-  assert refused.status_code in (409, 502) and routes.APPROVAL_STANDS not in refused.text
+  assert refused.status_code == 409 and routes.APPROVAL_STANDS not in refused.text
   assert [name for name, _sent in github.writes_seen] == ["close"]
   assert _outcome(db, approval_id) == {"status_effect": "spent"}
   assert apply(client, auth, approval_id, body).status_code == 409
