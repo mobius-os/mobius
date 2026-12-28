@@ -30,6 +30,8 @@ export const KIT_CSS = css`
     scroll-padding-bottom: calc(var(--m-bottom-nav-h, 0px) + var(--m-space-4, 16px));
   }
   .m-app__body > * { flex-shrink: 0; }
+  .m-app[data-bottom-nav] { --m-bottom-nav-h: 56px; }
+  .m-app[data-bottom-nav] .m-app__body { padding-bottom: calc(56px + var(--mobius-safe-bottom, 0px)); }
 
   .m-app-header {
     position: sticky; top: 0; z-index: var(--m-z-sticky, 5);
@@ -106,8 +108,39 @@ export const KIT_CSS = css`
   .m-stack[data-direction="row"] { flex-direction: row; align-items: center; flex-wrap: wrap; }
   .m-grid { display: grid; gap: var(--m-grid-gap, var(--m-space-3, 12px)); grid-template-columns: repeat(auto-fill, minmax(min(var(--m-grid-min, 160px), 100%), 1fr)); }
 
+  .m-split { display: grid; grid-template-columns: minmax(220px, var(--m-split-side, 320px)) minmax(0, 1fr); height: 100%; min-height: 0; }
+  .m-split > * { min-height: 0; overflow: auto; }
+  .m-split__side { border-right: 1px solid var(--border-light); }
+  @container m-app (max-width: 640px) {
+    .m-split { grid-template-columns: minmax(0, 1fr); }
+    .m-split[data-show="main"] > .m-split__side, .m-split[data-show="side"] > .m-split__main { display: none; }
+    .m-split__side { border-right: 0; }
+  }
+
+  .m-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--m-space-2, 8px); min-height: 44px; }
+  .m-toolbar__spacer { flex: 1; }
+
+  .m-bottom-nav {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: var(--m-z-sticky, 5);
+    display: flex; justify-content: space-around;
+    padding: var(--m-space-1, 4px) var(--m-space-2, 8px) calc(var(--m-space-1, 4px) + var(--mobius-safe-bottom, 0px));
+    background: var(--bg); border-top: 1px solid var(--border-light);
+  }
+  .m-bottom-nav__item {
+    flex: 1 1 0; min-width: 0; max-width: 120px; min-height: 47px; padding: 0 2px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    border: 0; border-radius: var(--m-radius-control, 8px); background: transparent; color: var(--muted);
+    font: inherit; font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); cursor: pointer;
+  }
+  .m-bottom-nav__item[aria-current="page"] { color: var(--text); font-weight: var(--m-weight-semibold, 600); }
+  @media (hover: hover) { .m-bottom-nav__item:hover { color: var(--text); } }
+  .m-bottom-nav__item:active { background: var(--hover-wash, var(--surface-2)); color: var(--text); }
+  /* One line, so the bar keeps the 56px the page and the toasts leave for it. */
+  .m-bottom-nav__item span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-bottom-nav__item svg { width: var(--m-icon, 20px); height: var(--m-icon, 20px); }
+
   /* ---------- Focus, shared ---------- */
-  :where(.m-app) :where(button, [href], input, select, textarea, [tabindex], summary):focus-visible {
+  :where(.m-app, .m-toasts) :where(button, [href], input, select, textarea, [tabindex], summary):focus-visible {
     outline: var(--m-focus-ring, 2px solid var(--accent)); outline-offset: var(--m-focus-gap, 2px);
   }
 
@@ -281,6 +314,10 @@ export const KIT_CSS = css`
   .m-row__trail { flex: 0 1 auto; min-width: min-content; max-width: 50%; display: flex; align-items: center; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
   .m-row__trail .m-status { overflow-wrap: break-word; }
   .m-row__chevron { flex: none; width: 16px; height: 16px; color: var(--muted); }
+
+  .m-avatar { flex: none; display: inline-grid; place-items: center; width: var(--m-avatar, 32px); height: var(--m-avatar, 32px); border-radius: 50%; overflow: hidden;
+    background: var(--surface-2); color: var(--text); font-size: calc(var(--m-avatar, 32px) * 0.4); font-weight: var(--m-weight-semibold, 600); }
+  .m-avatar img { width: 100%; height: 100%; object-fit: cover; }
   .m-app-icon { flex: none; display: inline-grid; place-items: center; width: var(--m-app-icon, 40px); height: var(--m-app-icon, 40px); border-radius: 22%; overflow: hidden; background: var(--surface-2); line-height: 1; font-size: calc(var(--m-app-icon, 40px) * 0.35); font-weight: var(--m-weight-semibold, 600); }
   .m-app-icon:has(img) { background: none; }
   .m-app-icon img { width: 100%; height: 100%; object-fit: cover; }
@@ -288,7 +325,7 @@ export const KIT_CSS = css`
   .m-badge { display: inline-flex; width: fit-content; align-items: center; gap: 4px; min-height: 20px; padding: 2px 8px; border-radius: var(--m-radius-pill, 999px);
     background: var(--surface-2); color: var(--text); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); font-weight: var(--m-weight-medium, 500); white-space: nowrap; }
   /* A chosen row or card may have the same fill as these, so they step off it. */
-  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(.m-app-icon:not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
+  :is(.m-row:is([aria-current="true"], [aria-selected="true"], [data-selected]), .m-card[data-selected]) :is(:is(.m-app-icon, .m-avatar):not(:has(img)), .m-badge:not([data-tone])) { background: color-mix(in srgb, var(--surface-2) 88%, var(--text)); }
   .m-badge[data-tone="count"] { min-width: 20px; justify-content: center; padding: 2px 6px; background: var(--accent-fill, var(--accent)); color: var(--accent-fg, #fff); font-weight: var(--m-weight-semibold, 600); }
   .m-badge[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text, var(--danger)); }
   .m-badge[data-tone="success"] { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green-text, var(--green)); }
@@ -302,6 +339,33 @@ export const KIT_CSS = css`
   .m-status[data-state="waiting"] .m-status__dot { color: var(--m-dot-warning, var(--warning-fill, var(--warning))); }
   .m-status[data-state="error"] .m-status__dot { color: var(--m-dot-danger, var(--danger)); }
   .m-status[data-state="running"] .m-status__dot { animation: m-pulse 1.4s ease-in-out infinite; }
+
+  .m-divider { border: 0; border-top: 1px solid var(--border-light); margin: var(--m-space-3, 12px) 0; width: 100%; }
+  .m-divider[data-orientation="vertical"] { border-top: 0; border-left: 1px solid var(--border-light); width: auto; height: auto; align-self: stretch; margin: 0 var(--m-space-2, 8px); }
+
+  /* Positioned, so a hidden caption stays in here and cannot make the app scroll. */
+  .m-table-wrap { position: relative; width: 100%; overflow-x: auto; border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); }
+  .m-table { width: 100%; border-collapse: collapse; overflow-wrap: break-word; font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
+  .m-table th { background: var(--surface); color: var(--muted); font-weight: var(--m-weight-medium, 500); text-align: left; white-space: nowrap; }
+  .m-table th, .m-table td { padding: 10px 12px; border-bottom: 1px solid var(--border-light); vertical-align: top; }
+  .m-table tr:last-child td { border-bottom: 0; }
+  .m-table td[data-numeric], .m-table th[data-numeric] { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .m-code { position: relative; margin: 0; border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); overflow: hidden; }
+  .m-code__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 4px 4px 4px 12px; border-bottom: 1px solid var(--border-light); color: var(--muted); font-size: var(--m-text-secondary, 12px); }
+  .m-code__head > span { min-width: 0; overflow-wrap: anywhere; }
+  .m-code__head > .m-btn { flex: none; }
+  .m-code pre { margin: 0; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 20px; white-space: pre; tab-size: 2; }
+  .m-code pre:focus-visible { outline-offset: -2px; }
+
+  .m-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--m-space-2, 8px) var(--m-space-3, 12px); min-height: 56px; padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); min-width: 0; }
+  .m-file__thumb { flex: none; width: 40px; height: 40px; border-radius: var(--m-radius-control, 8px); background: var(--surface-2); display: grid; place-items: center; overflow: hidden; color: var(--muted); font-size: var(--m-fs-12, 12px); font-weight: 600; text-transform: uppercase; }
+  .m-file__thumb svg { width: var(--m-icon, 20px); height: var(--m-icon, 20px); }
+  .m-file__thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .m-file__text { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .m-file__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--m-space-1, 4px); margin-left: auto; }
+  .m-file__name { display: block; font-size: var(--m-text-body, 14px); line-height: var(--m-leading-body, 20px); font-weight: var(--m-weight-medium, 500); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-file__meta { color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); }
 
   /* ---------- Overlays ---------- */
   .m-dialog-root { border: 0; padding: 0; margin: auto; max-width: none; max-height: none; background: transparent; color: var(--text); overflow: visible; }
@@ -349,12 +413,28 @@ export const KIT_CSS = css`
     font-family: var(--font); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); pointer-events: none; }
 
   /* ---------- Feedback ---------- */
-  .m-alert { display: flex; align-items: flex-start; gap: var(--m-space-3, 12px); padding: var(--m-space-3, 12px) var(--m-space-4, 16px);
+  .m-toasts { position: fixed; left: 50%; bottom: calc(var(--m-space-4, 16px) + var(--m-bottom-nav-h, 0px) + var(--mobius-safe-bottom, 0px)); z-index: var(--m-z-toast, 1100);
+    display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(420px, calc(100vw - 32px)); transform: translateX(-50%); pointer-events: none;
+    font-family: var(--font); line-height: var(--m-leading-body, 20px); overflow-wrap: anywhere; }
+  /* The region stands beside the app's root, so it takes the bar's height here. */
+  .m-app[data-bottom-nav] ~ .m-toasts { --m-bottom-nav-h: 56px; }
+  .m-toast { display: flex; align-items: center; gap: var(--m-space-3, 12px); width: 100%; min-height: 44px; padding: 8px 8px 8px 14px; pointer-events: auto;
+    border: 1px solid var(--border); border-radius: var(--m-radius-card, 12px); background: var(--surface); color: var(--text); box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
+    font-size: var(--m-text-body, 14px); animation: m-rise var(--m-dur-ui, 320ms) var(--m-ease-out, ease-out); }
+  .m-toast__text { flex: 1; min-width: 0; }
+  .m-toast[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+  .m-toast[data-tone="success"] .m-toast__mark { background: var(--green); }
+  .m-toast[data-tone="danger"] .m-toast__mark { background: var(--danger); }
+  .m-toast__mark { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+
+  .m-banner, .m-alert { display: flex; align-items: flex-start; gap: var(--m-space-3, 12px); padding: var(--m-space-3, 12px) var(--m-space-4, 16px);
     border: 1px solid var(--border-light); border-radius: var(--m-radius-card, 12px); background: var(--surface); font-size: var(--m-text-row, 13px); line-height: var(--m-leading-row, 20px); }
+  .m-banner { align-items: center; border-radius: 0; border-width: 0 0 1px; }
+  .m-banner .m-alert__mark { margin-top: 0; }
   .m-alert__mark { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--accent); }
-  .m-alert[data-tone="danger"] .m-alert__mark { background: var(--danger); }
-  .m-alert[data-tone="success"] .m-alert__mark { background: var(--green); }
-  .m-alert[data-tone="warning"] .m-alert__mark { background: var(--warning-fill, var(--warning)); }
+  .m-alert[data-tone="danger"] .m-alert__mark, .m-banner[data-tone="danger"] .m-alert__mark { background: var(--danger); }
+  .m-alert[data-tone="success"] .m-alert__mark, .m-banner[data-tone="success"] .m-alert__mark { background: var(--green); }
+  .m-alert[data-tone="warning"] .m-alert__mark, .m-banner[data-tone="warning"] .m-alert__mark { background: var(--warning-fill, var(--warning)); }
   .m-alert[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .m-alert__text { flex: 1; min-width: 0; }
   .m-alert__title { margin: 0; font-weight: var(--m-weight-semibold, 600); font-size: var(--m-text-body, 14px); }
@@ -363,6 +443,10 @@ export const KIT_CSS = css`
 
   .m-spinner { display: inline-block; flex: none; width: var(--m-spinner, 20px); height: var(--m-spinner, 20px); border-radius: 50%;
     border: 2px solid color-mix(in srgb, currentColor 22%, transparent); border-top-color: var(--accent); animation: m-spin 0.8s linear infinite; color: var(--accent); }
+  .m-skeleton { display: block; border-radius: var(--m-radius-control, 8px); background: linear-gradient(90deg, var(--surface) 0%, var(--surface-2) 50%, var(--surface) 100%); background-size: 200% 100%; animation: m-shimmer 1.4s ease-in-out infinite; }
+  .m-progress { width: 100%; height: 6px; border-radius: 999px; background: color-mix(in srgb, var(--text) 10%, transparent); overflow: hidden; }
+  .m-progress__bar { height: 100%; border-radius: inherit; background: var(--accent); transition: width var(--m-dur-ui, 320ms) var(--m-ease-out, ease-out); }
+  .m-progress[data-indeterminate] .m-progress__bar { width: 40% !important; animation: m-indeterminate 1.2s ease-in-out infinite; }
 
   .m-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--m-space-2, 8px); min-height: 220px; padding: var(--m-space-8, 32px) var(--m-space-4, 16px); text-align: center; }
   .m-state__mark { display: grid; place-items: center; width: 48px; height: 48px; margin-bottom: var(--m-space-2, 8px); border-radius: 50%; background: var(--surface-2); color: var(--muted); }
@@ -373,13 +457,18 @@ export const KIT_CSS = css`
   .m-state__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--m-space-2, 8px); margin-top: var(--m-space-3, 12px); }
   @container m-app (max-height: 360px) { .m-state { min-height: 0; padding-block: var(--m-space-4, 16px); } .m-state__mark { display: none; } }
 
+  .m-visually-hidden { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
   @keyframes m-spin { to { transform: rotate(360deg); } }
   @keyframes m-pulse { 50% { opacity: .45; } }
+  @keyframes m-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+  @keyframes m-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
   @keyframes m-rise { from { opacity: 0; transform: translateY(8px); } }
 
   @media (prefers-reduced-motion: reduce) {
-    .m-app *, .m-dialog, .m-popover { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+    .m-app *, .m-dialog, .m-toast, .m-popover { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
     .m-spinner { animation: m-spin 1.6s linear infinite !important; }
+    .m-progress[data-indeterminate] .m-progress__bar { animation: m-indeterminate 2.4s ease-in-out infinite !important; }
     .m-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: none; }
   }
   @media (forced-colors: active) {
@@ -392,5 +481,7 @@ export const KIT_CSS = css`
     .m-seg__item:is([aria-checked="true"], [aria-selected="true"]) { background: Highlight; color: HighlightText; }
     .m-tabs__tab[aria-selected="true"]::after { background: Highlight; }
     .m-menu__row:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+    .m-progress { border: 1px solid ButtonText; }
+    .m-progress__bar { background: Highlight; }
   }
 `
