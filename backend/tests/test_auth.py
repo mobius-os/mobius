@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import bcrypt
 import httpx
 from app import setup_code
-from test_app_fixtures import create_local_app
+from test_app_fixtures import create_local_app, mint_app_token
 
 
 def configure_managed_sso(monkeypatch):
@@ -697,12 +697,9 @@ def test_providers_models_accepts_app_token(client, auth):
     client, auth, name="Picker host", description="x",
   )["id"]
 
-  from app.auth import create_access_token
   from app.providers import DEFAULT_HIDDEN_MODELS, KNOWN_MODELS, invalidate_model_cache
   invalidate_model_cache()
-  app_token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": app_id,
-  })
+  app_token = mint_app_token(app_id)
   r = client.get(
     "/api/auth/providers/models",
     headers={"Authorization": f"Bearer {app_token}"},
@@ -724,10 +721,7 @@ def test_providers_status_accepts_app_token(client, auth):
     client, auth, name="Status host", description="x",
   )["id"]
 
-  from app.auth import create_access_token
-  app_token = create_access_token({
-    "sub": "test", "scope": "app", "app_id": app_id,
-  })
+  app_token = mint_app_token(app_id)
   r = client.get(
     "/api/auth/providers/status",
     headers={"Authorization": f"Bearer {app_token}"},
@@ -802,10 +796,7 @@ def test_providers_status_hides_mobius_trial_from_app_principals(
   assert owner_body["mobius"].get("trial") == balance, owner_body["mobius"]
 
   # An app-scoped principal gets availability but never the balance.
-  from app.auth import create_access_token
-  app_token = create_access_token(
-    {"sub": "test", "scope": "app", "app_id": app["id"]},
-  )
+  app_token = mint_app_token(app["id"])
   app_body = client.get(
     "/api/auth/providers/status",
     headers={"Authorization": f"Bearer {app_token}"},
@@ -816,6 +807,7 @@ def test_providers_status_hides_mobius_trial_from_app_principals(
 
   # A shared-browser guest uses the same models, but not the owner's credit.
   from app import models
+  from app.auth import create_access_token
   from app.browser_access import BrowserLineage, renew_session
   from app.database import SessionLocal
   from tests.browser_access_fixtures import link_grant

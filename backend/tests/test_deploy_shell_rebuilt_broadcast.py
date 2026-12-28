@@ -4,7 +4,7 @@ An already-open PWA never learns a fresh bundle exists — it keeps running the
 old shell until reopened. The Shell already handles a `shell_rebuilt` system
 event (fade + reload), and POST /api/notify already broadcasts that type to
 every open Shell's /api/events/system stream. The deploy script fires it after
-verification, authenticated with the entrypoint's owner service token.
+verification, authenticated with the owner's saved service token.
 
 These tests guard that wiring against a future edit silently dropping it,
 without needing Docker: they read the script text and assert the call is

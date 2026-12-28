@@ -27,6 +27,7 @@ import './OwnerRequestsPanel.css'
 // The panel row's transcript key: never a message id or cid.
 export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
 const NONE = []
+const NO_OUTCOMES = {}
 // Fixed copy only: server text never reaches the panel.
 export const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
@@ -81,7 +82,8 @@ export function newCid() {
 }
 
 /**
- * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid})` and
+ * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid}, {fold, pressing})`
+ * (`pressing`: the ids of the restarts picked in the same Submit) and
  * `onPressRestart(entry)` reach the server and throw on failure;
  * `onPressRestart` reads the chat once after a failure and throws with
  * `pressOutcome` set to what that read showed; after a lost response
@@ -140,6 +142,9 @@ export function newCid() {
  * when a read brought their record first, is then no longer drawn, so it is
  * never drawn twice.
  *
+ * `pressed` is what became of a Restart now press the block still draws
+ * beside open questions (pressOutcomes), by request id.
+ *
  * `onMute({ muted, requests })` mutes or unmutes the open requests at the
  * revisions shown and throws on failure: they stop (or start again) needing
  * the owner, and nothing about them changes here. Each request says whether
@@ -149,7 +154,7 @@ export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, offscreen = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
-  recorded = NONE,
+  recorded = NONE, pressed = NO_OUTCOMES,
 }) {
   const [local, dispatch] = useOwnerRequestsLocal(chatId)
   const rescuing = () => ownerRequestsRescuing(chatId)
@@ -340,6 +345,14 @@ export default function OwnerRequestsPanel({
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
+  // A press made alone leaves the block for good once its record is drawn; one
+  // sent with answers is let be, since their record may show it only through
+  // this tab (withPressesInRecords).
+  const recordedPress = Object.values(local.held)
+    .find(held => held.status === RESTART_REQUESTED && !held.cid && recorded.includes(held.request.id))?.request.id
+  useEffect(() => {
+    if (recordedPress) dispatch({ type: 'press_recorded', id: recordedPress })
+  }, [recordedPress, dispatch])
   const view = ownerRequestsView(requests, local, new Set(recorded), new Set(presentation?.sending || NONE))
   const { submit } = view
 
@@ -404,9 +417,10 @@ export default function OwnerRequestsPanel({
     const drafted = entries.filter(entry => entry.state === DRAFTED)
     const presses = drafted.filter(isRestartPress)
     const sending = drafted.filter(entry => !isRestartPress(entry))
-    if (sending.length && !await sendAnswers(sending)) return
     // A picked Restart now is pressed through its own endpoint, once, and
-    // only after the answers sent with it were accepted.
+    // only after the answers sent with it were accepted; it is drawn as going
+    // out with them, so the block stays one block throughout.
+    if (sending.length && !await sendAnswers(sending, presses)) return
     for (const entry of presses) void pressRestart(entry)
   }
 
@@ -417,14 +431,15 @@ export default function OwnerRequestsPanel({
     return Boolean(id) && !sending.some(sent => sent.id === id) && view.entries.some(entry => entry.id === id)
   }
 
-  async function sendAnswers(sending) {
+  async function sendAnswers(sending, presses) {
     const cid = local.cid || newCid()
     // The owner still in an unanswered entry keeps the block live;
     // otherwise it minimises on this press.
-    const fold = !inUnansweredEntry(sending)
-    dispatch({ type: 'submit', entries: sending, cid })
+    const fold = !inUnansweredEntry([...sending, ...presses])
+    dispatch({ type: 'submit', entries: [...sending, ...presses], cid })
     try {
-      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid }, { fold })
+      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid },
+        { fold, pressing: presses.map(entry => entry.id) })
     } catch (error) {
       // A lost response whose answers the chat then found recorded is an
       // accepted Submit: never shown unsent, nor resent.
@@ -444,7 +459,7 @@ export default function OwnerRequestsPanel({
     releaseFiles(getFiles().filter(file => sent.has(file.id)))
     restoreFiles(getFiles().filter(file => !sent.has(file.id) && !moved.has(file.id)))
     dispatch({ type: 'submit_ok' })
-    completed(sending)
+    completed([...sending, ...presses])
     moveAside(aside)
     return true
   }
@@ -539,7 +554,7 @@ export default function OwnerRequestsPanel({
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
               : (checklist.includes(entry) ? checklistEntry : answerEntry)({
-                  entry,
+                  entry: { ...entry, ...pressed[entry.id] },
                   details,
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
@@ -761,7 +776,7 @@ export function answerEntry({
   // A pressed restart says so in its option's place, so nothing moves.
   const restartOption = {
     ...RESTART_OPTION,
-    ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
+    ...(state === RESTART_PRESSING || entry.restartStatus === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
     ...(state === RESTART_REQUESTED || entry.restartStatus === RESTART_REQUESTED
       ? { description: 'Requested. Restarts once work finishes.' } : {}),
     ...(restartedNote(entry) ? { description: restartedNote(entry) } : {}),

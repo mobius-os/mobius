@@ -4,9 +4,10 @@ import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import { DraftContext } from './draftContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, MessageApprovalRecord, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlements, ownerRequestsOf, recordPlaces, replyHostAt,
+  questionTracePlaces, closedAwaitingRecord, traceRequests, withoutRecorded, isAnswerRecord, isMessageApproval, isOwnerPendingMessage, OWNER_PIN_RELEASED, ownerPinHolds, ownerPinReducer, ownerBlockAside, ownerBlockPlacement, ownerBlockPresentation, recordedSettlements, ownerRequestsOf, heldPresses, pressOutcomes, withPressesInRecords, recordPlaces, replyHostAt,
   restartPressOutcome, withOwnerBlock, withRecordsInPlace,
 } from './ownerRequests.js'
 import {
@@ -277,7 +278,6 @@ import {
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
-  combineRecoveryHistory,
   serverSnapshotBehindLocal,
   shouldFreezeStreamingReturn,
   startedMessagesFromResponse,
@@ -5070,7 +5070,8 @@ export default function ChatView({
   // The answers on their way are the block's (ownerPinReducer's `sending`)
   // from the press; `fold`: it minimises on the press, unless the owner is
   // still in an unanswered entry.
-  const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
+  // `pressing`: restarts picked in the same Submit, on their way with it.
+  const submitOwnerAnswers = useCallback(async (body, { fold = true, pressing = [] } = {}) => {
     // A turn the answers start lands at the real tail, as a composer send does.
     // Awaited only from a detached window: an attached Submit folds in the
     // press's own frame.
@@ -5081,12 +5082,13 @@ export default function ChatView({
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
     // A held tail keeps its hold until the reply this answer starts renders.
+    const goingOut = [...body.answers.map(item => item.request_id), ...pressing]
     const tailSubmission = endEntryHoldForSubmit({ folds: fold })
     const responseKey = tailSubmission ? `owner-answers:${body.cid}` : null
     if (tailSubmission) {
       dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
     }
-    dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
+    dispatchOwnerPin({ type: 'send', ids: goingOut, folds: fold })
     let data
     try {
       data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, {
@@ -6991,16 +6993,47 @@ export default function ChatView({
     ),
     [recoveryMessages],
   )
-  const displayedMessages = useMemo(
+  // Answering a card starts the turn the moment it is submitted, before the
+  // server acknowledges it; a failed answer ends it and the controls return
+  // in the line the answer kept.
+  const questionPending = questionFollowHandoff != null
+  const ownerTurnStarting = turnActive || questionPending
+  // The requests the block can hold: open, or on their way from Submit.
+  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
+    [ownerRequests, ownerPin.sending])
+  // The pin counts only while it holds one of them (ownerPinHolds).
+  const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
+  // While the owner is in the block, it holds whatever it draws since.
+  const ownerLiveKey = ownerLiveIds.join(' ')
+  useLayoutEffect(() => {
+    if (ownerPin.phase === 'pinned') dispatchOwnerPin({ type: 'hold', ids: ownerLiveIds })
+  }, [ownerPin.phase, ownerLiveKey]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per live set
+  const ownerAside = ownerBlockAside({
+    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
+    running: ownerTurnStarting || stopInFlight,
+    engaged: ownerPinned,
+  })
+  const ownerHeld = useOwnerRequestsHeld(chatId)
+  const ownerPresses = useMemo(() => heldPresses(ownerHeld), [ownerHeld])
+  // The reply where the block still draws questions, beside a press it holds
+  // or not: the one it is pinned at, which a press claims, or its site.
+  const ownerOpenAt = !ownerAside && !ownerRequestsHidden
+    && ownerRequests.some(request => !ownerPresses.some(press => press.id === request.id))
+    ? (ownerPinned && ownerPin.at?.runId) || ownerBlockRunId : undefined
+  const savedMessages = useMemo(
     // The stream may lead its DB mirror; apply its newer parse after history.
     () => projectActiveSteerPrefix(settledMessages, activeSteerPrefix),
     [settledMessages, activeSteerPrefix],
+  )
+  const displayedMessages = useMemo(
+    () => withPressesInRecords(savedMessages, ownerPresses, { openAt: ownerOpenAt }),
+    [savedMessages, ownerPresses, ownerOpenAt],
   )
   // A closed request's record has landed: its trace is the record's now.
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, displayedMessages))
   }, [displayedMessages])
-  const projectedTimeline = usePeerTimeline(
+  const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     // Read beside the transcript, not after it shows: these rows then appear
@@ -7008,13 +7041,6 @@ export default function ChatView({
     !hidden && !provisionalNewChat,
     streamItems,
   )
-  // Settled pause history joins its resume notice only where the projected
-  // timeline draws nothing between them.
-  const peerTimeline = useMemo(() => {
-    const combined = combineRecoveryHistory(projectedTimeline.messages, projectedTimeline)
-    return combined === projectedTimeline.messages
-      ? projectedTimeline : { ...projectedTimeline, messages: combined }
-  }, [projectedTimeline])
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0
@@ -7044,10 +7070,7 @@ export default function ChatView({
     ? -1
     : displayedMessages.findLastIndex(message => !message.hidden)
 
-  // Answering a card starts the turn the moment it is submitted, before the
-  // server acknowledges it; a failed answer ends it and the controls return
-  // in the line the answer kept.
-  const questionPending = questionFollowHandoff != null
+  // The Thinking row a turn shows before its next reply exists.
   const turnStarting = tailTurnActive || questionPending
   // The settled footer reply's end (see replyFooters). It is state set from a
   // committed render's layout effect, so a discarded render cannot name a
@@ -7067,17 +7090,6 @@ export default function ChatView({
     : null
   // Shown words and the block's site belong to the server. Compact
   // transcript tool rows and tab-arrival time have no placement authority.
-  const ownerTurnStarting = turnActive || questionPending
-  // The requests the block can hold: open, or on their way from Submit.
-  const ownerLiveIds = useMemo(() => [...ownerRequests.map(request => request.id), ...ownerPin.sending],
-    [ownerRequests, ownerPin.sending])
-  // The pin counts only while it holds one of them (ownerPinHolds).
-  const ownerPinned = ownerPinHolds(ownerPin, ownerLiveIds)
-  // While the owner is in the block, it holds whatever it draws since.
-  const ownerLiveKey = ownerLiveIds.join(' ')
-  useLayoutEffect(() => {
-    if (ownerPin.phase === 'pinned') dispatchOwnerPin({ type: 'hold', ids: ownerLiveIds })
-  }, [ownerPin.phase, ownerLiveKey]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per live set
   // Where the block sits, one decision every consumer below reads: the
   // panel, the traces, the nudge and the reply footers (ownerBlockPlacement).
   const ownerPinAt = ownerPinned ? ownerPin.at : null
@@ -7091,11 +7103,6 @@ export default function ChatView({
   // A new pin is taken where the block sits unpinned: a pin that no longer
   // holds (a lapsed grace, nothing it held still live) leaves that place.
   const ownerPinFrom = ownerSitePlacement.identity
-  const ownerAside = ownerBlockAside({
-    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
-    running: ownerTurnStarting || stopInFlight,
-    engaged: ownerPinned,
-  })
   const ownerPresentation = ownerBlockPresentation({
     aside: ownerAside, hidden: ownerRequestsHidden, detached: ownerPlacement.detached, sending: ownerPin.sending, folds: ownerPin.folds,
   })
@@ -7307,11 +7314,13 @@ export default function ChatView({
       rowNodeRef={ownerRequestRef}
       presentation={ownerPresentation}
       recorded={ownerRecordedSettlements}
+      pressed={pressOutcomes(savedMessages, ownerPresses)}
     />
   )
   const ownerTracePlaces = questionTracePlaces(
     displayedMessages, ownerRequestsHidden ? [] : traceRequests(ownerRequests, ownerClosedAwaitingRecord, displayedMessages),
-    ownerBlockAt, ownerPresentation, { rootOf: assistantReplyRoot, places: ownerRecordPlaces },
+    ownerBlockAt, ownerPresentation,
+    { rootOf: assistantReplyRoot, places: ownerRecordPlaces, pressed: ownerPresses.map(press => press.id) },
   )
   // An unanswered neighbour of an answered record at its own asking reply
   // belongs AFTER that record, which stands where the block was: saved-data

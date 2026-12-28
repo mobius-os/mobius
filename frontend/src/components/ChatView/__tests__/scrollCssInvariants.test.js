@@ -15,6 +15,15 @@ import { transform } from 'lightningcss'
 
 const dir = dirname(fileURLToPath(import.meta.url))
 const css = readFileSync(join(dir, '..', 'ChatView.css'), 'utf8')
+const src = join(dir, '..', '..', '..')
+
+function cssFiles(folder) {
+  return readdirSync(folder).flatMap((name) => {
+    const path = join(folder, name)
+    if (statSync(path).isDirectory()) return cssFiles(path)
+    return name.endsWith('.css') ? [path] : []
+  })
+}
 
 function ruleBody(selector) {
   const start = css.indexOf(`\n${selector} {`)
@@ -297,13 +306,7 @@ test('the embedded chat zeroes its bottom gap at the one source the foot, fade a
 // in production. Vite's default target still includes Safari 16, so the
 // minifier adds the prefix itself when only the standard property is written.
 test('every blurred surface keeps the standard backdrop-filter after minification', () => {
-  const src = join(dir, '..', '..', '..')
   const targets = { chrome: 107 << 16, edge: 107 << 16, firefox: 104 << 16, safari: 16 << 16 }
-  const cssFiles = (folder) => readdirSync(folder).flatMap((name) => {
-    const path = join(folder, name)
-    if (statSync(path).isDirectory()) return cssFiles(path)
-    return name.endsWith('.css') ? [path] : []
-  })
   const lost = cssFiles(src).flatMap((path) => {
     const built = transform({
       filename: path, code: readFileSync(path), minify: true, targets, errorRecovery: true,
@@ -363,4 +366,15 @@ test('an open wait in the foot keeps its line pinned below while the details scr
 test('only the ungrouped stack pins an open wait line', () => {
   assert.doesNotMatch(css, /\.chat__foot \.chat__wait-card:has\(> \.chat__foot-rise\) > \.chat__wait-line\s*\{/)
   assert.doesNotMatch(css, /\.chat__handoff-group[^{]*\.chat__wait-line\s*\{[^}]*position:\s*sticky/)
+})
+
+// `.card:has(> .x) > :not(.y)` can match any element, so in the built app each
+// Goal or wait row that opened restyled the whole transcript.
+test('no style reaches from a :has() parent to children named only by what they are not', () => {
+  const unnamedChild = /:has\((?:[^()]|\([^()]*\))*\)[^,{}]*[\s>+~]:not\([^{]*/g
+  const found = cssFiles(src).flatMap((path) => {
+    const rules = readFileSync(path, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').match(unnamedChild) || []
+    return rules.map(rule => `${relative(src, path)}: ${rule.trim()}`)
+  })
+  assert.deepEqual(found, [], 'name the children')
 })

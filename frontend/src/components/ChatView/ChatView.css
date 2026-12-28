@@ -2757,6 +2757,8 @@
   padding: 3px 0;
 }
 .chat__recovery-events time { color: var(--muted); font-size: 12px; }
+.chat__recovery-events .chat__recovery-helper { display: block; }
+.chat__recovery-helper .chat__helper-row { margin-inline-start: 0; }
 
 .chat__marker-header {
   display: flex;
@@ -6340,7 +6342,9 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
   }
-  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :not(.chat__wait-line):not(.chat__wait-action) {
+  /* Named, never "all but the line and the action": under :has() that can match
+     anything, so each row that opened restyled the whole transcript. */
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :is(.chat__foot-rise, .chat__wait-error) {
     grid-column: 1 / -1;
   }
   .chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 5px 8px 5px 0; } /* outranks the :root:root spacing-token rule */
