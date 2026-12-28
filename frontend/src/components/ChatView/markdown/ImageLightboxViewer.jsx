@@ -11,13 +11,13 @@ import {
   wheelScrollPans,
   zoomImageAround,
 } from './imageTransform.js'
-import { gallerySwipeTarget, imageDownloadName } from './imageGallery.js'
+import { gallerySwipeTarget, imageDownloadName, isLocalImageSrc } from './imageViewer.js'
 import {
   captureLayoutSpace,
   clientLengthToLayout,
   clientPointToLayout,
 } from '../../../lib/layoutSpace.js'
-import { saveBlobAs } from '../../../lib/saveFile.js'
+import { saveBlobAs, saveFileAs } from '../../../lib/saveFile.js'
 
 function layoutPoint(x, y, space) {
   return clientPointToLayout({ x, y }, space)
@@ -437,11 +437,15 @@ export default function ImageLightboxViewer({
 
   const handleDownload = async () => {
     setDownloadError(false)
+    const name = imageDownloadName(activeItem, location.origin)
+    if (isLocalImageSrc(activeSrc)) {
+      saveFileAs(activeSrc, name)
+      return
+    }
     try {
       const response = await fetch(activeSrc)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const blob = await response.blob()
-      saveBlobAs(blob, imageDownloadName(activeSrc, activeAlt, location.origin))
+      saveBlobAs(await response.blob(), name)
     } catch {
       setDownloadError(true)
       setTimeout(() => setDownloadError(false), 3000)

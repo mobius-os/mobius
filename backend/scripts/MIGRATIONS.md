@@ -37,8 +37,9 @@ require every genuinely pending body to run once in registry order, followed by
 a no-op second pass. Future appends must not require expanding an incident-test
 allowlist. Retain rollback/retry tests and published-history checks.
 
-## Historical recovery procedures
+## The upgrade floor
 
-[The 2026-09-08 cutover](MIGRATION-CUTOVER.md) documents the finite ledger
-normalization and approved retention-audit correction. Its offline converter is
-frozen recovery support for that history, not a pattern for future renames.
+Migrations at or below the upgrade floor (`backend/app/data_floor.py`) are
+deleted once the floor is raised past them; their IDs and ledger rows stay.
+A new database gets their schema from the models and `schema_baseline.py`
+instead. COMPATIBILITY.md, "Raising the upgrade floor", has the steps.

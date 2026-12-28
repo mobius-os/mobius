@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
-# Real-image rollback round trip for per-message transcript storage, release 2.
+# Real-image rollback round trip for per-message transcript storage.
 #
 #   scripts/test-transcript-rollback.sh <previous-image> <candidate-image>
 #
-# Release 1 (migration 0087) made message rows the authority and kept
-# chats.messages as their mirror; the candidate's migration 0123 converts any
-# chat still without rows, keeps bytes the rows cannot reproduce, and retires
-# the column before the server starts. Owners can return to <previous-image>,
-# the newest published release, which serves a database without the column
-# from its rows. The release before message rows cannot read it (its own
-# schema check names the missing column) and is not a rollback target.
+# Owners update from <previous-image>, the newest published release, and can
+# return to it. Both store each message as a row and share one database, so
+# neither may lose or change what the other wrote. Older data is out of scope:
+# the candidate refuses anything below the upgrade floor
+# (backend/app/data_floor.py).
 #
 # Each container gets a fresh /data (its own baked code) and shares only
 # /data/db, so every step reads and writes with that release's own code
 # (scripts/transcript_rollback_probe.py runs inside it).
 #
-# 1. the release before message rows seeds typed, bulk, damaged and
-#    tombstoned chats, all without rows.
-# 2. candidate: every transcript is exact once it serves, the damaged bytes
-#    are kept; then it writes through writer commands.
+# 1. <previous-image> seeds typed, bulk, damaged and tombstoned chats.
+# 2. the candidate reads every transcript exactly as seeded, then writes
+#    through writer commands.
 # 3. <previous-image> reads every chat exactly as the candidate left it, then
 #    writes through its own rows.
 # 4. nothing it wrote is left without rows, and its purge left nothing.
@@ -52,6 +49,7 @@ fail() {
 }
 
 start() {  # <image>
+  local refusal
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" --init --restart no \
     -v "$db_volume:/data/db" \
@@ -63,6 +61,10 @@ start() {  # <image>
   until docker exec "$name" curl -fsS -o /dev/null http://127.0.0.1:8000/api/ready 2>/dev/null; do
     [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] \
       || fail "the $1 container stopped before it was ready"
+    # A server that refuses its database keeps running and never becomes ready.
+    refusal=$(docker exec "$name" curl -fsS http://127.0.0.1:8000/api/version 2>/dev/null \
+      | python3 -c 'import json, sys; print(json.load(sys.stdin).get("degraded_reason") or "")' 2>/dev/null) || refusal=""
+    [ -z "$refusal" ] || fail "the $1 container refuses to serve: $refusal"
     sleep 1
   done
   # A fresh /data seeds its checkout from the image, so the served code must
@@ -112,33 +114,17 @@ PY
 
 docker volume create "$db_volume" >/dev/null
 
-conversion=$(git -C "$ROOT" log --first-parent --diff-filter=A --format=%H -- backend/app/transcript_rows.py | tail -1)
-[ -n "$conversion" ] || fail "cannot find the release that introduced message rows"
-BEFORE_ROWS="${LATEST%%:*}:sha-$(git -C "$ROOT" rev-parse "$conversion^")"
-"$ROOT/scripts/docker-pull.sh" -q "$BEFORE_ROWS" >/dev/null || fail "cannot pull $BEFORE_ROWS"
-
-echo "1. the release before message rows ($BEFORE_ROWS) seeds history"
+echo "1. $LATEST seeds history"
 round=1
-start "$BEFORE_ROWS"
+start "$LATEST"
 probe seed >/dev/null
 probe dump > "$work/seeded.json"
 docker stop "$name" >/dev/null
 
-echo "2. candidate converts every chat and retires the legacy column before it serves"
+echo "2. the candidate reads every chat as seeded and writes"
 start "$CANDIDATE"
-[ "$(probe pending)" = '{"pending": 0}' ] || fail "the candidate served before converting every chat"
-probe dump > "$work/converted.json"
-python3 - "$work/seeded.json" "$work/converted.json" <<'PY' || fail "conversion changed a transcript"
-import json, sys
-seeded, converted = (json.load(open(p)) for p in sys.argv[1:])
-placeholder = converted.pop("damaged")["messages"]
-seeded.pop("damaged")
-assert placeholder and placeholder[0].get("transcript_damage") is True, placeholder
-text = lambda d: {k: json.dumps(v, sort_keys=True) for k, v in d.items()}
-seeded, converted = text(seeded), text(converted)
-assert seeded == converted, sorted(k for k in seeded if seeded[k] != converted.get(k))[:5]
-PY
-[ "$(probe damage)" = '{"damaged": "{not json"}' ] || fail "the damaged chat's original bytes were not kept"
+probe dump > "$work/upgraded.json"
+same "the candidate sees the previous release's transcripts" "$work/seeded.json" "$work/upgraded.json"
 probe write-new >/dev/null
 probe dump > "$work/candidate.json"
 docker stop "$name" >/dev/null
