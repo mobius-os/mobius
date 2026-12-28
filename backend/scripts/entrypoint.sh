@@ -724,6 +724,8 @@ done
 # Stored outside /data/shared/ so it's not accessible via the storage API.
 # Token lifetime is 90 days; auto-regenerated when within 30 days of expiry.
 # Only runs after first-time setup (requires an owner to exist).
+# The script is one double-quoted shell string: a double quote inside it, even
+# in a comment, ends it there and the rest never runs.
 _token=$(
   cd "$_serve_workdir" || exit 1
   $_env_scrub timeout 15 python3 -c "
@@ -757,7 +759,7 @@ if not owner:
     exit(0)
 
 # Check if existing token is still valid with more than 30 days remaining
-# AND not revoked. A "sign out everywhere" bumps owner.token_epoch, which
+# AND not revoked. Signing out everywhere bumps owner.token_epoch, which
 # strands the on-disk service token even though it hasn't expired — so we
 # re-mint when the stored token's epoch is behind the owner's current one.
 # This restart is the documented refresh path for the service token after
