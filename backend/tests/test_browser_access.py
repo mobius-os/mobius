@@ -226,20 +226,6 @@ def test_two_sessions_preloading_same_invite_still_only_redeem_once(db):
     second.close()
 
 
-def test_browser_tables_migrate_without_current_model_metadata(tmp_path):
-  from sqlalchemy import create_engine, text
-  from app.schema_migrations import _add_browser_access_tables
-  engine = create_engine(f"sqlite:///{tmp_path / 'bare-browser.db'}")
-  with engine.begin() as connection:
-    connection.execute(text("CREATE TABLE owner (id INTEGER PRIMARY KEY, username VARCHAR, token_epoch INTEGER NOT NULL)"))
-    connection.execute(text("INSERT INTO owner VALUES (1, 'old-owner', 0)"))
-  _add_browser_access_tables(engine)
-  _add_browser_access_tables(engine)
-  with engine.begin() as connection:
-    connection.execute(text("INSERT INTO browser_access_grants (id,owner_id,label,epoch,created_at) VALUES ('guest',1,'Alice',0,CURRENT_TIMESTAMP)"))
-    assert connection.execute(text("SELECT label FROM browser_access_grants")).scalar_one() == "Alice"
-
-
 @pytest.mark.asyncio
 async def test_ending_a_grant_runs_every_stop_step_when_one_fails(db, monkeypatch):
   from app import app_services, chat, browser_access

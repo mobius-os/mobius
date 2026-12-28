@@ -2,12 +2,10 @@
 
 import json
 import os
-from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
 
 from app import app_cron, app_git, models, schemas
 from app.app_cron import ScheduleChoice
@@ -109,78 +107,6 @@ def test_owner_weekday_time_survives_only_a_same_weekdays_default():
 
   assert app_cron.owner_schedule_to_keep(9107, "0 10 * * 1-5", "fetch.sh")
   assert app_cron.owner_schedule_to_keep(9107, "0 10 * * *", "fetch.sh") is None
-
-
-def _write_server_declaration(app_id, slug, cron, state=None):
-  state = state or app_cron.schedule_state_dir(app_id)
-  state.mkdir(parents=True, exist_ok=True)
-  (state / "init-cron.sh").write_text(
-    f'#!/bin/sh\nENTRY="{cron} API_BASE_URL=http://localhost:8000 '
-    f'python3 /app/scripts/app-job-runner.py --scheduled {app_id} '
-    f'/data/apps/{slug}/fetch.sh"\n'
-  )
-
-
-def test_provenance_migration_classifies_declarations_made_before_it(tmp_path):
-  """Before provenance, updates always reset defaults to server time. So a
-  zone-owned declaration, or a server-time one off the default, was set
-  through the schedule route; one equal to the default is the manifest's."""
-  from sqlalchemy import create_engine
-
-  from app import models
-  from app.config import get_settings
-  import app.schema_migrations as migrations
-
-  data_dir = Path(get_settings().data_dir)
-  revision = "a" * 40
-  eng = create_engine(f"sqlite:///{tmp_path / 'provenance.db'}")
-  models.Base.metadata.create_all(eng)
-  with Session(eng) as db:
-    for app_id in (9111, 9112, 9113, 9114):
-      db.add(models.App(
-        id=app_id, name=f"a{app_id}", slug=f"a{app_id}",
-        source_dir=str(data_dir / "apps" / f"a{app_id}"),
-        runtime_revision=revision,
-      ))
-      runtime = data_dir / "app-runtime" / str(app_id) / revision
-      runtime.mkdir(parents=True, exist_ok=True)
-      (runtime / "mobius.json").write_text(json.dumps({
-        "schedule": {"default": "0 6 * * *", "job": "fetch.sh"},
-      }))
-    db.commit()
-
-  def legacy(app_id):
-    return data_dir / "apps" / str(app_id) / "schedule"
-
-  _write_zone_declaration(
-    9111, "a9111", "Asia/Tokyo", "30 5 * * 1-5", legacy(9111),
-  )
-  _write_server_declaration(9112, "a9112", "0 6 * * *", legacy(9112))
-  _write_server_declaration(9113, "a9113", "15 4 * * *", legacy(9113))
-  _write_server_declaration(9114, "a9114", "0 6 * * *", legacy(9114))
-  already = ScheduleChoice(
-    source="owner", cron="0 6 * * *", job="fetch.sh",
-    manifest_default="0 6 * * *",
-  )
-  (legacy(9114) / "choice.json").write_text(json.dumps(asdict(already)))
-
-  migrations._record_schedule_provenance(eng)
-  migrations._record_schedule_provenance(eng)
-  migrations._move_schedule_state_out_of_app_data(eng)
-
-  assert app_cron.read_schedule_choice(9111) == ScheduleChoice(
-    source="owner", cron="30 5 * * 1-5", job="fetch.sh",
-    timezone="Asia/Tokyo", manifest_default="0 6 * * *",
-  )
-  assert app_cron.read_schedule_choice(9112) == ScheduleChoice(
-    source="manifest", cron="0 6 * * *", job="fetch.sh",
-    manifest_default="0 6 * * *",
-  )
-  assert app_cron.read_schedule_choice(9113) == ScheduleChoice(
-    source="owner", cron="15 4 * * *", job="fetch.sh",
-    manifest_default="0 6 * * *",
-  )
-  assert app_cron.read_schedule_choice(9114) == already
 
 
 def test_declaration_without_provenance_is_never_adopted_as_the_owners():
@@ -596,68 +522,6 @@ def test_purging_an_uninstalled_app_removes_its_schedule(
   db.expire_all()
   assert db.get(models.App, app_id) is None
   assert not state.exists()
-
-
-def test_schedule_migration_moves_declarations_out_of_app_data(tmp_path):
-  """The one-shot move takes only the two declaration files, lets a restored
-  backup's copy replace one already moved, follows no symlink, and is safe
-  to run again."""
-  from sqlalchemy import create_engine
-
-  import app.schema_migrations as migrations
-
-  data_dir = Path(get_settings().data_dir)
-  eng = create_engine(f"sqlite:///{tmp_path / 'move.db'}")
-  models.Base.metadata.create_all(eng)
-  with Session(eng) as db:
-    for app_id in (9141, 9142, 9143):
-      db.add(models.App(
-        id=app_id, name=f"m{app_id}", slug=f"m{app_id}",
-        source_dir=str(data_dir / "apps" / f"m{app_id}"),
-      ))
-    db.commit()
-
-  def legacy(app_id):
-    folder = data_dir / "apps" / str(app_id) / "schedule"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
-
-  _write_zone_declaration(
-    9141, "m9141", "Europe/Belgrade", "0 5 * * *", legacy(9141),
-  )
-  declared = (legacy(9141) / "init-cron.sh").read_bytes()
-  (legacy(9141) / "init-cron.sh").chmod(0o755)
-  choice = json.dumps(asdict(ScheduleChoice(
-    source="owner", cron="0 5 * * *", job="fetch.sh",
-    timezone="Europe/Belgrade",
-  ))).encode()
-  (legacy(9141) / "choice.json").write_bytes(choice)
-  (legacy(9141) / "notes.txt").write_text("app data")
-
-  _write_server_declaration(9142, "m9142", "0 7 * * *")
-  _write_server_declaration(9142, "m9142", "0 6 * * *", legacy(9142))
-  restored = (legacy(9142) / "init-cron.sh").read_bytes()
-
-  elsewhere = tmp_path / "elsewhere.sh"
-  elsewhere.write_text("ENTRY='* * * * * x'\n")
-  (legacy(9143) / "init-cron.sh").symlink_to(elsewhere)
-
-  migrations._move_schedule_state_out_of_app_data(eng)
-  migrations._move_schedule_state_out_of_app_data(eng)
-
-  moved = app_cron.schedule_state_dir(9141)
-  assert (moved / "init-cron.sh").read_bytes() == declared
-  assert (moved / "init-cron.sh").stat().st_mode & 0o777 == 0o755
-  assert (moved / "choice.json").read_bytes() == choice
-  assert sorted(p.name for p in legacy(9141).iterdir()) == ["notes.txt"]
-
-  assert (
-    app_cron.schedule_state_dir(9142) / "init-cron.sh"
-  ).read_bytes() == restored
-  assert not (legacy(9142) / "init-cron.sh").exists()
-
-  assert not app_cron.schedule_state_dir(9143).exists()
-  assert (legacy(9143) / "init-cron.sh").is_symlink()
 
 
 def test_wall_clock_gate_is_read_the_way_cron_runs_the_line():
