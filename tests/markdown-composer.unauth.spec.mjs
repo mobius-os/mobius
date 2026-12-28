@@ -292,13 +292,20 @@ test.describe('Android Chrome', () => {
 
 test('composition confirmation cannot send a desktop draft', async ({ page }) => {
   const editor = await open(page)
+  const submissions = () => page.evaluate(() => window.composerFixture.submissions)
   await page.keyboard.insertText('draft')
-  await editor.dispatchEvent('compositionstart', { data: '' })
-  await page.keyboard.insertText('漢')
-  await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true })
-  expect(await page.evaluate(() => window.composerFixture.submissions)).toEqual([])
-  await editor.dispatchEvent('compositionend', { data: '漢' })
+  // A real composition: hand-dispatched events contradict each other about
+  // whether one is running, and the editor believes them.
+  const ime = await page.context().newCDPSession(page)
+  await ime.send('Input.imeSetComposition', { text: '漢', selectionStart: 1, selectionEnd: 1 })
+  await ime.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+  expect(await submissions()).toEqual([])
+  await ime.send('Input.insertText', { text: '漢' })
   await expect.poll(() => text(page)).toBe('draft漢')
+  // Safari can report the confirming key after the composition has ended. Only
+  // sending is checked: the editor drops this key's new line in Safari alone.
+  await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229 })
+  expect(await submissions()).toEqual([])
 })
 
 test('touch Enter and composition do not submit; mobile spellcheck remains disabled', async ({ page }) => {
@@ -351,18 +358,24 @@ test('foreground reconciliation collapses stale empty-editor geometry', async ({
 })
 
 // Controls retain their own column; text rows never wrap around the action button.
-for (const width of [390, 900]) {
+// The field and Brain share one height: 44px on a phone, 40px wider (the shell's
+// desktop density step, absent here, scales that again from 1024px).
+for (const { width, field, pad, brainGlyph } of [
+  { width: 390, field: '44px', pad: '3px', brainGlyph: '34px' },
+  { width: 900, field: '40px', pad: '1px', brainGlyph: '33px' },
+]) {
   test(`original single-row composer keeps controls beside the text at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 })
     const editor = await open(page)
     const pill = page.locator('.chat__pill')
     await expect(editor).toHaveCSS('font-size', '16px')
-    await expect(pill).toHaveCSS('height', '50px')
-    await expect(pill).toHaveCSS('padding-top', '4px')
-    await expect(pill).toHaveCSS('padding-bottom', '4px')
-    await expect(page.locator('.chat__action')).toHaveCSS('width', '40px')
-    await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', '48px')
-    await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', '38px')
+    await expect(pill).toHaveCSS('height', field)
+    await expect(pill).toHaveCSS('padding-top', pad)
+    await expect(pill).toHaveCSS('padding-bottom', pad)
+    await expect(page.locator('.chat__action')).toHaveCSS('width', '36px')
+    await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', field)
+    await expect(page.locator('.chat__brain-usage')).toHaveCSS('height', field)
+    await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', brainGlyph)
     await page.keyboard.insertText('A longer draft that wraps beside the action button. '.repeat(8))
     const layout = await editor.evaluate(element => {
       const action = element.closest('.chat__input-line').querySelector('.chat__action').getBoundingClientRect()
@@ -385,7 +398,7 @@ for (const width of [390, 900]) {
     expect(layout.right).toBeLessThan(layout.actionLeft)
     for (let i = 1; i < layout.tops.length; i++) expect(layout.tops[i] - layout.tops[i-1]).toBeCloseTo(23.2, 1)
     await page.evaluate(() => window.composerFixture.replace(''))
-    await expect(pill).toHaveCSS('height', '50px')
+    await expect(pill).toHaveCSS('height', field)
   })
 }
 

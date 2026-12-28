@@ -179,8 +179,8 @@ function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
 
 function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
 
-// A member's read-only view of who is in the project, and (for a link
-// member) the way to leave it, which asks first.
+// A member's read-only view of who is in the project, and the way to leave it,
+// which asks first.
 function MemberPeople({ people, onLeave = null }) {
   return <>
     {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
@@ -216,7 +216,7 @@ export default function ProjectSettings({
   onSection,
   onRename = null,
   onDelete = null,
-  // A link member leaving the project (it asks first): People offers it.
+  // A member leaving the project (it asks first): People offers it.
   onLeave = null,
   // People and GitHub belong to the project's own owner, not a live copy.
   canShare = true,

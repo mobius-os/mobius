@@ -71,6 +71,7 @@ for path in \
     frontend/scripts/precache-policy.mjs frontend/scripts/check-js-syntax.mjs \
     frontend/scripts/postcss-desktop-density.mjs frontend/src/lib/desktopDensity.js \
     frontend/scripts/shell-preload.mjs frontend/scripts/check-bundle-budget.mjs \
+    frontend/scripts/public-file-revisions.mjs \
     frontend/src/lib/speech/speechWorkerAsset.js \
     frontend/src/lib/speech/speechPitchAsset.js \
     frontend/src/lib/__tests__/ssrRenderServer.mjs; do

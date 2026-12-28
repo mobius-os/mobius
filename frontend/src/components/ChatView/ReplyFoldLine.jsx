@@ -1,55 +1,36 @@
-/* A reply's one quiet line (AssistantReply's ReplyFoldContext), the same
-   element live and finished, so an opened line stays open when the run ends.
-   Running, only its label counts up:
-   each second for the first minute, then each minute, paused while the tab is
-   hidden. The label is plain text, never a live region, and the button's name
-   leaves the time out, so a focused button is not read again each second. */
-import { useContext, useEffect, useState } from 'react'
+/* A finished reply's one block (activityGrouping.foldFinishedReply): a quiet
+   line saying how long the agent worked, and under it, once opened, all the
+   work in the order it happened. */
+import { useId } from 'react'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
-import { replyFoldLabel, replyFoldTick } from './activityGrouping.js'
-import { ReplyFoldLineContext } from './replyFoldContext.js'
+import { replyFoldLabel } from './activityGrouping.js'
+import { preserveTogglePosition } from './preserveTogglePosition.js'
 
-function useClock(running, startedAt) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!running) return undefined
-    let timer = null
-    const tick = () => {
-      clearTimeout(timer)
-      if (document.hidden) return
-      const time = Date.now()
-      setNow(time)
-      timer = setTimeout(tick, replyFoldTick(startedAt, time) + 20)
-    }
-    tick()
-    document.addEventListener('visibilitychange', tick)
-    return () => {
-      clearTimeout(timer)
-      document.removeEventListener('visibilitychange', tick)
-    }
-  }, [running, startedAt])
-  return now
-}
-
-export default function ReplyFoldLine() {
-  const fold = useContext(ReplyFoldLineContext)
-  const plan = fold.plan
-  const running = plan.live && !plan.waiting && Number.isFinite(plan.startedAt)
-  const now = useClock(running, plan.startedAt)
-  const label = replyFoldLabel(plan, now)
+export default function ReplyFoldLine({ plan, open, onToggle, children }) {
+  const bodyId = useId()
+  const label = replyFoldLabel(plan)
   return (
-    <div className="chat__tools chat__reply-fold">
-      <div className={`chat__activity chat__activity--${running ? 'running' : 'done'}`}>
-        <ActivityLineHeader
-          text={label}
-          ariaLabel={running ? replyFoldLabel({ ...plan, startedAt: undefined }) : label}
-          displayState={running ? 'running' : 'done'}
-          iconKind="work"
-          interactive
-          open={fold.open}
-          onToggle={event => fold.toggle(event.currentTarget)}
-        />
+    <>
+      <div className="chat__tools chat__reply-fold">
+        <div className="chat__activity chat__activity--done">
+          <ActivityLineHeader
+            text={label}
+            ariaLabel={label}
+            displayState="done"
+            iconKind="work"
+            interactive
+            open={open}
+            controlsId={bodyId}
+            onToggle={event => {
+              // The line stays under the reader's finger; its body's `hidden`
+              // marks the commit.
+              preserveTogglePosition(event.currentTarget, document.getElementById(bodyId))
+              onToggle()
+            }}
+          />
+        </div>
       </div>
-    </div>
+      <ul id={bodyId} className="chat__reply-fold-body" hidden={!open}>{open && children}</ul>
+    </>
   )
 }

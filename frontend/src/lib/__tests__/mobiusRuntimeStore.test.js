@@ -55,6 +55,7 @@ test('runtime publishes additive feature markers for version-skew-safe app fallb
   assert.equal(runtimeFeatures.authoritativeVersionedReads, true)
   assert.equal(runtimeFeatures.idleDocument, true)
   assert.equal(runtimeFeatures.frameVisibility, true)
+  assert.equal(runtimeFeatures.settingsUpdates, true)
   assert.equal(Object.isFrozen(runtimeFeatures), true)
 })
 
@@ -1107,6 +1108,32 @@ test('subscribe() fires the initial value, then again on every set()', async () 
   // here with no fixed delay.
   await s.set('a.json', { v: 3 })
   assert.deepEqual(seen, [{ v: 0 }, { v: 1 }, { v: 2 }])
+})
+
+test('a save in one open copy of an app reaches the other copies, once', async () => {
+  const { server } = freshEnv()
+  const [here, there] = [await newStorage(), await newStorage()]
+  const seen = []
+  const other = []
+  const unsub = there.subscribe('a.json', (v) => seen.push(v))
+  const stop = (await newStorage('2')).subscribe('a.json', (v) => other.push(v))
+  await waitFor(() => seen.length >= 1 && other.length >= 1)
+  const reads = () => server.log.filter(entry => entry.method === 'GET').length
+  const before = reads()
+
+  await here.set('a.json', { v: 1 })
+  await waitFor(() => seen.length >= 2)
+  await here.remove('a.json')
+  await waitFor(() => seen.length >= 3)
+  assert.deepEqual(seen, [null, { v: 1 }, null])
+  assert.deepEqual(other, [null], 'another app hears nothing')
+  assert.equal(reads(), before, 'the other copies read the shared cache, not the server')
+  unsub()
+  stop()
+  // A copy that closed mid-save must still let its write finish.
+  const saving = here.set('b.json', { v: 1 })
+  here._destroy()
+  await saving
 })
 
 test('subscribe() initial fires null on an absent path, then on remove() fires null', async () => {

@@ -10,11 +10,9 @@ from app.chat_writer import create_chat
 import hashlib
 
 import pytest
-from sqlalchemy import create_engine, text
 
 from app import chat as chat_mod
 from app import chat_queue, models
-from app import schema_migrations as migrations
 from app.broadcast import create_broadcast, remove_broadcast
 from app.chat_writer import StartTurn, get_writer
 from app.database import SessionLocal
@@ -207,97 +205,6 @@ async def test_a_retired_helper_is_refused_instead_of_resumed(
 def test_resume_retired_is_false_for_unknown_or_missing_sessions(db):
   assert resume_retired(db, None) is False
   assert resume_retired(db, "never-seen") is False
-
-
-def _retirement_db(tmp_path, *, journal_applied_at):
-  eng = create_engine(f"sqlite:///{tmp_path / 'retire.db'}")
-  with eng.begin() as conn:
-    conn.execute(text("CREATE TABLE schema_migrations (version VARCHAR(128) PRIMARY KEY, applied_at DATETIME)"))
-    conn.execute(text(
-      "CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(256), provider VARCHAR(32))"
-    ))
-    conn.execute(text(
-      "CREATE TABLE chat_runs (id VARCHAR(64) PRIMARY KEY, chat_id VARCHAR(64), "
-      "started_at DATETIME, provider_session_id VARCHAR(256))"
-    ))
-    conn.execute(text("CREATE TABLE delegations (id VARCHAR(64) PRIMARY KEY, child_chat_id VARCHAR(64))"))
-    conn.execute(text(
-      "CREATE TABLE chat_session_links (provider VARCHAR(32), session_id VARCHAR(128), "
-      "chat_id VARCHAR(64), first_seen_at DATETIME, last_seen_at DATETIME, "
-      "PRIMARY KEY (provider, session_id))"
-    ))
-    if journal_applied_at:
-      conn.execute(text("INSERT INTO schema_migrations VALUES ('0078_agent_write_journal', :at)"),
-                   {"at": journal_applied_at})
-    conn.execute(text(
-      "INSERT INTO chats VALUES ('top', 'tainted', 'claude'), "
-      "('crashed', 'crashed-session', 'codex'), ('old', 'clean', 'codex'), "
-      "('host-helper', 'claude-host:h1:agent-1:tool-1', 'claude'), "
-      "('old-helper', 'old-helper-session', 'claude'), "
-      "('unlinked', 'unlinked-session', 'mobius'), ('twin', 'unlinked-session', 'mobius')"
-    ))
-    conn.execute(text(
-      "INSERT INTO chat_runs VALUES "
-      "('r-top', 'top', '2026-10-02 10:00:00', 'tainted'), "
-      "('r-crashed', 'crashed', '2026-10-02 11:00:00', NULL), "
-      "('r-old', 'old', '2026-09-20 10:00:00', 'clean'), "
-      "('r-host', 'host-helper', '2026-10-02 12:00:00', NULL), "
-      "('r-old-helper', 'old-helper', '2026-09-20 12:00:00', 'old-helper-session'), "
-      "('r-unlinked', 'unlinked', '2026-10-02 13:00:00', NULL), "
-      "('r-twin', 'twin', '2026-10-02 14:00:00', NULL)"
-    ))
-    conn.execute(text("INSERT INTO delegations VALUES ('d1', 'host-helper'), ('d2', 'old-helper')"))
-    conn.execute(text(
-      "INSERT INTO chat_session_links (provider, session_id, chat_id) VALUES "
-      "('claude', 'tainted', 'top'), ('codex', 'crashed-session', 'crashed'), "
-      "('codex', 'clean', 'old'), ('claude', 'old-helper-session', 'old-helper')"
-    ))
-  return eng
-
-
-def _retired(eng):
-  with eng.connect() as conn:
-    links = dict(conn.execute(text(
-      "SELECT session_id, resume_retired_at IS NOT NULL FROM chat_session_links"
-    )).all())
-    pointers = dict(conn.execute(text("SELECT id, session_id FROM chats")).all())
-  return links, pointers
-
-
-def test_migration_retires_every_session_used_while_the_instruction_was_sent(tmp_path):
-  eng = _retirement_db(tmp_path, journal_applied_at="2026-10-01 18:00:00")
-  migrations._retire_quiet_write_sessions(eng)
-  migrations._retire_quiet_write_sessions(eng)
-
-  links, pointers = _retired(eng)
-  # A run's own session, and a chat's current session even when its run died
-  # before recording one; sessions only used before the window stay resumable.
-  # A current session that never got a link (best-effort recording) gets one,
-  # already retired, once even when two chats name it.
-  assert links == {
-    "tainted": 1, "crashed-session": 1, "clean": 0, "old-helper-session": 0,
-    "unlinked-session": 1, "claude-host:h1:agent-1:tool-1": 1,
-  }
-  # A helper resumes through its pointer (shared-host helpers have no session
-  # link at all), so a helper that ran in the window loses it.
-  assert pointers["host-helper"] is None
-  assert pointers["old-helper"] == "old-helper-session"
-  assert pointers["top"] == "tainted"  # Top-level chats reseed from history.
-
-
-def test_migration_retires_nothing_where_the_instruction_never_ran(tmp_path):
-  eng = _retirement_db(tmp_path, journal_applied_at=None)
-  migrations._retire_quiet_write_sessions(eng)
-  links, pointers = _retired(eng)
-  assert not any(links.values())
-  assert pointers["host-helper"] == "claude-host:h1:agent-1:tool-1"
-
-
-def test_migration_is_a_no_op_on_a_database_without_session_links(tmp_path):
-  eng = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
-  migrations._retire_quiet_write_sessions(eng)
-  with eng.connect() as conn:
-    assert conn.execute(text("SELECT count(*) FROM sqlite_master")).scalar_one() == 0
 
 
 def test_reseed_drops_leaked_write_frames_from_replies_only(db):

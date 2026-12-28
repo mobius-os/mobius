@@ -63,6 +63,7 @@ const BLOCK_TAGS = new Set([
   'p', 'ul', 'ol', 'li', 'pre', 'blockquote', 'table', 'hr',
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div',
 ])
+const INLINE_FORMAT_TAGS = new Set(['strong', 'b', 'em', 'i', 'del', 's'])
 
 /** Join serialized children, starting a block on its own line when it follows
  * inline text in the same parent (a list item's text and its nested list).
@@ -174,8 +175,9 @@ function ignoredElement(node) {
     || classHas(node, 'md-code-copy')
     || classHas(node, 'chat__cursor')
     || classHas(node, 'katex-html')
-    || classHas(node, 'spoken')
+    || classHas(node, 'app-extra-frame')
     || classHas(node, 'md-live__by')
+    || classHas(node, 'app-extras-reply')
   )
 }
 
@@ -241,6 +243,20 @@ export function markdownFromFragment(node) {
   return markdownNode(node).trim()
 }
 
+/** Whether a link shows only its own web address and stands alone, so that the
+ * bare address links to the same place again. Anything but a space or a line
+ * break beside it could become part of a bare address, a wrapping emphasis
+ * marker too, and parentheses can end one early: those stay a full link. */
+function isBareAddress(node, href) {
+  if (node.textContent !== href || !/^https?:\/\/[^\s<()]*[\p{L}\p{N}/#=-]$/u.test(href)) return false
+  if (INLINE_FORMAT_TAGS.has(tagOf(node.parentNode))) return false
+  const siblings = childrenOf(node.parentNode)
+  const at = siblings.indexOf(node)
+  const isClear = (sibling, space) => !sibling || tagOf(sibling) === 'br'
+    || (sibling.nodeType === TEXT_NODE && space.test(sibling.textContent))
+  return isClear(siblings[at - 1], /\s$/) && isClear(siblings[at + 1], /^\s/)
+}
+
 function markdownNode(node, linePrefix = '') {
   if (!node) return ''
   if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
@@ -278,10 +294,14 @@ function markdownNode(node, linePrefix = '') {
     return `${fence}${language}\n${value.replace(/\n$/, '')}\n${fence}\n\n`
   }
   if (tag === 'a') {
+    // A file chip shows a short name; what it stands for is the full path.
+    const file = node.getAttribute?.('data-file-path')
+    if (file) return inlineCode(file)
     const label = childMarkdown()
     const href = node.getAttribute?.('href') || ''
     if (!href) return label
     const title = node.getAttribute?.('title')
+    if (!title && isBareAddress(node, href)) return href
     return `[${label}](${href}${title ? ` "${title.replace(/"/g, '\\"')}"` : ''})`
   }
   if (tag === 'img') {
@@ -339,6 +359,7 @@ function plainNode(node) {
     return `${code?.textContent ?? node.textContent ?? ''}\n\n`
   }
   if (tag === 'img') return node.getAttribute?.('alt') || ''
+  if (tag === 'a' && node.getAttribute?.('data-file-path')) return node.getAttribute('data-file-path')
   if (tag === 'blockquote') {
     return `${children().trim().split('\n').map(line => `> ${line}`).join('\n')}\n\n`
   }
@@ -457,6 +478,7 @@ export function markdownClipboardHtml(markdown, plainText) {
 
 /** React onCopy handler used by the message-level Markdown copy surface. */
 export function copyMarkdownSelection(event, markdownForBlock) {
+  if (event.defaultPrevented) return false // a surface inside this one copied it
   const selection = event.currentTarget?.ownerDocument?.getSelection?.()
   const payload = selectedMarkdownPayload(event.currentTarget, selection, markdownForBlock)
   if (!payload || !event.clipboardData) return false

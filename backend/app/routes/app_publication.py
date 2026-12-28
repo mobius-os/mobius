@@ -244,6 +244,47 @@ async def _revoke_app_publish_tokens(
                     token, exc)
 
 
+def live_publications_in_folder(
+  settings,
+  app_id: int,
+  app_gen: str,
+  folder: PurePosixPath,
+) -> list[PublicationRecord]:
+  """The live generation's project publications in ``folder``.
+
+  That is the publication of ``folder`` itself or of any project inside it.
+
+  A published page is served from a snapshot outside app storage, so removing
+  ``projects/<id>`` alone would leave its public link live with nothing behind
+  it. Storage revokes these (``revoke_publications``) before a folder leaves
+  its path, holding ``app_storage_lock(app_id)``, the lock publish takes, so
+  no publish of the same project can interleave.
+  """
+  parts = folder.parts
+  if not parts or parts[0] != "projects" or len(parts) > 2:
+    return []
+  return [
+    record for record in _registry_records_for_app(settings, app_id)
+    if record.project_id is not None
+    and record.state != "revoked"
+    and record.app_gen == app_gen
+    and (len(parts) == 1 or record.project_id == parts[1])
+  ]
+
+
+async def revoke_publications(
+  settings, app_id: int, app_gen: str, records: list[PublicationRecord],
+) -> bool:
+  """Revoke each record's link; False when any is still live."""
+  revoked = True
+  for record in records:
+    if not await _revoke_publish_token(
+      settings, app_id, app_gen, record.token, record.project_id,
+    ):
+      revoked = False
+  return revoked
+
+
 @router.api_route(
   "/{app_id}/artifact-data/{artifact_id}",
   methods=["GET"],

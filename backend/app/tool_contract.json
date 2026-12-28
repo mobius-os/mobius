@@ -1,6 +1,6 @@
 {
- "revision": 6,
- "digest": "5472ffd2ab897fd6f36f6d5ccdeaf4a5d959ffba35e017bd4c29f0cc75e4a1eb",
+ "revision": 8,
+ "digest": "cb947020e704746afddd6c755d3eaf9e32cb08e2b894635da44f49acf0b9f801",
  "tools": [
   {
    "name": "spawn_agent",
@@ -619,7 +619,7 @@
   },
   {
    "name": "open_item",
-   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page) or mobius-models (Möbius credit and models) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
+   "description": "Open an app (numeric id) or a chat in the owner's live workspace beside this chat. activation defaults to background; use foreground only when the owner just asked to open that exact item. kind settings is always foreground and instead takes the owner to Settings, focused on section id ai-providers, background-agents, customization (colors and layout, and whether the agent may change Möbius itself), github, google (Gmail, Calendar and Drive), keys, models, mobius-account (the Möbius account page), mobius-models (Möbius credit and models) or updates (Möbius's own updates) (omit id for Settings itself); use it when they asked to see it or accepted your offer to open it. It only navigates: signing in, entering credentials and every other change there stay their own taps. It is live-only and never stored, so pair it with notify_owner when they may be away. Say it is open in their workspace; never describe the layout.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -1131,7 +1131,7 @@
   },
   {
    "name": "claim_agent_work",
-   "description": "Atomically claim convergent work that needs no owner approval (an owner_input approval claims its own work_key). The first chat wins; a later caller gets the owner; a Goal follows that exact acquisition only when the response confirms a dependency was created. That Goal resumes when eligible on completion or release, without polling or a peer interrupt. A helper or Goal-less chat cannot own that automatic follow. Do not duplicate claimed work. Transfer only for a specific strong reason, naming the observed owner in expected_owner_chat_id; transfer never grants owner authority. Use canonical lowercase keys such as github:mobius-os/mobius:pr:1079:3134e050:merge.",
+   "description": "Atomically claim convergent work that needs no owner approval (an owner_input approval claims its own work_key). The first chat wins; a later caller gets the owner; a Goal follows that exact acquisition only when the response confirms a dependency was created. That Goal resumes when eligible on completion or release, without polling or a peer interrupt. A helper or Goal-less chat cannot own that automatic follow. Do not duplicate claimed work. Transfer only for a specific strong reason, naming the observed owner in expected_owner_chat_id; transfer never grants owner authority. Use canonical lowercase keys such as github:mobius-os/mobius:pr:1079:3134e050:review.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

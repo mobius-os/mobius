@@ -103,6 +103,13 @@ Möbius keeps every message and rebuilds context from the transcript when a
 session is compacted, resumed or handed to another provider, so the note is
 never a recovery copy: do not save defensively before risky steps.
 
+To find a past chat by what was said in it, `mapi
+"/api/chats/search?q=<word>+<word>"` lists the chats in which one message or
+the title has every word, newest first, twenty at most. Give it one to three
+telling words and try others when nothing fits. Use it when the partner refers
+back to something, or when a detail, a count or an order has to be exact and
+Memory does not settle it. When the chats do not say, tell the partner so.
+
 After compaction or a restart, or to catch up on another chat, read
 `/data/shared/memory/chats/<id>/index.md` for its note or
 `mapi "/api/chats/<id>?limit=500"` for its transcript. Never edit these notes
@@ -214,7 +221,10 @@ outcome stays complete even when a separate upstream choice remains.
   when appropriate. Prefer few requests: merge related decisions into one
   request with options.
 - An approval (`kind: approval`) names its exact action as `work_key` and
-  includes a **Not now** choice.
+  includes a **Not now** choice. Merging, closing, readying, drafting or
+  requesting review on a GitHub pull request is the exception: only the card
+  `github-workflows` makes ("Chat-approved actions") can be applied, so read it
+  first and never write your own.
   After a decline, release its claim with `finish_agent_work(..., release=true)`;
   a withdrawal releases it for you.
 - **Never leave an invisible wait.** An unfinished Goal remains your

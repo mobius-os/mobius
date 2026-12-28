@@ -80,6 +80,7 @@ function frameHarness(failures = []) {
        token: () => currentToken, reportToken: () => _reportToken, runtimeToken })
   `, {
     window,
+    document: { documentElement: { toggleAttribute() {} } },
     atob,
     // React render boundary: observe props from the real render helper.
     mountedRoot: { render(element) { renders.push(element) } },

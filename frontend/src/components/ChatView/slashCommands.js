@@ -179,6 +179,20 @@ function bestNameMatch(query, command) {
 }
 
 /**
+ * Apps' message-box buttons (lib/appExtras.js) as commands. Choosing one opens
+ * the app's component with the draft; it never becomes text or a message, so
+ * the backend has no counterpart. A name already taken gets its app's in front.
+ */
+export function appSlashCommands(extras) {
+  const taken = new Set(SLASH_COMMANDS.flatMap(command => [command.name, ...(command.aliases || [])]))
+  return extras.map(extra => {
+    const name = taken.has(extra.action.id) ? `${extra.app.slug}-${extra.action.id}` : extra.action.id
+    taken.add(name)
+    return { name, summary: extra.title, detail: `From ${extra.app.name}.`, extra }
+  })
+}
+
+/**
  * Commands offered for the current composer text, best match first.
  *
  * Returns [] when the composer isn't in slash mode, which is also the signal
@@ -186,13 +200,15 @@ function bestNameMatch(query, command) {
  * matched through an alias comes back as a copy carrying `invokedAs`, so the
  * menu shows and accepting inserts the name being typed ("/cl" → "/clear").
  */
-export function matchSlashCommands(input) {
+export function matchSlashCommands(input, appCommands = []) {
   const query = slashQueryFor(input)
   if (query === null) return []
-  return SLASH_COMMANDS
+  return [...SLASH_COMMANDS, ...appCommands]
     .map((command) => ({ command, match: bestNameMatch(query, command) }))
     .filter((entry) => entry.match !== null)
-    .sort((a, b) => b.match.score - a.match.score || a.command.name.localeCompare(b.command.name))
+    .sort((a, b) => b.match.score - a.match.score
+      || Boolean(a.command.extra) - Boolean(b.command.extra)
+      || a.command.name.localeCompare(b.command.name))
     .map(({ command, match }) => (
       match.typed === command.name ? command : { ...command, invokedAs: match.typed }
     ))

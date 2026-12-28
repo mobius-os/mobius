@@ -549,6 +549,15 @@
   letter-spacing: 0.01em;
 }
 
+/* A file being left for a chat; see nextFileCover. */
+.shell__view.shell__file-view--held,
+.shell__view.shell__file-view--leaving {
+  z-index: 3;
+  pointer-events: none;
+}
+.shell__file-view--leaving { animation: shell-file-leave .2s ease-out forwards; }
+@keyframes shell-file-leave { to { opacity: 0; } }
+
 @keyframes shell-opening-label {
   to { color: var(--muted); }
 }

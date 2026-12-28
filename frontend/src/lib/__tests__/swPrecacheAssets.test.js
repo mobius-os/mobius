@@ -8,7 +8,9 @@ import {
   PDFJS_ASSET_VERSION,
   RETAINED_RUNTIME_ASSETS,
   retainedAssetPrecacheUrl,
+  revisionedPrecacheLookup,
 } from '../../sw-precache-assets.js'
+import { publicFileUrl } from '../publicFile.js'
 import { KATEX_STYLESHEET } from '../../components/ChatView/markdown/math.js'
 
 const packageJson = JSON.parse(readFileSync(
@@ -99,4 +101,19 @@ test('the shell loads KaTeX CSS through the stable alias, never a pinned version
 test('KaTeX CSS is not render-blocking in the shell document', () => {
   // Loaded with the KaTeX chunk on the first mathematical content instead.
   assert.doesNotMatch(shellHtml, /<link[^>]+katex/i)
+})
+
+test('a page built after the worker gets the current fixed-name file, not the saved one', () => {
+  const origin = 'https://mobius.test'
+  const address = revision => new URL(publicFileUrl('moebius.png', { 'moebius.png': revision }), origin)
+  const outgoingWorker = revisionedPrecacheLookup([{ url: 'moebius.png', revision: 'old' }])
+
+  assert.equal(outgoingWorker(address('old')), '/moebius.png', 'its own page still works offline')
+  assert.equal(outgoingWorker(address('new')), null, 'a newer page goes to the network')
+  assert.equal(outgoingWorker(new URL('/moebius.png', origin)), null, 'bare names match directly')
+  assert.equal(outgoingWorker(new URL('/other.png?v=old', origin)), null)
+})
+
+test('a file with no known revision keeps its plain address', () => {
+  assert.equal(publicFileUrl('moebius.png', {}), '/moebius.png')
 })

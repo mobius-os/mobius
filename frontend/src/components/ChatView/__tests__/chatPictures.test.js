@@ -26,6 +26,7 @@ after(() => vite.close())
 const { chatPictures } = await vite.ssrLoadModule('/src/components/ChatView/chatPictures.js')
 const { default: ChatPictures } = await vite.ssrLoadModule('/src/components/ChatView/ChatPictures.jsx')
 const { OpenChatPictureContext } = await vite.ssrLoadModule('/src/components/ChatView/chatPicturesContext.js')
+const { ChatSurfaceHiddenContext } = await vite.ssrLoadModule('/src/components/ChatView/chatSurfaceHiddenContext.js')
 const { default: ViewedImages } = await vite.ssrLoadModule('/src/components/ChatView/ViewedImages.jsx')
 const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
 
@@ -126,6 +127,39 @@ test('a posted image opens in the same gallery, which leaves out a picture that 
     await settle()
     assert.deepEqual(shown(), ['one.png', 'two.png'])
     assert.equal(viewer.index, 1)
+  })
+})
+
+test('a picture still loading when its chat goes off screen never opens', () => {
+  const messages = [reply({ ...view('/tmp/late.png'), input: '/tmp/late.png', output_truncated: true })]
+  let deliver
+  const output = () => new Promise(resolve => {
+    deliver = () => resolve(new Response('{"type":"image","source":{"type":"base64","data":"aGVsbG8=","media_type":"image/png"}}'))
+  })
+  const [picture] = chatPictures(messages, 'c1')
+  const Opener = () => {
+    const open = useContext(OpenChatPictureContext)
+    return h('button', { onClick: () => open(picture) })
+  }
+  return withChat({ messages, output }, async () => {
+    const readTranscript = () => ({ messages, offset: 0, end: 1, newer: false })
+    const chat = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden },
+      h(ChatPictures, { chatId: 'c1', readTranscript }, h(Opener)))
+    for (const leaves of [false, true]) {
+      viewer = null
+      const page = mount(chat(false))
+      await act(async () => { click(page.container.querySelector('button')) })
+      await settle()
+      assert.equal(viewer, null, 'nothing shows until the picture arrives')
+      if (leaves) {
+        page.rerender(chat(true))
+        page.rerender(chat(false))
+      }
+      await act(async () => { deliver() })
+      await settle()
+      assert.equal(viewer === null, leaves)
+      unmountAll()
+    }
   })
 })
 

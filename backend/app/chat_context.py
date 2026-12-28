@@ -253,20 +253,12 @@ def _app_chat_connections_line(app, chat) -> str:
 
 def _project_of(db: Session, chat: models.Chat) -> models.Project | None:
   """The live project this chat belongs to, or None."""
-  project = None
-  if chat.project_id:
-    project = db.query(models.Project).filter(
-      models.Project.id == chat.project_id,
-      models.Project.deleted_at.is_(None),
-    ).first()
-  # Rolling-upgrade fallback for a process that observed an old row before
-  # migration 0014 cleared Project.chat_id.
-  if project is None:
-    project = db.query(models.Project).filter(
-      models.Project.chat_id == chat.id,
-      models.Project.deleted_at.is_(None),
-    ).first()
-  return project
+  if not chat.project_id:
+    return None
+  return db.query(models.Project).filter(
+    models.Project.id == chat.project_id,
+    models.Project.deleted_at.is_(None),
+  ).first()
 
 
 def _project_root(project: models.Project, data_root: Path) -> Path:
@@ -380,7 +372,7 @@ def _build_app_context(
         "everything there (it is your working directory, with its own Git). After "
         "every tool call your changes there are published to the project, combined "
         "with others' edits when needed, and their changes are brought into files "
-        "you have not changed; a note after the tool call says what moved. "
+        "you have not changed; a note after the tool call, or at the start of your turn, says what moved. "
         "Your copy starts with only the files the project shares: install "
         "dependencies and build what you need there. Dependencies, .env, files the "
         "project's .gitignore leaves out and other files the project does not "
@@ -733,14 +725,18 @@ def _latest_compaction_brief(chat_row) -> str | None:
 
 
 def _conversation_since(
-  chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+  db, chat_row, *, first: int, history_rows: int, without_runs: Collection[str],
+  files: Collection[str],
 ) -> str | None:
   """The newest messages word for word, from transcript row ``first`` up to
   this turn's own (``history_rows``, as for ``_build_resumed_context``), with
   nothing drawn from before them: neither the chat's note, an earlier
-  briefing, a side answer nor a reply of ``without_runs``. None when there
-  are none."""
-  own = [row for row in transcript_rows.history(chat_row)[first:history_rows]
+  briefing, a side answer, a reply of ``without_runs``, an answer to an
+  earlier request nor a file not among ``files``. None when there are none."""
+  from app.room_files import text_for_room
+  own = [{**row, "content": text_for_room(db, chat_row.id, [row], row["content"], files)}
+         if row.get("role") == "user" and isinstance(row.get("content"), str) else row
+         for row in transcript_rows.history(chat_row)[first:history_rows]
          if row.get("kind") not in ("compaction", SIDE_QUESTION_MESSAGE_KIND)
          and assistant_message_run_id(row.get("id")) not in without_runs]
   try:

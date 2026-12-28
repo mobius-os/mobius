@@ -22,7 +22,8 @@ export const THEME_TOKENS = ['--bg', '--surface', '--surface-2', '--border', '--
   '--green', '--danger', '--warning', '--font', '--mono']
 
 const STYLE = `
-*{box-sizing:border-box}
+*{box-sizing:border-box;scrollbar-width:none}
+*::-webkit-scrollbar{display:none}
 html{color-scheme:var(--scheme);background:transparent}
 body{margin:0;padding:2px;background:transparent;color:var(--text);font:15px/1.5 var(--font),system-ui,sans-serif;overflow-wrap:anywhere}
 button,input,select,textarea{font:inherit;color:inherit;accent-color:var(--accent)}

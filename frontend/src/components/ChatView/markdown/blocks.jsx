@@ -4,12 +4,14 @@ import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
 import { copyPlainText } from '../messageCopy.js'
+import './codeColors.css'
 import { useMathHtml } from './math.js'
 import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
 import LiveBlock from './LiveBlock.jsx'
+import { part } from '../../AppExtras/part.jsx'
 import { liveBlockFromToken } from './liveBlock.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
@@ -101,7 +103,7 @@ function useCodeHtml(code, lang, open) {
   return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
 }
 
-export function CodeBlock({ token }) {
+function PlainCodeBlock({ token }) {
   const lang = token.lang || ''
   const code = token.text || ''
   const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
@@ -153,6 +155,8 @@ export function CodeBlock({ token }) {
     </div>
   )
 }
+
+export const CodeBlock = part('code-block', PlainCodeBlock)
 
 /** A table that cannot fit even with wrapped cells scrolls sideways behind a
  * drawn bar. Native scrollbars cannot carry it: the shell hides them, and
