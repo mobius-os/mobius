@@ -235,7 +235,29 @@ function fakeElement(tagName, props = {}) {
 }
 
 // One page load with a controllable clock, network, and React mount.
-function bootPage() {
+// By default this tab already used its automatic retry, so a failure shows the
+// notice at once; the retry tests pass an empty tabStore.
+function fakeStore(initial = {}) {
+  const values = new Map(Object.entries(initial))
+  return {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  }
+}
+const BLOCKED_STORE = {
+  getItem() { throw new Error('blocked') },
+  setItem() { throw new Error('blocked') },
+  removeItem() { throw new Error('blocked') },
+}
+
+function bootPage({
+  tabStore = fakeStore({ 'mobius:boot-retry': '1' }),
+  store = fakeStore({ token: 'owner' }),
+  pathname = '/shell/',
+  probe = async () => ({ ok: true }),
+} = {}) {
+  let reloads = 0
   let now = 0
   const timers = []
   const settled = new Map()
@@ -259,7 +281,7 @@ function bootPage() {
     body: { appendChild: node => notices.push(node) },
   }
   const window = {
-    location: { pathname: '/shell/', href: 'https://mobius.test/shell/', reload() {} },
+    location: { pathname, href: `https://mobius.test${pathname}`, reload() { reloads += 1 } },
     addEventListener: (type, fn, capture) => windowListeners.push({ type, fn, capture }),
   }
   class MutationObserver {
@@ -277,6 +299,10 @@ function bootPage() {
     document,
     history: {},
     MutationObserver,
+    sessionStorage: tabStore,
+    localStorage: store,
+    navigator: { onLine: true },
+    fetch: probe,
     performance: {
       now: () => now,
       getEntriesByName: url => (settled.has(url) ? [{ responseEnd: settled.get(url) }] : []),
@@ -319,6 +345,7 @@ function bootPage() {
     },
     // Report a real exchange promise to the boot check, as main.jsx does.
     observeSessionExchange: exchange => window.__mobiusBootSessionExchange(exchange),
+    get reloads() { return reloads },
     get notice() { return visibleNotice() },
     get failureShown() { return /failed to load/.test(visibleNotice() ?? '') },
     get coverPresent() { return splash.isConnected },
@@ -468,4 +495,85 @@ test('a stalled desktop sign-in exchange reaches manual sign-in before the boot 
   page.mount()
   page.advanceTo(120_000)
   assert.equal(page.notice, null, 'the owner never sees a reload-or-wait notice')
+})
+
+const settlePromises = () => new Promise(resolve => setImmediate(resolve))
+
+test('a failed launch reloads itself once, then shows the notice', async () => {
+  const tabStore = fakeStore()
+  const first = bootPage({ tabStore })
+  first.failEntryFetch()
+  await settlePromises()
+  assert.equal(first.reloads, 1)
+  assert.equal(first.notice, null)
+  assert.equal(first.coverPresent, true, 'the reload happens under the launch cover')
+
+  const second = bootPage({ tabStore })
+  second.failEntryFetch()
+  await settlePromises()
+  assert.equal(second.reloads, 0)
+  assert.equal(second.failureShown, true)
+})
+
+test('a launch that works allows a later failure to retry again', async () => {
+  const tabStore = fakeStore({ 'mobius:boot-retry': '1' })
+  const working = bootPage({ tabStore })
+  working.mount()
+  working.advanceTo(8_000)
+  const later = bootPage({ tabStore })
+  later.failEntryFetch()
+  await settlePromises()
+  assert.equal(later.reloads, 1)
+})
+
+test('a failed launch does not reload while the server is unreachable or silent', async () => {
+  const unreachable = bootPage({ tabStore: fakeStore(), probe: async () => { throw new Error('offline') } })
+  unreachable.failEntryFetch()
+  await settlePromises()
+  assert.equal(unreachable.reloads, 0)
+  assert.equal(unreachable.failureShown, true)
+
+  const silent = bootPage({ tabStore: fakeStore(), probe: () => new Promise(() => {}) })
+  silent.failEntryFetch()
+  silent.advanceTo(5_000)
+  assert.equal(silent.reloads, 0)
+  assert.equal(silent.failureShown, true)
+})
+
+test('a failed launch never reloads without storage or inside a chat embed', async () => {
+  for (const options of [
+    { tabStore: BLOCKED_STORE, store: BLOCKED_STORE },
+    { tabStore: fakeStore(), pathname: '/shell/embed/chat' },
+  ]) {
+    const page = bootPage(options)
+    page.failEntryFetch()
+    await settlePromises()
+    assert.equal(page.reloads, 0)
+    assert.equal(page.failureShown, true)
+  }
+})
+
+test('a launch that mounts during the retry check is left alone', async () => {
+  const page = bootPage({ tabStore: fakeStore() })
+  page.failEntryFetch()
+  page.mount()
+  await settlePromises()
+  assert.equal(page.reloads, 0)
+  assert.equal(page.notice, null)
+})
+
+test('a failed launch keeps its cause for the next one, only in a signed-in browser', () => {
+  const store = fakeStore({ token: 'owner' })
+  bootPage({ store }).failEntryFetch()
+  const saved = JSON.parse(store.getItem('mobius:boot-failure'))
+  assert.equal(saved.reason, 'modules did not load')
+  assert.equal(saved.retried, false)
+  assert.deepEqual(saved.files, [
+    { file: 'index.js', state: 'no response' },
+    { file: 'client.js', state: 'no response' },
+  ])
+
+  const signedOut = fakeStore()
+  bootPage({ store: signedOut }).failEntryFetch()
+  assert.equal(signedOut.getItem('mobius:boot-failure'), null)
 })

@@ -354,6 +354,10 @@
       // Past this with the network still pending, say the connection is slow
       // and offer the reload, but keep the cover: the boot may still finish.
       var BOOT_SLOW_NOTICE_MS = 60000
+      // How long a failed boot waits for the server to answer before giving up
+      // on reloading by itself.
+      var BOOT_RETRY_PROBE_MS = 5000
+      var BOOT_RETRY_KEY = 'mobius:boot-retry'
       var bootFailed = false
       var bootNotice = null
       var sessionExchangePending = false
@@ -379,7 +383,7 @@
       // window listener registered here is always in time to see it.
       window.addEventListener('error', function (event) {
         var target = event.target
-        if (target && target.tagName === 'SCRIPT' && target.type === 'module') showBootFailure()
+        if (target && target.tagName === 'SCRIPT' && target.type === 'module') handleBootFailure('modules did not load')
       }, true)
       // When the boot last waited on the network, or null while it still does.
       // Resource Timing names entries by the absolute URLs el.src/el.href give.
@@ -398,10 +402,15 @@
         return settledAt
       }
       function checkBoot() {
-        if (bootFailed || document.getElementById('root').hasChildNodes()) return
+        if (document.getElementById('root').hasChildNodes()) {
+          // This launch worked, so a later failure in this tab may retry again.
+          try { sessionStorage.removeItem(BOOT_RETRY_KEY) } catch { /* no storage, no retry */ }
+          return
+        }
+        if (bootFailed) return
         var settledAt = bootNetworkSettledAt()
         if (settledAt !== null && performance.now() - settledAt >= BOOT_MOUNT_GRACE_MS) {
-          showBootFailure()
+          handleBootFailure('modules loaded but nothing mounted')
           return
         }
         if (settledAt === null && !bootNotice && performance.now() >= BOOT_SLOW_NOTICE_MS) {
@@ -410,9 +419,68 @@
         setTimeout(checkBoot, BOOT_RECHECK_MS)
       }
       setTimeout(checkBoot, BOOT_FIRST_CHECK_MS)
-      function showBootFailure() {
+      // One missed file is usually a passing network blip or an update landing
+      // mid-load, so the first failure reloads once, and only when the server
+      // answers: reloading into a dead connection would trade this page's
+      // notice for the browser's own error page.
+      function handleBootFailure(reason) {
         if (bootFailed || document.getElementById('root').hasChildNodes()) return
         bootFailed = true
+        var retrying = claimBootRetry()
+        recordBootFailure(reason, retrying)
+        if (!retrying) {
+          showBootFailure()
+          return
+        }
+        var decided = false
+        function decide(serverAnswered) {
+          if (decided) return
+          decided = true
+          if (document.getElementById('root').hasChildNodes()) return
+          if (serverAnswered) window.location.reload()
+          else showBootFailure()
+        }
+        setTimeout(function () { decide(false) }, BOOT_RETRY_PROBE_MS)
+        fetch(window.location.href, { cache: 'no-store' }).then(
+          function (response) { decide(response.ok) },
+          function () { decide(false) },
+        )
+      }
+      // At most one automatic reload until a launch works. Without storage to
+      // remember the attempt there is none, so this can never loop. The chat
+      // embed holds a one-use capability that a reload would lose.
+      function claimBootRetry() {
+        if (isChatEmbed) return false
+        try {
+          if (sessionStorage.getItem(BOOT_RETRY_KEY)) return false
+          sessionStorage.setItem(BOOT_RETRY_KEY, '1')
+          return sessionStorage.getItem(BOOT_RETRY_KEY) === '1'
+        } catch { return false }
+      }
+      // Kept until the next working launch reports it (src/lib/bootFailure.js).
+      // Only a signed-in owner's browser can report, so only it keeps one.
+      function recordBootFailure(reason, retrying) {
+        try {
+          if (!localStorage.getItem('token')) return
+          var files = entryModules.map(function (url) {
+            var timing = performance.getEntriesByName(url)[0]
+            var state = !timing ? 'no response'
+              : timing.responseStatus === undefined ? 'status unknown'
+                : timing.responseStatus === 0 ? 'network error' : String(timing.responseStatus)
+            return { file: url.split('/').pop(), state: state }
+          })
+          localStorage.setItem('mobius:boot-failure', JSON.stringify({
+            reason: reason,
+            at: new Date().toISOString(),
+            afterMs: Math.round(performance.now()),
+            online: navigator.onLine,
+            retried: retrying,
+            // The entry names the build; the rest matter only when they failed.
+            files: files.filter(function (file, i) { return i === 0 || file.state !== '200' }).slice(0, 8),
+          }))
+        } catch { /* a diagnostic must never get in the way of recovery */ }
+      }
+      function showBootFailure() {
         // The normal authenticated handoff intentionally retains the cover.
         // A failed JavaScript boot has no Shell callback to release it, so
         // remove it before exposing the recovery action.
