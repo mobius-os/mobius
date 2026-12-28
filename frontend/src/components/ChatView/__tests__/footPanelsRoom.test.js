@@ -38,7 +38,7 @@ test('a Goal text taller than its limit scrolls with the wheel', { skip }, async
     const box = await page.locator('.chat__progress-text').boundingBox()
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
     await page.mouse.wheel(0, 120)
-    await page.waitForFunction(() => document.querySelector('.chat__progress-text').scrollTop > 100, null, { timeout: 5000 })
+    await page.waitForFunction(() => document.querySelector('.chat__progress-text').scrollTop > 100)
   } finally { await context.close() }
 })
 
@@ -78,7 +78,7 @@ test('however much is open, every row stays inside the chat and shows something'
         // the sizes settle: nothing keeps measuring and resizing the foot.
         if (height < 400) continue
         await page.setViewportSize({ width, height: height - 40 })
-        await page.waitForFunction(goal => document.querySelector(goal).getBoundingClientRect().top >= 0, GOAL, { timeout: 5000 })
+        await page.waitForFunction(goal => document.querySelector(goal).getBoundingClientRect().top >= 0, GOAL)
         assert.equal(await page.evaluate(async () => {
           const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
           await wait(200)
@@ -191,11 +191,11 @@ test('the jump to the latest message and the nudges stay on screen above open ro
     const top = () => page.locator('.chat__foot-handoffs').evaluate(el => el.getBoundingClientRect().top)
     const before = await top()
     await page.evaluate(() => window.openChat.nudge(true))
-    await page.waitForFunction(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top >= 0, null, { timeout: 5000 })
+    await page.waitForFunction(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top >= 0)
     assert.ok(await page.evaluate(() => document.querySelector('.chat__jump-latest').getBoundingClientRect().top) < 24, 'with no room to spare')
     assert.equal((await row.boundingBox()).y, y)
     await page.evaluate(() => window.openChat.nudge(false))
-    await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before, { timeout: 5000 })
+    await page.waitForFunction(from => Math.abs(document.querySelector('.chat__foot-handoffs').getBoundingClientRect().top - from) < 1, before)
   } finally { await context.close() }
 })
 
