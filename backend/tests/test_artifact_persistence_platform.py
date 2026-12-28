@@ -1530,7 +1530,7 @@ def _app_storage(app_id: int) -> Path:
 
 
 def test_startup_revokes_links_whose_project_folder_was_already_gone(
-  client, auth, db,
+  client, auth, db, caplog,
 ):
   """A folder removed before storage revoked links on delete left its link
   serving forever; the startup sweep takes it down and keeps the rest."""
@@ -1549,10 +1549,16 @@ def test_startup_revokes_links_whose_project_folder_was_already_gone(
   assert "revoke orphaned project publications" in [
     task.name for task in startup.DATABASE_STARTUP_TASKS
   ]
-  asyncio.run(startup._revoke_orphaned_project_publications(SimpleNamespace(
-    settings=get_settings(), logger=logging.getLogger("test"),
-  )))
+  with caplog.at_level(logging.WARNING):
+    asyncio.run(startup._revoke_orphaned_project_publications(SimpleNamespace(
+      settings=get_settings(), logger=logging.getLogger("test"),
+    )))
 
+  # Seen at the default level, since the revocation is permanent.
+  assert any(
+    record.levelno == logging.WARNING and "tip-orphan" in record.getMessage()
+    for record in caplog.records
+  )
   assert read_publication_record(get_settings(), orphan).state == "revoked"
   assert client.get(f"/sites/{orphan}/").status_code == 404
   assert read_publication_record(get_settings(), kept).state == "active"
@@ -1592,16 +1598,27 @@ def test_orphan_sweep_leaves_links_it_cannot_prove_orphaned(client, auth, db):
   unmounted = _publish(client, auth, unmounted_id, "tip-unmounted")
   shutil.rmtree(_app_storage(unmounted_id))
 
+  # A projects folder moved to another disk and linked back, unmounted now.
+  linked_id = _create_app(client, auth, name="artifact-linked")
+  _seed_site(linked_id, "tip-linked", "<h1>projects linked away</h1>")
+  linked = _publish(client, auth, linked_id, "tip-linked")
+  shutil.rmtree(_app_storage(linked_id) / "projects")
+  (_app_storage(linked_id) / "projects").symlink_to(
+    _app_storage(linked_id).parent / "missing-disk" / "projects",
+    target_is_directory=True,
+  )
+
   assert _sweep_orphans(db) == 0
 
   states = {
     token: read_publication_record(settings, token).state
     for token in (live, older.token, stopped.token, whole_app.token,
-                  deleted, unmounted)
+                  deleted, unmounted, linked)
   }
   assert states == {
     live: "active", older.token: "active", stopped.token: "revoked",
     whole_app.token: "active", deleted: "active", unmounted: "active",
+    linked: "active",
   }
 
 

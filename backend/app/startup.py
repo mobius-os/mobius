@@ -634,7 +634,7 @@ async def _revoke_orphaned_project_publications(context: StartupContext) -> None
   with SessionLocal() as db:
     revoked = await revoke_orphaned_project_publications(context.settings, db)
   if revoked:
-    context.logger.info(
+    context.logger.warning(
       "revoked %d public link(s) whose project folder was gone", revoked,
     )
 

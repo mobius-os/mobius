@@ -300,7 +300,8 @@ async def revoke_orphaned_project_publications(settings, db: Session) -> int:
   went with the folder. Safe on every start: each app is decided under the
   lock publish takes, only the live generation's active project links count,
   and an app whose storage root is missing is skipped rather than treated as
-  having lost every project. A link that fails to revoke stays active for the
+  having lost every project (so is one whose ``projects`` folder is a
+  link). A link that fails to revoke stays active for the
   next run. Returns how many links were revoked.
   """
   app_ids = sorted({
@@ -327,7 +328,12 @@ async def _revoke_orphaned_app_publications(
       .first()
     )
     storage = Path(settings.data_dir) / "apps" / str(app_id)
-    if app is None or storage.is_symlink() or not storage.is_dir():
+    # A linked projects folder may point at a disk that isn't mounted yet, and
+    # publish refuses that layout anyway: never read it as every project gone.
+    if (
+      app is None or storage.is_symlink() or not storage.is_dir()
+      or (storage / "projects").is_symlink()
+    ):
       return 0
     revoked = 0
     for record in _registry_records_for_app(settings, app_id):
@@ -341,7 +347,9 @@ async def _revoke_orphaned_app_publications(
       if await _revoke_publish_token(
         settings, app_id, app.token_nonce, record.token, record.project_id,
       ):
-        log.info(
+        # Warning, not info: a revocation is permanent, and the default log
+        # level must keep the reason for the new 404.
+        log.warning(
           "revoked the public link of app %s project %s: its folder is gone",
           app_id, record.project_id,
         )
