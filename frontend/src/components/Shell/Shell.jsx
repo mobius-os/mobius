@@ -20,6 +20,7 @@ import {
   ProjectsNavIcon,
   SettingsNavIcon,
 } from '../navigationIcons.js'
+import SafeModeNote from '../AppExtras/SafeModeNote.jsx'
 import Drawer from '../Drawer/Drawer.jsx'
 import UpdateWaitingDot from '../Drawer/UpdateWaitingDot.jsx'
 import { refreshUninstalledForSystemEvent } from '../Drawer/uninstalledAppsEvents.js'
@@ -209,6 +210,7 @@ import {
   nextFileCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
+  parkedChatOwners,
   oneChatModeHandoff,
   oneChatSurfaceKey,
   standardContentSurface,
@@ -711,6 +713,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     [fullBleedKey, single],
   )
   const lastStandardSurfaceRef = useRef(null)
+  // Last chat that reached a stable painted frame on each presentation surface.
+  // Physical pane ids own ordinary Builder handoffs; one synthetic surface owns
+  // focused Builder presentation across pane changes. The map advances only from
+  // the incoming ChatView's layout-ready callback, so rapid A -> B -> C
+  // navigation keeps A painted and replaces only staging B.
+  const [presentedChatBySurface, setPresentedChatBySurface] = useState(() => new Map())
+  const presentedChatBySurfaceRef = useRef(presentedChatBySurface)
+  presentedChatBySurfaceRef.current = presentedChatBySurface
   const appToChatCoverRef = useRef(null)
   const [appToChatCover, setAppToChatCover] = useState(null)
   useLayoutEffect(() => {
@@ -718,6 +728,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       lastStandardSurfaceRef.current,
       standardSurface,
       appToChatCoverRef.current,
+      presentedChatBySurfaceRef.current.get(String(paneModel.SINGLE_SLOT_PANE)),
     )
     lastStandardSurfaceRef.current = standardSurface
     const current = appToChatCoverRef.current
@@ -1478,20 +1489,23 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const visibleChatPanes = useMemo(() => {
     return deriveChatSurfaceOwners({ workspace, baseProjection, projection })
   }, [baseProjection, projection, workspace])
-  // Last chat that reached a stable painted frame on each presentation surface.
-  // Physical pane ids own ordinary Builder handoffs; one synthetic surface owns
-  // focused Builder presentation across pane changes. The map advances only from
-  // the incoming ChatView's layout-ready callback, so rapid A -> B -> C
-  // navigation keeps A painted and replaces only staging B.
-  const [presentedChatBySurface, setPresentedChatBySurface] = useState(() => new Map())
-  const visibleChatPaneSignature = visibleChatPanes
+  // An unfinished New Chat is remounted from its creation session instead.
+  const unparkableChatId = newChatPresentation && !newChatPresentation.materialized
+    ? newChatPresentation.chatId
+    : null
+  const parkedChats = useMemo(() => parkedChatOwners({
+    workspace, baseProjection, projection, owners: visibleChatPanes,
+    presentedChatBySurface, unparkableChatId,
+  }), [baseProjection, presentedChatBySurface, projection, unparkableChatId, visibleChatPanes, workspace])
+  const visibleChatPaneSignature = [...visibleChatPanes, ...parkedChats]
     .map(({ world, paneId, chatId }) => `${world}:${paneId}:${chatId}`)
     .join('|')
 
-  // Drop state for surfaces whose active owner is no longer a chat.
+  // Drop state for surfaces that neither show nor park a chat.
   // Same-pane A -> B deliberately keeps A until B reports display-ready.
   useEffect(() => {
-    const liveSurfaceIds = new Set(visibleChatPanes.map(({ paneId }) => String(paneId)))
+    const liveSurfaceIds = new Set([...visibleChatPanes, ...parkedChats]
+      .map(({ paneId }) => String(paneId)))
     if (focusedPaneViewId != null && visibleChatPanes.some(owner => (
       owner.world === BUILDER_CHAT_WORLD
       && String(owner.paneId) === String(focusedPaneViewId)
@@ -1626,9 +1640,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     return deriveChatSurfaceLayers(
       visibleChatPanes,
       presentedChatBySurface,
-      { focusedBuilderPaneId: focusedPaneViewId },
+      { focusedBuilderPaneId: focusedPaneViewId, parkedOwners: parkedChats },
     )
-  }, [focusedPaneViewId, presentedChatBySurface, visibleChatPanes])
+  }, [focusedPaneViewId, parkedChats, presentedChatBySurface, visibleChatPanes])
   // A launch destination replaces the restored chat in the mount effect that
   // follows the first commit. Mounting the restored ChatView for that commit
   // would start its transcript, compaction and artifact reads, competing with
@@ -1872,10 +1886,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navTo('projects')
   }
 
-  // One created project chat joins the project's caches before it opens.
-  function publishProjectChat(project, chat) {
+  // One created project chat joins the project's caches before it opens. The
+  // project closes the tab of a chat its list no longer has, so a list read
+  // that began before this chat existed must not land after it.
+  async function publishProjectChat(project, chat) {
     knownExistingOffListChatIdsRef.current.add(String(chat.id))
-    queryClient.setQueryData(projectQueries.keys.chats(project.id), current => [
+    const chatsKey = projectQueries.keys.chats(project.id)
+    await queryClient.cancelQueries({ queryKey: chatsKey, exact: true })
+    queryClient.setQueryData(chatsKey, current => [
       chat,
       ...(Array.isArray(current)
         ? current.filter(row => String(row.id) !== String(chat.id))
@@ -1894,6 +1912,30 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           : row)
         : current
     ))
+    void queryClient.invalidateQueries({ queryKey: chatsKey, exact: true })
+  }
+
+  // Create New chat's chat under the id its project tab already opened with
+  // (useProjectNewChats), or find it there: a repeated request is the same chat.
+  async function createNamedProjectChat(project, id, { title = 'New chat' } = {}) {
+    const response = await api.projects.createChat(project.id, { id, title })
+    const chat = await jsonOrThrow(response, 'Project chat creation failed:')
+    await publishProjectChat(project, chat)
+    adoptProjectChat(project, chat)
+    return chat
+  }
+
+  // As New chat does everywhere: the cursor is in the composer at once, and on
+  // a touch screen the keyboard comes up with the tap.
+  function focusNewProjectChat(chatId, { draft } = {}) {
+    if (draft == null && reserveTouchComposer(chatId)) return
+    requestComposer(chatId, { draft, focus: true, restoreExistingDraft: draft == null })
+  }
+
+  function moveComposerDraft(from, to) {
+    const saved = readComposerDraft(from)
+    persistComposerDraft(to, saved.input, saved.attachments)
+    focusNewProjectChat(to)
   }
 
   async function createProjectChat(project, {
@@ -1924,7 +1966,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const created = await jsonOrThrow(response, 'Project chat creation failed:')
     const copy = await copyChatSettings(created.id, settings)
     const chat = withCopiedSettings(created, copy.saved)
-    publishProjectChat(project, chat)
+    await publishProjectChat(project, chat)
     return { chat, settingsCopied: copy.ok }
   }
 
@@ -1958,18 +2000,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       })
     } catch {}
     return { chat: candidate, verdict }
-  }
-
-  // A project page's New chat reopens that project's untouched chat rather
-  // than piling up another blank, unless the owner kept that blank by pinning
-  // or renaming it. Only a verdict proving it is still empty reuses it.
-  async function newProjectChat(project) {
-    const blank = await projectBlankChatCandidate(project)
-    if (blank?.verdict === 'empty') {
-      openProjectChat(project, blank.chat)
-      return blank.chat
-    }
-    return createProjectChat(project)
   }
 
   // The chat a project opens on when it comes to the front with no tabs (after
@@ -2877,6 +2907,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const projectChat = projectChatLookup[sid]
     rememberConfirmedDeletion(deletedChatIdsRef.current, sid)
     recentlyCreatedChatsRef.current.delete(sid)
+    // Standard may still hold it behind an app (parkedChatOwners).
+    setPresentedChatBySurface(prev => {
+      const next = new Map([...prev].filter(([, chatId]) => String(chatId) !== sid))
+      return next.size === prev.size ? prev : next
+    })
     queryClient.setQueryData(chatQueries.keys.all, current => {
       const next = withoutConfirmedDeletions(
         Array.isArray(current) ? current : [],
@@ -5206,7 +5241,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // the same shell services (keep its props in step with the pane's
   // PaneChatView below). The project keeps the tab mounted while hidden, so
   // `active` pauses its runtime instead of unmounting it.
-  function renderProjectChat(chatId, { active, paneId }) {
+  function renderProjectChat(chatId, { projectId, active, newChat, paneId }) {
     // As in a pane: a settings overlay or a modal drawer owns focus, so the
     // composer request waits until the chat is interactive again.
     const interactive = active && !settingsOverlay && !modalDrawerOpen
@@ -5215,6 +5250,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         <PaneChatView
           chatId={chatId}
           paneId={paneId}
+          newChatSession={newChat}
+          onNewChatSubmit={newChat?.onSubmit}
+          onNewChatRetry={newChat?.onRetry}
+          projectId={projectId}
           onNewChatCommand={handleNewChatCommand}
           onBranchChat={handleBranchChat}
           artifactsAppId={artifactsAppId}
@@ -5439,6 +5478,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
       <Drawer
         open={navigationOpen}
+        onInternalNav={handleChatInternalNav}
         persistent={persistentDrawer}
         width={desktopSidebarWidth}
         onWidthChange={setDesktopSidebarWidth}
@@ -5714,8 +5754,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           const builderPainted = !standardOwner
             && effectiveViewMode === 'panes'
             && chatPanesVisible
-          const paned = builderPainted ? builderRect : null
-          const fullBleed = paneActiveKey === fullBleedKey
+          // A parked chat keeps its pane's geometry; the pane shows something else.
+          const parked = role === 'parked'
+          const paned = builderPainted && !parked ? builderRect : null
+          const fullBleed = !parked && paneActiveKey === fullBleedKey
             && (standardOwner
               ? effectiveViewMode === 'single'
               : (builderPainted && !paned))
@@ -5953,6 +5995,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onPin={pinProject}
                     onDelete={deleteProject}
                     onOpenRemote={invite => openProject({ id: remoteProjectId(invite.id) })}
+                    onOpenAccount={() => openSettingsSection('mobius-account')}
                   />
                 </LazySurface>
               )}
@@ -6032,17 +6075,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     onOpenApp={() => navTo('canvas', { appId: linkedProjectAppId(project) })}
                     onOpenChat={chat => openProjectChat(project, chat)}
                     liveChatById={chatById}
-                    onCreateChat={options => (options
-                      ? createProjectChat(project, options)
-                      : newProjectChat(project))}
+                    onCreateChat={(chatId, options) => createNamedProjectChat(project, chatId, options)}
+                    onFocusComposer={focusNewProjectChat}
+                    onReplaceChat={moveComposerDraft}
+                    chatIsBusy={chatId => streamingChatIdsRef.current.has(chatId) || recoveredChatIdsRef.current.has(chatId)}
                     onStartChat={() => projectStartingChat(project)}
                     onChatOnScreenChange={chatId => reportProjectChatOnScreen(project.id, chatId)}
                     pinnedChatIds={pinnedChatIds}
                     ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
                     allowOpenInNewTab={!sharedBrowserAccess}
-                    renderChat={(chatId, { active }) => renderProjectChat(chatId, {
+                    renderChat={(chatId, { active, newChat }) => renderProjectChat(chatId, {
+                      projectId: project.id,
                       active: active && visible,
+                      newChat,
                       paneId: paned?.paneId ?? null,
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
@@ -6225,6 +6271,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               >
                 <RemoteProjectChat
                   projectId={parsed.projectId}
+                  projectName={remoteProjectById.get(parsed.projectId)?.project_name}
                   chatId={parsed.chatId}
                   onOpenProject={() => navTo('project', { projectId: parsed.projectId })}
                   onClose={() => closeRemoteChat(parsed.projectId, parsed.chatId)}
@@ -6339,6 +6386,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           />
         )}
       </main>
+      {/* Someone else's browser shows nothing from apps in any case. */}
+      {!sharedBrowserAccess && <SafeModeNote />}
       {/* Full-bleed apps need the shell exit. Bar-collapse apps retain their own
           header/logo, whose hold gesture is the way back. */}
       {immersiveActive && immersiveMode === 'full' && (

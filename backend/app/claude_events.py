@@ -97,6 +97,10 @@ class NativeContinuationTracker:
   _inherited_notification: bool = False
 
   @property
+  def helpers_running(self) -> bool:
+    return bool(self._active_tasks)
+
+  @property
   def pending_count(self) -> int:
     return len(self._active_tasks) + int(self._settled_before_result)
 
@@ -609,6 +613,12 @@ def dispatch_sdk_message(
           "type", "task_id", "status", "summary", "tool_use_id")})
         if native_work is not None:
           native_work.task_finished(sdk_msg.task_id)
+      return current_session_id, None
+    if sdk_msg.subtype == "compact_boundary":
+      # Settles the marker the PreCompact hook opened, or adds a settled one
+      # when the hook could not tell whose compaction it was.
+      if sdk_msg.data.get("parent_tool_use_id") is None:
+        bc.publish({"type": "context_compacted", "provider": "claude"})
       return current_session_id, None
     if sdk_msg.subtype == "init":
       # Setup metadata only — no Möbius-side render.

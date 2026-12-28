@@ -156,7 +156,7 @@ test('MsgContent memo compares onResume so a stable ref skips re-render', () => 
 
 test('ChatView wires the shared live/saved recovery surface to the separate Resume transaction', () => {
   {
-    const element = sliceElement(chatView, '<AssistantReply')
+    const element = sliceElement(chatView, '<Reply')
     assert.match(element, /onResume=\{[^}]*handleResume\}/)
     assert.match(element, /resumeState=\{resumeState\}/)
     assert.doesNotMatch(element, /onResume=\{[^}]*doSend/)
@@ -165,8 +165,10 @@ test('ChatView wires the shared live/saved recovery surface to the separate Resu
 
 test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
-  assert.match(block, /min-height:\s*44px/,
-    'the Resume button must be at least 44px tall (touch floor)')
+  assert.match(block, /min-height:\s*32px/,
+    'the Resume button is drawn at the shared row-action size')
+  assert.match(css, /@media \(pointer: coarse\) \{\s*\.chat__recovery-action::after \{[^}]*inset: -7px 0;/,
+    'a thumb still gets 44px (touch floor): 30px inside the border plus 7px on each side')
   assert.match(block, /background:\s*var\(--btn-fill\b/,
     'Resume carries the neutral button fill so it reads as the primary action')
   assert.match(block, /font-weight:\s*6\d\d/,
@@ -278,14 +280,16 @@ test('both attention nudges observe a node published by the card, not a lookup',
   // sliced to its OWN text first: an unbounded wildcard between the tag and the
   // prop lets one call site satisfy both patterns, which makes deleting the
   // refs from the shared live/saved reply — the reported bug — undetectable.
-  const replyElement = sliceElement(chatView, '<AssistantReply')
+  const replyElement = sliceElement(chatView, '<Reply')
   assert.match(replyElement, /pendingQuestionRef=\{pendingQuestionRef\}/,
     'all live and saved replies must publish the pending question through the shared ref')
   assert.match(replyElement, /resumeCardRef=\{resumeCardRef\}/,
     'all live and saved replies must publish the resume card through the shared ref')
   // One reply boundary forwards both publishers straight to the block renderer.
   const reply = readFileSync(new URL('../AssistantReply.jsx', import.meta.url), 'utf8')
-  const replyBody = sliceElement(reply, '<MsgContent')
+  // (Its rows, not the copy inside a finished reply's block of work, which
+  // never holds a card.)
+  const replyBody = sliceElement(reply.slice(reply.indexOf('data-active-assistant')), '<MsgContent')
   for (const prop of ['pendingQuestionRef', 'resumeCardRef']) {
     assert.match(replyBody, new RegExp(`${prop}=\\{${prop}\\}`),
       `the reply renderer must forward ${prop} directly to the block renderer`)

@@ -34,6 +34,7 @@ import hashlib
 import logging
 import secrets
 import uuid
+import weakref
 from datetime import timedelta
 
 import httpx
@@ -347,19 +348,37 @@ def _unregistered() -> list[tuple[str, str, str, str]]:
     return due
 
 
+# One registration of an invitation at a time: of two at once, the host could
+# keep one's secret and this Möbius the other's.
+_registering: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+async def ensure_registered(invite_id: str) -> None:
+  """Register with an invitation's host unless it has confirmed this Möbius's
+  relay already. Called whenever the owner looks at their chats there, so a
+  host that could not be reached at acceptance is asked again as they try."""
+  lock = _registering.get(invite_id)
+  if lock is None:
+    lock = _registering[invite_id] = asyncio.Lock()
+  async with lock:
+    for due in await settled.run_settled(_unregistered):
+      if due[0] == invite_id:
+        await register_with_host(*due)
+
+
 async def register_missing() -> None:
   """Register with every host that has not confirmed this Möbius's relay,
   such as one that could not be reached when the invitation was accepted."""
-  for invite_id, host, project_id, token in await asyncio.to_thread(_unregistered):
-    await register_with_host(invite_id, host, project_id, token)
+  for invite_id, *_rest in await asyncio.to_thread(_unregistered):
+    await ensure_registered(invite_id)
 
 
 # --- the host's side: whose subscription carries a guest's run --------------
 
 NOT_CONNECTED = (
   "Your agent in this project runs on your own AI subscription, through your "
-  "own Möbius, and your Möbius hasn't connected it to this project yet. It "
-  "keeps trying on its own; check that your Möbius is online and up to date."
+  "own Möbius, which couldn’t connect it to this project. Try again in a "
+  "moment, and check that your Möbius is online and up to date."
 )
 
 

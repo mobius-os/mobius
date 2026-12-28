@@ -23,6 +23,8 @@ const SIGNED_OUT_KEY = 'mobius_signed_out'
 const HANDED_TO_APP = 'app'
 const REDIRECTED_KEY = 'mobius_sign_in_redirected'
 const PROBE_KEY = 'mobius_sign_in_probe'
+// The shell link this tab was opened with, such as an app a friend shared.
+const RETURN_KEY = 'mobius_sign_in_return'
 // Set when a credential expires and cleared by the login card; an automatic
 // redirect never shows the card, so a completed sign-in clears it here.
 const EXPIRED_KEY = 'auth_expired'
@@ -97,5 +99,28 @@ export function recordSignInRedirect(stores = browserStores()) {
     return stores.session.getItem(REDIRECTED_KEY) === '1'
   } catch {
     return false
+  }
+}
+
+/** Keep the shell link in this tab while the visitor signs in on mobius.you,
+ * which always comes back to a bare /shell/. A later attempt that starts from
+ * that bare address (after an error, say) keeps the link already stored. */
+export function rememberSignInReturn(location, stores = browserStores()) {
+  if (!/^\/shell\/?$/.test(location.pathname)) return
+  const params = new URLSearchParams(location.search)
+  for (const key of [...params.keys()]) if (key.startsWith('mobius_login')) params.delete(key)
+  const query = params.toString()
+  if (!query) return
+  try { stores.session?.setItem(RETURN_KEY, `/shell/?${query}${location.hash}`) } catch { /* opens the shell */ }
+}
+
+/** The link to open now that sign-in finished, once, or null. */
+export function takeSignInReturn(stores = browserStores()) {
+  try {
+    const link = stores.session?.getItem(RETURN_KEY) ?? null
+    stores.session?.removeItem(RETURN_KEY)
+    return link
+  } catch {
+    return null
   }
 }

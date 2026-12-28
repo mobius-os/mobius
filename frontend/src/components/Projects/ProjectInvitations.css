@@ -22,9 +22,9 @@
   align-items: center;
   gap: 11px;
   padding: 10px 10px 10px 9px;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-light));
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  background: var(--surface);
 }
 .project-invitations__actions { flex: none; display: flex; gap: 6px; }
 .project-invitations__external { flex: none; color: var(--muted); }
@@ -44,7 +44,6 @@
 }
 .projects-collection__row:hover .project-invitations__remove,
 .project-invitations__remove:focus-visible { opacity: 1; }
-.project-invitations__invite button:focus-visible,
 .project-invitations__remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 @media (max-width: 520px) {

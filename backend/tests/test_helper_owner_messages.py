@@ -340,6 +340,13 @@ def test_a_helper_below_a_stopped_helper_refuses_the_owner(client, owner_token, 
   assert _parent_notes(db, inner) == []
 
 
+def test_every_refusal_names_the_parent_chat():
+  # The composer links these words, and shows its own text for a refusal
+  # without them (sendFailure.js, HELPER_CHAT_SEND_LINK_TEXT).
+  assert [reason for reason, text in chats_stream._OWNER_HELPER_REFUSALS.items()
+          if "parent chat" not in text] == []
+
+
 def test_a_helper_below_a_held_helper_says_to_resume_that_helper_first(
   client, owner_token, db, child_turns,
 ):
@@ -582,7 +589,7 @@ def test_only_the_owners_words_sit_inside_the_owner_block(db, monkeypatch, turn)
   real_reads = chat_mod._read_turn_context
   monkeypatch.setattr(chat_mod, "_read_turn_context", lambda *args: replace(
     real_reads(*args),
-    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None),
+    coordination=SimpleNamespace(text="PEER-NOTE", delivered_through=None, room_project_id=None),
   ))
   monkeypatch.setattr(
     delegations, "build_delegation_result_context",

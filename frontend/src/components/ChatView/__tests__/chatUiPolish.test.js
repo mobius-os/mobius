@@ -17,7 +17,7 @@ function stripComments(css) {
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
   assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
-  assert.match(chatLandingGreeting, /src="\/moebius\.png"/)
+  assert.match(chatLandingGreeting, /src=\{MOBIUS_LOGO_URL\}/)
   assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
 })
@@ -257,7 +257,7 @@ test('running activity uses a masked solid-text sweep, not gradient-clipped text
 test('queued row actions are compact and evenly spaced in send · edit · cancel order', () => {
   const css = stripComments(chatCss)
   const trayRule = css.match(/\.queued\s*\{[^}]*\}/)?.[0] || ''
-  const rowRule = css.match(/\.queued__row\s*\{[^}]*\}/)?.[0] || ''
+  const rowRule = css.match(/\.queued__line\s*\{[^}]*\}/)?.[0] || ''
   const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
   const actionRule = css.match(/\.queued__action\s*\{[^}]*\}/)?.[0] || ''
   const focusRule = css.match(/\.queued__action:focus-visible\s*\{[^}]*\}/)?.[0] || ''
@@ -275,10 +275,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
   assert.match(actionRule, /width:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /height:\s*var\(--foot-row-control\)/)
   assert.match(actionRule, /border:\s*0/)
-  // With only a mouse the row is slimmer, and the message's own padding must
-  // not hold it at the taller height. Touch keeps 32px.
+  // With only a mouse the row is slimmer. Touch keeps 32px.
   assert.match(trayRule, /--foot-row-control:\s*32px/)
-  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;[^}]*\}\s*\.queued__toggle \{ padding-block: 4px; \}/)
+  assert.match(css, /not \(any-pointer: coarse\)\) \{\s*\.queued \{ --foot-row-h: 28px; --foot-row-control: 28px;/)
   assert.doesNotMatch(css, /\.queued__action \+ \.queued__action/,
     'the shared hit area is the only spacing between actions')
 
@@ -305,9 +304,9 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
     /queued__steer[\s\S]*?queued__edit[\s\S]*?queued__cancel/,
     'DOM order is send · edit · cancel',
   )
-  assert.match(queuedMessages, /<DoubleChevronRight width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /<Pencil width=\{16\} height=\{16\}/)
-  assert.match(queuedMessages, /iconSize=\{16\}/)
+  assert.match(queuedMessages, /<DoubleChevronRight width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /<Pencil width=\{15\} height=\{15\}/)
+  assert.match(queuedMessages, /iconSize=\{15\}/)
 })
 
 // Splits CSS into the text inside `@media (hover: hover) and (pointer: fine)`
@@ -358,26 +357,15 @@ test('queued tray hover fills never stick after a touch expand or collapse', () 
 
 test('queued message content participates in native text selection', () => {
   const css = stripComments(chatCss)
-  const toggleRule = css.match(/\.queued__toggle\s*\{[^}]*\}/)?.[0] || ''
-
-  assert.match(toggleRule, /user-select:\s*text/,
-    'desktop drag selection should include queued user text')
-  assert.match(toggleRule, /-webkit-user-select:\s*text/,
-    'WebKit should not inherit the global button selection lock')
-  assert.match(toggleRule, /-webkit-touch-callout:\s*default/,
-    'touch selection should keep the native action menu')
-  assert.match(queuedMessages, /const MessageSurface = needsTruncation \? 'button' : 'div'/,
-    'a non-disclosure queued message should be ordinary selectable content')
-  assert.match(
-    queuedMessages,
-    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*toggle\(key\)/,
-    'selecting a long queued message must not also toggle its disclosure',
-  )
-  assert.doesNotMatch(
-    queuedMessages,
-    /className="queued__toggle"[\s\S]{0,160}onPointerDown=\{\(e\) => e\.preventDefault\(\)/,
-    'the queued message surface must not cancel selection at pointer-down',
-  )
+  // A message shown whole in its line, and the full text of an opened one, are
+  // ordinary text; only a line that opens something is a button.
+  for (const rule of ['queued__toggle--static', 'queued__full-text']) {
+    const body = css.match(new RegExp(`\\.${rule}\\s*\\{[^}]*\\}`))?.[0] || ''
+    assert.match(body, /[^-]user-select:\s*text/, `${rule}: desktop drag selection`)
+    assert.match(body, /-webkit-user-select:\s*text/, `${rule}: WebKit's global button selection lock`)
+    assert.match(body, /-webkit-touch-callout:\s*default/, `${rule}: the native touch menu`)
+  }
+  assert.match(queuedMessages, /const Line = canOpen \? 'button' : 'div'/)
 })
 
 test('the history strip\'s back control keeps a 26px well with a 44px tap target', () => {

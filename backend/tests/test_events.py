@@ -865,6 +865,22 @@ def test_context_compaction_is_a_persistent_thinking_boundary():
   assert build_assistant_message(blocks)["blocks"][1] == blocks[1]
 
 
+def test_a_compaction_runs_until_its_end_settles_the_same_block():
+  blocks = []
+  started = {"type": "context_compacting", "provider": "claude", "trigger": "auto"}
+  assert process_event(started, blocks)
+  assert blocks == [{
+    "type": "context_compaction", "status": "running",
+    "provider": "claude", "trigger": "auto",
+  }]
+  assert process_event({"type": "context_compacted", "provider": "claude"}, blocks)
+  settled = {"type": "context_compaction", "provider": "claude", "trigger": "auto"}
+  assert blocks == [settled]
+  # A later compaction is its own marker; the first stays settled.
+  process_event(started, blocks)
+  assert blocks == [settled, {**settled, "status": "running"}]
+
+
 def test_context_compaction_discards_untrusted_display_metadata():
   blocks = []
   process_event({
@@ -929,6 +945,13 @@ def test_finalize_blocks_completes_running_tools():
   ]
   finalize_blocks(blocks)
   assert blocks[0]["status"] == "done"
+
+
+def test_finalize_blocks_settles_a_compaction_whose_end_never_came():
+  blocks = []
+  process_event({"type": "context_compacting", "provider": "claude"}, blocks)
+  finalize_blocks(blocks)
+  assert blocks == [{"type": "context_compaction", "provider": "claude"}]
 
 
 def test_question_event_creates_block():

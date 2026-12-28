@@ -1,6 +1,6 @@
 /* Project sharing on one page: invite, everyone with access, then sending a copy. */
-import { useEffect, useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
@@ -12,15 +12,22 @@ import ShieldCheck from 'lucide-react/dist/esm/icons/shield-check.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { projectCollaborationKey } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import Button from '../ui/Button.jsx'
+import '../ui/StatusDot.css'
 import ProjectCopyPanel, { activeCopyShareCount, useProjectCopyShares } from './ProjectCopyPanel.jsx'
 import ProjectGithubSharing from './ProjectGithubSharing.jsx'
 import './ProjectCollaborationPanel.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
 export const COLLABORATOR_INTRO = 'Everyone here works on the same project, and changes reach them within seconds.'
+
+// What sharing does to the owner's own agents (backend project_agent_access),
+// said while the project is still private.
+const SHARING_CHANGES_AGENTS = 'Once someone joins, your agents here stop what they’re doing and start fresh: they work with this project and the web only, and no longer see earlier messages. You still do.'
 
 function initials(name) {
   return String(name || '?').trim().replace(/^@/, '').split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '?'
@@ -31,29 +38,13 @@ async function okOrThrow(response, prefix) {
   if (!response.ok) await jsonOrThrow(response, prefix)
 }
 
-// Who has access, refreshed while People is open; the heartbeat marks the
-// owner present so members see them online.
+// Who has access, refreshed while People is open.
 function useCollaboration(projectId) {
-  const queryClient = useQueryClient()
-  const key = useMemo(() => ['projects', 'collaboration', projectId], [projectId])
-  const query = useQuery({
-    queryKey: key,
+  return useQuery({
+    queryKey: projectCollaborationKey(projectId),
     queryFn: async () => jsonOrThrow(await api.projects.collaboration(projectId), 'Project access failed:'),
     refetchInterval: 10_000,
   })
-  useEffect(() => {
-    let active = true
-    const beat = async () => {
-      try {
-        await api.projects.heartbeat(projectId)
-        if (active) queryClient.invalidateQueries({ queryKey: key })
-      } catch { /* presence is helpful, never a gate on sharing */ }
-    }
-    void beat()
-    const timer = window.setInterval(beat, 25_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [projectId, queryClient, key])
-  return query
 }
 
 // The short line under a name: your own @handle (unless it is already the
@@ -76,10 +67,10 @@ function LinkToCopy({ url, label }) {
   }
   return <>
     <div className="share-link">
-      <input readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
-      <button type="button" className={`share-button${copied ? ' is-done' : ''}`} onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</button>
+      <input className="m-input" readOnly value={url} aria-label={label} onFocus={event => event.currentTarget.select()} />
+      <Button variant="outline" size="lg" onClick={copy}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy</>}</Button>
     </div>
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
   </>
 }
 
@@ -182,21 +173,23 @@ function PeopleSection({ project, collaboration }) {
 
   return <>
     <form className="share-invite" onSubmit={sendInvite}>
-      <label className="share-invite__field">
+      <label className="m-input-box share-invite__field">
         <AtSign size={15} aria-hidden="true" />
         <input value={handle} maxLength={40} placeholder="Invite by @handle" aria-label="Their Möbius @handle" autoCapitalize="none" autoCorrect="off" spellCheck={false} onChange={event => setHandle(event.target.value)} />
       </label>
-      <button type="submit" className="share-button share-button--primary" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</button>
+      <Button type="submit" size="lg" disabled={busy === 'invite' || !cleanHandle}>{busy === 'invite' ? 'Sending…' : 'Invite'}</Button>
     </form>
-    <InviteResult sentInvite={sentInvite} />
+    {sentInvite ? <InviteResult sentInvite={sentInvite} />
+      : <p className="share-note">People you invite can see and edit everything here, including hidden files like .env, the instructions and Memory. Your own chats stay private unless you share them.</p>}
+    {collaboration.data?.confined === false && <p className="share-note">{SHARING_CHANGES_AGENTS}</p>}
     {collaboration.data?.confined && members.length === 1 && <div className="share-note share-trust" role="status">
       <p><strong>Agents here still work locked down.</strong> While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
-      <button type="button" className="share-button" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button>
+      <Button variant="outline" disabled={busy === 'trust'} onClick={trustAgain}><ShieldCheck size={14} aria-hidden="true" /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</Button>
     </div>}
     {linkedProjectAppId(project) && <p className="share-note">This shares the app’s source files. Only you can update the installed app; its data stays separate.</p>}
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
 
-    {collaboration.isError ? <button type="button" className="share-button" onClick={() => collaboration.refetch()}>Retry</button>
+    {collaboration.isError ? <Button variant="outline" onClick={() => collaboration.refetch()}>Retry</Button>
       : collaboration.isLoading ? <p className="share-note">Loading people…</p>
       : <ul className="share-people share-card" aria-label="People with access">
         {members.map(member => <MemberRow key={member.id} member={member} account={account}
@@ -250,7 +243,7 @@ function InviteLink({ project, collaboration }) {
     {live && <div className="share-way__body share-link-box">
       <LinkToCopy key={live.id} url={live.join_url} label="Invitation link" />
     </div>}
-    {error && <p className="share-error" role="alert">{error}</p>}
+    {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
   </div>
 }
 
@@ -279,7 +272,7 @@ function MoreWays({ project, collaboration, onOpenVersionControl }) {
     <div className="share-card">
       <InviteLink project={project} collaboration={collaboration} />
       <ShareWay id="share-way-copy" Icon={Files} title="Send a copy" copy="They get their own copy, not this project."
-        status={activeCopies > 0 && <span className="share-way__status"><i className="is-on" aria-hidden="true" />{activeCopies} copy link{activeCopies === 1 ? '' : 's'} active</span>}>
+        status={activeCopies > 0 && <span className="share-way__status"><span className="status-dot__mark" aria-hidden="true" />{activeCopies} copy link{activeCopies === 1 ? '' : 's'} active</span>}>
         <ProjectCopyPanel project={project} />
       </ShareWay>
       <ShareWay id="share-way-github" Icon={GitFork} title="Work together with GitHub" copy="They fork it on GitHub and send changes for you to review.">

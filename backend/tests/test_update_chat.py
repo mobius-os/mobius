@@ -5,7 +5,7 @@ import json
 import pytest
 from fastapi import HTTPException
 
-from app import models, platform_update, providers, update_chat
+from app import chat_archive, models, platform_update, providers, update_chat
 
 
 def test_explicit_update_choice_is_frozen_without_background_fallback(
@@ -37,18 +37,19 @@ def test_unavailable_explicit_update_provider_does_not_fallback(db, monkeypatch)
   assert exc.value.status_code == 409
 
 
-def test_completed_app_resolver_archives_without_deleting_history(db, chat):
+def test_completed_app_resolver_is_marked_not_archived_mid_turn(db, chat):
   from app import drawer_pins
   with drawer_pins.serialized_write():
-    assert update_chat.archive_completed_app_resolver(db, chat.id)
+    update_chat.stage_file_completed_app_resolver(db, chat.id)
     db.commit()
   db.refresh(chat)
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
+  assert chat.archived_at is None
   assert chat.deleted_at is None
 
 
 @pytest.mark.asyncio
-async def test_pending_update_filing_commits_binding_and_archive_together(
+async def test_pending_update_filing_commits_binding_and_marker_together(
   db, chat, tmp_path, monkeypatch,
 ):
   from app import pending_update
@@ -69,14 +70,15 @@ async def test_pending_update_filing_commits_binding_and_archive_together(
 
   db.expire_all()
   assert db.get(models.App, app.id).conflict_resolver_chat_id is None
-  filed = db.get(models.Chat, chat.id)
-  assert filed.archived_at is not None
-  assert filed.deleted_at is None
+  marked = db.get(models.Chat, chat.id)
+  assert chat_archive.is_marked(marked)
+  assert marked.archived_at is None
+  assert marked.deleted_at is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcomes", [(False, True), (True, False), (True, True)])
-async def test_resolver_batch_archives_only_after_every_member_succeeds(
+async def test_resolver_batch_is_marked_only_after_every_member_succeeds(
   db, chat, tmp_path, monkeypatch, outcomes,
 ):
   from app import pending_update
@@ -102,9 +104,9 @@ async def test_resolver_batch_archives_only_after_every_member_succeeds(
     # Simulate a fresh ORM read/retry between member completions.
     db.expire_all()
     if app is apps[0]:
-      assert db.get(models.Chat, chat.id).archived_at is None
+      assert not chat_archive.is_marked(db.get(models.Chat, chat.id))
 
-  assert (db.get(models.Chat, chat.id).archived_at is not None) == all(outcomes)
+  assert chat_archive.is_marked(db.get(models.Chat, chat.id)) == all(outcomes)
   batch = db.get(models.Chat, chat.id).agent_settings_json[update_chat._BATCH_KEY]
   assert [batch[str(app.id)]["completed"] for app in apps] == list(outcomes)
 
@@ -128,12 +130,12 @@ async def test_stale_or_unrecorded_resolver_binding_cannot_certify_completion(
   monkeypatch.setattr(pending_update, "_drop_pending_update_worktree", lambda _: None)
   await pending_update.clear_pending_conflict_update(db, app, completed=True)
   db.expire_all()
-  assert db.get(models.Chat, chat.id).archived_at is None
+  assert not chat_archive.is_marked(db.get(models.Chat, chat.id))
   assert db.get(models.Chat, chat.id).agent_settings_json[
     update_chat._BATCH_KEY][str(app.id)]["completed"] is None
 
 
-def test_platform_resolver_archives_only_exact_confirmed_target(
+def test_platform_resolver_is_marked_only_for_the_exact_confirmed_target(
   db, chat, tmp_path, monkeypatch,
 ):
   repo = tmp_path / "platform"
@@ -144,19 +146,20 @@ def test_platform_resolver_archives_only_exact_confirmed_target(
                       lambda *args, **kwargs: {"required_actions": ["server_restart"]})
   platform_update._archive_confirmed_update_resolver(repo, "target-a")
   db.refresh(chat)
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   assert marker.exists()
   monkeypatch.setattr(platform_update, "_platform_activation_impact",
                       lambda *args, **kwargs: {"required_actions": []})
 
   platform_update._archive_confirmed_update_resolver(repo, "target-b")
   db.refresh(chat)
-  assert chat.archived_at is None
+  assert not chat_archive.is_marked(chat)
   assert marker.exists()
 
   platform_update._archive_confirmed_update_resolver(repo, "target-a")
   db.refresh(chat)
-  assert chat.archived_at is not None
+  assert chat_archive.is_marked(chat)
+  assert chat.archived_at is None
   assert chat.deleted_at is None
   assert not marker.exists()
 

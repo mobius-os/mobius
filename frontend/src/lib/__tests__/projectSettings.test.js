@@ -81,6 +81,15 @@ test('People lists everyone with access: the owner, and members with no role to 
   assert.match(markup, /Other ways to share[^]*Create an invite link[^]*Send a copy[^]*Work together with GitHub/)
 })
 
+test('People says what sharing does to agents before anyone joins, and not after', () => {
+  const people = confined => render(page({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
+    role: 'owner', confined, invites: [],
+    members: [{ id: 'owner', display_name: 'Owner', role: 'owner', online: true, you: true }],
+  }]])
+  assert.match(people(false), /no longer see earlier messages/)
+  assert.doesNotMatch(people(true), /no longer see earlier messages/)
+})
+
 test('People offers a new link only to someone who joined by link, and shows theirs as theirs until it is used', () => {
   const people = (memberInvite = []) => render(page({ section: 'people' }), [[['projects', 'collaboration', PROJECT.id], {
     role: 'owner',

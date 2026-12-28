@@ -518,7 +518,7 @@ if [[ $REPLAY == 1 ]]; then
   (( target_revision > seeded )) || fail "replay must exercise a newer worker"
   git -C "$ROOT" cat-file -e "$TARGET:backend/app/app_setup.py" \
     || fail "target predates dependency restoration"
-  docker pull "$IMAGE:sha-$TARGET"
+  "$ROOT/scripts/docker-pull.sh" "$IMAGE:sha-$TARGET"
   # A fresh target must lack BOTH test dependencies; otherwise this is no proof.
   docker run --rm --network none --entrypoint sh "$IMAGE:sha-$TARGET" -c '
     ! command -v figlet && python3 -c "import importlib.util; assert importlib.util.find_spec(\"pyfiglet\") is None"
@@ -595,6 +595,10 @@ done
   || fail "the previous release did not become healthy"
 [[ -z $PREVIOUS_DIGEST ]] || runs_digest "$PREVIOUS_DIGEST" previous
 original_app_name=$(docker inspect -f '{{.Name}}' "$(app_container)")
+# This rehearses an update on Latest; a new install would otherwise follow
+# Stable. Releases before that ignore the record.
+docker exec -u mobius "$(app_container)" sh -c 'printf "{\"channel\": \"main\"}" > /data/.platform-channel.json' \
+  || fail "could not choose Latest"
 # The worker's chat drain authenticates with the owner's service token.
 # A release with a one-time owner setup code issues it on the status read;
 # older releases have none and ignore the field.

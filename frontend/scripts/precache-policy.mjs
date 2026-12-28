@@ -35,13 +35,17 @@ export const PRECACHE_EXCLUDED = Object.freeze([
   // The transparent source the server paints the theme-coloured icons from.
   'icons/mark-512.png',
   'apple-touch-icon.png',
+  // The app UI kit: only the server's app compiler reads it.
+  'mobius-ui.js',
+  // The 3D library, which only a live block that uses it downloads.
+  'assets/liveThree-*.js',
 ])
 
 /** Whether a precache manifest URL falls under PRECACHE_EXCLUDED. */
 export function isPrecacheExcluded(url) {
   const path = String(url).replace(/^\//, '')
-  return PRECACHE_EXCLUDED.some(pattern => (pattern.endsWith('/**')
-    ? path.startsWith(pattern.slice(0, -2))
+  return PRECACHE_EXCLUDED.some(pattern => (pattern.includes('*')
+    ? path.startsWith(pattern.slice(0, pattern.indexOf('*')))
     : path === pattern))
 }
 

@@ -8,6 +8,7 @@ looped back into the app with the headers and body the relay sent.
 from __future__ import annotations
 
 import contextlib
+import uuid
 from urllib.parse import urlsplit
 
 import httpx
@@ -349,6 +350,17 @@ def test_a_new_chat_starts_on_the_members_own_model(client, auth, db, peers, joi
     json={"provider": "nonsense", "model": "x"},
   )
   assert refused.status_code == 422
+
+
+def test_a_member_starts_as_many_chats_as_they_ask_for(client, auth, db, peers, joined):
+  start = f"/api/remote-projects/{joined['invite']}/guest-chats"
+  named = [str(uuid.uuid4()) for _ in range(3)]
+  # The page names each New chat before it exists, and may ask again for one.
+  for chat_id in [*named, named[0]]:
+    started = client.post(start, headers=auth, json={"id": chat_id})
+    assert started.status_code == 201, started.text
+    assert started.json()["id"] == chat_id
+  assert {row.chat_id for row in db.query(models.ProjectGuestChat)} == set(named)
 
 
 def test_a_new_chat_refuses_a_model_a_project_chat_cannot_run(client, auth, db, peers, joined):

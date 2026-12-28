@@ -31,8 +31,8 @@ from app.bootstrap import _CORE_BOOTSTRAP_APPS, ensure_bootstrap_apps_installed
 from app.install import (
   _TRANSIENT_STATUS_CODES,
   _TRUSTED_CATALOG_REPOSITORY_IDS,
-  _github_root_manifest_identity,
 )
+from app.manifest_identity import parse_root_manifest
 
 _LIVE = pytest.mark.skipif(
   os.environ.get("MOBIUS_LIVE_BOOTSTRAP") != "1",
@@ -174,13 +174,18 @@ def test_every_default_package_identity_is_in_the_trusted_table():
   expected = {}
   with httpx.Client(timeout=30, follow_redirects=True) as cli:
     for app in _CORE_BOOTSTRAP_APPS:
-      manifest = _get(cli, app.manifest_url)
+      root = parse_root_manifest(app.manifest_url)
+      owner, repo = root.repository
+      api = f"https://api.github.com/repos/{owner}/{repo}"
+      # The manifest comes from the host asked for the id, so this check does
+      # not also need the raw-content host.
+      manifest = _get(
+        cli, f"{api}/contents/{root.filename}", params={"ref": root.ref},
+        headers={**headers, "Accept": "application/vnd.github.raw+json"},
+      )
       if not manifest.json().get("package_id"):
         continue
-      owner, repo = _github_root_manifest_identity(app.manifest_url)
-      metadata = _get(
-        cli, f"https://api.github.com/repos/{owner}/{repo}", headers=headers,
-      )
+      metadata = _get(cli, api, headers=headers)
       assert metadata.json()["full_name"].lower() == f"{owner}/{repo}"
       expected[(owner, repo)] = metadata.json()["id"]
 

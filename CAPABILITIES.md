@@ -887,6 +887,34 @@ tile and the shell's prompt and indicator, and closes the call's audio
 context. A call cancelled while a device prompt is open asks for no further
 device.
 
+### Paired devices are allowed one at a time
+
+An app may use a device the owner paired through Connect (a laptop, a server)
+without managing Connect. `permissions.use_devices: true` lets it list the
+devices' names and whether they are online, nothing more. The owner then
+allows one device for one app on the shell's confirm sheet (owner grant
+`device`); the answer is stored on the device's own record under the app's
+installation id. A withdrawal, unpairing the device, taking back the app's
+access or deleting the app ends it, and an app restored from the trash must be
+allowed again. Source:
+`backend/app/routes/app_devices.py`.
+
+- **Only the reviewed service runs commands.** `POST /api/connect/hosts/{id}/exec`
+  and that command's `output` and `cancel` routes accept the app's private
+  service token on an allowed device. The app's frame, its jobs, a public
+  request, a delegated helper and a shared-browser guest are refused, so page
+  code can only ask for what the service's own routes offer. The owner's agents
+  and the app's own agent may call the service like the page, with the same
+  limit.
+- **Only its own commands.** Each command records the installation that started
+  it; the service cannot read, stop or list anyone else's. Pairing, renaming,
+  unpairing and every other Connect route stay with `connect_manage`.
+- **Ending access takes effect at once.** After any of these, the next command
+  is refused and the running ones are asked to stop. The same happens when an
+  update pauses the app for review or drops the permission, but there the
+  owner's answers stay: once the app is accepted, or declares the permission
+  again, it finds the same devices allowed.
+
 ## First-open consent for Store apps
 
 A Store-installed app is dormant until the owner accepts what it asks for, once,
@@ -1264,6 +1292,38 @@ Admission mirrors passive execution: `AppOut.passive_block_ask` is true only
 when the owner's live grant exists, the immutable applied manifest declares it
 and passive execution itself is admitted. Only then does the session list
 `ask-v1` in its features. Declaring it is a reviewable widening.
+
+An app's own **components** (`contributes.components`,
+`backend/app/app_contributions.py`) use the same session to draw something of
+the app's in a reply, or in a window the owner opened from a button. They are
+not a runtime capability and ask for no permission of their own: admission is
+the accepted contract's `contributes` and the immutable applied manifest's, and
+`AppOut.contributes.frame_digest` names the bundle. The frame is visible and
+takes input, so the app's other grants work in it as in its ordinary view; it
+may navigate only as a view opened in a transcript may, and one in an answer
+only right after a press or key in it. Its session lists
+`component-v1` and carries `{component, place, data}` unread; `data` is
+untrusted, like an intent. It reports a height, which the host bounds, whether
+it is in use, and that it is done. Idle ones share the session frames' cap; one
+in use, or opened from a button, keeps its frame until it stops, is closed or
+its chat leaves the screen, and only one per app may be in use. One placed in
+`new-chat` is drawn over a new chat instead, inert and click-through, while its
+first message is written (`NewChatLayers.jsx`). Its canvas is never `visible`,
+so it reaches no host capability, dialog or clipboard. It is told where things
+are and, roughly, that the owner is writing (`layerScene`); the words, the
+caret and each edit are the separate capability `chat.draft.read`, sent only
+while the accepted contract holds it. As for any capability, a local app's own
+manifest is that acceptance. Nothing written after the first message is sent
+reaches it. What it is told still shows when a line fills and
+when the box is emptied. At most two run in a chat, on the page's own budget: a slow one
+can slow writing, and a determined one could time the page's own work.
+
+**Parts** (`contributes.parts`) are outside this boundary by design: their code
+wraps or replaces a named piece of the shell, in its page and as the owner, and
+no grant can hold it back. Only an app made on this Möbius has any
+(`page_code_allowed`), only the owner's own session can fetch the script
+(`GET /api/apps/{id}/page-code`), and safe mode (`/shell/?safe=1`) leaves every
+contribution out.
 
 Each frame document has a host-assigned generation, echoed by the frame in
 `frame-mounted` and every `app-block-state`. Negotiation, reported state

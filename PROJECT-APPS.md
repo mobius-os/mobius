@@ -52,6 +52,11 @@ Web Studio contributes Websites, and other Project apps can contribute new types
 No provider names, template names or known-kind allowlist control discovery.
 Multiple providers of the same kind remain separate, attributed choices.
 
+A template is offered once the owner has allowed the app's access. The types of
+Möbius's own LaTeX and Web Studio apps are also listed before that: New project
+installs the app and asks for its access in the same window
+(`frontend/src/components/Projects/useProjectTypeDownloads.js`).
+
 Set `retired: true` on a template to stop offering it for new project creation.
 Its declaration remains available for source-format imports; existing project
 snapshots and builder scripts still work. Keep the corresponding build scripts

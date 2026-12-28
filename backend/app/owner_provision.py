@@ -4,8 +4,8 @@ Two callers create the one owner: the first-boot HTTP setup route (a person who
 proved they run this server by presenting the setup code) and the desktop app's
 in-box bootstrap for a brand-new locally hosted machine (host access to the
 container is the same authority). Both must insert exactly one owner, retire the
-setup code, start the new install with the agent's edit mode off, and write the
-owner's service token. Keeping that in one place means
+setup code, start the new install on its release channel with the agent's edit
+mode off, and write the owner's service token. Keeping that in one place means
 the two doors can never drift into different owner-creation behaviour.
 
 Policy gates stay with the caller: the HTTP route verifies the setup code and
@@ -21,7 +21,7 @@ import logging
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import auth, models, platform_edit_mode, setup_code
+from app import auth, models, platform_channel, platform_edit_mode, setup_code
 
 log = logging.getLogger("moebius.auth")
 
@@ -71,6 +71,7 @@ def provision_owner(
   setup_code.retire()
   # A new install starts with "Let the agent change Möbius itself" off.
   platform_edit_mode.mark_new_install()
+  platform_channel.start_new_install(platform_edit_mode.platform_root())
   try:
     auth.write_service_token(owner.username, owner.token_epoch)
   except OSError as exc:

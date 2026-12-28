@@ -484,13 +484,13 @@ def _queue_run(
   }
 
 
-@pytest.mark.parametrize("e2e", [None, "failure"])
-def test_a_merge_whose_required_checks_passed_is_published_while_e2e_runs_or_after_it_failed(monkeypatch, e2e):
+@pytest.mark.parametrize("extra", [None, "failure"])
+def test_a_merge_whose_required_checks_passed_is_published_while_another_job_runs_or_after_it_failed(monkeypatch, extra):
   # The queue merges once the required checks pass; a job that is not required
   # may still run or fail without holding the merge back.
-  unfinished = _queue_run(7, status="in_progress" if e2e is None else "completed", conclusion=e2e)
-  shards = [{"name": f"e2e-tests ({shard})", "conclusion": e2e} for shard in (1, 2, 3)]
-  paths = _queue_api(monkeypatch, [unfinished], {7: REQUIRED_PASSED + shards})
+  unfinished = _queue_run(7, status="in_progress" if extra is None else "completed", conclusion=extra)
+  not_required = [{"name": "extra", "conclusion": extra}]
+  paths = _queue_api(monkeypatch, [unfinished], {7: REQUIRED_PASSED + not_required})
   release.require_queue_tested("o/r", SHA)
   assert f"repos/o/r/actions/workflows/test.yml/runs?head_sha={SHA}&event=merge_group" in paths
 

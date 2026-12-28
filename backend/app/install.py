@@ -3870,6 +3870,9 @@ def _commit_prepared_app(
   journal.mark_durable()
   if not revive_after_commit:
     return
+  # As in recover_app: a restored app must be allowed on a device again.
+  from app.routes import connect
+  connect.forget_app(app.install_id)
   with drawer_pins.serialized_write():
     app.deleted_at = None
     db.commit()

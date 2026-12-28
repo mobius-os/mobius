@@ -118,7 +118,10 @@ written exactly as before and the engine only logs where it would differ.
 
 The required PR checks live in `.github/workflows/test.yml`; the commands below mirror them.
 A pull request runs only the suites its files can affect
-(`scripts/ci-test-scope.sh`); the merge queue runs all of them.
+(`scripts/ci-test-scope.sh`); the merge queue runs all of them. The browser
+suite is not a pull request or merge queue check:
+`.github/workflows/browser-tests.yml` runs it on `main` once a day and keeps one
+issue open while it fails.
 After protected merges, `.github/workflows/main-image.yml` publishes the
 prebuilt `ghcr.io/mobius-os/mobius:main` Railway image without repeating the
 test suite.
@@ -126,17 +129,22 @@ test suite.
 ## Stable releases
 
 `stable` is a protected branch that receives reviewed releases of `main`. A
-release is a version tag on it. Instances do not read Stable releases yet.
+release is a version tag on it. New self-hosted installs follow Stable; the
+owner chooses Latest or Stable in Settings › Updates › Version. Instances on
+Railway follow `main`.
 
 1. Open a pull request into `stable`: from `main` to release everything, or
    from a release branch made from `stable` that picks the changes to release.
+   Neither its checks nor the queue run the browser suite: look at the latest
+   Browser tests run on `main` first, or for a release branch start that
+   workflow on it.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
    update and records the digest that passed its launcher proof. It publishes
    only when every check that the rules of `stable` require passed in the
-   queue's test run of that exact commit; jobs that are not required, such as
-   the browser suite, neither hold it back nor count. When the
+   queue's test run of that exact commit; jobs that are not required neither
+   hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
@@ -311,13 +319,23 @@ returning always preserves the exact visible anchor and never restores
 auto-scroll to a newer tail. New send and lifecycle paths must use the shared
 state machine rather than deriving intent from geometry alone.
 
-**End-to-end (Playwright).** Comprehensive browser checks run in GitHub for pull
-requests. For broad or risky work, select **Draft** in Contribute and use
-**Send PR** (or **Update PR**). Contribute publishes the exact reviewed branch
-and opens or updates a draft pull request; it does not merge anything. Let the
-hosted pull-request checks run, then use **Request review** once they are green.
-From another checkout whose branch is already on GitHub, the equivalent manual
-command is:
+**End-to-end (Playwright).** The browser suite runs on `main` once a day. When a
+change edits a browser test or could break one, start the Browser tests workflow
+on its branch before merging. It runs only in `mobius-os/mobius`, not in a fork:
+
+```bash
+gh workflow run browser-tests.yml -R mobius-os/mobius --ref <branch>
+```
+
+For broad or risky work, select **Draft** in Contribute and use **Send PR** (or
+**Update PR**). Contribute publishes the exact reviewed branch and opens or
+updates a draft pull request; it does not merge anything. Let the hosted
+pull-request checks run, then use **Request review** once they are green. To run
+those checks, which include no browser test, on a branch already in your fork:
+
+```bash
+gh workflow run test.yml -R <your-login>/mobius --ref <branch>
+```
 
 Forks inherit every workflow file from upstream even though Contribute enables
 only `test.yml`. Therefore `test.yml` is the sole fork-runnable workflow: every
@@ -335,10 +353,6 @@ sync a proven-behind fork when the Tests workflow needs its current default
 branch, then push the exact reviewed commit. Existing partial credentials are
 rejected before any GitHub write so the owner can reconnect once through the
 same path.
-
-```bash
-gh workflow run test.yml -R <your-login>/mobius --ref <branch>
-```
 
 Do not point raw Playwright, an auth setup, or a preview proxy at a live Möbius
 backend. For a rare local reproduction, first commit the exact revision, then

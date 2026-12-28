@@ -68,6 +68,7 @@ EventType = Literal[
   "thinking",
   "thinking_final",
   "text_boundary",
+  "context_compacting",
   "context_compacted",
   "context_usage",
   "tool_start",
@@ -260,8 +261,9 @@ def _persisted_block(block: dict) -> dict:
 
 # Event types that begin (or belong to) a DIFFERENT visible content block and
 # therefore legitimately END a trailing thinking run. This is EXACTLY the set of
-# branches below that APPEND a new sibling block: text, text_final, text_boundary,
-# context_compacted, tool_start, error, question, secure_input_request.
+# branches below that can APPEND a new sibling block: text, text_final, text_boundary,
+# context_compacting, context_compacted, tool_start, error, question,
+# secure_input_request.
 #
 # Every OTHER event type must be TRANSPARENT to thinking coalescing:
 #  - Bookkeeping events such as
@@ -279,6 +281,7 @@ _THINKING_INTERRUPTING_TYPES: frozenset[str] = frozenset({
   "text",
   "text_final",
   "text_boundary",
+  "context_compacting",
   "context_compacted",
   "tool_start",
   "question",
@@ -1322,13 +1325,26 @@ def process_event(event: dict, assistant_blocks: list) -> bool:
       return True
     return changed
 
-  if event_type == "context_compacted":
+  if event_type in ("context_compacting", "context_compacted"):
     # Provider-native compaction is a chronological product event, not tool
     # activity and not the readable cross-provider handoff summary stored as a
     # top-level ``kind=compaction`` message. Keep a deliberately small block so
     # it survives live snapshots, final persistence, and compact transcript
     # reads without pretending the provider exposed its private summary.
+    #
+    # Compacting takes many seconds, so its start opens the block as running
+    # and its end settles that same block. A provider that reports only the
+    # end appends a settled one.
+    if event_type == "context_compacted":
+      opened = next((
+        block for block in reversed(assistant_blocks)
+        if block.get("type") == "context_compaction"
+      ), None)
+      if opened is not None and opened.pop("status", None) == "running":
+        return True
     block = {"type": "context_compaction"}
+    if event_type == "context_compacting":
+      block["status"] = "running"
     provider = event.get("provider")
     if isinstance(provider, str) and provider in PROVIDERS:
       block["provider"] = provider
@@ -1593,7 +1609,7 @@ def blocks_have_renderable_content(assistant_blocks: list) -> bool:
 
 
 def finalize_blocks(assistant_blocks: list) -> None:
-  """Force-completes running tools and removes unused internal markers."""
+  """Settles running tools and compactions; removes unused internal markers."""
   assistant_blocks[:] = [
     _persisted_block(blk)
     for blk in assistant_blocks
@@ -1603,6 +1619,8 @@ def finalize_blocks(assistant_blocks: list) -> None:
     if (blk.get("type") == "tool"
         and blk.get("status") == "running"):
       blk["status"] = "done"
+    if blk.get("type") == "context_compaction":
+      blk.pop("status", None)
     if (
       blk.get("type") == "secure_input"
       and blk.get("status") in {"pending", "filled", "consuming"}

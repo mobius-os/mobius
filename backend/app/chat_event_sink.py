@@ -90,6 +90,7 @@ def _pause_note(
   check_at: str | None = None,
   provider: str | None = None,
   parked_at: str | None = None,
+  can_continue: bool = True,
   resumable: bool = True,
 ) -> dict:
   """Build the ONE error-block/event shape every pause producer emits.
@@ -124,6 +125,9 @@ def _pause_note(
     # reply's own timestamp is its admission, often long before the park.
     if parked_at is not None:
       pause["parked_at"] = parked_at
+    # A resource wait that Continue anyway could not end either.
+    if not can_continue:
+      pause["can_continue"] = False
     note["pause"] = pause
   return note
 
@@ -271,10 +275,6 @@ def steered_into_turn_event(
       }
       for msg in stored_messages
     ],
-    # Backward-compatible shape for any existing client still expecting a
-    # single steered row.
-    "ts": stored_messages[-1].get("ts"),
-    "content": stored_messages[-1].get("content", ""),
     **(
       {"assistant_message_id": assistant_message_id}
       if assistant_message_id else {}
@@ -354,8 +354,8 @@ class ChatEventSink:
   # publish_question()'s save-before-broadcast barrier instead.)
   _IMMEDIATE_SAVE_TYPES = frozenset(
     {
-      "context_compacted", "tool_start", "tool_end", "task_start",
-      "task_done", "secure_input_request", "secure_input_settled", "error",
+      "context_compacting", "context_compacted", "tool_start", "tool_end",
+      "task_start", "task_done", "secure_input_request", "secure_input_settled", "error",
     }
   )
 

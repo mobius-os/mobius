@@ -64,27 +64,16 @@
 
 /* The folder a file is in: two files can share a name. */
 .project-toolbar__path { flex: 0 1000 auto; min-width: 0; padding: 0 6px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
-/* The name, where no tab above says it. */
-.project-toolbar__title { flex: 1 1000 96px; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+/* The name, where no tab above says it. The link back beside it starts as its
+   chevron and grows into the room the rest leaves, so its words give way first. */
+.project-toolbar .back-link.back-link { flex: 1000 0 28px; max-width: max-content; }
+.project-toolbar__title { flex: 1 1000 auto; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 
 .project-toolbar__menu { position: relative; display: none; flex: 0 0 auto; }
 .project-toolbar__check { margin-left: auto; }
-.project-toolbar__menu .m-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 190px; padding: 5px; }
-.project-toolbar__menu .m-menu__row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  box-sizing: border-box;
-  width: 100%;
-  border: 0;
-  color: var(--text);
-  background: transparent;
-  text-align: left;
-  text-decoration: none;
-  cursor: pointer;
-}
+.project-toolbar__menu .m-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; min-width: 190px; }
+.project-toolbar__menu .m-menu__row { box-sizing: border-box; text-decoration: none; }
 .project-toolbar__menu .m-menu__row:disabled { opacity: .45; }
-.project-toolbar__menu .m-menu__row:is(:hover, :focus-visible):not(:disabled) { background: var(--surface-2); }
 /* The widest bars also spell out what their icons say. */
 @container project-toolbar (max-width: 819px) {
   .project-toolbar__word { display: none; }

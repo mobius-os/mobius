@@ -15,6 +15,7 @@ import {
   BOOTSTRAP_READY,
   CONTEXT_REQUEST, CONTEXT_RESPONSE, CONTEXT_RESPONSE_TIMEOUT_MS,
   isEmbedMessage, isProjectChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
+  whenFrameHasFocus,
 } from '../../lib/chatEmbed.js'
 import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
 import { followDesktopBreakpoint } from '../../lib/followDesktopBreakpoint.js'
@@ -46,6 +47,8 @@ export default function ChatEmbed() {
   // project chat) may not send; a project member's own chat they pay for may
   // also be condensed and moved to another provider (chat:lifecycle).
   const [operations, setOperations] = useState([])
+  // A project's New chat asks for the cursor in its composer (INIT's `focus`).
+  const [composerRequest, setComposerRequest] = useState(null)
   const authorizedRef = useRef(false)
   const parentRef = useRef(typeof window !== 'undefined' ? window.parent : null)
   const instanceIdRef = useRef(null)
@@ -196,6 +199,9 @@ export default function ChatEmbed() {
         // that arrived while its network exchange was in flight.
         if (!authorizedRef.current) {
           setGuidance(sanitizeEmbedGuidance(msg.guidance))
+          if (msg.focus === true && isProjectChatInstance(msg.instanceId)) {
+            whenFrameHasFocus(() => setComposerRequest({ token: 1, chatId: session.chat_id, focus: true }))
+          }
         }
         setAuthorized(true)
         authorizedRef.current = true
@@ -329,6 +335,8 @@ export default function ChatEmbed() {
           guidance={guidance}
           quickActions={quickActions}
           getContext={getContext}
+          composerRequest={composerRequest}
+          onComposerRequestHandled={() => setComposerRequest(null)}
           onMessageStart={() => {
             armTurnDone()
             postToParent(MESSAGE_SENT)

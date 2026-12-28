@@ -14,6 +14,7 @@ import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft
 import { clearChatOutbox } from '../components/ChatView/chatOutbox.js'
 import { setActiveSharedBrowserGrantId, sharedBrowserCacheBuster } from '../lib/sharedBrowserWorkspace.js'
 import { notifyAppSignedOut } from '../lib/nativeSession.js'
+import { MOBIUS_RUNTIME_URL } from '../lib/publicFile.js'
 import {
   reportNetworkReachable,
   verifyConnectivity,
@@ -388,8 +389,7 @@ export async function endExpiredOwnerSession({ credential } = {}) {
 export async function clearAppRuntimeData(appId) {
   const cleanups = []
   try {
-    const runtimeUrl = `${BASE}/mobius-runtime.js`
-    const runtime = await import(/* @vite-ignore */ runtimeUrl)
+    const runtime = await import(/* @vite-ignore */ MOBIUS_RUNTIME_URL)
     cleanups.push(runtime.purgeAppRuntimeData?.(appId))
   } catch {
     // The server-side wipe already succeeded. Local cleanup is best-effort and
@@ -1508,9 +1508,9 @@ export const api = {
     memberChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/member-chats`),
     // A member's own assistant chats (routes/project_guest_chats).
     guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
-    startGuestChat: (projectId, choice) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+    startGuestChat: (projectId, body) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
       method: 'POST',
-      ...(choice ? { body: JSON.stringify(choice) } : {}),
+      ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     updateGuestChat: (projectId, chatId, patch) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,

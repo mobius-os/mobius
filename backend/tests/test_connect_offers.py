@@ -12,6 +12,7 @@ import pytest
 
 from app import connect_outbound, models
 from app.config import get_settings
+from app.database import checked_out_connections
 from app.routes import connect as connect_routes
 from app.routes import connect_offers as offers
 
@@ -124,6 +125,32 @@ def test_offer_is_verified_and_accepting_pairs_the_recipients_new_machine(client
   # Accepting again only repeats the answer.
   again = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
   assert again.status_code == 200 and len(peers["paired"]) == 1
+
+
+def test_waiting_on_the_other_mobius_holds_no_connection(client, auth, peers, monkeypatch):
+  before = checked_out_connections()
+  held = {}
+
+  def watched(name, waits):
+    async def call(*args, **kwargs):
+      where = urlsplit(args[1]).path.rsplit("/", 1)[1] if name == "ask" else name
+      held[where] = checked_out_connections() - before
+      return await waits(*args, **kwargs)
+    return call
+
+  monkeypatch.setattr(offers, "federation_request", watched("ask", offers.federation_request))
+  monkeypatch.setattr(
+    connect_outbound, "create_paired_profile",
+    watched("pair", connect_outbound.create_paired_profile),
+  )
+
+  assert send(client, auth).status_code == 200
+  [offer] = received(client, auth)
+  peers["me"] = "bob"
+  accepted = client.post(f"/api/connect/offers/received/{offer['id']}/accept", headers=auth)
+
+  assert accepted.status_code == 200, accepted.text
+  assert held == {"inbox": 0, "check": 0, "redeem": 0, "runner": 0, "pair": 0}
 
 
 def test_redeem_pairs_only_with_the_invitees_own_mobius(client, auth, peers):

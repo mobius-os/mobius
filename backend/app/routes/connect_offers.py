@@ -305,6 +305,7 @@ async def send_offer(
   hosts = await _handle_hosts(db, owner, handle)
   if not hosts:
     raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
+  db.close()  # Delivery waits on the other Möbius; it needs no connection of ours.
 
   now = time.time()
   secret = secrets.token_urlsafe(32)
@@ -489,6 +490,7 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
     owner = db.query(models.Owner).first()
     if owner is None:
       raise HTTPException(503, "This Möbius is not set up yet.")
+    owner_id = owner.id
     # Only the invitee's own Möbius may receive access, whoever holds the secret.
     try:
       hosts = await _handle_hosts(db, owner, record["handle"])
@@ -496,6 +498,7 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
       raise HTTPException(503, "This Möbius can’t check @handles right now.") from exc
     if host not in hosts:
       raise HTTPException(403, f"That Möbius doesn’t belong to @{record['handle']}.")
+    db.close()  # Fetching the runner and pairing wait on the other Möbius.
     base_url = f"https://{host}"
     try:
       # The runner comes through the SSRF-safe transport, which also refuses
@@ -543,7 +546,7 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
   finally:
     _redeeming.discard(offer_id)
   await notify_owner_async(
-    db, owner.id,
+    db, owner_id,
     title=f"@{record['handle']} can now control this Möbius",
     body="They accepted your Connect access offer. Revoke it any time in Connect.",
     source_type="system", source_id=offer_id,
@@ -574,6 +577,7 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
   owner = db.query(models.Owner).first()
   if owner is None:
     raise HTTPException(503, "This Möbius is not set up yet.")
+  owner_id = owner.id
   delivery_key = _digest(f"{host}\n{secret}")
   if any(item.get("delivery_key") == delivery_key for item in _all("received")):
     return {"status": "received"}
@@ -586,6 +590,7 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
     raise HTTPException(409, "This Möbius can’t check @handles right now.") from exc
   if host not in hosts:
     raise HTTPException(403, f"That offer didn’t come from @{handle}’s Möbius.")
+  db.close()  # The check waits on the other Möbius.
   try:
     checked = await federation_request(
       "POST", f"https://{host}/api/connect/offers/check",
@@ -602,7 +607,7 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
   if details.expires_at < now + MIN_OFFER_LIFETIME_SECONDS:
     raise HTTPException(422, "That offer is about to expire. Ask for a new one.")
   try:
-    me = await owner_handle(db, owner)
+    me = await owner_handle(db, db.get(models.Owner, owner_id))
   except HTTPException as exc:
     raise HTTPException(503, "This Möbius can’t check @handles right now.") from exc
   if me is None or details.invitee != f"@{me}":
@@ -630,7 +635,7 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
     _save("received", record)
   access = "full access" if details.agent else "command access"
   await notify_owner_async(
-    db, owner.id,
+    db, owner_id,
     title=f"@{handle} offered you access to their Möbius",
     body=f"Accept in Connect to add it to your machines ({access}).",
     source_type="system", source_id=record["id"],

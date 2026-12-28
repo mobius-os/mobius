@@ -3,6 +3,8 @@
 // ahead, so everything the previous visit persisted is past its staleTime.
 // `?live=<id>,<id>` marks chats running: each stream attachment stays open and
 // paints a snapshot naming its ordinal, and window.chatOpen.streams counts them.
+// `?app-installed` lists one app, id 7. `?long` makes every reply scroll.
+// `?pictures` puts two pictures in the last reply.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
@@ -14,6 +16,9 @@ if (skewMs) {
 
 const live = new Set((new URLSearchParams(location.search).get('live') || '').split(',').filter(Boolean))
 const delayedStop = new URLSearchParams(location.search).has('delayedStop')
+const withApp = new URLSearchParams(location.search).has('app-installed')
+const longReplies = new URLSearchParams(location.search).has('long')
+const pictures = new URLSearchParams(location.search).has('pictures')
 const lateStreamId = new URLSearchParams(location.search).has('lateStreamId')
 let releaseStream
 const streamRelease = lateStreamId ? new Promise(resolve => { releaseStream = resolve }) : null
@@ -27,7 +32,7 @@ const chatRow = (id, offset) => ({
 })
 const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000)]
 const message = (chatId, i) => i % 2
-  ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: `Reply ${i}` }] }
+  ? { role: 'assistant', id: `${chatId}-a${i}`, ts: now / 1000 - 100 + i, blocks: [{ type: 'text', content: longReplies ? Array.from({ length: 30 }, (_, p) => `Reply ${i}, paragraph ${p}`).join('\n\n') : pictures && i === 5 ? '![One](/icons/icon-192.png)\n\n![Two](/icons/icon-512.png)' : `Reply ${i}` }] }
   : { role: 'user', id: `${chatId}-u${i}`, ts: now / 1000 - 100 + i, content: `Question ${i}` }
 const detail = chatId => {
   const messages = Array.from({ length: 6 }, (_, i) => message(chatId, i))
@@ -45,6 +50,7 @@ const runtimeOf = chatId => {
   return runtime
 }
 
+let unreachable = false
 const requests = []
 const nativeFetch = window.fetch.bind(window)
 let systemOpened = false
@@ -62,6 +68,7 @@ window.fetch = async (input, options = {}) => {
     live.delete('target')
     return json({ stopped: true })
   }
+  if (unreachable && path.startsWith('/api/chats/')) throw new TypeError('Failed to fetch')
   // A stream attachment counts when it is requested, before the network delay.
   const liveStream = streams[path.match(/^\/api\/chats\/([^/]+)\/stream$/)?.[1]]
   const attachment = liveStream && ++liveStream.requests
@@ -98,6 +105,7 @@ window.fetch = async (input, options = {}) => {
   if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
   if (/\/compact-progress$/.test(path)) return json({ progress: null })
   if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
+  if (path === '/api/apps/' && withApp) return json([{ id: 7, slug: 'reader', name: 'Reader', compiled_path: 'app-7', version: 1, updated_at: iso(1000), created_at: iso(2000) }])
   if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
   if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
   if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
@@ -115,9 +123,18 @@ window.chatOpen = {
   streams: () => structuredClone(streams),
   peek() { return requests.slice() },
   take() { return requests.splice(0) },
+  loseServer: () => { unreachable = true },
   confirmStop: () => confirmStop?.(),
   releaseStream: () => releaseStream?.(),
 }
+
+const [{ queryClient }, { chatMessagesQueryKey }] = await Promise.all([
+  import('../../../queryClient.js'), import('../../../hooks/queries.js'),
+])
+// What another mounted copy of the chat does by reading its latest page.
+window.chatOpen.keepLatestRows = (chatId, count) => queryClient.setQueryData(chatMessagesQueryKey(chatId), cached => ({
+  ...cached, messages: cached.messages.slice(-count), offset: cached.messages.length - count,
+}))
 
 const [{ default: App }, { createRoot }] = await Promise.all([
   import('../../../App.jsx'),

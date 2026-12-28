@@ -880,13 +880,14 @@ test('a project chat tab gets the same chat services as a shell pane, /new inclu
   )
   const paneChat = shellSource.slice(shellSource.indexOf('const chatSurfaceInteractive = surfaceVisible'))
   const projectProps = paneChatViewPropNames(projectChat)
-  // Draft-first New chat lives only in the Möbius workspace: a project
-  // creates its chats through the project before opening them.
-  const paneOnly = new Set(['newChatSession', 'onNewChatSubmit', 'onNewChatChoice', 'onNewChatRetry'])
+  // A project holds model picks until its new chat exists (picksHeld).
+  const paneOnly = new Set(['onNewChatChoice'])
   const missing = [...paneChatViewPropNames(paneChat)]
     .filter(name => !paneOnly.has(name) && !projectProps.has(name))
   assert.deepEqual(missing, [], 'project chat tabs miss pane chat props')
   assert.match(projectChat, /onNewChatCommand=\{handleNewChatCommand\}/)
+  // The project is known before its new chat exists, so /new stays in it.
+  assert.match(projectChat, /projectId=\{projectId\}/)
   // A settings overlay or modal drawer keeps the composer request pending,
   // exactly as for a pane.
   assert.match(projectChat, /const interactive = active && !settingsOverlay && !modalDrawerOpen/)
@@ -912,7 +913,7 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
   assert.match(shellSource, /onChatOnScreenChange=\{chatId => reportProjectChatOnScreen\(project\.id, chatId\)\}/)
   // The project reports its front chat under the same condition the shell
   // uses for that chat's `active`: the project visible and the tab in front.
-  assert.match(shellSource, /renderChat=\{\(chatId, \{ active \}\) => renderProjectChat\(chatId, \{\s*active: active && visible,/)
+  assert.match(shellSource, /renderChat=\{\(chatId, \{ active, newChat \}\) => renderProjectChat\(chatId, \{\s*projectId: project\.id,\s*active: active && visible,/)
   assert.match(workspaceSource, /const chatOnScreen = visible && activeTab\.startsWith\('chat:'\) \? activeTab\.slice\(5\) : null/)
   assert.match(workspaceSource, /onChatOnScreenChange\?\.\(chatOnScreen\)\s*return \(\) => onChatOnScreenChange\?\.\(null\)/)
 })

@@ -43,6 +43,7 @@ test("an untouched blank is the project's New chat, not one of its chats, unless
   assert.equal(projectChatIsListed(blank, new Set(['c1'])), true)
   assert.equal(projectChatIsListed({ ...blank, running: true }), true)
   assert.equal(projectChatIsListed({ ...blank, has_messages: true }), true)
+  assert.equal(projectChatIsListed({ ...blank, unsent: true }), true)
 })
 
 test("a project's listed chats take the live list's facts over its own stale rows", () => {

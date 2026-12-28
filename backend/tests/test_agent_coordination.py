@@ -3310,7 +3310,8 @@ def _private_chats_project(client, auth, db):
     (members["Alice"].chat_id, "ALICE-GOAL"), (members["Bob"].chat_id, "BOB-GOAL"),
   ):
     db.add(make_goal_run(db, id=f"run-{chat_id}", root_run_id=f"run-{chat_id}", chat_id=chat_id,
-                         status="running", provider="claude", goal_objective=goal))
+                         status="running", provider="claude", goal_objective=goal,
+                         room_project_id=project))
   db.commit()
   agent_coordination.send_agent_message(
     owner_id=db.query(models.Owner).first().id, sender_chat_id=owner_private.id,

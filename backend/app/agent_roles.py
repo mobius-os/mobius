@@ -605,8 +605,11 @@ class AgentKey:
 
   def may_call(self, method: str, path: str) -> bool:
     """Default deny: the gateway, the app's own data by role, declared tools."""
+    chat = re.escape(self.chat) if self.chat else "(?!)"
     rules: list[tuple[frozenset[str], str]] = [
       (frozenset({"GET", "POST"}), r"/api/agent-gateway/.+"),
+      # Its own live turn's context again, after Codex compacted it.
+      (frozenset({"POST"}), rf"/api/chats/{chat}/goal-brief/compaction"),
     ]
     data = ROLES[self.role].data if self.role in ROLES else None
     # A project's files are its room's folder; it has no app storage.
@@ -617,7 +620,6 @@ class AgentKey:
         else frozenset({"GET", "HEAD", "PUT", "POST", "PATCH", "DELETE"})
       )
       rules += [(methods, rf"/api/storage/apps(-list)?/{self.app_id}(/.*)?")]
-    chat = re.escape(self.chat) if self.chat else "(?!)"
     if self.project:
       # A project's room adds the routes of its own copy and tools.
       from app.project_agent_access import room_routes

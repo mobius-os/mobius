@@ -135,6 +135,53 @@ test('a retained chat with picker off can confirm its provider model and retry',
   assert.deepEqual(sends, [draft, draft, draft])
 })
 
+async function warmPicker(t, options) {
+  const models = [model]
+  const chat = await openChat(t, { ...options, picker: true, models })
+  const { page, menu, plus, rows } = chat
+  await plus.click()
+  await rows.filter({ hasText: 'Base' }).waitFor()
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'hidden' })
+  const replacement = { id: 'ft-next', label: 'Next', model_installation: 'replacement' }
+  models[0] = replacement
+  return { ...chat, replacement }
+}
+
+test('a refused send refreshes a warm picker without resending the draft', { skip: shell.skip }, async t => {
+  const { page, menu, rows, input, send, sends, state, replacement } = await warmPicker(t)
+  const draft = 'Keep this draft.'
+  await input.fill(draft)
+  await send.click()
+  await rows.first().waitFor()
+  assert.equal(await rows.count(), 1)
+  assert.match(await rows.innerText(), /Next/)
+  state.refuseSave = false
+  await rows.click()
+  await menu.waitFor({ state: 'hidden' })
+  assert.equal(state.choice.agent_settings_json.model, replacement.id)
+  assert.equal(state.choice.expected_model_installation, replacement.model_installation)
+  assert.deepEqual(sends, [draft])
+  assert.equal(await input.innerText(), draft)
+  const accepted = page.waitForResponse(r => r.url().endsWith('/messages') && r.status() === 202)
+  await send.click()
+  await accepted
+  assert.deepEqual(sends, [draft, draft])
+})
+
+test('a warm picker never offers stale choices after a failed recovery read', { skip: shell.skip }, async t => {
+  const chat = await warmPicker(t, { held: true })
+  const { page, menu, rows, sendHeld, replacement } = chat
+  const failRead = route => route.fulfill({ status: 503, json: {} })
+  await page.route('**/api/models', failRead)
+  await sendHeld.click()
+  await menu.getByText('Could not load models.').waitFor()
+  assert.equal(await rows.count(), 0)
+  await page.unroute('**/api/models', failRead)
+  await menu.getByRole('button', { name: 'Retry' }).click()
+  await confirmThenResend(chat, replacement, ['queue'])
+})
+
 test('a removed model can be replaced without unhiding models in settings', { skip: shell.skip }, async t => {
   const { page, menu, rows, input, send, sends, state, reveal } = await openChat(t, {
     savedModel: 'retired', hiddenIds: [model.id],

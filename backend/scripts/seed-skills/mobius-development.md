@@ -17,6 +17,10 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   memory, storage, network, and agent usage. Pursue material, evidenced
   efficiency gains as user-facing improvements, but never at the cost of
   behavior, correctness, maintainability, or future flexibility.
+- A change one owner wants to the message box, the sidebar, replies, code
+  blocks or the new-chat screen belongs in an app that wraps that part
+  (`building-apps.md`, "Changing a part of Möbius"), not in platform source:
+  updates then never conflict with it. Edit the source for what no part covers.
 - Fix forward inside the platform. Preserve compatibility for owner data and the
   published app contract; otherwise update every caller in the same change
   rather than adding shims, fallbacks, or parallel systems.
@@ -97,12 +101,14 @@ For Möbius's own screens. Apps have their own shapes (`app-component-shapes.md`
   changes loaded.
 - **Changing Möbius itself.** The owner's switch "Let the agent change Möbius
   itself" (Settings › Customization) covers the working tree of
-  `/data/platform`, not its `.git` folder. `app/platform_edit_mode.py` owns
+  `/data/platform`, not its `.git` folder, and giving an app a part of Möbius
+  to draw. `app/platform_edit_mode.py` owns
   it: no `/data/.platform-edit-mode.json` means on (an instance that existed
   before the switch), and creating the first owner writes it off. Only the
   owner's own input turns it on, from Settings or with Turn on on an
   `edit_mode` request; an owner's typed message asking for a Möbius change
-  allows it in that chat and its helpers only. While it is off, each turn
+  allows it in that chat and its helpers only, until they pick Not now there
+  or turn the switch off again. While it is off, each turn
   says so and Claude's file tools refuse to write the tree; Bash and Codex
   get the turn's words only. Platform-owned writers stay outside it: the
   updater runs as server code, and the chat an update binds to merge its
@@ -205,9 +211,11 @@ reason to hide or skip validation. Inside Möbius:
   letting its hosted checks run, and using **Request review** once they pass.
 
 `scripts/test.sh --backend` remains for a Docker-capable contributor host. The
-hosted pull-request checks give full-suite evidence for the exact reviewed
-commit without merging it, and the merge queue remains the unconditional
-authoritative gate. To diagnose failed checks, run
+hosted pull-request checks run the backend and frontend suites the change can
+affect, and the merge queue runs both in full. Neither runs the browser suite:
+`browser-tests.yml` runs it on `main` once a day. When a change could break what
+a browser test covers, or edits one, start that workflow on its branch before
+merging. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
 
 ## Preparing a change for upstream

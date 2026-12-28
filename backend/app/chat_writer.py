@@ -68,7 +68,7 @@ from app.goals import admit_goal
 from app.chat_titles import apply_generated_title, first_message_title
 from app.continuations import (
   DEPENDENCY_RESULT_MESSAGE_KIND, SIDE_QUESTION_MESSAGE_KIND, has_runnable_pending,
-  release_holds, releases_holds,
+  is_owner_typed, release_holds, releases_holds,
 )
 from app.json_safety import json_safe
 from app.upload_lifecycle import claim_uploads, release_uploads
@@ -905,15 +905,14 @@ def recover_start_continuation(
     if not expected_control:
       return None
     from app.continuations import continuation_protocol_source, undelivered_input
+    carried = undelivered_input(db, chat, db.get(models.ChatRun, supersedes_run_token))
     source = continuation_protocol_source(
       reason=reason,
       control_id=continuation_id,
       run_token=physical.id,
       source_work_id=control.get("source_work_id"),
       goal_id=control.get("goal_id"),
-      undelivered=undelivered_input(
-        db, chat, db.get(models.ChatRun, supersedes_run_token),
-      ),
+      undelivered=carried,
     )
     messages = transcript_rows.read_all(db, chat)
     for key in ("viewport", "timezone"):
@@ -931,6 +930,7 @@ def recover_start_continuation(
       ]
       history.append(schemas.ChatMessage(
         role="user", content=source["content"],
+        cid=cid_of(carried[0]) if carried else None,
       ))
     except Exception:
       return None
@@ -996,6 +996,7 @@ def recover_start_continuation(
     ]
     history.append(schemas.ChatMessage(
       role="user", content=agent_message.get("content", "") or "",
+      cid=expected_tail_cids[0],
     ))
   except Exception:
     return None
@@ -1497,11 +1498,17 @@ class PostponeResourcePark(_Command):
   resource is still short, the same parked run simply waits longer: starting a
   continuation would only re-park and append another identical waiting card.
   Idempotent; a run no longer parked for a resource is left alone.
+
+  ``message`` and ``can_continue`` are this check's own answer, for the same
+  resource. The saved card takes them when whether Continue anyway could start
+  the turn has changed, not at every check for a few megabytes' difference.
   """
 
   chat_id: str = ""
   run_token: str = ""
   parked_until: object = None
+  message: str | None = None
+  can_continue: bool = True
 
 
 @dataclass
@@ -3959,20 +3966,23 @@ class ChatWriterActor:
       for m in existing
     ]
     provider_source = cmd.user_msg
+    carried: list[dict] = []
     if resuming:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, prior)
       provider_source = continuation_protocol_source(
         reason="manual",
         control_id=incoming_cid or cmd.run_token,
         run_token=cmd.run_token,
         goal_id=prior.goal_id if prior is not None else None,
-        undelivered=undelivered_input(db, chat, prior),
+        undelivered=carried,
       )
       # Explicit null keeps an unrelated reply's recovery goal-less.
       provider_source["goal_id"] = prior.goal_id if prior is not None else None
     history.append(schemas.ChatMessage(
       role=provider_source.get("role", "user"),
       content=provider_source.get("content", "") or "",
+      cid=cid_of(carried[0]) if carried else None,
     ))
     # Same monotonic-display-ts guarantee as every other append path: the
     # client's batch insert/dedup still key ORDERING on ts, so a same-ms
@@ -3984,6 +3994,7 @@ class ChatWriterActor:
       owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
+      history[-1].cid = cid_of(cmd.user_msg)
       self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
       existing.append(cmd.user_msg)
     if not resuming:
@@ -4009,7 +4020,7 @@ class ChatWriterActor:
     if not resuming:
       chat.activity_at = datetime.now(UTC)
     chat_archive.restore_on_accepted_input(
-      chat, cmd.restore_archived and not resuming,
+      chat, cmd.restore_archived and not resuming, typed=is_owner_typed(cmd.user_msg),
     )
     # The durable run row is inserted in the SAME commit as the user message.
     # Its id is the one identity the sink and FinishRun also carry.
@@ -4315,15 +4326,17 @@ class ChatWriterActor:
             "StartContinuation: continuation cid exists without its ChatRun"
           )
 
+    carried: list[dict] = []
     if control_only:
       from app.continuations import continuation_protocol_source, undelivered_input
+      carried = undelivered_input(db, chat, superseded)
       source = continuation_protocol_source(
         reason=cmd.reason,
         control_id=cmd.cid,
         run_token=cmd.run_token,
         source_work_id=cmd.source_work_id,
         goal_id=superseded.goal_id if superseded is not None else None,
-        undelivered=undelivered_input(db, chat, superseded),
+        undelivered=carried,
       )
       source["goal_id"] = superseded.goal_id if superseded is not None else None
       source["ts"] = next_message_ts(existing + pending)
@@ -4421,6 +4434,7 @@ class ChatWriterActor:
       ]
       history.append(schemas.ChatMessage(
         role="user", content=agent_message.get("content", "") or "",
+        cid=next((cid_of(row) for row in stored_rows or carried), None),
       ))
     except Exception as exc:
       raise _PersistFailed(
@@ -5225,7 +5239,9 @@ class ChatWriterActor:
         chat.active_assistant_message_id = None
     chat.updated_at = datetime.now(UTC)
     chat.activity_at = datetime.now(UTC)
-    chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.restore_archived, typed=not applied and is_owner_typed(new_msg),
+    )
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
     if edit_mode_turned_on:
@@ -5829,10 +5845,17 @@ class ChatWriterActor:
     pending = examined
     rejected = [row for row in pending if row.get("delivery_status") == "rejected"]
     from app.chat_waits import wait_result_message_blocker
+    from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
     from app.goal_dependencies import dependency_result_message_blocker
+    from app.project_agent_access import holds_background_results
+    # Like a Wait's, a helper's queued result leaves the queue of a chat that
+    # now runs in a shared project's room; it stays owed on its own row.
+    held_results = holds_background_results(db, cmd.chat_id)
+    from app.agent_coordination import without_carriers_kept_from_room
     runnable = [
-      row for row in pending
+      row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
+      if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
       if not goal_clear_requested(str(row.get("content") or ""))
@@ -5943,6 +5966,7 @@ class ChatWriterActor:
         schemas.ChatMessage(
           role=agent_pending.get("role", "user"),
           content=agent_pending.get("content", "") or "",
+          cid=cid_of(stored_messages[0]) if stored_messages else None,
         )
       )
     except Exception as exc:
@@ -5968,7 +5992,9 @@ class ChatWriterActor:
     returned_promoted["_pending_revision"] = _replace_pending(
       chat, rejected + remaining_pending,
     )
-    chat_archive.restore_on_accepted_input(chat, cmd.owner_send and cmd.restore_archived)
+    chat_archive.restore_on_accepted_input(
+      chat, cmd.owner_send and cmd.restore_archived, typed=True,
+    )
     assistant_ts = next_message_ts(
       existing + stored_messages + list(chat.pending_messages or [])
     )
@@ -6415,7 +6441,6 @@ class ChatWriterActor:
     from app.continuations import (
       DELEGATION_RESULT_MESSAGE_KIND,
       helper_answer_question_id,
-      is_owner_typed,
       is_retired_goal_handoff,
     )
 
@@ -6447,7 +6472,7 @@ class ChatWriterActor:
     released = sum(1 for row in pending if isinstance(row, dict) and row.get("held"))
     if released:
       _replace_pending(chat, release_holds(pending, datetime.now(UTC).isoformat()))
-      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+      chat_archive.restore_on_accepted_input(chat, cmd.restore_archived, typed=True)
       if not _commit_or_rollback(db):
         raise _PersistFailed("ReleaseHeld did not persist")
     return {"released": released}
@@ -7136,8 +7161,40 @@ class ChatWriterActor:
     ):
       return False
     run.parked_until = cmd.parked_until
+    card_changed = cmd.message is not None and self._refresh_waiting_card(
+      db, cmd, run.park_reason,
+    )
     if not _commit_or_rollback(db):
       raise _PersistFailed("PostponeResourcePark did not persist")
+    if card_changed:
+      from app.chat_waits import _broadcast_changed
+      _broadcast_changed(cmd.chat_id)
+    return True
+
+  def _refresh_waiting_card(self, db, cmd: PostponeResourcePark, resource: str) -> bool:
+    """Save the check's answer on the run's own waiting card; True if it changed."""
+    from app.chat_message_identity import assistant_message_run_id
+
+    chat = _active_chat(db, cmd.chat_id)
+    tail = transcript_rows.count(db, chat) - 1 if chat is not None else -1
+    message = copy.deepcopy(transcript_rows.at(db, chat, tail)) if tail >= 0 else None
+    if (
+      not isinstance(message, dict)
+      or assistant_message_run_id(message.get("id")) != cmd.run_token
+    ):
+      return False
+    card = next((
+      block for block in reversed(message.get("blocks") or [])
+      if block.get("type") == "error" and (block.get("pause") or {}).get("kind") == resource
+    ), None)
+    if card is None or card["pause"].get("can_continue", True) == cmd.can_continue:
+      return False
+    card["message"] = cmd.message
+    # As every card is saved (chat_event_sink._pause_note): only a refusal is written.
+    card["pause"].pop("can_continue", None)
+    if not cmd.can_continue:
+      card["pause"]["can_continue"] = False
+    transcript_rows.update_at(db, chat, tail, message)
     return True
 
   def _prepare_auto_resume(self, db, cmd: PrepareAutoResume):
