@@ -51,7 +51,7 @@ async function visit(t, mode, history = () => []) {
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/notifications/seen-all') seen += 1
-    const json = path === '/api/notifications' ? await history() : { count: seen ? 0 : 1 }
+    const json = path === '/api/notifications' ? await history(new URL(route.request().url())) : { count: seen ? 0 : 1 }
     return route.fulfill({ json })
   })
   await page.route('**/NotificationsView.jsx*', async route => {
@@ -149,6 +149,32 @@ test('the first open paints the tray and its newest notifications at once, witho
   })
   assert.equal(opened.fallback, false)
   for (const title of ['Before', 'Arrived while closed']) assert.ok(opened.text.includes(title), title)
+})
+
+test('a tap during the refresh for an arrival still shows it, and older rows page in after it', { skip }, async t => {
+  const row = title => ({ id: title, title, source_type: 'agent', sent_at: '2026-10-12T12:00:00Z', read_at: null })
+  let rows = Array.from({ length: 12 }, (_, index) => row(`Older ${index}`))
+  let held = null
+  const { page, bell, panel } = await visit(t, 'allow', async url => {
+    const after = rows.findIndex(item => item.id === url.searchParams.get('before')) + 1
+    const json = rows.slice(after, after + 8)
+    if (held && !after) await held.promise
+    return json
+  })
+  await page.waitForLoadState('networkidle')
+  held = Promise.withResolvers()
+  t.after(() => held.resolve())
+  rows = [row('Just arrived'), ...rows]
+  const refresh = page.waitForRequest(request => new URL(request.url()).pathname === '/api/notifications')
+  await page.evaluate(() => window.trayTest.arrival())
+  await refresh
+  await bell.click()
+  await panel.getByText('Older 0', { exact: true }).waitFor()
+  // Long enough for the end of the short list to be seen and ask for more.
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)))
+  held.resolve()
+  await panel.getByText('Just arrived', { exact: true }).waitFor()
+  await panel.getByText('Older 11', { exact: true }).waitFor()
 })
 
 // Search and the shortcut list download when first opened. A download that
