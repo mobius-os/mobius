@@ -5,7 +5,7 @@ import { deviceId } from '../../lib/sharedFolders/folderStore.js'
 
 async function fetchOtherFolders() {
   const response = await api.sharedFolders.list()
-  if (!response.ok) return []
+  if (!response.ok) throw new Error('shared folders could not be read')
   const { folders = [] } = await response.json()
   const here = deviceId()
   return folders.filter(folder => folder.device?.id !== here)
@@ -31,6 +31,7 @@ export function groupByDevice(folders) {
 /**
  * `loaded` turns true once the first answer (or failure) has settled and stays
  * true, so a later refresh updates the list quietly instead of blanking it.
+ * `answered` says the list came from the server, not from a failed read.
  *
  * Fetched when Settings shows it, when this browser's own folders change, and
  * when the owner comes back to the tab. Never on a timer: whether another
@@ -70,5 +71,5 @@ export default function useOtherDeviceFolders(localFolders) {
   }, [refresh])
 
   const devices = useMemo(() => groupByDevice(folders), [folders])
-  return { folders, devices, loaded, pause }
+  return { folders, devices, loaded, answered: lastAnswer !== null, pause }
 }

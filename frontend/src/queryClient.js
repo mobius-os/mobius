@@ -209,6 +209,7 @@ export const persistOptions = {
 // from disk with every row filled while the live reads revalidate:
 //   - ['settings']                          → provider config + CLI versions
 //   - ['settings','provider-usage',<id>]    → each provider's usage snapshot
+//   - ['settings','row',<name>]             → a row's counts or state (useSavedRow.js)
 //   - ['auth','providers','status']         → canonical provider state
 //   - ['platform','status']                 → last-known release identity
 //   - ['platform','auto-update']            → the automatic update schedule
@@ -238,7 +239,7 @@ const PERSISTED_FULL_KEYS = new Set([
 
 export function shouldPersistQueryKey(queryKey) {
   if (PERSISTED_HEADS.has(queryKey[0])) return true
-  if (queryKey[0] === 'settings' && queryKey[1] === 'provider-usage') return true
+  if (queryKey[0] === 'settings' && ['provider-usage', 'row'].includes(queryKey[1])) return true
   return PERSISTED_FULL_KEYS.has(JSON.stringify(queryKey))
 }
 

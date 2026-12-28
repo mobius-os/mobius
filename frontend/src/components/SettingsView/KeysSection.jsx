@@ -20,6 +20,7 @@ import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
 import { KEYS_QUERY, RECOVERY_QUERY, useAppNames, useKeyUsage, useKeys, useVaultRecovery } from './keysQueries.js'
 import './KeysSection.css'
+import useSavedRow from '../../hooks/useSavedRow.js'
 import { settingsKeyRequests } from '../../lib/keyRequestPlaces.js'
 
 const DEFAULT_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
@@ -93,19 +94,26 @@ function QuietRow({ children }) {
 
 // -- overview row and the Keys page -----------------------------------------
 
+/** All the overview row shows of the key list; saved for the next visit, so counts and a time only. */
+function rowFacts(data) {
+  const keys = data.keys || []
+  return {
+    count: keys.length,
+    lastUsed: keys.map(key => key.last_used).filter(Boolean).sort().at(-1) || null,
+    waiting: settingsKeyRequests(data).length,
+  }
+}
+
 /**
- * The overview row's two lines, from the key list (null while it loads).
+ * The overview row's two lines, from its facts (null while nothing is known).
  * Key names stay on the Keys page: the overview row shows only a count, so
  * opening Settings never reveals which services the owner holds keys for.
  */
-function summaryOf(data) {
-  if (!data) return { title: 'Checking…', detail: 'Apps borrow a key without ever seeing it' }
-  if (!data.available) return { title: 'The key vault isn’t running', detail: 'A restart usually brings it back' }
-  const keys = data.keys || []
-  if (keys.length === 0) return { title: 'No keys yet', detail: 'Apps borrow a key without ever seeing it' }
-  const title = `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`
-  const lastUsed = keys.map(key => key.last_used).filter(Boolean).sort().at(-1)
-  return { title, detail: lastUsed ? `Last used ${relativeTime(lastUsed)}` : 'Not used yet' }
+function summaryOf(row) {
+  if (!row) return { title: 'Checking…', detail: 'Apps borrow a key without ever seeing it' }
+  if (row.count === 0) return { title: 'No keys yet', detail: 'Apps borrow a key without ever seeing it' }
+  const title = `${row.count} ${row.count === 1 ? 'key' : 'keys'}`
+  return { title, detail: row.lastUsed ? `Last used ${relativeTime(row.lastUsed)}` : 'Not used yet' }
 }
 
 /** Settings › Keys as one row, like Notifications elsewhere; the row opens the Keys page. */
@@ -113,10 +121,14 @@ export default function KeysSummary({ onOpen }) {
   const keysQuery = useKeys()
   const guest = isSharedBrowserAuth()
   const data = guest ? null : keysQuery.data
-  const waiting = settingsKeyRequests(data).length
-  const { title, detail } = keysQuery.error && !guest
+  const vaultDown = Boolean(data) && !data.available
+  const row = useSavedRow('keys', data?.available ? rowFacts(data) : null)
+  const failed = Boolean(keysQuery.error) && !guest
+  const { title, detail } = failed
     ? { title: "Keys couldn't load", detail: keysQuery.error.message }
-    : summaryOf(data)
+    : vaultDown ? { title: 'The key vault isn’t running', detail: 'A restart usually brings it back' }
+      : summaryOf(row)
+  const waiting = failed || vaultDown ? settingsKeyRequests(data).length : row?.waiting ?? 0
   return (
     <section className="settings-group" aria-labelledby="settings-keys-title" id="settings-keys">
       <div className="settings-group__head">

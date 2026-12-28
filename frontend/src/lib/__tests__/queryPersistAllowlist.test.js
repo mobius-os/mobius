@@ -21,6 +21,8 @@ import { indexedDB } from 'fake-indexeddb'
 import { del, get } from 'idb-keyval'
 import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
 import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
+import { KEYS_QUERY } from '../../components/SettingsView/keysQueries.js'
+import { GOOGLE_STATUS_KEY } from '../googleConnection.js'
 import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
@@ -105,6 +107,9 @@ test('Settings opens filled: usage, GitHub and the Möbius summary persist', () 
   }
   assert.equal(shouldPersistQueryKey(['github', 'status']), true)
   assert.equal(shouldPersistQueryKey(['identity-summary']), true)
+  assert.equal(shouldPersistQueryKey(['settings', 'row', 'keys']), true)
+  // The rows' own reads carry key names and the Google address.
+  for (const key of [KEYS_QUERY, GOOGLE_STATUS_KEY]) assert.equal(shouldPersistQueryKey(key), false)
 })
 
 test('the full Möbius identity, model access and deployments never persist', () => {
