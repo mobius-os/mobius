@@ -2977,8 +2977,8 @@ def _discard_repair(db, row, original, attempt):
     expected=previous)
 
 
-REPAIR_CHECKS_FAILED = ("The checks before the push could not finish, so nothing was pushed. "
-                        "Try again in a moment.")
+REPAIR_CHECKS_FAILED = ("The checks before the push could not finish, so nothing was pushed. It can be "
+                        "tried again; if it fails the same way, the pull request or its branch may have changed.")
 
 
 @contextmanager
@@ -2987,7 +2987,7 @@ def _nothing_pushed_yet():
 
   Everything inside only reads GitHub or the server checkout, so a failure
   here proves nothing was sent: a refusal keeps its own words and status, and
-  a transient GitHub or command failure is a 503.
+  any other GitHub or command failure is a 503.
   """
   try:
     yield
@@ -3039,8 +3039,12 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       gh=_gh, cwd=cwd, authorize=owner.authorize)
 
 
-def _repair_resume_note(target, attempt) -> str:
+def _repair_resume_note(target, attempt, blocked=None, *, owner_tap=False) -> str:
+  """What the run's agent is told: beside the answer for a card, or alone when the owner's tap wakes it."""
   pr = f"{target['repo']}#{target['number']}"
+  again = ("Once that clears, the owner pushes it again." if owner_tap else
+           "Once that clears, apply the same approval again if this answer says it is unspent; "
+           "otherwise the owner pushes it again.")
   return {
     "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
                f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
@@ -3051,10 +3055,9 @@ def _repair_resume_note(target, attempt) -> str:
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "
                   "it. Ask them what they want instead, or end here."),
     # Refused before anything was sent, with the proposal kept: pushing it again is the way on.
-    reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub, and "
-                              "the proposal still stands: do not propose it again. Read why in `blocked`. Once "
-                              "that clears, apply the same approval again if this answer says it is unspent; "
-                              "otherwise the owner pushes it again."),
+    reviews.REPAIR_PROPOSED: (f"The push of your repair of {pr} was refused before anything reached GitHub. "
+                              f"{blocked or 'The item summary says why.'} The proposal still stands: do not "
+                              f"propose it again. {again}"),
   }.get(attempt.get("state"), f"The owner's push of your repair of {pr} was refused before anything reached "
                               "GitHub. Read the item's summary, then propose again only if it still applies.")
 
@@ -3094,7 +3097,7 @@ async def _repair_decided(db, row, original, target, attempt, blocked, *, resume
   if saved is None:
     # A refusal proved before the push released the attempt; its reason is the item's summary.
     blocked = blocked or item.get("summary")
-  note = _repair_resume_note(target, saved or attempt)
+  note = _repair_resume_note(target, saved or attempt, blocked, owner_tap=resume)
   outcome = {"resumed": await _resume_run(db, row, note)} if resume else {"next": note}
   db.refresh(row)
   return {"run": _run_view(db, row), "repair": saved, **outcome, **({"blocked": blocked} if blocked else {})}

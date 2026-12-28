@@ -454,3 +454,47 @@ def test_a_push_held_by_other_work_hands_the_card_back_only_while_it_still_holds
   # The proposal still stands, so the note never asks to propose it again.
   assert result["repair"]["state"] == "proposed"
   assert "do not propose it again" in result["next"] and "apply the same approval again" in result["next"]
+  assert "Another conversation holds this push." in result["next"]  # the reason travels with the note
+
+
+def owner_push(db, row, principal, attempt):
+  decision = routes.RepairDecision(repo=ITEM["repo"], number=ITEM["number"], head_sha=SHA,
+                                   attempt_id=attempt["id"], decision="push")
+  return asyncio.run(routes.decide_repair(None, row.id, decision, db, owner(principal)))
+
+
+def test_an_owner_tap_held_by_other_work_wakes_the_agent_with_the_reason_alone(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+  notes = []
+
+  async def held(*_args, **_kwargs):
+    return "Another conversation holds this push."
+
+  async def woken(_db, _row, note):
+    notes.append(note)
+    return True
+
+  monkeypatch.setattr(routes, "_push_repair_once", held)
+  monkeypatch.setattr(routes, "_resume_run", woken)
+  result = owner_push(db, row, principal, attempt)
+  assert result["repair"]["state"] == "proposed" and result["resumed"] is True and pushes == []
+  # The woken agent reads only this note: it carries the reason and points at no answer or card.
+  [note] = notes
+  assert "Another conversation holds this push." in note and "do not propose it again" in note
+  assert "the owner pushes it again" in note and "approval" not in note and "this answer" not in note
+
+
+def test_an_owner_tap_whose_checks_cannot_read_github_is_a_clear_503_and_pushes_nothing(proposed, monkeypatch):
+  db, row, principal, attempt, pushes = proposed
+
+  def unavailable(*_args, **_kwargs):
+    raise OSError("network is unreachable")
+
+  monkeypatch.setattr(reviews, "current_pull", unavailable)
+  with pytest.raises(HTTPException) as caught:
+    owner_push(db, row, principal, attempt)
+  assert (caught.value.status_code, caught.value.detail) == (503, routes.REPAIR_CHECKS_FAILED)
+  assert pushes == []
+  db.refresh(row)
+  saved = row.outcomes_json[reviews.key(row.targets_json[0])]["repair_attempts"]
+  assert [a["state"] for a in saved if a["id"] == attempt["id"]] == [reviews.REPAIR_PROPOSED]
