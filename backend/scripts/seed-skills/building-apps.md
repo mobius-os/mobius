@@ -1350,7 +1350,9 @@ upgrade and formulas lose their layout. Unlike the bundled package, that link
 is not guaranteed offline: the shell's service worker does not serve requests
 made from inside the opaque app frame. An app that promises offline math can
 render with KaTeX's `output: 'mathml'`, which uses the browser's own MathML and
-needs no stylesheet.
+needs no stylesheet, but Chrome then ignores letter styles such as `\mathbb`,
+`\mathbf` and `\mathcal` and drops `\boxed` and `\cancel`, so check the
+formulas the app uses.
 
 Do not make an offline-capable app depend on an absolute CDN import. A dynamic `https://esm.sh/...` import bypasses the app bundle, fails cold offline, and can strand the entire render path. If a package is not in the supported list, it needs a deliberate platform change (see `mobius-development.md`); do not work around it with a CDN import in an offline-capable app. Keep the browser-level module under the parent broker's 8 MiB transfer cap.
 
