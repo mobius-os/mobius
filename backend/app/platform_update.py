@@ -55,6 +55,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -3520,10 +3521,35 @@ def _nested_checkouts_under(worktree: Path) -> list[str]:
   return sorted(found)
 
 
+def _is_worktree_of(repo: Path, path: Path) -> bool:
+  """Whether ``path`` is a worktree this clone made, still registered or not.
+
+  The candidate sits among the owner's own folders, so its name alone never
+  proves that it may be deleted."""
+  try:
+    link = (path / ".git").read_text(encoding="utf-8", errors="surrogateescape")
+  except OSError:
+    link = ""
+  if link.startswith("gitdir: "):
+    admin = Path(link.removeprefix("gitdir: ").strip())
+    if admin.parent.resolve() == (repo / ".git" / "worktrees").resolve():
+      return True
+  # A copy whose .git link was lost is still ours while Git lists it.
+  listed = subprocess.run(
+    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+    capture_output=True, check=False, timeout=_GIT_TIMEOUT, env=_scrubbed_git_env(repo),
+  )
+  return b"worktree " + os.fsencode(path.resolve()) in listed.stdout.split(b"\0")
+
+
 def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
   """Remove the resolver's copy (the update candidate worktree) whole, only
-  while no Git checkout is inside it (``_nested_checkouts_under``). With one,
-  nothing is removed and this returns False: the copy stays where it is."""
+  while it is this clone's worktree and no Git checkout is inside it
+  (``_nested_checkouts_under``). Otherwise nothing is removed and this returns
+  False: the folder stays where it is."""
+  if os.path.lexists(worktree) and not _is_worktree_of(repo, worktree):
+    log.warning("platform: kept %s; it is not an update copy", worktree)
+    return False
   if worktree.is_dir() and (nested := _nested_checkouts_under(worktree)):
     log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
     return False
@@ -3534,8 +3560,17 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
 def _remove_resolver_copies(repo: Path) -> bool:
   """Clear every default candidate location before a new park or after the
   candidate's update finished, so one an older updater parked inside ``.git``
-  never outlives its update. False when either still holds a checkout."""
+  never outlives its update. False when either was kept."""
   return all([_remove_resolver_copy(repo, path) for path in _overlay_candidate_locations(repo)])
+
+
+def _clear_for_new_candidate(repo: Path) -> Path:
+  """The path for a new candidate, with every earlier one gone; else a refusal."""
+  worktree = _overlay_candidate_path(repo)
+  if not _remove_resolver_copies(repo):
+    taken = os.path.lexists(worktree) and not _is_worktree_of(repo, worktree)
+    raise PlatformUpdateError("update_copy_path_taken" if taken else "resolver_nested_checkout")
+  return worktree
 
 
 def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
@@ -4056,9 +4091,7 @@ def _park_net_conflict(
   committed ``source`` other than ``served`` is the commit that retired merged
   local copies; the resolver starts there (``left``).
   """
-  worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copies(repo):
-    raise PlatformUpdateError("resolver_nested_checkout")
+  worktree = _clear_for_new_candidate(repo)
   _git("worktree", "add", "--detach", "-q", str(worktree), source, repo=repo)
   paths = app_git.start_conflict_merge(
     worktree, merge_base=base, local_branch="HEAD", upstream_branch=right,
@@ -4173,9 +4206,7 @@ def _park_for_repair(
     _write_conflict_flag(target, list(flag.get("paths") or []), overlay=parked)
     return
   left = merged.local_oid
-  worktree = _overlay_candidate_path(repo)
-  if not _remove_resolver_copies(repo):
-    raise PlatformUpdateError("resolver_nested_checkout")
+  worktree = _clear_for_new_candidate(repo)
   _git("worktree", "add", "--detach", "-q", str(worktree), left, repo=repo)
   # Leave the clean merge open so the agent's staged answer is picked up by
   # the same continue step a conflict resolution uses.
@@ -8434,8 +8465,9 @@ def _platform_conflict_resolver_message(
       "worktree runners share the main checkout's installed dependencies, "
       "including the frontend and repository-root `node_modules` (the root "
       "one holds the browser-test package); `wt-npm.sh` stops with an error "
-      "instead of silently skipping mounted browser tests it cannot run. Do "
-      "not run bare npm in the candidate. "
+      "when it would skip mounted browser tests that another checkout can run, "
+      "and only warns when no checkout has that package. Do not run bare npm "
+      "in the candidate. "
       + _legacy_candidate_browser_note(overlay) + "Passing "
       "only the tests left after resolution does not prove preservation.\n\n"
     )
@@ -8504,14 +8536,15 @@ def _legacy_candidate_browser_note(overlay: dict) -> str:
   worktree = str(overlay.get("worktree") or "")
   if ".git" not in Path(worktree).parts:
     return ""
+  candidate = shlex.quote(worktree)
   return (
     "This candidate was parked inside `.git` by an older updater, where Vite "
     "refuses to serve files, so mounted browser tests fail there with 403 "
     "whatever the answer. Run those from a copy of the staged answer instead: "
-    f"`git -C {worktree} worktree add --detach /tmp/answer-tests $(git -C "
-    f"{worktree} commit-tree $(git -C {worktree} write-tree) -p HEAD -m "
-    "answer)`, run `scripts/wt-npm.sh` there, then `git worktree remove "
-    "--force /tmp/answer-tests`. "
+    f"`T=$(mktemp -d)/answer; git -C {candidate} worktree add --detach \"$T\" "
+    f"$(git -C {candidate} commit-tree $(git -C {candidate} write-tree) -p HEAD "
+    "-m answer)`, run `scripts/wt-npm.sh` in it, then "
+    f"`git -C {candidate} worktree remove --force \"$T\"`. "
   )
 
 

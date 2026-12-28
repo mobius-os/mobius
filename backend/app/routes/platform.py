@@ -128,6 +128,11 @@ _PLAN_ERROR_MESSAGES = {
     "and finishing or cancelling would delete that copy. Move the folder out, "
     "then try again; nothing was changed."
   ),
+  "update_copy_path_taken": (
+    "A folder named platform-update-candidate already sits beside Möbius's own "
+    "source, and an update did not make it. Move or rename it, then update "
+    "again; nothing was changed."
+  ),
 }
 
 

@@ -688,6 +688,39 @@ def test_a_candidate_an_older_updater_parked_inside_git_can_still_be_abandoned(c
   assert _served_sha(platform) == served
 
 
+def test_an_owners_folder_with_the_candidates_name_is_never_deleted(clone_env):
+  # The candidate sits among the owner's own folders, so only a worktree this
+  # clone made may be swept, by a clean update or by one that must park.
+  origin, platform = clone_env
+  folder = platform.parent / "platform-update-candidate"
+  (folder / "notes").mkdir(parents=True)
+  (folder / "notes" / "mine.txt").write_text("keep me\n")
+
+  _advance_origin(origin, edits={"backend/app/other.py": "VALUE = 1\n"})
+  assert pu.reconcile_clone(platform).status == "updated"
+  assert (folder / "notes" / "mine.txt").read_text() == "keep me\n"
+
+  served = _served_sha(platform)
+  _local_commit(platform, edits={"backend/app/foo.py": "VALUE = 'LOCAL'\n"})
+  local = _served_sha(platform)
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'UPSTREAM'\n"})
+  refused = pu.reconcile_clone(platform)
+
+  assert refused.status == "error" and "update_copy_path_taken" in refused.error
+  assert (folder / "notes" / "mine.txt").read_text() == "keep me\n"
+  assert _served_sha(platform) == local != served
+  assert not pu.CONFLICT_FLAG.exists()
+
+
+def test_a_candidate_that_lost_its_git_link_is_still_ours_to_clear(clone_env):
+  origin, platform = clone_env
+  candidate = _park_foo_conflict(origin, platform)
+  (candidate / ".git").unlink()
+
+  assert pu.abandon_platform_overlay_update(platform) == "abandoned"
+  assert not candidate.exists()
+
+
 def test_a_new_park_clears_a_stale_candidate_left_inside_git(clone_env):
   # An older baked updater can leave its copy inside .git after the flag is
   # gone; the next park must not leave it registered and filling the disk.
@@ -3349,7 +3382,7 @@ def test_resolver_learns_browser_tests_fail_loudly_and_why_an_old_candidate_cann
 ):
   current = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
   assert "repository-root `node_modules`" in current
-  assert "instead of silently skipping mounted browser tests" in current
+  assert "when it would skip mounted browser tests that another checkout can run" in current
   assert "inside `.git`" not in current
 
   for parked in (parked_resolution, {
